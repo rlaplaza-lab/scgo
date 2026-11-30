@@ -246,7 +246,7 @@ def bond_threshold_matrix(
 
     kind = spec.kind()
     if kind == "global":
-        thresh = (radii[:, None] + radii[None, :]) * float(spec.global_factor)
+        thresh = (radii[:, None] + radii[None, :]) * _require_global_factor(spec)
         np.fill_diagonal(thresh, 0.0)
         return thresh
 
@@ -289,7 +289,7 @@ def bond_thresholds_for_pairs(
 
     kind = spec.kind()
     if kind == "global":
-        return (radii[i_idx] + radii[j_idx]) * float(spec.global_factor)
+        return (radii[i_idx] + radii[j_idx]) * _require_global_factor(spec)
 
     scales = _element_scales_array(symbols, spec)
     out = radii[i_idx] * scales[i_idx] + radii[j_idx] * scales[j_idx]
@@ -318,7 +318,7 @@ def bond_threshold_cross_matrix(
 
     kind = spec.kind()
     if kind == "global":
-        return (radii_a[:, None] + radii_b[None, :]) * float(spec.global_factor)
+        return (radii_a[:, None] + radii_b[None, :]) * _require_global_factor(spec)
 
     scales_a = _element_scales_array(symbols_a, spec)
     scales_b = _element_scales_array(symbols_b, spec)
@@ -361,7 +361,7 @@ def bond_thresholds_for_cross_pairs(
 
     kind = spec.kind()
     if kind == "global":
-        return (radii_a[i_idx] + radii_b[j_idx]) * float(spec.global_factor)
+        return (radii_a[i_idx] + radii_b[j_idx]) * _require_global_factor(spec)
 
     scales_a = _element_scales_array(symbols_a, spec)
     scales_b = _element_scales_array(symbols_b, spec)

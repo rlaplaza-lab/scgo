@@ -1,0 +1,611 @@
+"""Symmetry-preserving hooks for genetic operators and basin hopping."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+from ase import Atoms
+from numpy.random import Generator
+
+from scgo.exceptions import SCGOValidationError
+from scgo.symmetry.metadata import apply_symmetry_tags, is_symmetry_broken
+from scgo.symmetry.policy import (
+    contains_required_point_group,
+    enforce_exact_symmetry,
+    normalize_point_group,
+    point_group_applies,
+)
+from scgo.system_types.composition import AdsorbateDefinition
+from scgo.system_types.policy import SystemType
+
+
+def operator_symmetry_active(
+    *,
+    system_type: SystemType | None,
+    target_point_group: str | None,
+    atoms: Atoms | None = None,
+) -> bool:
+    """True when moves should preserve core point-group symmetry.
+
+    Exact bare-gas searches ignore ``point_group_broken`` so a stale tag cannot
+    switch the walk onto unconstrained Cartesian kicks. Soft surface/adsorbate
+    modes still treat a broken tag as inactive.
+    """
+    if system_type is None or not point_group_applies(system_type):
+        return False
+    if normalize_point_group(target_point_group) is None:
+        return False
+    if enforce_exact_symmetry(system_type):
+        return True
+    return not (atoms is not None and is_symmetry_broken(atoms))
+
+
+def stamp_pairing_symmetry(
+    pairing: object,
+    *,
+    system_type: SystemType,
+    target_point_group: str | None,
+    symmetry_tol: float,
+    symmetry_rmsd_max: float,
+    n_slab: int,
+    n_core: int | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> None:
+    """Stamp a pairing operator (and dual inner operators) with symmetry context."""
+    ops = [pairing]
+    primary = getattr(pairing, "primary", None)
+    exploratory = getattr(pairing, "exploratory", None)
+    if primary is not None:
+        ops.append(primary)
+    if exploratory is not None:
+        ops.append(exploratory)
+    stamp_operator_symmetry(
+        ops,
+        system_type=system_type,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+    )
+
+
+def bh_uses_representative_moves(
+    *,
+    system_type: SystemType | None,
+    target_point_group: str | None,
+    atoms: Atoms | None,  # noqa: ARG001
+) -> bool:
+    """True when BH should displace AU representatives (exact gas + target)."""
+    if system_type is None or not enforce_exact_symmetry(system_type):
+        return False
+    return normalize_point_group(target_point_group) is not None
+
+
+def stamp_operator_symmetry(
+    operators: list,
+    *,
+    system_type: SystemType,
+    target_point_group: str | None,
+    symmetry_tol: float,
+    symmetry_rmsd_max: float,
+    n_slab: int,
+    n_core: int | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> None:
+    """Attach symmetry context used by mutation post-hooks."""
+    for op in operators:
+        op.symmetry_system_type = system_type
+        op.target_point_group = target_point_group
+        op.symmetry_tol = float(symmetry_tol)
+        op.symmetry_rmsd_max = float(symmetry_rmsd_max)
+        op.symmetry_n_slab = int(n_slab)
+        op.symmetry_n_core = n_core
+        op.symmetry_adsorbate_definition = adsorbate_definition
+
+
+def _symmetry_context_from_creator(
+    creator: object | None,
+    *,
+    system_type: SystemType | None,
+    target_point_group: str | None,
+    symmetry_tol: float,
+    symmetry_rmsd_max: float,
+    n_slab: int,
+    n_core: int | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> tuple:
+    if creator is None:
+        return (
+            system_type,
+            target_point_group,
+            symmetry_tol,
+            symmetry_rmsd_max,
+            n_slab,
+            n_core,
+            adsorbate_definition,
+        )
+    return (
+        getattr(creator, "symmetry_system_type", system_type),
+        getattr(creator, "target_point_group", target_point_group),
+        float(getattr(creator, "symmetry_tol", symmetry_tol)),
+        float(getattr(creator, "symmetry_rmsd_max", symmetry_rmsd_max)),
+        int(getattr(creator, "symmetry_n_slab", n_slab)),
+        getattr(creator, "symmetry_n_core", n_core),
+        getattr(creator, "symmetry_adsorbate_definition", adsorbate_definition),
+    )
+
+
+def _bind_symmetry_context(
+    obj: Any,
+    *,
+    system_type: SystemType,
+    target_point_group: str | None,
+    symmetry_tol: float,
+    symmetry_rmsd_max: float,
+    n_slab: int,
+    n_core: int | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+    rng: Generator | None,
+) -> None:
+    """Attach the stamped symmetry fields used by ``preserve_mutant_symmetry``."""
+    obj.symmetry_system_type = system_type
+    obj.target_point_group = normalize_point_group(target_point_group)
+    obj.symmetry_tol = float(symmetry_tol)
+    obj.symmetry_rmsd_max = float(symmetry_rmsd_max)
+    obj.symmetry_n_slab = int(n_slab)
+    obj.symmetry_n_core = n_core
+    obj.symmetry_adsorbate_definition = adsorbate_definition
+    obj.rng = rng if rng is not None else np.random.default_rng()
+    obj.last_attempt_count = 0
+
+
+def _finish_individual(
+    creator: object,
+    child: Atoms | None,
+    parents: list[Atoms],
+    desc: str,
+) -> tuple[Atoms | None, str]:
+    """Preserve symmetry, record parent confids, and return ``(child, desc)``."""
+    if child is None:
+        return None, desc
+    preserved = preserve_mutant_symmetry(child, creator=creator)
+    if preserved is None:
+        return None, desc
+    if parents and "confid" in parents[0].info:
+        preserved.info.setdefault("data", {})
+        preserved.info["data"]["parents"] = [p.info.get("confid") for p in parents]
+    return preserved, desc
+
+
+def preserve_mutant_symmetry(
+    mutant: Atoms | None,
+    *,
+    system_type: SystemType | None = None,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
+    symmetry_rmsd_max: float = 0.05,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    creator: object | None = None,
+) -> Atoms | None:
+    """Re-symmetrize (exact gas) or refresh tags (soft path) after a move."""
+    if mutant is None:
+        return None
+    (
+        st,
+        tgt,
+        tol,
+        rmsd_max,
+        n_slab_i,
+        n_core_i,
+        ads_def,
+    ) = _symmetry_context_from_creator(
+        creator,
+        system_type=system_type,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+    )
+    if (
+        st is None
+        or tgt is None
+        or not operator_symmetry_active(
+            system_type=st, target_point_group=tgt, atoms=mutant
+        )
+    ):
+        return mutant
+
+    if not enforce_exact_symmetry(st):
+        from scgo.symmetry.analyze import analyze_cluster_symmetry
+
+        try:
+            sym = analyze_cluster_symmetry(
+                mutant,
+                n_slab=n_slab_i,
+                n_core=n_core_i,
+                adsorbate_definition=ads_def,
+                tol=tol,
+            )
+        except SCGOValidationError:
+            # Unanalyzed cores are not accepted as soft-broken mutants.
+            return None
+        broken = not contains_required_point_group(
+            sym.point_group, tgt, detected_subgroups=sym.subgroups
+        )
+        apply_symmetry_tags(mutant, sym, target_point_group=tgt, broken=broken)
+        return mutant
+
+    try:
+        from scgo.symmetry.representatives import symmetrize_cluster_core
+
+        # ``point_group=None`` would lock onto post-move C1 and drop ``tgt``.
+        rewritten, _rms, _sym = symmetrize_cluster_core(
+            mutant,
+            point_group=tgt,
+            n_slab=n_slab_i,
+            n_core=n_core_i,
+            adsorbate_definition=ads_def,
+            tol=tol,
+            rmsd_max=rmsd_max,
+            target_point_group=tgt,
+            update_tags=True,
+        )
+    except SCGOValidationError:
+        return None
+    if not contains_required_point_group(
+        _sym.point_group, tgt, detected_subgroups=_sym.subgroups
+    ):
+        return None
+    return rewritten
+
+
+class _SymmetryOperatorBase:
+    """Typed fields attached by ``_bind_symmetry_context``."""
+
+    symmetry_system_type: SystemType
+    target_point_group: str | None
+    symmetry_tol: float
+    symmetry_rmsd_max: float
+    symmetry_n_slab: int
+    symmetry_n_core: int | None
+    symmetry_adsorbate_definition: AdsorbateDefinition | None
+    rng: Generator
+    last_attempt_count: int
+
+
+class SymmetricCoreMutation(_SymmetryOperatorBase):
+    """Exact-gas unary mutation: displace AU sites along free axes only."""
+
+    descriptor = "SymmetricCoreMutation"
+
+    def __init__(
+        self,
+        *,
+        system_type: SystemType,
+        target_point_group: str,
+        symmetry_tol: float = 1e-3,
+        symmetry_rmsd_max: float = 0.05,
+        n_slab: int = 0,
+        n_core: int | None = None,
+        adsorbate_definition: AdsorbateDefinition | None = None,
+        rng: Generator | None = None,
+        move_strength: float = 0.25,
+        move_frac: float = 0.75,
+    ) -> None:
+        _bind_symmetry_context(
+            self,
+            system_type=system_type,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            rng=rng,
+        )
+        self.move_strength = float(move_strength)
+        self.move_frac = float(move_frac)
+        self.min_inputs = 1
+
+    def _displace(self, atoms: Atoms, *, strength: float, move_frac: float):
+        from scgo.symmetry.representatives import (
+            displace_core_representatives_along_free_axes,
+        )
+
+        if self.target_point_group is None:
+            return None
+        return displace_core_representatives_along_free_axes(
+            atoms,
+            self.rng,
+            strength=strength,
+            move_frac=move_frac,
+            n_slab=self.symmetry_n_slab,
+            n_core=self.symmetry_n_core,
+            adsorbate_definition=self.symmetry_adsorbate_definition,
+            tol=self.symmetry_tol,
+            point_group=self.target_point_group,
+        )
+
+    def mutate(self, atoms: Atoms) -> Atoms | None:
+        self.last_attempt_count = 1
+        return self._displace(
+            atoms, strength=self.move_strength, move_frac=self.move_frac
+        )
+
+    def mutate_few_atom_kick(self, atoms: Atoms) -> Atoms | None:
+        """Stronger AU kick used by unary exploration bursts."""
+        return self._displace(
+            atoms,
+            strength=max(self.move_strength * 1.8, 0.35),
+            move_frac=min(1.0, self.move_frac + 0.2),
+        )
+
+    def get_new_individual(self, parents):
+        desc = f"mutation: symmetric_au {self.target_point_group}"
+        if len(parents) < 1:
+            return None, self.descriptor
+        return _finish_individual(self, self.mutate(parents[0]), parents[:1], desc)
+
+
+class SymmetricCorePairing(_SymmetryOperatorBase):
+    """Exact-gas pairing: AU (or axial) blend of two parents; no unary fallback."""
+
+    descriptor = "SymmetricCorePairing"
+
+    def __init__(
+        self,
+        *,
+        system_type: SystemType,
+        target_point_group: str,
+        symmetry_tol: float = 1e-3,
+        symmetry_rmsd_max: float = 0.05,
+        n_slab: int = 0,
+        n_core: int | None = None,
+        adsorbate_definition: AdsorbateDefinition | None = None,
+        rng: Generator | None = None,
+    ) -> None:
+        _bind_symmetry_context(
+            self,
+            system_type=system_type,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            rng=rng,
+        )
+
+    def get_new_individual(self, parents):
+        if self.target_point_group is None or len(parents) < 2:
+            return None, self.descriptor
+        from scgo.symmetry.representatives import blend_core_representatives
+
+        self.last_attempt_count = 3  # blend weight trials (shuffled)
+        child = blend_core_representatives(
+            parents[0],
+            parents[1],
+            self.rng,
+            point_group=self.target_point_group,
+            n_slab=self.symmetry_n_slab,
+            n_core=self.symmetry_n_core,
+            adsorbate_definition=self.symmetry_adsorbate_definition,
+            tol=self.symmetry_tol,
+            rmsd_max=self.symmetry_rmsd_max,
+        )
+        return _finish_individual(
+            self,
+            child,
+            parents[:2],
+            f"pairing: symmetric_au {self.target_point_group}",
+        )
+
+
+class SymmetryFragmentPairing(_SymmetryOperatorBase):
+    """Binary crossover that exchanges asymmetric-unit sites between parents."""
+
+    descriptor = "SymmetryFragmentPairing"
+
+    def __init__(
+        self,
+        *,
+        system_type: SystemType,
+        target_point_group: str | None = None,
+        symmetry_tol: float = 1e-3,
+        symmetry_rmsd_max: float = 0.05,
+        n_slab: int = 0,
+        n_core: int | None = None,
+        adsorbate_definition: AdsorbateDefinition | None = None,
+        rng: Generator | None = None,
+    ) -> None:
+        _bind_symmetry_context(
+            self,
+            system_type=system_type,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            rng=rng,
+        )
+
+    def get_new_individual(self, parents):
+        if len(parents) < 2:
+            return None, self.descriptor
+        self.last_attempt_count = 1
+        from scgo.symmetry.fragment_moves import exchange_core_fragments
+
+        child = exchange_core_fragments(
+            parents[0],
+            parents[1],
+            self.rng,
+            point_group=self.target_point_group,
+            n_slab=self.symmetry_n_slab,
+            n_core=self.symmetry_n_core,
+            adsorbate_definition=self.symmetry_adsorbate_definition,
+            tol=self.symmetry_tol,
+            rmsd_max=self.symmetry_rmsd_max,
+        )
+        label = self.target_point_group or "detected"
+        return _finish_individual(
+            self, child, parents[:2], f"pairing: symmetry_fragment {label}"
+        )
+
+
+class DualSymmetricPairing:
+    """Mixer: fragment exchange or AU blend; falls back to the other on failure."""
+
+    descriptor = "DualSymmetricPairing"
+
+    def __init__(
+        self,
+        primary: object,
+        secondary: object,
+        *,
+        primary_probability: float = 0.5,
+        rng: Generator | None = None,
+    ) -> None:
+        self.primary = primary
+        self.secondary = secondary
+        self.exploratory = secondary  # stamp_pairing_symmetry looks for this name
+        self.primary_probability = float(primary_probability)
+        self.rng = rng if rng is not None else np.random.default_rng()
+        self.last_attempt_count = 0
+        for attr in (
+            "symmetry_system_type",
+            "target_point_group",
+            "symmetry_tol",
+            "symmetry_rmsd_max",
+            "symmetry_n_slab",
+            "symmetry_n_core",
+            "symmetry_adsorbate_definition",
+        ):
+            setattr(self, attr, getattr(primary, attr))
+
+    def get_new_individual(self, parents):
+        first, second = (
+            (self.primary, self.secondary)
+            if self.rng.random() < self.primary_probability
+            else (self.secondary, self.primary)
+        )
+        indi, desc = first.get_new_individual(parents)
+        self.last_attempt_count = int(getattr(first, "last_attempt_count", 0))
+        if indi is None:
+            indi, desc = second.get_new_individual(parents)
+            self.last_attempt_count += int(getattr(second, "last_attempt_count", 0))
+        return indi, desc
+
+
+class SymmetryFragmentMutation(_SymmetryOperatorBase):
+    """Unary mutation that edits one AU orbit and reconstructs under the group."""
+
+    descriptor = "SymmetryFragmentMutation"
+
+    def __init__(
+        self,
+        *,
+        system_type: SystemType,
+        target_point_group: str | None = None,
+        symmetry_tol: float = 1e-3,
+        symmetry_rmsd_max: float = 0.05,
+        n_slab: int = 0,
+        n_core: int | None = None,
+        adsorbate_definition: AdsorbateDefinition | None = None,
+        rng: Generator | None = None,
+    ) -> None:
+        _bind_symmetry_context(
+            self,
+            system_type=system_type,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            rng=rng,
+        )
+        self.min_inputs = 1
+
+    def mutate(self, atoms: Atoms) -> Atoms | None:
+        from scgo.symmetry.fragment_moves import mutate_core_fragment
+
+        self.last_attempt_count = 1
+        return mutate_core_fragment(
+            atoms,
+            self.rng,
+            point_group=self.target_point_group,
+            n_slab=self.symmetry_n_slab,
+            n_core=self.symmetry_n_core,
+            adsorbate_definition=self.symmetry_adsorbate_definition,
+            tol=self.symmetry_tol,
+            rmsd_max=self.symmetry_rmsd_max,
+        )
+
+    def get_new_individual(self, parents):
+        label = self.target_point_group or "detected"
+        desc = f"mutation: symmetry_fragment {label}"
+        if len(parents) < 1:
+            return None, self.descriptor
+        return _finish_individual(self, self.mutate(parents[0]), parents[:1], desc)
+
+
+class SymmetryOperatorMutation(_SymmetryOperatorBase):
+    """Unary mutation that rebuilds under a lower listed subgroup (no target)."""
+
+    descriptor = "SymmetryOperatorMutation"
+
+    def __init__(
+        self,
+        *,
+        system_type: SystemType,
+        target_point_group: str | None = None,
+        symmetry_tol: float = 1e-3,
+        symmetry_rmsd_max: float = 0.05,
+        n_slab: int = 0,
+        n_core: int | None = None,
+        adsorbate_definition: AdsorbateDefinition | None = None,
+        rng: Generator | None = None,
+        displace_strength: float = 0.25,
+    ) -> None:
+        _bind_symmetry_context(
+            self,
+            system_type=system_type,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            rng=rng,
+        )
+        self.displace_strength = float(displace_strength)
+        self.min_inputs = 1
+
+    def mutate(self, atoms: Atoms) -> Atoms | None:
+        from scgo.symmetry.fragment_moves import mutate_core_operators
+
+        self.last_attempt_count = 1
+        return mutate_core_operators(
+            atoms,
+            self.rng,
+            point_group=self.target_point_group,
+            n_slab=self.symmetry_n_slab,
+            n_core=self.symmetry_n_core,
+            adsorbate_definition=self.symmetry_adsorbate_definition,
+            tol=self.symmetry_tol,
+            displace_strength=self.displace_strength,
+        )
+
+    def get_new_individual(self, parents):
+        desc = "mutation: symmetry_operator"
+        if len(parents) < 1:
+            return None, self.descriptor
+        return _finish_individual(self, self.mutate(parents[0]), parents[:1], desc)

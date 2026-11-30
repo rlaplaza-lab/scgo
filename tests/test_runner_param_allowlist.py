@@ -31,7 +31,7 @@ def test_validate_algorithm_params_rejects_unknown_key():
 def test_accepted_top_level_keys_match_defaults_union():
     """T2.1-A: the allowlist is exactly defaults plus the extra accepted keys.
 
-    Pins the union to the current 24-key set so drift in either ``get_default_params``
+    Pins the union to the current 27-key set so drift in either ``get_default_params``
     or the extra set is caught.
     """
     expected = {
@@ -59,6 +59,9 @@ def test_accepted_top_level_keys_match_defaults_union():
         "n_jobs",
         "validation_n_jobs",
         "seed",
+        "target_point_group",
+        "symmetry_tol",
+        "symmetry_rmsd_max",
     }
     assert set(get_default_params().keys()) | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS == expected
     assert frozenset(expected) == _EXPECTED_TOP_LEVEL_KEYS

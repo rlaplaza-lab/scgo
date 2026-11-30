@@ -253,6 +253,7 @@ def validate_structure_for_system_type(
     n_slab: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
     validation: StructureValidationPolicy | None = None,
+    rewrite_point_group: bool = True,
 ) -> None:
     """Apply system-type-specific structural validation.
 
@@ -290,6 +291,24 @@ def validate_structure_for_system_type(
     n_slab_deposit = flags.n_slab_deposit
 
     policy = get_system_policy(system_type)
+
+    # Lazy: validate → analyze imports molsymm.
+    from scgo.symmetry.validate import apply_point_group_validation
+
+    apply_point_group_validation(
+        atoms,
+        system_type=system_type,
+        n_slab=int(
+            _n_slab_for_mobile(
+                system_type=system_type,
+                n_slab=n_slab,
+                surface_config=surface_config,
+            )
+        ),
+        adsorbate_definition=adsorbate_definition,
+        validation=flags,
+        rewrite=rewrite_point_group,
+    )
     cf = resolve_connectivity_factor(
         connectivity_factor,
         cluster_adsorbate_config=cluster_adsorbate_config,
@@ -472,6 +491,7 @@ def validate_minimum_structure(
     n_slab: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
     validation: StructureValidationPolicy | None = None,
+    rewrite_point_group: bool = True,
 ) -> None:
     """Shared structural gate for every global-optimization minimum.
 
@@ -490,6 +510,7 @@ def validate_minimum_structure(
         n_slab=n_slab,
         adsorbate_definition=adsorbate_definition,
         validation=validation,
+        rewrite_point_group=rewrite_point_group,
     )
 
     if (

@@ -54,6 +54,21 @@ def oh_template() -> Atoms:
     return Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]], pbc=False)
 
 
+def water_c2v_atoms(*, vacuum: float | None = None) -> Atoms:
+    """Idealized C2v water geometry used by point-group tests."""
+    atoms = Atoms(
+        "OHH",
+        positions=[
+            [0.0, 0.0, 0.1173],
+            [0.0, 0.7572, -0.4692],
+            [0.0, -0.7572, -0.4692],
+        ],
+    )
+    if vacuum is not None:
+        atoms.center(vacuum=vacuum)
+    return atoms
+
+
 def build_pt111_slab(
     size=(2, 2, 2),
     vacuum: float | None = None,

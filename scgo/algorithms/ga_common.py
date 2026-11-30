@@ -68,6 +68,18 @@ from scgo.surface.deposition import (
     create_deposited_cluster_batch,
 )
 from scgo.surface.partition import resolve_slab_search_partition
+from scgo.symmetry.operators import (
+    DualSymmetricPairing,
+    SymmetricCoreMutation,
+    SymmetricCorePairing,
+    SymmetryFragmentMutation,
+    SymmetryFragmentPairing,
+    SymmetryOperatorMutation,
+    preserve_mutant_symmetry,
+    stamp_operator_symmetry,
+    stamp_pairing_symmetry,
+)
+from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
@@ -240,7 +252,7 @@ def ga_run_metadata_extras(
     adsorbate_definition: AdsorbateDefinition | None = None,
     fix_atoms_indices: list[int] | None = None,
     fix_bond_lengths_pairs: list[list[int]] | None = None,
-) -> dict[str, int | str]:
+) -> dict[str, int | str | list[str] | list[int] | list[list[int]]]:
     """Slab + optional core/adsorbate mobile partition for GA written structures.
 
     When ``fix_atoms_indices`` / ``fix_bond_lengths_pairs`` are provided (the
@@ -249,10 +261,10 @@ def ga_run_metadata_extras(
     relies on the metadata backstop rather than the native DB constraint
     round-trip.
     """
-    out = slab_ga_metadata_extras(surface_config, n_slab, system_type)
-    out.update(
-        adsorbate_partition_metadata(system_type, composition, adsorbate_definition)
-    )
+    out: dict[str, int | str | list[str] | list[int] | list[list[int]]] = {
+        **slab_ga_metadata_extras(surface_config, n_slab, system_type),
+        **adsorbate_partition_metadata(system_type, composition, adsorbate_definition),
+    }
     if fix_atoms_indices is not None:
         out["fix_atoms_indices_json"] = [int(i) for i in fix_atoms_indices]
     if fix_bond_lengths_pairs is not None:
@@ -354,9 +366,10 @@ def validate_structure_for_ga_storage(
     """Validate ``atoms`` in the GA database storage frame.
 
     Applies :func:`~scgo.utils.helpers.canonicalize_relaxed_for_storage` and then
-    :func:`~scgo.system_types.validate_minimum_structure`. Returns
-    ``None`` when the structure is eligible for GA evolution; otherwise the
-    validation error message.
+    :func:`~scgo.system_types.validate_minimum_structure` with
+    ``rewrite_point_group=False`` so stored energy stays consistent with
+    coordinates. Returns ``None`` when the structure is eligible for GA
+    evolution; otherwise the validation error message.
 
     ``n_slab`` is the full slab prefix used for canonicalization, symbol
     matching, and adsorbate tag partition. For slab-as-search-target systems
@@ -380,6 +393,7 @@ def validate_structure_for_ga_storage(
             n_slab=n_slab if surface_mode else None,
             adsorbate_definition=adsorbate_definition,
             validation=validation,
+            rewrite_point_group=False,
         )
     except (ValueError, SCGOValidationError) as exc:
         return str(exc)
@@ -479,7 +493,7 @@ def apply_mobile_core_ads_tags(
             f"apply_mobile_core_ads_tags: len(atoms)={n}, n_slab={n_slab}, "
             f"n_core={n_core}, n_ads={n_ads} (must sum to len)"
         )
-    tags = np.zeros(n, dtype=int)
+    tags: np.ndarray = np.zeros(n, dtype=int)
     offset = n_slab + n_core
     for frag_idx, frag_len in enumerate(ads_fragment_lengths):
         next_offset = offset + int(frag_len)
@@ -567,6 +581,8 @@ class ClusterStartGenerator(StartGenerator):
         cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
         max_hierarchical_attempts: int = 200,
         verbosity: int = 1,
+        target_point_group: str | None = None,
+        symmetry_tol: float = 1e-3,
     ) -> None:
         """Initialize ClusterStartGenerator.
 
@@ -642,6 +658,8 @@ class ClusterStartGenerator(StartGenerator):
         self.max_hierarchical_attempts: int = max_hierarchical_attempts
         self._hierarchical: bool = bool(adsorbate_definition is not None)
         self.verbosity: int = verbosity
+        self.target_point_group = target_point_group
+        self.symmetry_tol = float(symmetry_tol)
         self._batch_site_type_counts: dict[str, int] = {
             "vertex": 0,
             "edge": 0,
@@ -675,6 +693,8 @@ class ClusterStartGenerator(StartGenerator):
                     batch_site_counts=self._batch_site_type_counts,
                     n_jobs=self.n_jobs,
                     verbosity=verbosity,
+                    target_point_group=self.target_point_group,
+                    symmetry_tol=self.symmetry_tol,
                 )
             else:
                 self._candidate_batch = create_initial_cluster_batch(
@@ -686,6 +706,8 @@ class ClusterStartGenerator(StartGenerator):
                     mode=mode,
                     n_jobs=self.n_jobs,
                     verbosity=verbosity,
+                    target_point_group=self.target_point_group,
+                    symmetry_tol=self.symmetry_tol,
                 )
 
     def get_new_candidate(self) -> Atoms:
@@ -714,6 +736,8 @@ class ClusterStartGenerator(StartGenerator):
                     max_placement_attempts=self.max_hierarchical_attempts,
                     batch_site_counts=self._batch_site_type_counts,
                     verbosity=self.verbosity,
+                    target_point_group=self.target_point_group,
+                    symmetry_tol=self.symmetry_tol,
                 )
                 if atoms is None:
                     raise SCGORuntimeError(
@@ -730,6 +754,8 @@ class ClusterStartGenerator(StartGenerator):
                     previous_search_glob=self.previous_search_glob,
                     mode=self.mode,
                     verbosity=self.verbosity,
+                    target_point_group=self.target_point_group,
+                    symmetry_tol=self.symmetry_tol,
                 )
 
         if atoms is None:
@@ -759,6 +785,8 @@ class SurfaceClusterStartGenerator(StartGenerator):
         adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
         cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
         verbosity: int = 1,
+        target_point_group: str | None = None,
+        symmetry_tol: float = 1e-3,
     ) -> None:
         self.rng: Generator | None = (
             ensure_rng_or_create(rng) if rng is not None else None
@@ -777,6 +805,8 @@ class SurfaceClusterStartGenerator(StartGenerator):
         )
         self.cluster_adsorbate_config = cluster_adsorbate_config
         self.verbosity: int = verbosity
+        self.target_point_group = target_point_group
+        self.symmetry_tol = float(symmetry_tol)
         self._batch_site_type_counts: dict[str, int] = {
             "vertex": 0,
             "edge": 0,
@@ -805,6 +835,8 @@ class SurfaceClusterStartGenerator(StartGenerator):
                 cluster_adsorbate_config=cluster_adsorbate_config,
                 batch_site_counts=self._batch_site_type_counts,
                 verbosity=verbosity,
+                target_point_group=self.target_point_group,
+                symmetry_tol=self.symmetry_tol,
             )
 
     def get_new_candidate(self) -> Atoms:
@@ -828,6 +860,8 @@ class SurfaceClusterStartGenerator(StartGenerator):
                 cluster_adsorbate_config=self.cluster_adsorbate_config,
                 batch_site_counts=self._batch_site_type_counts,
                 verbosity=self.verbosity,
+                target_point_group=self.target_point_group,
+                symmetry_tol=self.symmetry_tol,
             )
             if atoms is None:
                 raise SCGORuntimeError(
@@ -913,7 +947,15 @@ def create_ga_pairing(
     exploratory_minfrac: float | None = None,
     surface_normal_axis: int = 2,
     blmin: dict | None = None,
-) -> CutAndSplicePairing | DualCutAndSplicePairing:
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
+    symmetry_rmsd_max: float = 0.05,
+) -> (
+    CutAndSplicePairing
+    | DualCutAndSplicePairing
+    | DualSymmetricPairing
+    | SymmetricCorePairing
+):
     """Create a cut-and-splice pairing operator for GA evolution.
 
     Accepts an optional RNG; if provided it will be used as a parent RNG
@@ -935,9 +977,33 @@ def create_ga_pairing(
             Default ``max(0.1, primary_minfrac - 0.15)``.
 
     Returns:
-        :class:`~scgo.ase_ga_patches.cutandsplicepairing.CutAndSplicePairing` or
-        :class:`~scgo.ase_ga_patches.cutandsplicepairing.DualCutAndSplicePairing`.
+        :class:`~scgo.ase_ga_patches.cutandsplicepairing.CutAndSplicePairing`,
+        :class:`~scgo.ase_ga_patches.cutandsplicepairing.DualCutAndSplicePairing`,
+        or a dual AU blend / fragment-exchange mixer for exact bare-gas searches
+        with a target point group.
     """
+    pg = normalize_point_group(target_point_group)
+    if pg is not None and enforce_exact_symmetry(system_type):
+        sym_kw = {
+            "system_type": system_type,
+            "target_point_group": pg,
+            "symmetry_tol": symmetry_tol,
+            "symmetry_rmsd_max": symmetry_rmsd_max,
+            "n_slab": 0,
+            "n_core": (
+                int(adsorbate_definition.n_core)
+                if adsorbate_definition is not None
+                else None
+            ),
+            "adsorbate_definition": adsorbate_definition,
+        }
+        return DualSymmetricPairing(
+            SymmetryFragmentPairing(**sym_kw, rng=get_child_rng_or_none(rng)),
+            SymmetricCorePairing(**sym_kw, rng=get_child_rng_or_none(rng)),
+            primary_probability=0.5,
+            rng=get_child_rng_or_none(rng),
+        )
+
     if not uses_surface(system_type) and slab_atoms is not None and len(slab_atoms) > 0:
         raise SCGOValidationError(
             f"Received non-empty slab_atoms with non-surface system_type={system_type!r}. "
@@ -972,6 +1038,7 @@ def create_ga_pairing(
         blmin = build_blmin_from_zs(all_atom_types, ratio=BLMIN_RATIO_DEFAULT)
 
     if uses_surface(system_type):
+        assert slab_atoms is not None
         slab = slab_atoms.copy()
     else:
         slab = Atoms(cell=atoms_template.get_cell(), pbc=atoms_template.get_pbc())
@@ -1036,20 +1103,39 @@ def create_ga_pairing(
     if exploratory_crossover_probability <= 0.0 or math.isclose(
         expl_minfrac, min_parent_fraction
     ):
-        return _cut_and_splice(min_parent_fraction, pairing_rng=child_rng_primary)
-
-    primary = _cut_and_splice(min_parent_fraction, pairing_rng=child_rng_primary)
-    exploratory = _cut_and_splice(
-        expl_minfrac,
-        pairing_rng=get_child_rng_or_none(rng),
-        prefer_unbalanced=True,
+        pairing: CutAndSplicePairing | DualCutAndSplicePairing = _cut_and_splice(
+            min_parent_fraction, pairing_rng=child_rng_primary
+        )
+    else:
+        primary = _cut_and_splice(min_parent_fraction, pairing_rng=child_rng_primary)
+        exploratory = _cut_and_splice(
+            expl_minfrac,
+            pairing_rng=get_child_rng_or_none(rng),
+            prefer_unbalanced=True,
+        )
+        pairing = DualCutAndSplicePairing(
+            primary,
+            exploratory,
+            exploratory_crossover_probability,
+            rng=get_child_rng_or_none(rng),
+        )
+    n_slab_sym = (
+        len(slab_atoms) if slab_atoms is not None and uses_surface(system_type) else 0
     )
-    return DualCutAndSplicePairing(
-        primary,
-        exploratory,
-        exploratory_crossover_probability,
-        rng=get_child_rng_or_none(rng),
+    n_core_sym = (
+        int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
     )
+    stamp_pairing_symmetry(
+        pairing,
+        system_type=system_type,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
+        n_slab=n_slab_sym,
+        n_core=n_core_sym,
+        adsorbate_definition=adsorbate_definition,
+    )
+    return pairing
 
 
 # How root weight-table keys fan out onto partitioned operator variants
@@ -1220,6 +1306,9 @@ def create_mutation_operators(
     | NormalizedConnectivityFactor
     | None = None,
     allow_adsorbate_surface_detachment: bool = False,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
+    symmetry_rmsd_max: float = 0.05,
 ) -> tuple[list, dict[str, int]]:
     """Create mutation operators once at start of GA.
 
@@ -1307,6 +1396,28 @@ def create_mutation_operators(
     avg_blmin = np.mean(list(blmin.values())) if blmin else 1.0
     estimated_cluster_radius = n_to_optimize ** (1.0 / 3.0) * avg_blmin
     default_max_displacement = 3.0 * estimated_cluster_radius
+
+    exact_pg = normalize_point_group(target_point_group)
+    n_core_sym = (
+        int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
+    )
+    n_slab_sym = int(n_slab) if n_slab is not None else 0
+    if exact_pg is not None and enforce_exact_symmetry(system_type):
+        # Full-atom rattles leave the group; molsymm cannot snap C1→target.
+        sym_kw = {
+            "system_type": system_type,
+            "target_point_group": exact_pg,
+            "symmetry_tol": symmetry_tol,
+            "symmetry_rmsd_max": symmetry_rmsd_max,
+            "n_slab": n_slab_sym,
+            "n_core": n_core_sym,
+            "adsorbate_definition": adsorbate_definition,
+        }
+        # Keep the "rattle" key so adaptive weight tables still resolve.
+        return [
+            SymmetricCoreMutation(**sym_kw, rng=get_child_rng_or_none(rng)),  # type: ignore[arg-type]
+            SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng)),  # type: ignore[arg-type]
+        ], {"rattle": 0, "symmetry_fragment": 1}
 
     rattle: RattleMutation = RattleMutation(
         blmin,
@@ -1543,11 +1654,41 @@ def create_mutation_operators(
         operators.append(detach)
         name_map["fragment_detach"] = len(operators) - 1
 
+    if system_type == "gas_cluster":
+        sym_kw = {
+            "system_type": system_type,
+            "target_point_group": None,
+            "symmetry_tol": symmetry_tol,
+            "symmetry_rmsd_max": symmetry_rmsd_max,
+            "n_slab": n_slab_sym,
+            "n_core": n_core_sym,
+            "adsorbate_definition": adsorbate_definition,
+        }
+        operators.append(
+            SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng))  # type: ignore[arg-type]
+        )
+        name_map["symmetry_fragment"] = len(operators) - 1
+        operators.append(
+            SymmetryOperatorMutation(**sym_kw, rng=get_child_rng_or_none(rng))  # type: ignore[arg-type]
+        )
+        name_map["symmetry_operator"] = len(operators) - 1
+
     resolved_cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
         CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
     )
     for op in operators:
         op.connectivity_factor = resolved_cf
+
+    stamp_operator_symmetry(
+        operators,
+        system_type=system_type,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
+        n_slab=n_slab_sym,
+        n_core=n_core_sym,
+        adsorbate_definition=adsorbate_definition,
+    )
 
     return operators, name_map
 
@@ -1569,8 +1710,12 @@ def apply_adaptive_operator_params(
     """Mutate rattle/permutation operator params from ``adaptive_config``."""
     if "rattle" in name_map:
         rattle_op = operators_list[name_map["rattle"]]
-        rattle_op.rattle_strength = adaptive_config["rattle_strength"]
-        rattle_op.rattle_prop = adaptive_config["rattle_prop"]
+        if isinstance(rattle_op, SymmetricCoreMutation):
+            rattle_op.move_strength = float(adaptive_config["rattle_strength"])
+            rattle_op.move_frac = float(adaptive_config["rattle_prop"])
+        else:
+            rattle_op.rattle_strength = adaptive_config["rattle_strength"]
+            rattle_op.rattle_prop = adaptive_config["rattle_prop"]
 
     if "anisotropic_rattle" in name_map:
         anisotropic_op = operators_list[name_map["anisotropic_rattle"]]
@@ -1732,6 +1877,8 @@ def draw_successful_mutation(
             continue
         tried_names.append(name)
         mutant = operator.mutate(atoms)
+        if mutant is not None:
+            mutant = preserve_mutant_symmetry(mutant, creator=operator)
         if mutant is not None and _moved_past_identity(atoms, mutant):
             return mutant, tried_names
     return None, tried_names
@@ -1756,6 +1903,8 @@ def apply_unary_exploration(
             else operator.mutate_twist(atoms)
         )
         tried_names.append(name)
+        if mutant is not None:
+            mutant = preserve_mutant_symmetry(mutant, creator=operator)
         if mutant is not None and _moved_past_identity(atoms, mutant):
             return mutant, tried_names
     return None, tried_names

@@ -1,0 +1,571 @@
+"""Symmetry-aware random initialization via Wyckoff plans / SubgroupAssembly."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from ase import Atoms
+
+from scgo.exceptions import SCGOValidationError
+from scgo.initialization.geometry_helpers import validate_cluster
+from scgo.initialization.initializers import create_initial_cluster
+from scgo.initialization.random_spherical import random_spherical
+from scgo.minima_search.core import _create_gas_cluster_adsorbate_initial_atoms
+from scgo.symmetry import assembly as assembly_mod
+from scgo.symmetry.analyze import analyze_cluster_symmetry
+from scgo.symmetry.assembly import (
+    build_symmetric_cluster,
+    check_composition_compatible_with_point_group,
+    choose_au_subgroup,
+)
+from scgo.symmetry.policy import contains_required_point_group
+from scgo.system_types.composition import AdsorbateDefinition
+from tests.helpers import water_c2v_atoms
+from tests.symmetry_fixtures import (
+    SYMMETRY_CLUSTER_CASES,
+    SYMMETRY_INIT_DIVERSITY_CASES,
+    SYMMETRY_INIT_MEAN_RMSD_MIN,
+    SYMMETRY_INIT_PAIR_FRACTION_MIN,
+    SYMMETRY_LARGE_CASES,
+    SYMMETRY_PACKING_CASES,
+    SYMMETRY_TEST_TOL,
+    SymmetryClusterCase,
+    build_case_cluster,
+    case_ids,
+    cell_side_for_composition,
+    composition_list,
+    pairwise_kabsch_rmsd,
+)
+
+pytestmark = pytest.mark.requires_molsymm
+
+
+def _validate_assembled(atoms, composition: list[str]) -> bool:
+    try:
+        validate_cluster(
+            atoms,
+            composition=composition,
+            sort_atoms=False,
+            raise_on_failure=True,
+            source="symmetry_matrix",
+        )
+    except SCGOValidationError:
+        return False
+    return True
+
+
+def test_incompatible_atom_count_fails_fast() -> None:
+    check_composition_compatible_with_point_group(3, "C2v")
+    with pytest.raises(SCGOValidationError):
+        check_composition_compatible_with_point_group(1, "Td")
+    with pytest.raises(SCGOValidationError):
+        check_composition_compatible_with_point_group(1, "C2")
+    check_composition_compatible_with_point_group(1, "Kh")
+    check_composition_compatible_with_point_group(1, "C1")
+
+
+def test_impossible_oh_multiplicity_fails_build(rng) -> None:
+    """5 Pt atoms cannot occupy Oh orbits; assembly must raise, not return C1."""
+    with pytest.raises(SCGOValidationError):
+        build_symmetric_cluster(
+            ["Pt"] * 5,
+            "Oh",
+            rng,
+            cell_side=12.0,
+            tol=SYMMETRY_TEST_TOL,
+            max_attempts=24,
+        )
+
+
+def test_subgroup_assembly_random_init(rng) -> None:
+    atoms = build_symmetric_cluster(
+        ["O", "H", "H"],
+        "C2v",
+        rng,
+        cell_side=12.0,
+        tol=1e-2,
+        max_attempts=40,
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=1e-2)
+    assert contains_required_point_group(
+        sym.point_group, "C2v", detected_subgroups=sym.subgroups
+    )
+
+
+def test_random_spherical_honors_target_point_group(rng) -> None:
+    atoms = random_spherical(
+        ["O", "H", "H"],
+        cell_side=12.0,
+        rng=rng,
+        target_point_group="C2v",
+        symmetry_tol=1e-2,
+        max_connectivity_retries=20,
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=1e-2)
+    assert contains_required_point_group(
+        sym.point_group, "C2v", detected_subgroups=sym.subgroups
+    )
+
+
+def test_random_spherical_metal_oh(rng) -> None:
+    composition = ["Pt"] * 6
+    atoms = random_spherical(
+        composition,
+        cell_side=cell_side_for_composition(composition),
+        rng=rng,
+        target_point_group="Oh",
+        symmetry_tol=SYMMETRY_TEST_TOL,
+        max_connectivity_retries=40,
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group, "Oh", detected_subgroups=sym.subgroups
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    SYMMETRY_CLUSTER_CASES,
+    ids=case_ids(SYMMETRY_CLUSTER_CASES),
+)
+def test_build_symmetric_cluster_matrix(case: SymmetryClusterCase, rng) -> None:
+    composition = composition_list(case)
+    atoms = build_symmetric_cluster(
+        composition,
+        case.point_group,
+        rng,
+        cell_side=cell_side_for_composition(composition),
+        tol=SYMMETRY_TEST_TOL,
+        max_attempts=60,
+        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group,
+        case.point_group,
+        detected_subgroups=sym.subgroups,
+    )
+    assert atoms.get_chemical_symbols() == composition
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "case",
+    SYMMETRY_LARGE_CASES,
+    ids=case_ids(SYMMETRY_LARGE_CASES),
+)
+def test_build_symmetric_cluster_large(case: SymmetryClusterCase, rng) -> None:
+    """~100-atom mono-metal Oh via Wyckoff plans (ASE scaffold fallback)."""
+    composition = composition_list(case)
+    atoms = build_case_cluster(case, rng, max_attempts=40)
+    assert len(atoms) == len(composition)
+    assert _validate_assembled(atoms, composition)
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group,
+        case.point_group,
+        detected_subgroups=sym.subgroups,
+    )
+
+
+@pytest.mark.slow
+def test_random_spherical_large_oh(rng) -> None:
+    composition = ["Pt"] * 85
+    atoms = random_spherical(
+        composition,
+        cell_side=cell_side_for_composition(composition),
+        rng=rng,
+        target_point_group="Oh",
+        symmetry_tol=SYMMETRY_TEST_TOL,
+        max_connectivity_retries=40,
+    )
+    assert len(atoms) == 85
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group, "Oh", detected_subgroups=sym.subgroups
+    )
+
+
+def test_choose_au_subgroup_prefers_parent() -> None:
+    subgroups = ["C1", "Cs", "C2v", "Oh", "O"]
+    assert choose_au_subgroup(subgroups, parent="Oh") == "Oh"
+    assert choose_au_subgroup(subgroups, parent="C2v") == "C2v"
+
+
+def test_td_ax4_seed_is_order_independent(rng) -> None:
+    """AX₄ Td ideal seed must work with the unique atom in any list slot."""
+    for composition in (
+        ["Pt", "Au", "Au", "Au", "Au"],
+        ["Au", "Au", "Au", "Au", "Pt"],
+        ["Au", "Pt", "Au", "Au", "Au"],
+    ):
+        atoms = build_symmetric_cluster(
+            composition,
+            "Td",
+            rng,
+            cell_side=cell_side_for_composition(composition),
+            tol=SYMMETRY_TEST_TOL,
+            max_attempts=60,
+        )
+        sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+        assert contains_required_point_group(
+            sym.point_group, "Td", detected_subgroups=sym.subgroups
+        )
+
+
+def _assembly_success_count(
+    cases: tuple[SymmetryClusterCase, ...],
+    *,
+    n_trials: int,
+    seed_base: int,
+    max_attempts: int,
+) -> None:
+    """Assert every case assembles with the target PG on all trials."""
+    for case in cases:
+        composition = composition_list(case)
+        ok = 0
+        for trial in range(n_trials):
+            trial_rng = np.random.default_rng(
+                seed_base + trial * 97 + sum(ord(c) for c in case.label)
+            )
+            try:
+                atoms = build_symmetric_cluster(
+                    composition,
+                    case.point_group,
+                    trial_rng,
+                    cell_side=cell_side_for_composition(composition),
+                    tol=SYMMETRY_TEST_TOL,
+                    max_attempts=max_attempts,
+                    validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+                )
+            except SCGOValidationError:
+                continue
+            sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+            if contains_required_point_group(
+                sym.point_group,
+                case.point_group,
+                detected_subgroups=sym.subgroups,
+            ):
+                ok += 1
+        assert ok == n_trials, (
+            f"{case.label}: assembled {ok}/{n_trials} valid {case.point_group} clusters"
+        )
+
+
+def test_build_matrix_success_rate() -> None:
+    """Each matrix case must assemble successfully across several seeds."""
+    _assembly_success_count(
+        SYMMETRY_CLUSTER_CASES, n_trials=5, seed_base=10_000, max_attempts=40
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    SYMMETRY_INIT_DIVERSITY_CASES,
+    ids=case_ids(SYMMETRY_INIT_DIVERSITY_CASES),
+)
+def test_symmetric_init_diverse_across_seeds(case: SymmetryClusterCase) -> None:
+    """PG-constrained assembly must explore distinct AU placements, not one pose."""
+    composition = composition_list(case)
+    clusters: list[Atoms] = []
+    n_trials = 6
+    for trial in range(n_trials):
+        trial_rng = np.random.default_rng(
+            30_000 + trial * 89 + sum(ord(c) for c in case.label)
+        )
+        atoms = build_symmetric_cluster(
+            composition,
+            case.point_group,
+            trial_rng,
+            cell_side=cell_side_for_composition(composition),
+            tol=SYMMETRY_TEST_TOL,
+            max_attempts=60,
+            validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+        )
+        sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+        assert contains_required_point_group(
+            sym.point_group,
+            case.point_group,
+            detected_subgroups=sym.subgroups,
+        ), (
+            f"{case.label} trial {trial}: {sym.point_group!r} missing {case.point_group!r}"
+        )
+        clusters.append(atoms)
+
+    rmsds = pairwise_kabsch_rmsd(clusters)
+    mean_rmsd = float(np.mean(rmsds))
+    max_rmsd = float(np.max(rmsds))
+    assert mean_rmsd >= SYMMETRY_INIT_MEAN_RMSD_MIN, (
+        f"{case.label}: mean pairwise Kabsch RMSD {mean_rmsd:.4f} Å "
+        f"< {SYMMETRY_INIT_MEAN_RMSD_MIN} (max={max_rmsd:.4f}); init collapsed"
+    )
+    frac = sum(1 for d in rmsds if d >= SYMMETRY_INIT_MEAN_RMSD_MIN) / len(rmsds)
+    assert frac >= SYMMETRY_INIT_PAIR_FRACTION_MIN, (
+        f"{case.label}: only {frac:.0%} of pairwise RMSDs cleared "
+        f"{SYMMETRY_INIT_MEAN_RMSD_MIN} Å (one outlier can hide collapse)"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    SYMMETRY_INIT_DIVERSITY_CASES,
+    ids=case_ids(SYMMETRY_INIT_DIVERSITY_CASES),
+)
+def test_create_initial_cluster_diverse_with_target(case: SymmetryClusterCase) -> None:
+    """Production ``create_initial_cluster`` must keep PG and vary across seeds."""
+    composition = composition_list(case)
+    clusters: list[Atoms] = []
+    for trial in range(5):
+        trial_rng = np.random.default_rng(
+            40_000 + trial * 101 + sum(ord(c) for c in case.label)
+        )
+        atoms = create_initial_cluster(
+            composition,
+            rng=trial_rng,
+            mode="random_spherical",
+            target_point_group=case.point_group,
+            symmetry_tol=SYMMETRY_TEST_TOL,
+            verbosity=0,
+        )
+        sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+        assert contains_required_point_group(
+            sym.point_group,
+            case.point_group,
+            detected_subgroups=sym.subgroups,
+        )
+        clusters.append(atoms)
+    rmsds = pairwise_kabsch_rmsd(clusters)
+    mean_rmsd = float(np.mean(rmsds))
+    assert mean_rmsd >= SYMMETRY_INIT_MEAN_RMSD_MIN, (
+        f"{case.label}: create_initial_cluster mean RMSD {mean_rmsd:.4f} Å "
+        f"< {SYMMETRY_INIT_MEAN_RMSD_MIN}"
+    )
+    frac = sum(1 for d in rmsds if d >= SYMMETRY_INIT_MEAN_RMSD_MIN) / len(rmsds)
+    assert frac >= SYMMETRY_INIT_PAIR_FRACTION_MIN, (
+        f"{case.label}: only {frac:.0%} of create_initial_cluster pairs cleared "
+        f"{SYMMETRY_INIT_MEAN_RMSD_MIN} Å"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    SYMMETRY_PACKING_CASES,
+    ids=case_ids(SYMMETRY_PACKING_CASES),
+)
+def test_packing_regression_builds(case: SymmetryClusterCase, rng) -> None:
+    """Challenging multi-shell / alloy sizes that previously failed connectivity."""
+    composition = composition_list(case)
+    atoms = build_case_cluster(case, rng, max_attempts=48)
+    assert atoms.get_chemical_symbols() == composition
+    assert _validate_assembled(atoms, composition)
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group,
+        case.point_group,
+        detected_subgroups=sym.subgroups,
+    )
+
+
+@pytest.mark.slow
+def test_packing_regression_success_rate() -> None:
+    """Production init path (incl. one reseat) must be reliable on packing cases.
+
+    Ternary Co/Fe assignments still have a large Wyckoff plan space; require a
+    majority rather than a perfect score there.
+    """
+    n_trials = 3
+    for case in SYMMETRY_PACKING_CASES:
+        composition = composition_list(case)
+        ok = 0
+        for trial in range(n_trials):
+            trial_rng = np.random.default_rng(
+                20_000 + trial * 131 + sum(ord(c) for c in case.label)
+            )
+            try:
+                atoms = create_initial_cluster(
+                    composition,
+                    rng=trial_rng,
+                    mode="random_spherical",
+                    target_point_group=case.point_group,
+                    symmetry_tol=SYMMETRY_TEST_TOL,
+                    verbosity=0,
+                )
+            except SCGOValidationError:
+                continue
+            sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+            if contains_required_point_group(
+                sym.point_group,
+                case.point_group,
+                detected_subgroups=sym.subgroups,
+            ):
+                ok += 1
+        min_ok = 2 if {"Co", "Fe"} <= set(case.composition) else n_trials
+        assert ok >= min_ok, (
+            f"{case.label}: init {ok}/{n_trials} valid {case.point_group} "
+            f"clusters (need ≥{min_ok})"
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    SYMMETRY_CLUSTER_CASES,
+    ids=case_ids(SYMMETRY_CLUSTER_CASES),
+)
+def test_wyckoff_init_without_scaffold(
+    case: SymmetryClusterCase, rng, monkeypatch
+) -> None:
+    """Matrix cases must succeed on the Wyckoff path alone (no scaffold fallback)."""
+
+    def _scaffold_disabled(*_args, **_kwargs):
+        raise SCGOValidationError("scaffold disabled for Wyckoff-path test")
+
+    monkeypatch.setattr(assembly_mod, "_scaffold_analysis", _scaffold_disabled)
+    composition = composition_list(case)
+    atoms = build_symmetric_cluster(
+        composition,
+        case.point_group,
+        rng,
+        cell_side=cell_side_for_composition(composition),
+        tol=SYMMETRY_TEST_TOL,
+        max_attempts=60,
+        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group,
+        case.point_group,
+        detected_subgroups=sym.subgroups,
+    )
+    assert atoms.get_chemical_symbols() == composition
+
+
+@pytest.mark.slow
+def test_wyckoff_init_large_oh_without_scaffold(rng, monkeypatch) -> None:
+    """Pt85 Oh must assemble via Wyckoff without ASE/scaffold fallback."""
+
+    def _scaffold_disabled(*_args, **_kwargs):
+        raise SCGOValidationError("scaffold disabled for Wyckoff-path test")
+
+    monkeypatch.setattr(assembly_mod, "_scaffold_analysis", _scaffold_disabled)
+    case = SYMMETRY_LARGE_CASES[0]
+    composition = composition_list(case)
+    atoms = build_symmetric_cluster(
+        composition,
+        case.point_group,
+        rng,
+        cell_side=cell_side_for_composition(composition),
+        tol=SYMMETRY_TEST_TOL,
+        max_attempts=80,
+        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+    )
+    assert len(atoms) == len(composition)
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group,
+        case.point_group,
+        detected_subgroups=sym.subgroups,
+    )
+
+
+def test_scaffold_fallback_when_wyckoff_plans_empty(rng, monkeypatch) -> None:
+    """Ideal-seed SubgroupAssembly path still works if Wyckoff returns no plans."""
+    monkeypatch.setattr(
+        assembly_mod.molsymm,
+        "wyckoff_plans",
+        lambda *_args, **_kwargs: [],
+    )
+    composition = ["Pt"] * 6
+    atoms = build_symmetric_cluster(
+        composition,
+        "Oh",
+        rng,
+        cell_side=cell_side_for_composition(composition),
+        tol=SYMMETRY_TEST_TOL,
+        max_attempts=40,
+        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group, "Oh", detected_subgroups=sym.subgroups
+    )
+
+
+def test_smart_mode_with_target_never_uses_asymmetric_template(rng) -> None:
+    """Even when the plan allocates a template slot, a target forces assembly."""
+    composition = ["Pt"] * 6
+    atoms = create_initial_cluster(
+        composition,
+        rng=rng,
+        mode="smart",
+        target_point_group="Oh",
+        symmetry_tol=SYMMETRY_TEST_TOL,
+        verbosity=0,
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group, "Oh", detected_subgroups=sym.subgroups
+    )
+
+
+def test_template_mode_with_target_still_assembles(rng) -> None:
+    composition = ["Pt"] * 6
+    atoms = create_initial_cluster(
+        composition,
+        rng=rng,
+        mode="template",
+        target_point_group="Oh",
+        symmetry_tol=SYMMETRY_TEST_TOL,
+        verbosity=0,
+    )
+    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+    assert contains_required_point_group(
+        sym.point_group, "Oh", detected_subgroups=sym.subgroups
+    )
+
+
+def test_gas_adsorbate_init_forwards_target_point_group(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def _fake_hierarchical(*_args, **kwargs):
+        captured["pg"] = kwargs.get("target_point_group")
+        captured["tol"] = kwargs.get("symmetry_tol")
+        return water_c2v_atoms()
+
+    monkeypatch.setattr(
+        "scgo.minima_search.core.build_hierarchical_core_fragment_cluster",
+        _fake_hierarchical,
+    )
+    ads = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O"],
+        adsorbate_fragment_lengths=[1],
+    )
+    out = _create_gas_cluster_adsorbate_initial_atoms(
+        rng=np.random.default_rng(0),
+        adsorbate_definition=ads,
+        adsorbate_fragment_template=Atoms("O"),
+        target_point_group="Oh",
+        symmetry_tol=1e-2,
+    )
+    assert captured["pg"] == "Oh"
+    assert captured["tol"] == 1e-2
+    assert len(out) == len(water_c2v_atoms())
+
+
+def test_mono_metal_ase_seed_scales_to_element_radius() -> None:
+    """Be13 Ih scaffold must use Be covalent spacing, not raw ASE Pt lattice."""
+    from ase.data import covalent_radii
+    from scipy.spatial.distance import pdist
+
+    from scgo.symmetry.assembly import _mono_metal_ase_seed_positions
+
+    be_z = 4
+    pos = _mono_metal_ase_seed_positions([be_z] * 13, "Ih")
+    assert pos is not None
+    nn = float(np.min(pdist(pos)))
+    be_r = float(covalent_radii[be_z])
+    pt_r = float(covalent_radii[78])
+    # Raw ASE Pt Ih nearest neighbor is ~2.77 Å; Be scale is be_r/pt_r of that.
+    expected = 2.772 * (be_r / pt_r)
+    assert nn == pytest.approx(expected, rel=0.05)
+    assert nn < 2.0  # clearly not the Pt lattice

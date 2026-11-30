@@ -59,6 +59,9 @@ def _place_fragments_on_core(
     anchor: int,
     bond_axis: tuple[int, int] | None,
     batch_site_counts: dict[str, int] | None,
+    *,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> tuple[Atoms, list[str]] | None:
     """Place every fragment onto a single core.
 
@@ -76,7 +79,11 @@ def _place_fragments_on_core(
         ca,
         anchor_index=anchor,
         bond_axis=bond_axis,
-        site_candidates=get_or_compute_surface_site_candidates(core),
+        site_candidates=get_or_compute_surface_site_candidates(
+            core,
+            dedupe_symmetry_orbits=target_point_group is not None,
+            symmetry_tol=symmetry_tol,
+        ),
         clash_atoms_for=lambda mobile: mobile,
         initial_mobile=core,
         combine_mobile=combine_core_adsorbate,
@@ -178,6 +185,8 @@ def build_hierarchical_core_fragment_cluster(
     allocation: tuple[str, int | None] | None = None,
     emit_diagnostics: bool = True,
     verbosity: int = 1,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> Atoms | None:
     """Build core cluster, place rigid fragment(s), return gas-phase structure.
 
@@ -226,10 +235,20 @@ def build_hierarchical_core_fragment_cluster(
             allocation=allocation,
             emit_diagnostics=emit_diagnostics,
             verbosity=verbosity,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
         )
         core = reorder_cluster_to_composition(core, core_list)
         placed = _place_fragments_on_core(
-            core, fragments, rng, ca, anchor, bond_axis, batch_site_counts
+            core,
+            fragments,
+            rng,
+            ca,
+            anchor,
+            bond_axis,
+            batch_site_counts,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
         )
         if placed is None:
             continue
@@ -261,6 +280,8 @@ def build_hierarchical_core_fragment_cluster_batch(
     n_jobs: int | None = None,
     plan: BatchInitPlan | None = None,
     verbosity: int = 1,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> list[Atoms]:
     """Build an entire batch of hierarchical (core + fragment) clusters.
 
@@ -338,6 +359,8 @@ def build_hierarchical_core_fragment_cluster_batch(
         plan=plan,
         emit_diagnostics=False,
         verbosity=verbosity,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
     )
 
     results: list[Atoms] = []
@@ -363,11 +386,21 @@ def build_hierarchical_core_fragment_cluster_batch(
                 allocation=plan.allocation_for(extra_cores),
                 emit_diagnostics=False,
                 verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
             )
             extra_cores += 1
         core = reorder_cluster_to_composition(core, core_list)
         placed = _place_fragments_on_core(
-            core, fragments, placement_rng, ca, anchor, bond_axis, batch_site_counts
+            core,
+            fragments,
+            placement_rng,
+            ca,
+            anchor,
+            bond_axis,
+            batch_site_counts,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
         )
         if placed is None:
             continue

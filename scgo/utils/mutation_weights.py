@@ -107,6 +107,9 @@ def _apply_stagnation_boost(
         boosted["in_plane_slide"] *= factor * 1.12
     if "in_plane_rotate" in boosted:
         boosted["in_plane_rotate"] *= factor * 1.12
+    for name, mult in (("symmetry_fragment", 1.08), ("symmetry_operator", 1.12)):
+        if name in boosted:
+            boosted[name] *= factor * mult
 
     return _renormalize_weights(boosted)
 
@@ -122,6 +125,8 @@ _EXPLORATORY_OPERATORS = frozenset(
         "fragment_detach",
         "in_plane_slide",
         "in_plane_rotate",
+        "symmetry_fragment",
+        "symmetry_operator",
     }
 )
 _LOCAL_OPERATORS = frozenset({"rattle", "breathing", "permutation"})
@@ -517,6 +522,10 @@ def _resolve_weight_profile(
         if profile.weights is not None
         else dict(_alloy_structural_base(core_composition))
     )
+    # Unconstrained bare-gas AU fragment / subgroup-operator moves.
+    if system_type == "gas_cluster":
+        raw.setdefault("symmetry_fragment", 0.08)
+        raw.setdefault("symmetry_operator", 0.06)
     if profile.carve_fragment_detach:
         raw = _with_fragment_detach(raw, enabled=allow_adsorbate_surface_detachment)
     weights = _renormalize_weights(raw)
@@ -608,6 +617,9 @@ def calculate_generation_adjustment(
     }
 
 
+_EXACT_GAS_OPERATOR_WEIGHTS = {"rattle": 0.6, "symmetry_fragment": 0.4}
+
+
 def get_adaptive_mutation_config(
     composition: list[str],
     current_generation: int = 0,
@@ -623,20 +635,31 @@ def get_adaptive_mutation_config(
     adsorbate_definition: AdsorbateDefinition | None = None,
     allow_adsorbate_surface_detachment: bool = False,
     freeze_adsorbate_internal_geometry: bool = False,
+    target_point_group: str | None = None,
 ) -> dict:
     """Get complete adaptive mutation configuration."""
+    from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
+
+    exact_gas = normalize_point_group(
+        target_point_group
+    ) is not None and enforce_exact_symmetry(system_type)
+    progress = current_generation / max(total_generations, 1)
+
     if not use_adaptive:
-        operator_weights, use_permutation = _static_weights_for_system_type(
-            system_type,
-            composition,
-            adsorbate_definition,
-            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-        )
-        operator_weights = _drop_overlap_relief_when_frozen(
-            operator_weights,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            adsorbate_definition=adsorbate_definition,
-        )
+        if exact_gas:
+            operator_weights, use_permutation = dict(_EXACT_GAS_OPERATOR_WEIGHTS), False
+        else:
+            operator_weights, use_permutation = _static_weights_for_system_type(
+                system_type,
+                composition,
+                adsorbate_definition,
+                allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+            )
+            operator_weights = _drop_overlap_relief_when_frozen(
+                operator_weights,
+                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+                adsorbate_definition=adsorbate_definition,
+            )
         return {
             "operator_weights": operator_weights,
             "use_permutation": use_permutation,
@@ -653,14 +676,16 @@ def get_adaptive_mutation_config(
 
     n_atoms = len(composition)
 
-    operator_weights, use_permutation = calculate_system_type_weights(
-        system_type,
-        composition,
-        adsorbate_definition=adsorbate_definition,
-        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-    )
-    progress = current_generation / max(total_generations, 1)
-    operator_weights = _apply_generation_mix(operator_weights, progress)
+    if exact_gas:
+        operator_weights, use_permutation = dict(_EXACT_GAS_OPERATOR_WEIGHTS), False
+    else:
+        operator_weights, use_permutation = calculate_system_type_weights(
+            system_type,
+            composition,
+            adsorbate_definition=adsorbate_definition,
+            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+        )
+        operator_weights = _apply_generation_mix(operator_weights, progress)
 
     size_params = calculate_size_adjustment(n_atoms)
     gen_adjustments = calculate_generation_adjustment(

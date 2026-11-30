@@ -1188,6 +1188,8 @@ def create_initial_cluster(
     emit_diagnostics: bool = True,
     reuse_exact_matches: bool = True,
     verbosity: int = 1,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> Atoms:
     """Create an initial cluster using several strategies.
 
@@ -1258,6 +1260,8 @@ def create_initial_cluster(
         emit_diagnostics=emit_diagnostics,
         reuse_exact_matches=reuse_exact_matches,
         verbosity=verbosity,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
     )
     return results[0]
 
@@ -1358,6 +1362,8 @@ def _generate_single_structure_internal(
     | None = None,
     valid_seed_combinations: list[tuple[str, ...]] | None = None,
     exact_candidates: dict[str, list[tuple[float, Atoms]]] | None = None,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> tuple[Atoms, str, str | None]:
     """Internal helper to generate a single structure using a specific strategy."""
     cell_side = compute_cell_side(composition, vacuum=vacuum)
@@ -1411,6 +1417,8 @@ def _generate_single_structure_internal(
             placement_radius_scaling=placement_radius_scaling,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
         )
 
     strategies = {
@@ -1420,7 +1428,8 @@ def _generate_single_structure_internal(
         "random_spherical": _run_random_spherical_strategy,
     }
 
-    if strategy == "random_spherical":
+    # Target PG forces symmetric assembly (template/seed/exact are not safe).
+    if target_point_group is not None or strategy == "random_spherical":
         atoms = _run_random_spherical_strategy()
         return atoms, "random_spherical", None
 
@@ -1449,6 +1458,8 @@ def _generate_structure_batch_item(
     | None = None,
     valid_seed_combinations: list[tuple[str, ...]] | None = None,
     exact_candidates: dict[str, list[tuple[float, Atoms]]] | None = None,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> tuple[int, Atoms, str, str | None]:
     """Helper for batch processing an individual structure assignment."""
     idx, strategy, template_index, structure_seed = assignment
@@ -1466,6 +1477,8 @@ def _generate_structure_batch_item(
         precomputed_candidates_by_formula=precomputed_candidates_by_formula,
         valid_seed_combinations=valid_seed_combinations,
         exact_candidates=exact_candidates,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
     )
     return idx, atoms, used_strategy, fallback_from
 
@@ -1647,6 +1660,8 @@ def create_initial_cluster_batch(
     emit_diagnostics: bool = True,
     reuse_exact_matches: bool = True,
     verbosity: int = 1,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> list[Atoms]:
     """Create multiple initial clusters with deterministic per-structure RNG.
 
@@ -1756,6 +1771,8 @@ def create_initial_cluster_batch(
             precomputed_candidates_by_formula=precomputed_candidates_by_formula,
             valid_seed_combinations=valid_seed_combinations,
             exact_candidates=exact_candidates,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
         )
 
     max_workers = resolve_n_jobs_for_tasks(n_jobs, n_structures)

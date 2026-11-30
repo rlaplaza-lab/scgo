@@ -11,6 +11,7 @@ relative distances are preserved).
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -20,10 +21,13 @@ from torch_sim.constraints import Constraint
 from torch_sim.transforms import minimum_image_displacement
 
 from scgo.exceptions import SCGOValidationError
+from scgo.system_types.composition import AdsorbateDefinition
 
 __all__ = [
     "TorchSimFixBondLengths",
+    "TorchSimPointGroupProjection",
     "build_torchsim_fixbondlengths_from_ase_batch",
+    "build_torchsim_point_group_from_ase_batch",
     "collect_ase_fixbondlengths",
 ]
 
@@ -176,7 +180,7 @@ class TorchSimFixBondLengths(Constraint):
         else:
             self.system_idx = _as_tensor(system_idx, dtype=torch.long, device=device)
 
-    def get_removed_dof(self, state: object) -> torch.Tensor:
+    def get_removed_dof(self, state: Any) -> torch.Tensor:
         """One degree of freedom removed per constrained bond, per system."""
         counts = torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
         if self.pairs.shape[0] == 0:
@@ -189,7 +193,7 @@ class TorchSimFixBondLengths(Constraint):
         )
         return counts
 
-    def _bond_deltas(self, positions: torch.Tensor, state: object) -> torch.Tensor:
+    def _bond_deltas(self, positions: torch.Tensor, state: Any) -> torch.Tensor:
         """MIC displacements from atom i to j for every constrained bond."""
         i = self.pairs[:, 0]
         j = self.pairs[:, 1]
@@ -206,7 +210,7 @@ class TorchSimFixBondLengths(Constraint):
         return deltas
 
     def _bond_directions(
-        self, positions: torch.Tensor, state: object
+        self, positions: torch.Tensor, state: Any
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(distance, valid, unit MIC direction)`` for every bond."""
         deltas = self._bond_deltas(positions, state)
@@ -217,7 +221,7 @@ class TorchSimFixBondLengths(Constraint):
             direction[valid] = deltas[valid] / dist[valid].unsqueeze(1)
         return dist, valid, direction
 
-    def adjust_positions(self, state: object, new_positions: torch.Tensor) -> None:
+    def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
         """Pull constrained bonds back to target lengths (Jacobi sweeps)."""
         if self.pairs.shape[0] == 0:
             return
@@ -239,7 +243,7 @@ class TorchSimFixBondLengths(Constraint):
             disp.index_add_(0, j, -correction)
             new_positions.add_(disp)
 
-    def adjust_forces(self, state: object, forces: torch.Tensor) -> None:
+    def adjust_forces(self, state: Any, forces: torch.Tensor) -> None:
         """Remove the bond-stretching component of the relative force."""
         if self.pairs.shape[0] == 0:
             return
@@ -343,6 +347,233 @@ class TorchSimFixBondLengths(Constraint):
             self.system_idx.to(device=device),
             device=device,
         )
+
+
+class TorchSimPointGroupProjection(Constraint):
+    """Project each system onto a molecular point group via libmolsymm.
+
+    Used for exact bare-gas searches. Proposed steps that leave the group are
+    rejected (previous positions restored). Forces are projected when analysis
+    still succeeds.
+    """
+
+    def __init__(
+        self,
+        atomic_numbers: Sequence[Sequence[int]],
+        point_group: str,
+        *,
+        tol: float = 1e-3,
+        system_offsets: Sequence[int] | None = None,
+        device: torch.device | None = None,
+    ) -> None:
+        from scgo.symmetry.policy import normalize_point_group
+
+        pg = normalize_point_group(point_group)
+        if pg is None:
+            raise SCGOValidationError(
+                "TorchSimPointGroupProjection requires a point group."
+            )
+        self.point_group = pg
+        self.tol = float(tol)
+        self.atomic_numbers = [list(zs) for zs in atomic_numbers]
+        if system_offsets is None:
+            offsets = [0]
+            for zs in self.atomic_numbers[:-1]:
+                offsets.append(offsets[-1] + len(zs))
+            self.system_offsets = offsets
+        else:
+            self.system_offsets = [int(o) for o in system_offsets]
+        self._device = device
+
+    def get_removed_dof(self, state: Any) -> torch.Tensor:
+        return torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
+
+    def _project_system(
+        self,
+        positions: torch.Tensor,
+        zs: Sequence[int],
+        forces: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        from scgo.symmetry.constraints import _project_core_positions_and_forces
+
+        pos_np = positions.detach().cpu().numpy().astype(np.float64, copy=False)
+        forces_np = None
+        if forces is not None:
+            forces_np = forces.detach().cpu().numpy().astype(np.float64, copy=False)
+        projected = _project_core_positions_and_forces(
+            list(zs), pos_np, self.point_group, tol=self.tol, forces=forces_np
+        )
+        if projected is None:
+            return None, None
+        xyz_t = torch.as_tensor(
+            projected[0], dtype=positions.dtype, device=positions.device
+        )
+        forces_t = None
+        if projected[1] is not None and forces is not None:
+            forces_t = torch.as_tensor(
+                projected[1], dtype=forces.dtype, device=forces.device
+            )
+        return xyz_t, forces_t
+
+    def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
+        for sys_id, zs in enumerate(self.atomic_numbers):
+            start = self.system_offsets[sys_id]
+            end = start + len(zs)
+            projected, _ = self._project_system(new_positions[start:end], zs)
+            if projected is None:
+                new_positions[start:end] = state.positions[start:end]
+            else:
+                new_positions[start:end] = projected
+
+    def adjust_forces(self, state: Any, forces: torch.Tensor) -> None:
+        for sys_id, zs in enumerate(self.atomic_numbers):
+            start = self.system_offsets[sys_id]
+            end = start + len(zs)
+            _xyz, projected_f = self._project_system(
+                state.positions[start:end], zs, forces=forces[start:end]
+            )
+            if projected_f is not None:
+                forces[start:end] = projected_f
+
+    def select_constraint(
+        self,
+        atom_mask: torch.Tensor,
+        system_mask: torch.Tensor,
+    ) -> Constraint | None:
+        """Keep projections for surviving systems; pack offsets into the filtered state.
+
+        TorchSim calls this when an in-flight batch drops converged systems. Returning
+        ``None`` for a partial mask would leave remaining systems unconstrained.
+        """
+        mask = atom_mask.detach().to(dtype=torch.bool).cpu()
+        sys_mask = system_mask.detach().to(dtype=torch.bool).cpu()
+        dropped_before = torch.cumsum(~mask, dim=0)
+        kept_zs: list[list[int]] = []
+        kept_offsets: list[int] = []
+        for sys_id, zs in enumerate(self.atomic_numbers):
+            if not bool(sys_mask[sys_id]):
+                continue
+            start = self.system_offsets[sys_id]
+            end = start + len(zs)
+            if not bool(mask[start:end].all()):
+                continue
+            new_start = int(start - int(dropped_before[start].item()))
+            kept_zs.append(list(zs))
+            kept_offsets.append(new_start)
+        if not kept_zs:
+            return None
+        return type(self)(
+            kept_zs,
+            self.point_group,
+            tol=self.tol,
+            system_offsets=kept_offsets,
+            device=self._device,
+        )
+
+    def select_sub_constraint(
+        self, atom_idx: torch.Tensor, sys_idx: int
+    ) -> Constraint | None:
+        if sys_idx < 0 or sys_idx >= len(self.atomic_numbers):
+            return None
+        zs = self.atomic_numbers[sys_idx]
+        if len(zs) == 0:
+            return None
+        idx = atom_idx.detach().cpu().long()
+        if idx.numel() == 0:
+            return None
+        sys_atom_start = int(idx.min().item())
+        core_global = self.system_offsets[sys_idx]
+        local_start = core_global - sys_atom_start
+        if local_start < 0 or local_start + len(zs) > int(idx.numel()):
+            return None
+        return type(self)(
+            [zs],
+            self.point_group,
+            tol=self.tol,
+            system_offsets=[local_start],
+            device=self._device,
+        )
+
+    def reindex(
+        self, atom_offset: int, system_offset: int
+    ) -> TorchSimPointGroupProjection:
+        return type(self)(
+            self.atomic_numbers,
+            self.point_group,
+            tol=self.tol,
+            system_offsets=[o + atom_offset for o in self.system_offsets],
+            device=self._device,
+        )
+
+    @classmethod
+    def merge(cls, constraints: list[Constraint]) -> TorchSimPointGroupProjection:
+        pg_constraints = [c for c in constraints if isinstance(c, cls)]
+        if not pg_constraints:
+            raise SCGOValidationError(
+                f"{cls.__name__}.merge requires at least one {cls.__name__}."
+            )
+        first = pg_constraints[0]
+        zs_all: list[list[int]] = []
+        offsets: list[int] = []
+        for c in pg_constraints:
+            zs_all.extend(c.atomic_numbers)
+            offsets.extend(c.system_offsets)
+        return cls(
+            zs_all,
+            first.point_group,
+            tol=first.tol,
+            system_offsets=offsets,
+            device=first._device,
+        )
+
+    def to(
+        self,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,  # noqa: ARG002
+    ) -> TorchSimPointGroupProjection:
+        return type(self)(
+            self.atomic_numbers,
+            self.point_group,
+            tol=self.tol,
+            system_offsets=self.system_offsets,
+            device=device,
+        )
+
+
+def build_torchsim_point_group_from_ase_batch(
+    atoms_list: Sequence[Atoms],
+    point_group: str | None,
+    *,
+    tol: float = 1e-3,
+    device: torch.device | None = None,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+) -> TorchSimPointGroupProjection | None:
+    """Build a batch point-group projection from ASE structures (core slice)."""
+    from scgo.symmetry.analyze import resolve_core_bounds
+    from scgo.symmetry.policy import normalize_point_group
+
+    pg = normalize_point_group(point_group)
+    if pg is None or not atoms_list:
+        return None
+    zs_all: list[list[int]] = []
+    offsets: list[int] = []
+    batch_offset = 0
+    for atoms in atoms_list:
+        start, end = resolve_core_bounds(
+            atoms,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+        )
+        core_zs = [int(z) for z in atoms.get_atomic_numbers()[start:end]]
+        zs_all.append(core_zs)
+        offsets.append(batch_offset + start)
+        batch_offset += len(atoms)
+    return TorchSimPointGroupProjection(
+        zs_all, pg, tol=tol, system_offsets=offsets, device=device
+    )
 
 
 def collect_ase_fixbondlengths(

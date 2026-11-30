@@ -523,6 +523,7 @@ def _apply_surface_ts_geometry_gate(
                     n_slab=n_slab,
                     adsorbate_definition=adsorbate_definition,
                     validation=validation,
+                    rewrite_point_group=False,
                 )
             except SCGOValidationError as exc:
                 result["status"] = "failed"

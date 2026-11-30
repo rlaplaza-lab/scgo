@@ -300,6 +300,9 @@ def _get_default_params_template() -> GLOptimizerParams:
         "allow_adsorbate_surface_detachment": False,
         "enforce_adsorbate_subgraph_integrity": True,
         "freeze_adsorbate_internal_geometry": False,
+        "target_point_group": None,
+        "symmetry_tol": 1e-3,
+        "symmetry_rmsd_max": 0.05,
         "fitness_strategy": "low_energy",  # Default: minimize energy
         "diversity_reference_db": None,  # For diversity strategy
         "diversity_max_references": 100,  # Performance limit

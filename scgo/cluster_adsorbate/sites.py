@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
 from ase import Atoms
+from ase.data import atomic_numbers as _symbol_to_z
 from scipy.spatial import Delaunay, QhullError, Voronoi, cKDTree
 
 from scgo.exceptions import SCGOValidationError
@@ -26,7 +28,7 @@ class SurfaceSiteCandidate:
 
 
 # Call-stack / placement-session cache: identical site-core geometries reuse Qhull.
-_SITE_CANDIDATE_CACHE: dict[int, dict[SiteType, list[SurfaceSiteCandidate]]] = {}
+_SITE_CANDIDATE_CACHE: dict[object, dict[SiteType, list[SurfaceSiteCandidate]]] = {}
 # Planar-layer (graphene/graphite) hollow-site cache, keyed by positions hash,
 # surface normal axis, in-plane cell and PBC so the periodic Voronoi branch is
 # reproducible and reused across the up-to-1000 placement attempts per structure.
@@ -81,12 +83,93 @@ def clear_surface_site_cache() -> None:
 
 def get_or_compute_surface_site_candidates(
     core: Atoms,
+    *,
+    dedupe_symmetry_orbits: bool = False,
+    symmetry_tol: float = 1e-3,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Return surface sites for ``core``, caching by positions hash."""
-    key = _site_core_positions_key(core)
-    return _cached_sites(
-        _SITE_CANDIDATE_CACHE, key, lambda: compute_surface_site_candidates(core)
+    """Return surface sites for ``core``, caching by positions hash.
+
+    When ``dedupe_symmetry_orbits`` is True, keep one candidate per core
+    point-group orbit. Off by default (no target point group).
+    """
+    key = (
+        _site_core_positions_key(core),
+        bool(dedupe_symmetry_orbits),
+        float(symmetry_tol),
     )
+
+    def _compute() -> dict[SiteType, list[SurfaceSiteCandidate]]:
+        raw = compute_surface_site_candidates(core)
+        if not dedupe_symmetry_orbits:
+            return raw
+        return dedupe_sites_by_point_group_orbits(raw, core, tol=symmetry_tol)
+
+    return _cached_sites(_SITE_CANDIDATE_CACHE, key, _compute)
+
+
+def _core_to_analysis_frame(
+    core: Atoms, *, tol: float
+) -> tuple[list[np.ndarray], Callable[[np.ndarray], np.ndarray]] | None:
+    """Return ``(operations, to_frame)`` for ``core``, or ``None`` if C1/failed."""
+    zs = [int(_symbol_to_z[s]) for s in core.get_chemical_symbols()]
+    pos = np.asarray(core.get_positions(), dtype=np.float64)
+    try:
+        import molsymm  # orbit dedupe only; sites is on the GO import path
+
+        analysis = molsymm.analyze(zs, pos, primary=float(tol))
+    except RuntimeError:
+        return None
+    if int(analysis.order) <= 1:
+        return None
+    frame = np.asarray(analysis.frame_xyz, dtype=np.float64)
+    com = np.mean(pos, axis=0)
+    centered = pos - com
+    if frame.shape != centered.shape:
+        return None
+    u, _s, vt = np.linalg.svd(centered.T @ frame)
+    rot = u @ vt
+    if np.linalg.det(rot) < 0:
+        u[:, -1] *= -1
+        rot = u @ vt
+    ops = [np.asarray(R, dtype=np.float64) for R in analysis.operations]
+    return ops, lambda x: (x - com) @ rot
+
+
+def dedupe_sites_by_point_group_orbits(
+    sites: dict[SiteType, list[SurfaceSiteCandidate]],
+    core: Atoms,
+    *,
+    tol: float = 1e-3,
+) -> dict[SiteType, list[SurfaceSiteCandidate]]:
+    """Keep one site per symmetry orbit under the core point group.
+
+    ``C1`` / failed analysis leaves the candidate lists unchanged.
+    """
+    if len(core) < 2:
+        return sites
+    mapped = _core_to_analysis_frame(core, tol=tol)
+    if mapped is None:
+        return sites
+    ops, to_frame = mapped
+    match_tol = float(tol) * 10.0
+
+    out = _empty_sites()
+    for site_type, candidates in sites.items():
+        kept: list[SurfaceSiteCandidate] = []
+        seen: list[np.ndarray] = []
+        for cand in candidates:
+            anchor_f = to_frame(np.asarray(cand.anchor, dtype=np.float64))
+            orbit = [op @ anchor_f for op in ops]
+            if any(
+                float(np.linalg.norm(img - prev)) <= match_tol
+                for prev in seen
+                for img in orbit
+            ):
+                continue
+            seen.append(anchor_f)
+            kept.append(cand)
+        out[site_type] = kept
+    return out
 
 
 def compute_surface_site_candidates(

@@ -912,6 +912,8 @@ class TorchSimBatchRelaxer:
     runner_kwargs: dict | None = None
     seed: int | None = None
     dispersion_xc: str | None = DISPERSION_UNSET
+    target_point_group: str | None = None
+    symmetry_tol: float = 1e-3
 
     def __post_init__(self) -> None:
         # Lazy import: only require TorchSim when actually instantiating the relaxer.
@@ -1108,15 +1110,22 @@ class TorchSimBatchRelaxer:
                 _prepare_atoms_for_metatomic_torchsim(atoms) for atoms in atoms_seq
             ]
 
-        # torch_sim.initialize_state ignores ASE constraints; map FixAtoms and
-        # FixBondLengths -> TorchSim (a SimState accepts a list of constraints).
+        # torch_sim.initialize_state ignores ASE constraints; map FixAtoms,
+        # FixBondLengths, and optional point-group projection -> TorchSim.
         from scgo.calculators.torchsim_constraints import (
             build_torchsim_fixbondlengths_from_ase_batch,
+            build_torchsim_point_group_from_ase_batch,
         )
 
         ts_fix = build_torchsim_fixatoms_from_ase_batch(atoms_seq, self.device)
         ts_bond = build_torchsim_fixbondlengths_from_ase_batch(atoms_seq, self.device)
-        batch_constraints = [c for c in (ts_fix, ts_bond) if c is not None]
+        ts_pg = build_torchsim_point_group_from_ase_batch(
+            atoms_seq,
+            self.target_point_group,
+            tol=float(self.symmetry_tol),
+            device=self.device,
+        )
+        batch_constraints = [c for c in (ts_fix, ts_bond, ts_pg) if c is not None]
         if batch_constraints:
             system_in = self._ts.initialize_state(
                 atoms_seq,

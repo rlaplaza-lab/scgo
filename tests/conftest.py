@@ -19,6 +19,14 @@ from tests.helpers import (
 )
 
 
+def _molsymm_importable() -> bool:
+    try:
+        import molsymm  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
 def pytest_runtest_setup(item):
     if item.get_closest_marker("requires_cuda"):
         import torch
@@ -27,6 +35,8 @@ def pytest_runtest_setup(item):
             pytest.skip("CUDA not available")
     if item.get_closest_marker("requires_multicore") and (os.cpu_count() or 1) < 2:
         pytest.skip("Requires >=2 CPUs")
+    if item.get_closest_marker("requires_molsymm") and not _molsymm_importable():
+        pytest.skip("libmolsymm (molsymm) is not importable")
 
 
 @pytest.fixture(scope="function")

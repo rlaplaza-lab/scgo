@@ -23,6 +23,11 @@ from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.symmetry.constraints import (
+    attach_point_group_constraint,
+    strip_point_group_constraints,
+)
+from scgo.symmetry.policy import enforce_exact_symmetry
 from scgo.system_types import (
     AdsorbateDefinition,
     ConnectivityFactorInput,
@@ -104,6 +109,9 @@ def simple_go(
     allow_cluster_fragmentation: bool = False,
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
+    symmetry_rmsd_max: float = 0.05,
     logfile: str | None = None,
     trajectory: str | None = None,
 ) -> list[tuple[float, Atoms]]:
@@ -188,14 +196,35 @@ def simple_go(
                 "Coincident atoms in starting geometry: applied a random "
                 "symmetry-breaking displacement before relaxation"
             )
-        energy = perform_local_relaxation(
-            a_optimized,
-            calculator,
-            optimizer,
-            fmax,
-            niter_local_relaxation,
-            **relaxation_kwargs,
-        )
+        exact_pg = target_point_group if enforce_exact_symmetry(system_type) else None
+        if exact_pg is not None:
+            try:
+                attach_point_group_constraint(
+                    a_optimized,
+                    point_group=exact_pg,
+                    tol=symmetry_tol,
+                    n_slab=0,
+                    adsorbate_definition=adsorbate_definition,
+                )
+            except SCGOValidationError as exc:
+                logger.warning(
+                    "simple_go rejecting structure: cannot attach point-group "
+                    "projection (%s)",
+                    exc,
+                )
+                return []
+        try:
+            energy = perform_local_relaxation(
+                a_optimized,
+                calculator,
+                optimizer,
+                fmax,
+                niter_local_relaxation,
+                **relaxation_kwargs,
+            )
+        finally:
+            if exact_pg is not None:
+                strip_point_group_constraints(a_optimized)
         log_debug_v(
             logger,
             "Simple optimization finished (energy: %.4f eV)",
@@ -229,12 +258,16 @@ def simple_go(
                 surface_config=surface_config,
                 n_slab=n_slab,
                 adsorbate_definition=adsorbate_definition,
+                rewrite_point_group=False,
                 validation=StructureValidationPolicy.from_search_flags(
                     connectivity_factor=connectivity_factor,
                     cluster_adsorbate_config=cluster_adsorbate_config,
                     allow_cluster_fragmentation=allow_cluster_fragmentation,
                     allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
                     enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+                    target_point_group=target_point_group,
+                    symmetry_tol=symmetry_tol,
+                    symmetry_rmsd_max=symmetry_rmsd_max,
                 ),
             )
         except SCGOValidationError as exc:

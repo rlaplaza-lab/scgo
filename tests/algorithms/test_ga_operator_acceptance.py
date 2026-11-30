@@ -65,6 +65,10 @@ _TEMPLATE_CORE_OPERATOR_NAMES = ("rattle", "rotational", "anisotropic_rattle")
 # Overlap relief on a parent that already satisfies blmin has nothing to repair.
 # Returning a jittered copy only spends a relaxation on a near-duplicate.
 _CLASH_FREE_DECLINE_OPERATOR_NAMES = frozenset({"overlap_relief"})
+# Unconstrained symmetry moves need a non-C1 detected group; C1 parents decline.
+_SYMMETRY_DECLINE_WITHOUT_GROUP_OPERATOR_NAMES = frozenset(
+    {"symmetry_fragment", "symmetry_operator"}
+)
 
 
 def _assert_mutation_expectation(op_name: str, ok: bool, *, n_slab: int) -> None:
@@ -73,6 +77,31 @@ def _assert_mutation_expectation(op_name: str, ok: bool, *, n_slab: int) -> None
         assert not ok, f"mutation {op_name!r} must decline a clash-free parent"
         return
     assert ok, f"mutation {op_name!r} failed after {MAX_MUTATION_ATTEMPTS} attempts"
+
+
+def _assert_mutation_expectation_for_parent(
+    op_name: str,
+    ok: bool,
+    *,
+    n_slab: int,
+    parent,
+) -> None:
+    """Like ``_assert_mutation_expectation``, with C1-aware symmetry declines."""
+    if op_name in _SYMMETRY_DECLINE_WITHOUT_GROUP_OPERATOR_NAMES:
+        from scgo.symmetry.analyze import analyze_cluster_symmetry
+        from scgo.symmetry.fragment_moves import _finite_group_label
+
+        try:
+            sym = analyze_cluster_symmetry(parent, n_slab=n_slab)
+            usable = _finite_group_label(sym) is not None
+        except Exception:
+            usable = False
+        if not usable:
+            assert not ok, (
+                f"mutation {op_name!r} must decline a C1/unusable-symmetry parent"
+            )
+            return
+    _assert_mutation_expectation(op_name, ok, n_slab=n_slab)
 
 
 def _plain_atoms(a: Atoms) -> Atoms:
@@ -358,7 +387,7 @@ def test_mutations_gas_pt55_random_spherical_all_factory_operators() -> None:
             # The only clash-free connected scales sit within about 1% of 1.
             # Breathing declines those so a near-identity move is not relaxed.
             continue
-        _assert_mutation_expectation(op_name, ok, n_slab=0)
+        _assert_mutation_expectation_for_parent(op_name, ok, n_slab=0, parent=parent)
 
 
 @pytest.mark.slow

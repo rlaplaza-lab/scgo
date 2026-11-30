@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from typing import Any
 
@@ -9,6 +10,12 @@ from ase import Atoms
 from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 
+from scgo.exceptions import SCGOValidationError
+from scgo.symmetry.constraints import (
+    attach_point_group_constraint,
+    strip_point_group_constraints,
+)
+from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.helpers import perform_local_relaxation
 
 
@@ -29,6 +36,10 @@ class AseBatchRelaxer:
             ``wrap()``/``center()`` (which would translate the fixed slab).
         n_slab: Number of leading slab atoms; required by the slab-aware
             canonicalize when ``surface_mode`` is True.
+        target_point_group: When set for exact-gas runs, attach a point-group
+            projection constraint before each local relaxation.
+        symmetry_tol: Geometry tolerance passed to the projection constraint.
+        adsorbate_definition: Optional adsorbate layout for core bounds.
     """
 
     def __init__(
@@ -40,6 +51,9 @@ class AseBatchRelaxer:
         max_steps: int = 250,
         surface_mode: bool = False,
         n_slab: int = 0,
+        target_point_group: str | None = None,
+        symmetry_tol: float = 1e-3,
+        adsorbate_definition: AdsorbateDefinition | None = None,
     ) -> None:
         self.calculator = calculator
         self.optimizer = optimizer
@@ -47,6 +61,9 @@ class AseBatchRelaxer:
         self.max_steps = max_steps
         self.surface_mode = bool(surface_mode)
         self.n_slab = int(n_slab)
+        self.target_point_group = target_point_group
+        self.symmetry_tol = float(symmetry_tol)
+        self.adsorbate_definition = adsorbate_definition
 
     def relax_batch(
         self,
@@ -59,6 +76,21 @@ class AseBatchRelaxer:
         for atoms in batch:
             relaxed = atoms.copy()
             relaxed.calc = self.calculator
+            if self.target_point_group is not None and not self.surface_mode:
+                # Keep batch length on attach failure; validation rejects later.
+                with contextlib.suppress(SCGOValidationError):
+                    attach_point_group_constraint(
+                        relaxed,
+                        point_group=self.target_point_group,
+                        tol=self.symmetry_tol,
+                        n_slab=self.n_slab,
+                        n_core=(
+                            int(self.adsorbate_definition.n_core)
+                            if self.adsorbate_definition is not None
+                            else None
+                        ),
+                        adsorbate_definition=self.adsorbate_definition,
+                    )
             energy = perform_local_relaxation(
                 relaxed,
                 self.calculator,
@@ -69,5 +101,7 @@ class AseBatchRelaxer:
                 surface_mode=self.surface_mode,
                 n_slab=self.n_slab,
             )
+            if self.target_point_group is not None:
+                strip_point_group_constraints(relaxed)
             results.append((float(energy), relaxed))
         return results

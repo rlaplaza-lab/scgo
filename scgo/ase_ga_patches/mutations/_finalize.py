@@ -11,6 +11,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _resolve_op_connectivity_factor,
 )
 from scgo.exceptions import SCGOValidationError
+from scgo.symmetry.operators import preserve_mutant_symmetry
 from scgo.utils.helpers import get_composition_counts
 
 __all__ = ["_finalize_mutant"]
@@ -50,6 +51,10 @@ def _finalize_mutant(creator, parent, mutant, description):
             f"{getattr(creator, 'descriptor', type(creator).__name__)} changed "
             f"stoichiometry: {dict(mutant_counts)} vs {dict(parent_counts)}."
         )
+    mutant = preserve_mutant_symmetry(mutant, creator=creator)
+    if mutant is None:
+        return None, description
+
     if np.allclose(
         mutant.get_positions(),
         parent.get_positions(),

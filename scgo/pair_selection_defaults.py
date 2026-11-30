@@ -86,7 +86,9 @@ def pair_selection_param_defaults(
 ) -> dict[str, Any]:
     """Return default pair-selection knobs for a system regime."""
     if adsorbate_aware:
-        score = dict(_ADSORBATE_SURFACE if surface_aware else _ADSORBATE_GAS)
+        score: dict[str, Any] = dict(
+            _ADSORBATE_SURFACE if surface_aware else _ADSORBATE_GAS
+        )
         score["pair_core_rms_max"] = (
             DEFAULT_PAIR_CORE_RMS_MAX_SURFACE
             if surface_aware

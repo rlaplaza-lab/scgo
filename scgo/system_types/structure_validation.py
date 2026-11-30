@@ -28,6 +28,9 @@ class StructureValidationPolicy:
     enforce_adsorbate_subgraph_integrity: bool = True
     binding_penetration_tolerance_a: float = 0.1
     n_slab_deposit: int | None = None
+    target_point_group: str | None = None
+    symmetry_tol: float = 1e-3
+    symmetry_rmsd_max: float = 0.05
 
     @classmethod
     def from_search_flags(
@@ -41,6 +44,9 @@ class StructureValidationPolicy:
         allow_adsorbate_surface_detachment: bool,
         enforce_adsorbate_subgraph_integrity: bool,
         n_slab_deposit: int | None = None,
+        target_point_group: str | None = None,
+        symmetry_tol: float = 1e-3,
+        symmetry_rmsd_max: float = 0.05,
     ) -> StructureValidationPolicy:
         """Build the policy shared by GA, basin hopping, and simple GO runners."""
         return cls(
@@ -50,4 +56,7 @@ class StructureValidationPolicy:
             allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
             enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
             n_slab_deposit=n_slab_deposit,
+            target_point_group=target_point_group,
+            symmetry_tol=float(symmetry_tol),
+            symmetry_rmsd_max=float(symmetry_rmsd_max),
         )

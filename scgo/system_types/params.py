@@ -84,6 +84,9 @@ class GLOptimizerParams(TypedDict, total=False):
     allow_adsorbate_surface_detachment: bool
     enforce_adsorbate_subgraph_integrity: bool
     freeze_adsorbate_internal_geometry: bool
+    target_point_group: NotRequired[str | None]
+    symmetry_tol: NotRequired[float]
+    symmetry_rmsd_max: NotRequired[float]
     n_jobs: NotRequired[int]
     validation_n_jobs: NotRequired[int | None]
     seed: NotRequired[int | None]

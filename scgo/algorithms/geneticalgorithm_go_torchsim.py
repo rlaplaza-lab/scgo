@@ -99,6 +99,13 @@ from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import get_tag, get_tags, set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.symmetry.constraints import PointGroupProjection
+from scgo.symmetry.operators import (
+    DualSymmetricPairing,
+    SymmetricCorePairing,
+    preserve_mutant_symmetry,
+)
+from scgo.symmetry.policy import enforce_exact_symmetry
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
@@ -252,7 +259,12 @@ def _reseed_pairing_rng(pairing: Any, rng: np.random.Generator) -> None:
         pairing.primary.rng = create_child_rng(rng)
         pairing.exploratory.rng = create_child_rng(rng)
         return
-    if isinstance(pairing, CutAndSplicePairing):
+    if isinstance(pairing, DualSymmetricPairing):
+        pairing.rng = create_child_rng(rng)
+        pairing.primary.rng = create_child_rng(rng)
+        pairing.secondary.rng = create_child_rng(rng)
+        return
+    if isinstance(pairing, (CutAndSplicePairing, SymmetricCorePairing)):
         pairing.rng = create_child_rng(rng)
 
 
@@ -269,6 +281,9 @@ def _load_offspring_worker_state(ctx: OffspringBuildContext) -> None:
         adsorbate_definition=ctx.adsorbate_definition,
         surface_normal_axis=ctx.surface_normal_axis,
         blmin=ctx.blmin,
+        target_point_group=ctx.validation.target_point_group,
+        symmetry_tol=ctx.validation.symmetry_tol,
+        symmetry_rmsd_max=ctx.validation.symmetry_rmsd_max,
     )
     _OFFSPRING_WORKER_STATE["operators_epoch"] = ctx.operators_epoch
     _OFFSPRING_WORKER_STATE["pairing"] = pairing
@@ -440,6 +455,8 @@ def _build_offspring_worker(
         child, desc = local_pairing.get_new_individual([a1_full, a2_full])
         crossover_s = perf_counter() - crossover_t0
         pairing_attempt_count = _pairing_last_attempt_count(local_pairing)
+        if child is not None:
+            child = preserve_mutant_symmetry(child, creator=local_pairing)
         if child is None:
             return _outcome(
                 None, None, "pairing_failed", applied=False, requested=False
@@ -584,6 +601,15 @@ def _write_relaxed_candidate(
     original.set_pbc(relaxed.get_pbc())
     original.set_positions(relaxed.get_positions())
 
+    if "forces" in relaxed.arrays:
+        original.arrays["forces"] = relaxed.arrays["forces"].copy()
+
+    # Energy tags before validate so PG tags are not overwritten by stale ones.
+    set_tags(
+        original,
+        **(get_tags(relaxed) or {"potential_energy": energy, "raw_score": -energy}),
+    )
+
     if ctx.composition is not None:
         maybe_apply_mobile_core_ads_tags(
             original,
@@ -605,14 +631,6 @@ def _write_relaxed_candidate(
         surface_config=ctx.surface_config,
         adsorbate_definition=ctx.adsorbate_definition,
         validation=replace(ctx.validation, n_slab_deposit=deposit),
-    )
-
-    if "forces" in relaxed.arrays:
-        original.arrays["forces"] = relaxed.arrays["forces"].copy()
-
-    set_tags(
-        original,
-        **(get_tags(relaxed) or {"potential_energy": energy, "raw_score": -energy}),
     )
     set_tags(
         original,
@@ -667,7 +685,14 @@ def _write_relaxed_candidate(
         set_tags(original, run_id=run_id, **extra)
 
     if relaxed.constraints:
-        original.set_constraint(copy.deepcopy(relaxed.constraints))
+        # ASE DB cannot round-trip PointGroupProjection; relaxers re-attach it.
+        kept = [
+            c for c in relaxed.constraints if not isinstance(c, PointGroupProjection)
+        ]
+        if kept:
+            original.set_constraint(copy.deepcopy(kept))
+        else:
+            original.set_constraint([])
 
     fitness = calculate_fitness(
         energy=energy,
@@ -1475,6 +1500,9 @@ def ga_go(
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
     freeze_adsorbate_internal_geometry: bool = False,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
+    symmetry_rmsd_max: float = 0.05,
     ga_adaptive_retry_enabled: bool = True,
     ga_retry_floor_multiplier: int = 4,
     ga_retry_ceiling_multiplier: int = 15,
@@ -1555,6 +1583,9 @@ def ga_go(
         allow_cluster_fragmentation=allow_cluster_fragmentation,
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
         enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
     )
     # Bare ``surface`` uses an empty cluster composition; search-mobile symbols
     # come from the top slab layers via ``resolve_search_mobile_composition``.
@@ -1687,6 +1718,8 @@ def ga_go(
 
     expected_max_atoms = (n_to_optimize + n_fixed) * population_size
 
+    exact_pg = target_point_group if enforce_exact_symmetry(system_type) else None
+
     if relaxer is None:
         if is_ml_calculator(calculator):
             relaxer = build_torchsim_relaxer(
@@ -1704,11 +1737,22 @@ def ga_go(
                 max_steps=niter_local_relaxation,
                 surface_mode=surface_mode,
                 n_slab=n_fixed,
+                target_point_group=exact_pg,
+                symmetry_tol=symmetry_tol,
+                adsorbate_definition=adsorbate_definition,
             )
     elif (
         isinstance(niter_local_relaxation, int) and niter_local_relaxation > 0
     ) or relaxer.max_steps is None:
         relaxer.max_steps = niter_local_relaxation
+
+    if exact_pg is not None:
+        relaxer.target_point_group = exact_pg
+        relaxer.symmetry_tol = symmetry_tol
+        if isinstance(relaxer, AseBatchRelaxer):
+            relaxer.n_slab = n_fixed
+            relaxer.adsorbate_definition = adsorbate_definition
+            relaxer.surface_mode = surface_mode
 
     if isinstance(relaxer, TorchSimBatchRelaxer):
         atoms_template.calc = None
@@ -1736,6 +1780,7 @@ def ga_go(
         adsorbate_definition=adsorbate_definition,
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        target_point_group=target_point_group,
     )
 
     idx_top = (
@@ -1762,6 +1807,9 @@ def ga_go(
         cluster_adsorbate_config=cluster_adsorbate_config,
         connectivity_factor=connectivity_factor,
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
     )
 
     if not use_adaptive_mutations:
@@ -1848,6 +1896,8 @@ def ga_go(
                 adsorbate_fragment_template=adsorbate_fragment_template,
                 cluster_adsorbate_config=cluster_adsorbate_config,
                 verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
             )
     else:
         start_generator = ClusterStartGenerator(
@@ -1864,6 +1914,8 @@ def ga_go(
             adsorbate_fragment_template=adsorbate_fragment_template,
             cluster_adsorbate_config=cluster_adsorbate_config,
             verbosity=verbosity,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
         )
     profile_timings["initial_population_batch_build_s"] = (
         perf_counter() - t0_batch_build
@@ -2184,6 +2236,7 @@ def ga_go(
                     adsorbate_definition=adsorbate_definition,
                     allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
                     freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+                    target_point_group=target_point_group,
                 )
                 _ = update_mutation_weights(
                     operators_list=operators_list,

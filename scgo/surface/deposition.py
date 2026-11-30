@@ -493,6 +493,8 @@ def create_deposited_cluster(
     allocation: tuple[str, int | None] | None = None,
     emit_diagnostics: bool = True,
     verbosity: int = 1,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> Atoms | None:
     """One adsorbate+slab structure, or None if placement fails.
 
@@ -551,6 +553,8 @@ def create_deposited_cluster(
                 allocation=allocation,
                 emit_diagnostics=emit_diagnostics,
                 verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
             )
         else:
             if adsorbate_fragment_template is None:
@@ -621,6 +625,8 @@ def create_deposited_cluster(
                     allocation=allocation,
                     emit_diagnostics=emit_diagnostics,
                     verbosity=verbosity,
+                    target_point_group=target_point_group,
+                    symmetry_tol=symmetry_tol,
                 )
             if cluster_seed is None:
                 continue
@@ -742,6 +748,8 @@ def create_deposited_cluster_batch(
     cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     batch_site_counts: dict[str, int] | None = None,
     verbosity: int = 1,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> list[Atoms]:
     """Generate multiple deposited structures (sequential or threaded).
 
@@ -811,6 +819,8 @@ def create_deposited_cluster_batch(
                 allocation=allocation,
                 emit_diagnostics=False,
                 verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
             )
             if struct is not None:
                 record_site_type(
@@ -855,6 +865,8 @@ def create_deposited_cluster_batch(
                 allocation=allocation,
                 emit_diagnostics=False,
                 verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
             )
             if structure is not None:
                 record_site_type(

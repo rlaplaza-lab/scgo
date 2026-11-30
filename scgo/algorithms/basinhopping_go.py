@@ -42,6 +42,18 @@ from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import resolve_slab_search_partition
+from scgo.symmetry.constraints import (
+    attach_point_group_constraint,
+    strip_point_group_constraints,
+)
+from scgo.symmetry.operators import (
+    bh_uses_representative_moves,
+    preserve_mutant_symmetry,
+)
+from scgo.symmetry.policy import enforce_exact_symmetry
+from scgo.symmetry.representatives import (
+    displace_core_representatives_along_free_axes,
+)
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
@@ -144,13 +156,18 @@ def _move_atoms(
         if adsorbate_movable_indices is not None
         else set()
     )
-    use_split = (
+    if (
         adsorbate_dr is not None
         and adsorbate_move_fraction is not None
         and bool(ads_set)
-    )
-    ads_dr_eff = float(adsorbate_dr) if use_split else 0.0
-    ads_frac_eff = float(adsorbate_move_fraction) if use_split else 0.0
+    ):
+        use_split = True
+        ads_dr_eff = float(adsorbate_dr)
+        ads_frac_eff = float(adsorbate_move_fraction)
+    else:
+        use_split = False
+        ads_dr_eff = 0.0
+        ads_frac_eff = 0.0
     core_indices = [i for i in movable_indices if int(i) not in ads_set]
     ads_indices = [i for i in movable_indices if int(i) in ads_set]
 
@@ -289,6 +306,9 @@ def bh_go(
     enforce_adsorbate_subgraph_integrity: bool = True,
     freeze_adsorbate_internal_geometry: bool = False,
     adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
+    symmetry_rmsd_max: float = 0.05,
     db_enable_expression_indexes: bool = False,
     *,
     rng: np.random.Generator,
@@ -376,7 +396,9 @@ def bh_go(
         system_type,
     )
 
-    def _run_metadata_extras() -> dict[str, int | str]:
+    def _run_metadata_extras() -> dict[
+        str, int | str | list[str] | list[int] | list[list[int]]
+    ]:
         return ga_run_metadata_extras(
             surface_config,
             n_slab,
@@ -418,7 +440,36 @@ def bh_go(
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
         enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
         n_slab_deposit=n_slab_deposit,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
     )
+    n_core_sym = (
+        int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
+    )
+    n_slab_sym = 0 if not surface_mode else n_slab
+    exact_pg = target_point_group if enforce_exact_symmetry(system_type) else None
+
+    def _attach_exact_pg(structure: Atoms) -> bool:
+        if exact_pg is None:
+            return True
+        try:
+            attach_point_group_constraint(
+                structure,
+                point_group=exact_pg,
+                tol=symmetry_tol,
+                n_slab=n_slab_sym,
+                n_core=n_core_sym,
+                adsorbate_definition=adsorbate_definition,
+            )
+        except SCGOValidationError:
+            return False
+        return True
+
+    def _strip_exact_pg(structure: Atoms) -> None:
+        if exact_pg is not None:
+            strip_point_group_constraints(structure)
+
     n_frozen_prefix = int(movable_indices[0]) if movable_indices else 0
     all_atom_types = sorted({int(z) for z in atoms.get_atomic_numbers()})
     blmin = build_blmin_from_zs(all_atom_types, ratio=BLMIN_RATIO_DEFAULT)
@@ -497,7 +548,7 @@ def bh_go(
 
     try:
         profile_t0 = perf_counter()
-        profile_timings: dict[str, float] = {}
+        profile_timings: dict[str, Any] = {}
         profile_counters: dict[str, int] = {
             "niter": int(niter),
             "accepted": 0,
@@ -553,17 +604,27 @@ def bh_go(
             adsorbate_definition=adsorbate_definition,
             adsorbate_fragment_templates=adsorbate_fragment_template,
         )
+        if not _attach_exact_pg(a_current):
+            logger.warning(
+                "bh_go rejecting run: cannot attach point-group projection to "
+                "the initial seed."
+            )
+            _finish_bh_timing()
+            return []
         t_rel0 = perf_counter()
-        e_current = perform_local_relaxation(
-            a_current,
-            calculator,
-            optimizer,
-            fmax,
-            niter_local_relaxation,
-            center_after_relax=not surface_mode,
-            surface_mode=surface_mode,
-            n_slab=n_slab,
-        )
+        try:
+            e_current = perform_local_relaxation(
+                a_current,
+                calculator,
+                optimizer,
+                fmax,
+                niter_local_relaxation,
+                center_after_relax=not surface_mode,
+                surface_mode=surface_mode,
+                n_slab=n_slab,
+            )
+        finally:
+            _strip_exact_pg(a_current)
         profile_timings["initial_local_relaxation_s"] = perf_counter() - t_rel0
         initial_seed_eligible = True
         try:
@@ -574,6 +635,7 @@ def bh_go(
                 n_slab=n_slab if surface_mode else None,
                 adsorbate_definition=adsorbate_definition,
                 validation=validation,
+                rewrite_point_group=False,
             )
         except SCGOValidationError as exc:
             # Keep as walk start; exclude from returned minima via ga_eligible.
@@ -625,7 +687,9 @@ def bh_go(
             disable=not should_show_progress(verbosity),
         )
 
-        def _structure_error(trial: Atoms) -> SCGOValidationError | None:
+        def _structure_error(
+            trial: Atoms, *, rewrite_point_group: bool
+        ) -> SCGOValidationError | None:
             try:
                 validate_minimum_structure(
                     trial,
@@ -634,14 +698,27 @@ def bh_go(
                     n_slab=n_slab if surface_mode else None,
                     adsorbate_definition=adsorbate_definition,
                     validation=validation,
+                    rewrite_point_group=rewrite_point_group,
                 )
             except SCGOValidationError as exc:
                 return exc
             return None
 
-        for iteration in iteration_iterator:
-            a_trial, desc = _move_atoms(
-                a_current,
+        def _preserve_trial(trial: Atoms) -> Atoms | None:
+            return preserve_mutant_symmetry(
+                trial,
+                system_type=system_type,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+                symmetry_rmsd_max=symmetry_rmsd_max,
+                n_slab=n_slab_sym,
+                n_core=n_core_sym,
+                adsorbate_definition=adsorbate_definition,
+            )
+
+        def _standard_move(current: Atoms) -> tuple[Atoms, str]:
+            return _move_atoms(
+                current,
                 move_dr,
                 move_frac,
                 move_strategy=move_strategy,
@@ -653,6 +730,39 @@ def bh_go(
                 adsorbate_dr=ads_dr,
                 adsorbate_move_fraction=ads_frac,
             )
+
+        def _symmetry_move(current: Atoms) -> tuple[Atoms, str] | None:
+            moved = displace_core_representatives_along_free_axes(
+                current,
+                rng,
+                strength=move_dr,
+                move_frac=move_frac,
+                n_slab=n_slab_sym,
+                n_core=n_core_sym,
+                adsorbate_definition=adsorbate_definition,
+                tol=symmetry_tol,
+                point_group=target_point_group,
+            )
+            if moved is None:
+                return None
+            preserved = _preserve_trial(moved)
+            if preserved is None:
+                return None
+            return preserved, "Moved_atoms: symmetry_representatives"
+
+        for iteration in iteration_iterator:
+            if bh_uses_representative_moves(
+                system_type=system_type,
+                target_point_group=target_point_group,
+                atoms=a_current,
+            ):
+                moved = _symmetry_move(a_current)
+                if moved is None:
+                    continue
+                a_trial, desc = moved
+            else:
+                a_trial, desc = _standard_move(a_current)
+                a_trial = _preserve_trial(a_trial)
             a_trial = prepare_atoms_for_local_relax(
                 a_trial,
                 surface_mode=surface_mode,
@@ -679,7 +789,7 @@ def bh_go(
                     verbosity=verbosity,
                 )
                 continue
-            invalid = _structure_error(a_trial)
+            invalid = _structure_error(a_trial, rewrite_point_group=True)
             if invalid is not None:
                 profile_counters["rejected_invalid"] += 1
                 log_debug_v(
@@ -702,20 +812,34 @@ def bh_go(
             dt_ins = perf_counter() - t_ins0
             accumulate_timing(profile_timings, "offspring_unrelaxed_insert_s", dt_ins)
 
+            if not _attach_exact_pg(a_trial):
+                profile_counters["rejected_invalid"] += 1
+                log_debug_v(
+                    logger,
+                    "Iteration %d: rejecting trial (cannot attach point-group "
+                    "projection)",
+                    iteration,
+                    verbosity=verbosity,
+                )
+                continue
+
             t_rel0 = perf_counter()
-            e_trial = perform_local_relaxation(
-                a_trial,
-                calculator,
-                optimizer,
-                fmax,
-                niter_local_relaxation,
-                center_after_relax=not surface_mode,
-                surface_mode=surface_mode,
-                n_slab=n_slab,
-            )
+            try:
+                e_trial = perform_local_relaxation(
+                    a_trial,
+                    calculator,
+                    optimizer,
+                    fmax,
+                    niter_local_relaxation,
+                    center_after_relax=not surface_mode,
+                    surface_mode=surface_mode,
+                    n_slab=n_slab,
+                )
+            finally:
+                _strip_exact_pg(a_trial)
             dt_rel = perf_counter() - t_rel0
             accumulate_timing(profile_timings, "offspring_local_relaxation_s", dt_rel)
-            invalid = _structure_error(a_trial)
+            invalid = _structure_error(a_trial, rewrite_point_group=False)
             if invalid is not None:
                 # A single invalid trial must not abort the whole run: count it as
                 # rejected and continue with the next move.

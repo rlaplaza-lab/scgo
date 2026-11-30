@@ -79,6 +79,18 @@ For ``*_adsorbate`` GO runs, the placement and validation knobs live in
   (strict template mode). Default ``False`` still preserves intra-fragment bonds
   via tag-rigid GA operators.
 
+Point-group symmetry
+--------------------
+
+Top-level ``go_params`` keys ``target_point_group``, ``symmetry_tol``, and
+``symmetry_rmsd_max`` constrain the nanoparticle **core** via libmolsymm (see
+:doc:`/parameters`). Analysis runs on the core slice for
+``gas_cluster``, ``surface_cluster``, ``gas_cluster_adsorbate``, and
+``surface_cluster_adsorbate``. Bare ``gas_cluster`` with a target builds, moves,
+and relaxes inside the asymmetric unit (simple / basin hopping / GA). Soft
+cluster modes may break symmetry and record ``point_group_broken``. Bare
+``surface`` and ``surface_adsorbate`` ignore these keys.
+
 Defaults you rarely change
 --------------------------
 

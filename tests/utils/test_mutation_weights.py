@@ -274,10 +274,13 @@ def test_gas_alloy_table_lists_only_gas_registered_operators() -> None:
         "rotational": 0.07,
         "anisotropic_rattle": 0.10,
         "breathing": 0.04,
+        "symmetry_fragment": 0.08,
+        "symmetry_operator": 0.06,
     }
     total = sum(expected.values())
     for name, raw in expected.items():
         assert weights[name] == pytest.approx(raw / total)
+    assert set(weights) == set(expected)
 
 
 def test_early_generations_favor_global_operators() -> None:
@@ -291,6 +294,14 @@ def test_early_generations_favor_global_operators() -> None:
         early["operator_weights"]["flattening"] > late["operator_weights"]["flattening"]
     )
     assert early["operator_weights"]["rattle"] < late["operator_weights"]["rattle"]
+    assert (
+        early["operator_weights"]["symmetry_fragment"]
+        > late["operator_weights"]["symmetry_fragment"]
+    )
+    assert (
+        early["operator_weights"]["symmetry_operator"]
+        > late["operator_weights"]["symmetry_operator"]
+    )
     assert (
         early["exploratory_crossover_probability"]
         > late["exploratory_crossover_probability"]

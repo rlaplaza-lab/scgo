@@ -684,6 +684,9 @@ def prepare_algorithm_kwargs(
         "allow_adsorbate_surface_detachment",
         "enforce_adsorbate_subgraph_integrity",
         "freeze_adsorbate_internal_geometry",
+        "target_point_group",
+        "symmetry_tol",
+        "symmetry_rmsd_max",
     ):
         v = params.get(key)
         if v is not None:
@@ -710,6 +713,9 @@ def prepare_algorithm_kwargs(
             "allow_cluster_fragmentation",
             "allow_adsorbate_surface_detachment",
             "enforce_adsorbate_subgraph_integrity",
+            "target_point_group",
+            "symmetry_tol",
+            "symmetry_rmsd_max",
             "logfile",
             "trajectory",
             "clean",

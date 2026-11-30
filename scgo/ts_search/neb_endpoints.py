@@ -72,6 +72,7 @@ def prepare_neb_endpoints(
             n_slab=n_slab_validate,
             adsorbate_definition=neb_cfg.adsorbate_definition,
             validation=validation,
+            rewrite_point_group=False,
         )
     return react, prod
 

@@ -77,9 +77,18 @@ def test_ga_go_offspring_fraction_creates_expected_offspring(
             def get_new_individual(self, parents):
                 i = counter["i"]
                 counter["i"] += 1
+                # Distinct clash-free triangles so offspring count is not gated
+                # on mutation rescue of coincident fake geometries.
+                shift = float(i) * 0.35
+                base = [
+                    [shift, 0.0, 0.0],
+                    [shift + 2.5, 0.0, 0.0],
+                    [shift + 1.25, 2.2, 0.0],
+                ]
+                positions = [base[j % 3] for j in range(n_to_optimize)]
                 a = Atoms(
                     symbols=atoms_template.get_chemical_symbols(),
-                    positions=[[i * 0.17, 0, 0] for _ in range(n_to_optimize)],
+                    positions=positions,
                 )
                 return a, f"fake:label{i}"
 

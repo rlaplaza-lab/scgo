@@ -58,6 +58,7 @@ Contents
    api/initialization
    api/surface
    api/cluster_adsorbate
+   api/symmetry
    api/param_presets
    api/validation_and_constraints_api
    api/system_types_guide

@@ -8,6 +8,7 @@ strategies that operate on the current cluster geometry.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 
 import numpy as np
 from ase import Atom, Atoms
@@ -343,7 +344,7 @@ def _growth_order_by_composition_balance(
 
 
 # Growth order strategy dispatch table
-_GROWTH_ORDER_STRATEGIES = {
+_GROWTH_ORDER_STRATEGIES: dict[int, Callable[..., list[str]]] = {
     0: _growth_order_random,
     1: _growth_order_by_element,
     2: _growth_order_alternating,
@@ -484,6 +485,9 @@ def random_spherical(
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     max_connectivity_retries: int = MAX_CONNECTIVITY_RETRIES,
     blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
+    *,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> Atoms:
     """Place atoms randomly within a compact sphere, ensuring minimum distances.
 
@@ -551,6 +555,35 @@ def random_spherical(
 
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     _raise_if_connectivity_below_steric_floor(connectivity_factor, steric_floor)
+
+    if target_point_group is not None:
+        # Lazy: assembly → analyze imports composition while this package
+        # ``__init__`` is still on the stack (surface.config → initialization).
+        from scgo.symmetry.assembly import build_symmetric_cluster
+
+        def _validate_assembled(atoms: Atoms) -> bool:
+            try:
+                validate_cluster(
+                    atoms,
+                    composition=composition,
+                    min_distance_factor=min_distance_factor,
+                    connectivity_factor=connectivity_factor,
+                    sort_atoms=False,
+                    raise_on_failure=True,
+                    source="symmetry_assembly",
+                )
+            except SCGOValidationError:
+                return False
+            return True
+
+        return build_symmetric_cluster(
+            composition,
+            target_point_group,
+            rng,
+            cell_side=cell_side,
+            tol=symmetry_tol,
+            validate_fn=_validate_assembled,
+        )
 
     # Retry logic for connectivity validation
     for retry_attempt in range(max_connectivity_retries):
@@ -926,8 +959,10 @@ def _add_atoms_single_mode(
                         existing_radius + atom_radius * effective_scaling
                     )
                 else:
-                    max_dist_from_center = np.max(
-                        np.linalg.norm(current_positions - center, axis=1),
+                    max_dist_from_center: float = float(
+                        np.max(
+                            np.linalg.norm(current_positions - center, axis=1),
+                        )
                     )
                     base_extent = max_dist_from_center
                     placement_distance = (
@@ -1243,12 +1278,12 @@ def _add_atoms_batch_mode(
 
         cand_pos = np.asarray(candidates, dtype=float)
         cand_radii = np.array([radii_to_add[s] for s in atoms_to_place], dtype=float)
-        inter_clash_free = np.ones(len(atoms_to_place), dtype=bool)
+        inter_clash_free: np.ndarray = np.ones(len(atoms_to_place), dtype=bool)
         clash_scale = effective_clash_factor(effective_min_distance)
         if len(atoms_to_place) > 1:
             inter_d = cdist(cand_pos, cand_pos)
             inter_thresh = (cand_radii[:, None] + cand_radii[None, :]) * clash_scale
-            eye = np.eye(len(atoms_to_place), dtype=bool)
+            eye: np.ndarray = np.eye(len(atoms_to_place), dtype=bool)
             inter_clash_free = ~np.any((inter_d < inter_thresh) & ~eye, axis=1)
 
         tree = _connectivity_kdtree(current_positions)
@@ -1273,6 +1308,7 @@ def _add_atoms_batch_mode(
                     cf,
                 )
                 if use_kdtree:
+                    assert tree is not None
                     query_r = float(
                         max(np.max(min_allowed_dists), np.max(max_connectivity_dists))
                     )

@@ -221,6 +221,8 @@ def _create_surface_initialized_atoms(
     adsorbate_fragment_template: Atoms | None = None,
     cluster_adsorbate_config: Any = None,
     system_type: str | None = None,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> Atoms:
     working_config = surface_config
     policy = get_system_policy(system_type) if system_type is not None else None
@@ -269,6 +271,8 @@ def _create_surface_initialized_atoms(
         adsorbate_definition=adsorbate_definition,
         adsorbate_fragment_template=adsorbate_fragment_template,
         cluster_adsorbate_config=cluster_adsorbate_config,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
     )
     if deposited is None:
         raise SCGORuntimeError("Failed to create initial surface-supported structure.")
@@ -290,6 +294,8 @@ def _create_gas_cluster_adsorbate_initial_atoms(
     max_hierarchical_attempts: int = 200,
     previous_search_glob: str = DEFAULT_DB_GLOB,
     verbosity: int = 1,
+    target_point_group: str | None = None,
+    symmetry_tol: float = 1e-3,
 ) -> Atoms:
     """Build hierarchical gas-phase core+fragment seed for adsorbate runs."""
     atoms = build_hierarchical_core_fragment_cluster(
@@ -302,6 +308,8 @@ def _create_gas_cluster_adsorbate_initial_atoms(
         init_mode=init_mode,
         max_placement_attempts=max_hierarchical_attempts,
         verbosity=verbosity,
+        target_point_group=target_point_group,
+        symmetry_tol=symmetry_tol,
     )
     if atoms is None:
         raise SCGORuntimeError(
@@ -572,6 +580,9 @@ def _gate_structurally_valid_candidates(
             global_optimizer_kwargs.get("enforce_adsorbate_subgraph_integrity", True)
         ),
         n_slab_deposit=n_slab_deposit,
+        target_point_group=global_optimizer_kwargs.get("target_point_group"),
+        symmetry_tol=float(global_optimizer_kwargs.get("symmetry_tol", 1e-3)),
+        symmetry_rmsd_max=float(global_optimizer_kwargs.get("symmetry_rmsd_max", 0.05)),
     )
     for energy, atoms in candidates:
         resolved_n_slab = (
@@ -587,6 +598,7 @@ def _gate_structurally_valid_candidates(
                     "adsorbate_definition"
                 ),
                 validation=validation,
+                rewrite_point_group=False,
             )
         except SCGOValidationError as exc:
             dropped.append((energy, str(exc)))
@@ -759,6 +771,8 @@ def scgo(
                     "cluster_adsorbate_config"
                 ),
                 system_type=system_type,
+                target_point_group=optimizer_kwargs.get("target_point_group"),
+                symmetry_tol=float(optimizer_kwargs.get("symmetry_tol", 1e-3)),
             )
             if policy.slab_is_search_target:
                 prepared, _part = prepare_slab_search_surface_config(surface_config)
@@ -799,9 +813,17 @@ def scgo(
                 max_hierarchical_attempts=max_h,
                 previous_search_glob=glb,
                 verbosity=verbosity,
+                target_point_group=optimizer_kwargs.get("target_point_group"),
+                symmetry_tol=float(optimizer_kwargs.get("symmetry_tol", 1e-3)),
             )
         else:
-            atoms = create_initial_cluster(composition, rng=rng, verbosity=verbosity)
+            atoms = create_initial_cluster(
+                composition,
+                rng=rng,
+                verbosity=verbosity,
+                target_point_group=optimizer_kwargs.get("target_point_group"),
+                symmetry_tol=float(optimizer_kwargs.get("symmetry_tol", 1e-3)),
+            )
         atoms.calc = calculator_for_global_optimization
         algo_kwargs = _optimizer_kwargs_for_algorithm_call(
             optimizer_kwargs,

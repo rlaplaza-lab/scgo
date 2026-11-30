@@ -102,6 +102,33 @@ def test_gas_cluster_tables_match_registry(comp):
     _check_consistency("gas_cluster", comp)
 
 
+def test_exact_gas_weights_match_symmetric_registry():
+    """Exact-gas adaptive weights must match the AU/fragment operator registry."""
+    comp = ["Pt", "Au", "Au"]
+    blmin = build_blmin_from_zs(Atoms(symbols=comp).numbers, ratio=0.7)
+    _ops, name_map = create_mutation_operators(
+        composition=comp,
+        n_to_optimize=len(comp),
+        blmin=blmin,
+        rng=np.random.default_rng(0),
+        use_adaptive=True,
+        system_type="gas_cluster",
+        target_point_group="C2v",
+    )
+    assert name_map == {"rattle": 0, "symmetry_fragment": 1}
+    adaptive = get_adaptive_mutation_config(
+        comp,
+        use_adaptive=True,
+        system_type="gas_cluster",
+        target_point_group="C2v",
+    )
+    assert unmatched_operator_weight_keys(adaptive["operator_weights"], name_map) == []
+    assert adaptive["operator_weights"] == {
+        "rattle": 0.6,
+        "symmetry_fragment": 0.4,
+    }
+
+
 @pytest.mark.parametrize("comp", [["Pt"] * 4, ["Au", "Au", "Pt", "Pt"]])
 def test_surface_cluster_tables_match_registry(comp):
     _check_consistency("surface_cluster", comp, n_slab=len(_slab()))

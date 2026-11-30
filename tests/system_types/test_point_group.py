@@ -1,0 +1,309 @@
+"""Point-group policy and structural validation gates."""
+
+from __future__ import annotations
+
+import pytest
+from ase import Atoms
+
+from scgo.exceptions import SCGOValidationError
+from scgo.metadata.atoms import get_tag
+from scgo.symmetry.analyze import analyze_cluster_symmetry, extract_cluster_core
+from scgo.symmetry.metadata import TAG_POINT_GROUP, TAG_POINT_GROUP_BROKEN
+from scgo.symmetry.policy import (
+    contains_required_point_group,
+    enforce_exact_symmetry,
+    normalize_point_group,
+)
+from scgo.symmetry.representatives import (
+    mutate_core_representatives,
+    symmetrize_cluster_core,
+)
+from scgo.symmetry.validate import apply_point_group_validation
+from scgo.system_types.structure_validation import StructureValidationPolicy
+from tests.helpers import water_c2v_atoms
+
+pytestmark = pytest.mark.requires_molsymm
+
+
+def test_default_params_expose_symmetry_keys() -> None:
+    from scgo.param_presets import default_params_top_level_keys, get_default_params
+
+    keys = default_params_top_level_keys()
+    assert "target_point_group" in keys
+    assert "symmetry_tol" in keys
+    assert "symmetry_rmsd_max" in keys
+    params = get_default_params()
+    assert params["target_point_group"] is None
+    assert params["symmetry_tol"] == 1e-3
+    assert params["symmetry_rmsd_max"] == 0.05
+
+
+def test_normalize_and_subgroup_rule() -> None:
+    assert normalize_point_group("c2v") == "C2v"
+    assert normalize_point_group("c2V") == "C2v"
+    assert normalize_point_group("C_2v") == "C2v"
+    assert normalize_point_group("T_d") == "Td"
+    assert normalize_point_group("OH") == "Oh"
+    assert normalize_point_group("C3i") == "S6"
+    assert normalize_point_group("S2") == "Ci"
+    assert normalize_point_group("C1h") == "Cs"
+    assert normalize_point_group("C1v") == "Cs"
+    water = analyze_cluster_symmetry(water_c2v_atoms())
+    assert water.point_group == "C2v"
+    assert contains_required_point_group(
+        water.point_group, "C2v", detected_subgroups=water.subgroups
+    )
+    assert contains_required_point_group(
+        water.point_group, "Cs", detected_subgroups=water.subgroups
+    )
+    assert not contains_required_point_group(
+        water.point_group, "Td", detected_subgroups=water.subgroups
+    )
+    # Detected Cs does not satisfy a C2v target.
+    assert not contains_required_point_group(
+        "Cs", "C2v", detected_subgroups=["C1", "Cs"]
+    )
+    # Infinite groups contain finite axial subgroups even when molsymm omits them.
+    assert contains_required_point_group(
+        "Dinfh", "C2v", detected_subgroups=["C1", "Cs", "Ci", "Cinfv", "Dinfh"]
+    )
+    assert contains_required_point_group("Kh", "Oh", detected_subgroups=["C1", "Kh"])
+    assert contains_required_point_group(
+        "D3d", "C3i", detected_subgroups=["C1", "S6", "D3d"]
+    )
+    assert not contains_required_point_group(
+        "Dinfh", "Td", detected_subgroups=["C1", "Cs", "Ci", "Cinfv", "Dinfh"]
+    )
+
+
+def test_enforce_exact_only_for_gas_cluster() -> None:
+    assert enforce_exact_symmetry("gas_cluster")
+    assert not enforce_exact_symmetry("surface_cluster")
+    assert not enforce_exact_symmetry("gas_cluster_adsorbate")
+
+
+def test_core_extraction_ignores_slab_and_ads() -> None:
+    slab = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    core = Atoms(
+        "Pt4",
+        positions=[[0, 0, 3], [2, 0, 3], [0, 2, 3], [2, 2, 3]],
+    )
+    ads = Atoms("O", positions=[[1, 1, 5]])
+    extracted = extract_cluster_core(slab + core + ads, n_slab=2, n_core=4)
+    assert len(extracted) == 4
+    assert extracted.get_chemical_symbols() == ["Pt", "Pt", "Pt", "Pt"]
+
+
+def test_reconstruct_round_trip() -> None:
+    atoms = water_c2v_atoms()
+
+    def _jitter(reps: Atoms) -> Atoms:
+        out = reps.copy()
+        pos = out.get_positions()
+        pos[0, 2] += 0.01
+        out.set_positions(pos)
+        return out
+
+    rebuilt = mutate_core_representatives(atoms, _jitter, tol=1e-2)
+    assert rebuilt is not None
+    assert analyze_cluster_symmetry(rebuilt, tol=1e-2).point_group == "C2v"
+
+    with pytest.raises(SCGOValidationError, match="Cannot select point group"):
+        mutate_core_representatives(atoms, _jitter, tol=1e-2, point_group="Td")
+
+
+def test_gas_validation_keeps_valid_and_rejects_break() -> None:
+    mild = water_c2v_atoms()
+    pos = mild.get_positions()
+    pos[0, 0] += 0.01
+    mild.set_positions(pos)
+    before = mild.get_positions().copy()
+    fixed = apply_point_group_validation(
+        mild,
+        system_type="gas_cluster",
+        validation=StructureValidationPolicy(
+            target_point_group="C2v",
+            symmetry_tol=1e-2,
+            symmetry_rmsd_max=1.0,
+        ),
+    )
+    # Already contains C2v at this tol: tag only, do not rewrite.
+    assert get_tag(fixed, TAG_POINT_GROUP) == "C2v"
+    assert (fixed.get_positions() == before).all()
+
+    check_only = water_c2v_atoms()
+    cpos = check_only.get_positions()
+    cpos[1, 0] += 0.05
+    check_only.set_positions(cpos)
+    before = check_only.get_positions().copy()
+    # Asymmetric H shift loses C2v; rewrite=False raises and never moves atoms.
+    with pytest.raises(SCGOValidationError):
+        apply_point_group_validation(
+            check_only,
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(
+                target_point_group="C2v",
+                symmetry_tol=1e-3,
+                symmetry_rmsd_max=0.05,
+            ),
+            rewrite=False,
+        )
+    assert (check_only.get_positions() == before).all()
+
+    broken = water_c2v_atoms()
+    bpos = broken.get_positions()
+    bpos[1] = [1.5, 0.2, 0.8]
+    broken.set_positions(bpos)
+    with pytest.raises(SCGOValidationError):
+        apply_point_group_validation(
+            broken,
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(
+                target_point_group="C2v",
+                symmetry_tol=1e-3,
+                symmetry_rmsd_max=0.05,
+            ),
+        )
+
+
+def test_no_target_ignores_analysis_failure(monkeypatch) -> None:
+    atoms = water_c2v_atoms()
+
+    def _boom(*_a, **_k):
+        raise SCGOValidationError("analysis failed")
+
+    monkeypatch.setattr(
+        "scgo.symmetry.analyze.analyze_cluster_symmetry",
+        _boom,
+    )
+    out = apply_point_group_validation(
+        atoms,
+        system_type="gas_cluster",
+        validation=StructureValidationPolicy(target_point_group=None),
+    )
+    assert out is atoms
+
+
+def test_surface_soft_path_allows_broken_symmetry() -> None:
+    atoms = water_c2v_atoms()
+    pos = atoms.get_positions()
+    pos[1, 0] += 0.5
+    atoms.set_positions(pos)
+    out = apply_point_group_validation(
+        atoms,
+        system_type="surface_cluster",
+        n_slab=0,
+        validation=StructureValidationPolicy(
+            target_point_group="C2v",
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.01,
+        ),
+    )
+    assert bool(get_tag(out, TAG_POINT_GROUP_BROKEN, False))
+
+
+def test_symmetrize_cluster_core_rms() -> None:
+    atoms = water_c2v_atoms()
+    pos = atoms.get_positions()
+    pos[0, 0] += 0.02
+    atoms.set_positions(pos)
+    before = atoms.get_positions().copy()
+    rewritten, rms, sym = symmetrize_cluster_core(
+        atoms, point_group="C2v", tol=1e-2, rmsd_max=1.0
+    )
+    assert sym.point_group == "C2v"
+    assert rms > 0.0
+    assert not (rewritten.get_positions() == before).all()
+
+
+def test_dinfh_contains_c2v_without_rewrite() -> None:
+    """A linear Dinfh molecule already contains C2v; validation must not move atoms."""
+    atoms = Atoms("CO2", positions=[[0, 0, -1.16], [0, 0, 0], [0, 0, 1.16]])
+    before = atoms.get_positions().copy()
+    out = apply_point_group_validation(
+        atoms,
+        system_type="gas_cluster",
+        validation=StructureValidationPolicy(
+            target_point_group="C2v",
+            symmetry_tol=1e-2,
+            symmetry_rmsd_max=1.0,
+        ),
+    )
+    assert (out.get_positions() == before).all()
+    assert get_tag(out, TAG_POINT_GROUP) in {"Dinfh", "Cinfv", "C2v"}
+
+
+def test_apply_symmetry_tags_clears_target() -> None:
+    from scgo.symmetry.metadata import (
+        TAG_TARGET_POINT_GROUP,
+        apply_symmetry_tags,
+        read_symmetry_tags,
+    )
+
+    atoms = water_c2v_atoms()
+    sym = analyze_cluster_symmetry(atoms)
+    apply_symmetry_tags(atoms, sym, target_point_group="C2v")
+    assert read_symmetry_tags(atoms)[TAG_TARGET_POINT_GROUP] == "C2v"
+    apply_symmetry_tags(atoms, sym, target_point_group=None)
+    assert TAG_TARGET_POINT_GROUP not in read_symmetry_tags(atoms)
+
+
+def test_symmetry_tags_round_trip_extxyz() -> None:
+    """Subgroup string lists must survive ASE extxyz ``_JSON`` nesting."""
+    from io import StringIO
+
+    from ase.io import read, write
+
+    from scgo.symmetry.metadata import (
+        TAG_POINT_GROUP_SUBGROUPS,
+        TAG_REPRESENTATIVES,
+        apply_symmetry_tags,
+        read_symmetry_tags,
+    )
+
+    atoms = water_c2v_atoms()
+    sym = analyze_cluster_symmetry(atoms)
+    apply_symmetry_tags(atoms, sym, target_point_group="C2v")
+    before = read_symmetry_tags(atoms)
+
+    buf = StringIO()
+    write(buf, atoms, format="extxyz")
+    buf.seek(0)
+    restored = read(buf, format="extxyz")
+    after = read_symmetry_tags(restored)
+
+    assert after[TAG_POINT_GROUP_SUBGROUPS] == before[TAG_POINT_GROUP_SUBGROUPS]
+    assert after[TAG_REPRESENTATIVES] == before[TAG_REPRESENTATIVES]
+    assert (
+        ",".join(after[TAG_POINT_GROUP_SUBGROUPS])
+        == restored.info["key_value_pairs"][TAG_POINT_GROUP_SUBGROUPS]
+    )
+
+
+def test_rewrite_restores_mirror_on_mild_break() -> None:
+    """A mild H shift that still contains C2v is snapped by symmetrize."""
+    import numpy as np
+
+    atoms = water_c2v_atoms()
+    pos = atoms.get_positions()
+    pos[1, 0] += 0.04
+    atoms.set_positions(pos)
+    before = atoms.get_positions().copy()
+    o_h1 = float(np.linalg.norm(before[1] - before[0]))
+    o_h2 = float(np.linalg.norm(before[2] - before[0]))
+    assert abs(o_h1 - o_h2) > 1e-4
+    rewritten, rms, sym = symmetrize_cluster_core(
+        atoms, point_group="C2v", tol=1e-3, rmsd_max=1.0
+    )
+    after = rewritten.get_positions()
+    assert rms > 0.0
+    assert not np.allclose(after, before, atol=1e-8)
+    assert sym.point_group == "C2v"
+    # Symmetrize equalizes the two O–H bonds (mirror partners).
+    assert (
+        abs(
+            float(np.linalg.norm(after[1] - after[0]))
+            - float(np.linalg.norm(after[2] - after[0]))
+        )
+        < 1e-6
+    )
