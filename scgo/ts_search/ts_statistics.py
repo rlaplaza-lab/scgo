@@ -10,7 +10,7 @@ def compute_ts_statistics(
 ) -> dict[str, Any]:
     """Compute consistent success/convergence/barrier statistics."""
     successful_results = [
-        result for result in ts_results if result.get("status", "success") == "success"
+        result for result in ts_results if result.get("status") == "success"
     ]
     barriers = [
         float(result["barrier_height"])

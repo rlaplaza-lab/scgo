@@ -527,7 +527,7 @@ def get_mobile_atom_indices(atoms: Atoms) -> np.ndarray:
     """
     n_atoms = len(atoms)
     fixed_mask = np.zeros(n_atoms, dtype=bool)
-    for constraint in getattr(atoms, "constraints", ()):
+    for constraint in atoms.constraints:
         if isinstance(constraint, FixAtoms):
             idx = np.asarray(constraint.get_indices(), dtype=int)
             fixed_mask[idx] = True

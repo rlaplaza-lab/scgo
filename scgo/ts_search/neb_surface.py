@@ -6,6 +6,7 @@ untouched. Does not change NEB ``status``; fidelity fields are diagnostic only.
 
 from __future__ import annotations
 
+import contextlib
 from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from math import sqrt
@@ -600,11 +601,13 @@ def refresh_surface_neb_springs(neb: Any, *, k_min: float) -> None:
         return
     energies: list[float] = []
     for img in images:
-        try:
+        energy: float | None = None
+        with contextlib.suppress(AttributeError, NotImplementedError, RuntimeError):
             energy = float(img.get_potential_energy())
-        except Exception:  # noqa: BLE001 — fall back to stored tag energy
+        if energy is None:
             stored = get_tag(img, "potential_energy", default=None)
             if stored is None:
+                logger.warning("Skipping NEB spring refresh: image has no energy")
                 return
             energy = float(stored)
         energies.append(energy)

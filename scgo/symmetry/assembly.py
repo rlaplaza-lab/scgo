@@ -68,7 +68,7 @@ def choose_au_subgroup(
 
     candidates = [raw for canon, raw in by_canon.items() if canon != "C1"]
     if not candidates:
-        return by_canon.get("C1", subgroups[0])
+        return by_canon["C1"]
     if analysis is None or len(candidates) == 1:
         return candidates[0]
 

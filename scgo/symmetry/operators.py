@@ -84,6 +84,19 @@ def bh_uses_representative_moves(
     return normalize_point_group(target_point_group) is not None
 
 
+def _normalized_target_point_group(
+    target_point_group: str | None, *, require: bool = False
+) -> str | None:
+    normalized = normalize_point_group(target_point_group)
+    if target_point_group is not None and normalized is None:
+        raise SCGOValidationError(
+            f"Invalid or empty target_point_group={target_point_group!r}."
+        )
+    if require and normalized is None:
+        raise SCGOValidationError("target_point_group is required.")
+    return normalized
+
+
 def stamp_operator_symmetry(
     operators: list,
     *,
@@ -96,9 +109,10 @@ def stamp_operator_symmetry(
     adsorbate_definition: AdsorbateDefinition | None,
 ) -> None:
     """Attach symmetry context used by mutation post-hooks."""
+    normalized_pg = _normalized_target_point_group(target_point_group)
     for op in operators:
         op.symmetry_system_type = system_type
-        op.target_point_group = target_point_group
+        op.target_point_group = normalized_pg
         op.symmetry_tol = float(symmetry_tol)
         op.symmetry_rmsd_max = float(symmetry_rmsd_max)
         op.symmetry_n_slab = int(n_slab)
@@ -149,10 +163,13 @@ def _bind_symmetry_context(
     n_core: int | None,
     adsorbate_definition: AdsorbateDefinition | None,
     rng: Generator | None,
+    require_point_group: bool = False,
 ) -> None:
     """Attach the stamped symmetry fields used by ``preserve_mutant_symmetry``."""
     obj.symmetry_system_type = system_type
-    obj.target_point_group = normalize_point_group(target_point_group)
+    obj.target_point_group = _normalized_target_point_group(
+        target_point_group, require=require_point_group
+    )
     obj.symmetry_tol = float(symmetry_tol)
     obj.symmetry_rmsd_max = float(symmetry_rmsd_max)
     obj.symmetry_n_slab = int(n_slab)
@@ -309,6 +326,7 @@ class SymmetricCoreMutation(_SymmetryOperatorBase):
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
             rng=rng,
+            require_point_group=True,
         )
         self.move_strength = float(move_strength)
         self.move_frac = float(move_frac)
@@ -319,8 +337,6 @@ class SymmetricCoreMutation(_SymmetryOperatorBase):
             displace_core_representatives_along_free_axes,
         )
 
-        if self.target_point_group is None:
-            return None
         return displace_core_representatives_along_free_axes(
             atoms,
             self.rng,
@@ -381,10 +397,11 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
             rng=rng,
+            require_point_group=True,
         )
 
     def get_new_individual(self, parents):
-        if self.target_point_group is None or len(parents) < 2:
+        if len(parents) < 2:
             return None, self.descriptor
         from scgo.symmetry.representatives import blend_core_representatives
 

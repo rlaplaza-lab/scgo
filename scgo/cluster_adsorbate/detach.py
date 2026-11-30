@@ -201,8 +201,6 @@ def _placement_config(
             height_min *= 0.9
         if height_max is not None:
             height_max *= 1.15
-        if height_min is not None and height_max is not None:
-            height_max = max(height_max, height_min)
         attempts = min(max(attempts * 3, 80), 400)
     return replace(
         base,

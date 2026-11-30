@@ -391,6 +391,7 @@ def save_ts_network_metadata(
             continue
 
         connection = {
+            "status": "success",
             "pair_id": result["pair_id"],
             "minima_indices": [min_idx_1, min_idx_2],
             "reactant_energy": float(reactant_energy),

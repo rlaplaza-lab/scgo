@@ -171,7 +171,7 @@ def coerce_ts_params_to_runner_kwargs(
             "ts_params is required. Build with get_ts_search_params(system_type=...)."
         )
 
-    calc_name = str(ts_params["calculator"])
+    calc_name = normalize_calculator_name(str(ts_params["calculator"]))
     if system_type not in SystemType.__args__:
         raise SCGOValidationError(
             f"Unsupported system_type={system_type!r}; "
@@ -235,7 +235,6 @@ def coerce_ts_params_to_runner_kwargs(
         # real workload (native torch-sim estimation needs no synthetic probe).
         kwargs["torchsim_params"]["expected_max_atoms"] = int(ts_batch_atoms)
         kwargs["torchsim_params"]["max_atoms_to_try"] = int(ts_batch_atoms)
-    calc_name = normalize_calculator_name(ts_params.get("calculator", ""))
     ck = ts_params.get("calculator_kwargs", {}) or {}
     if calc_name == "UMA":
         if not ck.get("model_name") or not ck.get("task_name"):

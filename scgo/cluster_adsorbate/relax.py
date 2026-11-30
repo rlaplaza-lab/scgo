@@ -17,7 +17,10 @@ from scgo.cluster_adsorbate.combine import (
     combine_core_adsorbate,
     expand_cubic_cell_to_fit,
 )
-from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+from scgo.cluster_adsorbate.config import (
+    ClusterAdsorbateConfig,
+    resolve_cluster_adsorbate_config,
+)
 from scgo.cluster_adsorbate.constraints import attach_fix_bond_lengths
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
@@ -60,8 +63,7 @@ def relax_metal_cluster_with_adsorbate(
     ``bond_pairs`` uses fragment-local indices. Validates connectivity before and
     after relaxation when ``config.validate_combined_structure`` is True.
     """
-    if config is None:
-        config = ClusterAdsorbateConfig()
+    config = resolve_cluster_adsorbate_config(config)
 
     core_work = core.copy()
     n_core = len(core_work)
@@ -191,9 +193,5 @@ def relax_metal_cluster_with_adsorbate(
         and sym[n_core] == "O"
         and sym[n_core + 1] == "H"
     ):
-        info["oh_distance"] = (
-            bond_lengths.get((0, 1))
-            if bond_pairs and {tuple(sorted(p)) for p in bond_pairs} == {(0, 1)}
-            else float(combined.get_distance(n_core, n_core + 1))
-        )
+        info["oh_distance"] = float(combined.get_distance(n_core, n_core + 1))
     return combined, info

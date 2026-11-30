@@ -210,7 +210,6 @@ def _with_surface_on_params(
                 "run argument surface_config must match go_params['surface_config'] "
                 "when both are set."
             )
-    _reject_slot_identity_keys(out)
     return out
 
 
@@ -410,7 +409,6 @@ def _validate_go_ts_param_coherence(
     surface_config: SurfaceSystemConfig | None,
 ) -> None:
     """Validate GO/TS params coherence against run-level system definition."""
-    _reject_slot_identity_keys(go_prepared)
     _require_top_level_surface_consistency(
         explicit_config=go_prepared.get("surface_config"),
         system_type=system_type,
@@ -446,7 +444,6 @@ def _coerce_ts_for_runner(
         raise SCGOValidationError(
             f"ts_params is required for {fn_name}. Build with get_ts_search_params(...)."
         )
-    _reject_system_keys(ts_params, context=fn_name, kind="ts")
     return coerce_ts_params_to_runner_kwargs(
         ts_params, system_type=system_type, surface_config=surface_config
     )
@@ -474,8 +471,6 @@ def _resolve_ts_params(
     go_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge TS params with defaults; align calculator with already-merged GO when provided."""
-    if go_params is not None:
-        _reject_slot_identity_keys(go_params)
     merged = initialize_ts_params(
         ts_params,
         system_type=system_type,
@@ -726,9 +721,7 @@ def _prepare_run_go_campaign_context(
         full_compositions.append(full_comp)
         composition_adsorbate.append((ads_def, ads_temp))
     out_path = _resolved_path(output_dir)
-    first_ads, _first_temp = (
-        composition_adsorbate[0] if composition_adsorbate else (None, None)
-    )
+    first_ads, _first_temp = composition_adsorbate[0]
     campaign_path_key = resolve_run_path_key(
         full_compositions[0],
         system_type=st,

@@ -95,7 +95,7 @@ def calculate_fitness(
 
 def get_fitness_from_atoms(atoms: Atoms, default: float | None = None) -> float | None:
     """Return fitness from ``atoms.info``, else the persisted ``fitness`` tag."""
-    info = getattr(atoms, "info", {})
+    info = atoms.info
     if "fitness" in info:
         return float(info["fitness"])
     tagged = get_tag(atoms, "fitness", default=None)
@@ -106,7 +106,6 @@ def get_fitness_from_atoms(atoms: Atoms, default: float | None = None) -> float 
 
 def set_fitness_in_atoms(atoms: Atoms, fitness: float, strategy: str) -> None:
     """Store fitness in ``atoms.info`` and structure tags (ASE DB round-trip)."""
-    atoms.info = getattr(atoms, "info", {})
     atoms.info["fitness"] = fitness
     atoms.info["fitness_strategy"] = strategy
     set_tags(atoms, fitness=fitness, fitness_strategy=strategy)

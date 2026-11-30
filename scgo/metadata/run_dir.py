@@ -202,13 +202,6 @@ def resolve_run_id_from_db_path(
         if part.startswith("run_"):
             return part
 
-    parent_name = Path(db_path_str).parent.name
-    resolved = get_run_id_from_dir(parent_name)
-    if resolved is not None:
-        return resolved
-    if parent_name.startswith("run_"):
-        return parent_name
-
     return None
 
 

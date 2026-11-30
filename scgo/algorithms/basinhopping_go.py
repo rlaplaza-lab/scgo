@@ -920,9 +920,9 @@ def bh_go(
                 # Periodic reference update for diversity strategy
                 if (
                     fitness_strategy == FitnessStrategy.DIVERSITY
-                    and diversity_scorer
                     and iteration % diversity_update_interval == 0
                 ):
+                    assert diversity_scorer is not None
                     diversity_scorer.add_reference(a_trial)
                     log_debug_v(
                         logger,

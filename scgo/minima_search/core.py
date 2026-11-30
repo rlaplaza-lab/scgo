@@ -497,6 +497,10 @@ _ALGORITHM_REGISTRY: dict[str, Callable[..., list[tuple[float, Atoms]]]] = {
 }
 
 
+def _provenance_run_id(provenance: dict[str, Any]) -> str:
+    return provenance.get("run_id") or provenance.get("scgo_source_run_id") or "unknown"
+
+
 def _require_calculator(calculator: Calculator | None) -> Calculator:
     """Require an explicit ASE calculator for global optimization."""
     if calculator is None:
@@ -944,9 +948,7 @@ def run_trials(
         "validate_with_hessian": validate_with_hessian,
         "verbosity": verbosity,
         "clean": clean,
-        "calculator": calculator_for_global_optimization.__class__.__name__
-        if calculator_for_global_optimization
-        else None,
+        "calculator": calculator_for_global_optimization.__class__.__name__,
     }
     save_run_dir_record(
         run_output_dir,
@@ -1123,33 +1125,30 @@ def run_trials(
     if gate_policy.uses_surface:
         sc = gate_surface_config_raw
         if sc is None:
-            logger.warning(
-                "Surface system %s missing surface_config at final gate; "
-                "skipping structural validation",
-                gate_system_type,
+            raise SCGOValidationError(
+                f"Surface system {gate_system_type!r} missing surface_config "
+                "at final structural gate."
             )
-            structurally_valid = list(unique_candidates)
+        gate_n_slab_deposit: int | None = None
+        if gate_policy.slab_is_search_target:
+            prepared_sc, gate_part = prepare_slab_search_surface_config(sc)
+            gate_surface_config = prepared_sc
+            # Match GA storage: the frozen bottom prefix defines the deposit
+            # boundary so mobile top layers count as search core.
+            gate_n_slab_deposit = int(gate_part.n_fixed)
         else:
-            gate_n_slab_deposit: int | None = None
-            if gate_policy.slab_is_search_target:
-                prepared_sc, gate_part = prepare_slab_search_surface_config(sc)
-                gate_surface_config = prepared_sc
-                # Match GA storage: the frozen bottom prefix defines the deposit
-                # boundary so mobile top layers count as search core.
-                gate_n_slab_deposit = int(gate_part.n_fixed)
-            else:
-                gate_surface_config = sc
-            gate_n_slab = len(gate_surface_config.slab)
-            structurally_valid = _gate_structurally_valid_candidates(
-                unique_candidates,
-                gate_system_type,
-                gate_surface_config,
-                gate_n_slab,
-                global_optimizer_kwargs,
-                gate_cluster_adsorbate_config_raw,
-                n_slab_deposit=gate_n_slab_deposit,
-                verbosity=verbosity,
-            )
+            gate_surface_config = sc
+        gate_n_slab = len(gate_surface_config.slab)
+        structurally_valid = _gate_structurally_valid_candidates(
+            unique_candidates,
+            gate_system_type,
+            gate_surface_config,
+            gate_n_slab,
+            global_optimizer_kwargs,
+            gate_cluster_adsorbate_config_raw,
+            n_slab_deposit=gate_n_slab_deposit,
+            verbosity=verbosity,
+        )
     else:
         structurally_valid = _gate_structurally_valid_candidates(
             unique_candidates,
@@ -1324,7 +1323,7 @@ def run_trials(
     written_xyz: set[Path] = set()
     for i, (_energy, atoms) in enumerate(final_minima):
         provenance = get_tags(atoms)
-        atoms_run_id = provenance.get("run_id", run_id)
+        atoms_run_id = _provenance_run_id(provenance)
 
         filename = f"{path_key}_minimum_{i + 1:02d}_{atoms_run_id}.xyz"
         filepath = os.path.join(final_xyz_dir, filename)
@@ -1449,15 +1448,13 @@ def _write_results_summary(
         params: Same snapshot as ``run_*/metadata.json`` (optimizer, trials, etc.).
     """
     # Count structures by run_id
-    run_counts = Counter()
+    run_counts: Counter[str] = Counter()
     for _, atoms in final_minima:
-        provenance = get_tags(atoms)
-        run_id_from_atoms = provenance.get("run_id", run_id)
-        run_counts[run_id_from_atoms] += 1
+        run_counts[_provenance_run_id(get_tags(atoms))] += 1
 
     summary = output_json_provenance()
-    timing_relpath = f"{run_id}/timing.json" if run_id else None
-    if run_id and not os.path.isfile(os.path.join(output_dir, run_id, "timing.json")):
+    timing_relpath: str | None = f"{run_id}/timing.json"
+    if not os.path.isfile(os.path.join(output_dir, run_id, "timing.json")):
         timing_relpath = None
     summary.update(
         {
@@ -1466,7 +1463,7 @@ def _write_results_summary(
             "minima_by_run": dict(run_counts),
             "current_run_id": run_id,
             "params": params,
-            "run_metadata_relpath": (f"{run_id}/metadata.json" if run_id else None),
+            "run_metadata_relpath": f"{run_id}/metadata.json",
             "run_timing_relpath": timing_relpath,
         }
     )

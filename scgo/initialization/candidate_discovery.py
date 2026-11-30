@@ -86,6 +86,7 @@ def _load_candidates_from_file(db_file: str) -> list[CandidateEntry]:
         results: list[CandidateEntry] = []
         for energy, atoms in minima:
             symbols = tuple(atoms.get_chemical_symbols())
+            atoms.info.pop("scgo_validation_complete", None)
             if db_file:
                 atoms.info.setdefault("key_value_pairs", {})["scgo_source_db"] = db_file
             if run_id is not None:

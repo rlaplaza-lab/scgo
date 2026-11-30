@@ -10,7 +10,10 @@ from ase import Atoms
 from numpy.random import Generator
 
 from scgo.cluster_adsorbate.combine import combine_core_adsorbate
-from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+from scgo.cluster_adsorbate.config import (
+    ClusterAdsorbateConfig,
+    resolve_cluster_adsorbate_config,
+)
 from scgo.cluster_adsorbate.geometry import (
     outermost_point_along_normal,
     random_rotation_matrix,
@@ -302,8 +305,7 @@ def place_fragment_on_cluster(
             or ``clash_atoms`` is empty, or if ``anchor_index``/``bond_axis``
             is out of range for the fragment.
     """
-    if config is None:
-        config = ClusterAdsorbateConfig()
+    config = resolve_cluster_adsorbate_config(config)
     if len(core) == 0:
         raise SCGOValidationError("core must contain at least one atom")
     n_frag = len(fragment_template)

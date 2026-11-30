@@ -188,7 +188,7 @@ def _patch_torchsim_constraint_device_mismatch() -> None:
     if getattr(AtomConstraint, "_scgo_device_patch", False):
         return
 
-    def select_sub_constraint(self, atom_idx, sys_idx):  # noqa: ARG001
+    def select_sub_constraint(self, atom_idx, _sys_idx):
         if hasattr(atom_idx, "device") and atom_idx.device != self.atom_idx.device:
             atom_idx = atom_idx.to(self.atom_idx.device)
         mask = torch.isin(self.atom_idx, atom_idx)
@@ -920,16 +920,9 @@ class TorchSimBatchRelaxer:
         import torch_sim as ts  # type: ignore
 
         self._ts = ts
-        if self.device is None:
-            self.device = torch.device(
-                resolve_torch_device(None, allow_mps=True, backend_name="TorchSim")
-            )
-        else:
-            self.device = torch.device(
-                resolve_torch_device(
-                    self.device, allow_mps=True, backend_name="TorchSim"
-                )
-            )
+        self.device = torch.device(
+            resolve_torch_device(self.device, allow_mps=True, backend_name="TorchSim")
+        )
         if self.dtype is None:
             # Match production presets / TS path: FP32 is enough for geometry
             # optimization to fmax=0.05 eV/Å and is much faster on GPU.
@@ -980,7 +973,7 @@ class TorchSimBatchRelaxer:
         # Native batchers probe CUDA memory; CPU raises and MPS is not CUDA.
         use_in_flight = device_type == "cuda" and self.autobatcher is not False
         if use_in_flight:
-            cap = int(self.max_atoms_to_try or self.expected_max_atoms or 50_000)
+            cap = self._autobatcher_probe_cap()
             kw: dict[str, Any] = {
                 "model": self.model,
                 "memory_scales_with": self.memory_scales_with,

@@ -7,6 +7,7 @@ Implements the GO->TS pipeline plumbing and the public ``run_go_ts`` /
 from __future__ import annotations
 
 import os
+import warnings
 from collections.abc import Iterable
 from pathlib import Path
 from time import perf_counter
@@ -383,9 +384,7 @@ def run_go_ts_campaign(
         path_key=resolve_run_path_key(
             full_compositions[0],
             system_type=st,
-            adsorbate_definition=composition_adsorbate[0][0]
-            if composition_adsorbate
-            else None,
+            adsorbate_definition=composition_adsorbate[0][0],
             surface_config=resolved_surface,
             params=go_prep,
         ),
@@ -474,6 +473,13 @@ def run_ts_search(
     from scgo import configure
 
     configure()
+    if cluster_adsorbate_config is not None:
+        warnings.warn(
+            "run_ts_search(cluster_adsorbate_config=...) is deprecated; "
+            "set ts_params['cluster_adsorbate_config'] instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     try:
         context = _prepare_run_ts_search_context(
             composition,
@@ -498,9 +504,7 @@ def run_ts_search(
         base=context.ts_base,
     )
     t0 = perf_counter()
-    # ``context.ts_kwargs`` already carries ``cluster_adsorbate_config`` (from
-    # ``coerce_ts_params_to_runner_kwargs``); the run-level argument overrides it
-    # when set, otherwise the ts_params value is honored. Pass it exactly once.
+    # Prefer ts_params value; deprecated run-level kwarg overrides when set.
     ts_kwargs = dict(context.ts_kwargs)
     ts_cac = ts_kwargs.pop("cluster_adsorbate_config", None)
     if cluster_adsorbate_config is None:

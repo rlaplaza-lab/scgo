@@ -443,11 +443,7 @@ def core_adsorbate_partition_details(
     if counts is None:
         return None
     n_core, n_ads = counts
-    if adsorbate_definition is None:
-        raise SCGOValidationError(
-            "adsorbate_definition is required when resolving "
-            "core/adsorbate partition details."
-        )
+    assert adsorbate_definition is not None
     lengths = _require_fragment_lengths(adsorbate_definition, n_ads)
     return (n_core, lengths)
 
@@ -890,9 +886,7 @@ class SurfaceSlabStartGenerator(StartGenerator):
         population_size: int | None = None,
         verbosity: int = 1,
     ) -> None:
-        self.rng: Generator = ensure_rng_or_create(
-            rng if rng is not None else np.random.default_rng()
-        )
+        self.rng: Generator = ensure_rng_or_create(rng)
         self.slab = slab.copy()
         self.n_fixed = int(n_fixed)
         self.rattle_strength = float(rattle_strength)

@@ -168,15 +168,10 @@ def iter_relaxed_structures(
                 chunk_size,
             )
 
-        try:
-            cursor = conn.execute(
-                f"SELECT id FROM systems WHERE {where_sql} "
-                f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
-            )
-        except sqlite3.OperationalError:
-            cursor = conn.execute(
-                f"SELECT id FROM systems WHERE {where_sql} ORDER BY id"
-            )
+        cursor = conn.execute(
+            f"SELECT id FROM systems WHERE {where_sql} "
+            f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
+        )
 
         while True:
             rows = cursor.fetchmany(chunk_size)

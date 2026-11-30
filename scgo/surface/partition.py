@@ -128,7 +128,7 @@ def prepare_slab_search_surface_config(
     partition = resolve_slab_search_partition(config)
     reordered = reorder_slab_fixed_then_mobile(config.slab, partition)
     # Rebuild partition on the reordered slab (fixed are a contiguous prefix).
-    new_config = replace(config, slab=reordered, fix_all_slab_atoms=False)
+    new_config = replace(config, slab=reordered)
     new_partition = resolve_slab_search_partition(new_config)
     # After reorder, fixed indices must be 0..n_fixed-1.
     if list(new_partition.fixed_indices) != list(range(new_partition.n_fixed)):

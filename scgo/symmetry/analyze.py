@@ -120,7 +120,12 @@ def analyze_positions(
     except RuntimeError as exc:
         raise SCGOValidationError(f"Point-group analysis failed: {exc}") from exc
 
-    pg = normalize_point_group(str(analysis.point_group)) or "C1"
+    raw_pg = str(analysis.point_group).strip()
+    if not raw_pg:
+        raise SCGOValidationError(
+            "molsymm returned an empty point-group label for the structure."
+        )
+    pg = normalize_point_group(raw_pg) or "C1"
     subgroups = [normalize_point_group(s) or s for s in list(analysis.subgroups)]
     reps: list[int] = []
     if int(analysis.order) > 0 and pg not in ("Cinfv", "Dinfh", "Kh"):
@@ -176,7 +181,7 @@ def molsymm_analysis_for_core(
     adsorbate_definition: AdsorbateDefinition | None = None,
     tol: float = 1e-3,
 ) -> tuple[Any, int, int]:
-    """Return ``(molsymm.Analysis, core_start, core_end)`` for reconstruct paths."""
+    """Return ``(molsymm.Analysis, core_start, core_end)`` for core fragmentation paths."""
     start, end = resolve_core_bounds(
         atoms,
         n_slab=n_slab,

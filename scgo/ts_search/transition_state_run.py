@@ -883,10 +883,7 @@ def run_transition_state_search(
         use_parallel_neb,
     )
 
-    try:
-        calculator_class = get_calculator_class(calculator_name)
-    except ValueError as e:
-        raise SCGOValidationError(f"Cannot initialize calculator: {e}") from e
+    calculator_class = get_calculator_class(calculator_name)
 
     log_info_v(
         logger, "Loading minima for composition %s", formula, verbosity=verbosity

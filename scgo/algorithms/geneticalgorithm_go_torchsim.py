@@ -647,24 +647,18 @@ def _write_relaxed_candidate(
     fix_atoms_indices = constraint_lists["fix_atoms_indices"]
     fix_bond_lengths_pairs = constraint_lists["fix_bond_lengths_pairs"]
     if not fix_atoms_indices and not fix_bond_lengths_pairs and ctx.surface_mode:
-        try:
-            derived = prepare_atoms_for_local_relax(
-                original,
-                surface_mode=ctx.surface_mode,
-                surface_config=ctx.surface_config,
-                n_slab=ctx.n_slab,
-                freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
-                adsorbate_definition=ctx.adsorbate_definition,
-                adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
-            )
-            derived_lists = extract_constraint_index_lists(derived)
-            fix_atoms_indices = derived_lists["fix_atoms_indices"]
-            fix_bond_lengths_pairs = derived_lists["fix_bond_lengths_pairs"]
-        except SCGOValidationError:
-            logger.warning(
-                "Could not derive constraint index lists from context; "
-                "storing only the constraints found on the relaxed structure"
-            )
+        derived = prepare_atoms_for_local_relax(
+            original,
+            surface_mode=ctx.surface_mode,
+            surface_config=ctx.surface_config,
+            n_slab=ctx.n_slab,
+            freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
+            adsorbate_definition=ctx.adsorbate_definition,
+            adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
+        )
+        derived_lists = extract_constraint_index_lists(derived)
+        fix_atoms_indices = derived_lists["fix_atoms_indices"]
+        fix_bond_lengths_pairs = derived_lists["fix_bond_lengths_pairs"]
     extra = ga_run_metadata_extras(
         ctx.surface_config,
         ctx.n_slab,
@@ -1632,6 +1626,10 @@ def ga_go(
 
     # Normalize RNG early and enforce Generator-only policy
     rng = ensure_rng_or_create(rng)
+    if freeze_adsorbate_internal_geometry and adsorbate_definition is None:
+        raise SCGOValidationError(
+            "freeze_adsorbate_internal_geometry requires adsorbate_definition."
+        )
     surface_mode = uses_surface(system_type)
     n_fixed = 0
     search_composition = list(composition)

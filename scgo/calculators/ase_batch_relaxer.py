@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Sequence
 from typing import Any
 
@@ -17,6 +16,9 @@ from scgo.symmetry.constraints import (
 )
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.helpers import perform_local_relaxation
+from scgo.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 class AseBatchRelaxer:
@@ -77,8 +79,7 @@ class AseBatchRelaxer:
             relaxed = atoms.copy()
             relaxed.calc = self.calculator
             if self.target_point_group is not None and not self.surface_mode:
-                # Keep batch length on attach failure; validation rejects later.
-                with contextlib.suppress(SCGOValidationError):
+                try:
                     attach_point_group_constraint(
                         relaxed,
                         point_group=self.target_point_group,
@@ -90,6 +91,12 @@ class AseBatchRelaxer:
                             else None
                         ),
                         adsorbate_definition=self.adsorbate_definition,
+                    )
+                except SCGOValidationError as exc:
+                    logger.warning(
+                        "Skipping point-group constraint %r: %s",
+                        self.target_point_group,
+                        exc,
                     )
             energy = perform_local_relaxation(
                 relaxed,

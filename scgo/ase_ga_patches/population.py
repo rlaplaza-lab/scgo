@@ -216,9 +216,6 @@ class Population:
         batch).  Passing an empty list is valid and skips the round-trip
         entirely.  ``None`` falls back to the database path.
         """
-        if len(self.pop) == 0 and new_cand is None:
-            self.__initialize_pop__()
-
         if new_cand is None:
             ue = self.use_extinct
             new_cand = self._get_all_relaxed_candidates(only_new=True, use_extinct=ue)
@@ -365,7 +362,9 @@ class Population:
             # If we have IDs, write a log entry; otherwise just create the file.
             try:
                 gen_nums = [
-                    get_tag(c, "generation", default=None) for c in self.all_cand
+                    n
+                    for c in self.all_cand
+                    if (n := get_tag(c, "generation", default=None)) is not None
                 ]
                 max_gen = max(gen_nums) if gen_nums else " "
             except (TypeError, ValueError):

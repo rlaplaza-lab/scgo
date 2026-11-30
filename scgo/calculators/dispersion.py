@@ -73,8 +73,8 @@ def resolve_relaxer_dispersion_xc(
     A caller-supplied ``model`` is left bare unless ``dispersion_xc`` is set
     explicitly. Loading the default MatPES checkpoint applies r²SCAN-D3.
     """
+    kind = str(model_kind or "mace").strip().lower()
     if dispersion_xc is DISPERSION_UNSET:
-        kind = str(model_kind or "mace").strip().lower()
         if (
             not supplied_model
             and kind == "mace"
@@ -82,7 +82,6 @@ def resolve_relaxer_dispersion_xc(
         ):
             return R2SCAN_DISPERSION_XC
         return None
-    kind = str(model_kind or "mace").strip().lower()
     if dispersion_xc is None:
         return None
     if kind != "mace":
@@ -91,6 +90,7 @@ def resolve_relaxer_dispersion_xc(
             f"({MATPES_R2SCAN_MODEL!r}). Got model_kind={model_kind!r}, "
             f"dispersion_xc={dispersion_xc!r}."
         )
+    assert isinstance(dispersion_xc, str)
     return _require_r2scan_on_matpes(
         model_name=mace_model_name,
         dispersion_xc=dispersion_xc,

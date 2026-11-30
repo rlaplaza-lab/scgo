@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from ase import Atoms
@@ -542,6 +542,7 @@ def create_deposited_cluster(
     )
 
     for _ in range(config.max_placement_attempts):
+        cluster_seed: Atoms | None
         if adsorbate_definition is None:
             cluster_seed = create_initial_cluster(
                 list(composition),
@@ -610,26 +611,26 @@ def create_deposited_cluster(
                     )
                     continue
                 return combined
-            if len(core_symbols) > 0:
-                cluster_seed = build_hierarchical_core_fragment_cluster(
-                    adsorbate_definition,
-                    rng,
-                    previous_search_glob,
-                    adsorbate_fragment_template,
-                    cluster_adsorbate_config,
-                    cluster_init_vacuum=config.cluster_init_vacuum,
-                    init_mode=config.init_mode,
-                    max_placement_attempts=1,
-                    batch_site_counts=batch_site_counts,
-                    plan=plan,
-                    allocation=allocation,
-                    emit_diagnostics=emit_diagnostics,
-                    verbosity=verbosity,
-                    target_point_group=target_point_group,
-                    symmetry_tol=symmetry_tol,
-                )
+            cluster_seed = build_hierarchical_core_fragment_cluster(
+                adsorbate_definition,
+                rng,
+                previous_search_glob,
+                adsorbate_fragment_template,
+                cluster_adsorbate_config,
+                cluster_init_vacuum=config.cluster_init_vacuum,
+                init_mode=config.init_mode,
+                max_placement_attempts=1,
+                batch_site_counts=batch_site_counts,
+                plan=plan,
+                allocation=allocation,
+                emit_diagnostics=emit_diagnostics,
+                verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+            )
             if cluster_seed is None:
                 continue
+        assert cluster_seed is not None
         atomic_numbers = cluster_seed.get_atomic_numbers()
         cluster_positions = cluster_seed.get_positions().copy()
 
@@ -908,4 +909,4 @@ def create_deposited_cluster_batch(
     if any(result is None for result in ordered_results):
         raise SCGORuntimeError("Parallel batch returned too few structures")
     _emit_batch_summary()
-    return [result for result in ordered_results if result is not None]
+    return cast(list[Atoms], ordered_results)

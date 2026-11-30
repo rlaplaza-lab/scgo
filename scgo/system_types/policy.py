@@ -235,10 +235,7 @@ def validate_system_type_settings(
             "Use a surface_* system type."
         )
     if get_system_policy(system_type).slab_is_search_target:
-        if surface_config is None:
-            raise SCGOValidationError(
-                f"system_type={system_type!r} requires surface_config."
-            )
+        assert surface_config is not None
         from scgo.surface.partition import validate_slab_search_config
 
         validate_slab_search_config(surface_config)
