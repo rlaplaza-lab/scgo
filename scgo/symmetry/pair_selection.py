@@ -155,7 +155,11 @@ def select_symmetric_parent_pair(
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
 ) -> tuple[Atoms, Atoms] | None:
-    """Fitness-weighted AU-compatible parents; ignores pairing history."""
+    """Fitness-weighted AU-compatible parents; ignores pairing history.
+
+    Prefers pairs with AU RMSD above ``rmsd_max`` (diversity floor); if none
+    qualify, falls back to any AU-compatible scored pair.
+    """
     if len(population.pop) < 2:
         population.update()
     if len(population.pop) < 2:

@@ -99,6 +99,7 @@ from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import get_tag, get_tags, set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.constraints import PointGroupProjection
 from scgo.symmetry.operators import (
     DualSymmetricPairing,
@@ -479,6 +480,8 @@ def _build_offspring_worker(
                     else local_pairing.structural
                 )
             child = preserve_mutant_symmetry(child, creator=creator)
+            if child is not None and not exact_operator_child_ok(creator, child):
+                child = None
         if child is None:
             return _outcome(
                 None, None, "pairing_failed", applied=False, requested=False

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from ase import Atoms
 
 from scgo.initialization.atomic_radii import build_blmin_from_zs
@@ -31,7 +29,7 @@ def child_geometry_ok(atoms: Atoms, *, start: int, end: int) -> bool:
     )
 
 
-def exact_operator_child_ok(operator: Any, atoms: Atoms) -> bool:
+def exact_operator_child_ok(operator: object, atoms: Atoms) -> bool:
     """Geometry gate for exact-gas operators; otherwise always true."""
     system_type = getattr(operator, "symmetry_system_type", None)
     target = normalize_point_group(getattr(operator, "target_point_group", None))

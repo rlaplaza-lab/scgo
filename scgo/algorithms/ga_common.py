@@ -2058,12 +2058,12 @@ def select_population_class(
     logger,
     *,
     verbosity: int = 1,
-) -> tuple[type[typing.Any], dict[str, typing.Any]]:
+) -> tuple[type[Population], dict[str, typing.Any]]:
     """Select Population class and kwargs for the fitness strategy."""
     fitness_strategy = _as_fitness_strategy(fitness_strategy)
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
-        population_class: type[typing.Any] = FitnessStrategyPopulation
+        population_class: type[Population] = FitnessStrategyPopulation
         population_kwargs: dict[str, typing.Any] = {
             "fitness_strategy": fitness_strategy,
             "diversity_scorer": diversity_scorer,

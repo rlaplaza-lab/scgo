@@ -1,7 +1,8 @@
 """Wyckoff-assembled templates for composition-compatible point groups.
 
-One deterministic high-symmetry seed per finite point group that molsymm can
-realize for the composition. Used alongside magic-number polyhedra in
+Discovery builds one deterministic seed per filtered finite group (order and
+size caps in ``_discovery_groups``). Explicit ``symmetry:<PG>`` still accepts
+any finite group molsymm can plan. Used alongside magic-number polyhedra in
 :func:`~scgo.initialization.templates.generate_template_matches`.
 """
 

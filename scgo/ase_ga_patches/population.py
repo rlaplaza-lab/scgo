@@ -13,6 +13,7 @@ from ase.db.core import now
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag
 from scgo.symmetry.pair_selection import select_symmetric_parent_pair
+from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.fitness_strategies import (
     FitnessStrategy,
     calculate_fitness,
@@ -359,7 +360,7 @@ class Population:
         rmsd_max: float,
         n_slab: int = 0,
         n_core: int | None = None,
-        adsorbate_definition=None,
+        adsorbate_definition: AdsorbateDefinition | None = None,
     ):
         """Fitness-weighted AU-compatible parents for exact-gas crossover."""
         return select_symmetric_parent_pair(

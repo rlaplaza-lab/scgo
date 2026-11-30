@@ -21,7 +21,6 @@ _PG_ALIASES: dict[str, str] = {
     "c1v": "Cs",
 }
 
-# Cached catalog of finite Schoenflies labels accepted by the installed molsymm.
 _FINITE_POINT_GROUPS_CACHE: tuple[str, ...] | None = None
 _FINITE_POINT_GROUPS_LOCK = Lock()
 
@@ -35,10 +34,8 @@ _PLATONIC_FINITE_GROUPS: tuple[str, ...] = (
     "Ih",
 )
 _SPECIAL_FINITE_GROUPS: tuple[str, ...] = ("Cs", "Ci")
-# Default catalog caps axial order: higher-n groups remain usable via an
-# explicit ``symmetry:Cn`` template request / ``build_wyckoff_cluster``.
+# Higher-n axial groups remain available via explicit ``symmetry:<PG>``.
 _AXIAL_N_CATALOG_MAX = 16
-# Aliases / trivial groups already covered elsewhere or excluded from templates.
 _EXCLUDED_FINITE_CATALOG: frozenset[str] = frozenset({"C1", "S2"})
 
 # Axial families present under linear groups (molsymm omits many from subgroups).
@@ -200,8 +197,8 @@ def iter_finite_point_groups() -> tuple[str, ...]:
 
     Platonic groups, ``Cs`` / ``Ci``, and axial families through ``n = 16``.
     Higher-n groups remain available via explicit ``symmetry:<PG>`` /
-    ``build_wyckoff_cluster``. Excludes ``C1`` and infinite groups. Probed once
-    per process.
+    ``build_wyckoff_cluster``. Excludes ``C1``, ``S2`` (alias of ``Ci``), and
+    infinite groups. Probed once per process.
     """
     global _FINITE_POINT_GROUPS_CACHE
     if _FINITE_POINT_GROUPS_CACHE is not None:

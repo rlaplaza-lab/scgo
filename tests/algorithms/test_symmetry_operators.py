@@ -525,7 +525,7 @@ def test_finalize_rejects_identity_after_preserve(monkeypatch) -> None:
 
     monkeypatch.setattr(
         "scgo.ase_ga_patches.mutations._finalize.preserve_mutant_symmetry",
-        lambda m, creator=None, **_k: parent.copy(),
+        lambda _m, creator=None, **_k: parent.copy(),
     )
     child, _desc = _finalize_mutant(_DummyFinalizeOp(), parent, mutant, "dummy")
     assert child is None
@@ -1587,8 +1587,8 @@ def test_dual_falls_back_on_primary_geometry_miss(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         op_mod,
-        "child_geometry_ok",
-        lambda atoms, *, start, end: atoms is good,
+        "exact_operator_child_ok",
+        lambda operator, atoms: atoms is good,
     )
     child, desc = dual.get_new_individual([good, bad])
     assert child is good
@@ -1629,7 +1629,7 @@ def test_dual_keeps_valid_primary(monkeypatch) -> None:
         primary_probability=1.0,
         rng=np.random.default_rng(0),
     )
-    monkeypatch.setattr(op_mod, "child_geometry_ok", lambda *a, **k: True)
+    monkeypatch.setattr(op_mod, "exact_operator_child_ok", lambda *a, **k: True)
     child, desc = dual.get_new_individual([good, good])
     assert child is good
     assert desc == "primary"
@@ -1658,7 +1658,7 @@ def test_dual_both_fail_returns_none(monkeypatch) -> None:
         primary_probability=1.0,
         rng=np.random.default_rng(0),
     )
-    monkeypatch.setattr(op_mod, "child_geometry_ok", lambda *a, **k: False)
+    monkeypatch.setattr(op_mod, "exact_operator_child_ok", lambda *a, **k: False)
     child, _desc = dual.get_new_individual([pair, pair])
     assert child is None
     assert dual.last_attempt_count == 4

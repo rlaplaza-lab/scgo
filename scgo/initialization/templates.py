@@ -1547,7 +1547,7 @@ def generate_template_structure(
         return None
 
     if template_type.startswith("symmetry:"):
-        # Lazy import: symmetry_templates → assembly would cycle at package load.
+        # Lazy: symmetry_templates → assembly cycles at package load.
         from .symmetry_templates import (
             generate_symmetry_template_for_group,
             parse_symmetry_template_type,
@@ -1856,7 +1856,6 @@ def generate_template_matches(
     results: list[Atoms] = []
 
     if include_exact and composition and n_atoms > 0:
-        # Lazy import: symmetry_templates → assembly would cycle at package load.
         from .symmetry_templates import generate_symmetry_template_matches
 
         symbols = (

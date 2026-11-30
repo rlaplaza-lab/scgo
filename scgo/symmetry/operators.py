@@ -9,8 +9,7 @@ from ase import Atoms
 from numpy.random import Generator
 
 from scgo.exceptions import SCGOValidationError
-from scgo.symmetry.analyze import resolve_core_bounds
-from scgo.symmetry.child_geometry import child_geometry_ok
+from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.metadata import (
     TAG_POINT_GROUP,
     TAG_POINT_GROUP_ORDER,
@@ -521,15 +520,7 @@ class DualSymmetricPairing:
         self.symmetry_adsorbate_definition = primary.symmetry_adsorbate_definition
 
     def _accept_geometry(self, indi: Atoms | None) -> bool:
-        if indi is None:
-            return False
-        start, end = resolve_core_bounds(
-            indi,
-            n_slab=self.symmetry_n_slab,
-            n_core=self.symmetry_n_core,
-            adsorbate_definition=self.symmetry_adsorbate_definition,
-        )
-        return child_geometry_ok(indi, start=start, end=end)
+        return indi is not None and exact_operator_child_ok(self, indi)
 
     def get_new_individual(self, parents):
         first, second = (
