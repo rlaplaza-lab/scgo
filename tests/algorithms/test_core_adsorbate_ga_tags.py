@@ -122,10 +122,14 @@ def test_create_ga_pairing_use_tags_for_two_block() -> None:
         adsorbate_definition=ads,
         exploratory_crossover_probability=0.0,
     )
-    assert isinstance(p, CutAndSplicePairing)
-    assert p.use_tags is True
-    assert p.target_tags is None
-    assert p.split_core_tag is True
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    assert isinstance(p, FragmentThenStructuralPairing)
+    structural = p.structural
+    assert isinstance(structural, CutAndSplicePairing)
+    assert structural.use_tags is True
+    assert structural.target_tags is None
+    assert structural.split_core_tag is True
 
 
 @pytest.mark.parametrize(
@@ -182,9 +186,13 @@ def test_create_ga_pairing_split_core_by_system_type(
         adsorbate_definition=ads,
         exploratory_crossover_probability=0.0,
     )
-    assert isinstance(p, CutAndSplicePairing)
-    assert p.split_core_tag is expect_split
-    assert p.target_tags == expect_targets
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    assert isinstance(p, FragmentThenStructuralPairing)
+    structural = p.structural
+    assert isinstance(structural, CutAndSplicePairing)
+    assert structural.split_core_tag is expect_split
+    assert structural.target_tags == expect_targets
 
 
 def test_create_mutation_operators_two_block_tags_omit_distort() -> None:

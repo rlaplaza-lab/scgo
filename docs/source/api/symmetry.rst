@@ -27,6 +27,8 @@ Assembly and operators
 ----------------------
 
 .. autofunction:: scgo.symmetry.assembly.build_symmetric_cluster
+.. autofunction:: scgo.symmetry.assembly.build_wyckoff_cluster
+.. autofunction:: scgo.symmetry.policy.iter_finite_point_groups
 
 .. autoclass:: scgo.symmetry.operators.DualSymmetricPairing
    :members:

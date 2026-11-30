@@ -1,0 +1,68 @@
+"""Geometry gates for exact-gas crossover and mutation children."""
+
+from __future__ import annotations
+
+from ase import Atoms
+from ase.data import atomic_numbers
+
+from scgo.initialization.atomic_radii import get_covalent_radius_by_z
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    CLASH_HARD_CAP_FACTOR,
+    CONNECTIVITY_FACTOR,
+)
+from scgo.symmetry.child_geometry import child_geometry_ok, exact_operator_child_ok
+
+
+def _pt_pair(distance: float) -> Atoms:
+    return Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [distance, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def _pt_bond_sum() -> float:
+    z = int(atomic_numbers["Pt"])
+    return 2.0 * get_covalent_radius_by_z(z)
+
+
+def test_child_geometry_ok_rejects_hard_clash() -> None:
+    d = _pt_bond_sum() * CLASH_HARD_CAP_FACTOR * 0.5
+    assert not child_geometry_ok(_pt_pair(d), start=0, end=2)
+
+
+def test_child_geometry_ok_keeps_mild_overlap_when_connected() -> None:
+    bond = _pt_bond_sum()
+    d = bond * 0.5 * (CLASH_HARD_CAP_FACTOR + BLMIN_RATIO_DEFAULT)
+    assert CLASH_HARD_CAP_FACTOR * bond <= d < BLMIN_RATIO_DEFAULT * bond
+    assert child_geometry_ok(_pt_pair(d), start=0, end=2)
+
+
+def test_child_geometry_ok_rejects_disconnected() -> None:
+    d = _pt_bond_sum() * CONNECTIVITY_FACTOR * 1.5
+    assert not child_geometry_ok(_pt_pair(d), start=0, end=2)
+
+
+def test_exact_operator_child_ok_true_without_exact_gas_context() -> None:
+    class _Op:
+        pass
+
+    atoms = _pt_pair(_pt_bond_sum())
+    assert exact_operator_child_ok(_Op(), atoms)
+
+
+def test_exact_operator_child_ok_gates_exact_gas() -> None:
+    class _Op:
+        symmetry_system_type = "gas_cluster"
+        target_point_group = "C2v"
+        symmetry_n_slab = 0
+        symmetry_n_core = None
+        symmetry_adsorbate_definition = None
+
+    bond = _pt_bond_sum()
+    hard = _pt_pair(bond * CLASH_HARD_CAP_FACTOR * 0.5)
+    mild = _pt_pair(bond * 0.5 * (CLASH_HARD_CAP_FACTOR + BLMIN_RATIO_DEFAULT))
+    assert not exact_operator_child_ok(_Op(), hard)
+    assert exact_operator_child_ok(_Op(), mild)

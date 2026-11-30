@@ -102,10 +102,11 @@ from scgo.surface.config import SurfaceSystemConfig
 from scgo.symmetry.constraints import PointGroupProjection
 from scgo.symmetry.operators import (
     DualSymmetricPairing,
+    FragmentThenStructuralPairing,
     SymmetricCorePairing,
     preserve_mutant_symmetry,
 )
-from scgo.symmetry.policy import enforce_exact_symmetry
+from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
@@ -253,7 +254,18 @@ class OffspringBuildContext:
 _OFFSPRING_WORKER_STATE: dict[str, Any] = {}
 
 
+def _structural_pairing(pairing: Any) -> Any:
+    """Unwrap opportunistic fragment wrapper to the cut-and-splice operator."""
+    if isinstance(pairing, FragmentThenStructuralPairing):
+        return pairing.structural
+    return pairing
+
+
 def _reseed_pairing_rng(pairing: Any, rng: np.random.Generator) -> None:
+    if isinstance(pairing, FragmentThenStructuralPairing):
+        pairing.fragment.rng = create_child_rng(rng)
+        _reseed_pairing_rng(pairing.structural, rng)
+        return
     if isinstance(pairing, DualCutAndSplicePairing):
         pairing.rng = create_child_rng(rng)
         pairing.primary.rng = create_child_rng(rng)
@@ -314,6 +326,7 @@ def _offspring_worker_init() -> None:
 
 def _pairing_slab(pairing: Any) -> Atoms | None:
     """Return the slab held by the (possibly dual) pairing operator."""
+    pairing = _structural_pairing(pairing)
     if isinstance(pairing, DualCutAndSplicePairing):
         return pairing.primary.slab if len(pairing.primary.slab) > 0 else None
     if isinstance(pairing, CutAndSplicePairing):
@@ -366,8 +379,9 @@ def _build_offspring_worker(
         rng=decision_rng,
     )
     expl_p = adaptive_config.get("exploratory_crossover_probability")
-    if expl_p is not None and isinstance(local_pairing, DualCutAndSplicePairing):
-        local_pairing.exploratory_probability = float(expl_p)
+    structural = _structural_pairing(local_pairing)
+    if expl_p is not None and isinstance(structural, DualCutAndSplicePairing):
+        structural.exploratory_probability = float(expl_p)
     operator_setup_s = perf_counter() - setup_t0
     index_to_name = {idx: name for name, idx in name_map.items()}
     mutation_trials: list[str] = []
@@ -456,7 +470,15 @@ def _build_offspring_worker(
         crossover_s = perf_counter() - crossover_t0
         pairing_attempt_count = _pairing_last_attempt_count(local_pairing)
         if child is not None:
-            child = preserve_mutant_symmetry(child, creator=local_pairing)
+            creator = local_pairing
+            if isinstance(local_pairing, FragmentThenStructuralPairing):
+                creator = (
+                    local_pairing.fragment
+                    if isinstance(desc, str)
+                    and desc.startswith("pairing: symmetry_fragment")
+                    else local_pairing.structural
+                )
+            child = preserve_mutant_symmetry(child, creator=creator)
         if child is None:
             return _outcome(
                 None, None, "pairing_failed", applied=False, requested=False
@@ -1076,9 +1098,29 @@ def _build_offspring_jobs_for_wave(
 ) -> list[dict[str, Any]]:
     """Select parents and assemble up to ``jobs_target`` offspring job payloads."""
     jobs: list[dict[str, Any]] = []
+    exact_target = (
+        normalize_point_group(offspring_ctx.validation.target_point_group)
+        if enforce_exact_symmetry(offspring_ctx.system_type)
+        else None
+    )
     for _ in range(jobs_target):
         t0 = perf_counter()
-        candidates = population.get_two_candidates()
+        if exact_target is not None:
+            n_core = (
+                int(offspring_ctx.adsorbate_definition.n_core)
+                if offspring_ctx.adsorbate_definition is not None
+                else None
+            )
+            candidates = population.get_two_symmetric_candidates(
+                point_group=exact_target,
+                tol=float(offspring_ctx.validation.symmetry_tol),
+                rmsd_max=float(offspring_ctx.validation.symmetry_rmsd_max),
+                n_slab=offspring_ctx.n_slab,
+                n_core=n_core,
+                adsorbate_definition=offspring_ctx.adsorbate_definition,
+            )
+        else:
+            candidates = population.get_two_candidates()
         state.t_parent_select_s += perf_counter() - t0
         if candidates is None:
             state.parent_selection_misses += 1
@@ -1371,7 +1413,7 @@ class _PipelineGenerationHooks:
     profile_counters: dict[str, int]
     wave_target: int
     relaxer: Any
-    profile_timings: dict[str, float]
+    profile_timings: dict[str, Any]
     commit_kwargs: dict[str, Any]
     eligible_count: int = 0
     ineligible_count: int = 0
@@ -1551,7 +1593,7 @@ def ga_go(
             ``relaxer`` is supplied.
     """
     profile_t0 = perf_counter()
-    profile_timings: dict[str, float] = {}
+    profile_timings: dict[str, Any] = {}
     profile_counters: dict[str, int] = {
         "offspring_created": 0,
         "offspring_relaxed": 0,
@@ -1798,7 +1840,9 @@ def ga_go(
         use_adaptive=use_adaptive_mutations,
         system_type=system_type,
         n_slab=n_fixed if policy.slab_is_search_target else n_slab,
-        surface_normal_axis=(surface_config.surface_normal_axis if surface_mode else 2),
+        surface_normal_axis=(
+            surface_config.surface_normal_axis if surface_config is not None else 2
+        ),
         adsorbate_definition=adsorbate_definition,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
         adsorbate_fragment_template=adsorbate_fragment_template,
@@ -1833,6 +1877,10 @@ def ga_go(
             # search_composition already contains the mobile top-layer atoms.
             n_total = int(n_fixed) + len(search_composition)
         elif surface_mode:
+            if surface_config is None:
+                raise SCGOValidationError(
+                    "surface_config is required when surface_mode is enabled"
+                )
             n_total = len(surface_config.slab) + len(search_composition)
         else:
             n_total = len(composition)
@@ -2289,7 +2337,9 @@ def ga_go(
                 use_mic=comp_mic,
                 slab_for_pairing=_picklable_atoms_copy(slab_for_pairing),
                 surface_normal_axis=(
-                    surface_config.surface_normal_axis if surface_mode else 2
+                    surface_config.surface_normal_axis
+                    if surface_config is not None
+                    else 2
                 ),
                 adsorbate_definition=adsorbate_definition,
                 validation=validation,

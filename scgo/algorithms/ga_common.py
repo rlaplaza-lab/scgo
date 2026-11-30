@@ -68,8 +68,10 @@ from scgo.surface.deposition import (
     create_deposited_cluster_batch,
 )
 from scgo.surface.partition import resolve_slab_search_partition
+from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.operators import (
     DualSymmetricPairing,
+    FragmentThenStructuralPairing,
     SymmetricCoreMutation,
     SymmetricCorePairing,
     SymmetryFragmentMutation,
@@ -948,6 +950,7 @@ def create_ga_pairing(
     CutAndSplicePairing
     | DualCutAndSplicePairing
     | DualSymmetricPairing
+    | FragmentThenStructuralPairing
     | SymmetricCorePairing
 ):
     """Create a cut-and-splice pairing operator for GA evolution.
@@ -1129,7 +1132,17 @@ def create_ga_pairing(
         n_core=n_core_sym,
         adsorbate_definition=adsorbate_definition,
     )
-    return pairing
+    fragment = SymmetryFragmentPairing(
+        system_type=system_type,
+        target_point_group=None,
+        symmetry_tol=symmetry_tol,
+        symmetry_rmsd_max=symmetry_rmsd_max,
+        n_slab=n_slab_sym,
+        n_core=n_core_sym,
+        adsorbate_definition=adsorbate_definition,
+        rng=get_child_rng_or_none(rng),
+    )
+    return FragmentThenStructuralPairing(fragment, pairing)
 
 
 # How root weight-table keys fan out onto partitioned operator variants
@@ -1873,6 +1886,8 @@ def draw_successful_mutation(
         mutant = operator.mutate(atoms)
         if mutant is not None:
             mutant = preserve_mutant_symmetry(mutant, creator=operator)
+        if mutant is not None and not exact_operator_child_ok(operator, mutant):
+            mutant = None
         if mutant is not None and _moved_past_identity(atoms, mutant):
             return mutant, tried_names
     return None, tried_names
@@ -1899,6 +1914,8 @@ def apply_unary_exploration(
         tried_names.append(name)
         if mutant is not None:
             mutant = preserve_mutant_symmetry(mutant, creator=operator)
+        if mutant is not None and not exact_operator_child_ok(operator, mutant):
+            mutant = None
         if mutant is not None and _moved_past_identity(atoms, mutant):
             return mutant, tried_names
     return None, tried_names
@@ -2041,13 +2058,13 @@ def select_population_class(
     logger,
     *,
     verbosity: int = 1,
-) -> tuple[type, dict]:
+) -> tuple[type[typing.Any], dict[str, typing.Any]]:
     """Select Population class and kwargs for the fitness strategy."""
     fitness_strategy = _as_fitness_strategy(fitness_strategy)
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
-        PopulationClass = FitnessStrategyPopulation
-        population_kwargs = {
+        population_class: type[typing.Any] = FitnessStrategyPopulation
+        population_kwargs: dict[str, typing.Any] = {
             "fitness_strategy": fitness_strategy,
             "diversity_scorer": diversity_scorer,
             "diversity_update_interval": diversity_update_interval,
@@ -2059,10 +2076,10 @@ def select_population_class(
             verbosity=verbosity,
         )
     else:
-        PopulationClass = Population
+        population_class = Population
         population_kwargs = {}
 
-    return PopulationClass, population_kwargs
+    return population_class, population_kwargs
 
 
 def log_early_stopping_info(

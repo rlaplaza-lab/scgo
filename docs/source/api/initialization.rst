@@ -31,10 +31,13 @@ deposition:
      - Iterative random placement with clash and connectivity checks; retries
        relax placement radii within user bounds.
    * - ``template``
-     - Icosahedral / decahedral / octahedral templates when available for the
-       target size. Exact magic-number shells are preferred; near-match
-       adjustment from the nearest magic number is only attempted when the
-       size is within ``MAGIC_NUMBER_TOLERANCE`` (default ±2). Falls back to
+     - Icosahedral / decahedral / octahedral (and related) polyhedra when the
+       size is a magic number; near-match adjustment from the nearest magic
+       number only within ``MAGIC_NUMBER_TOLERANCE`` (default ±2). In addition,
+       discovery adds one Wyckoff-assembled seed per selected finite point
+       group (``symmetry:<PG>``): order ≥2 (order ≥4 above 24 atoms), and a
+       high-yield allowlist above 48 atoms. Explicit ``symmetry:<PG>`` still
+       accepts any finite group molsymm can plan. Falls back to
        ``random_spherical`` when no usable template is produced.
 
 Atom ordering (multi-element GA)

@@ -674,6 +674,10 @@ def test_surface_with_target_keeps_cartesian_operators(rng) -> None:
         exploratory_crossover_probability=0.2,
     )
     assert not isinstance(pairing, DualSymmetricPairing)
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    assert isinstance(pairing, FragmentThenStructuralPairing)
+    assert pairing.fragment.target_point_group is None
 
     ops, name_map = create_mutation_operators(
         composition=composition,
@@ -1023,40 +1027,73 @@ def _ensure_pairing_parents(
     parent_a: Atoms,
     parent_b: Atoms,
 ) -> tuple[Atoms, Atoms, float]:
-    """Return ``(A, B, sep)`` with Kabsch separation ≥ ``SYMMETRY_PAIRING_PARENT_SEP_MIN``."""
+    """Return ``(A, B, sep)`` with Kabsch separation ≥ ``SYMMETRY_PAIRING_PARENT_SEP_MIN``.
+
+    Prefer pairs whose AU blend still passes the exact-gas geometry gate.
+    """
+    from scgo.symmetry.representatives import blend_core_representatives
 
     def _sep(other: Atoms) -> float:
         return kabsch_rmsd(parent_a.get_positions(), other.get_positions())
 
-    candidates = [parent_b, build_case_cluster(case, np.random.default_rng(77_777))]
+    def _blend_ok(other: Atoms) -> bool:
+        kids: list[Atoms] = []
+        for seed in range(6):
+            child, _n = blend_core_representatives(
+                parent_a,
+                other,
+                np.random.default_rng(seed),
+                point_group=case.point_group,
+                tol=SYMMETRY_TEST_TOL,
+                rmsd_max=1.0,
+            )
+            if child is not None:
+                kids.append(child)
+        if not kids:
+            return False
+        if len(kids) == 1:
+            return True
+        return mean_pairwise_kabsch_rmsd(kids) >= SYMMETRY_PAIRING_CHILD_PAIR_RMSD_MIN
+
+    candidates = [
+        parent_b,
+        build_case_cluster(case, np.random.default_rng(77_777)),
+        build_case_cluster(case, np.random.default_rng(91_101)),
+        build_case_cluster(case, np.random.default_rng(100_000)),
+    ]
     best = parent_b
     best_sep = _sep(best)
     for seed_i, cand in enumerate(candidates):
         cur = cand
-        for strength in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
-            if _sep(cur) >= SYMMETRY_PAIRING_PARENT_SEP_MIN:
-                return parent_a, cur, _sep(cur)
-            mut = SymmetricCoreMutation(
-                system_type="gas_cluster",
-                target_point_group=case.point_group,
-                symmetry_tol=SYMMETRY_TEST_TOL,
-                symmetry_rmsd_max=1.0,
-                rng=np.random.default_rng(91_002 + seed_i * 1000 + int(strength * 100)),
-                move_strength=strength,
-                move_frac=1.0,
-            )
-            moved, _ = mut.get_new_individual([cur])
-            if moved is None:
-                continue
-            cur = moved
+        for strength in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
+            if strength > 0.0:
+                mut = SymmetricCoreMutation(
+                    system_type="gas_cluster",
+                    target_point_group=case.point_group,
+                    symmetry_tol=SYMMETRY_TEST_TOL,
+                    symmetry_rmsd_max=1.0,
+                    rng=np.random.default_rng(
+                        91_002 + seed_i * 1000 + int(strength * 100)
+                    ),
+                    move_strength=strength,
+                    move_frac=1.0,
+                )
+                moved, _ = mut.get_new_individual([cur])
+                if moved is None:
+                    continue
+                cur = moved
             sep = _sep(cur)
             if sep > best_sep:
                 best, best_sep = cur, sep
-            if sep >= SYMMETRY_PAIRING_PARENT_SEP_MIN:
+            if sep >= SYMMETRY_PAIRING_PARENT_SEP_MIN and _blend_ok(cur):
                 return parent_a, cur, sep
     assert best_sep >= SYMMETRY_PAIRING_PARENT_SEP_MIN, (
         f"{case.label}: could not separate parents "
         f"({best_sep:.4f} Å < {SYMMETRY_PAIRING_PARENT_SEP_MIN})"
+    )
+    assert _blend_ok(best), (
+        f"{case.label}: could not find separated parents with a diverse "
+        "geometry-ok AU blend"
     )
     return parent_a, best, best_sep
 
@@ -1073,7 +1110,7 @@ def test_blend_core_representatives_succeeds(case: SymmetryClusterCase, rng) -> 
     parent_a = build_case_cluster(case, rng)
     parent_b = build_case_cluster(case, np.random.default_rng(91_101))
     parent_a, parent_b, parent_sep = _ensure_pairing_parents(case, parent_a, parent_b)
-    child = blend_core_representatives(
+    child, _n_tried = blend_core_representatives(
         parent_a,
         parent_b,
         rng,
@@ -1400,7 +1437,7 @@ def test_dinfh_blend_keeps_distinct_shells(monkeypatch) -> None:
         ],
     )
     n = len(parent_a)
-    child = reps._blend_infinite_group_cores(
+    child, _n_tried = reps._blend_infinite_group_cores(
         parent_a,
         parent_b,
         np.random.default_rng(0),
@@ -1465,3 +1502,316 @@ def test_ase_batch_relaxer_survives_off_group_structure(rng) -> None:
     assert len(results) == 2
     for _energy, relaxed in results:
         assert not any(isinstance(c, PointGroupProjection) for c in relaxed.constraints)
+
+
+def test_blend_tries_next_weight_on_geometry_miss(monkeypatch, rng) -> None:
+    import scgo.symmetry.representatives as reps
+
+    case = next(c for c in SYMMETRY_PAIRING_BLEND_CASES)
+    parent_a = build_case_cluster(case, rng)
+    parent_b = build_case_cluster(case, np.random.default_rng(91_101))
+    parent_a, parent_b, _sep = _ensure_pairing_parents(case, parent_a, parent_b)
+    calls = {"n": 0}
+
+    def _ok(atoms, *, start, end):
+        calls["n"] += 1
+        return calls["n"] > 1
+
+    monkeypatch.setattr(reps, "child_geometry_ok", _ok)
+    monkeypatch.setattr(reps, "_BLEND_WEIGHTS", (0.5, 0.35, 0.65))
+    child, n_tried = reps.blend_core_representatives(
+        parent_a,
+        parent_b,
+        np.random.default_rng(0),
+        point_group=case.point_group,
+        tol=SYMMETRY_TEST_TOL,
+        rmsd_max=1.0,
+    )
+    assert child is not None
+    assert n_tried >= 2
+
+
+def test_blend_all_weights_fail_returns_none(monkeypatch, rng) -> None:
+    import scgo.symmetry.representatives as reps
+
+    case = next(c for c in SYMMETRY_PAIRING_BLEND_CASES)
+    parent_a = build_case_cluster(case, rng)
+    parent_b = build_case_cluster(case, np.random.default_rng(91_101))
+    parent_a, parent_b, _sep = _ensure_pairing_parents(case, parent_a, parent_b)
+    monkeypatch.setattr(reps, "child_geometry_ok", lambda *a, **k: False)
+    monkeypatch.setattr(reps, "_BLEND_WEIGHTS", (0.5, 0.35, 0.65))
+    child, n_tried = reps.blend_core_representatives(
+        parent_a,
+        parent_b,
+        np.random.default_rng(0),
+        point_group=case.point_group,
+        tol=SYMMETRY_TEST_TOL,
+        rmsd_max=1.0,
+    )
+    assert child is None
+    assert n_tried == len(reps._BLEND_WEIGHTS)
+
+
+def _stamp_dummy_arm(arm) -> None:
+    arm.symmetry_system_type = "gas_cluster"
+    arm.target_point_group = "C2v"
+    arm.symmetry_tol = 1e-3
+    arm.symmetry_rmsd_max = 0.05
+    arm.symmetry_n_slab = 0
+    arm.symmetry_n_core = None
+    arm.symmetry_adsorbate_definition = None
+
+
+def test_dual_falls_back_on_primary_geometry_miss(monkeypatch) -> None:
+    import scgo.symmetry.operators as op_mod
+
+    class _Arm:
+        def __init__(self, child, attempts: int, label: str) -> None:
+            self._child = child
+            self.last_attempt_count = attempts
+            self.descriptor = label
+            _stamp_dummy_arm(self)
+
+        def get_new_individual(self, parents):
+            return self._child, self.descriptor
+
+    good = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    bad = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]])
+    primary = _Arm(bad, 2, "primary")
+    secondary = _Arm(good, 3, "secondary")
+    dual = DualSymmetricPairing(
+        primary,
+        secondary,
+        primary_probability=1.0,
+        rng=np.random.default_rng(0),
+    )
+    monkeypatch.setattr(
+        op_mod,
+        "child_geometry_ok",
+        lambda atoms, *, start, end: atoms is good,
+    )
+    child, desc = dual.get_new_individual([good, bad])
+    assert child is good
+    assert desc == "secondary"
+    assert dual.last_attempt_count == 5
+
+
+def test_dual_keeps_valid_primary(monkeypatch) -> None:
+    import scgo.symmetry.operators as op_mod
+
+    good = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    called = {"secondary": False}
+
+    class _Primary:
+        last_attempt_count = 1
+        descriptor = "primary"
+
+        def __init__(self) -> None:
+            _stamp_dummy_arm(self)
+
+        def get_new_individual(self, parents):
+            return good, self.descriptor
+
+    class _Secondary:
+        last_attempt_count = 4
+        descriptor = "secondary"
+
+        def __init__(self) -> None:
+            _stamp_dummy_arm(self)
+
+        def get_new_individual(self, parents):
+            called["secondary"] = True
+            return None, self.descriptor
+
+    dual = DualSymmetricPairing(
+        _Primary(),
+        _Secondary(),
+        primary_probability=1.0,
+        rng=np.random.default_rng(0),
+    )
+    monkeypatch.setattr(op_mod, "child_geometry_ok", lambda *a, **k: True)
+    child, desc = dual.get_new_individual([good, good])
+    assert child is good
+    assert desc == "primary"
+    assert called["secondary"] is False
+    assert dual.last_attempt_count == 1
+
+
+def test_dual_both_fail_returns_none(monkeypatch) -> None:
+    import scgo.symmetry.operators as op_mod
+
+    pair = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+
+    class _Arm:
+        last_attempt_count = 2
+        descriptor = "arm"
+
+        def __init__(self) -> None:
+            _stamp_dummy_arm(self)
+
+        def get_new_individual(self, parents):
+            return pair, self.descriptor
+
+    dual = DualSymmetricPairing(
+        _Arm(),
+        _Arm(),
+        primary_probability=1.0,
+        rng=np.random.default_rng(0),
+    )
+    monkeypatch.setattr(op_mod, "child_geometry_ok", lambda *a, **k: False)
+    child, _desc = dual.get_new_individual([pair, pair])
+    assert child is None
+    assert dual.last_attempt_count == 4
+
+
+def test_draw_successful_mutation_skips_geometry_miss(monkeypatch) -> None:
+    from ase_ga.offspring_creator import OperationSelector
+
+    import scgo.algorithms.ga_common as ga_mod
+    from scgo.algorithms.ga_common import draw_successful_mutation
+
+    parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    good = parent.copy()
+    good.positions[1, 0] += 0.2
+    bad = parent.copy()
+    bad.positions[1, 0] += 0.1
+
+    class _Op:
+        def __init__(self, child) -> None:
+            self._child = child
+            self.symmetry_system_type = "gas_cluster"
+            self.target_point_group = "C2v"
+            self.symmetry_n_slab = 0
+            self.symmetry_n_core = None
+            self.symmetry_adsorbate_definition = None
+
+        def mutate(self, atoms):
+            return self._child.copy()
+
+    ops = [_Op(bad), _Op(good)]
+    selector = OperationSelector([1.0, 1.0], ops, rng=np.random.default_rng(0))
+    index_to_name = {0: "rattle", 1: "symmetry_fragment"}
+    monkeypatch.setattr(
+        ga_mod,
+        "exact_operator_child_ok",
+        lambda operator, atoms: abs(atoms.positions[1, 0] - good.positions[1, 0])
+        < 1e-8,
+    )
+    monkeypatch.setattr(
+        ga_mod,
+        "preserve_mutant_symmetry",
+        lambda mutant, creator=None: mutant,
+    )
+    mutant, tried = draw_successful_mutation(selector, parent, index_to_name)
+    assert mutant is not None
+    assert abs(mutant.positions[1, 0] - good.positions[1, 0]) < 1e-8
+    assert len(tried) >= 1
+
+
+def test_fragment_then_structural_skips_c1_and_uses_structural() -> None:
+    from scgo.symmetry.metadata import TAG_POINT_GROUP, TAG_POINT_GROUP_ORDER
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    parent_a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    parent_b = parent_a.copy()
+    set_tags(
+        parent_a,
+        **{TAG_POINT_GROUP: "C1", TAG_POINT_GROUP_ORDER: 1},
+    )
+    set_tags(
+        parent_b,
+        **{TAG_POINT_GROUP: "C2v", TAG_POINT_GROUP_ORDER: 4},
+    )
+    called = {"fragment": False, "structural": False}
+
+    class _Frag:
+        last_attempt_count = 1
+        target_point_group = None
+
+        def get_new_individual(self, parents):
+            called["fragment"] = True
+            return Atoms("Pt"), "pairing: symmetry_fragment detected"
+
+    class _Struct:
+        last_attempt_count = 2
+        descriptor = "structural"
+
+        def get_new_individual(self, parents):
+            called["structural"] = True
+            return parents[0].copy(), "pairing: cut_and_splice"
+
+    wrap = FragmentThenStructuralPairing(_Frag(), _Struct())
+    child, desc = wrap.get_new_individual([parent_a, parent_b])
+    assert called["fragment"] is False
+    assert called["structural"] is True
+    assert child is not None
+    assert "cut_and_splice" in desc
+
+
+def test_fragment_then_structural_uses_fragment_for_high_symmetry() -> None:
+    from scgo.symmetry.metadata import TAG_POINT_GROUP, TAG_POINT_GROUP_ORDER
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    parent_a = Atoms("Pt4", positions=np.zeros((4, 3)))
+    parent_b = parent_a.copy()
+    set_tags(
+        parent_a,
+        **{TAG_POINT_GROUP: "C2v", TAG_POINT_GROUP_ORDER: 4},
+    )
+    set_tags(
+        parent_b,
+        **{TAG_POINT_GROUP: "Cs", TAG_POINT_GROUP_ORDER: 2},
+    )
+    called = {"structural": False}
+    frag_child = parent_a.copy()
+
+    class _Frag:
+        last_attempt_count = 1
+        target_point_group = None
+
+        def get_new_individual(self, parents):
+            return frag_child, "pairing: symmetry_fragment detected"
+
+    class _Struct:
+        last_attempt_count = 2
+
+        def get_new_individual(self, parents):
+            called["structural"] = True
+            return None, "pairing: cut_and_splice"
+
+    wrap = FragmentThenStructuralPairing(_Frag(), _Struct())
+    child, desc = wrap.get_new_individual([parent_a, parent_b])
+    assert child is frag_child
+    assert called["structural"] is False
+    assert desc.startswith("pairing: symmetry_fragment")
+    assert wrap.fragment.target_point_group is None
+
+
+def test_create_ga_pairing_non_gas_target_wraps_fragment() -> None:
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "CuAgAu_Cs")
+    atoms = build_case_cluster(case, np.random.default_rng(0))
+    slab = Atoms(
+        "Cu4",
+        positions=[[0, 0, 0], [2.5, 0, 0], [0, 2.5, 0], [2.5, 2.5, 0]],
+        cell=[10, 10, 20],
+        pbc=[True, True, False],
+    )
+    template = slab + atoms
+    template.set_cell(slab.get_cell())
+    template.set_pbc(slab.get_pbc())
+    pairing = create_ga_pairing(
+        template,
+        len(atoms),
+        np.random.default_rng(0),
+        system_type="surface_cluster",
+        composition=composition_list(case),
+        blmin=build_blmin(composition_list(case)),
+        slab_atoms=slab,
+        target_point_group=case.point_group,
+        exploratory_crossover_probability=0.0,
+    )
+    assert isinstance(pairing, FragmentThenStructuralPairing)
+    assert not isinstance(pairing, DualSymmetricPairing)
+    assert pairing.fragment.target_point_group is None

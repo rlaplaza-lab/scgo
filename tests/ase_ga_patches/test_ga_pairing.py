@@ -152,7 +152,10 @@ def test_create_ga_pairing_returns_single_operator_when_explore_probability_zero
         default_rng(0),
         exploratory_crossover_probability=0.0,
     )
-    assert isinstance(pairing, CutAndSplicePairing)
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    assert isinstance(pairing, FragmentThenStructuralPairing)
+    assert isinstance(pairing.structural, CutAndSplicePairing)
 
 
 def test_cut_and_splice_constructor_rejects_legacy_randomstate():
@@ -358,9 +361,13 @@ def test_create_ga_pairing_cluster_adsorbate_mixes_all_moieties():
         adsorbate_definition=ads,
         exploratory_crossover_probability=0.0,
     )
-    assert pairing.use_tags is True
-    assert pairing.target_tags is None
-    assert pairing.split_core_tag is True
+    from scgo.symmetry.operators import FragmentThenStructuralPairing
+
+    assert isinstance(pairing, FragmentThenStructuralPairing)
+    structural = pairing.structural
+    assert structural.use_tags is True
+    assert structural.target_tags is None
+    assert structural.split_core_tag is True
 
 
 def test_max_feasible_both_parent_atoms_for_rigid_groups():

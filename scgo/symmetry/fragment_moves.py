@@ -15,6 +15,7 @@ from scgo.symmetry.analyze import (
     analyze_cluster_symmetry,
     molsymm_analysis_for_core,
 )
+from scgo.symmetry.child_geometry import child_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import contains_required_point_group, normalize_point_group
 from scgo.symmetry.representatives import (
@@ -409,6 +410,13 @@ def mutate_core_fragment(
         "ref_pos": pos,
     }
 
+    def _take(accepted: Atoms | None) -> Atoms | None:
+        if accepted is None:
+            return None
+        if pg is not None and not child_geometry_ok(accepted, start=start, end=end):
+            return None
+        return accepted
+
     # 1) Freest sites: mild scale of free radial component, else kick.
     for _n_axes, _span, site in _site_freedom(free_axes, len(reps)):
         axes = free_axes[site] if site < len(free_axes) else []
@@ -424,13 +432,17 @@ def mutate_core_fragment(
                 factor = _scale_factor(rng, free_len)
                 trial_reps = new_reps.copy()
                 trial_reps[site] = center + (delta - free) + factor * free
-                accepted = _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
+                accepted = _take(
+                    _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
+                )
                 if accepted is not None:
                     return accepted
         for strength in (0.18, 0.12, 0.08):
             trial_reps = pos[reps].copy()
             trial_reps[site] = _kick_along_axes(trial_reps[site], axes, rng, strength)
-            accepted = _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
+            accepted = _take(
+                _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
+            )
             if accepted is not None:
                 return accepted
 
@@ -446,7 +458,7 @@ def mutate_core_fragment(
     i, j, _d = max(pairs, key=lambda t: t[2])
     new_reps = pos[reps].copy()
     new_reps[i], new_reps[j] = new_reps[j].copy(), new_reps[i].copy()
-    return _reconstruct_accepted(atoms, frag, new_reps, **accept_kw)
+    return _take(_reconstruct_accepted(atoms, frag, new_reps, **accept_kw))
 
 
 def mutate_core_operators(

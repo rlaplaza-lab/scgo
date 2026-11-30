@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -165,10 +167,13 @@ def test_create_ga_pairing_surface_requires_matching_template(pt_slab: Atoms) ->
         slab_atoms=pt_slab,
         system_type="surface_cluster",
     )
-    if hasattr(pairing, "primary"):
-        assert len(pairing.primary.slab) == n_slab
+    structural: Any = getattr(pairing, "structural", pairing)
+    if hasattr(structural, "primary"):
+        assert len(structural.primary.slab) == n_slab
+    elif hasattr(structural, "slab"):
+        assert len(structural.slab) == n_slab
     else:
-        assert len(pairing.slab) == n_slab
+        assert len(structural.exploratory.slab) == n_slab
 
 
 def test_attach_slab_constraints_fix_all(pt_slab: Atoms) -> None:

@@ -11,6 +11,7 @@ from scgo.utils.lazy_exports import lazy_submodule_dir, lazy_submodule_getattr
 __all__ = [
     "ClusterSymmetry",
     "DualSymmetricPairing",
+    "FragmentThenStructuralPairing",
     "PointGroupProjection",
     "SymmetricCoreMutation",
     "SymmetricCorePairing",
@@ -24,7 +25,9 @@ __all__ = [
     "bh_uses_representative_moves",
     "blend_core_representatives",
     "build_symmetric_cluster",
+    "build_wyckoff_cluster",
     "contains_required_point_group",
+    "iter_finite_point_groups",
     "displace_core_representatives_along_free_axes",
     "enforce_exact_symmetry",
     "exchange_core_fragments",
@@ -47,6 +50,10 @@ __all__ = [
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "ClusterSymmetry": ("scgo.symmetry.analyze", "ClusterSymmetry"),
     "DualSymmetricPairing": ("scgo.symmetry.operators", "DualSymmetricPairing"),
+    "FragmentThenStructuralPairing": (
+        "scgo.symmetry.operators",
+        "FragmentThenStructuralPairing",
+    ),
     "PointGroupProjection": ("scgo.symmetry.constraints", "PointGroupProjection"),
     "SymmetricCoreMutation": ("scgo.symmetry.operators", "SymmetricCoreMutation"),
     "SymmetricCorePairing": ("scgo.symmetry.operators", "SymmetricCorePairing"),
@@ -81,10 +88,12 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "blend_core_representatives",
     ),
     "build_symmetric_cluster": ("scgo.symmetry.assembly", "build_symmetric_cluster"),
+    "build_wyckoff_cluster": ("scgo.symmetry.assembly", "build_wyckoff_cluster"),
     "contains_required_point_group": (
         "scgo.symmetry.policy",
         "contains_required_point_group",
     ),
+    "iter_finite_point_groups": ("scgo.symmetry.policy", "iter_finite_point_groups"),
     "displace_core_representatives_along_free_axes": (
         "scgo.symmetry.representatives",
         "displace_core_representatives_along_free_axes",

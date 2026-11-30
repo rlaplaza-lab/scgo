@@ -158,7 +158,7 @@ def _get_or_create_rotated_variants(
 
 ICOSAHEDRON_SHELL_TO_ATOMS: dict[int, int] = {1: 1, 2: 13, 3: 55, 4: 147, 5: 309}
 
-_TEMPLATE_REGISTRY = {}
+_TEMPLATE_REGISTRY: dict[str, dict[str, Any]] = {}
 # Keyed by (n_atoms, connectivity_factor): the connectivity factor changes both
 # the probed geometry and the validation threshold, so it must be part of the key.
 _VALID_TEMPLATE_TYPES_CACHE: dict[tuple[int, float], tuple[str, ...]] = {}
@@ -1519,6 +1519,7 @@ def generate_template_structure(
             - "cube": Cubic structure
             - "cuboctahedron": Cuboctahedral structure
             - "truncated_octahedron": Truncated octahedral structure
+            - "symmetry:<PG>": Wyckoff-assembled seed for point group ``PG``
         rng: Optional random number generator
         connectivity_factor: Factor for connectivity threshold
 
@@ -1544,6 +1545,28 @@ def generate_template_structure(
                 if result is not None:
                     return result
         return None
+
+    if template_type.startswith("symmetry:"):
+        # Lazy import: symmetry_templates → assembly would cycle at package load.
+        from .symmetry_templates import (
+            generate_symmetry_template_for_group,
+            parse_symmetry_template_type,
+        )
+
+        symmetry_pg = parse_symmetry_template_type(template_type)
+        if symmetry_pg is None:
+            logger.warning("Unknown template type: %s", template_type)
+            return None
+        symbols = (
+            list(composition)
+            if len(composition) == n_atoms
+            else _cycle_composition_to_length(composition, n_atoms)
+        )
+        return generate_symmetry_template_for_group(
+            symbols,
+            symmetry_pg,
+            connectivity_factor=connectivity_factor,
+        )
 
     gen_func = _TEMPLATE_GENERATORS.get(template_type)
     if gen_func is None:
@@ -1801,11 +1824,17 @@ def generate_template_matches(
 ) -> list[Atoms]:
     """Generate template structures for the target size.
 
-    Provides both exact and near-match template generation in a single interface.
-    Exact matches when ``n_atoms`` is a magic number; near matches by adjusting
-    from the nearest magic number only when ``n_atoms`` is within
-    :data:`~scgo.initialization.initialization_config.MAGIC_NUMBER_TOLERANCE`
-    of that magic number.
+    Provides polyhedral and symmetry-assembled templates in a single interface.
+
+    - **Polyhedra:** exact matches when ``n_atoms`` is a magic number; near
+      matches by adjusting from the nearest magic number only when ``n_atoms``
+      is within
+      :data:`~scgo.initialization.initialization_config.MAGIC_NUMBER_TOLERANCE`
+      of that magic number.
+    - **Symmetry:** when ``include_exact`` is True, one Wyckoff-assembled seed
+      per discovery point group (order ≥2, ≥4 above 24 atoms; high-yield
+      allowlist above 48). Explicit ``symmetry:<PG>`` still accepts any finite
+      group molsymm can plan.
 
     Args:
         composition: Target composition
@@ -1815,15 +1844,34 @@ def generate_template_matches(
         placement_radius_scaling: Scaling for atom placement (needed for near matches)
         min_distance_factor: Factor for minimum distance checks
         connectivity_factor: Factor for connectivity threshold
-        include_exact: If True, generate exact matches when n_atoms is a magic number
-        include_near: If True, generate near matches when n_atoms is within
-            ``MAGIC_NUMBER_TOLERANCE`` of a magic number
+        include_exact: If True, generate exact polyhedral matches when n_atoms
+            is a magic number, and always generate discovery symmetry templates
+        include_near: If True, generate near polyhedral matches when n_atoms is
+            within ``MAGIC_NUMBER_TOLERANCE`` of a magic number
 
     Returns:
         List of Atoms objects with template structures
     """
     rng = ensure_rng_or_create(rng)
     results: list[Atoms] = []
+
+    if include_exact and composition and n_atoms > 0:
+        # Lazy import: symmetry_templates → assembly would cycle at package load.
+        from .symmetry_templates import generate_symmetry_template_matches
+
+        symbols = (
+            list(composition)
+            if len(composition) == n_atoms
+            else _cycle_composition_to_length(composition, n_atoms)
+        )
+        results.extend(
+            generate_symmetry_template_matches(
+                symbols,
+                cell_side=cell_side,
+                min_distance_factor=min_distance_factor,
+                connectivity_factor=connectivity_factor,
+            )
+        )
 
     nearest_magic: int | None = get_nearest_magic_number(n_atoms)
     if nearest_magic is None:

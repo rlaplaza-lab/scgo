@@ -5,12 +5,14 @@ proposing structures to pair.
 from __future__ import annotations
 
 from math import sqrt, tanh
+from typing import Any
 
 import numpy as np
 from ase.db.core import now
 
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag
+from scgo.symmetry.pair_selection import select_symmetric_parent_pair
 from scgo.utils.fitness_strategies import (
     FitnessStrategy,
     calculate_fitness,
@@ -116,7 +118,7 @@ class Population:
         self.use_extinct = use_extinct
         self.rng = ensure_rng_or_create(rng)
         self.run_id = run_id
-        self.pop = []
+        self.pop: list[Any] = []
         self.pairs = None
         self.all_cand = None
         self.__initialize_pop__()
@@ -348,6 +350,28 @@ class Population:
             if not used_before:
                 break
         return (c1.copy(), c2.copy())
+
+    def get_two_symmetric_candidates(
+        self,
+        *,
+        point_group: str,
+        tol: float,
+        rmsd_max: float,
+        n_slab: int = 0,
+        n_core: int | None = None,
+        adsorbate_definition=None,
+    ):
+        """Fitness-weighted AU-compatible parents for exact-gas crossover."""
+        return select_symmetric_parent_pair(
+            self,
+            self.rng,
+            point_group=point_group,
+            tol=tol,
+            rmsd_max=rmsd_max,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+        )
 
     def _write_log(self):
         """Writes the population to a logfile.

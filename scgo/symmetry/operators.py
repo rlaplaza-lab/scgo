@@ -9,13 +9,22 @@ from ase import Atoms
 from numpy.random import Generator
 
 from scgo.exceptions import SCGOValidationError
-from scgo.symmetry.metadata import apply_symmetry_tags, is_symmetry_broken
+from scgo.symmetry.analyze import resolve_core_bounds
+from scgo.symmetry.child_geometry import child_geometry_ok
+from scgo.symmetry.metadata import (
+    TAG_POINT_GROUP,
+    TAG_POINT_GROUP_ORDER,
+    apply_symmetry_tags,
+    is_symmetry_broken,
+    read_symmetry_tags,
+)
 from scgo.symmetry.policy import (
     contains_required_point_group,
     enforce_exact_symmetry,
     normalize_point_group,
     point_group_applies,
 )
+from scgo.symmetry.representatives import _INFINITE_POINT_GROUPS
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.policy import SystemType
 
@@ -405,8 +414,7 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
             return None, self.descriptor
         from scgo.symmetry.representatives import blend_core_representatives
 
-        self.last_attempt_count = 3  # blend weight trials (shuffled)
-        child = blend_core_representatives(
+        child, n_tried = blend_core_representatives(
             parents[0],
             parents[1],
             self.rng,
@@ -417,6 +425,7 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
             tol=self.symmetry_tol,
             rmsd_max=self.symmetry_rmsd_max,
         )
+        self.last_attempt_count = int(n_tried)
         return _finish_individual(
             self,
             child,
@@ -481,11 +490,18 @@ class DualSymmetricPairing:
     """Mixer: fragment exchange or AU blend; falls back to the other on failure."""
 
     descriptor = "DualSymmetricPairing"
+    symmetry_system_type: SystemType
+    target_point_group: str | None
+    symmetry_tol: float
+    symmetry_rmsd_max: float
+    symmetry_n_slab: int
+    symmetry_n_core: int | None
+    symmetry_adsorbate_definition: AdsorbateDefinition | None
 
     def __init__(
         self,
-        primary: object,
-        secondary: object,
+        primary: Any,
+        secondary: Any,
         *,
         primary_probability: float = 0.5,
         rng: Generator | None = None,
@@ -496,16 +512,24 @@ class DualSymmetricPairing:
         self.primary_probability = float(primary_probability)
         self.rng = rng if rng is not None else np.random.default_rng()
         self.last_attempt_count = 0
-        for attr in (
-            "symmetry_system_type",
-            "target_point_group",
-            "symmetry_tol",
-            "symmetry_rmsd_max",
-            "symmetry_n_slab",
-            "symmetry_n_core",
-            "symmetry_adsorbate_definition",
-        ):
-            setattr(self, attr, getattr(primary, attr))
+        self.symmetry_system_type = primary.symmetry_system_type
+        self.target_point_group = primary.target_point_group
+        self.symmetry_tol = float(primary.symmetry_tol)
+        self.symmetry_rmsd_max = float(primary.symmetry_rmsd_max)
+        self.symmetry_n_slab = int(primary.symmetry_n_slab)
+        self.symmetry_n_core = primary.symmetry_n_core
+        self.symmetry_adsorbate_definition = primary.symmetry_adsorbate_definition
+
+    def _accept_geometry(self, indi: Atoms | None) -> bool:
+        if indi is None:
+            return False
+        start, end = resolve_core_bounds(
+            indi,
+            n_slab=self.symmetry_n_slab,
+            n_core=self.symmetry_n_core,
+            adsorbate_definition=self.symmetry_adsorbate_definition,
+        )
+        return child_geometry_ok(indi, start=start, end=end)
 
     def get_new_individual(self, parents):
         first, second = (
@@ -515,9 +539,57 @@ class DualSymmetricPairing:
         )
         indi, desc = first.get_new_individual(parents)
         self.last_attempt_count = int(getattr(first, "last_attempt_count", 0))
-        if indi is None:
-            indi, desc = second.get_new_individual(parents)
-            self.last_attempt_count += int(getattr(second, "last_attempt_count", 0))
+        if self._accept_geometry(indi):
+            return indi, desc
+        indi, desc = second.get_new_individual(parents)
+        self.last_attempt_count += int(getattr(second, "last_attempt_count", 0))
+        if self._accept_geometry(indi):
+            return indi, desc
+        return None, desc
+
+
+def _fragment_attempt_allowed(parents) -> bool:
+    """True when neither parent is known low-symmetry / broken / infinite."""
+    if len(parents) < 2:
+        return False
+    for parent in parents[:2]:
+        tags = read_symmetry_tags(parent)
+        if TAG_POINT_GROUP not in tags:
+            continue
+        if is_symmetry_broken(parent):
+            return False
+        pg = normalize_point_group(tags.get(TAG_POINT_GROUP))
+        if pg is None or pg in _INFINITE_POINT_GROUPS or pg == "C1":
+            return False
+        order = tags.get(TAG_POINT_GROUP_ORDER)
+        if order is not None and int(order) <= 1:
+            return False
+    return True
+
+
+class FragmentThenStructuralPairing:
+    """Try detected-group fragment exchange, then cut-and-splice."""
+
+    descriptor = "FragmentThenStructuralPairing"
+
+    def __init__(self, fragment: Any, structural: Any) -> None:
+        self.fragment = fragment
+        self.structural = structural
+        self.last_attempt_count = 0
+
+    def get_new_individual(self, parents):
+        self.last_attempt_count = 0
+        if _fragment_attempt_allowed(parents):
+            indi, desc = self.fragment.get_new_individual(parents)
+            self.last_attempt_count = int(
+                getattr(self.fragment, "last_attempt_count", 0)
+            )
+            if indi is not None:
+                return indi, desc
+        indi, desc = self.structural.get_new_individual(parents)
+        self.last_attempt_count += int(
+            getattr(self.structural, "last_attempt_count", 0)
+        )
         return indi, desc
 
 

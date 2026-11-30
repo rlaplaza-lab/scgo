@@ -64,6 +64,7 @@ from .initialization_config import (
     PACKING_EFFICIENCY_FCC_HCP,
     PLACEMENT_RADIUS_SCALING_DEFAULT,
     SEED_COMBINATION_STRATEGY_COUNT,
+    SYMMETRY_TEMPLATE_BASE_WEIGHT,
     TEMPLATE_BASE_WEIGHTS,
     TEMPLATE_DIVERSITY_BOOST_FACTOR,
     VACUUM_DEFAULT,
@@ -214,29 +215,27 @@ def _boltzmann_sample(
             )
 
     energies = np.array([e for e, _ in candidates])
-    min_energy = np.min(energies)
-    max_energy = np.max(energies)
+    min_energy = float(np.min(energies))
+    max_energy = float(np.max(energies))
 
     # Adaptive temperature if not provided
     if temperature is None:
         energy_spread = max_energy - min_energy
         if energy_spread < ENERGY_SPREAD_TOLERANCE:
             # All energies are essentially the same - use uniform sampling
-            selected_idx = rng.integers(0, len(candidates))
+            selected_idx = int(rng.integers(0, len(candidates)))
             energy, atoms = candidates[selected_idx]
             return energy, atoms.copy()
 
         # Use adaptive temperature based on energy spread
         # Clamp to reasonable range to avoid extreme weights
-        temperature = np.clip(
-            energy_spread / ENERGY_SPREAD_DIVISOR,
-            BOLTZMANN_TEMPERATURE_MIN,
-            BOLTZMANN_TEMPERATURE_MAX,
+        temperature = float(
+            np.clip(
+                energy_spread / ENERGY_SPREAD_DIVISOR,
+                BOLTZMANN_TEMPERATURE_MIN,
+                BOLTZMANN_TEMPERATURE_MAX,
+            )
         )
-
-    # At this point, temperature is guaranteed to be a float, but mypy can't narrow the type
-    if temperature is None:
-        raise SCGOValidationError("temperature must be a float after adaptive clamping")
 
     # Validate temperature
     if temperature <= 0:
@@ -249,7 +248,7 @@ def _boltzmann_sample(
     probabilities = weights / np.sum(weights)
 
     # Sample according to probabilities
-    selected_idx: int = int(rng.choice(len(candidates), p=probabilities))
+    selected_idx = int(rng.choice(len(candidates), p=probabilities))
     energy, atoms = candidates[selected_idx]
     return energy, atoms.copy()
 
@@ -277,8 +276,10 @@ def _calculate_template_weight(
         Weight for this template type; always non-negative so the weights can be
         normalized into a probability vector for ``rng.choice``.
     """
-    # Extract base weight from TEMPLATE_BASE_WEIGHTS
-    base_weight = TEMPLATE_BASE_WEIGHTS.get(template_type, 1.0)
+    if template_type.startswith("symmetry:"):
+        base_weight = SYMMETRY_TEMPLATE_BASE_WEIGHT
+    else:
+        base_weight = TEMPLATE_BASE_WEIGHTS.get(template_type, 1.0)
 
     # Boost less common template types for diversity
     type_count = template_type_counts.get(template_type, 0)

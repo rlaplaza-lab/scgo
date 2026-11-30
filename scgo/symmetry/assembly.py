@@ -671,6 +671,7 @@ def _finalize_symmetric_atoms(
     cell_side: float,
     tol: float,
     validate_fn: Callable[[Atoms], bool] | None,
+    apply_tags: bool = True,
 ) -> Atoms:
     """Cell, center, PG check, optional validate, and symmetry tags."""
     atoms = Atoms(symbols=symbols, positions=xyz)
@@ -681,7 +682,8 @@ def _finalize_symmetric_atoms(
         raise SCGOValidationError("assembled cluster is not connected")
     if validate_fn is not None and not validate_fn(atoms):
         raise SCGOValidationError("validate_fn rejected assembled cluster")
-    apply_symmetry_tags(atoms, sym, target_point_group=point_group, broken=False)
+    if apply_tags:
+        apply_symmetry_tags(atoms, sym, target_point_group=point_group, broken=False)
     return atoms
 
 
@@ -696,6 +698,9 @@ def _try_build_via_wyckoff(
     target_nn: float,
     max_attempts: int,
     validate_fn: Callable[[Atoms], bool] | None,
+    plan_budget_cap: int | None = None,
+    apply_tags: bool = True,
+    enable_pack_search: bool = True,
 ) -> Atoms | None:
     """Construct via ``wyckoff_plans`` + AU sampling, or ``None`` if exhausted."""
     pg = require_point_group_label(point_group)
@@ -711,7 +716,9 @@ def _try_build_via_wyckoff(
     n = len(zs)
     n_elements = len({int(z) for z in zs})
     plan_budget = min(len(plans), max(16, max_attempts // 2))
-    base_attempts = 4 if n >= 40 else 2
+    if plan_budget_cap is not None:
+        plan_budget = min(plan_budget, max(1, plan_budget_cap))
+    base_attempts = 1 if not enable_pack_search else (4 if n >= 40 else 2)
     attempts_per_plan = max(
         base_attempts, (max_attempts + plan_budget - 1) // plan_budget
     )
@@ -761,6 +768,7 @@ def _try_build_via_wyckoff(
                     cell_side=cell_side,
                     tol=tol,
                     validate_fn=validate_fn,
+                    apply_tags=apply_tags,
                 )
                 pool.append(atoms)
                 if len(pool) >= target_pool:
@@ -778,10 +786,14 @@ def _try_build_via_wyckoff(
         pack_budget = min(len(pack_plans), max(128, max_attempts * 4))
     else:
         pack_budget = min(len(pack_plans), max(plan_budget, 32))
+    if plan_budget_cap is not None:
+        pack_budget = min(pack_budget, max(1, plan_budget_cap))
     pack_plans = pack_plans[:pack_budget]
 
     def _pack_try(plan: Any, *, rank: int) -> Atoms | None:
-        if rank < 8:
+        if plan_budget_cap is not None:
+            trials, steps = (2, 8)
+        elif rank < 8:
             trials, steps = (10, 32) if n < 40 else (6, 22)
         elif rank < 32:
             trials, steps = (5, 22) if n < 40 else (3, 16)
@@ -798,8 +810,7 @@ def _try_build_via_wyckoff(
         )
         if not pool:
             return None
-        order = list(rng.permutation(len(pool)))
-        for idx in order:
+        for idx in rng.permutation(len(pool)):
             try:
                 return _finalize_symmetric_atoms(
                     zs,
@@ -809,27 +820,24 @@ def _try_build_via_wyckoff(
                     cell_side=cell_side,
                     tol=tol,
                     validate_fn=validate_fn,
+                    apply_tags=apply_tags,
                 )
             except SCGOValidationError:
                 continue
         return None
 
-    # Alloys: composition-aware packing first. Mono-metal magic sizes: cheap
-    # progressive samples on constrained plans often succeed immediately.
-    if n_elements > 1:
+    # Alloys: pack first. Mono-metal: progressive first. Pack may be disabled
+    # for cheap template discovery.
+    if enable_pack_search and n_elements > 1:
         for rank, plan in enumerate(pack_plans):
             atoms = _pack_try(plan, rank=rank)
             if atoms is not None:
                 return atoms
-        for plan in constrained_plans[:plan_budget]:
-            atoms = _progressive_try(plan)
-            if atoms is not None:
-                return atoms
-    else:
-        for plan in constrained_plans[:plan_budget]:
-            atoms = _progressive_try(plan)
-            if atoms is not None:
-                return atoms
+    for plan in constrained_plans[:plan_budget]:
+        atoms = _progressive_try(plan)
+        if atoms is not None:
+            return atoms
+    if enable_pack_search and n_elements <= 1:
         for rank, plan in enumerate(pack_plans):
             atoms = _pack_try(plan, rank=rank)
             if atoms is not None:
@@ -958,6 +966,50 @@ def _ensure_assembled_point_group(
             f"assembled {sym2.point_group!r} missing {point_group!r} after symmetrize"
         )
     return sym2
+
+
+def build_wyckoff_cluster(
+    composition: list[str],
+    point_group: str,
+    rng: Generator,
+    *,
+    cell_side: float,
+    tol: float = 1e-3,
+    max_attempts: int = 8,
+    validate_fn: Callable[[Atoms], bool] | None = None,
+    plan_budget_cap: int | None = 8,
+    apply_tags: bool = False,
+    enable_pack_search: bool = False,
+) -> Atoms | None:
+    """Build via Wyckoff plans only (no SubgroupAssembly). ``None`` on failure.
+
+    Defaults favour cheap template discovery; enable pack search for alloys.
+    """
+    if not composition:
+        return None
+
+    pg = require_point_group_label(point_group)
+    try:
+        check_composition_compatible_with_point_group(len(composition), pg)
+    except SCGOValidationError:
+        return None
+
+    symbols = list(composition)
+    zs = _symbols_to_z(symbols)
+    return _try_build_via_wyckoff(
+        zs,
+        symbols,
+        rng,
+        pg,
+        cell_side=cell_side,
+        tol=tol,
+        target_nn=_typical_bond(zs),
+        max_attempts=max(1, max_attempts),
+        validate_fn=validate_fn,
+        plan_budget_cap=plan_budget_cap,
+        apply_tags=apply_tags,
+        enable_pack_search=enable_pack_search,
+    )
 
 
 def build_symmetric_cluster(

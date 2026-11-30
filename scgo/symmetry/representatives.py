@@ -18,6 +18,7 @@ from scgo.symmetry.analyze import (
     molsymm_analysis_for_core,
     resolve_core_bounds,
 )
+from scgo.symmetry.child_geometry import child_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import normalize_point_group
 from scgo.system_types.composition import AdsorbateDefinition
@@ -451,6 +452,158 @@ def _match_reps_by_element_and_shell(
     return matched
 
 
+def _first_geometry_ok_blend(
+    rng: Generator,
+    build_at_weight: Callable[[float], Atoms | None],
+    *,
+    start: int,
+    end: int,
+) -> tuple[Atoms | None, int]:
+    """Try shuffled blend weights; return the first geometry-ok child and trial count."""
+    weights = list(_BLEND_WEIGHTS)
+    rng.shuffle(weights)
+    tried = 0
+    for weight in weights:
+        tried += 1
+        child = build_at_weight(weight)
+        if child is not None and child_geometry_ok(child, start=start, end=end):
+            return child, tried
+    return None, tried
+
+
+def _cinfv_axial_orders(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    axis: np.ndarray,
+    com_a: np.ndarray,
+    com_b: np.ndarray,
+) -> tuple[list[int], list[int]] | None:
+    """Element + |axial| sort orders for Cinfv, or ``None`` if Z sequences differ."""
+    order_a = sorted(
+        range(len(pos_a)),
+        key=lambda i: (zs_a[i], abs(float(np.dot(pos_a[i] - com_a, axis)))),
+    )
+    order_b = sorted(
+        range(len(pos_b)),
+        key=lambda i: (zs_b[i], abs(float(np.dot(pos_b[i] - com_b, axis)))),
+    )
+    if [zs_a[i] for i in order_a] != [zs_b[i] for i in order_b]:
+        return None
+    return order_a, order_b
+
+
+def _dinfh_shell_matches(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    axis: np.ndarray,
+    com_a: np.ndarray,
+    com_b: np.ndarray,
+    tol: float,
+) -> list[tuple[int, int, float, int, int | None, float]] | None:
+    """Dinfh shell matches: ``(i_a, j_a, pa, k_b, partner_b, pb)``."""
+    pairs = _dinfh_inversion_pairs(pos_a, zs_a, tol=tol)
+    if pairs is None:
+        return None
+    shell_a: list[tuple[int, float, int, int]] = []
+    for i, j in pairs:
+        zi = int(zs_a[i])
+        pa = abs(float(np.dot(pos_a[i] - com_a, axis)))
+        shell_a.append((zi, pa, i, j))
+    shell_a.sort(key=lambda t: (t[0], t[1]))
+    used_b: set[int] = set()
+    matched: list[tuple[int, int, float, int, int | None, float]] = []
+    for zi, pa, i, j in shell_a:
+        best_k: int | None = None
+        best_pb = 0.0
+        best_d = float("inf")
+        for k in range(len(pos_b)):
+            if k in used_b or int(zs_b[k]) != zi:
+                continue
+            pb_k = abs(float(np.dot(pos_b[k] - com_b, axis)))
+            d = abs(pb_k - pa)
+            if d < best_d:
+                best_d = d
+                best_pb = pb_k
+                best_k = k
+        if best_k is None:
+            return None
+        used_b.add(best_k)
+        partner_b: int | None = None
+        for k2 in range(len(pos_b)):
+            if k2 == best_k or k2 in used_b or int(zs_b[k2]) != zi:
+                continue
+            pb2 = abs(float(np.dot(pos_b[k2] - com_b, axis)))
+            if abs(pb2 - best_pb) < max(tol, 1e-8):
+                used_b.add(k2)
+                partner_b = k2
+                break
+        matched.append((i, j, pa, best_k, partner_b, best_pb))
+    return matched
+
+
+def _match_infinite_group_cores(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    point_group: str,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return ordered core coords of A and matched coords of B, or ``None``."""
+    pg = normalize_point_group(point_group)
+    if pg not in {"Cinfv", "Dinfh"}:
+        return None
+    if len(pos_a) != len(pos_b) or len(pos_a) == 0 or list(zs_a) != list(zs_b):
+        return None
+    axis = _principal_axis(pos_a)
+    if axis is None:
+        return None
+    com_a = pos_a.mean(axis=0)
+    com_b = pos_b.mean(axis=0)
+
+    if pg == "Cinfv":
+        orders = _cinfv_axial_orders(
+            pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b
+        )
+        if orders is None:
+            return None
+        order_a, order_b = orders
+        coords_a = pos_a[order_a].copy()
+        coords_b = pos_b[order_b].copy()
+        for k, (ia, ib) in enumerate(zip(order_a, order_b, strict=True)):
+            pa = float(np.dot(pos_a[ia] - com_a, axis))
+            pb = float(np.dot(pos_b[ib] - com_b, axis))
+            if abs(pa) > 1e-12 and abs(pb) > 1e-12 and pa * pb < 0:
+                coords_b[k] = com_b - (pos_b[ib] - com_b)
+        return coords_a, coords_b
+
+    matched = _dinfh_shell_matches(
+        pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b, tol=tol
+    )
+    if not matched:
+        return None
+    coords_a_rows: list[np.ndarray] = []
+    coords_b_rows: list[np.ndarray] = []
+    for i, j, _pa, best_k, partner_b, _pb in matched:
+        coords_a_rows.append(pos_a[i].copy())
+        coords_a_rows.append(pos_a[j].copy())
+        coords_b_rows.append(pos_b[best_k].copy())
+        if partner_b is None:
+            coords_b_rows.append(com_b - (pos_b[best_k] - com_b))
+        else:
+            coords_b_rows.append(pos_b[partner_b].copy())
+    return np.asarray(coords_a_rows, dtype=np.float64), np.asarray(
+        coords_b_rows, dtype=np.float64
+    )
+
+
 def _blend_infinite_group_cores(
     parent_a: Atoms,
     parent_b: Atoms,
@@ -466,41 +619,32 @@ def _blend_infinite_group_cores(
     n_slab: int,
     n_core: int | None,
     adsorbate_definition: AdsorbateDefinition | None,
-) -> Atoms | None:
+) -> tuple[Atoms | None, int]:
     """Interpolate axial coordinates for ``Cinfv`` / ``Dinfh`` parents."""
     pg = normalize_point_group(point_group)
     if pg not in {"Cinfv", "Dinfh"}:
-        return None
+        return None, 0
     core_a = parent_a[start_a:end_a]
     core_b = parent_b[start_b:end_b]
-    if len(core_a) != len(core_b) or len(core_a) == 0:
-        return None
     zs_a = _atomic_numbers_from_atoms(core_a)
     zs_b = _atomic_numbers_from_atoms(core_b)
-    if zs_a != zs_b:
-        return None
     pos_a = np.asarray(core_a.get_positions(), dtype=np.float64)
     pos_b = np.asarray(core_b.get_positions(), dtype=np.float64)
     axis = _principal_axis(pos_a)
-    if axis is None:
-        return None
+    if axis is None or list(zs_a) != list(zs_b) or len(pos_a) != len(pos_b):
+        return None, 0
     com_a = pos_a.mean(axis=0)
     com_b = pos_b.mean(axis=0)
 
     if pg == "Cinfv":
-        order_a = sorted(
-            range(len(pos_a)),
-            key=lambda i: (zs_a[i], abs(float(np.dot(pos_a[i] - com_a, axis)))),
+        orders = _cinfv_axial_orders(
+            pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b
         )
-        order_b = sorted(
-            range(len(pos_b)),
-            key=lambda i: (zs_b[i], abs(float(np.dot(pos_b[i] - com_b, axis)))),
-        )
-        if [zs_a[i] for i in order_a] != [zs_b[i] for i in order_b]:
-            return None
-        weights = list(_BLEND_WEIGHTS)
-        rng.shuffle(weights)
-        for weight in weights:
+        if orders is None:
+            return None, 0
+        order_a, order_b = orders
+
+        def _build_cinfv(weight: float) -> Atoms | None:
             out = pos_a.copy()
             for ia, ib in zip(order_a, order_b, strict=True):
                 pa = float(np.dot(pos_a[ia] - com_a, axis))
@@ -509,7 +653,7 @@ def _blend_infinite_group_cores(
                     pb = -pb
                 p = (1.0 - weight) * pa + weight * pb
                 out[ia] = com_a + p * axis
-            rewritten = _symmetrize_blended_child(
+            return _symmetrize_blended_child(
                 _write_core_positions(parent_a, start_a, end_a, out),
                 point_group=pg,
                 n_slab=n_slab,
@@ -518,52 +662,18 @@ def _blend_infinite_group_cores(
                 tol=tol,
                 rmsd_max=rmsd_max,
             )
-            if rewritten is not None:
-                return rewritten
-        return None
 
-    pairs = _dinfh_inversion_pairs(pos_a, zs_a, tol=tol)
-    if pairs is None:
-        return None
-    # Unique shell match by element + absolute axial radius (like Cinfv zip).
-    shell_a: list[tuple[int, float, int, int]] = []
-    for i, j in pairs:
-        zi = zs_a[i]
-        pa = abs(float(np.dot(pos_a[i] - com_a, axis)))
-        shell_a.append((zi, pa, i, j))
-    shell_a.sort(key=lambda t: (t[0], t[1]))
-    used_b: set[int] = set()
-    matched: list[tuple[int, int, float, float]] = []
-    for zi, pa, i, j in shell_a:
-        best_k: int | None = None
-        best_pb = 0.0
-        best_d = float("inf")
-        for k in range(len(pos_b)):
-            if k in used_b or zs_b[k] != zi:
-                continue
-            pb_k = abs(float(np.dot(pos_b[k] - com_b, axis)))
-            d = abs(pb_k - pa)
-            if d < best_d:
-                best_d = d
-                best_pb = pb_k
-                best_k = k
-        if best_k is None:
-            return None
-        used_b.add(best_k)
-        # Mark the inversion partner of best_k as used when distinct.
-        for k2 in range(len(pos_b)):
-            if k2 == best_k or k2 in used_b or zs_b[k2] != zi:
-                continue
-            pb2 = abs(float(np.dot(pos_b[k2] - com_b, axis)))
-            if abs(pb2 - best_pb) < max(tol, 1e-8):
-                used_b.add(k2)
-                break
-        matched.append((i, j, pa, best_pb))
-    weights = list(_BLEND_WEIGHTS)
-    rng.shuffle(weights)
-    for weight in weights:
+        return _first_geometry_ok_blend(rng, _build_cinfv, start=start_a, end=end_a)
+
+    matched = _dinfh_shell_matches(
+        pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b, tol=tol
+    )
+    if not matched:
+        return None, 0
+
+    def _build_dinfh(weight: float) -> Atoms | None:
         out = pos_a.copy()
-        for i, j, pa, pb in matched:
+        for i, j, pa, _k, _partner, pb in matched:
             p = (1.0 - weight) * pa + weight * pb
             si = float(np.sign(np.dot(pos_a[i] - com_a, axis)))
             sj = float(np.sign(np.dot(pos_a[j] - com_a, axis)))
@@ -573,7 +683,7 @@ def _blend_infinite_group_cores(
                 sj = -1.0
             out[i] = com_a + si * p * axis
             out[j] = com_a + sj * p * axis
-        rewritten = _symmetrize_blended_child(
+        return _symmetrize_blended_child(
             _write_core_positions(parent_a, start_a, end_a, out),
             point_group=pg,
             n_slab=n_slab,
@@ -582,9 +692,8 @@ def _blend_infinite_group_cores(
             tol=tol,
             rmsd_max=rmsd_max,
         )
-        if rewritten is not None:
-            return rewritten
-    return None
+
+    return _first_geometry_ok_blend(rng, _build_dinfh, start=start_a, end=end_a)
 
 
 def blend_core_representatives(
@@ -598,20 +707,20 @@ def blend_core_representatives(
     adsorbate_definition: AdsorbateDefinition | None = None,
     tol: float = 1e-3,
     rmsd_max: float | None = 0.05,
-) -> Atoms | None:
+) -> tuple[Atoms | None, int]:
     """Blend Kabsch-aligned representative coordinates from two parents.
 
     Representatives are matched by atomic number and distance-to-center before
     mixing. Snaps that exceed ``rmsd_max`` are rejected. Infinite groups use
-    axial interpolation instead of fragmentation.
+    axial interpolation instead of fragmentation. Returns ``(child, n_tried)``.
     """
     pg = normalize_point_group(point_group)
     if pg is None:
-        return None
+        return None, 0
 
     if pg in _INFINITE_POINT_GROUPS:
         if pg == "Kh":
-            return None
+            return None, 0
         start_a, end_a = resolve_core_bounds(
             parent_a,
             n_slab=n_slab,
@@ -660,12 +769,12 @@ def blend_core_representatives(
         frag_a = analysis_a.fragmentation()
         frag_b = analysis_b.fragmentation()
     except (RuntimeError, SCGOValidationError):
-        return None
+        return None, 0
 
     reps_a = [int(i) for i in frag_a.representatives]
     reps_b = [int(i) for i in frag_b.representatives]
     if len(reps_a) == 0 or len(reps_a) != len(reps_b):
-        return None
+        return None, 0
 
     pos_a = np.asarray(parent_a.get_positions()[start_a:end_a], dtype=np.float64)
     pos_b = np.asarray(parent_b.get_positions()[start_b:end_b], dtype=np.float64)
@@ -675,18 +784,17 @@ def blend_core_representatives(
         pos_a, zs_a, reps_a, pos_b, zs_b, reps_b
     )
     if matched_b is None:
-        return None
+        return None, 0
 
     pos_b_aligned = _kabsch_align(pos_b, pos_a)
-    weights = list(_BLEND_WEIGHTS)
-    rng.shuffle(weights)
-    for weight in weights:
+
+    def _build_finite(weight: float) -> Atoms | None:
         blended = (1.0 - weight) * pos_a[reps_a] + weight * pos_b_aligned[matched_b]
         try:
             full = np.asarray(frag_a.reconstruct(blended), dtype=np.float64)
         except RuntimeError:
-            continue
-        rewritten = _symmetrize_blended_child(
+            return None
+        return _symmetrize_blended_child(
             _write_core_positions(parent_a, start_a, end_a, full),
             point_group=pg,
             n_slab=n_slab,
@@ -695,9 +803,8 @@ def blend_core_representatives(
             tol=tol,
             rmsd_max=rmsd_max,
         )
-        if rewritten is not None:
-            return rewritten
-    return None
+
+    return _first_geometry_ok_blend(rng, _build_finite, start=start_a, end=end_a)
 
 
 def _kabsch_align(mobile: np.ndarray, target: np.ndarray) -> np.ndarray:

@@ -151,6 +151,9 @@ TEMPLATE_BASE_WEIGHTS: dict[str, float] = {
     "tetrahedron": 0.8,
 }
 
+# Base weight for Wyckoff ``symmetry:<PG>`` templates (below classic polyhedra)
+SYMMETRY_TEMPLATE_BASE_WEIGHT = 0.6
+
 # Multi-element composition penalty factor
 # Subtracted from every template weight for multi-element clusters
 # (high-symmetry motifs are less favorable for mixed compositions)

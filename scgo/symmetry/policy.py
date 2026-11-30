@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from threading import Lock
+
 from scgo.exceptions import SCGOValidationError
 from scgo.system_types.policy import SystemType
 
@@ -18,6 +20,26 @@ _PG_ALIASES: dict[str, str] = {
     "c1h": "Cs",
     "c1v": "Cs",
 }
+
+# Cached catalog of finite Schoenflies labels accepted by the installed molsymm.
+_FINITE_POINT_GROUPS_CACHE: tuple[str, ...] | None = None
+_FINITE_POINT_GROUPS_LOCK = Lock()
+
+_PLATONIC_FINITE_GROUPS: tuple[str, ...] = (
+    "T",
+    "Td",
+    "Th",
+    "O",
+    "Oh",
+    "I",
+    "Ih",
+)
+_SPECIAL_FINITE_GROUPS: tuple[str, ...] = ("Cs", "Ci")
+# Default catalog caps axial order: higher-n groups remain usable via an
+# explicit ``symmetry:Cn`` template request / ``build_wyckoff_cluster``.
+_AXIAL_N_CATALOG_MAX = 16
+# Aliases / trivial groups already covered elsewhere or excluded from templates.
+_EXCLUDED_FINITE_CATALOG: frozenset[str] = frozenset({"C1", "S2"})
 
 # Axial families present under linear groups (molsymm omits many from subgroups).
 _CINFV_SUBGROUPS: frozenset[str] = frozenset(
@@ -153,3 +175,57 @@ def require_point_group_label(name: str) -> str:
     if out is None:
         raise SCGOValidationError("target_point_group must be a non-empty string.")
     return out
+
+
+def _molsymm_accepts_point_group(point_group: str) -> bool:
+    import molsymm
+
+    try:
+        molsymm.wyckoff_positions(point_group)
+    except (RuntimeError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _axial_labels_for_n(n: int) -> list[str]:
+    labels = [f"C{n}{suffix}" for suffix in ("", "h", "v")]
+    labels.extend(f"D{n}{suffix}" for suffix in ("", "h", "d"))
+    if n % 2 == 0:
+        labels.append(f"S{n}")
+    return labels
+
+
+def iter_finite_point_groups() -> tuple[str, ...]:
+    """Finite Schoenflies labels accepted by the installed molsymm.
+
+    Platonic groups, ``Cs`` / ``Ci``, and axial families through ``n = 16``.
+    Higher-n groups remain available via explicit ``symmetry:<PG>`` /
+    ``build_wyckoff_cluster``. Excludes ``C1`` and infinite groups. Probed once
+    per process.
+    """
+    global _FINITE_POINT_GROUPS_CACHE
+    if _FINITE_POINT_GROUPS_CACHE is not None:
+        return _FINITE_POINT_GROUPS_CACHE
+
+    with _FINITE_POINT_GROUPS_LOCK:
+        if _FINITE_POINT_GROUPS_CACHE is not None:
+            return _FINITE_POINT_GROUPS_CACHE
+
+        accepted: list[str] = []
+        seen: set[str] = set()
+
+        def _add(label: str) -> None:
+            if label in _EXCLUDED_FINITE_CATALOG or label in seen:
+                return
+            if _molsymm_accepts_point_group(label):
+                seen.add(label)
+                accepted.append(label)
+
+        for pg in (*_SPECIAL_FINITE_GROUPS, *_PLATONIC_FINITE_GROUPS):
+            _add(pg)
+        for n in range(1, _AXIAL_N_CATALOG_MAX + 1):
+            for label in _axial_labels_for_n(n):
+                _add(label)
+
+        _FINITE_POINT_GROUPS_CACHE = tuple(accepted)
+        return _FINITE_POINT_GROUPS_CACHE
