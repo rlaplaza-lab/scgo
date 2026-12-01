@@ -154,6 +154,16 @@ def _apply_guarantees(
                 n_exact,
             )
 
+    # Exact reuse is a bounded enrichment tier. Many Wyckoff templates can
+    # otherwise fill every slot via remaining distribution and starve it.
+    if n_exact > 0 and targets["exact"] == 0 and n_structures > 0:
+        if targets["template"] + targets["seed"] >= n_structures:
+            if targets["template"] > 0:
+                targets["template"] -= 1
+            elif targets["seed"] > 0:
+                targets["seed"] -= 1
+        targets["exact"] = 1
+
     return targets
 
 

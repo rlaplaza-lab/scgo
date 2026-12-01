@@ -976,8 +976,10 @@ def create_ga_pairing(
     Returns:
         :class:`~scgo.ase_ga_patches.cutandsplicepairing.CutAndSplicePairing`,
         :class:`~scgo.ase_ga_patches.cutandsplicepairing.DualCutAndSplicePairing`,
-        or a dual AU blend / fragment-exchange mixer for exact bare-gas searches
-        with a target point group.
+        :class:`~scgo.symmetry.operators.FragmentThenStructuralPairing` (detected
+        fragment exchange wrapping cut-and-splice), or
+        :class:`~scgo.symmetry.operators.DualSymmetricPairing` for exact bare-gas
+        searches with a target point group.
     """
     pg = normalize_point_group(target_point_group)
     if pg is not None and enforce_exact_symmetry(system_type):
@@ -2058,12 +2060,12 @@ def select_population_class(
     logger,
     *,
     verbosity: int = 1,
-) -> tuple[type[Population], dict[str, typing.Any]]:
+) -> tuple[type, dict[str, typing.Any]]:
     """Select Population class and kwargs for the fitness strategy."""
     fitness_strategy = _as_fitness_strategy(fitness_strategy)
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
-        population_class: type[Population] = FitnessStrategyPopulation
+        population_class: type = FitnessStrategyPopulation
         population_kwargs: dict[str, typing.Any] = {
             "fitness_strategy": fitness_strategy,
             "diversity_scorer": diversity_scorer,

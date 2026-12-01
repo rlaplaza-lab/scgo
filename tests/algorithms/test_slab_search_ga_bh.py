@@ -103,8 +103,9 @@ def test_create_ga_pairing_uses_fixed_prefix_only() -> None:
         composition=list(part.mobile_slab_symbols),
         exploratory_crossover_probability=0.0,
     )
-    assert len(pairing.slab) == part.n_fixed
-    assert pairing.n_top == part.n_mobile_slab
+    structural = getattr(pairing, "structural", pairing)
+    assert len(structural.slab) == part.n_fixed
+    assert structural.n_top == part.n_mobile_slab
 
 
 def test_surface_slab_start_generator_rattles_only_mobile() -> None:

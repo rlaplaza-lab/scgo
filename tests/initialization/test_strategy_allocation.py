@@ -106,3 +106,20 @@ class TestAllocateInitializationStrategies:
         template_count = sum(1 for s, _ in allocations if s == "template")
         assert template_count <= 10
         assert len(allocations) == 3
+
+    def test_exact_reserved_when_many_templates(self, rng):
+        """Exact reuse keeps one slot even when templates outnumber structures."""
+        templates = _make_templates(24)
+
+        allocations = _allocate_initialization_strategies(
+            n_structures=10,
+            templates=templates,
+            n_seed_formulas=0,
+            n_seed_combinations=0,
+            rng=rng,
+            n_atoms=5,
+            n_exact=1,
+        )
+
+        assert any(s == "exact" for s, _ in allocations)
+        assert len(allocations) == 10

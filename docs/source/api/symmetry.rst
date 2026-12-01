@@ -35,6 +35,11 @@ Assembly and operators
    :undoc-members:
    :exclude-members: _*
 
+.. autoclass:: scgo.symmetry.operators.FragmentThenStructuralPairing
+   :members:
+   :undoc-members:
+   :exclude-members: _*
+
 .. autoclass:: scgo.symmetry.operators.SymmetricCorePairing
    :members:
    :undoc-members:
