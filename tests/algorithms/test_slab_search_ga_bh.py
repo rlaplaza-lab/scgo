@@ -15,6 +15,7 @@ from scgo.surface.partition import (
     prepare_slab_search_surface_config,
     resolve_slab_search_partition,
 )
+from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition, get_system_policy
 from scgo.utils import geometric_prefilter as prefilter_mod
 from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
@@ -103,9 +104,9 @@ def test_create_ga_pairing_uses_fixed_prefix_only() -> None:
         composition=list(part.mobile_slab_symbols),
         exploratory_crossover_probability=0.0,
     )
-    structural = getattr(pairing, "structural", pairing)
-    assert len(structural.slab) == part.n_fixed
-    assert structural.n_top == part.n_mobile_slab
+    assert isinstance(pairing, FragmentThenStructuralPairing)
+    assert len(pairing.structural.slab) == part.n_fixed
+    assert pairing.structural.n_top == part.n_mobile_slab
 
 
 def test_surface_slab_start_generator_rattles_only_mobile() -> None:
