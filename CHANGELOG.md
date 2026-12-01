@@ -2,6 +2,24 @@
 
 ## 0.9.5
 
+### Added
+
+- Point-group search via `libmolsymm`, with corrected symmetry operators and
+  exact/soft constraints across init, GA, and BH. Unconstrained fragment moves
+  stay clash-free under the production validation gate.
+- Wyckoff template seeding for gas-phase runs. Exact init budgets reserve
+  non-template slots so large Wyckoff catalogs cannot dominate the population.
+
+### Fixed
+
+- Multi-run TS DB tagging, resume-safe GA logs, clean-delete failures, and
+  shared minima collection. Discovery, fitness persistence, and logging paths
+  no longer drop or mis-attribute results across runs.
+- Silent correctness holes in run-id attribution, DB-seed validation shortcuts,
+  and TS/NEB/GA error paths that previously swallowed config mistakes.
+- Exact-gas crossover children stay connected. Slab pairing bounds require the
+  fragment wrapper so MIC unwrap failures cannot pass the geometry gate.
+
 ### Changed
 
 - Missing MLIP / TorchSim extras and conflicting stacks raise

@@ -31,4 +31,4 @@ The API reference is generated from docstrings — improve them in source, then 
 
 ## Releases (maintainers)
 
-Publish via the GitHub Actions **Publish to PyPI** workflow (`workflow_dispatch`, `confirm=publish`). Configure trusted publishing for the `pypi` environment (and `testpypi` if used).
+Bump `scgo/_version.py` and the matching `##` heading in `CHANGELOG.md`, wait for green full CI on `main`, then run the GitHub Actions **Publish to PyPI** workflow (`workflow_dispatch`, `confirm=publish`). Configure trusted publishing for the `pypi` environment (and `testpypi` if used).

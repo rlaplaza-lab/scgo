@@ -40,6 +40,24 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Publishing scgo $VERSION to ${{ github.event.inputs.target }}"
 
+      - name: Require CHANGELOG heading for version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          version = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^## {re.escape(version)}\s*$", re.M)
+          if not pattern.search(text):
+              sys.exit(f"CHANGELOG.md missing top-level heading '## {version}'")
+          print(f"CHANGELOG.md has ## {version}")
+          PY
+
       - name: Build sdist and wheel
         run: |
           python -m pip install --upgrade pip build
@@ -49,6 +67,16 @@ jobs:
         run: |
           python -m pip install twine
           twine check dist/*
+
+      - name: Smoke-install wheel
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python -m venv .publish-smoke
+          .publish-smoke/bin/python -m pip install --upgrade pip
+          .publish-smoke/bin/python -m pip install dist/*.whl
+          .publish-smoke/bin/python -c "import scgo; assert scgo.__version__ == '${VERSION}', (scgo.__version__, '${VERSION}')"
+          echo "Installed scgo ${VERSION} from wheel"
 
       - name: Publish to PyPI
         if: github.event.inputs.target == 'pypi'
