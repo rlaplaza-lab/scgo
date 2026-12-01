@@ -125,6 +125,8 @@ SEED_BASE_PCT = 0.10  # Base percentage for seed+growth allocation
 SEED_PREFACTOR = (
     1.5  # Scaling prefactor for seeds (higher = more allocation with more combinations)
 )
+# Minimum fraction of the init budget reserved for seed / exact / random.
+NON_TEMPLATE_MIN_FRACTION = 0.25
 
 # Internal caching and selection
 _FIND_SMALLER_CANDIDATES_CACHE_VERSION = 4

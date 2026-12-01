@@ -1,9 +1,7 @@
-"""Regression tests for template caps in strategy allocation (bug 1.3.2).
+"""Regression tests for template caps in strategy allocation.
 
-``_calculate_target_allocations`` capped the template target at
-``2 * n_templates``, so with plentiful structures the allocator handed out more
-template slots than there were templates, re-using templates instead of
-respecting the availability guard used elsewhere in the module.
+Covers the template-count cap and the non-template floor that keeps seed /
+exact / random slots when many Wyckoff templates are available.
 """
 
 from collections import Counter
@@ -13,6 +11,8 @@ from ase import Atoms
 from scgo.initialization.strategy_allocation import (
     _allocate_initialization_strategies,
     _calculate_target_allocations,
+    _max_template_slots,
+    _non_template_reserve,
 )
 
 
@@ -41,6 +41,16 @@ class TestTemplateTargetCap:
         )
         assert targets["template"] <= 2
 
+    def test_target_allocation_respects_non_template_floor(self):
+        """Log targets leave room for the non-template reserve."""
+        n_templates = 24
+        n_structures = 36
+        targets = _calculate_target_allocations(
+            n_templates=n_templates, n_seed_combinations=0, n_structures=n_structures
+        )
+        assert targets["template"] <= _max_template_slots(n_structures, n_templates)
+        assert n_structures - targets["template"] >= _non_template_reserve(n_structures)
+
 
 class TestAllocateInitializationStrategies:
     """End-to-end allocation behaviour with plentiful templates."""
@@ -63,12 +73,9 @@ class TestAllocateInitializationStrategies:
         template_allocations = [a for a in allocations if a[0] == "template"]
         assert len(template_allocations) <= n_templates
 
-        # Every template is used, and none is used more than once.
         usage = Counter(idx for _, idx in template_allocations)
         assert set(usage) == set(range(n_templates))
         assert max(usage.values()) == 1
-
-        # The full budget is still allocated.
         assert len(allocations) == n_structures
 
     def test_allocation_with_seeds_still_capped(self, rng):
@@ -123,3 +130,51 @@ class TestAllocateInitializationStrategies:
 
         assert any(s == "exact" for s, _ in allocations)
         assert len(allocations) == 10
+
+    def test_many_templates_leave_non_template_slots(self, rng):
+        """Wyckoff-heavy sets must not consume the entire mid-size population."""
+        n_templates = 24
+        n_structures = 36
+        templates = _make_templates(n_templates)
+
+        allocations = _allocate_initialization_strategies(
+            n_structures=n_structures,
+            templates=templates,
+            n_seed_formulas=0,
+            n_seed_combinations=0,
+            rng=rng,
+            n_atoms=5,
+            n_exact=1,
+        )
+
+        counts = Counter(s for s, _ in allocations)
+        template_count = counts["template"]
+        non_template = n_structures - template_count
+
+        assert template_count <= _max_template_slots(n_structures, n_templates)
+        assert template_count < n_templates
+        assert template_count <= n_structures // 2
+        assert non_template >= _non_template_reserve(n_structures)
+        assert counts["exact"] >= 1
+        assert counts["random_spherical"] >= 1
+        assert len(allocations) == n_structures
+
+    def test_small_template_set_still_gets_full_coverage(self, rng):
+        """Classic small polyhedra sets still receive one-of-each when they fit."""
+        n_templates = 5
+        n_structures = 40
+        templates = _make_templates(n_templates)
+
+        allocations = _allocate_initialization_strategies(
+            n_structures=n_structures,
+            templates=templates,
+            n_seed_formulas=0,
+            n_seed_combinations=0,
+            rng=rng,
+            n_atoms=13,
+        )
+
+        template_allocations = [a for a in allocations if a[0] == "template"]
+        usage = Counter(idx for _, idx in template_allocations)
+        assert set(usage) == set(range(n_templates))
+        assert sum(1 for s, _ in allocations if s == "random_spherical") >= 1

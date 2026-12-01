@@ -10,10 +10,6 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
     MIN_DISTANCE_FACTOR_DEFAULT,
     PLACEMENT_RADIUS_SCALING_DEFAULT,
-    SEED_BASE_PCT,
-    SEED_PREFACTOR,
-    TEMPLATE_BASE_PCT,
-    TEMPLATE_PREFACTOR,
     VACUUM_DEFAULT,
 )
 from scgo.initialization.initializers import (
@@ -22,6 +18,12 @@ from scgo.initialization.initializers import (
     _filter_candidates_by_geometry,
     _find_smaller_candidates,
     _find_valid_seed_combinations,
+    plan_batch_initialization,
+)
+from scgo.initialization.strategy_allocation import (
+    _apply_guarantees,
+    _calculate_target_allocations,
+    _max_template_slots,
 )
 from scgo.utils.helpers import get_composition_counts
 from tests.helpers import (
@@ -256,80 +258,51 @@ def test_batch_allocation_strategy_distribution(rng):
 
 
 @pytest.mark.slow
-def test_smart_mode_template_index_alignment():
-    """Test that each discovery template is used at least once in smart-mode batch.
+def test_smart_mode_template_index_alignment(rng):
+    """Allocated template indices stay in range for discovery_templates."""
+    composition = ["Pt"] * 13
+    n_structures = 40
 
-    With discovery_templates fix, batch generation uses the pre-discovered template
-    list and template_index from allocation. This ensures each template is used
-    as intended (no index mismatch from re-running generate_template_matches).
-    """
-    seed = 42
-    rng_discover, rng_batch = create_paired_rngs(seed)
-
-    composition = ["Pt"] * 13  # Magic number: several templates available
-    n_atoms = len(composition)
-    cell_side = compute_cell_side(composition, vacuum=VACUUM_DEFAULT)
-
-    candidates_by_formula, valid_combinations = _precompute_seeds(composition)
-    discovery = _discover_available_strategies(
+    plan = plan_batch_initialization(
         composition=composition,
-        n_atoms=n_atoms,
-        cell_side=cell_side,
-        rng=rng_discover,
-        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-        min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-        connectivity_factor=CONNECTIVITY_FACTOR,
-        candidates_by_formula=candidates_by_formula,
-        valid_combinations=valid_combinations,
+        n_structures=n_structures,
+        rng=rng,
+        mode="smart",
     )
-    templates = discovery["templates"]
+    templates = plan.discovery_templates
     if not templates:
         pytest.fail("No templates discovered for Pt13; template coverage requires them")
 
-    template_sigs = [get_structure_signature(t) for t in templates]
-    n_seed_combinations = discovery["n_seed_combinations"]
-    # Minimum needed: n_templates (fallback) or n_templates + n_seed_combinations (full guarantee)
-    # Use full guarantee to ensure all templates are used
-    n_structures = len(templates) + max(n_seed_combinations, 0)
+    template_idxs = [
+        idx for strategy, idx in plan.allocations if strategy == "template"
+    ]
+    assert template_idxs
+    assert all(
+        isinstance(idx, int) and 0 <= idx < len(templates) for idx in template_idxs
+    )
+    assert len(template_idxs) == len(set(template_idxs))
+    assert len(template_idxs) <= _max_template_slots(n_structures, len(templates))
 
     batch = create_initial_cluster_batch(
         composition=composition,
         n_structures=n_structures,
-        rng=rng_batch,
+        rng=rng,
         mode="smart",
         n_jobs=1,
+        plan=plan,
     )
 
     assert len(batch) == n_structures
     for atoms in batch:
         assert_cluster_valid(atoms, composition)
 
-    output_sigs = [get_structure_signature(a) for a in batch]
-    output_sig_set = set(output_sigs)
-
-    missing = [i for i, sig in enumerate(template_sigs) if sig not in output_sig_set]
-    assert len(missing) == 0, (
-        f"Discovery templates at indices {missing} were not used in batch output. "
-        f"Template index alignment (use discovery_templates) may be broken."
-    )
-
 
 @pytest.mark.slow
 def test_metropolis_allocation_logarithmic_scaling_and_cap(rng):
-    """Test Metropolis allocation logarithmic scaling and the one-per-template cap.
-
-    Verifies:
-    - Templates get logarithmically scaled allocation (capped at 1 per template)
-    - Seed+growth gets logarithmically scaled allocation (if seeds available), otherwise 0
-    - All templates are used when n_structures >= n_templates
-    - Template cap of 1 per template is enforced
-    """
-    import numpy as np
-
-    composition = ["Pt"] * 13  # Magic number with templates
+    """Allocation matches capped log targets and keeps non-template room."""
+    composition = ["Pt"] * 13
     n_structures = 100
 
-    # Discover strategies
     cell_side = compute_cell_side(composition, vacuum=VACUUM_DEFAULT)
     candidates_by_formula, valid_combinations = _precompute_seeds(composition)
     discovery = _discover_available_strategies(
@@ -344,7 +317,6 @@ def test_metropolis_allocation_logarithmic_scaling_and_cap(rng):
         valid_combinations=valid_combinations,
     )
 
-    # Get allocations
     allocations = _allocate_initialization_strategies(
         n_structures=n_structures,
         templates=discovery["templates"],
@@ -353,149 +325,45 @@ def test_metropolis_allocation_logarithmic_scaling_and_cap(rng):
         rng=rng,
     )
 
-    # Count strategy usage
     template_count = sum(1 for s, _ in allocations if s == "template")
     seed_count = sum(1 for s, _ in allocations if s == "seed+growth")
     random_count = sum(1 for s, _ in allocations if s == "random_spherical")
 
-    # Calculate expected logarithmic scaling (symmetric for templates and seeds)
     n_templates = len(discovery["templates"])
     n_seed_combinations = discovery["n_seed_combinations"]
+    max_template = _max_template_slots(n_structures, n_templates)
+    expected = _apply_guarantees(
+        _calculate_target_allocations(n_templates, n_seed_combinations, n_structures),
+        n_templates,
+        n_seed_combinations,
+        n_structures,
+    )
 
-    template_scaling = 0.0
-    if n_templates > 0:
-        template_scaling = TEMPLATE_BASE_PCT * np.log(
-            1 + n_templates * TEMPLATE_PREFACTOR
-        )
-        expected_template_raw = int(n_structures * template_scaling)
-        # Cap at one use per template.
-        expected_template = min(expected_template_raw, n_structures, n_templates)
-    else:
-        expected_template = 0
-
-    seed_scaling = 0.0
+    assert abs(template_count - expected["template"]) <= 3
+    assert template_count <= max_template
     if n_seed_combinations > 0:
-        seed_scaling = SEED_BASE_PCT * np.log(1 + n_seed_combinations * SEED_PREFACTOR)
-        expected_seed_raw = int(n_structures * seed_scaling)
-        # Cap at 2 per seed combination.
-        expected_seed = min(expected_seed_raw, 2 * n_seed_combinations, n_structures)
+        assert abs(seed_count - expected["seed"]) <= 3
+        assert seed_count <= 2 * n_seed_combinations
+        if n_structures - template_count >= n_seed_combinations:
+            assert seed_count >= n_seed_combinations
     else:
-        expected_seed = 0
+        assert seed_count == 0
 
-    # Ensure minimum allocations when we have enough structures
-    if n_structures >= n_templates + n_seed_combinations:
-        expected_template = max(expected_template, n_templates)
-        expected_seed = max(expected_seed, n_seed_combinations)
+    assert template_count + seed_count + random_count == n_structures
+    assert random_count + seed_count >= n_structures - max_template
 
-    # Adjust for rounding and proportional scaling if needed
-    total_expected = expected_template + expected_seed
-    if total_expected > n_structures:
-        # Preserve minimums if guaranteed
-        min_template = (
-            n_templates if n_structures >= n_templates + n_seed_combinations else 0
-        )
-        min_seed = (
-            n_seed_combinations
-            if n_structures >= n_templates + n_seed_combinations
-            else 0
-        )
-
-        if min_template > 0 or min_seed > 0:
-            guaranteed_total = min_template + min_seed
-            if guaranteed_total <= n_structures:
-                excess_template = expected_template - min_template
-                excess_seed = expected_seed - min_seed
-                excess_total = excess_template + excess_seed
-                if excess_total > 0:
-                    available_for_excess = n_structures - guaranteed_total
-                    if available_for_excess > 0:
-                        scale_factor = available_for_excess / excess_total
-                        expected_template = min_template + int(
-                            excess_template * scale_factor
-                        )
-                        expected_seed = min_seed + int(excess_seed * scale_factor)
-                    else:
-                        expected_template = min_template
-                        expected_seed = min_seed
-                else:
-                    expected_template = min_template
-                    expected_seed = min_seed
-            else:
-                # Can't satisfy both minimums, scale proportionally
-                scale_factor = n_structures / total_expected
-                expected_template = int(expected_template * scale_factor)
-                expected_seed = int(expected_seed * scale_factor)
-        else:
-            # No minimums, scale proportionally
-            scale_factor = n_structures / total_expected
-            expected_template = int(expected_template * scale_factor)
-            expected_seed = int(expected_seed * scale_factor)
-
-    # Verify allocations match expected logarithmic scaling (with tolerance for rounding)
-    TOLERANCE = (
-        3  # Allow 3 structures tolerance for rounding and proportional adjustments
-    )
-
-    assert abs(template_count - expected_template) <= TOLERANCE, (
-        f"Template allocation {template_count} deviates from expected logarithmic scaling "
-        f"{expected_template} (scaling: {template_scaling:.3f}) by more than {TOLERANCE}"
-    )
-
-    if discovery["n_seed_combinations"] > 0:
-        assert abs(seed_count - expected_seed) <= TOLERANCE, (
-            f"Seed+growth allocation {seed_count} deviates from expected logarithmic scaling "
-            f"{expected_seed} (scaling: {seed_scaling:.3f}) by more than {TOLERANCE}"
-        )
-    else:
-        assert seed_count == 0, (
-            f"Seed+growth allocation should be 0 when no seeds available, got {seed_count}"
-        )
-
-    # Verify total
-    assert template_count + seed_count + random_count == n_structures, (
-        f"Allocation mismatch: {template_count} + {seed_count} + {random_count} != {n_structures}"
-    )
-
-    # Verify one-per-template cap
     if n_templates > 0:
         template_usage = Counter(
             idx for s, idx in allocations if s == "template" and idx is not None
         )
-        total_template_allocations = sum(template_usage.values())
-        max_per_template_cap = n_templates
-
-        assert total_template_allocations <= max_per_template_cap, (
-            f"Total template allocations {total_template_allocations} exceed cap "
-            f"{max_per_template_cap} (1 per template * {n_templates} templates). "
-            f"Usage: {dict(template_usage)}"
-        )
-
-        # Verify all templates are used when n_structures >= n_templates + n_seed_combinations
-        if n_structures >= n_templates + n_seed_combinations:
-            template_indices_used = set(template_usage.keys())
-            assert len(template_indices_used) == n_templates, (
-                f"Expected all {n_templates} templates to be used when "
-                f"n_structures ({n_structures}) >= n_templates ({n_templates}) + "
-                f"n_seed_combinations ({n_seed_combinations}), "
-                f"but only {len(template_indices_used)} were used. "
-                f"Indices used: {sorted(template_indices_used)}"
-            )
-
-    # Verify seed cap (2 per seed combination) - symmetric to template cap
-    if n_seed_combinations > 0:
-        max_seed_cap = 2 * n_seed_combinations
-        assert seed_count <= max_seed_cap, (
-            f"Total seed+growth allocations {seed_count} exceed cap "
-            f"{max_seed_cap} (2 per combination * {n_seed_combinations} combinations)"
-        )
-
-        # Verify minimum seed allocation when n_structures >= n_templates + n_seed_combinations
-        if n_structures >= n_templates + n_seed_combinations:
-            assert seed_count >= n_seed_combinations, (
-                f"Expected at least {n_seed_combinations} seed+growth allocations when "
-                f"n_structures ({n_structures}) >= n_templates ({n_templates}) + "
-                f"n_seed_combinations ({n_seed_combinations}), but got {seed_count}"
-            )
+        assert sum(template_usage.values()) <= n_templates
+        assert max(template_usage.values(), default=0) <= 1
+        if (
+            n_templates <= max_template
+            and n_templates <= n_structures // 2
+            and n_structures >= n_templates + n_seed_combinations
+        ):
+            assert set(template_usage) == set(range(n_templates))
 
 
 @pytest.mark.slow
