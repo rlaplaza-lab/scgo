@@ -31,71 +31,49 @@ deposition:
      - Iterative random placement with clash and connectivity checks; retries
        relax placement radii within user bounds.
    * - ``template``
-     - Icosahedral / decahedral / octahedral (and related) polyhedra when the
-       size is a magic number; near-match adjustment from the nearest magic
-       number only within ``MAGIC_NUMBER_TOLERANCE`` (default ±2). In addition,
-       discovery adds one Wyckoff-assembled seed per selected finite point
-       group (``symmetry:<PG>``): order ≥2 (order ≥4 above 24 atoms), and a
-       high-yield allowlist above 48 atoms. Explicit ``symmetry:<PG>`` still
-       accepts any finite group molsymm can plan. Falls back to
-       ``random_spherical`` when no usable template is produced.
+     - Classic polyhedra at magic sizes (± ``MAGIC_NUMBER_TOLERANCE``, default
+       2) plus one Wyckoff-assembled seed per selected finite point group
+       (``symmetry:<PG>``). Discovery uses order ≥2 (order ≥4 above 24 atoms)
+       and a high-yield allowlist above 48 atoms. Explicit ``symmetry:<PG>``
+       still accepts any finite group molsymm can plan. Falls back to
+       ``random_spherical`` when nothing usable is produced.
+
+Template slot reserve
+---------------------
+
+In ``smart`` mode, polyhedra and Wyckoff templates share a capped template
+budget. At least 25% of the init population
+(``NON_TEMPLATE_MIN_FRACTION``) stays open for seed, exact-match, and random
+slots so a large Wyckoff catalog cannot fill every seat.
 
 Atom ordering (multi-element GA)
 --------------------------------
 
-Genetic-algorithm cut-and-splice crossover requires parents to share identical
-per-index atomic numbers (``a1.numbers == a2.numbers``), not merely the same
-composition.
-
-SCGO therefore:
-
-- Keeps the **campaign composition list** as the canonical symbol order (e.g.
-  ``["Ir", "O", "O", "O"]``, not alphabetical ``O``-first).
-- Reorders validated structures with
-  :func:`~scgo.initialization.geometry_helpers.reorder_cluster_to_composition`
-  when ``validate_cluster(..., sort_atoms=True, composition=...)`` runs.
-- Applies the same reordering when inserting gas-phase candidates into the GA
-  database.
-
-All structures in a batch for one composition therefore share the same
-``.numbers`` vector, which avoids stoichiometry pairing errors in multi-element
-runs.
+Cut-and-splice needs identical per-index atomic numbers, not only the same
+composition. SCGO keeps the campaign composition list as the symbol order,
+then reorders validated structures with
+:func:`~scgo.initialization.geometry_helpers.reorder_cluster_to_composition`
+(also on GA insert). One composition batch therefore shares one ``.numbers``
+vector.
 
 Placement order and diversity
 -----------------------------
 
-For ``random_spherical`` and seed growth, atoms are added one at a time. The
-order is sampled on each attempt (mass-biased by default, exploratory otherwise);
-see :mod:`scgo.initialization.initialization_config`.
-
-- **Mass-biased** (default ~65% of attempts): heavier element groups are placed
-  first (ASE atomic masses); order within each element group is shuffled. This
-  favours metal-first growth for oxides and bimetallics without fixing the same
-  sequence for every structure.
-- **Exploratory** (~35%): mixed growth-order strategies (random shuffle,
-  size-based, composition-aware, and similar) preserve batch diversity.
-
-The bias probability is ``MASS_FIRST_PLACEMENT_PROB`` in
-:mod:`scgo.initialization.initialization_config` (not exposed in GO presets).
+For ``random_spherical`` and seed growth, atoms are added one at a time. Each
+attempt samples the order: mass-biased (~65%, heavier elements first) or
+exploratory (~35%, mixed strategies). The bias is
+``MASS_FIRST_PLACEMENT_PROB`` in
+:mod:`scgo.initialization.initialization_config` (not a GO preset knob).
 
 Reproducibility
 ---------------
 
-All placement randomness flows through a single ``numpy.random.Generator``:
-
-- **Single structure:** pass ``rng`` to :func:`~scgo.initialization.create_initial_cluster`
-  or set ``seed`` on ``run_go`` / ``run_go_campaign`` (converted to a generator
-  at the API boundary).
-- **Batch / GA population:** ``create_initial_cluster_batch`` derives an
-  independent, deterministic per-structure seed from the parent generator, so
-  ``n_jobs=1`` and parallel workers produce identical populations for the same
-  parent seed.
-- **Campaigns:** ``run_go_campaign`` draws a reproducible per-composition seed
-  from the campaign generator; failed compositions are logged and skipped (see
-  below) without aborting the rest of the scan.
-
-Use the same ``seed`` everywhere it appears (``seed=``, ``go_params['seed']``,
-``ts_params['seed']``) when more than one is set.
+Placement uses one ``numpy.random.Generator``. Pass ``rng`` to
+:func:`~scgo.initialization.create_initial_cluster`, or set ``seed`` on
+``run_go`` / ``run_go_campaign``. Batch init derives per-structure seeds so
+serial and parallel workers match. Campaigns draw one seed per composition and
+skip failures without aborting the scan. Keep ``seed=``, ``go_params['seed']``,
+and ``ts_params['seed']`` the same when more than one is set.
 
 Connectivity and steric checks
 ------------------------------

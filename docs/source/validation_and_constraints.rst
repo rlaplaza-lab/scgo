@@ -38,6 +38,10 @@ supplied. Placement uses looser steric floors than the final check, so the
 search can explore broadly while illegal candidates are still dropped before the
 final set.
 
+Internally those outcome flags travel as one
+:class:`~scgo.system_types.StructureValidationPolicy`. Public ``go_params`` /
+runner kwargs are unchanged.
+
 Outcome toggles
 ---------------
 

@@ -82,14 +82,14 @@ For ``*_adsorbate`` GO runs, the placement and validation knobs live in
 Point-group symmetry
 --------------------
 
-Top-level ``go_params`` keys ``target_point_group``, ``symmetry_tol``, and
-``symmetry_rmsd_max`` constrain the nanoparticle **core** via libmolsymm (see
-:doc:`/parameters`). Analysis runs on the core slice for
-``gas_cluster``, ``surface_cluster``, ``gas_cluster_adsorbate``, and
-``surface_cluster_adsorbate``. Bare ``gas_cluster`` with a target builds, moves,
-and relaxes inside the asymmetric unit (simple / basin hopping / GA). Soft
-cluster modes may break symmetry and record ``point_group_broken``. Bare
-``surface`` and ``surface_adsorbate`` ignore these keys.
+``target_point_group``, ``symmetry_tol``, and ``symmetry_rmsd_max`` constrain
+the nanoparticle core via libmolsymm (:doc:`/parameters`,
+:doc:`/api/symmetry`). Analysis uses the core slice for every cluster-bearing
+type. With a target, bare ``gas_cluster`` builds, moves, and relaxes in the
+asymmetric unit. Soft cluster modes may break the group and tag
+``point_group_broken``. Bare ``surface`` / ``surface_adsorbate`` ignore the
+keys. Without a target, gas init still adds Wyckoff seeds for selected finite
+groups (:doc:`/api/initialization`).
 
 Defaults you rarely change
 --------------------------

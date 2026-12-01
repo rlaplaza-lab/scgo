@@ -3,23 +3,30 @@ Installation
 
 SCGO is on `PyPI <https://pypi.org/project/scgo/>`_. Python 3.12 or newer.
 SQLite needs the JSON1 extension (``pysqlite3-binary`` if your build lacks it).
+The base install includes ``libmolsymm>=3.0`` for point-group search.
 
 The EMT examples in :doc:`/quickstart` need only the base package. A
-machine-learning potential needs one extra. Do not mix ``[mace]``, ``[uma]``,
-and ``[upet]`` in the same environment.
+machine-learning potential needs exactly one extra. Do not mix ``[mace]``,
+``[uma]``, and ``[upet]``. Missing or conflicting stacks raise
+``SCGOConfigurationError``.
 
 .. code-block:: bash
 
    pip install scgo                 # EMT tutorial
    pip install "scgo[mace]"         # or [uma] / [upet]
 
-``[uma]`` requires ``fairchem-core>=2.25.0``. The ``[mace]`` extra installs
-fixed versions of MACE, TorchSim, and ``nvalchemi-toolkit-ops``. The MACE
-default is MatPES r²SCAN plus DFT-D3(BJ) (``dispersion_xc="r2scan"``). See
-:doc:`/parameters`.
+Current pins (see ``pyproject.toml``):
 
-For **UPET**, after installing ``scgo[upet]``, install the required ``vesin``
-version:
+- ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.6.2``,
+  ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``
+- ``[uma]``: ``fairchem-core>=2.25.0``, ``torch-sim-atomistic[fairchem]==0.6.2``
+- ``[upet]``: ``upet>=0.3.1``, ``metatomic-torchsim>=0.1.3``,
+  ``torch-sim-atomistic==0.6.2``
+
+The MACE default is MatPES r²SCAN plus DFT-D3(BJ)
+(``dispersion_xc="r2scan"``). See :doc:`/parameters`.
+
+After ``scgo[upet]``, install the neighbor-list pin TorchSim needs:
 
 .. code-block:: bash
 

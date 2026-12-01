@@ -180,38 +180,9 @@ the atoms that are allowed to move, not an empty formula.
 How the growth factor was chosen
 --------------------------------
 
-:math:`\alpha` is one slope for every system. It does not rank an awkward
-cluster above an easier, larger one. Pt5 and Pt7 took longer to find than
-Pt8 through Pt11, and a 55-atom Lennard-Jones cluster is easier than a
-38-atom one. Setting the factor to zero because of that scatter removes
-:math:`\mu^N` from the budget. The factor is the average growth, not a
-classifier of hard cases.
-
-Two sets fix the slope, with a separate intercept for each set because the
-efforts are not in the same units. Neither set is shipped with this package.
-
-The first set is local MACE searches on one GPU, three seeds (42, 43, and
-44). Each pure platinum cluster from 4 to 11 atoms found the reference
-geometry. The effort is the geometric mean of the relaxations until that
-first hit. On their own, those eight points give a slope of −0.06 with a
-standard error of 0.14 and :math:`R^2` 0.03. They are consistent with the
-slope below, and they do not resolve a different one. Pt4Co4, same three
-seeds, first reached the shared best energy after 19, 87, and 160
-relaxations. That spread sits inside the pure clusters (1 to 232
-relaxations), so mixing keeps the same factor. Supported clusters were not
-part of the fit.
-
-The second set is published basin-hopping searches of Lennard-Jones
-clusters. The waiting times are about 1000 steps for 38 atoms, :math:`1.2
-\times 10^5` for 75 atoms (4 successes in 100 runs of length 5000), and
-:math:`1.6 \times 10^5` for 102 atoms (3 successes in 100 runs of the same
-length). A 55-atom cluster was found in under 200 steps. That figure is an
-upper bound, and it is easier than the 38-atom cluster, so it is not a point
-in the fit.
-
-One point per cluster, a shared slope, and a separate intercept for each
-set, gives :math:`\alpha = 0.037` with a standard error of 0.019. Rounded
-to two digits, the factor is 0.03. The Lennard-Jones points alone give
-0.03 as well. Using every platinum seed instead of the geometric mean, or
-the older 38-atom waiting time of about :math:`3 \times 10^3`, stays inside
-that uncertainty.
+:math:`\alpha = 0.03` is one shared slope for every system: the average
+growth of effort with arrangement count, not a hardness classifier. It comes
+from a joint fit of (1) local MACE first-hit waits for Pt4–Pt11 (geometric
+mean over three seeds) and (2) published Lennard-Jones basin-hopping waits at
+38, 75, and 102 atoms. Neither dataset ships with the package. The raw joint
+slope is about 0.037 ± 0.019; rounded to two digits it is 0.03.

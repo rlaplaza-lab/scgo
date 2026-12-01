@@ -186,28 +186,20 @@ Runners call :func:`~scgo.runner_api.select_scgo_minima_algorithm` automatically
      - Keep adsorbate fragments rigid
    * - ``target_point_group``
      - ``None``
-     - Optional Schoenflies label (e.g. ``C2v``, ``Oh``) for the nanoparticle
-       **core**. When set, initialization builds cores via libmolsymm
-       Wyckoff plans (falling back to scaffold + ``SubgroupAssembly``).
-       Validation requires the detected group to be ``target_point_group``
-       or a higher group that contains it. Exact enforcement (asymmetric-unit
-       free-axis moves, Cotton-frame AU pairing / fragment exchange, and
-       in-memory point-group projection during local relaxation — never
-       stored in the ASE database) applies only to bare ``gas_cluster``,
-       including simple optimization and basin hopping. Without a target,
-       bare-gas mutations may also rebuild under a lower listed subgroup.
-       ``surface_cluster``, ``gas_cluster_adsorbate``, and
-       ``surface_cluster_adsorbate`` may break the core group after
-       placement/relax and are tagged ``point_group_broken``. Bare ``surface``
-       and ``surface_adsorbate`` accept these keys and ignore them (no
-       nanoparticle core).
+     - Optional Schoenflies label for the nanoparticle core (e.g. ``C2v``).
+       Init uses libmolsymm Wyckoff / ``SubgroupAssembly``. Validation accepts
+       the target or a higher containing group. Exact asymmetric-unit
+       enforcement is bare ``gas_cluster`` only. Soft cluster modes may break
+       the group (``point_group_broken``). Bare ``surface`` /
+       ``surface_adsorbate`` ignore these keys. See
+       :doc:`/api/system_types_guide` and :doc:`/api/symmetry`.
    * - ``symmetry_tol``
      - ``1e-3``
-     - Geometry tolerance (Å) passed to libmolsymm point-group analysis.
+     - Geometry tolerance (Å) for libmolsymm analysis.
    * - ``symmetry_rmsd_max``
      - ``0.05``
-     - Maximum RMS (Å) allowed when re-symmetrizing a bare gas-cluster core
-       that has drifted slightly while still containing the target group.
+     - Max RMS (Å) when re-symmetrizing a drifted bare-gas core that still
+       contains the target group.
    * - ``surface_config``
      - ``None``
      - Required for surface runs. Prefer the run-function ``surface_config=``;
@@ -375,7 +367,9 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
      - Cap on adaptive mutation probability
    * - ``batch_size``
      - ``None``
-     - TorchSim batch size (when using a relaxer)
+     - TorchSim batch size. One GPU relax worker runs the whole GA; offspring
+       construction overlaps that worker. A set ``batch_size`` uses
+       double-buffered waves; ``None`` feeds the full in-flight set.
    * - ``relaxer``
      - ``None``
      - Optional TorchSim relaxer instance
@@ -733,30 +727,11 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - ``"auto"`` / ``2000`` (bare surface) / ``4000`` (adsorbate)
      - TorchSim step budget (mapped internally)
 
-**NEB pre-screen gates:**
+**NEB pre-screen gates:** path and energy-profile checks, plus per-type
+defaults, live in :doc:`/validation_and_constraints`. Bare ``gas_cluster``
+leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
 
-Before any NEB run, ``validate_initial_neb_path`` always runs.
-``validate_initial_neb_energy_profile`` runs only when
-``max_endpoint_mismatch`` is set. Bare ``gas_cluster`` leaves it ``None`` and
-skips the energy screen.
-
-- **Path check.** Aligned endpoints must move at least 0.3 Å
-  (``MIN_NEB_ENDPOINT_DISPLACEMENT_A``). Less means they are the same minimum
-  with permuted labels or symmetry. No path exists. The interior-image clash
-  check also always runs. A mobile pair closer than
-  ``neb_prescreen_clash_distance`` times its covalent sum is rejected. When
-  ``max_endpoint_mismatch`` is set, an upper displacement gate also applies.
-- **Energy-profile check.** Runs only when ``max_endpoint_mismatch`` is set
-  and endpoint energies are known. It checks barrier cap
-  ``neb_max_spurious_barrier``, endpoint drift greater than 0.5 eV, and
-  interior prominence below ``min_saddle_prominence``. Bands with fewer than
-  three images skip the prominence and drift checks.
-
-Per-type defaults are in :doc:`/validation_and_constraints`. Prominence is
-0.10 eV for bare gas and 0.40 eV otherwise. ``surface_cluster`` uses a 12.0 eV
-barrier cap; other types use 8.0 eV.
-
-**Adsorbate NEB specifics** (beyond the gates above):
+**Adsorbate NEB specifics** (beyond those gates):
 
 - Fragment-wise adsorbate matching and core-anchored alignment
 - Pair selection / oversampling: see **Budget and oversampling** under
