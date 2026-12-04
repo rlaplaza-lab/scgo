@@ -61,6 +61,7 @@ jobs:
     env:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_API_TOKEN }}
+      MODAL_IMAGE_BUILDER_VERSION: "2025.06"
     steps:
       - name: Resolve mode and ref
         id: cfg
@@ -136,7 +137,7 @@ jobs:
       - name: Install Modal
         run: |
           python -m pip install --upgrade pip
-          pip install modal
+          pip install 'modal>=1.7,<1.8'
 
       - name: Run GPU tests on Modal H100
         run: |
