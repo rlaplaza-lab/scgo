@@ -74,7 +74,7 @@ def attach_adsorbate_internal_geometry_constraints(
         raise SCGOValidationError(f"n_slab must be non-negative, got {n_slab_int}")
     core_symbols = adsorbate_definition.core_symbols
     fragment_lengths = parse_positive_fragment_lengths(
-        adsorbate_definition.adsorbate_fragment_lengths
+        adsorbate_definition.effective_fragment_lengths
     )
 
     ads_start = n_slab_int + len(core_symbols)
@@ -127,6 +127,11 @@ def prepare_atoms_for_local_relax(
             n_fix_bottom_slab_layers=surface_config.n_fix_bottom_slab_layers,
             n_relax_top_slab_layers=surface_config.n_relax_top_slab_layers,
             surface_normal_axis=surface_config.surface_normal_axis,
+            reference_slab_positions=(
+                surface_config.slab.get_positions()
+                if len(surface_config.slab) == n_slab
+                else None
+            ),
         )
     if freeze_adsorbate_internal_geometry:
         enforce_frozen_adsorbate_geometry(

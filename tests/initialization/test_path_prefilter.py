@@ -28,7 +28,7 @@ def test_rejects_path_when_composition_cannot_be_parsed_from_path():
 
 
 def test_prefilter_handles_algorithm_and_date_tags_without_oom():
-    """Algorithm tags (GA) and date tags (D20261209/C20261209) prefilter safely."""
+    """Algorithm tags (GA), 8-digit date tags (D/C20261209), and huge suffixes prefilter safely."""
     target = Counter({"Pt": 6})
     assert _path_relevance_status(
         "runs/Pt5_GA_searches/run_001/cluster.db", target
@@ -41,4 +41,10 @@ def test_prefilter_handles_algorithm_and_date_tags_without_oom():
     ) == (True, True)
     assert _path_relevance_status(
         "runs/Pt5_C20261209_searches/run_001/cluster.db", target
+    ) == (True, True)
+    assert _path_relevance_status(
+        "runs/Pt5_C999999_searches/run_001/cluster.db", target
     ) == (False, True)
+    assert _path_relevance_status(
+        f"runs/Pt5_C{'9' * 5000}_searches/run_001/cluster.db", target
+    ) == (True, True)

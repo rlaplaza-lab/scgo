@@ -37,43 +37,47 @@ def _setup_pt2_run(formula_dir, run_id: str, positions, energy: float):
 def test_ts_search_uses_only_tagged_final_minima(tmp_path):
     base = tmp_path
 
-    # Build run dir structure: Pt_searches/run_test/
-    formula_dir = base / "Pt_searches"
-    run_dir = formula_dir / "run_test"
-    trial_dir = run_dir
+    # Build run dir structure: Pt2_searches/run_test/
+    formula_dir = base / "Pt2_searches"
+    trial_dir = formula_dir / "run_test"
     trial_dir.mkdir(parents=True)
 
     db_path = trial_dir / "ga_go.db"
 
-    # Create DB and add three minima with different energies
-    template = Atoms("Pt", positions=[[0, 0, 0]])
-    da = setup_database(trial_dir, "ga_go.db", template, initial_candidate=template)
+    # Create DB and add three distinct Pt2 minima (2 tagged + 1 untagged)
+    template = Atoms("Pt2", positions=[[0, 0, 0], [2.4, 0, 0]])
+    da = setup_database(
+        trial_dir, "ga_go.db", template, initial_candidate=template, run_id="run_test"
+    )
 
-    # Create three relaxed minima
     energies = [0.0, 0.2, 0.5]
     confid_list = ["c1", "c2", "c3"]
-
-    positions = [[0, 0, 0], [0, 0.05, 0], [0, 0.10, 0]]
-    for idx, (e, cid) in enumerate(zip(energies, confid_list, strict=False)):
-        a = Atoms("Pt", positions=[positions[idx]])
-        # Store raw_score as ASE GA expects (-energy)
-        a.info.setdefault("key_value_pairs", {})
-        a.info["key_value_pairs"]["raw_score"] = -e
-        # Ensure required keys for ASE GA
+    positions = [
+        [[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+    ]
+    relaxed_atoms: list[Atoms] = []
+    for idx, (e, cid) in enumerate(zip(energies, confid_list, strict=True)):
+        a = Atoms("Pt2", positions=positions[idx])
+        a.center(vacuum=5.0)
+        a.info.setdefault("key_value_pairs", {})["raw_score"] = -e
         a.info.setdefault("data", {})
-        # Add as unrelaxed candidate first to ensure GA confid is created
         da.add_unrelaxed_candidate(a, description=f"test:{cid}")
-        # Mark as relaxed (adds to relaxed table)
         da.add_relaxed_step(a)
+        relaxed_atoms.append(a)
 
-    # Ensure confid values are persisted in the DB key_value_pairs so marking can find exact matches
+    # Persist confid/final_id on the three relaxed rows (exclude template + unrelaxed rows)
     with sqlite3.connect(str(db_path)) as conn:
         cur = conn.cursor()
         cur.execute("SELECT id, key_value_pairs FROM systems ORDER BY id ASC")
-        rows = cur.fetchall()
-        for row, cid in zip(rows, confid_list, strict=False):
-            row_id = row[0]
-            kvp = json.loads(row[1]) if row[1] else {}
+        relaxed_rows = [
+            (rid, json.loads(kvp_s) if kvp_s else {})
+            for rid, kvp_s in cur.fetchall()
+            if (json.loads(kvp_s) if kvp_s else {}).get("relaxed") == 1
+        ]
+        assert len(relaxed_rows) == 3
+        for (row_id, kvp), cid in zip(relaxed_rows, confid_list, strict=True):
             kvp.update({"confid": cid, "final_id": cid})
             cur.execute(
                 "UPDATE systems SET key_value_pairs = ? WHERE id = ?",
@@ -83,16 +87,11 @@ def test_ts_search_uses_only_tagged_final_minima(tmp_path):
 
     close_data_connection(da)
 
-    # Tag only two minima (c1 and c2) as final
-    atoms_c1 = Atoms("Pt", positions=[[0, 0, 0]])
-    atoms_c1.info.setdefault("key_value_pairs", {})
-    atoms_c1.info["key_value_pairs"]["run_id"] = "run_test"
-    atoms_c1.info["key_value_pairs"]["confid"] = "c1"
-
-    atoms_c2 = Atoms("Pt", positions=[[0, 0, 0]])
-    atoms_c2.info.setdefault("key_value_pairs", {})
-    atoms_c2.info["key_value_pairs"]["run_id"] = "run_test"
-    atoms_c2.info["key_value_pairs"]["confid"] = "c2"
+    # Tag only two minima (c1 and c2) as final, leaving c3 untagged
+    atoms_c1 = relaxed_atoms[0].copy()
+    atoms_c1.info = {"key_value_pairs": {"run_id": "run_test", "confid": "c1"}}
+    atoms_c2 = relaxed_atoms[1].copy()
+    atoms_c2.info = {"key_value_pairs": {"run_id": "run_test", "confid": "c2"}}
 
     final_info = [
         {
@@ -111,25 +110,29 @@ def test_ts_search_uses_only_tagged_final_minima(tmp_path):
         },
     ]
 
-    # Invoke helper to mark DB rows
     mark_final_minima_in_db(final_info, base_dir=str(formula_dir))
 
-    # Now run TS search on the formula directory
+    loaded_by_formula = load_minima_by_composition(str(formula_dir), ["Pt", "Pt"])
+    assert "Pt2" in loaded_by_formula
+    loaded_minima = loaded_by_formula["Pt2"]
+    assert len(loaded_minima) == 2
+    assert [round(e, 6) for e, _ in loaded_minima] == [0.0, 0.2]
+
+    # Now run TS search on the formula directory: 2 minima -> at most 1 pair (not 3 pairs!)
     params = {"calculator": "EMT", "calculator_kwargs": {}}
     results = run_transition_state_search(
-        ["Pt"],
+        ["Pt", "Pt"],
         system_type="gas_cluster",
         output_dir=str(base),
         params=params,
         verbosity=0,
         max_pairs=None,
+        neb_steps=5,
     )
 
-    # The load step in TS should find exactly two minima (the tagged ones) and attempt to pair them
-    # Expect either 1 pair evaluated (pair of two minima) or zero if similarity removed it
-    assert isinstance(results, list)
+    assert len(results) == 1
+    assert results[0]["pair_id"] == "0_1"
 
-    # Additionally verify DB rows now contain final flag for tagged confid
     assert_db_final_row(str(db_path), None, expect_final_id=False)
 
     with sqlite3.connect(str(db_path)) as conn:
@@ -138,12 +141,11 @@ def test_ts_search_uses_only_tagged_final_minima(tmp_path):
         rows = cur.fetchall()
         assert len(rows) > 0, "No rows written to systems"
 
-        tagged = 0
-        for (kvp_json,) in rows:
-            kvp = json.loads(kvp_json) if kvp_json else {}
-            if kvp.get("final_unique_minimum"):
-                tagged += 1
-
+        tagged = sum(
+            1
+            for (kvp_json,) in rows
+            if (json.loads(kvp_json) if kvp_json else {}).get("final_unique_minimum")
+        )
         assert tagged == 2, f"Expected 2 tagged rows, found {tagged}"
 
 

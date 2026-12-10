@@ -40,6 +40,16 @@ def pytest_runtest_setup(item):
         pytest.skip("Requires >=2 CPUs")
     if item.get_closest_marker("requires_molsymm") and not _molsymm_importable():
         pytest.skip("libmolsymm (molsymm) is not importable")
+    if item.get_closest_marker("requires_mace"):
+        pytest.importorskip("mace")
+        pytest.importorskip("torch_sim")
+    if item.get_closest_marker("requires_upet"):
+        pytest.importorskip("upet")
+        pytest.importorskip("metatomic_torchsim")
+        pytest.importorskip("torch_sim")
+    if item.get_closest_marker("requires_uma"):
+        pytest.importorskip("fairchem.core")
+        pytest.importorskip("torch_sim")
 
 
 @pytest.fixture(scope="function")

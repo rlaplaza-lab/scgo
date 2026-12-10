@@ -45,8 +45,6 @@ _PLATONIC_ORDER: dict[str, int] = {
     "C1": 1,
     "Cs": 2,
     "Ci": 2,
-    "C2": 2,
-    "S2": 2,
     "T": 12,
     "Td": 24,
     "Th": 24,

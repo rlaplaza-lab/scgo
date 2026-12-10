@@ -8,26 +8,14 @@
 
 from __future__ import annotations
 
-import logging
-
 import pytest
 
 from scgo.exceptions import SCGODatabaseError, SCGOFileError
 from scgo.runner_api import run_go, run_go_campaign
+from tests.helpers import capture_logger_records
 
 CORE_LOGGER_NAME = "scgo.minima_search.core"
 DB_TAG_TARGET = "scgo.minima_search.core.mark_final_minima_in_db"
-
-
-class _RecordingHandler(logging.Handler):
-    """Collect every record that reaches it, regardless of level."""
-
-    def __init__(self) -> None:
-        super().__init__(level=logging.NOTSET)
-        self.records: list[logging.LogRecord] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
 
 
 def _raise_factory(exc_type):
@@ -44,25 +32,21 @@ def test_run_trials_logs_scgo_db_errors_from_final_tagging(
     """``run_trials`` must catch and log SCGO DB/file errors before re-raising."""
     monkeypatch.setattr(DB_TAG_TARGET, _raise_factory(exc_type))
 
-    handler = _RecordingHandler()
-    core_logger = logging.getLogger(CORE_LOGGER_NAME)
-    core_logger.addHandler(handler)
-    try:
-        with pytest.raises(exc_type):
-            run_go(
-                ["Pt", "Pt"],
-                params={"calculator": "EMT"},
-                system_type="gas_cluster",
-                verbosity=0,
-                output_dir=tmp_path,
-                clean=True,
-            )
-    finally:
-        core_logger.removeHandler(handler)
+    with (
+        capture_logger_records(CORE_LOGGER_NAME) as records,
+        pytest.raises(exc_type, match="simulated database failure"),
+    ):
+        run_go(
+            ["Pt", "Pt"],
+            params={"calculator": "EMT"},
+            system_type="gas_cluster",
+            verbosity=0,
+            output_dir=tmp_path,
+            clean=True,
+        )
 
     assert any(
-        "Failed to tag final minima in DB" in record.getMessage()
-        for record in handler.records
+        "Failed to tag final minima in DB" in record.getMessage() for record in records
     ), "SCGO DB errors escaped the run_trials handler without being logged"
 
 

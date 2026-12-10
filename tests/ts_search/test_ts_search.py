@@ -38,7 +38,6 @@ from scgo.ts_search.transition_state_io import (
     resolve_ts_pair_select_cap,
     select_structure_pairs,
 )
-from scgo.utils.ts_runner_kwargs import NebRunConfig
 from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
 
@@ -218,14 +217,14 @@ def test_interpolate_path_perturb_deterministic_with_rng(h2_reactant, h2_product
 
 @pytest.mark.slow
 def test_find_transition_state_records_align_and_perturb(
-    temp_output_dir, h2_reactant, h2_product
+    tmp_path, h2_reactant, h2_product
 ):
     """`find_transition_state` should record `align_endpoints` and `perturb_sigma` in the result metadata."""
     result = find_transition_state(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="meta_test",
         n_images=3,
         fmax=0.1,
@@ -256,7 +255,7 @@ def test_find_transition_state_records_align_and_perturb(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="meta_cfg_test",
         rng=np.random.default_rng(1),
         neb_cfg=cfg,
@@ -268,7 +267,7 @@ def test_find_transition_state_records_align_and_perturb(
         assert ts_cfg.calc is None
 
 
-def test_find_ts_endpoint_marked_not_converged(temp_output_dir, h2_reactant):
+def test_find_ts_endpoint_marked_not_converged(tmp_path, h2_reactant):
     """Identical endpoints raise a structured failure (no interior saddle)."""
     a = h2_reactant.copy()
     b = h2_reactant.copy()
@@ -279,7 +278,7 @@ def test_find_ts_endpoint_marked_not_converged(temp_output_dir, h2_reactant):
         a,
         b,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="endpoint_test",
         n_images=3,
         fmax=0.05,
@@ -492,13 +491,13 @@ def test_select_structure_pairs_ignores_fixed_slab_atom_differences():
 
 
 @pytest.mark.slow
-def test_find_ts_simple(h2_reactant, h2_product, temp_output_dir):
+def test_find_ts_simple(h2_reactant, h2_product, tmp_path):
     """Test basic TS finding with EMT calculator."""
     result = find_transition_state(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="test_h2",
         n_images=3,
         fmax=0.05,
@@ -524,13 +523,13 @@ def test_find_ts_simple(h2_reactant, h2_product, temp_output_dir):
 
 
 @pytest.mark.slow
-def test_find_ts_with_climb(cu3_triangle, cu3_linear, temp_output_dir):
+def test_find_ts_with_climb(cu3_triangle, cu3_linear, tmp_path):
     """Test TS finding with climbing image NEB."""
     result = find_transition_state(
         cu3_triangle,
         cu3_linear,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="cu3_climb",
         n_images=5,
         spring_constant=0.05,
@@ -546,15 +545,13 @@ def test_find_ts_with_climb(cu3_triangle, cu3_linear, temp_output_dir):
     assert result["neb_converged"] is True
 
 
-def test_find_transition_state_endpoint_failure_cu3(
-    cu3_triangle, cu3_linear, temp_output_dir
-):
+def test_find_transition_state_endpoint_failure_cu3(cu3_triangle, cu3_linear, tmp_path):
     """NEB with conservative settings may report an endpoint TS; verify graceful failure."""
     result = find_transition_state(
         cu3_triangle,
         cu3_linear,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="cu3_endpoint",
         n_images=3,
         spring_constant=0.1,
@@ -574,41 +571,38 @@ def test_find_transition_state_endpoint_failure_cu3(
 
 
 @pytest.mark.slow
-def test_find_ts_linear_interpolation(h2_reactant, h2_product, temp_output_dir):
-    """Test TS finding with linear interpolation instead of IDPP."""
+def test_find_ts_linear_interpolation(cu3_triangle, cu3_linear, tmp_path):
+    """Test TS finding with linear interpolation instead of IDPP converges to an interior TS."""
     result = find_transition_state(
-        h2_reactant,
-        h2_product,
+        cu3_triangle,
+        cu3_linear,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="linear_test",
-        n_images=3,
+        n_images=5,
+        spring_constant=0.05,
+        climb=True,
         interpolation_method="linear",
-        fmax=0.05,
+        fmax=0.1,
         neb_steps=200,
         verbosity=0,
     )
 
-    # NEB may either succeed or be rejected because the highest-energy
-    # image is an endpoint — accept both behaviors.
-    if result["status"] == "success":
-        assert result["neb_converged"] is True
-        assert result["transition_state"] is not None
-    else:
-        assert result["neb_converged"] is False
-        assert result.get("error") and "endpoint" in result.get("error").lower()
+    assert result["status"] == "success"
+    assert result["neb_converged"] is True
+    assert result["transition_state"] is not None
 
 
 @pytest.mark.slow
-def test_find_ts_saves_trajectory(h2_reactant, h2_product, temp_output_dir):
+def test_find_ts_saves_trajectory(h2_reactant, h2_product, tmp_path):
     """Test that NEB trajectory is saved."""
-    traj_path = os.path.join(temp_output_dir, "custom_neb.traj")
+    traj_path = os.path.join(str(tmp_path), "custom_neb.traj")
 
     result = find_transition_state(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="traj_test",
         n_images=3,
         trajectory=traj_path,
@@ -629,14 +623,14 @@ def test_find_ts_saves_trajectory(h2_reactant, h2_product, temp_output_dir):
 
 
 def test_find_transition_state_defaults_reflect_promoted_retry(
-    h2_reactant, h2_product, temp_output_dir
+    h2_reactant, h2_product, tmp_path
 ):
     """Defaults align with tuned TS presets (spring k=0.1, climb False, etc.)."""
     result = find_transition_state(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="defaults_test",
         n_images=3,
         fmax=0.1,
@@ -651,7 +645,7 @@ def test_find_transition_state_defaults_reflect_promoted_retry(
     assert result.get("perturb_sigma") == pytest.approx(0.0)
 
 
-def test_find_ts_different_lengths_fails(temp_output_dir):
+def test_find_ts_different_lengths_fails(tmp_path):
     """Test TS finding fails with different atom counts."""
     atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
     atoms2 = Atoms("H3", positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0]])
@@ -665,12 +659,12 @@ def test_find_ts_different_lengths_fails(temp_output_dir):
             atoms1,
             atoms2,
             calculator=EMT(),
-            output_dir=temp_output_dir,
+            output_dir=str(tmp_path),
             pair_id="fail_test",
         )
 
 
-def test_find_ts_no_calculator_fails(h2_reactant, h2_product, temp_output_dir):
+def test_find_ts_no_calculator_fails(h2_reactant, h2_product, tmp_path):
     """Test that TS finding fails without calculator when use_torchsim=False."""
     # Remove calculators
     h2_reactant.calc = None
@@ -683,15 +677,15 @@ def test_find_ts_no_calculator_fails(h2_reactant, h2_product, temp_output_dir):
             h2_reactant,
             h2_product,
             calculator=None,
-            output_dir=temp_output_dir,
+            output_dir=str(tmp_path),
             pair_id="no_calc",
             use_torchsim=False,
         )
 
 
-def test_save_neb_result_success(temp_output_dir, default_rel_tol):
+def test_save_neb_result_success(tmp_path, default_rel_tol):
     """Test saving successful NEB result."""
-    # Create mock TS result
+    outdir = str(tmp_path)
     ts_atoms = Atoms("H2", positions=[[0, 0, 0], [1.2, 0, 0]])
     ts_atoms.center(vacuum=5.0)
 
@@ -721,15 +715,14 @@ def test_save_neb_result_success(temp_output_dir, default_rel_tol):
         "interpolation_method": "idpp",
     }
 
-    save_neb_result(result, temp_output_dir, "0_1")
+    save_neb_result(result, outdir, "0_1")
 
-    # Check files created
-    assert os.path.exists(os.path.join(temp_output_dir, "ts_0_1.xyz"))
-    assert os.path.exists(os.path.join(temp_output_dir, "reactant_0_1.xyz"))
-    assert os.path.exists(os.path.join(temp_output_dir, "product_0_1.xyz"))
-    assert os.path.exists(os.path.join(temp_output_dir, "neb_0_1_metadata.json"))
+    assert os.path.exists(os.path.join(outdir, "ts_0_1.xyz"))
+    assert os.path.exists(os.path.join(outdir, "reactant_0_1.xyz"))
+    assert os.path.exists(os.path.join(outdir, "product_0_1.xyz"))
+    assert os.path.exists(os.path.join(outdir, "neb_0_1_metadata.json"))
 
-    with open(os.path.join(temp_output_dir, "neb_0_1_metadata.json")) as f:
+    with open(os.path.join(outdir, "neb_0_1_metadata.json")) as f:
         metadata = json.load(f)
 
     assert metadata["status"] == "success"
@@ -741,16 +734,17 @@ def test_save_neb_result_success(temp_output_dir, default_rel_tol):
     assert metadata["ts_image_index"] == 3
     assert "steps_taken" in metadata
     assert metadata.get("neb_backend") == "ase"
-    loaded = load_completed_neb_result(temp_output_dir, "0_1")
+    loaded = load_completed_neb_result(outdir, "0_1")
     assert loaded is not None
     assert loaded["status"] == "success"
     assert loaded["resumed"] is True
     assert loaded["transition_state"] is not None
-    assert not any(name.startswith(".tmp_neb_") for name in os.listdir(temp_output_dir))
+    assert not any(name.startswith(".tmp_neb_") for name in os.listdir(outdir))
 
 
-def test_save_neb_result_failed(temp_output_dir):
+def test_save_neb_result_failed(tmp_path):
     """Test saving failed NEB result."""
+    outdir = str(tmp_path)
     result = {
         "status": "failed",
         "pair_id": "1_2",
@@ -765,28 +759,27 @@ def test_save_neb_result_failed(temp_output_dir):
         "error": "Test error",
     }
 
-    save_neb_result(result, temp_output_dir, "1_2")
+    save_neb_result(result, outdir, "1_2")
 
-    # Metadata should be saved even for failed runs
-    meta_path = os.path.join(temp_output_dir, "neb_1_2_metadata.json")
+    meta_path = os.path.join(outdir, "neb_1_2_metadata.json")
     assert os.path.exists(meta_path)
     with open(meta_path) as f:
         failed_meta = json.load(f)
     assert failed_meta["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION
     assert "created_at" in failed_meta
 
-    # TS structure should not be saved for failed runs
-    assert not os.path.exists(os.path.join(temp_output_dir, "ts_1_2.xyz"))
-    assert load_completed_neb_result(temp_output_dir, "1_2") is None
+    assert not os.path.exists(os.path.join(outdir, "ts_1_2.xyz"))
+    assert load_completed_neb_result(outdir, "1_2") is None
 
-    corrupt_path = os.path.join(temp_output_dir, "neb_3_4_metadata.json")
+    corrupt_path = os.path.join(outdir, "neb_3_4_metadata.json")
     with open(corrupt_path, "w") as f:
         f.write('{"status": "success", "pair_id": "3_4"')
-    assert load_completed_neb_result(temp_output_dir, "3_4") is None
+    assert load_completed_neb_result(outdir, "3_4") is None
 
 
-def test_load_completed_neb_result_requires_converged_and_ts_xyz(temp_output_dir):
+def test_load_completed_neb_result_requires_converged_and_ts_xyz(tmp_path):
     """Resume rejects success-without-convergence or missing TS geometry."""
+    outdir = str(tmp_path)
     ts_atoms = Atoms("H2", positions=[[0, 0, 0], [1.2, 0, 0]])
     ts_atoms.center(vacuum=5.0)
     base = {
@@ -807,25 +800,25 @@ def test_load_completed_neb_result_requires_converged_and_ts_xyz(temp_output_dir
         "neb_steps": 100,
         "interpolation_method": "idpp",
     }
-    save_neb_result(base, temp_output_dir, "0_1")
-    assert load_completed_neb_result(temp_output_dir, "0_1") is None
+    save_neb_result(base, outdir, "0_1")
+    assert load_completed_neb_result(outdir, "0_1") is None
 
     converged = dict(base)
     converged["neb_converged"] = True
     converged["pair_id"] = "2_3"
-    save_neb_result(converged, temp_output_dir, "2_3")
-    os.remove(os.path.join(temp_output_dir, "ts_2_3.xyz"))
-    assert load_completed_neb_result(temp_output_dir, "2_3") is None
+    save_neb_result(converged, outdir, "2_3")
+    os.remove(os.path.join(outdir, "ts_2_3.xyz"))
+    assert load_completed_neb_result(outdir, "2_3") is None
 
     converged["pair_id"] = "5_6"
-    save_neb_result(converged, temp_output_dir, "5_6")
-    meta_path = os.path.join(temp_output_dir, "neb_5_6_metadata.json")
+    save_neb_result(converged, outdir, "5_6")
+    meta_path = os.path.join(outdir, "neb_5_6_metadata.json")
     with open(meta_path) as f:
         meta = json.load(f)
     meta.pop("neb_converged", None)
     with open(meta_path, "w") as f:
         json.dump(meta, f)
-    assert load_completed_neb_result(temp_output_dir, "5_6") is None
+    assert load_completed_neb_result(outdir, "5_6") is None
 
 
 def test_serial_resume_skips_completed_pair(tmp_path, monkeypatch):
@@ -873,38 +866,15 @@ def test_serial_resume_skips_completed_pair(tmp_path, monkeypatch):
         raise AssertionError("find_transition_state should not run on resume")
 
     monkeypatch.setattr(ts_run_mod, "find_transition_state", _boom)
-    neb_cfg = NebRunConfig(
+    neb_cfg = _gas_neb_cfg(
         neb_n_images=5,
-        neb_spring_constant=0.1,
-        neb_fmax=0.05,
         neb_steps=10,
-        neb_climb=False,
         neb_interpolation_method="idpp",
         neb_align_endpoints=True,
-        neb_perturb_sigma=0.0,
-        neb_interpolation_mic=False,
         neb_tangent_method="improvedtangent",
-        neb_surface_cell_remap=True,
-        neb_surface_lattice_rotation=True,
-        neb_surface_max_lattice_shift=1,
-        n_slab=0,
-        n_core_mobile=None,
-        n_adsorbate_mobile=None,
-        adsorbate_fragment_lengths=None,
-        max_endpoint_mismatch=None,
         neb_prescreen_clash_distance=1.0,
-        min_saddle_prominence=0.10,
-        neb_max_spurious_barrier=8.0,
         layer_cluster_threshold_ang=0.8,
         neb_interpolation_bond_tolerance_a=0.0,
-        adsorbate_definition=None,
-        connectivity_factor=None,
-        allow_cluster_fragmentation=False,
-        allow_adsorbate_surface_detachment=False,
-        enforce_adsorbate_subgraph_integrity=True,
-        system_type="gas_cluster",
-        surface_config=None,
-        torchsim_params={},
     )
     results = ts_run_mod._run_serial_neb_search(
         [(0, 1)],
@@ -1716,116 +1686,135 @@ def test_select_structure_pairs_surface_cluster_adsorbate_skips_core_isomer() ->
 
 
 @pytest.mark.slow
-def test_find_ts_emt_basic(cu3_triangle, cu3_linear, temp_output_dir):
-    """Test TS finding with EMT calculator on CPU.
-
-    Verifies the standard ASE NEB path works with classical potentials.
-    Uses Cu3 which has predictable EMT behavior.
-    """
+def test_find_ts_emt_basic(cu3_triangle, cu3_linear, tmp_path):
+    """Test TS finding with EMT calculator on CPU converges to an interior saddle."""
     result = find_transition_state(
         cu3_triangle,
         cu3_linear,
-        calculator=EMT(),  # Override fixtures' EMT with fresh one
-        output_dir=temp_output_dir,
+        calculator=EMT(),
+        output_dir=str(tmp_path),
         pair_id="emt_cu3",
-        n_images=3,
-        spring_constant=0.1,
-        fmax=0.1,  # Relaxed convergence for testing
-        neb_steps=50,
+        n_images=5,
+        spring_constant=0.05,
+        climb=True,
+        fmax=0.1,
+        neb_steps=200,
         verbosity=0,
     )
 
-    # Verify EMT path was used (not TorchSim)
     assert result["use_torchsim"] is False
-    assert result["n_images"] == 3
-    # Either converged or failed gracefully with error
-    assert result["status"] in ["success", "failed"]
-    # If successful, check key outputs
-    if result["status"] == "success":
-        assert "transition_state" in result
-        assert result["neb_converged"] is True
+    assert result["n_images"] == 5
+    assert result["status"] == "success"
+    assert result["transition_state"] is not None
+    assert result["neb_converged"] is True
 
 
 @pytest.mark.slow
 @pytest.mark.requires_mace
-def test_find_ts_mace_cpu(cu3_triangle, cu3_linear, temp_output_dir):
-    """Test TS finding with MACE on CPU (no TorchSim).
+def test_find_ts_mace_cpu(tmp_path, monkeypatch):
+    """Test TS finding with MACE on CPU (no TorchSim) converges to an interior saddle."""
+    from ase.optimize import LBFGS
 
-    Uses ML potential on CPU with standard ASE NEB optimization.
-    This verifies MACE works without GPU acceleration.
-    """
+    from scgo.calculators import mace_helpers
     from scgo.calculators.mace_helpers import MACE
 
-    # Create fresh MACE calculators (not from fixtures)
-    mace_calc_reactant = MACE(model="small", device="cpu")
-    mace_calc_product = MACE(model="small", device="cpu")
-
-    # Attach to new atoms copies
-    reactant = cu3_triangle.copy()
-    product = cu3_linear.copy()
-    reactant.calc = mace_calc_reactant
-    product.calc = mace_calc_product
+    monkeypatch.setattr(
+        mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
+    )
+    calc = MACE(model_name="small", device="cpu")
+    cis = Atoms(
+        "Cu2Au2",
+        positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.1, 0], [1.25, -2.1, 0]],
+    )
+    cis.center(vacuum=6.0)
+    trans = Atoms(
+        "Cu2Au2",
+        positions=[[1.25, 2.1, 0], [1.25, -2.1, 0], [0, 0, 0], [2.5, 0, 0]],
+    )
+    trans.center(vacuum=6.0)
+    for struct in (cis, trans):
+        struct.calc = calc
+        LBFGS(struct, logfile=None).run(fmax=0.05, steps=60)
 
     result = find_transition_state(
-        reactant,
-        product,
-        calculator=MACE(model="small", device="cpu"),  # For NEB images
-        output_dir=temp_output_dir,
-        pair_id="mace_cpu_cu3",
-        n_images=3,
+        cis,
+        trans,
+        calculator=MACE(model_name="small", device="cpu"),
+        output_dir=str(tmp_path),
+        pair_id="mace_cpu_cu2au2",
+        n_images=5,
         spring_constant=0.1,
-        fmax=0.1,  # Relaxed convergence for testing
-        neb_steps=30,
-        use_torchsim=False,  # Explicitly disable TorchSim
+        climb=True,
+        fmax=0.15,
+        neb_steps=40,
+        use_torchsim=False,
         verbosity=0,
     )
 
-    # Verify MACE CPU path was used
     assert result["use_torchsim"] is False
-    assert result["n_images"] == 3
-    assert result["status"] in ["success", "failed"]
-    if result["status"] == "success":
-        assert "transition_state" in result
-        assert result["neb_converged"] is True
+    assert result["n_images"] == 5
+    assert result["status"] == "success"
+    assert result["transition_state"] is not None
+    assert result["neb_converged"] is True
 
 
 @pytest.mark.slow
 @pytest.mark.requires_mace
 @pytest.mark.requires_cuda
-def test_find_ts_mace_gpu_torchsim(cu3_triangle, cu3_linear, temp_output_dir):
-    """End-to-end Cu3 TS finding with MACE on GPU using TorchSim batching."""
+def test_find_ts_mace_gpu_torchsim(tmp_path):
+    """End-to-end chiral CuAgAuPt TS finding with MACE on GPU using TorchSim batching."""
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    base = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.1],
+        ]
+    )
+    react0 = Atoms("CuAgAuPt", positions=base)
+    react0.center(vacuum=6.0)
+    prod0 = react0.copy()
+    pos_p = prod0.get_positions()
+    pos_p[:, 2] = 2.0 * pos_p[:3, 2].mean() - pos_p[:, 2]
+    prod0.set_positions(pos_p)
+
+    relaxer = TorchSimBatchRelaxer(
+        device="cuda",
+        mace_model_name="mace_matpes_0",
+        autobatcher=True,
+        force_tol=0.05,
+        max_steps=60,
+    )
+    (_, react), (_, prod) = relaxer.relax_batch([react0, prod0], steps=60)
+
     result = find_transition_state(
-        cu3_triangle,
-        cu3_linear,
-        calculator=None,  # TorchSim provides forces via MACE
-        output_dir=temp_output_dir,
-        pair_id="mace_gpu_cu3",
+        react,
+        prod,
+        calculator=None,
+        output_dir=str(tmp_path),
+        pair_id="mace_gpu_cuagaupt",
         n_images=5,
         spring_constant=0.1,
-        fmax=0.05,
+        climb=True,
+        fmax=0.2,
         neb_steps=100,
         use_torchsim=True,
-        torchsim_params={
-            "device": "cuda",
-            "mace_model_name": "mace_matpes_0",
-            "autobatcher": True,
-            "max_steps": 100,
-        },
+        relaxer=relaxer,
         verbosity=0,
     )
 
     assert result["use_torchsim"] is True
     assert result["n_images"] == 5
     assert result["steps_taken"] is not None and result["steps_taken"] > 0
-    if result["status"] == "success":
-        assert result["neb_converged"] is True
-        assert result["transition_state"] is not None
-        assert result["barrier_height"] is not None and np.isfinite(
-            result["barrier_height"]
-        )
-        assert result.get("force_calls", 0) > 0
-    else:
-        assert result.get("error") is not None
+    assert result["status"] == "success"
+    assert result["neb_converged"] is True
+    assert result["transition_state"] is not None
+    assert result["barrier_height"] is not None and np.isfinite(
+        result["barrier_height"]
+    )
+    assert result.get("force_calls", 0) > 0
 
 
 @pytest.mark.requires_mace
@@ -1858,12 +1847,11 @@ class TestTorchSimNEB:
 
 
 def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
-    monkeypatch, temp_output_dir, cu3_triangle, cu3_linear
+    monkeypatch, tmp_path, cu3_triangle, cu3_linear
 ):
     """When `use_torchsim=True` missing endpoint energies on Atoms are allowed
     and the relaxer provides single-point endpoint energies instead.
     """
-    # Ensure Atoms have no attached calculators (so extract_energy_from_atoms -> None)
     react = cu3_triangle.copy()
     prod = cu3_linear.copy()
     react.calc = None
@@ -1878,7 +1866,6 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
             for a in atoms_list:
                 ra = a.copy()
                 ra.arrays["forces"] = np.zeros((len(a), 3))
-                # return a deterministic single-point energy for endpoints
                 results.append((-4.1234, ra))
             return results
 
@@ -1887,12 +1874,11 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
         FakeRelaxer,
     )
 
-    # Run a very short NEB (neb_steps small) to exercise the endpoint-energy path
     result = find_transition_state(
         react,
         prod,
         calculator=None,
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="ts_torchsim_endpoint",
         n_images=3,
         fmax=1.0,
@@ -1902,24 +1888,23 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
         verbosity=0,
     )
 
-    # Relaxer-provided endpoint energies should be recorded
     assert result.get("reactant_energy") == pytest.approx(-4.1234)
     assert result.get("product_energy") == pytest.approx(-4.1234)
 
 
 @pytest.mark.slow
 def test_find_ts_high_spring_constant(
-    h2_reactant, h2_product, temp_output_dir, default_rel_tol
+    h2_reactant, h2_product, tmp_path, default_rel_tol
 ):
     """Test with very high spring constant."""
     result = find_transition_state(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="high_spring",
         n_images=3,
-        spring_constant=10.0,  # Very high
+        spring_constant=10.0,
         fmax=0.5,
         neb_steps=10,
         verbosity=0,
@@ -1992,7 +1977,7 @@ def test_interpolate_path_interior_images_have_isolated_key_value_pairs(
 
 
 def test_serial_neb_shared_calculator_fallback_reaches_neb(
-    cu3_triangle, cu3_linear, temp_output_dir
+    cu3_triangle, cu3_linear, tmp_path
 ):
     """A calculator that cannot be deep-copied falls back to a shared instance.
 
@@ -2021,7 +2006,7 @@ def test_serial_neb_shared_calculator_fallback_reaches_neb(
             reactant,
             product,
             calculator=_NoDeepcopyEMT(),
-            output_dir=temp_output_dir,
+            output_dir=str(tmp_path),
             pair_id="shared_calc",
             n_images=3,
             fmax=0.5,
@@ -2097,7 +2082,7 @@ def test_idpp_priority_screen_forwards_clash_distance(
 
 
 def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
-    temp_output_dir, h2_reactant, h2_product, monkeypatch
+    tmp_path, h2_reactant, h2_product, monkeypatch
 ):
     """Serial ASE path must not call the energy-profile screen when mismatch is None."""
     import scgo.ts_search.transition_state as ts_mod
@@ -2113,7 +2098,7 @@ def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="energy_profile_skip",
         n_images=3,
         fmax=0.1,
@@ -2128,7 +2113,7 @@ def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
         h2_reactant,
         h2_product,
         calculator=EMT(),
-        output_dir=temp_output_dir,
+        output_dir=str(tmp_path),
         pair_id="energy_profile_on",
         n_images=3,
         fmax=0.1,
@@ -2573,7 +2558,11 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
     n_slab = len(slab)
     z0 = float(slab.get_positions()[:, 2].max()) + 1.5
     a = slab.copy() + Atoms("Pt", positions=[[0.5, 0.5, z0]])
-    b = slab.copy() + Atoms("Pt", positions=[[1.4, 0.9, z0]])
+    shift_vec = np.asarray(slab.cell[0], dtype=float)
+    b = slab.copy() + Atoms(
+        "Pt",
+        positions=[[1.4 + float(shift_vec[0]), 0.9 + float(shift_vec[1]), z0]],
+    )
     set_tags(a, potential_energy=-10.0, raw_score=10.0)
     set_tags(b, potential_energy=-9.9, raw_score=9.9)
 
@@ -2604,9 +2593,9 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
     transformed_imgs = orig_interp(
         a, b, n_images=1, method="linear", mic=True, align_endpoints=True, n_slab=n_slab
     )
-    if not np.allclose(transformed_imgs[-1].get_positions(), b.get_positions()):
-        assert get_tag(transformed_imgs[-1], "potential_energy") is None
-        assert get_tag(transformed_imgs[-1], "raw_score") is None
+    assert not np.allclose(transformed_imgs[-1].get_positions(), b.get_positions())
+    assert get_tag(transformed_imgs[-1], "potential_energy") is None
+    assert get_tag(transformed_imgs[-1], "raw_score") is None
 
     result = find_transition_state(
         a,
@@ -2774,14 +2763,16 @@ def test_path_traversal_rejected_for_pair_id_path_key_and_run_id(
     a = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]])
     b = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]])
 
-    with pytest.raises(SCGOValidationError):
-        find_transition_state(a, b, EMT(), str(tmp_path), pair_id=bad_id)
-    with pytest.raises(SCGOValidationError):
-        save_neb_result({"pair_id": bad_id, "status": "failed"}, str(tmp_path), bad_id)
-    with pytest.raises(SCGOValidationError):
-        load_completed_neb_result(tmp_path, bad_id)
-    with pytest.raises(SCGOValidationError):
-        write_final_unique_ts([], str(tmp_path), ["H", "H"], path_key=bad_id)
+    out_root = tmp_path / "uncreated_out"
+
+    with pytest.raises(SCGOValidationError, match=r"pair_id"):
+        find_transition_state(a, b, EMT(), str(out_root), pair_id=bad_id)
+    with pytest.raises(SCGOValidationError, match=r"pair_id"):
+        save_neb_result({"pair_id": bad_id, "status": "failed"}, str(out_root), bad_id)
+    with pytest.raises(SCGOValidationError, match=r"pair_id"):
+        load_completed_neb_result(out_root, bad_id)
+    with pytest.raises(SCGOValidationError, match=r"path_key"):
+        write_final_unique_ts([], str(out_root), ["H", "H"], path_key=bad_id)
 
     if bad_id.strip():
         monkeypatch.setattr(
@@ -2792,16 +2783,19 @@ def test_path_traversal_rejected_for_pair_id_path_key_and_run_id(
             "scgo.ts_search.transition_state_run.select_structure_pairs",
             lambda *_a, **_k: [(0, 1)],
         )
-        with pytest.raises(SCGOValidationError):
+        with pytest.raises(SCGOValidationError, match=r"run_id"):
             run_transition_state_search(
                 ["H", "H"],
                 system_type="gas_cluster",
-                output_dir=str(tmp_path),
+                output_dir=str(out_root),
                 params={"calculator": "EMT"},
                 dedupe_minima=False,
                 run_id=bad_id,
                 verbosity=0,
             )
+
+    assert not out_root.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_select_structure_pairs_handles_unsorted_and_nonfinite_energies() -> None:
@@ -2950,3 +2944,115 @@ def test_serial_torchsim_reuses_shared_relaxer_without_double_load(
     )
     assert len(created) == 1
     assert seen_relaxers == [created[0]]
+
+
+def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_calc() -> (
+    None
+):
+    """Endpoints carrying stale arrays['forces'] and calc=None must not poison cached-force checks."""
+    from scgo.ts_search.transition_state import TorchSimNEB, _image_has_cached_forces
+
+    a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]], cell=[12, 12, 12])
+    # Shifted + rotated so endpoint alignment transforms product coordinates.
+    b = Atoms("Cu2", positions=[[3.0, 1.0, 0.0], [3.0, 3.8, 0.0]], cell=[12, 12, 12])
+    a.arrays["forces"] = np.full((2, 3), 99.0, dtype=float)
+    b.arrays["forces"] = np.full((2, 3), -99.0, dtype=float)
+    a.calc = None
+    b.calc = None
+
+    assert _image_has_cached_forces(a) is False
+    assert _image_has_cached_forces(b) is False
+
+    images = interpolate_path(a, b, n_images=2, method="linear", align_endpoints=True)
+    assert len(images) == 4
+    # Interior images and transformed product must have stale arrays["forces"] popped.
+    for interior in images[1:-1]:
+        assert "forces" not in interior.arrays
+    assert "forces" not in images[-1].arrays
+    assert all(not _image_has_cached_forces(img) for img in images)
+
+    class _FreshForceRelaxer:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.batch_sizes: list[int] = []
+
+        def relax_batch(self, atoms_list, steps=0):
+            self.calls += 1
+            self.batch_sizes.append(len(atoms_list))
+            out = []
+            for idx, img in enumerate(atoms_list):
+                c = img.copy()
+                c.arrays["forces"] = np.full((len(img), 3), -2.0, dtype=float)
+                out.append((float(idx) * 0.5, c))
+            return out
+
+    relaxer = _FreshForceRelaxer()
+    neb = TorchSimNEB(images, relaxer, k=0.0, climb=False)
+    neb_forces = neb.get_forces()
+    assert relaxer.calls == 1
+    assert relaxer.batch_sizes == [4]
+    assert np.all(np.abs(neb_forces) < 10.0)  # Fresh forces, not stale +/-99.0
+
+
+def test_write_final_unique_ts_prunes_stale_xyz_and_sanitizes_nonfinite_json(
+    tmp_path,
+) -> None:
+    """write_final_unique_ts prunes stale {formula}_ts_*.xyz and replaces NaN/Inf with null."""
+    from scgo.ts_search.transition_state_io import write_final_unique_ts
+
+    final_dir = tmp_path / "final_unique_ts"
+    final_dir.mkdir(parents=True)
+    stale_cu2 = final_dir / "Cu2_ts_99_pair_8_9.xyz"
+    other_au2 = final_dir / "Au2_ts_01_pair_0_1.xyz"
+    stale_cu2.write_text("stale\n", encoding="utf-8")
+    other_au2.write_text("keep\n", encoding="utf-8")
+
+    ts_atoms = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]])
+    ts_results = [
+        {
+            "status": "success",
+            "neb_converged": True,
+            "pair_id": "0_1",
+            "transition_state": ts_atoms,
+            "ts_energy": -4.2,
+            "barrier_height": float("inf"),
+            "reactant_energy": -4.7,
+            "product_energy": float("-inf"),
+            "barrier_forward": float("nan"),
+            "barrier_reverse": 0.4,
+        },
+        {
+            "status": "success",
+            "neb_converged": True,
+            "pair_id": "1_2",
+            "transition_state": ts_atoms.copy(),
+            "ts_energy": float("nan"),
+            "barrier_height": 0.5,
+        },
+    ]
+
+    summary_items = write_final_unique_ts(ts_results, str(tmp_path), ["Cu", "Cu"])
+    assert len(summary_items) == 1
+    assert not stale_cu2.exists()
+    assert other_au2.exists()
+    assert (final_dir / "Cu2_ts_01_pair_0_1.xyz").exists()
+
+    summary_path = final_dir / "final_unique_ts_summary.json"
+    raw_json = summary_path.read_text(encoding="utf-8")
+    assert "NaN" not in raw_json
+    assert "Infinity" not in raw_json
+    parsed = json.loads(raw_json)
+    assert len(parsed["unique_ts"]) == 1
+    entry = parsed["unique_ts"][0]
+    assert entry["barrier_height"] is None
+    edge = entry["connected_edges"][0]
+    assert edge["barrier_height"] is None
+    assert edge["product_energy"] is None
+    assert edge["barrier_forward"] is None
+    assert edge["barrier_reverse"] == pytest.approx(0.4)
+
+    # Empty rerun prunes the previous Cu2_ts_*.xyz file while keeping Au2_ts_*.xyz.
+    empty_items = write_final_unique_ts([], str(tmp_path), ["Cu", "Cu"])
+    assert empty_items == []
+    assert not (final_dir / "Cu2_ts_01_pair_0_1.xyz").exists()
+    assert other_au2.exists()

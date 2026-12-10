@@ -22,6 +22,7 @@ from scgo.symmetry.representatives import (
     _match_reps_by_element_and_shell,
     _representative_multiplicities,
     _select_point_group_on_analysis,
+    validated_linear_axis,
 )
 from scgo.system_types.composition import AdsorbateDefinition
 
@@ -63,12 +64,17 @@ def au_record(
         if len(core) == 0:
             return None
         pos = np.asarray(core.get_positions(), dtype=np.float64)
+        zs = _atomic_numbers_from_atoms(core)
+        linear = validated_linear_axis(pos, point_group=pg, tol=tol, atomic_numbers=zs)
+        if linear is None:
+            return None
+        com, _axis = linear
         return AuRecord(
             positions=pos,
-            atomic_numbers=_atomic_numbers_from_atoms(core),
+            atomic_numbers=zs,
             representatives=None,
             infinite=True,
-            com=pos.mean(axis=0),
+            com=com,
         )
     try:
         analysis, start, end = molsymm_analysis_for_core(

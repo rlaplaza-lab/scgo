@@ -464,7 +464,7 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
     from unittest.mock import patch
 
     from scgo.ts_search.parallel_neb import run_parallel_neb_search
-    from scgo.utils.ts_runner_kwargs import NebRunConfig
+    from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
     slab.pbc = [True, True, False]
@@ -475,38 +475,15 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
     set_tags(a, potential_energy=0.0)
     set_tags(b, potential_energy=0.05)
 
-    cfg = NebRunConfig(
-        neb_n_images=1,
-        neb_spring_constant=0.1,
-        neb_fmax=5.0,
-        neb_steps=2,
-        neb_climb=False,
-        neb_interpolation_method="linear",
-        neb_align_endpoints=True,
-        neb_perturb_sigma=0.0,
-        neb_interpolation_mic=True,
-        neb_tangent_method="aseneb",
-        neb_surface_cell_remap=True,
-        neb_surface_lattice_rotation=True,
-        neb_surface_max_lattice_shift=1,
-        n_slab=n_slab,
-        n_core_mobile=None,
-        n_adsorbate_mobile=None,
-        adsorbate_fragment_lengths=None,
-        max_endpoint_mismatch=None,
-        adsorbate_definition=None,
-        connectivity_factor=None,
-        allow_cluster_fragmentation=True,
-        allow_adsorbate_surface_detachment=False,
-        enforce_adsorbate_subgraph_integrity=True,
+    cfg = _gas_neb_cfg(
         system_type="surface_cluster",
-        surface_config=None,
-        torchsim_params={},
+        neb_n_images=1,
+        neb_fmax=5.0,
+        neb_align_endpoints=True,
+        neb_interpolation_mic=True,
+        n_slab=n_slab,
+        allow_cluster_fragmentation=True,
         neb_prescreen_clash_distance=0.7,
-        min_saddle_prominence=0.40,
-        neb_max_spurious_barrier=8.0,
-        layer_cluster_threshold_ang=0.4,
-        neb_interpolation_bond_tolerance_a=0.5,
     )
 
     def _fake_interpolate(a1, a2, **_kwargs):
@@ -1054,3 +1031,59 @@ def test_forces_from_torchsim_batch_chunks_by_atom_budget():
     assert len(forces) == 5
     # 4 atoms/structure, budget 8 -> chunks of [2, 2, 1] structures.
     assert seen_batch_sizes == [2, 2, 1]
+
+
+def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():
+    """FixAtoms at indices >= n_slab must be excluded from FD Hessian and imaginary-mode count."""
+    from ase.constraints import FixAtoms
+
+    from scgo.ts_search.neb_surface import finite_difference_hessian
+
+    # 3 atoms, n_slab=1: atom 1 is FixAtoms (with unstable -50 eV/A^2 curvature
+    # if displaced!), atom 2 is mobile with x saddle (-10 eV/A^2) and y,z wells (+10 eV/A^2).
+    atoms = Atoms(
+        "COO",
+        positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [3.0, 0.0, 0.0]],
+    )
+    pos0 = atoms.get_positions().copy()
+    atoms.set_constraint(FixAtoms(indices=[0, 1]))
+
+    def _force_fn(displaced_list: list[Atoms]) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
+        for img in displaced_list:
+            dx = img.get_positions() - pos0
+            f = np.zeros_like(dx)
+            # If atom 1 were included, it would add 3 spurious imaginary modes!
+            f[1] = +50.0 * dx[1]
+            f[2, 0] = +10.0 * dx[2, 0]  # negative curvature along x (1 imaginary mode)
+            f[2, 1:] = -10.0 * dx[2, 1:]  # positive curvature along y, z
+            out.append(f)
+        return out
+
+    disp = displaced_mobile_images(atoms, n_slab=1)
+    assert len(disp) == 6  # Only atom 2 (3 coords x +/-)
+    h = finite_difference_hessian(atoms, _force_fn, n_slab=1)
+    assert h.shape == (3, 3)
+    np.testing.assert_allclose(np.diag(h), [-10.0, 10.0, 10.0], atol=1e-8)
+    assert count_imaginary_modes_from_forces(atoms, _force_fn, n_slab=1) == 1
+
+    # When all atoms >= n_slab are fixed, return empty displaced list, (0, 0) Hessian, 0 modes.
+    all_fixed = atoms.copy()
+    all_fixed.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    assert displaced_mobile_images(all_fixed, n_slab=1) == []
+    h_empty = finite_difference_hessian(
+        all_fixed,
+        lambda _imgs: (_ for _ in ()).throw(AssertionError("force_fn must not run")),
+        n_slab=1,
+    )
+    assert h_empty.shape == (0, 0)
+    assert (
+        count_imaginary_modes_from_forces(
+            all_fixed,
+            lambda _imgs: (_ for _ in ()).throw(
+                AssertionError("force_fn must not run")
+            ),
+            n_slab=1,
+        )
+        == 0
+    )

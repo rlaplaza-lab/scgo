@@ -28,6 +28,7 @@ from scgo.ts_search.transition_state import (
     interpolate_path,
     neb_stage2_step_budget,
 )
+from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
 # Tagged so a GPU log scan can tell simulated OOM apart from a real one.
 SIMULATED_OOM = (
@@ -374,42 +375,11 @@ def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
     from unittest.mock import MagicMock, patch
 
     from scgo.ts_search.parallel_neb import run_parallel_neb_search
-    from scgo.utils.ts_runner_kwargs import NebRunConfig
 
-    cfg_kwargs: dict = {
-        "neb_n_images": 3,
-        "neb_spring_constant": 0.1,
-        "neb_fmax": 0.05,
-        "neb_steps": 2,
-        "neb_climb": False,
-        "neb_interpolation_method": "linear",
-        "neb_align_endpoints": False,
-        "neb_perturb_sigma": 0.0,
-        "neb_interpolation_mic": False,
-        "neb_tangent_method": "aseneb",
-        "neb_surface_cell_remap": True,
-        "neb_surface_lattice_rotation": True,
-        "neb_surface_max_lattice_shift": 1,
-        "n_slab": 0,
-        "n_core_mobile": None,
-        "n_adsorbate_mobile": None,
-        "adsorbate_fragment_lengths": None,
-        "max_endpoint_mismatch": None,
-        "adsorbate_definition": None,
-        "connectivity_factor": None,
-        "allow_cluster_fragmentation": False,
-        "allow_adsorbate_surface_detachment": False,
-        "enforce_adsorbate_subgraph_integrity": True,
-        "system_type": "gas_cluster",
-        "surface_config": None,
-        "torchsim_params": {},
-        "neb_prescreen_clash_distance": 1.0,
-        "min_saddle_prominence": 0.10,
-        "neb_max_spurious_barrier": 8.0,
-        "layer_cluster_threshold_ang": 0.4,
-        "neb_interpolation_bond_tolerance_a": 0.37,
-    }
-    neb_cfg = NebRunConfig(**cfg_kwargs)
+    neb_cfg = _gas_neb_cfg(
+        neb_prescreen_clash_distance=1.0,
+        neb_interpolation_bond_tolerance_a=0.37,
+    )
 
     captured: dict = {}
 
@@ -543,43 +513,20 @@ def test_parallel_neb_two_stage_climb_error_and_hard_fail_guard(tmp_path):
     from unittest.mock import MagicMock, patch
 
     from scgo.ts_search.parallel_neb import run_parallel_neb_search
-    from scgo.utils.ts_runner_kwargs import NebRunConfig
 
     a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.3, 0.0, 0.0]], cell=[12, 12, 12])
     b = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.8, 0.0, 0.0]], cell=[12, 12, 12])
     minima = [(-1.0, a.copy()), (-0.9, b.copy())]
-    cfg = NebRunConfig(
-        neb_n_images=3,
-        neb_spring_constant=0.1,
-        neb_fmax=0.05,
+    cfg = _gas_neb_cfg(
         neb_steps=10,
         neb_climb=True,
-        neb_interpolation_method="linear",
-        neb_align_endpoints=False,
-        neb_perturb_sigma=0.0,
-        neb_interpolation_mic=False,
         neb_tangent_method="improvedtangent",
         neb_surface_cell_remap=False,
         neb_surface_lattice_rotation=False,
         neb_surface_max_lattice_shift=0,
-        n_slab=0,
-        n_core_mobile=None,
-        n_adsorbate_mobile=None,
-        adsorbate_fragment_lengths=None,
-        max_endpoint_mismatch=None,
         neb_prescreen_clash_distance=0.4,
         min_saddle_prominence=0.4,
-        neb_max_spurious_barrier=8.0,
-        layer_cluster_threshold_ang=0.4,
-        neb_interpolation_bond_tolerance_a=0.5,
-        adsorbate_definition=None,
-        connectivity_factor=None,
         allow_cluster_fragmentation=True,
-        allow_adsorbate_surface_detachment=False,
-        enforce_adsorbate_subgraph_integrity=True,
-        system_type="gas_cluster",
-        surface_config=None,
-        torchsim_params={},
     )
 
     # Case 1: stage 1 does not converge (soft error), stage 2 converges -> error cleared!

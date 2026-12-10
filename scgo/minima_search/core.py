@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase_ga.utilities import get_all_atom_types
+from ase.data import atomic_numbers
 
 from scgo.algorithms import bh_go, ga_go, simple_go
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
@@ -303,17 +303,11 @@ def _create_surface_initialized_atoms(
         raise SCGORuntimeError(
             "surface_adsorbate initialization requires adsorbate symbols."
         )
-    template = Atoms(
-        symbols=list(slab.get_chemical_symbols()) + deposit_composition,
-        positions=np.vstack([slab.get_positions(), np.zeros((n_top, 3))]),
-        cell=slab.cell,
-        pbc=slab.pbc,
+    all_zs = sorted(
+        {int(z) for z in slab.numbers}
+        | {int(atomic_numbers[s]) for s in deposit_composition}
     )
-    idx_top = range(n_slab, n_slab + n_top)
-    blmin = build_blmin_from_zs(
-        get_all_atom_types(template, list(idx_top)),
-        ratio=BLMIN_RATIO_DEFAULT,
-    )
+    blmin = build_blmin_from_zs(all_zs, ratio=BLMIN_RATIO_DEFAULT)
     deposited = create_deposited_cluster(
         composition=deposit_composition,
         slab=slab,

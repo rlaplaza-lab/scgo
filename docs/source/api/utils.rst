@@ -21,7 +21,23 @@ Combine atoms
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: _*
+   :exclude-members: random_rotation_matrix
+
+Geometry math
+-------------
+
+.. automodule:: scgo.utils.geometry_math
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+RNG helpers
+-----------
+
+.. automodule:: scgo.utils.rng_helpers
+   :members:
+   :undoc-members:
+   :show-inheritance:
 
 Logging
 -------

@@ -119,19 +119,14 @@ def _analysis_for(
 
 def _mobile_region_clashes(atoms: Atoms, *, start: int, end: int) -> bool:
     """True when the edited core/mobile slice violates covalent blmin (ratio 0.7)."""
-    from ase_ga.utilities import (
-        atoms_too_close,
-        closest_distances_generator,
-        get_all_atom_types,
-    )
+    from ase_ga.utilities import atoms_too_close
+
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
 
     mobile = atoms[start:end]
     if len(mobile) < 2:
         return False
-    blmin = closest_distances_generator(
-        get_all_atom_types(mobile, range(len(mobile))),
-        ratio_of_covalent_radii=0.7,
-    )
+    blmin = build_blmin_from_zs(sorted({int(z) for z in mobile.numbers}), ratio=0.7)
     return bool(atoms_too_close(mobile, blmin))
 
 
@@ -149,24 +144,21 @@ def _accept_child(
     ref_pos: np.ndarray,
 ) -> Atoms | None:
     """Symmetrize when a target is set; otherwise tag the detected group."""
-    if point_group is not None:
+    pg = normalize_point_group(point_group)
+    if pg is not None:
         try:
-            rewritten, _rms, sym = symmetrize_cluster_core(
+            rewritten, _rms, _sym = symmetrize_cluster_core(
                 child,
-                point_group=point_group,
+                point_group=pg,
                 n_slab=n_slab,
                 n_core=n_core,
                 adsorbate_definition=adsorbate_definition,
                 tol=tol,
                 rmsd_max=rmsd_max,
-                target_point_group=point_group,
+                target_point_group=pg,
                 update_tags=True,
             )
         except SCGOValidationError:
-            return None
-        if not contains_required_point_group(
-            sym.point_group, point_group, detected_subgroups=sym.subgroups
-        ):
             return None
         child = rewritten
     else:
@@ -183,7 +175,7 @@ def _accept_child(
         apply_symmetry_tags(child, sym, target_point_group=None, broken=False)
     if _core_rms(child, start, end, ref_pos) < _MIN_CORE_RMS:
         return None
-    if point_group is not None:
+    if pg is not None:
         if not child_geometry_ok(child, start=start, end=end):
             return None
     elif _mobile_region_clashes(child, start=start, end=end):

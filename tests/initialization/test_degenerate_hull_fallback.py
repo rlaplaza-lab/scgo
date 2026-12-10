@@ -16,7 +16,6 @@ from scgo.cluster_adsorbate.sites import (
 from scgo.initialization.geometry_helpers import (
     _classify_seed_geometry,
     _generate_batch_positions_on_convex_hull,
-    clear_convex_hull_cache,
     resolve_cluster_extent,
     try_convex_hull,
 )
@@ -25,6 +24,8 @@ from scgo.initialization.templates import (
     generate_template_matches,
     remove_atoms_from_vertices,
 )
+
+pytestmark = pytest.mark.requires_cache_isolation
 
 
 def _co_bond() -> float:
@@ -57,13 +58,6 @@ def _center_in_vacuum(atoms: Atoms) -> Atoms:
     out.set_cell([side, side, side])
     out.center()
     return out
-
-
-@pytest.fixture(autouse=True)
-def _clear_hull_caches():
-    clear_convex_hull_cache()
-    yield
-    clear_convex_hull_cache()
 
 
 def test_linear_and_planar_extent():

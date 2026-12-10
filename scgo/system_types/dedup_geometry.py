@@ -314,8 +314,8 @@ def _slab_target_ranges(
         )
 
     ranges: list[tuple[str, tuple[int, ...]]] = []
-    if partition.mobile_slab_indices:
-        ranges.append(("mobile_slab", partition.mobile_slab_indices))
+    if partition.n_fixed < n_slab:
+        ranges.append(("mobile_slab", tuple(range(partition.n_fixed, n_slab))))
     if n_ads > 0:
         ranges.append(("adsorbate", tuple(range(n_slab, n_atoms))))
     if not ranges:

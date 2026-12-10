@@ -618,7 +618,6 @@ def get_adaptive_mutation_config(
     generations_without_improvement: int = 0,
     stagnation_trigger: int = 4,
     stagnation_full_trigger: int = 8,
-    recovery_window: int = 2,
     aggressive_burst_multiplier: float = 1.8,
     max_mutation_probability: float = 0.65,
     system_type: SystemType = "gas_cluster",
@@ -703,7 +702,6 @@ def get_adaptive_mutation_config(
     final_rattle_strength = float(np.clip(final_rattle_strength, 0.3, 1.2))
     final_rattle_prop = float(np.clip(final_rattle_prop, 0.1, 0.9))
 
-    _ = recovery_window  # Accepted for caller signature compatibility.
     level = _compute_stagnation_level(
         generations_without_improvement,
         stagnation_trigger=stagnation_trigger,

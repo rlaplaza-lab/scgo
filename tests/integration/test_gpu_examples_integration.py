@@ -42,25 +42,22 @@ import pytest
 from ase import Atoms
 
 from scgo import (
-    get_cluster_formula,
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
     get_low_effort_upet_ga_params,
     make_hopg_5x5_defected_graphite_surface_config,
     make_hopg_5x5_graphite_surface_config,
     make_n_doped_graphite_surface_config,
-    parse_composition_arg,
     run_go_ts,
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
     SystemType,
-    build_adsorbate_definition_from_inputs,
     get_system_policy,
 )
 from tests.constants import MLIP_BARRIER_EV
 from tests.helpers import adsorbates_oh as _adsorbates_oh
-from tests.helpers import assert_e2e_go_ts_summary
+from tests.helpers import assert_e2e_go_ts_summary, expected_case_formula
 
 SEED = 42
 
@@ -75,9 +72,10 @@ BARRIER_RANGE_EV = MLIP_BARRIER_EV
 @dataclass(frozen=True)
 class GpuExampleCase:
     system_type: SystemType
-    composition: str | list[str] = "Pt5"
+    composition: list[str] = field(default_factory=lambda: ["Pt"] * 5)
     surface_config: SurfaceSystemConfig | None = None
     adsorbates: list[Atoms] | None = None
+    expected_formula: str | None = None
     connectivity_factor: float | None = None
     freeze_adsorbate_internal_geometry: bool = False
     # Dominant TS cost lever, so it stays per-case instead of living in the
@@ -192,6 +190,7 @@ GPU_EXAMPLE_CASES = [
         composition=[],
         surface_config=_n_doped_graphite_config(),
         adsorbates=_adsorbates_oh(n=1),
+        expected_formula="HO",
         connectivity_factor=CONNECTIVITY,
         freeze_adsorbate_internal_geometry=True,
         max_pairs=2,
@@ -254,27 +253,6 @@ def _build_go_params(case: GpuExampleCase) -> dict:
     return go_params
 
 
-def _expected_formula(case: GpuExampleCase) -> str:
-    """Match run_go_ts: core composition plus adsorbate symbols when present."""
-    if isinstance(case.composition, str):
-        core = parse_composition_arg(case.composition)
-    else:
-        core = list(case.composition)
-    if case.adsorbates is None:
-        if core:
-            return get_cluster_formula(core)
-        if case.surface_config is not None:
-            return case.surface_config.name or "surface"
-        return ""
-    _ads_def, _fragments, full_mobile = build_adsorbate_definition_from_inputs(
-        system_type=case.system_type,
-        composition=core,
-        adsorbates=case.adsorbates,
-        context="test_run_go_ts_gpu_example_smoke",
-    )
-    return get_cluster_formula(full_mobile)
-
-
 def _build_ts_params(case: GpuExampleCase) -> dict:
     ts_params = get_low_effort_ts_search_params(
         case.calculator,
@@ -292,8 +270,6 @@ def _build_ts_params(case: GpuExampleCase) -> dict:
 
 def _run_go_ts_gpu_example(tmp_path: Path, case: GpuExampleCase) -> None:
     """Shared GO+TS body for the per-suite GPU example matrices."""
-    pytest.importorskip("torch_sim")
-    pytest.importorskip(case.calculator.lower())  # "mace" or "upet"
     output_dir = tmp_path / f"gpu_{case.calculator}_{case.system_type}"
     go_params = _build_go_params(case)
     summary = run_go_ts(
@@ -311,7 +287,7 @@ def _run_go_ts_gpu_example(tmp_path: Path, case: GpuExampleCase) -> None:
 
     assert_e2e_go_ts_summary(
         summary,
-        expected_formula=_expected_formula(case),
+        expected_formula=expected_case_formula(case),
         expected_mobile_atoms=case.expected_mobile_atoms,
         output_dir=output_dir,
         surface_config=case.surface_config,

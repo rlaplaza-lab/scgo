@@ -143,9 +143,8 @@ def test_diversity_scorer_average_dissimilarity():
 
     score = scorer.score(candidate)
 
-    # Score should be average dissimilarity to both references
-    assert score >= 0.0
-    assert np.isfinite(score)
+    # Exact analytical dissimilarity: 0.5 * ((2.0 + 0.5 * 2.0) + (1.0 + 0.5 * 1.0)) = 2.25
+    assert score == pytest.approx(2.25)
 
 
 def test_diversity_scorer_len():
@@ -191,9 +190,11 @@ def test_compute_descriptors_returns_none_for_mixed_lengths(monkeypatch):
         lambda self, atoms: (np.ones(n := next(lengths)), ((78, n),)),
     )
 
-    result = scorer._compute_descriptors(structures)
+    matrix, layout, ragged = scorer._compute_descriptors_with_layout(structures)
 
-    assert result is None
+    assert matrix is None
+    assert layout is None
+    assert ragged is True
 
 
 def test_score_with_ragged_references_is_defined():

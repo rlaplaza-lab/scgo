@@ -235,19 +235,30 @@ def test_campaign_root_equivalence(tmp_path):
     ["", "   ", ".", "..", "../escape", "a/b", r"a\b", "Pt5\x00evil"],
 )
 def test_path_traversal_rejected_in_output_paths(tmp_path, bad_segment):
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Invalid formula: must be a safe single basename"
+    ):
         formula_searches_dir(tmp_path, bad_segment)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Invalid formula: must be a safe single basename"
+    ):
         formula_ts_results_dir(tmp_path, bad_segment)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Invalid path_key: must be a safe single basename"
+    ):
         resolve_campaign_root_from_args(
             None, output_root=tmp_path, path_key=bad_segment
         )
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError,
+        match="Invalid output_stem: must be a safe single basename",
+    ):
         resolve_campaign_root_from_args(
             None, output_root=tmp_path, output_stem=bad_segment, path_key="Pt5"
         )
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Invalid calc_slug: must be a safe single basename"
+    ):
         resolve_campaign_root_from_args(
             None, output_root=tmp_path, path_key="Pt5", calc_slug=bad_segment
         )

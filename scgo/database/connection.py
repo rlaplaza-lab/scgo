@@ -20,6 +20,10 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
+_MANAGED_CONNECTION_ATTR = "managed_connection"
+_SCGO_PATCHED_ATTR = "_scgo_patched"
+_SCGO_TX_DEPTH_ATTR = "_scgo_tx_depth"
+
 
 def _force_close_ase_connection(conn: sqlite3.Connection) -> None:
     """Reliably release an ASE-managed SQLite connection.
@@ -38,18 +42,21 @@ def _force_close_ase_connection(conn: sqlite3.Connection) -> None:
 
 
 def _patch_ase_managed_connection() -> None:
-    """Wrap ASE's ``SQLite3Database.managed_connection`` so handles always close.
+    """Wrap ASE's ``SQLite3Database.managed_connection`` for safe close and tx control.
 
     ASE opens ephemeral SQLite handles inside ``managed_connection`` and relies
     on its own ``__exit__`` to commit and close them. Under heavy GC (pytest's
     ``gc_collect_harder``) that deferred close can emit a ``ResourceWarning``.
 
     Delegates to ASE's own ``managed_connection`` context manager via ``with``
-    so normal exits commit even inside an enclosing ``except`` block, then
-    force-closes ephemeral handles. Persistent connections owned by
-    ``self.connection`` are left intact for ASE to reuse and close.
+    so normal exits commit even inside an enclosing ``except`` block, suppresses
+    ASE's periodic ``commit_frequency`` auto-commits while an explicit
+    :func:`~scgo.database.transactions.database_transaction` is active (preventing
+    mid-transaction commits from destroying ``SAVEPOINT``s), and force-closes
+    ephemeral handles. Persistent connections owned by ``self.connection`` are
+    left intact for ASE to reuse and close.
     """
-    if getattr(_ASESQLiteDatabase.managed_connection, "_scgo_patched", False):
+    if getattr(_ASESQLiteDatabase.managed_connection, _SCGO_PATCHED_ATTR, False):
         return
 
     original = _ASESQLiteDatabase.managed_connection
@@ -59,15 +66,28 @@ def _patch_ase_managed_connection() -> None:
         self: _ASESQLiteDatabase, commit_frequency: int = 5000
     ) -> Generator[sqlite3.Connection, None, None]:
         conn: sqlite3.Connection | None = None
+        in_scgo_tx = getattr(self, _SCGO_TX_DEPTH_ATTR, 0) > 0
+        effective_freq = (1 << 62) if in_scgo_tx else commit_frequency
+        saved_count: int | None = None
         try:
-            with original(self, commit_frequency) as conn:
+            with original(self, effective_freq) as conn:
                 yield conn
+                if (
+                    getattr(self, _SCGO_TX_DEPTH_ATTR, 0) > 0
+                    and self.connection is not None
+                ):
+                    raw_count = int(getattr(self, "change_count", 0))
+                    if (raw_count + 1) % effective_freq == 0:
+                        saved_count = raw_count
+                        self.change_count = 0
         finally:
+            if saved_count is not None:
+                self.change_count = saved_count + 1
             if conn is not None and self.connection is None:
                 _force_close_ase_connection(conn)
 
-    _wrapped_managed_connection._scgo_patched = True  # type: ignore[attr-defined]
-    _ASESQLiteDatabase.managed_connection = _wrapped_managed_connection
+    setattr(_wrapped_managed_connection, _SCGO_PATCHED_ATTR, True)
+    setattr(_ASESQLiteDatabase, _MANAGED_CONNECTION_ATTR, _wrapped_managed_connection)
 
 
 _patch_ase_managed_connection()

@@ -229,14 +229,6 @@ class TestAutoNiter:
         assert auto_niter(["Pt"]) >= 3
         assert auto_niter(["Pt"] * 5000) <= 1000
 
-    @pytest.mark.reproducibility
-    def test_auto_niter_reproducibility(self):
-        """Test that auto_niter is reproducible."""
-        composition = ["Pt"] * 5
-        result1 = auto_niter(composition)
-        result2 = auto_niter(composition)
-        assert result1 == result2
-
     def test_auto_niter_different_elements(self):
         """Test auto_niter with different element types."""
         # Should work with any composition
@@ -288,14 +280,6 @@ class TestAutoPopulationSize:
         assert auto_population_size(["Pt"]) >= 3
         assert auto_population_size(["Pt"] * 5000) <= 1000
 
-    @pytest.mark.reproducibility
-    def test_auto_population_size_reproducibility(self):
-        """Test that auto_population_size is reproducible."""
-        composition = ["Pt"] * 5
-        result1 = auto_population_size(composition)
-        result2 = auto_population_size(composition)
-        assert result1 == result2
-
     def test_auto_population_size_different_elements(self):
         """Test auto_population_size with different element types."""
         compositions = [
@@ -333,14 +317,6 @@ class TestAutoNiterLocalRelaxation:
             composition, base=50, scaling=50, min_val=50, max_val=2000
         )
 
-    @pytest.mark.reproducibility
-    def test_auto_niter_local_relaxation_reproducibility(self):
-        """Test that auto_niter_local_relaxation is reproducible."""
-        composition = ["Pt"] * 5
-        result1 = auto_niter_local_relaxation(composition)
-        result2 = auto_niter_local_relaxation(composition)
-        assert result1 == result2
-
     def test_auto_niter_local_relaxation_different_elements(self):
         """Test auto_niter_local_relaxation with different element types."""
         compositions = [
@@ -354,13 +330,6 @@ class TestAutoNiterLocalRelaxation:
             result = auto_niter_local_relaxation(comp)
             assert isinstance(result, int)
             assert result >= 50  # Minimum is 50
-
-    def test_auto_niter_local_relaxation_increases_with_size(self):
-        """Test that relaxation steps increase with cluster size."""
-        sizes = [2, 5, 10, 20, 50]
-        results = [auto_niter_local_relaxation(["Pt"] * n) for n in sizes]
-        # Should generally increase (allowing for some non-monotonicity due to rounding)
-        assert results[-1] >= results[0]  # Largest should be >= smallest
 
     def test_auto_niter_local_relaxation_monotonic(self):
         """Scaling must be non-decreasing with cluster size."""
@@ -380,27 +349,14 @@ class TestAutoNiterTS:
     """Tests for `auto_niter_ts` (TS/NEB auto-scaling helper)."""
 
     @pytest.mark.parametrize(
-        "composition,expected_range",
-        [
-            (["Pt"], (150, 220)),
-            (["Pt", "Pt"], (220, 280)),
-            (["Pt"] * 5, (350, 400)),
-            (["Pt"] * 6, (380, 420)),
-            (["Pt"] * 10, (430, 520)),
-            (["Pt"] * 20, (520, 650)),
-            (["Pt"] * 50, (700, 900)),
-        ],
-    )
-    def test_auto_niter_ts_scaling(self, composition, expected_range):
-        result = auto_niter_ts(composition)
-        assert expected_range[0] <= result <= expected_range[1]
-
-    @pytest.mark.parametrize(
         "composition,expected",
         [
             (["Pt"], 174),
+            (["Pt", "Pt"], 247),
             (["Pt"] * 5, 372),
+            (["Pt"] * 6, 400),
             (["Pt"] * 10, 481),
+            (["Pt"] * 20, 598),
             (["Pt"] * 50, 757),
         ],
     )
@@ -416,13 +372,6 @@ class TestAutoNiterTS:
         """Result stays within [min, max] for extreme compositions."""
         assert auto_niter_ts(["Pt"]) >= 150
         assert auto_niter_ts(["Pt"] * 5000) <= 5000
-
-    @pytest.mark.reproducibility
-    def test_auto_niter_ts_reproducibility(self):
-        composition = ["Pt"] * 6
-        result1 = auto_niter_ts(composition)
-        result2 = auto_niter_ts(composition)
-        assert result1 == result2
 
     def test_auto_niter_ts_different_elements(self):
         compositions = [

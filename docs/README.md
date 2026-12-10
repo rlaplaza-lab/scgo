@@ -5,9 +5,9 @@ This directory contains the Sphinx documentation source for SCGO (Simple Cluster
 ## Building the Documentation
 
 ```bash
-pip install -e ".[mace]"
+pip install -e .
 pip install -r docs/source/requirements.txt
-cd docs && make html
+cd docs && make html SPHINXOPTS='-W'
 ```
 
 The built documentation will be available in `docs/build/html/index.html`. For PDF: `make latexpdf` (output in `docs/build/latex/scgo.pdf`).

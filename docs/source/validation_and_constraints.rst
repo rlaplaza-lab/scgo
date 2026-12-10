@@ -265,9 +265,14 @@ Configured via :class:`~scgo.surface.config.SurfaceSystemConfig`:
 - ``n_relax_top_slab_layers=N``, or
 - ``n_fix_bottom_slab_layers=L-N``.
 
-Applied by :func:`~scgo.surface.constraints.attach_slab_constraints`. Existing
-non-``FixAtoms`` constraints (for example adsorbate ``FixBondLengths``) are kept
-when slab fixation is refreshed.
+Applied by :func:`~scgo.surface.constraints.attach_slab_constraints` and
+:func:`~scgo.surface.constraints.attach_slab_constraints_from_surface_config`.
+Layer membership is clustered from the unrelaxed reference ``config.slab``
+positions rather than the current relaxed or interpolated coordinates, so
+buckled top-layer atoms in GO and NEB stay mobile instead of splitting into an
+extra layer that freezes the rest of the sheet. Existing non-``FixAtoms``
+constraints (for example adsorbate ``FixBondLengths``) are kept when slab
+fixation is refreshed.
 
 Core freeze
 ~~~~~~~~~~~
@@ -283,7 +288,12 @@ Adsorbate rigidity
 ``freeze_adsorbate_internal_geometry`` triggers
 :func:`~scgo.cluster_adsorbate.constraints.attach_adsorbate_internal_geometry_constraints`,
 which appends one multi-pair ``FixBondLengths`` per fragment. Those constraints
-survive slab re-freezing.
+survive slab re-freezing. On batched TorchSim GPU relaxations and NEB runs,
+ASE ``FixBondLengths`` is mapped to
+:class:`~scgo.calculators.torchsim_constraints.TorchSimFixBondLengths`, which
+enforces coupled bond lengths via convergent iterative SHAKE (Newton-PCG
+Lagrange multipliers) and RATTLE force projection while honoring ``FixAtoms``
+endpoints as infinitely massive (``inv_mass = 0``).
 
 Tunables and floors
 -------------------

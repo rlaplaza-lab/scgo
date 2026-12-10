@@ -88,6 +88,62 @@ def test_bare_surface_type_has_single_role_no_blocks() -> None:
     assert geo.blocks is None
 
 
+def test_slab_target_ranges_uses_reordered_suffix_when_config_slab_unreordered() -> (
+    None
+):
+    """Unreordered surface_config.slab (top layer first) still maps mobile_slab to n_fixed..n_slab."""
+    # Top layer (z=2.0) sits at indices (0, 1) in the raw slab, not at the end.
+    pos = np.array(
+        [
+            [0.0, 0.0, 2.0],
+            [1.8, 0.0, 2.0],
+            [0.0, 0.0, 1.0],
+            [1.8, 0.0, 1.0],
+            [0.0, 0.0, 0.0],
+            [1.8, 0.0, 0.0],
+        ],
+        dtype=float,
+    )
+    unreordered_slab = Atoms(
+        "C6",
+        positions=pos,
+        cell=[8.0, 8.0, 12.0],
+        pbc=[True, True, False],
+    )
+    unreordered_cfg = SurfaceSystemConfig(
+        slab=unreordered_slab,
+        fix_all_slab_atoms=False,
+        n_relax_top_slab_layers=1,
+    )
+    geo = resolve_uniqueness_geometry(
+        system_type="surface_adsorbate",
+        n_atoms=8,
+        surface_config=unreordered_cfg,
+        adsorbate_definition=_ads(2),
+    )
+    assert geo.blocks is not None
+    assert [(b.role, b.indices) for b in geo.blocks.blocks] == [
+        ("mobile_slab", (4, 5)),
+        ("adsorbate", (6, 7)),
+    ]
+
+    # Stored structures are ordered [fixed (0..3)][mobile_slab (4..5)][ads (6..7)].
+    # Perturbing only mobile_slab (indices 4..5) must make two structures distinct.
+    reordered_cfg, part = prepare_slab_search_surface_config(unreordered_cfg)
+    assert part.n_fixed == 4
+    ads = Atoms(
+        "O2",
+        positions=[[0.9, 0.0, 3.6], [2.7, 0.0, 3.6]],
+        cell=reordered_cfg.slab.cell,
+        pbc=reordered_cfg.slab.pbc,
+    )
+    s1 = reordered_cfg.slab.copy() + ads
+    s2 = s1.copy()
+    s2.positions[5, 0] += 1.2
+    comp = geo.build_comparator(n_top=4, mic=True)
+    assert not comp.looks_like(s1, s2)
+
+
 # --- Supported-deposit types ----------------------------------------------------
 
 

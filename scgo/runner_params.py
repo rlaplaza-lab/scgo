@@ -570,10 +570,6 @@ def format_completion_details(
     return " ".join(parts)
 
 
-def _as_int_seed(label: str, value: Any) -> int:
-    return as_int_like(label, value)
-
-
 def resolve_workflow_seed(
     *,
     seed_kw: int | None = None,
@@ -583,19 +579,19 @@ def resolve_workflow_seed(
     """Unify run ``seed=...``, ``go_params['seed']``, and ``ts_params['seed']``; all non-null must agree."""
     parts: list[tuple[str, int]] = []
     if seed_kw is not None:
-        parts.append(("run_kwd(seed=...)", _as_int_seed("run seed", seed_kw)))
+        parts.append(("run_kwd(seed=...)", as_int_like("run seed", seed_kw)))
     if go_params is not None and go_params.get("seed") is not None:
         parts.append(
             (
                 "go_params['seed']",
-                _as_int_seed("go_params['seed']", go_params.get("seed")),
+                as_int_like("go_params['seed']", go_params.get("seed")),
             )
         )
     if ts_params is not None and ts_params.get("seed") is not None:
         parts.append(
             (
                 "ts_params['seed']",
-                _as_int_seed("ts_params['seed']", ts_params.get("seed")),
+                as_int_like("ts_params['seed']", ts_params.get("seed")),
             )
         )
     if not parts:

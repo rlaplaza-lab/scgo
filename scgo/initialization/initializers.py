@@ -247,39 +247,6 @@ def _boltzmann_sample_index(
     return finite_indices[selected_pos]
 
 
-def _boltzmann_sample(
-    candidates: list[tuple[float, Atoms]],
-    rng: np.random.Generator,
-    temperature: float | None = None,
-) -> tuple[float, Atoms] | None:
-    """Sample a candidate using Boltzmann weights built from energies.
-
-    IMPORTANT: This function assumes all candidates have the same chemical composition.
-    Boltzmann weighting is only meaningful when comparing energies of clusters with
-    the same composition, as energies scale with cluster size and composition.
-
-    Args:
-        candidates: List of (energy, atoms) tuples for candidates of the same composition
-        rng: Random number generator for sampling
-        temperature: Optional temperature for Boltzmann weighting. If None, an adaptive
-                    temperature is inferred from the energy span.
-
-    Returns:
-        A randomly sampled (energy, atoms) tuple, or None if no finite-energy
-        candidates are available.
-
-    Raises:
-        SCGOValidationError: If the candidates do not all share the same element
-            counts, or if an explicit ``temperature`` is not finite and positive.
-
-    """
-    selected_idx = _boltzmann_sample_index(candidates, rng, temperature=temperature)
-    if selected_idx is None:
-        return None
-    energy, atoms = candidates[selected_idx]
-    return energy, atoms.copy()
-
-
 def _calculate_template_weight(
     template_type: str,
     n_unique_elements: int,
@@ -500,7 +467,7 @@ def _apply_template_rotation_and_validate(
     _set_cubic_cell_and_center(selected, cell_side)
 
     rotation_candidates = _get_or_create_rotated_variants(selected, cell_side)
-    selected = rotation_candidates[rng.integers(0, len(rotation_candidates))].copy()
+    selected = rotation_candidates[rng.integers(0, len(rotation_candidates))]
 
     is_valid, error_message = _validate_cluster_defaults(
         selected, min_distance_factor, connectivity_factor
@@ -701,38 +668,6 @@ def _sample_seed_index_with_strategy(
     raise SCGOValidationError(
         f"Invalid seed sampling strategy: {strategy!r} (expected 0-4)"
     )
-
-
-def _sample_seed_with_strategy(
-    candidates: list[tuple[float, Atoms]],
-    strategy: int,
-    rng: np.random.Generator,
-) -> tuple[float, Atoms] | None:
-    """Sample a seed from candidates using a specified strategy.
-
-    Strategies provide different ways to select seeds for diversity:
-    0: Boltzmann sampling (energy-weighted)
-    1: Low-energy sampling (prefer lowest energy)
-    2: High-energy sampling (prefer highest energy, for diversity)
-    3: Mid-energy sampling (prefer middle energies)
-    4: Random sampling (uniform)
-
-    Args:
-        candidates: List of (energy, atoms) tuples
-        strategy: Strategy index (0-4)
-        rng: Random number generator
-
-    Returns:
-        Selected (energy, atoms) tuple, or None if ``candidates`` is empty
-
-    Raises:
-        SCGOValidationError: If ``strategy`` is not one of the indices 0-4
-    """
-    selected_idx = _sample_seed_index_with_strategy(candidates, strategy, rng)
-    if selected_idx is None:
-        return None
-    energy, atoms = candidates[selected_idx]
-    return energy, atoms.copy()
 
 
 def _grow_from_random_seed(
@@ -1872,8 +1807,7 @@ def create_initial_cluster_batch(
         structure_assignments.append((i, strategy, template_index, structure_seed))
 
     if emit_diagnostics:
-        _SeedSamplingLogCollector.reset()
-        InitDiagnosticsCollector.reset()
+        reset_init_diagnostics()
 
     def _worker_wrapper(assignment):
         return _generate_structure_batch_item(

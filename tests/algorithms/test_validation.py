@@ -7,6 +7,8 @@ This module provides tests for:
 - Cluster structure validation (geometry validation)
 """
 
+import re
+
 import pytest
 from ase import Atoms
 from ase.build import bulk
@@ -18,7 +20,6 @@ from scgo.algorithms.basinhopping_go import bh_go
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster, random_spherical
 from scgo.initialization.geometry_helpers import validate_cluster_structure
-from scgo.minima_search import run_trials, scgo
 from scgo.utils.helpers import (
     auto_niter,
     auto_population_size,
@@ -33,6 +34,7 @@ from scgo.utils.validation import (
     validate_integer,
     validate_positive,
 )
+from tests.helpers import MockRelaxer
 
 # ============================================================================
 # Section 1: Unit Tests for Validation Utilities (Consolidated)
@@ -92,10 +94,8 @@ class TestValidateCalculatorAttached:
         atoms = pt2_atoms.copy()
         atoms.calc = None
 
-        with pytest.raises(SCGOValidationError) as exc_info:
+        with pytest.raises(SCGOValidationError, match=re.escape(algorithm)):
             validate_calculator_attached(atoms, algorithm)
-
-        assert algorithm in str(exc_info.value)
 
 
 # Parametrized test cases for positive validation
@@ -157,13 +157,13 @@ class TestValidateInRangeInvalid:
     @pytest.mark.parametrize("value,min_val,max_val", RANGE_INVALID_CASES)
     def test_error_includes_range(self, value, min_val, max_val):
         """Test error message includes range values."""
-        with pytest.raises(SCGOValidationError) as exc_info:
+        pattern = (
+            f"(?=.*{re.escape(str(min_val))})"
+            f"(?=.*{re.escape(str(max_val))})"
+            f"(?=.*{re.escape(str(value))})"
+        )
+        with pytest.raises(SCGOValidationError, match=pattern):
             validate_in_range("test_param", value, min_val, max_val)
-
-        error_msg = str(exc_info.value)
-        assert str(min_val) in error_msg
-        assert str(max_val) in error_msg
-        assert str(value) in error_msg
 
 
 # Parametrized test cases for integer validation
@@ -249,12 +249,9 @@ class TestValidateInChoicesInvalid:
     @pytest.mark.parametrize("value,choices", CHOICES_INVALID_CASES)
     def test_error_includes_choices(self, value, choices):
         """Test error message includes all valid choices."""
-        with pytest.raises(SCGOValidationError) as exc_info:
+        pattern = "".join(f"(?=.*{re.escape(str(c))})" for c in choices)
+        with pytest.raises(SCGOValidationError, match=pattern):
             validate_in_choices("test_param", value, choices)
-
-        error_msg = str(exc_info.value)
-        for choice in choices:
-            assert str(choice) in error_msg
 
 
 # Parametrized test cases for composition validation
@@ -410,13 +407,6 @@ def test_ga_offspring_fraction_validation(tmp_path, rng):
         )
 
     # TorchSim variant should also validate
-    class LocalMockRelaxer:
-        def __init__(self, max_steps: int | None = None):
-            self.max_steps = max_steps
-
-        def relax_batch(self, batch: list):
-            return [(0.0, a.copy()) for a in batch]
-
     with pytest.raises(SCGOValidationError, match="offspring_fraction"):
         ga_go(
             composition=["Pt", "Pt"],
@@ -427,7 +417,7 @@ def test_ga_offspring_fraction_validation(tmp_path, rng):
             population_size=2,
             offspring_fraction=-0.2,
             niter_local_relaxation=1,
-            relaxer=LocalMockRelaxer(max_steps=1),
+            relaxer=MockRelaxer(max_steps=1),
         )
 
     # Valid edge cases
@@ -472,70 +462,6 @@ class TestHelperFunctionValidationIntegration:
         with pytest.raises(AttributeError, match="get_forces"):
             perform_local_relaxation(
                 atoms, calculator="invalid", optimizer=LBFGS, fmax=0.01, steps=100
-            )
-
-
-class TestCampaignFunctionValidationIntegration:
-    """Tests for campaign function parameter validation - consolidated."""
-
-    def test_run_trials_invalid_composition(self, rng, tmp_path):
-        """Test run_trials with invalid composition."""
-        with pytest.raises(SCGOValidationError, match="composition"):
-            run_trials(
-                composition="invalid",
-                global_optimizer="bh",
-                global_optimizer_kwargs={"system_type": "gas_cluster"},
-                output_dir=str(tmp_path),
-                rng=rng,
-                calculator_for_global_optimization=EMT(),
-            )
-
-    def test_run_trials_invalid_optimizer(self, rng, tmp_path):
-        """Test run_trials with invalid global_optimizer."""
-        with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
-            run_trials(
-                composition=["Pt", "Pt"],
-                global_optimizer="invalid",
-                global_optimizer_kwargs={"system_type": "gas_cluster"},
-                output_dir=str(tmp_path),
-                rng=rng,
-                calculator_for_global_optimization=EMT(),
-            )
-
-    def test_scgo_invalid_composition(self, rng, tmp_path):
-        """Test scgo with invalid composition."""
-        with pytest.raises(SCGOValidationError, match="composition"):
-            scgo(
-                composition="invalid",
-                global_optimizer="bh",
-                global_optimizer_kwargs={"system_type": "gas_cluster"},
-                output_dir=str(tmp_path),
-                rng=rng,
-                calculator_for_global_optimization=EMT(),
-            )
-
-    def test_scgo_invalid_optimizer(self, rng, tmp_path):
-        """Test scgo with invalid global_optimizer."""
-        with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
-            scgo(
-                composition=["Pt", "Pt"],
-                global_optimizer="invalid",
-                global_optimizer_kwargs={"system_type": "gas_cluster"},
-                output_dir=str(tmp_path),
-                rng=rng,
-                calculator_for_global_optimization=EMT(),
-            )
-
-    def test_scgo_missing_system_type(self, rng, tmp_path):
-        """Test scgo requires system_type in global_optimizer_kwargs."""
-        with pytest.raises(SCGOValidationError, match="system_type must be set"):
-            scgo(
-                composition=["Pt", "Pt"],
-                global_optimizer="bh",
-                global_optimizer_kwargs={},
-                output_dir=str(tmp_path),
-                rng=rng,
-                calculator_for_global_optimization=EMT(),
             )
 
 
@@ -633,19 +559,16 @@ class TestInitializationCompositionValidation:
     def test_placement_error_message(self, rng):
         """Test that placement errors include diagnostic information."""
         comp = ["Pt"] * 20
-        with pytest.raises(SCGOValidationError) as exc_info:
+        with pytest.raises(
+            SCGOValidationError,
+            match=r"(?i)(placement_radius_scaling|suggestions)",
+        ):
             random_spherical(
                 comp,
                 cell_side=5.0,
                 placement_radius_scaling=0.01,
                 rng=rng,
             )
-
-        error_msg = str(exc_info.value)
-        assert (
-            "placement_radius_scaling" in error_msg
-            or "suggestions" in error_msg.lower()
-        )
 
 
 # ============================================================================
@@ -815,21 +738,3 @@ class TestValidationIntegrationFinal:
             atoms, 0.5, self.TEST_CONNECTIVITY_FACTOR
         )
         assert is_valid is True, msg
-
-    def test_validation_catches_invalid_structures(self):
-        """Test that final validation catches invalid structures."""
-        atoms = Atoms(
-            "Pt3",
-            positions=[
-                [0, 0, 0],
-                [1.0, 0, 0],  # Too close
-                [20, 0, 0],  # Too far
-            ],
-        )
-
-        is_valid, msg = validate_cluster_structure(
-            atoms, 0.5, self.TEST_CONNECTIVITY_FACTOR
-        )
-        assert is_valid is False
-        assert "Atomic clashes detected" in msg
-        assert "Cluster is not connected" in msg

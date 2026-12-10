@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import torch
 from ase import Atoms
 from ase.constraints import FixAtoms
@@ -48,14 +49,30 @@ def assert_relax_batch(
     fix_first: bool = False,
     check_restored_cell: bool = False,
 ) -> None:
+    initial_batch = [
+        pt4_cluster(0, fix_first=fix_first),
+        pt4_cluster(1, fix_first=fix_first),
+    ]
     results = relaxer.relax_batch(
-        [pt4_cluster(0, fix_first=fix_first), pt4_cluster(1, fix_first=fix_first)],
+        [atoms.copy() for atoms in initial_batch],
         steps=steps,
     )
     assert len(results) == 2
-    for energy, atoms in results:
+    for init_atoms, (energy, atoms) in zip(initial_batch, results, strict=True):
         assert isinstance(energy, float)
+        assert np.isfinite(energy)
         assert len(atoms) == 4
+        assert np.all(np.isfinite(atoms.get_positions()))
+        if fix_first:
+            np.testing.assert_allclose(
+                atoms.get_positions()[0], init_atoms.get_positions()[0], atol=1e-6
+            )
+            mobile_disp = float(
+                np.linalg.norm(
+                    atoms.get_positions()[1:] - init_atoms.get_positions()[1:]
+                )
+            )
+            assert mobile_disp > 1e-4
         if check_restored_cell:
             assert atoms.cell.sum() != 0.0
 

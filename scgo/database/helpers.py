@@ -16,6 +16,7 @@ from ase.db import connect as ase_db_connect
 from ase_ga.data import DataConnection
 
 from scgo.database.connection import (
+    _open_ase_db_backend,
     _run_sqlite,
     close_data_connection,
     get_connection,
@@ -42,6 +43,7 @@ from scgo.utils.helpers import (
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.messages import SKIPPING_DATABASE_NO_RUN_ID
+from scgo.utils.validation import validate_safe_path_segment
 
 logger = get_logger(__name__)
 
@@ -61,6 +63,9 @@ class SCGODataConnection:
         return getattr(self._da, name)
 
     def __enter__(self):
+        backend = getattr(self._da, "c", None)
+        if backend is not None and getattr(backend, "connection", None) is None:
+            _open_ase_db_backend(backend)
         return self
 
     def __exit__(self, exc_type, *_):
@@ -237,18 +242,7 @@ def setup_database(
     If the database cannot be opened after all retries, a
     ``DatabaseSetupError`` is raised.
     """
-    if (
-        not isinstance(db_filename, str)
-        or not db_filename
-        or "/" in db_filename
-        or "\\" in db_filename
-        or db_filename in (".", "..")
-        or ".." in db_filename
-    ):
-        raise SCGOValidationError(
-            f"Invalid db_filename: {db_filename!r} must be a plain filename "
-            "without path separators or '..'"
-        )
+    validate_safe_path_segment(db_filename, "db_filename")
 
     output_dir_str = str(output_dir)
     ensure_directory_exists(output_dir_str)

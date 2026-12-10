@@ -17,7 +17,11 @@ from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
 from scgo.minima_search import run_trials, scgo
 from scgo.system_types import AdsorbateDefinition
 from scgo.utils.helpers import ensure_directory_exists
-from tests.helpers import create_test_atoms, setup_test_atoms
+from tests.helpers import (
+    assert_minima_structurally_valid,
+    create_test_atoms,
+    setup_test_atoms,
+)
 
 
 class TestRequireCalculator:
@@ -60,7 +64,8 @@ class TestScgoFunction:
             verbosity=0,
         )
 
-        assert isinstance(results, list)
+        assert len(results) >= 1
+        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
         # Should create output directory
         assert os.path.exists(output_dir)
 
@@ -85,7 +90,8 @@ class TestScgoFunction:
             verbosity=0,
         )
 
-        assert isinstance(results, list)
+        assert len(results) >= 1
+        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
         assert os.path.exists(output_dir)
 
     def test_scgo_with_simple_optimizer(self, tmp_path, rng):
@@ -104,7 +110,8 @@ class TestScgoFunction:
             verbosity=0,
         )
 
-        assert isinstance(results, list)
+        assert len(results) >= 1
+        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
 
     def test_scgo_requires_system_type(self, tmp_path, rng):
         with pytest.raises(SCGOValidationError, match="system_type must be set"):
@@ -283,9 +290,11 @@ class TestScgoFunction:
             verbosity=0,
         )
 
-        for _, atoms in results:
-            from scgo.metadata.atoms import get_tag
+        from scgo.metadata.atoms import get_tag
 
+        assert len(results) >= 1
+        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
+        for _, atoms in results:
             assert get_tag(atoms, "run_id") == run_id
 
     def test_scgo_empty_composition(self, tmp_path, rng):
@@ -327,7 +336,8 @@ class TestRunTrials:
             verbosity=0,
         )
 
-        assert isinstance(results, list)
+        assert len(results) >= 1
+        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
         assert os.path.exists(output_dir)
 
     def test_run_trials_creates_db_at_run_root(self, tmp_path, rng):
@@ -413,38 +423,6 @@ class TestRunTrials:
         run_dir = os.path.join(output_dir, custom_run_id)
         assert os.path.exists(run_dir)
 
-    def test_run_trials_clean_mode(self, tmp_path, rng):
-        """Test run_trials() with clean=True ignores previous runs."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "trials_clean")
-
-        # First run
-        run_trials(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
-        )
-
-        # Second run with clean=True should start fresh
-        results = run_trials(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=output_dir,
-            rng=rng,
-            clean=True,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
-        )
-
-        assert isinstance(results, list)
-
     def test_run_trials_with_ga(self, tmp_path, rng):
         """Test run_trials() with genetic algorithm."""
         composition = ["Pt", "Pt", "Pt"]
@@ -467,14 +445,15 @@ class TestRunTrials:
             verbosity=0,
         )
 
-        assert isinstance(results, list)
+        assert len(results) >= 1
+        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
 
-    def test_run_trials_no_minima_found(self, tmp_path, rng):
+    def test_run_trials_no_minima_found(self, tmp_path, rng, monkeypatch):
         """Test run_trials() returns empty list when no minima found."""
         composition = ["Pt"]
         output_dir = str(tmp_path / "trials_no_minima")
+        monkeypatch.setattr(main_mod, "scgo", lambda **_kw: [])
 
-        # Use very short run that might not find minima
         results = run_trials(
             composition=composition,
             global_optimizer="simple",
@@ -486,8 +465,7 @@ class TestRunTrials:
             verbosity=0,
         )
 
-        # Should return list (may be empty)
-        assert isinstance(results, list)
+        assert results == []
 
 
 def _slab_pt_adsorbate_pair(*, mobile_xy=(0.1, 0.1), wrap_x=False):
@@ -515,7 +493,7 @@ class TestRunTrialsSurfaceAlignment:
     """Slab final minima are aligned to the lowest-energy minimum before write."""
 
     def test_resolve_surface_alignment_defaults(self):
-        kwargs = _resolve_surface_alignment_kwargs(
+        kwargs = main_mod._resolve_surface_alignment_kwargs(
             {"system_type": "surface_cluster", "surface_config": object()}
         )
         assert kwargs is not None
@@ -525,14 +503,17 @@ class TestRunTrialsSurfaceAlignment:
         assert kwargs["max_lattice_shift"] == 1
 
     def test_resolve_surface_alignment_gas_returns_none(self):
-        assert _resolve_surface_alignment_kwargs({"system_type": "gas_cluster"}) is None
+        assert (
+            main_mod._resolve_surface_alignment_kwargs({"system_type": "gas_cluster"})
+            is None
+        )
 
     def test_resolve_surface_alignment_reads_params(self):
         from scgo.surface.config import SurfaceSystemConfig
 
         slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
         cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
-        kwargs = _resolve_surface_alignment_kwargs(
+        kwargs = main_mod._resolve_surface_alignment_kwargs(
             {
                 "system_type": "surface_cluster",
                 "surface_config": cfg,
@@ -764,10 +745,6 @@ class TestRunTrialsSurfaceAlignment:
         )
 
         assert align_calls == 0
-
-
-def _resolve_surface_alignment_kwargs(kwargs):
-    return main_mod._resolve_surface_alignment_kwargs(kwargs)
 
 
 class TestWriteResultsSummary:
@@ -1393,3 +1370,23 @@ def test_run_trials_zero_minima_prunes_stale_xyz_and_uses_metadata_formula(
     assert not stale.exists()
     summary = json.loads((output_dir / "results_summary.json").read_text())
     assert summary["composition"] == "defected_graphite"
+
+
+def test_create_surface_initialized_atoms_large_hopg_slab_over_118_atoms(rng):
+    """_create_surface_initialized_atoms must use atomic numbers (not atom indices) for blmin."""
+    from scgo.surface import make_hopg_5x5_graphite_surface_config
+
+    surface_config = make_hopg_5x5_graphite_surface_config()
+    n_slab = len(surface_config.slab)
+    assert n_slab == 150  # n_slab + n_top = 152 >= len(covalent_radii) == 119
+
+    atoms = main_mod._create_surface_initialized_atoms(
+        composition=["Pt", "Pt"],
+        surface_config=surface_config,
+        rng=rng,
+        system_type="surface_cluster",
+    )
+    assert len(atoms) == n_slab + 2
+    assert atoms.get_chemical_symbols()[:n_slab] == ["C"] * n_slab
+    assert atoms.get_chemical_symbols()[n_slab:] == ["Pt", "Pt"]
+    assert np.all(np.isfinite(atoms.get_positions()))

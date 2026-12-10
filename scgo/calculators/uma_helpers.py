@@ -32,12 +32,14 @@ _MISSING_FAIRCHEM_MSG = (
 
 
 class UMA(InnerDelegatingCalculator):
-    r"""ASE calculator wrapping FAIRChem UMA checkpoints (fairchem-core).
+    """ASE calculator wrapping FAIRChem UMA checkpoints (fairchem-core).
 
     Parameters mirror common SCGO ``calculator_kwargs`` patterns: ``model_name``
     is a fairchem pretrained name or path; ``task_name`` selects the UMA task
-    (e.g. ``\"omat\"``, ``\"oc20\"``). Device defaults to CUDA when available,
-    else CPU (fairchem expects ``\"cuda\"`` or ``\"cpu\"``).
+    (default ``"oc25"``; e.g. ``"omat"``, ``"oc20"``, ``"omol"``); and
+    ``inference_settings`` controls the fairchem predictor preset (default
+    ``"default"``). Device defaults to CUDA when available, else CPU (fairchem
+    expects ``"cuda"`` or ``"cpu"``).
     """
 
     def __init__(
@@ -103,6 +105,17 @@ def infer_uma_model_name_from_calculator(calculator: Calculator) -> str | None:
     return infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
 
 
+def _uses_single_system_uma_inference_settings(calculator: object) -> bool:
+    """True when ``calculator`` uses single-system Nitro/MOLE-merged inference settings."""
+    inf_settings = getattr(calculator, "inference_settings", None)
+    if inf_settings is None:
+        inner = getattr(calculator, "_inner", None)
+        inf_settings = getattr(inner, "inference_settings", None)
+    return (
+        inf_settings == "default" or getattr(inf_settings, "merge_mole", False) is True
+    )
+
+
 def try_extract_torchsim_model_from_uma_calculator(
     calculator: Calculator,
 ) -> object | None:
@@ -121,10 +134,10 @@ def try_extract_torchsim_model_from_uma_calculator(
     except ImportError:
         return None
 
-    if getattr(calculator, "inference_settings", None) == "default":
+    if _uses_single_system_uma_inference_settings(calculator):
         logger.debug(
-            "Skipping FairChem predictor reuse for inference_settings='default' "
-            "(single-system Nitro preset); TorchSim will load a batched predictor"
+            "Skipping FairChem predictor reuse for single-system Nitro/merge_mole "
+            "inference_settings; TorchSim will load a batched predictor"
         )
         return None
 

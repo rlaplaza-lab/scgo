@@ -36,7 +36,6 @@ from scgo.database.discovery import (
 )
 from scgo.database.exceptions import DatabaseSetupError
 from scgo.database.streaming import (
-    iter_database_minima,
     iter_relaxed_structures,
 )
 from scgo.exceptions import SCGOValidationError
@@ -44,12 +43,7 @@ from scgo.metadata.atoms import (
     get_tag,
     set_tags,
 )
-from tests.helpers import create_test_atoms
-
-
-def _final_kvp(raw_score: float) -> dict[str, float | bool]:
-    """``key_value_pairs`` for relaxed rows that are canonical final minima."""
-    return {"raw_score": raw_score, "final_unique_minimum": True}
+from tests.helpers import create_test_atoms, final_minima_kvp
 
 
 @contextmanager
@@ -90,7 +84,7 @@ def _build_relaxed_db(tmp_path: Path, filename: str, n_rows: int) -> Path:
         for i in range(n_rows):
             a = template.copy()
             a.positions[1][0] += 0.05 * i
-            a.info["key_value_pairs"] = _final_kvp(-10.0 - i)
+            a.info["key_value_pairs"] = final_minima_kvp(-10.0 - i)
             a.info["data"] = {"tag": f"row_{i}"}
             da.add_relaxed_step(a)
     finally:
@@ -257,8 +251,8 @@ class TestDatabaseSetupAndFlow:
             with pytest.raises(SCGOValidationError, match="Candidate composition"):
                 da.add_relaxed_step(invalid_atoms)
 
-            # Ensure retrieving candidates still returns a valid list
-            assert isinstance(da.get_all_relaxed_candidates(), list)
+            # Ensure retrieving candidates still returns an empty list
+            assert da.get_all_relaxed_candidates() == []
 
     @pytest.mark.parametrize(
         "template,candidate,expected_symbols,should_raise",
@@ -379,7 +373,8 @@ class TestDatabaseConnections:
             pass
 
         with get_connection(tmp_path / "test.db") as db:
-            assert isinstance(db.get_all_relaxed_candidates(), list)
+            assert db.get_all_relaxed_candidates() == []
+            assert db.get_number_of_unrelaxed_candidates() == 1
 
     def test_wrapped_managed_connection_commits_inside_except_block(
         self, tmp_path, pt2_atoms
@@ -442,15 +437,15 @@ class TestDatabaseConnections:
             assert mode.lower() == "delete"
 
         # Invalid PRAGMA arguments (negative, zero, or bool) raise SCGOValidationError.
-        for bad_kwargs in (
-            {"busy_timeout": -1},
-            {"busy_timeout": True},
-            {"cache_size_mb": 0},
-            {"cache_size_mb": -4},
-            {"cache_size_mb": True},
+        for bad_kwargs, expected_match in (
+            ({"busy_timeout": -1}, "busy_timeout must be a non-negative integer"),
+            ({"busy_timeout": True}, "busy_timeout must be a non-negative integer"),
+            ({"cache_size_mb": 0}, "cache_size_mb must be a positive integer"),
+            ({"cache_size_mb": -4}, "cache_size_mb must be a positive integer"),
+            ({"cache_size_mb": True}, "cache_size_mb must be a positive integer"),
         ):
             with (
-                pytest.raises(SCGOValidationError),
+                pytest.raises(SCGOValidationError, match=expected_match),
                 get_connection(db_path, **bad_kwargs),
             ):
                 pass
@@ -484,7 +479,12 @@ class TestDatabaseConnections:
                 tmp_path, "rb.db", pt2_atoms, remove_existing=False
             ) as scgo_da,
         ):
-            scgo_da._da.c.__enter__()
+            assert scgo_da.c.connection is not None
+            cand = pt2_atoms.copy()
+            cand.info["key_value_pairs"] = {"raw_score": -1.0}
+            cand.info["data"] = {}
+            scgo_da.add_unrelaxed_candidate(cand, description="rb:unrelaxed")
+            scgo_da.add_relaxed_step(cand)
             scgo_da._da.c.connection.execute(insert_sql, ("should_rollback_scgo",))
             raise RuntimeError("abort_scgo_dc")
 
@@ -492,6 +492,9 @@ class TestDatabaseConnections:
             usernames = {row[0] for row in conn.execute("SELECT username FROM systems")}
         assert "should_rollback_gc" not in usernames
         assert "should_rollback_scgo" not in usernames
+        with get_connection(db_path) as check_db:
+            assert check_db.get_all_relaxed_candidates() == []
+            assert check_db.get_number_of_unrelaxed_candidates() == 0
 
 
 class TestTransactions:
@@ -621,6 +624,12 @@ class TestTransactions:
                 operation_name="transaction (test)",
             )
 
+        with contextlib.closing(sqlite3.connect(str(tmp_path / "test.db"))) as conn:
+            inserted_count = conn.execute(
+                "SELECT COUNT(*) FROM systems WHERE username = 'test'"
+            ).fetchone()[0]
+        assert inserted_count == 1
+
     def test_retry_transaction_retries_body_operational_error(
         self, tmp_path, pt2_atoms, monkeypatch
     ):
@@ -739,6 +748,73 @@ class TestTransactions:
             usernames = {row[0] for row in raw.execute("SELECT username FROM systems")}
         assert "kb_int" not in usernames
 
+    def test_transaction_savepoint_and_atomicity_survive_over_5000_steps(
+        self, tmp_path, pt2_atoms
+    ):
+        """ASE's commit_frequency=5000 auto-commit is suppressed inside database_transaction."""
+        with _setup_test_db(
+            tmp_path, "sp5000.db", pt2_atoms, initial_candidate=None
+        ) as (_da, db_path):
+            pass
+
+        insert_sql = (
+            "INSERT INTO systems (username, numbers, positions, cell) "
+            "VALUES (?, '[78,78]', '[[0,0,0],[2.5,0,0]]', "
+            "'[[10,0,0],[0,10,0],[0,0,10]]')"
+        )
+
+        # 1. Nested SAVEPOINT survives >5000 managed_connection exits without
+        # premature auto-commit destroying the savepoint.
+        with (
+            get_connection(db_path) as db,
+            db.c.managed_connection() as conn,
+        ):
+            conn.execute(insert_sql, ("outer_keep",))
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            assert conn.in_transaction
+
+            with database_transaction(db) as sp_conn:
+                sp_conn.execute(insert_sql, ("sp_committed",))
+                for _ in range(5005):
+                    with db.c.managed_connection():
+                        pass
+
+            assert db.c.change_count >= 5005
+            assert conn.in_transaction
+
+            with (
+                pytest.raises(RuntimeError, match="abort_after_5000"),
+                database_transaction(db) as sp_fail_conn,
+            ):
+                sp_fail_conn.execute(insert_sql, ("sp_rolled_back",))
+                for _ in range(5005):
+                    with db.c.managed_connection():
+                        pass
+                raise RuntimeError("abort_after_5000")
+
+            assert conn.in_transaction
+            conn.commit()
+
+        # 2. Top-level database_transaction rolls back atomically even after >5000 steps.
+        with (
+            pytest.raises(RuntimeError, match="top_tx_abort"),
+            get_connection(db_path) as db,
+            database_transaction(db) as tx_conn,
+        ):
+            tx_conn.execute(insert_sql, ("top_tx_rolled_back",))
+            for _ in range(5005):
+                with db.c.managed_connection():
+                    pass
+            raise RuntimeError("top_tx_abort")
+
+        with contextlib.closing(sqlite3.connect(str(db_path))) as raw:
+            usernames = {row[0] for row in raw.execute("SELECT username FROM systems")}
+        assert "outer_keep" in usernames
+        assert "sp_committed" in usernames
+        assert "sp_rolled_back" not in usernames
+        assert "top_tx_rolled_back" not in usernames
+
 
 class TestFilesystemSync:
     """Filesystem synchronization utilities."""
@@ -762,8 +838,8 @@ class TestFilesystemSync:
         monkeypatch.setattr(conn_mod, "DataConnection", flaky_data_connection)
         monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
 
-        with get_connection(db_path) as db:
-            assert db is not None
+        with get_connection(db_path) as db, db.c.managed_connection() as conn:
+            assert conn.execute("SELECT 1").fetchone() == (1,)
 
         assert attempts["n"] == 3
 
@@ -948,7 +1024,7 @@ class TestDiscovery:
         discovery = DatabaseDiscovery(tmp_path)
         db_files = discovery.find_databases()
 
-        assert any(Path(str(f)).name == "ga_go.db" for f in db_files)
+        assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
 
     def test_discovery_filter_by_run(self, tmp_path):
         for run_num in range(2):
@@ -963,7 +1039,9 @@ class TestDiscovery:
         discovery = DatabaseDiscovery(tmp_path)
         db_files = discovery.find_databases(run_id="run_20260200_120000")
 
-        assert len(db_files) == 1
+        assert [p.resolve() for p in db_files] == [
+            (tmp_path / "run_20260200_120000" / "ga_go.db").resolve()
+        ]
 
     def test_find_databases_uncached(self, tmp_path):
         run_dir = tmp_path / "run_20260204_120000"
@@ -978,7 +1056,7 @@ class TestDiscovery:
 
         discovery = DatabaseDiscovery(tmp_path)
         db_files = discovery.find_databases(db_filename="*.db")
-        assert db_files
+        assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
 
     def test_empty_result_is_not_cached(self, tmp_path):
         """Discovery must see DBs written after an earlier miss or hit.
@@ -1032,7 +1110,8 @@ class TestRobustness:
             raise KeyError("Test exception")
 
         with get_connection(tmp_path / "test.db") as db:
-            assert isinstance(db.get_all_relaxed_candidates(), list)
+            assert db.get_all_relaxed_candidates() == []
+            assert db.get_number_of_unrelaxed_candidates() == 1
 
     @pytest.mark.slow
     def test_no_file_handle_leak_many_connections(self, tmp_path, pt2_atoms):
@@ -1121,7 +1200,8 @@ class TestRobustness:
 
         assert all(r[0] for r in results), f"Worker failures: {results}"
 
-        n_relaxed = len(list(iter_database_minima(db_file)))
+        with get_connection(db_file) as da:
+            n_relaxed = len(list(iter_relaxed_structures(da, db_file)))
         assert n_relaxed == n_workers * batch_size
 
     def test_setup_database_wal_mode(self, tmp_path, pt2_atoms):
@@ -1329,8 +1409,8 @@ class TestRobustness:
 class TestDatabaseStreaming:
     """Test streaming iterators."""
 
-    def test_iter_database_minima(self, tmp_path, rng):
-        """Test iterating over database minima."""
+    def test_iter_relaxed_structures(self, tmp_path, rng):
+        """Test iterating over relaxed structures from database."""
         db_file = tmp_path / "test.db"
         atoms = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.0, 0]])
         da = setup_database(tmp_path, "test.db", atoms, initial_candidate=atoms)
@@ -1347,14 +1427,15 @@ class TestDatabaseStreaming:
         del da
 
         count = 0
-        for energy, atoms_obj in iter_database_minima(db_file):
-            assert isinstance(energy, float)
-            assert isinstance(atoms_obj, Atoms)
-            count += 1
+        with get_connection(db_file) as conn_da:
+            for energy, atoms_obj in iter_relaxed_structures(conn_da, db_file):
+                assert isinstance(energy, float)
+                assert isinstance(atoms_obj, Atoms)
+                count += 1
 
         assert count == 10
 
-    def test_iter_database_minima_chunked(self, tmp_path, rng, monkeypatch):
+    def test_iter_relaxed_structures_chunked(self, tmp_path, rng, monkeypatch):
         """Ensure streaming honors chunk_size and does not call get_all_relaxed_candidates."""
         db_file = tmp_path / "test.db"
         atoms = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.0, 0]])
@@ -1380,11 +1461,12 @@ class TestDatabaseStreaming:
 
         monkeypatch.setattr(DataConnection, "get_all_relaxed_candidates", _fail)
 
-        yielded = list(iter_database_minima(db_file, chunk_size=3))
+        with get_connection(db_file) as conn_da:
+            yielded = list(iter_relaxed_structures(conn_da, db_file, chunk_size=3))
         assert len(yielded) == 10
         assert all(isinstance(e, float) for e, _ in yielded)
 
-    def test_iter_database_minima_logs_row_failure_and_continues(
+    def test_iter_relaxed_structures_logs_row_failure_and_continues(
         self, tmp_path, rng, monkeypatch, caplog
     ):
         """Row-level failures should be logged and streaming must continue."""
@@ -1419,7 +1501,8 @@ class TestDatabaseStreaming:
         monkeypatch.setattr(AtomsRow, "toatoms", _maybe_fail)
 
         caplog.clear()
-        items = list(iter_database_minima(db_file))
+        with get_connection(db_file) as conn_da:
+            items = list(iter_relaxed_structures(conn_da, db_file))
 
         # Ensure streaming returned remaining rows and skipped the failing one
         assert len(items) == 2

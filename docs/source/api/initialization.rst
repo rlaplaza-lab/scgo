@@ -19,9 +19,16 @@ deposition:
    * - Mode
      - Behavior
    * - ``smart`` (default)
-     - Metropolis allocation across templates, seed+growth, and random_spherical.
-       Batch generation discovers strategies once, then assigns per-structure
-       seeds for reproducible parallel runs.
+     - Weighted four-tier allocation across ``exact`` reuse of prior
+       same-formula minima, ``template``, ``seed+growth``, and
+       ``random_spherical`` (log-scaled proportional slot targets with
+       guarantees and caps in batches; weighted probabilistic selection for
+       single structures). Exact-match reuse rebuilds clean ``Atoms``
+       coordinates—stripping stale database tags, calculators, and PBC—before
+       recentering in the fresh cubic cell and stamping
+       ``scgo_reused_from_previous_search`` provenance. Batch generation
+       discovers candidates once and assigns per-structure seeds for
+       reproducible parallel runs.
    * - ``seed+growth``
      - Grow from low-energy candidates in prior ``*.db`` searches (Boltzmann
        sampling by composition counts). Chain: DB combine+grow → random-seed
@@ -94,13 +101,7 @@ Module reference
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: _*, initialization_config
-
-.. autoclass:: scgo.initialization.BatchInitPlan
-   :members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
+   :exclude-members: initialization_config
 
 .. automodule:: scgo.initialization.initialization_config
    :members:

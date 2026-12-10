@@ -13,11 +13,9 @@ from pathlib import Path
 
 from ase import Atoms
 
-from scgo.database.connection import get_connection
 from scgo.database.constants import SYSTEMS_JSON_COLUMN
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
-from scgo.metadata.db_stamp import is_scgo_db
 from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import TRACE, get_logger
 
@@ -202,31 +200,3 @@ def iter_relaxed_structures(
                 return
 
         yield from _iter_via_get_atoms(conn, da, where_sql, json_col, chunk_size)
-
-
-def iter_database_minima(
-    db_path: str | Path,
-    chunk_size: int = 100,
-    *,
-    require_final_minimum: bool = False,
-    exclude_transition_states: bool = False,
-) -> Generator[tuple[float, Atoms], None, None]:
-    """Iterate over minima from database in memory-efficient chunks."""
-    db_path = Path(db_path)
-
-    if not db_path.exists():
-        logger.warning("Database does not exist: %s", db_path)
-        return
-
-    if not is_scgo_db(db_path):
-        logger.debug("Skipping non-SCGO database: %s", db_path)
-        return
-
-    with get_connection(str(db_path)) as da:
-        yield from iter_relaxed_structures(
-            da,
-            db_path,
-            chunk_size,
-            require_final_minimum=require_final_minimum,
-            exclude_transition_states=exclude_transition_states,
-        )

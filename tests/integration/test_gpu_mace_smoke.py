@@ -13,13 +13,6 @@ from tests.integration.gpu_smoke_common import (
     build_cuda_relaxer,
 )
 
-
-@pytest.fixture(autouse=True)
-def _require_mace_stack() -> None:
-    pytest.importorskip("mace")
-    pytest.importorskip("torch_sim")
-
-
 _MACE_RELAXER = {
     "model_kind": "mace",
     "mace_model_name": "mace_matpes_0",

@@ -606,12 +606,7 @@ def get_shared_mobile_atom_indices(
             raise SCGOValidationError(
                 f"n_slab={n_slab_i} invalid for structure comparison (len={len(a1)})."
             )
-        mobile = np.arange(n_slab_i, len(a1), dtype=int)
-        if mobile.size == 0:
-            raise SCGOValidationError(
-                "No mobile atoms after applying surface n_slab partition."
-            )
-        return mobile
+        return np.arange(n_slab_i, len(a1), dtype=int)
 
     idx1 = get_mobile_atom_indices(a1)
     idx2 = get_mobile_atom_indices(a2)

@@ -52,9 +52,23 @@ def test_parse_skips_non_element_tags_and_dummy_symbols():
 
 
 def test_parse_large_numeric_suffix_does_not_oom():
-    """Huge numeric suffixes stay O(1) as Counter counts rather than expanding lists."""
-    parsed = _parse_composition_from_path("Pt5_C20261209_searches/run_001")
-    assert parsed == Counter({"Pt": 5, "C": 20261209})
+    """6-digit suffixes stay O(1) as Counter counts; >6-digit date/huge tags are skipped."""
+    parsed = _parse_composition_from_path("Pt5_C999999_searches/run_001")
+    assert parsed == Counter({"Pt": 5, "C": 999999})
+    assert _symbols_from_formula_segment("C20261209") is None
+    assert _parse_composition_from_path("Pt5_C20261209_searches/run_001") == Counter(
+        {"Pt": 5}
+    )
+
+
+def test_symbols_from_formula_segment_rejects_huge_digit_counts_cleanly():
+    """Count strings exceeding Python's 4300-digit int conversion cap return None."""
+    huge_digits = "9" * 5000
+    assert _symbols_from_formula_segment(f"Pt{huge_digits}") is None
+    assert _symbols_from_formula_segment(f"C{'1' * 4500}H4") is None
+    assert _parse_composition_from_path(
+        f"Pt5_C{huge_digits}_searches/run_001"
+    ) == Counter({"Pt": 5})
 
 
 def test_parse_innermost_searches_dir_wins():

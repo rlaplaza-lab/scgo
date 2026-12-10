@@ -10,6 +10,7 @@ from ase import Atoms
 from scgo.database.cache import get_global_cache
 from scgo.initialization import is_cluster_connected
 from scgo.initialization import templates as templates_module
+from scgo.initialization.geometry_helpers import _cycle_composition_to_length
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.initialization.templates import (
     _VALID_TEMPLATE_TYPES_CACHE_NS,
@@ -21,7 +22,8 @@ from scgo.initialization.templates import (
     get_nearest_magic_number,
     is_near_magic_number,
 )
-from tests.helpers import create_paired_rngs
+from scgo.utils.helpers import get_composition_counts
+from tests.helpers import create_paired_rngs, positions_equal
 
 # Template generation uses a more lenient connectivity factor
 TEMPLATE_GENERATION_FACTOR = 2.5
@@ -117,7 +119,22 @@ class TestIcosahedronGeneration:
         )
         _assert_template_ok(atoms, 13, composition=["Pt", "Au"])
         symbols = atoms.get_chemical_symbols()
-        assert "Pt" in symbols or "Au" in symbols
+        assert get_composition_counts(symbols) == {"Pt": 7, "Au": 6}
+
+    def test_generate_icosahedron_tuple_composition(self, rng):
+        """Tuple compositions cycle to list[str] without crashing rng.shuffle."""
+        cycled = _cycle_composition_to_length(("Pt", "Au"), 5)
+        assert isinstance(cycled, list)
+        assert cycled == ["Pt", "Au", "Pt", "Au", "Pt"]
+
+        atoms = generate_template_structure(
+            ("Pt", "Au"), 13, template_type="icosahedron", rng=rng
+        )
+        _assert_template_ok(atoms, 13, composition=["Pt", "Au"])
+        assert get_composition_counts(atoms.get_chemical_symbols()) == {
+            "Pt": 7,
+            "Au": 6,
+        }
 
     def test_generate_icosahedron_empty_composition(self, rng):
         """Test that empty composition returns None (error is caught and logged)."""
@@ -275,13 +292,7 @@ class TestTemplateStructureProperties:
             ["Pt"], n_atoms, template_type="icosahedron", rng=rng
         )
         _assert_template_ok(atoms, n_atoms)
-        # For small clusters, check connectivity
-        if n_atoms > 1:
-            # Use lenient connectivity factor for templates
-            LENIENT_TEMPLATE_FACTOR = 3.0  # More lenient for template structures
-            assert is_cluster_connected(
-                atoms, connectivity_factor=LENIENT_TEMPLATE_FACTOR
-            )
+        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR)
 
     def test_template_no_clashes(self, rng):
         """Test that template has no atomic clashes."""
@@ -384,31 +395,30 @@ class TestFindValidTemplateTypes:
         # Note: cuboctahedron may be rejected if it becomes disconnected after adjustment
         # This is expected behavior with stricter connectivity validation
 
-    def test_find_valid_types_non_magic(self, rng):
+    def test_find_valid_types_non_magic(self):
         """Test finding valid types for non-magic number."""
         valid_types = _find_valid_template_types(25)
-        assert isinstance(valid_types, list)
-        # May or may not have valid types
+        assert valid_types == ["cuboctahedron", "decahedron", "icosahedron"]
 
-    def test_find_valid_types_zero_atoms(self, rng):
+    def test_find_valid_types_zero_atoms(self):
         """Test finding valid types for zero atoms."""
         valid_types = _find_valid_template_types(0)
-        assert isinstance(valid_types, list)
-        assert len(valid_types) == 0
+        assert valid_types == []
 
     @pytest.mark.slow
-    def test_find_valid_types_very_large(self, rng):
+    def test_find_valid_types_very_large(self):
         """Test finding valid types for very large cluster."""
         valid_types = _find_valid_template_types(600)
-        assert isinstance(valid_types, list)
-        # May or may not have valid types
+        assert valid_types == ["cuboctahedron", "decahedron"]
 
     def test_find_valid_types_reproducible(self):
-        """Test that finding valid types is reproducible."""
-        rng1, rng2 = create_paired_rngs(42)
+        """Test that finding valid types is reproducible across fresh cache probes."""
+        get_global_cache().clear_namespace(_VALID_TEMPLATE_TYPES_CACHE_NS)
         types1 = _find_valid_template_types(13)
+        get_global_cache().clear_namespace(_VALID_TEMPLATE_TYPES_CACHE_NS)
         types2 = _find_valid_template_types(13)
-        assert set(types1) == set(types2)
+        assert len(types1) > 0
+        assert types1 == types2
 
     def test_find_valid_types_singleflight_by_n_atoms(self, monkeypatch):
         """Concurrent same-size requests share one probe computation."""
@@ -519,8 +529,7 @@ class TestGenerateAllExactTemplateMatches:
         matches = generate_template_matches(
             ["Pt"] * 25, 25, rng, include_exact=True, include_near=False
         )
-        assert isinstance(matches, list)
-        # May or may not have matches
+        assert matches == []
 
     def test_generate_all_exact_matches_zero_atoms(self, rng):
         """Test generating all exact matches for zero atoms."""
@@ -579,6 +588,9 @@ class TestGenerateAllExactTemplateMatches:
             ["Pt"] * 13, 13, rng2, include_exact=True, include_near=False
         )
         assert len(matches1) == len(matches2)
+        assert len(matches1) > 0
+        for m1, m2 in zip(matches1, matches2, strict=True):
+            assert positions_equal(m1, m2)
 
 
 class TestGenerateNearMatchTemplates:
@@ -758,16 +770,14 @@ class TestGenerateTemplateWithAtomAdjustment:
 
     def test_adjustment_base_generation_fails(self, rng):
         """Test adjustment when base template generation fails."""
-        # Try to generate a template that doesn't exist for this size
         result = _generate_template_with_atom_adjustment(
-            base_template_type="icosahedron",
-            base_n_atoms=1,  # Too small for icosahedron
+            base_template_type="tetrahedron",
+            base_n_atoms=1,  # Tetrahedron requires 4 atoms -> base generator returns None
             target_n_atoms=1,
             composition=["Pt"],
             rng=rng,
         )
-        # May or may not succeed - just check it doesn't raise
-        assert result is None or isinstance(result, Atoms)
+        assert result is None
 
     def test_adjustment_many_atoms_to_add(self, rng):
         """Test adjustment when adding many atoms."""

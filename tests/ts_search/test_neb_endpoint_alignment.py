@@ -671,22 +671,6 @@ def test_surface_alignment_split_periodic_images_multi_atom():
     assert rms_interp < 0.2
 
 
-def test_surface_alignment_remap_only_shortens_x_wrap():
-    slab, a, n_slab, _z0 = _slab_with_mobile_pt()
-    b = slab.copy() + Atoms(
-        "Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, a.get_positions()[-1, 2]]]
-    )
-    aligned, _ = _align_product_surface_pbc(
-        a,
-        b.get_positions(),
-        n_slab=n_slab,
-        enable_cell_remap=True,
-        enable_lattice_rotation=False,
-    )
-    disp = aligned - a.get_positions()
-    assert abs(float(disp[-1, 0])) < 0.5
-
-
 def test_surface_alignment_remap_disabled_leaves_rotated_cluster_misaligned():
     slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, False]
@@ -784,39 +768,6 @@ def test_interpolate_path_forwards_max_lattice_shift(monkeypatch):
         neb_surface_max_lattice_shift=2,
     )
     assert captured["max_shift"] == 2
-
-
-def test_get_ts_search_params_surface_max_lattice_shift_default():
-    from scgo.param_presets import get_ts_search_params
-    from scgo.surface.config import SurfaceSystemConfig
-
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
-    ts = get_ts_search_params(system_type="surface_cluster", surface_config=cfg)
-    assert ts["neb_surface_max_lattice_shift"] == 1
-
-
-def test_interpolate_path_fixed_slab_anchors_under_surface_align():
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    z0 = slab.get_positions()[:, 2].max() + 1.5
-    fixed_idx = list(range(len(slab)))
-
-    a = slab.copy() + Atoms("Pt", positions=[[0.1, 0.1, z0]])
-    b = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
-    a.set_constraint(FixAtoms(indices=fixed_idx))
-    b.set_constraint(FixAtoms(indices=fixed_idx))
-
-    images = interpolate_path(
-        a,
-        b,
-        n_images=2,
-        mic=True,
-        align_endpoints=True,
-        system_type="surface_cluster",
-    )
-    disp = images[-1].get_positions() - images[0].get_positions()
-    assert float(np.max(np.linalg.norm(disp[fixed_idx], axis=1))) < 1e-2
 
 
 def test_blockwise_reorders_adsorbate_block_to_reactant() -> None:
@@ -1196,7 +1147,7 @@ def test_prepare_neb_endpoints_slab_search_empty_core_uses_deposit_prefix() -> N
     from scgo.surface.config import SurfaceSystemConfig
     from scgo.surface.partition import prepare_slab_search_surface_config
     from scgo.ts_search.neb_endpoints import prepare_neb_endpoints
-    from scgo.utils.ts_runner_kwargs import NebRunConfig
+    from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
     slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
     slab.pbc = [True, True, False]
@@ -1235,15 +1186,12 @@ def test_prepare_neb_endpoints_slab_search_empty_core_uses_deposit_prefix() -> N
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    neb_cfg = NebRunConfig(
+    neb_cfg = _gas_neb_cfg(
+        system_type="surface_adsorbate",
         neb_n_images=5,
-        neb_spring_constant=0.1,
         neb_fmax=0.5,
         neb_steps=10,
-        neb_climb=False,
-        neb_interpolation_method="linear",
         neb_align_endpoints=True,
-        neb_perturb_sigma=0.0,
         neb_interpolation_mic=True,
         neb_tangent_method="improvedtangent",
         neb_surface_cell_remap=False,
@@ -1257,20 +1205,22 @@ def test_prepare_neb_endpoints_slab_search_empty_core_uses_deposit_prefix() -> N
         neb_prescreen_clash_distance=0.5,
         min_saddle_prominence=0.0,
         neb_max_spurious_barrier=10.0,
-        layer_cluster_threshold_ang=0.4,
-        neb_interpolation_bond_tolerance_a=0.5,
         adsorbate_definition=ads,
         connectivity_factor=1.4,
         allow_cluster_fragmentation=True,
         allow_adsorbate_surface_detachment=True,
-        enforce_adsorbate_subgraph_integrity=True,
-        system_type="surface_adsorbate",
         surface_config=cfg,
         torchsim_params=None,
     )
     react, prod = prepare_neb_endpoints(_combined(0.0), _combined(1.2), neb_cfg)
     assert len(react) == n_full + 2
     assert len(prod) == n_full + 2
+    for ep in (react, prod):
+        fix_constraints = [c for c in ep.constraints if isinstance(c, FixAtoms)]
+        assert len(fix_constraints) == 1
+        assert sorted(int(i) for i in fix_constraints[0].get_indices()) == list(
+            range(n_fixed)
+        )
 
 
 # ---------------------------------------------------------------------

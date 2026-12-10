@@ -25,14 +25,14 @@ Preset Functions
    * - ``get_low_effort_upet_ga_params(*, system_type, surface_config, seed, model_name, version)``
      - Reduced-budget (~25%) UPET GO. TorchSim relaxer attached after ``model_name`` / ``version`` so the PES matches the ASE calculator; sequential; same surface clamp.
    * - ``get_low_effort_uma_ga_params(*, system_type, surface_config, seed, model_name, uma_task)``
-     - Reduced-budget (~25%) UMA GO. FairChem TorchSim relaxer attached after ``model_name`` / ``uma_task``; sequential; same surface clamp. (UMA is omitted from the Kaggle GPU matrix.)
+     - Reduced-budget (~25%) UMA GO. FairChem TorchSim relaxer attached after ``model_name`` / ``uma_task``; sequential; same surface clamp. (UMA is omitted from the Kaggle and Modal GPU CI suites.)
    * - ``get_default_uma_params()``
      - Default UMA (fairchem) parameters with auto local-step budget
    * - ``get_uma_ga_benchmark_params(seed, *, model_name, uma_task)``
      - UMA + autobatcher for benchmarking campaigns (``expected_max_atoms=600``)
    * - ``get_default_upet_params()``
      - Default UPET (metatomic) parameters. Requires ``scgo[upet]``.
-   * - ``get_upet_ga_benchmark_params(seed, *, model_name)``
+   * - ``get_upet_ga_benchmark_params(seed, *, model_name, version)``
      - UPET + TorchSim benchmark GA parameters
    * - ``get_diversity_params(reference_db_glob, max_references, update_interval)``
      - Bias exploration toward diverse structures (``fitness_strategy="diversity"``)
@@ -133,7 +133,7 @@ Usage Examples
 **Low-effort GO + TS (demos, examples, CI):**
 
 Same physics, ~25% of the budget. This is what every script in ``examples/``
-and the Kaggle GPU test matrix uses, so the two cannot drift apart.
+and the Kaggle / Modal GPU CI suites use, so the two cannot drift apart.
 
 .. code-block:: python
 
@@ -193,4 +193,4 @@ Module Reference
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: _* TS_DEFAULTS_BY_SYSTEM_TYPE
+   :exclude-members: TS_DEFAULTS_BY_SYSTEM_TYPE

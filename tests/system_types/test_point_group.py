@@ -137,7 +137,7 @@ def test_gas_validation_keeps_valid_and_rejects_break() -> None:
     check_only.set_positions(cpos)
     before = check_only.get_positions().copy()
     # Asymmetric H shift loses C2v; rewrite=False raises and never moves atoms.
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="does not contain required 'C2v'"):
         apply_point_group_validation(
             check_only,
             system_type="gas_cluster",
@@ -154,7 +154,7 @@ def test_gas_validation_keeps_valid_and_rejects_break() -> None:
     bpos = broken.get_positions()
     bpos[1] = [1.5, 0.2, 0.8]
     broken.set_positions(bpos)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="symmetrize failed"):
         apply_point_group_validation(
             broken,
             system_type="gas_cluster",

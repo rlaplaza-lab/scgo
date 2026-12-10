@@ -3,7 +3,8 @@
 This module wraps the TorchSim high-level optimization API so SCGO can relax
 multiple candidate structures in a single batched call.
 
-Important:
+**Important:**
+
 - Imports for optional stacks (TorchSim, MACE, FairChem, UPET) are **lazy** so
   SCGO can be imported in minimal environments without pulling MLIP dependencies.
 - TorchSim can run with multiple model families. SCGO supports MACE, FairChem/UMA,
@@ -553,25 +554,21 @@ def _steps_taken_from_optimize_state(state: Any) -> int | None:
 
 def _relaxer_fields_from_live_calculator(
     kind: str,
-    calculator: Any,
     *,
     model_name: str | None,
     calc_kwargs: dict[str, Any],
     shared_model: Any,
     missing_name_msg: str,
-    warn_reload_msg: str,
+    warn_reload_msg: str | None,
     allow_missing_name: bool = False,
-    clear_inner: bool = False,
 ) -> dict[str, Any]:
     """Shared UMA/UPET TorchSim field assembly from a live ASE calculator."""
     if not model_name and not allow_missing_name:
         raise SCGOValidationError(missing_name_msg)
-    if shared_model is None:
+    if shared_model is None and warn_reload_msg:
         logger.warning(warn_reload_msg)
     fields = build_torchsim_params(kind, calc_kwargs)
     fields["model"] = shared_model
-    if clear_inner and shared_model is not None and hasattr(calculator, "_inner"):
-        calculator._inner = None
     return fields
 
 
@@ -618,15 +615,16 @@ def build_torchsim_relaxer(
 
     if is_uma_like_calculator(calculator):
         from scgo.calculators.uma_helpers import (
+            _uses_single_system_uma_inference_settings,
             infer_uma_model_name_from_calculator,
             try_extract_torchsim_model_from_uma_calculator,
         )
 
         model_name = infer_uma_model_name_from_calculator(calculator)
+        intentional_skip = _uses_single_system_uma_inference_settings(calculator)
         base.update(
             _relaxer_fields_from_live_calculator(
                 "UMA",
-                calculator,
                 model_name=model_name,
                 calc_kwargs={
                     "model_name": model_name,
@@ -637,8 +635,12 @@ def build_torchsim_relaxer(
                     "Cannot infer UMA model_name from calculator for TorchSim relaxer."
                 ),
                 warn_reload_msg=(
-                    "Could not extract live FairChem predictor from UMA "
-                    "calculator; TorchSim will reload the checkpoint"
+                    None
+                    if intentional_skip
+                    else (
+                        "Could not extract live FairChem predictor from UMA "
+                        "calculator; TorchSim will reload the checkpoint"
+                    )
                 ),
             )
         )
@@ -653,7 +655,6 @@ def build_torchsim_relaxer(
         base.update(
             _relaxer_fields_from_live_calculator(
                 "UPET",
-                calculator,
                 model_name=model_name,
                 calc_kwargs={
                     "model_name": model_name,
@@ -726,83 +727,97 @@ def _filter_torchsim_params(torchsim_params: dict[str, Any] | None) -> dict[str,
 class TorchSimBatchRelaxer:
     """Batched relaxer built on :func:`torch_sim.optimize` and :func:`torch_sim.static`.
 
-    ASE :class:`ase.constraints.FixAtoms` on input structures are translated to
-    TorchSim's internal ``FixAtoms`` before optimization, since
-    :func:`torch_sim.initialize_state` does not import ``atoms.constraints``.
+    Since :func:`torch_sim.initialize_state` does not import ``atoms.constraints``,
+    input ASE constraints and symmetry targets are translated before optimization:
+    :class:`ase.constraints.FixAtoms` maps to :class:`torch_sim.constraints.FixAtoms`,
+    :class:`ase.constraints.FixBondLengths` maps to
+    :class:`~scgo.calculators.torchsim_constraints.TorchSimFixBondLengths`
+    (iterative SHAKE/RATTLE honoring fixed atoms), and ``target_point_group``
+    attaches :class:`~scgo.calculators.torchsim_constraints.TorchSimPointGroupProjection`.
 
-    Parameters
-    ----------
-    device:
-        Optional torch device. Defaults to CUDA when available, then MPS,
-        otherwise CPU.
-    dtype:
-        Torch dtype. Defaults to ``torch.float32`` (matching presets and the TS
-        path). Pass ``torch.float64`` for ASE MACE wrapper parity.
-    model:
-        Optional TorchSim model implementing ``ModelInterface``. If omitted, a
-        model is loaded according to ``model_kind`` (``"mace"`` by default, from
-        ``mace_model_name``).
-    model_kind:
-        Which stack to load when ``model`` is omitted: ``"mace"`` (default),
-        ``"fairchem"``/``"uma"``, or ``"upet"``/``"metatomic"``.
-    mace_model_name:
-        Name of the SCGO ``MaceUrls`` member (or any ``mace_mp`` model name) to
-        load when ``model`` is not provided (default: ``"mace_matpes_0"``).
-    optimizer_name:
-        Name of TorchSim optimizer (e.g., "fire"), resolved to ``ts.Optimizer.*``.
-    force_tol:
-        Force convergence threshold (eV/Å) passed to
-        :func:`torch_sim.generate_force_convergence_fn`. ``None`` uses the
-        torch-sim default energy-based convergence.
-    autobatcher:
-        Whether to use :class:`torch_sim.InFlightAutoBatcher` when calling
-        :func:`torch_sim.optimize`. ``None`` (the default) enables it on CUDA and
-        disables it otherwise. ``True``/``False`` force the choice, but non-CUDA
-        devices still pass ``False`` (torch-sim's memory probe uses
-        ``torch.cuda``). Only :class:`InFlightAutoBatcher` is accepted by
-        :func:`torch_sim.optimize`; a matching
-        :class:`torch_sim.BinningAutoBatcher` is built for ``ts.static`` (NEB).
-    memory_scales_with, max_memory_scaler:
-        Advanced knobs forwarded to :class:`torch_sim.InFlightAutoBatcher` when
-        autobatching is active.
-    expected_max_atoms:
-        Optional atom count (e.g. ``cluster_size * population_size``) used to cap
-        the native autobatcher's GPU probe via ``max_atoms_to_try`` (see
-        :class:`torch_sim.InFlightAutoBatcher`). Without this cap, the probe
-        can geometrically climb to its 500k-atom default and OOM small GPUs.
-        Recommended for GA/BH/TS campaigns with known population sizes. The probe
-        runs on the real workload batches (no synthetic dummy is needed).
-    max_atoms_to_try:
-        Explicit override for the autobatcher's probe cap. Defaults to
-        ``expected_max_atoms`` when that is set; otherwise SCGO caps the probe
-        at 50,000 atoms (tighter than torch-sim's 500,000 default). Always pass
-        a tight value on GPUs with limited memory.
-    cutoff:
-        Neighbor cutoff (Å). Only forwarded to the batchers when
-        ``memory_scales_with == "n_edges"``; for the default
-        ``"n_atoms_x_density"`` metric it must NOT be passed (torch-sim 0.6.x
-        raises ``TypeError``). Safe to overestimate when ``n_edges`` is enabled.
-    init_kwargs:
-        Extra kwargs forwarded to the torch-sim optimizer init function via
-        the ``init_kwargs`` argument of :func:`torch_sim.optimize`.
-    optimizer_kwargs:
-        Extra kwargs forwarded to the torch-sim optimizer step function via
-        the ``optimizer_kwargs`` argument of :func:`torch_sim.optimize`.
-    runner_kwargs:
-        Extra keyword arguments forwarded directly to
-        :func:`torch_sim.optimize` (overrides anything set above).
-    seed:
-        Optional integer seed. When set, calls **global** ``torch.manual_seed``
-        during ``__post_init__``. This mutates the shared process RNG and can
-        desync other Torch streams; deterministic algorithms are intentionally
-        not forced (CuBLAS constraints). Callers that also drive Torch should
-        treat this as a process-wide side effect.
-    dispersion_xc:
-        DFT-D3(BJ) functional summed onto the loaded model. Unset applies
-        ``"r2scan"`` when this relaxer loads ``mace_matpes_0`` itself.
-        ``None`` turns it off. A caller-supplied ``model`` stays bare unless
-        this is set explicitly.
-
+    Args:
+        device: Optional torch device. Defaults to CUDA when available, then MPS,
+            otherwise CPU.
+        dtype: Torch dtype. Defaults to ``torch.float32`` (matching presets and
+            the TS path). Pass ``torch.float64`` for ASE MACE wrapper parity.
+        model: Optional TorchSim model implementing ``ModelInterface``. If
+            omitted, a model is loaded according to ``model_kind`` (``"mace"``
+            by default, from ``mace_model_name``).
+        model_kind: Which stack to load when ``model`` is omitted: ``"mace"``
+            (default), ``"fairchem"``/``"uma"``, or ``"upet"``/``"metatomic"``.
+        mace_model_name: Name of the SCGO ``MaceUrls`` member (or any ``mace_mp``
+            model name) to load when ``model`` is not provided (default:
+            ``"mace_matpes_0"``).
+        fairchem_model_name: FairChem/UMA checkpoint name or path loaded when
+            ``model_kind`` is ``"fairchem"``/``"uma"`` and ``model`` is omitted.
+        fairchem_task_name: UMA task head (e.g. ``"oc25"``, ``"omat"``,
+            ``"omol"``) paired with ``fairchem_model_name``.
+        upet_model_name: UPET model identifier (e.g. ``"pet-mad-s"``) loaded when
+            ``model_kind`` is ``"upet"``/``"metatomic"`` and ``model`` is omitted.
+        upet_version: UPET checkpoint release string (default: ``"1.5.0"``).
+        upet_checkpoint_path: Optional local UPET checkpoint path taking
+            precedence over ``upet_model_name``.
+        upet_non_conservative: Enable direct non-conservative UPET force
+            prediction (default: ``False``).
+        optimizer_name: Name of TorchSim optimizer (e.g. ``"fire"``), resolved
+            to ``ts.Optimizer.*``.
+        force_tol: Force convergence threshold (eV/Å) passed to
+            :func:`torch_sim.generate_force_convergence_fn`. ``None`` uses the
+            torch-sim default energy-based convergence.
+        max_steps: Default maximum optimizer steps per :meth:`relax_batch` call
+            when ``steps`` is not supplied (default: ``100``).
+        autobatcher: Whether to use :class:`torch_sim.InFlightAutoBatcher` when
+            calling :func:`torch_sim.optimize`. ``None`` (the default) enables
+            it on CUDA and disables it otherwise. ``True``/``False`` force the
+            choice, but non-CUDA devices still pass ``False`` (torch-sim's
+            memory probe uses ``torch.cuda``). Only
+            :class:`torch_sim.InFlightAutoBatcher` is accepted by
+            :func:`torch_sim.optimize`; a matching
+            :class:`torch_sim.BinningAutoBatcher` is built for ``ts.static``
+            (NEB).
+        memory_scales_with: Memory-scaling metric forwarded to
+            :class:`torch_sim.InFlightAutoBatcher` and
+            :class:`torch_sim.BinningAutoBatcher` (default:
+            ``"n_atoms_x_density"``).
+        max_memory_scaler: Optional pre-calibrated memory scaler cap forwarded
+            to :class:`torch_sim.InFlightAutoBatcher`; ``None`` estimates on
+            first use.
+        max_memory_padding: Safety multiplier applied by the native autobatchers
+            when estimating peak GPU memory (default: ``1.05``).
+        expected_max_atoms: Optional atom count (e.g.
+            ``cluster_size * population_size``) used to cap the native
+            autobatcher's GPU probe via ``max_atoms_to_try`` (see
+            :class:`torch_sim.InFlightAutoBatcher`). Without this cap, the probe
+            can geometrically climb to its 500k-atom default and OOM small GPUs.
+            Recommended for GA/BH/TS campaigns with known population sizes.
+        max_atoms_to_try: Explicit override for the autobatcher's probe cap.
+            Defaults to ``expected_max_atoms`` when that is set; otherwise SCGO
+            caps the probe at 50,000 atoms (tighter than torch-sim's 500,000
+            default). Always pass a tight value on GPUs with limited memory.
+        cutoff: Neighbor cutoff (Å). Only forwarded to the batchers when
+            ``memory_scales_with == "n_edges"``; for the default
+            ``"n_atoms_x_density"`` metric it must NOT be passed (torch-sim
+            0.6.x raises ``TypeError``). Safe to overestimate when ``n_edges``
+            is enabled.
+        init_kwargs: Extra kwargs forwarded to the torch-sim optimizer init
+            function via ``init_kwargs`` of :func:`torch_sim.optimize`.
+        optimizer_kwargs: Extra kwargs forwarded to the torch-sim optimizer step
+            function via :func:`torch_sim.optimize`.
+        runner_kwargs: Extra keyword arguments forwarded directly to
+            :func:`torch_sim.optimize` (overrides anything set above).
+        seed: Optional integer seed. When set, calls **global**
+            ``torch.manual_seed`` during ``__post_init__``. This mutates the
+            shared process RNG and can desync other Torch streams; deterministic
+            algorithms are intentionally not forced (CuBLAS constraints).
+        dispersion_xc: DFT-D3(BJ) functional summed onto the loaded model. Unset
+            applies ``"r2scan"`` when this relaxer loads ``mace_matpes_0``
+            itself. ``None`` turns it off. A caller-supplied ``model`` stays
+            bare unless this is set explicitly.
+        target_point_group: Optional Schoenflies point-group symbol enforced
+            during bare-gas relaxation via
+            :class:`~scgo.calculators.torchsim_constraints.TorchSimPointGroupProjection`.
+        symmetry_tol: Point-group projection tolerance passed to ``libmolsymm``
+            when ``target_point_group`` is active (default: ``1e-3``).
     """
 
     device: object | None = None

@@ -16,6 +16,7 @@ from scgo.initialization.geometry_helpers import (
     _classify_seed_geometry,
     get_largest_facets,
 )
+from scgo.utils.geometry_math import rotation_matrix_axis_angle
 
 # Planar Pt5 cluster lying exactly in the z = 0 plane.
 PLANAR_POSITIONS = np.array(
@@ -27,14 +28,6 @@ PLANAR_POSITIONS = np.array(
         [1.35, -2.34, 0.0],
     ]
 )
-
-
-def _rotation_matrix(axis: np.ndarray, angle: float) -> np.ndarray:
-    """Return the rotation matrix for ``angle`` radians about ``axis``."""
-    axis = axis / np.linalg.norm(axis)
-    kx, ky, kz = axis
-    K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]])
-    return np.eye(3) + np.sin(angle) * K + (1.0 - np.cos(angle)) * (K @ K)
 
 
 def _covariance_eigen(atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
@@ -86,7 +79,7 @@ class TestPlanarFacetNormal:
 
     def test_tilted_planar_cluster_normal_follows_plane(self):
         """Rotating the planar cluster rotates the computed normal with it."""
-        rotation = _rotation_matrix(np.array([1.0, 1.0, 0.0]), np.pi / 5.0)
+        rotation = rotation_matrix_axis_angle(np.array([1.0, 1.0, 0.0]), np.pi / 5.0)
         atoms = Atoms("Pt5", positions=PLANAR_POSITIONS @ rotation.T)
         assert _classify_seed_geometry(atoms) == "planar"
 

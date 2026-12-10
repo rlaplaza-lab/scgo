@@ -13,9 +13,11 @@ from typing import Any
 
 import pytest
 
+from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import get_ts_search_params
-from scgo.runner_api import run_ts_campaign
+from scgo.runner_api import run_ts_campaign, run_ts_search
 from scgo.ts_search.transition_state_run import run_transition_state_campaign
+from tests.helpers import capture_logger_records
 
 SEARCH_TARGET = "scgo.ts_search.transition_state_run.run_transition_state_search"
 
@@ -71,6 +73,7 @@ def test_campaign_explicit_params_wins_over_ts_kwargs(captured_search):
         ts_kwargs={"params": {"calculator": "MACE"}},
     )
 
+    assert len(captured_search) == 1
     assert captured_search[0]["params"]["calculator"] == "EMT"
 
 
@@ -82,6 +85,7 @@ def test_campaign_accepts_system_type_inside_ts_kwargs(captured_search):
         ts_kwargs={"system_type": "gas_cluster"},
     )
 
+    assert len(captured_search) == 1
     assert captured_search[0]["system_type"] == "gas_cluster"
 
 
@@ -95,6 +99,7 @@ def test_campaign_does_not_mutate_caller_ts_kwargs(captured_search):
         ts_kwargs=ts_kwargs,
     )
 
+    assert len(captured_search) == 1
     assert ts_kwargs == {"params": {"calculator": "EMT", "calculator_kwargs": {}}}
 
 
@@ -109,6 +114,7 @@ def test_run_ts_campaign_forwards_calculator_params(captured_search, tmp_path):
     )
 
     assert results == {"Pt3": []}
+    assert len(captured_search) == 1
     assert captured_search[0]["params"]["calculator"] == "EMT"
     assert captured_search[0]["system_type"] == "gas_cluster"
 
@@ -269,3 +275,56 @@ def test_run_go_ts_campaign_scopes_timing_json_by_path_key(monkeypatch, tmp_path
     assert (tmp_path / "Pt2_go_ts_timing.json").is_file()
     assert (tmp_path / "Au2_go_ts_timing.json").is_file()
     assert not (tmp_path / "go_ts_timing.json").exists()
+
+
+def test_run_ts_campaign_logs_non_none_calculator_config(captured_search, tmp_path):
+    """log_ts_configuration must run before popping ts_kwargs['params']."""
+    ts_params = {**_emt_ts_params(), "calculator_kwargs": {"tag": "unit"}}
+    with capture_logger_records("scgo.utils.run_helpers") as records:
+        run_ts_campaign(
+            [["Pt", "Pt", "Pt"]],
+            ts_params=ts_params,
+            output_dir=tmp_path,
+            verbosity=1,
+            system_type="gas_cluster",
+        )
+
+    assert len(captured_search) == 1
+    messages = [r.getMessage() for r in records]
+    assert any(
+        "TS config: calculator=EMT" in msg and "'tag': 'unit'" in msg
+        for msg in messages
+    ), messages
+    assert not any("TS config: calculator=None" in msg for msg in messages)
+
+
+@pytest.mark.parametrize("bad_verbosity", [99, -1, True])
+def test_run_ts_search_and_campaign_reject_invalid_verbosity(tmp_path, bad_verbosity):
+    """Invalid verbosity raises SCGOValidationError and logs via scgo.validation."""
+    ts_params = _emt_ts_params()
+
+    with (
+        capture_logger_records("scgo.validation") as search_records,
+        pytest.raises(SCGOValidationError, match="Invalid verbosity level"),
+    ):
+        run_ts_search(
+            ["Pt", "Pt"],
+            ts_params=ts_params,
+            output_dir=tmp_path,
+            verbosity=bad_verbosity,
+            system_type="gas_cluster",
+        )
+    assert any("Invalid verbosity level" in r.getMessage() for r in search_records)
+
+    with (
+        capture_logger_records("scgo.validation") as campaign_records,
+        pytest.raises(SCGOValidationError, match="Invalid verbosity level"),
+    ):
+        run_ts_campaign(
+            [["Pt", "Pt"]],
+            ts_params=ts_params,
+            output_dir=tmp_path,
+            verbosity=bad_verbosity,
+            system_type="gas_cluster",
+        )
+    assert any("Invalid verbosity level" in r.getMessage() for r in campaign_records)

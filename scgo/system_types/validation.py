@@ -400,10 +400,6 @@ def validate_structure_for_system_type(
 
     if policy.has_adsorbate and adsorbate_definition is not None:
         if policy.uses_surface:
-            if surface_config is None:
-                raise SCGOValidationError(
-                    "surface_config is required for surface system validation."
-                )
             n_mobile_slab = _n_slab_for_mobile(
                 system_type=system_type,
                 n_slab=n_slab,

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
+from ase.constraints import FixBondLengths
 from numpy.random import default_rng
 
 from scgo.cluster_adsorbate import (
@@ -14,19 +15,13 @@ from scgo.cluster_adsorbate import (
     combine_core_adsorbate,
     place_fragment_on_cluster,
     relax_metal_cluster_with_adsorbate,
+    validate_combined_cluster_structure,
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
-from tests.helpers import assert_pt_o_distance_reasonable
+from tests.helpers import assert_pt_o_distance_reasonable, oh_template
 
 _OH_BOND = 0.96
-
-
-def _oh_template(bond_length: float = _OH_BOND) -> Atoms:
-    return Atoms(
-        symbols=["O", "H"],
-        positions=np.array([[0.0, 0.0, 0.0], [bond_length, 0.0, 0.0]], dtype=float),
-    )
 
 
 def _pt_linear_dimer() -> Atoms:
@@ -56,17 +51,25 @@ def test_place_oh_succeeds_pt3_fixed_seed() -> None:
     rng = default_rng(42)
     cfg = ClusterAdsorbateConfig(max_placement_attempts=200)
     oh = place_fragment_on_cluster(
-        core, _oh_template(), rng, cfg, anchor_index=0, bond_axis=(0, 1)
+        core, oh_template(), rng, cfg, anchor_index=0, bond_axis=(0, 1)
     )
     assert oh is not None
     assert oh.get_chemical_symbols() == ["O", "H"]
+    assert oh.get_distance(0, 1) == pytest.approx(_OH_BOND, abs=1e-6)
     combined = combine_core_adsorbate(core, oh)
     assert len(combined) == 5
+    ok, err = validate_combined_cluster_structure(combined)
+    assert ok, err
 
 
 def test_attach_fix_bond_lengths_on_oh() -> None:
     a = Atoms("OH", positions=[[0, 0, 0], [0.96, 0, 0]], cell=[10, 10, 10], pbc=False)
     attach_fix_bond_lengths(a, [(0, 1)])
+    assert len(a.constraints) == 1
+    assert isinstance(a.constraints[0], FixBondLengths)
+    assert [tuple(int(x) for x in p) for p in a.constraints[0].pairs] == [(0, 1)]
+    with pytest.raises(SCGOValidationError, match="two distinct atoms"):
+        attach_fix_bond_lengths(a, [(0, 0)])
     with pytest.raises(SCGOValidationError, match="Invalid"):
         attach_fix_bond_lengths(a, [(0, 5)])
 
@@ -84,7 +87,7 @@ def test_oh_relax_reports_connected_structure_emt() -> None:
     relaxed, info = relax_metal_cluster_with_adsorbate(
         core,
         EMT(),
-        _oh_template(),
+        oh_template(),
         preplaced=pre,
         anchor_index=0,
         bond_axis=(0, 1),
@@ -115,7 +118,7 @@ def test_relax_metal_cluster_with_adsorbate_oh_placement_emt() -> None:
     relaxed, info = relax_metal_cluster_with_adsorbate(
         core,
         EMT(),
-        _oh_template(),
+        oh_template(),
         rng=rng,
         config=cfg,
         anchor_index=0,
@@ -156,7 +159,7 @@ def test_relax_with_adsorbate_keeps_periodic_cell_and_pbc() -> None:
     relaxed, _info = relax_metal_cluster_with_adsorbate(
         core,
         EMT(),
-        _oh_template(),
+        oh_template(),
         preplaced=pre,
         anchor_index=0,
         bond_axis=(0, 1),
@@ -182,7 +185,7 @@ def test_relax_with_adsorbate_still_expands_gas_phase_cell() -> None:
     relaxed, _info = relax_metal_cluster_with_adsorbate(
         core,
         EMT(),
-        _oh_template(),
+        oh_template(),
         preplaced=pre,
         anchor_index=0,
         bond_axis=(0, 1),
@@ -205,7 +208,7 @@ def test_preplaced_wrong_length_raises() -> None:
     bad = Atoms("O", positions=[[0, 0, 0]], cell=[10, 10, 10], pbc=False)
     with pytest.raises(SCGOValidationError, match="fragment_template"):
         relax_metal_cluster_with_adsorbate(
-            core, EMT(), _oh_template(), preplaced=bad, anchor_index=0, bond_axis=(0, 1)
+            core, EMT(), oh_template(), preplaced=bad, anchor_index=0, bond_axis=(0, 1)
         )
 
 
@@ -224,7 +227,7 @@ def test_relax_rejects_out_of_range_fragment_bond_pairs(
         relax_metal_cluster_with_adsorbate(
             core,
             EMT(),
-            _oh_template(),
+            oh_template(),
             preplaced=pre,
             bond_pairs=(bad_pair,),
             steps=0,
@@ -250,7 +253,7 @@ def test_relax_periodic_mic_validation_and_bond_lengths() -> None:
     relaxed, info = relax_metal_cluster_with_adsorbate(
         core,
         EMT(),
-        _oh_template(),
+        oh_template(),
         preplaced=pre,
         bond_pairs=((0, 1),),
         fix_core=True,

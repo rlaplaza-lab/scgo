@@ -166,16 +166,27 @@ times :math:`\Omega_{\mathrm{sites}}^{\alpha}` when molecules are present.
 One optimization, not a search
 ------------------------------
 
-The number of steps inside one local relaxation, and the number of steps in a
-nudged-elastic-band calculation, follow ``len(composition)`` on their own
-curves. They do not use the moving-atom count :math:`M` that sizes a bare
-slab. A surface genetic algorithm then raises the local-relaxation step count
-to at least 400. Those limits belong to a single optimization, not to how
-many different structures to try.
+The step budgets inside a single local relaxation or nudged-elastic-band
+optimization use their own logarithmic curves rather than the search-effort
+floor :math:`M`:
+
+- ``niter_local_relaxation="auto"`` scales with the **moving-atom count**
+  :math:`N_{\mathrm{mobile}}` as
+  ``clip(floor(50 + 50 * ln(1 + N_mobile)), 50, 2000)``, and surface genetic
+  algorithms floor that budget at ``400`` steps.
+- ``neb_steps="auto"`` scales with the **total atom count**
+  :math:`N_{\mathrm{total}}` (including any slab atoms) as
+  ``clip(floor(50 + 180 * ln(1 + N_total)), 150, 5000)`` (the default on the
+  ``gas_cluster`` TS preset, while surface and adsorbate TS presets fix
+  ``2000`` or ``4000`` steps).
+
+Those limits bound one relaxation or one NEB band, not how many distinct
+structures a global search tries.
 
 A search of the top layers of a bare slab uses the moving-atom count
-:math:`M` for its population, generations, and hop count. That count uses
-the atoms that are allowed to move, not an empty formula.
+:math:`N_{\mathrm{mobile}}` (via :math:`M`) for its population, generations,
+and hop count — counting the atoms that are allowed to move, not an empty
+formula.
 
 How the growth factor was chosen
 --------------------------------

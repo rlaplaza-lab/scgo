@@ -94,13 +94,15 @@ def test_mark_final_minima_prefers_relaxed_row_when_final_id_duplicated(tmp_path
     get_registry(tmp_path).register_database(dbpath)
     mark_final_minima_in_db(final_info, base_dir=str(tmp_path))
 
-    with contextlib.closing(sqlite3.connect(str(dbpath))) as conn:
-        rows = conn.execute("SELECT key_value_pairs FROM systems").fetchall()
-    assert any(
-        (json.loads(r[0]) or {}).get("relaxed")
-        and (json.loads(r[0]) or {}).get("final_unique_minimum")
-        for r in rows
-    )
+    kvps = list(_iter_system_kvps(dbpath))
+    assert len(kvps) == 2
+    tagged = [kv for kv in kvps if kv.get("final_unique_minimum")]
+    assert len(tagged) == 1
+    assert tagged[0].get("relaxed") in (1, True)
+    assert tagged[0].get("raw_score") == -2.0
+    unrelaxed = [kv for kv in kvps if not kv.get("relaxed")]
+    assert len(unrelaxed) == 1
+    assert not unrelaxed[0].get("final_unique_minimum")
 
 
 def test_mark_final_minima_raises_without_final_id(tmp_path):
@@ -168,18 +170,17 @@ def test_mark_final_minima_fallback_scans_all_db(tmp_path):
 def test_mark_final_minima_accepts_db_paths_and_returns_summary(tmp_path):
     # Create a DB outside the canonical run_* layout
     dbpath = tmp_path / "external.db"
-    db = connect(str(dbpath))
-
-    # Write a candidate row with stable final_id/run_id
-    db.write(
-        Atoms("Pt", positions=[[0, 0, 0]]),
-        relaxed=True,
-        key_value_pairs={
-            "run_id": "run_ext",
-            "raw_score": -0.1,
-            "final_id": "fid-ext",
-        },
-    )
+    with connect(str(dbpath)) as db:
+        # Write a candidate row with stable final_id/run_id
+        db.write(
+            Atoms("Pt", positions=[[0, 0, 0]]),
+            relaxed=True,
+            key_value_pairs={
+                "run_id": "run_ext",
+                "raw_score": -0.1,
+                "final_id": "fid-ext",
+            },
+        )
 
     # Prepare final_minima_info matching the above provenance
     atoms = Atoms("Pt", positions=[[0, 0, 0]])
@@ -201,16 +202,15 @@ def test_mark_final_minima_accepts_db_paths_and_returns_summary(tmp_path):
     )
 
     assert isinstance(summary, dict)
-    assert summary.get("rows_updated", 0) >= 1
-    assert summary.get("dbs_touched", 0) >= 1
-    assert str(dbpath) in summary.get("details", {})
+    assert summary["rows_updated"] == 1
+    assert summary["dbs_touched"] == 1
+    assert summary["details"] == {str(dbpath): 1}
 
     # Verify DB row was updated with final_unique_minimum and that summary matches actual DB
     assert_db_final_row(str(dbpath), "run_ext", expect_final_id=True)
 
     kv_list = list(_iter_system_kvps(dbpath))
-    assert kv_list
+    assert len(kv_list) == 1
     count_tagged = sum(1 for kv in kv_list if kv.get("final_unique_minimum"))
-    assert count_tagged >= 1
-    # summary should reflect number of rows actually updated
-    assert summary.get("rows_updated", 0) == count_tagged
+    assert count_tagged == 1
+    assert summary["rows_updated"] == count_tagged

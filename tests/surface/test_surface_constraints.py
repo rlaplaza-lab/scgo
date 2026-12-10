@@ -16,6 +16,8 @@ from scgo.surface.constraints import (
     attach_slab_constraints_from_surface_config,
     surface_slab_constraint_summary,
 )
+from scgo.system_types import AdsorbateDefinition
+from tests.helpers import oh_template
 
 
 def _three_layer_slab_positions() -> np.ndarray:
@@ -254,6 +256,49 @@ def test_attach_slab_constraints_from_surface_config_handles_buckled_top_layer()
 
     attach_slab_constraints_from_surface_config(buckled, cfg)
     assert _fix_indices(buckled) == [0, 1, 2, 3]
+
+
+def test_prepare_atoms_for_local_relax_keeps_buckled_top_layer_mobile_with_omitted_lengths() -> (
+    None
+):
+    """Buckled top-layer atom (> 0.5 Å) stays co-mobile and omitted fragment lengths work."""
+    pos = _three_layer_slab_positions()
+    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 15], pbc=[True, True, False])
+    cfg = SurfaceSystemConfig(
+        slab=slab,
+        fix_all_slab_atoms=False,
+        n_relax_top_slab_layers=1,
+    )
+    oh = Atoms(
+        "OH",
+        positions=[[0.0, 0.0, 4.0], [0.0, 0.0, 4.96]],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    buckled = slab + oh
+    bpos = buckled.get_positions()
+    bpos[5, 2] += 0.8  # > 0.5 Å buckling on one top-layer atom
+    buckled.set_positions(bpos)
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[],
+    )
+    prepared = prepare_atoms_for_local_relax(
+        buckled,
+        surface_mode=True,
+        surface_config=cfg,
+        n_slab=len(slab),
+        freeze_adsorbate_internal_geometry=True,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_templates=[oh_template()],
+    )
+    # Both top-layer atoms (4 and 5) remain mobile; only bottom 2 layers (0..3) fixed.
+    assert _fix_indices(prepared) == [0, 1, 2, 3]
+    bonds = [c for c in prepared.constraints if isinstance(c, FixBondLengths)]
+    assert len(bonds) == 1
+    assert [tuple(int(x) for x in pair) for pair in bonds[0].pairs] == [(6, 7)]
 
 
 def test_attach_slab_constraints_rejects_invalid_counts_and_handles_single_atom() -> (

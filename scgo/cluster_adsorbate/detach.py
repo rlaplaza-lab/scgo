@@ -43,7 +43,7 @@ from scgo.system_types.connectivity_factor import (
     pair_bond_threshold,
 )
 from scgo.system_types.structure_validation import StructureValidationPolicy
-from scgo.utils.geometry_math import mic_displacement
+from scgo.utils.geometry_math import mic_displacement, unwrap_fragment_positions
 
 # In-plane distance to the nearest core atom, in bond-threshold units.
 # The lower edge clears the fragment so it is no longer bonded to the core.
@@ -140,13 +140,9 @@ def _filter_spillover_sites(
     minimum = length + _fragment_extent(fragment, anchor_index) + _DETACH_CLEARANCE_A
     maximum = max(_NEIGHBORHOOD_LENGTHS * length, minimum + length)
 
-    core_positions = np.asarray(core.get_positions(), dtype=float).copy()
-    if len(core_positions) > 1 and np.any(slab.pbc):
-        origin = core_positions[0]
-        for k in range(1, len(core_positions)):
-            core_positions[k] = origin + mic_displacement(
-                origin, core_positions[k], slab.cell, slab.pbc
-            )
+    core_positions = unwrap_fragment_positions(
+        core.get_positions(), slab.cell, slab.pbc
+    )
     core_radius = max(get_covalent_radius(sym) for sym in core.get_chemical_symbols())
     com = np.mean(core_positions, axis=0)
     equations = _hull_equations(_drop_normal(core_positions, axis))
@@ -261,13 +257,12 @@ class FragmentDetachMutation(_FragmentMutation):
         n_slab = len(slab)
         combined = slab + new_mobile
         n_core = int(self.adsorbate_definition.n_core)
+        frag_lengths = list(self.adsorbate_definition.effective_fragment_lengths)
         ok, _msg = validate_adsorbate_fragment_integrity(
             combined,
             n_slab=n_slab,
             n_core_mobile=n_core,
-            adsorbate_fragment_lengths=list(
-                self.adsorbate_definition.adsorbate_fragment_lengths
-            ),
+            adsorbate_fragment_lengths=frag_lengths,
             connectivity_factor=connectivity_factor,
             use_mic=use_mic,
         )
@@ -289,9 +284,7 @@ class FragmentDetachMutation(_FragmentMutation):
             use_mic=use_mic,
             connectivity_factor=connectivity_factor,
             n_core_mobile=n_core,
-            adsorbate_fragment_lengths=list(
-                self.adsorbate_definition.adsorbate_fragment_lengths
-            ),
+            adsorbate_fragment_lengths=frag_lengths,
             validation=StructureValidationPolicy(
                 allow_adsorbate_surface_detachment=True
             ),
@@ -312,7 +305,7 @@ class FragmentDetachMutation(_FragmentMutation):
             return None
 
         lengths = parse_positive_fragment_lengths(
-            self.adsorbate_definition.adsorbate_fragment_lengths
+            self.adsorbate_definition.effective_fragment_lengths
         )
         connectivity_factor = _resolve_op_connectivity_factor(self)
         use_mic = bool(self._policy.uses_surface)

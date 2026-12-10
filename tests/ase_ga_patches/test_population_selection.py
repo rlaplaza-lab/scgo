@@ -580,5 +580,106 @@ def test_get_two_candidates_and_write_log_handle_missing_ids(tmp_path, rng):
     pop = Population(FakeDC([c1, c2]), population_size=2, logfile=str(logfile), rng=rng)
     pop._write_log()
     assert logfile.exists()
+    log_line = logfile.read_text().strip()
+    assert log_line.endswith(": 2,0")
     pair = pop.get_two_candidates()
     assert pair is not None
+    assert {pair[0].info.get("confid"), pair[1].info.get("confid")} == {None, 2}
+
+
+def test_fitness_strategy_high_energy_eviction_and_duplicate_replacement(rng):
+    """high_energy keeps the highest-energy structures and replaces worse duplicates."""
+    # raw_score = -energy, so raw_score=-9 => E=+9 (highest energy).
+    c_e1 = _make_candidate(["Pt", "Pt"], raw_score=-1.0, confid=1, relax_id=1)
+    c_e3 = _make_candidate(["Au", "Au"], raw_score=-3.0, confid=2, relax_id=2)
+    c_e7 = _make_candidate(["Pd", "Pd"], raw_score=-7.0, confid=3, relax_id=3)
+    c_e9 = _make_candidate(["Ag", "Ag"], raw_score=-9.0, confid=4, relax_id=4)
+
+    pop = FitnessStrategyPopulation(
+        data_connection=FakeDC([c_e1, c_e3]),
+        population_size=2,
+        fitness_strategy="high_energy",
+        comparator=SymbolsComparator(),
+        rng=rng,
+    )
+    assert [a.info["confid"] for a in pop.pop] == [2, 1]
+    assert [a.info["fitness"] for a in pop.pop] == [3.0, 1.0]
+
+    # Admission + eviction of lower-energy incumbents when 2 higher-energy ones arrive.
+    pop.update(new_cand=[c_e7, c_e9])
+    assert [a.info["confid"] for a in pop.pop] == [4, 3]
+    assert [a.info["fitness"] for a in pop.pop] == [9.0, 7.0]
+
+    # Duplicate of e9 (confid=4) with LOWER energy (+5.0 => raw_score=-5.0) is rejected.
+    worse_dup = _make_candidate(["Ag", "Ag"], raw_score=-5.0, confid=5, relax_id=5)
+    pop.__add_candidate__(worse_dup)
+    assert [a.info["confid"] for a in pop.pop] == [4, 3]
+    assert pop.pop[0].info["looks_like"] == 1
+
+    # Duplicate of e7 (confid=3) with HIGHER energy (+12.0 => raw_score=-12.0) replaces -> #1.
+    better_dup = _make_candidate(["Pd", "Pd"], raw_score=-12.0, confid=6, relax_id=6)
+    pop.__add_candidate__(better_dup)
+    assert [a.info["confid"] for a in pop.pop] == [6, 4]
+    assert [a.info["fitness"] for a in pop.pop] == [12.0, 9.0]
+    assert pop.pop[0].info["looks_like"] == 1
+
+
+def test_fitness_strategy_diversity_eviction_duplicate_and_reference_refresh(rng):
+    """diversity ranks/evicts by diversity and refreshes fitness + order on ref update."""
+
+    def _pt2(bond: float, raw_score: float, confid: int, relax_id: int) -> Atoms:
+        a = _make_candidate(
+            ["Pt", "Pt"], raw_score=raw_score, confid=confid, relax_id=relax_id
+        )
+        a.set_positions([[0.0, 0.0, 0.0], [bond, 0.0, 0.0]])
+        return a
+
+    ref = _pt2(2.0, raw_score=-1.0, confid=100, relax_id=0)
+    comparator = PureInteratomicDistanceComparator(n_top=2, tol=0.05, pair_cor_max=0.05)
+    scorer = DiversityScorer(reference_structures=[ref], comparator=comparator)
+
+    # Assign raw_score inversely to diversity so raw_score ranking would pick d1, d2.
+    d1 = _pt2(2.1, raw_score=-1.0, confid=1, relax_id=1)  # |d - 2.0| = 0.1
+    d2 = _pt2(2.5, raw_score=-3.0, confid=2, relax_id=2)  # |d - 2.0| = 0.5
+    d3 = _pt2(0.8, raw_score=-7.0, confid=3, relax_id=3)  # |d - 2.0| = 1.2
+    d4 = _pt2(4.0, raw_score=-10.0, confid=4, relax_id=4)  # |d - 2.0| = 2.0
+
+    pop = FitnessStrategyPopulation(
+        data_connection=FakeDC([d1, d2]),
+        population_size=2,
+        fitness_strategy="diversity",
+        diversity_scorer=scorer,
+        diversity_update_interval=2,
+        comparator=comparator,
+        rng=rng,
+    )
+    assert [a.info["confid"] for a in pop.pop] == [2, 1]
+
+    # First update (gen 1 < interval 2): admits d3 & d4, evicting less-diverse d1 & d2.
+    pop.update(new_cand=[d3, d4])
+    assert [a.info["confid"] for a in pop.pop] == [4, 3]
+    fit_d4_before = pop.pop[0].info["fitness"]
+    fit_d3_before = pop.pop[1].info["fitness"]
+    assert fit_d4_before > fit_d3_before > 0.0
+
+    # Near-duplicate of d3 (within tol=0.05): more diverse (0.78 -> |d-2|=1.22) replaces d3,
+    # while less diverse (0.80 -> |d-2|=1.20) is rejected despite better raw_score.
+    d3_better = _pt2(0.78, raw_score=-9.0, confid=5, relax_id=5)
+    assert comparator.looks_like(d3_better, d3)
+    pop.__add_candidate__(d3_better)
+    assert [a.info["confid"] for a in pop.pop] == [4, 5]
+    d3_worse = _pt2(0.80, raw_score=-0.5, confid=6, relax_id=6)
+    assert comparator.looks_like(d3_worse, d3_better)
+    pop.__add_candidate__(d3_worse)
+    assert [a.info["confid"] for a in pop.pop] == [4, 5]
+
+    # Second update (gen 2 == interval 2): adds best=d4 (confid=4), NOT highest raw_score,
+    # to references -> references become [2.0, 4.0], dropping d4's diversity below d3_better
+    # and refreshing both atoms.info["fitness"] and self.pop order in-place!
+    pop.update(new_cand=[])
+    assert len(scorer.reference_structures) == 2
+    assert scorer.reference_structures[-1].info["confid"] == 4
+    assert [a.info["confid"] for a in pop.pop] == [5, 4]
+    assert pop.pop[0].info["fitness"] == pytest.approx(scorer.score(pop.pop[0]))
+    assert pop.pop[1].info["fitness"] == pytest.approx(scorer.score(pop.pop[1]))
+    assert pop.pop[1].info["fitness"] < fit_d4_before

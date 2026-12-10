@@ -59,6 +59,7 @@ def test_setup_diversity_scorer_uses_base_dir(tmp_path, rng, monkeypatch):
         base_dir=str(searches),
     )
     assert scorer is not None
+    assert len(scorer.reference_structures) == 1
 
 
 def test_validate_structure_for_ga_storage_uses_canonical_frame() -> None:

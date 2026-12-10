@@ -11,6 +11,7 @@ from ase import Atoms
 from scgo.initialization import combine_and_grow, combine_seeds
 from scgo.initialization import seed_combiners as seed_combiners_module
 from scgo.initialization.geometry_helpers import (
+    get_covalent_radius,
     is_cluster_connected,
 )
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
@@ -237,44 +238,39 @@ def test_combine_seeds_different_elements(rng):
     )
 
 
-def test_combine_seeds_separation_scaling(rng):
+def test_combine_seeds_separation_scaling():
     """Test that separation_scaling parameter affects placement distance."""
-
     seed1 = Atoms("Pt", positions=[[0, 0, 0]])
     seed2 = Atoms("Pt", positions=[[0, 0, 0]])
 
-    # Test with different separation scalings
+    rng1, rng2 = create_paired_rngs(42)
     combined_close = combine_seeds(
         seeds=[seed1, seed2],
         cell_side=20.0,
-        separation_scaling=0.8,  # Close placement
+        separation_scaling=0.8,
         connectivity_factor=CONNECTIVITY_FACTOR,
-        rng=rng,
+        rng=rng1,
     )
-
-    _, rng2 = create_paired_rngs(42)  # Same seed for fair comparison
     combined_far = combine_seeds(
         seeds=[seed1, seed2],
         cell_side=20.0,
-        separation_scaling=1.5,  # Far placement
+        separation_scaling=1.15,
         connectivity_factor=CONNECTIVITY_FACTOR,
         rng=rng2,
     )
 
     assert combined_close is not None and combined_far is not None
 
-    # Calculate distances
     pos_close = combined_close.get_positions()
     pos_far = combined_far.get_positions()
 
-    distance_close = np.linalg.norm(pos_close[0] - pos_close[1])
-    distance_far = np.linalg.norm(pos_far[0] - pos_far[1])
+    distance_close = float(np.linalg.norm(pos_close[0] - pos_close[1]))
+    distance_far = float(np.linalg.norm(pos_far[0] - pos_far[1]))
 
-    # Far placement should generally result in larger distances
-    # (though randomness means this isn't guaranteed, it should trend this way)
-    assert distance_far >= distance_close * 0.8, (
-        "Separation scaling should affect placement distance"
-    )
+    r_pt = get_covalent_radius("Pt")
+    assert distance_close == pytest.approx(2.0 * r_pt * 0.8)
+    assert distance_far == pytest.approx(2.0 * r_pt * 1.15)
+    assert distance_far > distance_close
 
 
 def test_combine_seeds_connectivity_factor(rng):
@@ -312,7 +308,6 @@ def test_combine_seeds_connectivity_factor(rng):
 
 
 @pytest.mark.reproducibility
-@pytest.mark.requires_cache_isolation
 def test_combine_seeds_reproducibility():
     """Test that seed combination is reproducible with same RNG seed."""
     seed1 = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])

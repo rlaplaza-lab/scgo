@@ -20,7 +20,7 @@ from scgo.symmetry.constraints import (
     PointGroupProjection,
     attach_point_group_constraint,
 )
-from scgo.symmetry.fragment_moves import mutate_core_fragment
+from scgo.symmetry.fragment_moves import _mobile_region_clashes, mutate_core_fragment
 from scgo.symmetry.metadata import decode_point_group_subgroups
 from scgo.symmetry.operators import (
     FragmentThenStructuralPairing,
@@ -33,7 +33,9 @@ from scgo.symmetry.representatives import (
     _match_reps_by_element_and_shell,
     _principal_axis,
     blend_core_representatives,
+    displace_core_representatives_along_free_axes,
     symmetrize_cluster_core,
+    validated_linear_axis,
 )
 from scgo.symmetry.validate import apply_point_group_validation
 from scgo.system_types.structure_validation import StructureValidationPolicy
@@ -82,7 +84,7 @@ def test_apply_point_group_validation_rewrite_restores_perturbed_td() -> None:
     bpos = broken.get_positions()
     bpos[0] += [0.4, 0.25, -0.3]
     broken.set_positions(bpos)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="symmetrize failed"):
         apply_point_group_validation(
             broken,
             system_type="gas_cluster",
@@ -260,25 +262,29 @@ def test_policy_normalization_and_infinite_group_containment() -> None:
 def test_analyze_and_symmetrize_reject_nonfinite_and_invalid_tol() -> None:
     nan_pos = np.array([[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]])
     inf_pos = np.array([[0.0, 0.0, 0.0], [float("inf"), 0.0, 0.0]])
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="non-finite"):
         analyze_positions([78, 78], nan_pos)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="non-finite"):
         analyze_positions([78, 78], inf_pos)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Symmetry tolerance must be finite and > 0"
+    ):
         analyze_positions(
             [78, 78], np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]), tol=0.0
         )
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Symmetry tolerance must be finite and > 0"
+    ):
         analyze_positions(
             [78, 78], np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]), tol=float("nan")
         )
 
     nan_atoms = Atoms("Pt2", positions=nan_pos)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="non-finite"):
         analyze_cluster_symmetry(nan_atoms)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="non-finite"):
         molsymm_analysis_for_core(nan_atoms)
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="non-finite"):
         symmetrize_cluster_core(nan_atoms, point_group="Dinfh")
 
 
@@ -305,7 +311,7 @@ def test_point_group_projection_empty_core_force_failure_and_todict() -> None:
     pg_constraints = [c for c in td.constraints if isinstance(c, PointGroupProjection)]
     assert len(pg_constraints) == 1
     proj = pg_constraints[0]
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(NotImplementedError, match="does not support todict"):
         proj.todict()
 
     # Break geometry past tol so force projection fails -> forces must be zeroed.
@@ -353,8 +359,137 @@ def test_stamp_pairing_symmetry_and_operator_bookkeeping() -> None:
         rng=np.random.default_rng(3),
     )
     assert mut.last_attempt_count == 0
-    _ = mut.mutate_few_atom_kick(_pt4_td_atoms())
+    child = mut.mutate_few_atom_kick(_pt4_td_atoms())
     assert mut.last_attempt_count == 1
+    assert child is not None
+    assert analyze_cluster_symmetry(child, tol=1e-2).point_group == "Td"
+
+
+@pytest.mark.parametrize("pg", ["Cinfv", "Dinfh"])
+def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
+    pg: str,
+) -> None:
+    rng = np.random.default_rng(101)
+    tol = 1e-2
+
+    # 1. NaN / Inf positions: no LinAlgError, clean None / (None, 0).
+    valid_linear = Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, -1.35], [0.0, 0.0, 1.35]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_pos = np.array([[0.0, 0.0, 0.0], [bad_val, 0.0, 2.7]])
+        assert _principal_axis(bad_pos) is None
+        assert (
+            validated_linear_axis(
+                bad_pos, point_group=pg, tol=tol, atomic_numbers=[78, 78]
+            )
+            is None
+        )
+        bad_atoms = Atoms("Pt2", positions=bad_pos, cell=[20.0, 20.0, 20.0], pbc=False)
+        assert au_record(bad_atoms, point_group=pg, tol=tol) is None
+        assert blend_core_representatives(
+            bad_atoms, valid_linear, rng, point_group=pg, tol=tol, rmsd_max=0.5
+        ) == (None, 0)
+        assert blend_core_representatives(
+            valid_linear, bad_atoms, rng, point_group=pg, tol=tol, rmsd_max=0.5
+        ) == (None, 0)
+        assert (
+            displace_core_representatives_along_free_axes(
+                bad_atoms, rng, strength=0.2, tol=tol, point_group=pg
+            )
+            is None
+        )
+
+    # 2. 2D D4h square: must never pass as Cinfv/Dinfh or collapse onto 1D.
+    square_a = Atoms(
+        "Pt4",
+        positions=[
+            [1.35, 1.35, 0.0],
+            [1.35, -1.35, 0.0],
+            [-1.35, 1.35, 0.0],
+            [-1.35, -1.35, 0.0],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    square_b = square_a.copy()
+    square_b.set_positions(square_a.get_positions() * 1.15)
+    assert analyze_cluster_symmetry(square_a, tol=tol).point_group == "D4h"
+    assert au_record(square_a, point_group=pg, tol=tol) is None
+    assert blend_core_representatives(
+        square_a, square_b, rng, point_group=pg, tol=tol, rmsd_max=0.5
+    ) == (None, 0)
+    assert (
+        displace_core_representatives_along_free_axes(
+            square_a, rng, strength=0.2, tol=tol, point_group=pg
+        )
+        is None
+    )
+
+    # 3. Bent Cs triangles (homonuclear scalene & heteronuclear): never collapse onto 1D.
+    bent_pt3 = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.65, 0.0, 0.0], [0.75, 2.25, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    bent_hetero = Atoms(
+        "PtAuAg",
+        positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [0.85, 2.2, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    for bent in (bent_pt3, bent_hetero):
+        assert analyze_cluster_symmetry(bent, tol=tol).point_group == "Cs"
+        bent_scaled = bent.copy()
+        bent_scaled.set_positions(bent.get_positions() * 1.1)
+        assert au_record(bent, point_group=pg, tol=tol) is None
+        assert blend_core_representatives(
+            bent, bent_scaled, rng, point_group=pg, tol=tol, rmsd_max=0.5
+        ) == (None, 0)
+        assert (
+            displace_core_representatives_along_free_axes(
+                bent, rng, strength=0.2, tol=tol, point_group=pg
+            )
+            is None
+        )
+
+
+def test_dinfh_rejects_heteronuclear_linear_chain() -> None:
+    rng = np.random.default_rng(77)
+    co_a = Atoms(
+        "CO",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.13]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    co_b = Atoms(
+        "CO",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.28]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    assert au_record(co_a, point_group="Cinfv", tol=1e-2) is not None
+    assert au_record(co_a, point_group="Dinfh", tol=1e-2) is None
+    assert blend_core_representatives(
+        co_a, co_b, rng, point_group="Dinfh", tol=1e-2, rmsd_max=0.5
+    ) == (None, 0)
+    assert (
+        displace_core_representatives_along_free_axes(
+            co_a, rng, strength=0.2, tol=1e-2, point_group="Dinfh"
+        )
+        is None
+    )
+
+
+def test_mobile_region_clashes_uses_atomic_numbers() -> None:
+    clashing = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
+    separated = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+    assert _mobile_region_clashes(clashing, start=0, end=2) is True
+    assert _mobile_region_clashes(separated, start=0, end=2) is False
 
 
 def test_operators_module_has_no_eager_molsymm_imports() -> None:

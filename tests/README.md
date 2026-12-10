@@ -7,11 +7,11 @@
 | `slow` | Real optimizers, NEB, or heavy placement loops | Selected by slow job (`slow and not benchmark`) |
 | `integration` | Full workflow (GO campaigns, output trees) | Must also be `slow`; excluded from fast job (`not integration`), selected by slow job |
 | `benchmark` | Long MLIP regression (Cu₄ MACE E2E) | Excluded from CI |
-| `requires_cuda` | Needs GPU | Deselected on CPU runners (`not requires_cuda`); Kaggle / Modal GPU CI |
-| `requires_mace` | Needs MACE extra | Excluded from UMA/UPET CI jobs; Kaggle MACE suite |
-| `requires_upet` | Needs UPET extra | Excluded from MACE/UMA CI jobs; Kaggle UPET suite |
+| `requires_cuda` | Needs GPU | Deselected on CPU runners (`not requires_cuda`); Kaggle (weekly smoke) / Modal H100 (monthly full) GPU CI |
+| `requires_mace` | Needs MACE extra | Excluded from UMA/UPET CI jobs; Kaggle (weekly smoke) / Modal H100 (monthly full) MACE suite |
+| `requires_upet` | Needs UPET extra | Excluded from MACE/UMA CI jobs; Kaggle (weekly smoke) / Modal H100 (monthly full) UPET suite |
 | `requires_uma` | Needs UMA extra | Excluded from MACE/UPET CI jobs |
-| `gpu_smoke` | Short GPU smoke (relaxer + tiny GO) | Kaggle `mode=smoke` (default / weekly cron) |
+| `gpu_smoke` | Short GPU smoke (relaxer + tiny GO) | Kaggle `mode=smoke` (default / weekly cron); Modal H100 `mode=smoke` (manual) |
 | `requires_multicore` | Needs ≥2 CPUs | Skipped on single-core |
 | `reproducibility` | Asserts deterministic RNG/seed behavior | Runs within its suite's fast/slow split |
 | `requires_cache_isolation` | Needs clean global init caches | Runs within its suite's fast/slow split |
@@ -66,7 +66,7 @@ Parametrized public `run_go` / `run_go_ts` matrix plus tagging and H₂ negative
 - Supported surface deposits: `assert_supported_cluster_binding` (+ fragment lengths)
 - TS: candidate counts when required; `assert_ts_result_valid` / finite barriers on success; explicit zero-TS negative control
 
-**GPU MACE (all six `system_type`s):** [`tests/integration/test_gpu_examples_integration.py`](integration/test_gpu_examples_integration.py) — same assertion helpers, budgets from the shared low-effort presets that `examples/` also uses. Split into `test_run_go_ts_gpu_example_smoke_mace` / `_upet` so each Kaggle suite collects only its six cases.
+**GPU MACE / UPET (all six `system_type`s):** [`tests/integration/test_gpu_examples_integration.py`](integration/test_gpu_examples_integration.py) — same assertion helpers, budgets from the shared low-effort presets that `examples/` also uses. Split into `test_run_go_ts_gpu_example_smoke_mace` / `_upet` so each GPU CI suite (Modal H100 monthly full; Kaggle weekly smoke / manual full) collects only its six cases.
 
 **API wiring (mocked, fast):** [`tests/integration/test_run_api.py`](integration/test_run_api.py) — validation, coherence errors, 6-type optimizer wiring matrix.
 

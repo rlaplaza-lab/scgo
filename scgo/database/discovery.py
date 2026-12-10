@@ -20,29 +20,14 @@ from ase.data import chemical_symbols
 from scgo.database.connection import get_connection
 from scgo.database.registry import get_registry
 from scgo.database.streaming import relaxed_rows_where_clause
-from scgo.exceptions import SCGOValidationError
 from scgo.metadata.db_stamp import is_scgo_db
 from scgo.metadata.run_dir import load_run_dir_record, resolve_run_id_from_db_path
 from scgo.utils.helpers import get_cluster_formula, get_composition_counts
 from scgo.utils.logging import get_logger
 from scgo.utils.messages import COULD_NOT_RESOLVE_RUN_ID_FOR_DATABASE
+from scgo.utils.validation import validate_safe_path_segment
 
 logger = get_logger(__name__)
-
-
-def _validate_path_segment(value: str, name: str) -> None:
-    """Validate that *value* is a non-empty single path segment without traversal."""
-    if (
-        not isinstance(value, str)
-        or not value
-        or "/" in value
-        or "\\" in value
-        or value in (".", "..")
-        or ".." in value
-    ):
-        raise SCGOValidationError(
-            f"Invalid {name}: {value!r} must not contain path separators or '..'"
-        )
 
 
 def _filter_scgo_databases(db_files: list[Path]) -> list[Path]:
@@ -189,15 +174,16 @@ def discover_db_files(
     for *db_filename*. Callers select filters via the keyword flags.
     """
     if run_id is not None:
-        _validate_path_segment(run_id, "run_id")
+        validate_safe_path_segment(run_id, "run_id")
 
     filename = db_filename if db_filename is not None else "*.db"
     if db_filename is not None:
-        _validate_path_segment(db_filename, "db_filename")
+        validate_safe_path_segment(db_filename, "db_filename")
 
     root = Path(base_dir)
     root_resolved = root.resolve()
     by_resolved: dict[str, Path] = {}
+    seen_glob: set[str] = set()
 
     if merge_registry and pattern is None and filename == "*.db":
         registry = get_registry(root)
@@ -206,6 +192,11 @@ def discover_db_files(
             run_id=run_id,
         )
         logger.debug("Registry found %d databases", len(registry_files))
+        for reg_path in registry_files:
+            try:
+                seen_glob.add(str(reg_path.resolve()))
+            except OSError:
+                continue
         if path_filter is not None:
             registry_files = [p for p in registry_files if path_filter(p)]
         filtered = (
@@ -216,6 +207,8 @@ def discover_db_files(
                 "Dropped %d non-SCGO paths from registry results",
                 len(registry_files) - len(filtered),
             )
+        if composition is not None and composition_filter is not None:
+            filtered = composition_filter(filtered, composition)
         for path in filtered:
             by_resolved[str(path.resolve())] = Path(path)
 
@@ -235,7 +228,6 @@ def discover_db_files(
 
     enforce_containment = not is_absolute_pattern
     glob_files: list[Path] = []
-    seen_glob: set[str] = set()
     for raw_match in glob.glob(full_pattern, recursive=True):
         path = Path(raw_match)
         if not path.is_file():
@@ -320,9 +312,6 @@ class DatabaseDiscovery:
             merge_registry=True,
             require_scgo=True,
             nested_under_run=True,
-            composition_filter=lambda files, comp: _filter_by_composition(
-                self.base_dir, files, comp
-            ),
         )
 
 

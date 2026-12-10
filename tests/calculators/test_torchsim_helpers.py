@@ -76,16 +76,27 @@ def test_infer_upet_model_name_from_calculator():
 
 
 def test_try_extract_torchsim_model_from_mace_calculator():
+    from types import SimpleNamespace
     from unittest.mock import MagicMock
 
     from scgo.calculators.mace_helpers import (
+        MACE,
         try_extract_torchsim_model_from_mace_calculator,
     )
 
+    assert not hasattr(MACE, "_mace_calc")
+
     model = object()
-    calc = MagicMock()
-    calc._mace_calc = MagicMock(models=[model])
+    calc = MagicMock(spec=["_inner"])
+    calc._inner = MagicMock(models=[model])
     assert try_extract_torchsim_model_from_mace_calculator(calc) is model
+
+    # Raw ASE MACECalculator (no _inner attribute) shares its live model directly.
+    raw_mace_calc = SimpleNamespace(models=[model])
+    assert try_extract_torchsim_model_from_mace_calculator(raw_mace_calc) is model
+    raw_single_attr = SimpleNamespace(model=model)
+    assert try_extract_torchsim_model_from_mace_calculator(raw_single_attr) is model
+    assert try_extract_torchsim_model_from_mace_calculator(SimpleNamespace()) is None
 
 
 def test_try_extract_torchsim_model_from_uma_calculator():
@@ -446,6 +457,38 @@ def test_torchsim_optimizer_set_correctly():
     assert isinstance(relaxer.optimizer, enum.Enum)
 
 
+def _make_bare_relaxer(device="cpu", **overrides):
+    """Construct an uninitialized TorchSimBatchRelaxer shell for unit tests."""
+    import torch
+
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
+    defaults = {
+        "device": torch.device(device),
+        "dtype": torch.float64,
+        "model": object(),
+        "optimizer": object(),
+        "model_kind": "mace",
+        "max_steps": 100,
+        "max_memory_scaler": None,
+        "max_atoms_to_try": None,
+        "expected_max_atoms": None,
+        "memory_scales_with": "n_atoms_x_density",
+        "max_memory_padding": 1.05,
+        "autobatcher": False,
+        "target_point_group": None,
+        "symmetry_tol": 1e-3,
+        "_runner_kwargs": {},
+        "last_batch_relax_steps": [],
+        "_announced_autobatcher_kinds": set(),
+    }
+    defaults.update(overrides)
+    for key, val in defaults.items():
+        setattr(relaxer, key, val)
+    return relaxer
+
+
 def test_single_point_uses_native_binning_batcher_on_gpu(monkeypatch):
     """NEB single-point (``steps=0``) must bin ``ts.static`` via the native BinningAutoBatcher.
 
@@ -455,17 +498,7 @@ def test_single_point_uses_native_binning_batcher_on_gpu(monkeypatch):
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.last_batch_relax_steps = []
-    relaxer.device = torch.device("cuda")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.model_kind = "mace"
-    relaxer.max_memory_padding = 1.05
-    relaxer.memory_scales_with = "n_atoms_x_density"
-    relaxer._runner_kwargs = {}
+    relaxer = _make_bare_relaxer(device="cuda")
 
     class _FakeBinning:
         pass
@@ -507,17 +540,7 @@ def test_single_point_unbatched_on_cpu(monkeypatch):
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.last_batch_relax_steps = []
-    relaxer.device = torch.device("cpu")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.model_kind = "mace"
-    relaxer.max_memory_padding = 1.05
-    relaxer.memory_scales_with = "n_atoms_x_density"
-    relaxer._runner_kwargs = {}
+    relaxer = _make_bare_relaxer(device="cpu")
 
     class _FakeTS:
         def static(self, **kwargs):
@@ -607,6 +630,67 @@ def test_build_torchsim_relaxer_uma_like_sets_fairchem_kind():
     assert calc._inner is original_inner
 
 
+def test_build_torchsim_relaxer_uma_suppresses_warning_only_for_nitro_skip(caplog):
+    """Nitro/merge_mole intentional skip emits no WARNING; genuine failure warns."""
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from scgo.calculators.torchsim_helpers import build_torchsim_relaxer
+
+    for settings in ("default", SimpleNamespace(merge_mole=True)):
+        calc = SimpleNamespace(
+            model_name="uma-s-1p2",
+            task_name="oc25",
+            device="cpu",
+            inference_settings=settings,
+        )
+        caplog.clear()
+        with (
+            patch(
+                "scgo.utils.torchsim_policy.is_uma_like_calculator",
+                return_value=True,
+            ),
+            patch(
+                "scgo.calculators.uma_helpers.try_extract_torchsim_model_from_uma_calculator",
+                return_value=None,
+            ),
+            patch(
+                "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
+                side_effect=lambda **kw: MagicMock(**kw),
+            ),
+            caplog.at_level(
+                logging.WARNING, logger="scgo.calculators.torchsim_helpers"
+            ),
+        ):
+            build_torchsim_relaxer(calc, fmax=0.05, max_steps=10, expected_max_atoms=32)
+        assert "Could not extract live FairChem predictor" not in caplog.text
+
+    broken_batch_calc = SimpleNamespace(
+        model_name="uma-s-1p2",
+        task_name="oc25",
+        device="cpu",
+        inference_settings="batch",
+    )
+    caplog.clear()
+    with (
+        patch("scgo.utils.torchsim_policy.is_uma_like_calculator", return_value=True),
+        patch(
+            "scgo.calculators.uma_helpers.try_extract_torchsim_model_from_uma_calculator",
+            return_value=None,
+        ),
+        patch(
+            "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
+            side_effect=lambda **kw: MagicMock(**kw),
+        ),
+        caplog.at_level(logging.WARNING, logger="scgo.calculators.torchsim_helpers"),
+    ):
+        build_torchsim_relaxer(
+            broken_batch_calc, fmax=0.05, max_steps=10, expected_max_atoms=32
+        )
+    assert "Could not extract live FairChem predictor" in caplog.text
+
+
 def test_build_torchsim_relaxer_mace_preserves_dispersion_and_device():
     """Raw MACECalculator keeps r2scan-D3 on matpes; explicit dispersion_xc=None honored."""
     from types import SimpleNamespace
@@ -678,7 +762,7 @@ def test_filter_torchsim_params_drops_unknown_keys_with_warning():
     """Stale ``torchsim_params`` keys (probe/geometry) are dropped with a DeprecationWarning."""
     from scgo.calculators.torchsim_helpers import _filter_torchsim_params
 
-    with pytest.warns(DeprecationWarning):
+    with pytest.warns(DeprecationWarning, match="Ignoring unknown torchsim_params key"):
         filtered = _filter_torchsim_params(
             {
                 "force_tol": 0.1,  # known field, kept
@@ -854,8 +938,6 @@ def test_relax_batch_preserves_tags_constraints_and_info(monkeypatch):
     from ase import Atoms
     from ase.constraints import FixAtoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
     def _make_input(shift: float) -> Atoms:
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74 + shift]])
         atoms.set_tags([0, 1])
@@ -866,18 +948,7 @@ def test_relax_batch_preserves_tags_constraints_and_info(monkeypatch):
 
     inputs = [_make_input(0.0), _make_input(0.1)]
 
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.max_memory_scaler = None
-    relaxer.max_steps = 1
-    relaxer.expected_max_atoms = None
-    relaxer._runner_kwargs = {}
-    relaxer.device = torch.device("cpu")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.optimizer = object()
-    relaxer.model_kind = "mace"
-    relaxer.autobatcher = False
-    relaxer.last_batch_relax_steps = []
+    relaxer = _make_bare_relaxer(device="cpu", max_steps=1)
 
     class _FakeState:
         energy = torch.tensor([-1.0, -2.0])
@@ -929,20 +1000,11 @@ def test_relax_batch_steps_zero_routes_to_static(monkeypatch):
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.max_memory_scaler = None
-    relaxer._runner_kwargs = {"max_steps": 100}
-    relaxer.max_steps = 100
-    relaxer._static_batcher = None
-    relaxer.device = torch.device("cpu")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.optimizer = object()
-    relaxer.model_kind = "mace"
-    relaxer.autobatcher = False
-    relaxer.last_batch_relax_steps = []
+    relaxer = _make_bare_relaxer(
+        device="cpu",
+        _runner_kwargs={"max_steps": 100},
+        _static_batcher=None,
+    )
 
     class _FakeTS:
         def static(self, **kwargs):
@@ -989,18 +1051,11 @@ def test_single_point_unbatched_when_autobatcher_false_on_gpu(monkeypatch):
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.last_batch_relax_steps = []
-    relaxer.device = torch.device("cuda")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.model_kind = "mace"
-    relaxer.max_memory_padding = 1.05
-    relaxer.memory_scales_with = "n_atoms_x_density"
-    relaxer._runner_kwargs = {"autobatcher": False}  # no native batcher built
     # Note: ``_static_batcher`` is intentionally absent (autobatcher=False).
+    relaxer = _make_bare_relaxer(
+        device="cuda",
+        _runner_kwargs={"autobatcher": False},
+    )
 
     class _FakeTS:
         def static(self, **kwargs):
@@ -1099,21 +1154,10 @@ def test_relax_batch_retries_on_max_metric_sticky_scaler(monkeypatch):
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.max_memory_scaler = None
-    relaxer._runner_kwargs = {"max_steps": 100}
-    relaxer.max_steps = 100
-    relaxer.device = torch.device("cpu")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.optimizer = object()
-    relaxer.model_kind = "mace"
-    relaxer.autobatcher = False
-    relaxer.last_batch_relax_steps = []
-    relaxer.memory_scales_with = "n_atoms_x_density"
-    relaxer.max_memory_padding = 1.05
+    relaxer = _make_bare_relaxer(
+        device="cpu",
+        _runner_kwargs={"max_steps": 100},
+    )
 
     calls = {"count": 0}
 
@@ -1180,17 +1224,7 @@ def test_single_point_retries_on_max_metric_sticky_scaler(monkeypatch):
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.max_memory_scaler = None
-    relaxer._runner_kwargs = {}
-    relaxer.max_steps = 100
-    relaxer.device = torch.device("cpu")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.model_kind = "mace"
-    relaxer.last_batch_relax_steps = []
+    relaxer = _make_bare_relaxer(device="cpu")
 
     calls = {"count": 0}
 
@@ -1275,7 +1309,7 @@ def _make_lj_relaxer(max_steps=10, force_tol=0.05):
 
 
 def test_torchsim_fixbondlengths_preserved_during_relaxation():
-    """P3: FixBondLengths bond length is held within 1e-3 A through relaxation."""
+    """P3: FixBondLengths bond length is held within 1e-5 A through FP32 relaxation."""
     from ase import Atoms
     from ase.constraints import FixBondLengths
 
@@ -1292,7 +1326,7 @@ def test_torchsim_fixbondlengths_preserved_during_relaxation():
     _energy, relaxed = results[0]
 
     final_length = relaxed.get_distance(0, 1)
-    assert abs(final_length - init_length) <= 1e-3
+    assert abs(final_length - init_length) <= 1e-5
 
 
 def test_torchsim_fixbondlengths_survives_upet_zeroed_slab_cell():
@@ -1337,7 +1371,7 @@ def test_torchsim_fixbondlengths_survives_upet_zeroed_slab_cell():
     results = relaxer.relax_batch([atoms])
     assert len(results) == 1
     _energy, relaxed = results[0]
-    assert abs(relaxed.get_distance(0, 1, mic=True) - init_length) <= 1e-3
+    assert abs(relaxed.get_distance(0, 1, mic=True) - init_length) <= 1e-5
     # Storage cell/PBC restored after metatomic prep.
     assert list(relaxed.pbc) == [True, True, False]
     assert relaxed.cell[2, 2] == pytest.approx(20.0)
@@ -1363,7 +1397,7 @@ def test_torchsim_fixbondlengths_preserved_in_batch():
     assert len(results) == 2
 
     _e0, r0 = results[0]
-    assert abs(r0.get_distance(0, 1) - 1.3) <= 1e-3
+    assert abs(r0.get_distance(0, 1) - 1.3) <= 1e-5
 
     _e1, r1 = results[1]
     # Fixed atom must not move; the free atom is pulled to the LJ equilibrium.
@@ -1372,28 +1406,6 @@ def test_torchsim_fixbondlengths_preserved_in_batch():
     ).item()
     assert moved <= 1e-6
     assert r1.get_distance(0, 1) > 1.5
-
-
-def test_torchsim_fixatoms_atom_does_not_move_during_relaxation():
-    """P3: FixAtoms-fixed atoms are stationary after relaxation."""
-    import torch
-    from ase import Atoms
-    from ase.constraints import FixAtoms
-
-    relaxer = _make_lj_relaxer(max_steps=10)
-
-    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 4.0]], cell=[20, 20, 20])
-    fixed_before = atoms.positions[0].copy()
-    atoms.set_constraint(FixAtoms(indices=[0]))
-
-    _energy, relaxed = relaxer.relax_batch([atoms])[0]
-
-    moved = torch.linalg.norm(
-        torch.as_tensor(relaxed.positions[0]) - torch.as_tensor(fixed_before)
-    ).item()
-    assert moved <= 1e-6
-    # The free atom should have relaxed toward the LJ minimum (~3.8 A).
-    assert relaxed.get_distance(0, 1) > 1.5
 
 
 def test_torchsim_exposes_detach_state_graph():
@@ -1422,7 +1434,7 @@ def test_torchsim_fixatoms_and_fixbondlengths_together_keeps_frozen_atom_fixed()
 
     _energy, relaxed = relaxer.relax_batch([atoms])[0]
     assert np.allclose(relaxed.positions[0], [0.0, 0.0, 0.0], atol=1e-10)
-    assert relaxed.get_distance(0, 1) == pytest.approx(init_length, abs=1e-3)
+    assert relaxed.get_distance(0, 1) == pytest.approx(init_length, abs=1e-5)
 
 
 def test_relax_batch_fixatoms_with_graph_carrying_forces():
@@ -1450,34 +1462,40 @@ def test_relax_batch_fixatoms_with_graph_carrying_forces():
 
         def forward(self, state, **_kwargs):
             pos = state.positions.detach().to(dtype=self._dtype).requires_grad_(True)
-            per_atom = pos.pow(2).sum(dim=-1)
+            # Minimum at (1.5, 1.5, 1.5) so atom 0 at (0, 0, 0) feels a strong force.
+            per_atom = (pos - 1.5).pow(2).sum(dim=-1)
             energy = torch.zeros(state.n_systems, device=pos.device, dtype=pos.dtype)
             energy = energy.index_add(0, state.system_idx, per_atom)
             (forces,) = torch.autograd.grad(energy.sum(), pos, create_graph=True)
             return {"energy": energy, "forces": -forces}
 
-    def _h2(xshift: float) -> Atoms:
+    import numpy as np
+
+    def _h2(z_extra: float) -> Atoms:
         atoms = Atoms(
             "H2",
-            positions=[[xshift, 0.0, 0.0], [xshift, 0.0, 0.74]],
+            positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74 + z_extra]],
+            cell=[10.0, 10.0, 10.0],
         )
-        atoms.center(vacuum=4.0)
         atoms.set_constraint(FixAtoms(indices=[0]))
         return atoms
 
+    inputs = [_h2(0.0), _h2(0.3)]
     relaxer = TorchSimBatchRelaxer(
         model=GraphForcesModel(device="cpu", dtype=torch.float64),
         device="cpu",
         dtype=torch.float64,
-        force_tol=1.0,
-        max_steps=2,
+        force_tol=0.01,
+        max_steps=3,
         autobatcher=False,
     )
-    results = relaxer.relax_batch([_h2(0.0), _h2(1.0)], steps=2)
+    results = relaxer.relax_batch(inputs, steps=3)
     assert len(results) == 2
-    for energy, atoms in results:
+    for src, (energy, atoms) in zip(inputs, results, strict=True):
         assert isinstance(energy, float)
         assert len(atoms) == 2
+        assert np.allclose(atoms.positions[0], [0.0, 0.0, 0.0], atol=1e-12)
+        assert float(np.linalg.norm(atoms.positions[1] - src.positions[1])) > 1e-3
 
 
 def test_autobatcher_memory_estimation_prints_suppressed_with_summary(
@@ -1487,23 +1505,16 @@ def test_autobatcher_memory_estimation_prints_suppressed_with_summary(
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
     from scgo.utils.logging import configure_logging
 
     configure_logging(1)
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.max_memory_scaler = None
-    relaxer.max_atoms_to_try = 256
-    relaxer.expected_max_atoms = 256
-    relaxer._runner_kwargs = {"max_steps": 10}
-    relaxer.max_steps = 10
-    relaxer.device = torch.device("cuda")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.optimizer = object()
-    relaxer.model_kind = "mace"
-    relaxer.last_batch_relax_steps = []
-    relaxer._announced_autobatcher_kinds = set()
+    relaxer = _make_bare_relaxer(
+        device="cuda",
+        max_atoms_to_try=256,
+        expected_max_atoms=256,
+        max_steps=10,
+        _runner_kwargs={"max_steps": 10},
+    )
 
     class _Batcher:
         max_memory_scaler = None
@@ -1657,22 +1668,14 @@ def test_optimize_warp_oom_retries_after_one_release(monkeypatch):
     import torch
     from ase import Atoms
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
     from scgo.utils.cuda import is_cuda_oom_error as real_is_oom
 
-    relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer.max_memory_scaler = 10.0
-    relaxer._runner_kwargs = {"max_steps": 10}
-    relaxer.max_steps = 10
-    relaxer.device = torch.device("cpu")
-    relaxer.dtype = torch.float64
-    relaxer.model = object()
-    relaxer.optimizer = object()
-    relaxer.model_kind = "mace"
-    relaxer.last_batch_relax_steps = []
-    relaxer.max_atoms_to_try = None
-    relaxer.expected_max_atoms = None
-    relaxer._announced_autobatcher_kinds = set()
+    relaxer = _make_bare_relaxer(
+        device="cpu",
+        max_memory_scaler=10.0,
+        max_steps=10,
+        _runner_kwargs={"max_steps": 10},
+    )
 
     class _Batcher:
         def __init__(self) -> None:

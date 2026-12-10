@@ -63,7 +63,7 @@ def test_r2scan_fine_tune_warns_about_missing_d3(caplog):
 
     from scgo.calculators.uma_helpers import validate_uma_task
 
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.WARNING, logger="scgo.calculators.uma_helpers"):
         validate_uma_task("uma-s-1p2p1-ft-r2scan", "omat")
     assert "does not attach DFT-D3" in caplog.text
 
@@ -149,6 +149,29 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
     )
     with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
         assert uh.try_extract_torchsim_model_from_uma_calculator(calc_default) is None
+
+    calc_merged_mole = SimpleNamespace(
+        _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
+        task_name="oc25",
+        device="cpu",
+        inference_settings=SimpleNamespace(merge_mole=True),
+    )
+    with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
+        assert (
+            uh.try_extract_torchsim_model_from_uma_calculator(calc_merged_mole) is None
+        )
+
+    calc_unmerged_obj = SimpleNamespace(
+        _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
+        task_name="oc25",
+        device="cpu",
+        inference_settings=SimpleNamespace(merge_mole=False),
+    )
+    with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
+        assert isinstance(
+            uh.try_extract_torchsim_model_from_uma_calculator(calc_unmerged_obj),
+            FakeFairChemModel,
+        )
 
 
 @pytest.mark.requires_uma

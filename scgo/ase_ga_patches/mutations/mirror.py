@@ -11,10 +11,8 @@ from scgo.ase_ga_patches.mutations._common import (
     _IDENTITY_ATOL,
     _accept_connected_candidate,
     _accept_connected_kwargs,
-    _append_unique_unit_vector,
     _geometry_candidate_directions,
     _mutation_steric_score,
-    _random_unit_vector,
     _reanchor_positions_to_slab,
     split_slab_and_mobile,
 )
@@ -78,26 +76,13 @@ class MirrorMutation(MutationOperator):
 
     def _candidate_planes(self, positions, center_of_mass, slab):
         max_candidates = max(1, min(int(self.max_tries), 12))
-        candidates = _geometry_candidate_directions(
+        return _geometry_candidate_directions(
             positions,
             center_of_mass,
             slab,
             self.rng,
-            min(6, max_candidates),
+            max_candidates,
         )
-        outward = None
-        if len(slab) > 0:
-            outward = center_of_mass - np.mean(slab.get_positions(), axis=0)
-
-        attempts = 0
-        while len(candidates) < max_candidates and attempts < 100:
-            axis = _random_unit_vector(self.rng)
-            if outward is not None and np.dot(axis, outward) < 0.0:
-                axis = -axis
-            _append_unique_unit_vector(candidates, axis)
-            attempts += 1
-
-        return candidates[:max_candidates]
 
     def _build_mirror_positions(
         self, pos, center_of_mass, plane, reflect, plane_origin=None

@@ -82,10 +82,7 @@ class InPlaneSlideMutation(MutationOperator):
         self.last_attempt_count = 0
 
     def _candidate_shift_vectors(self, slab, positions, in_plane):
-        if (
-            self.max_displacement <= 1e-12
-            or self.max_displacement < self.min_displacement
-        ):
+        if self.max_displacement <= 1e-12:
             return []
 
         max_candidates = max(1, min(int(self.max_inner_attempts), 12))
@@ -143,9 +140,7 @@ class InPlaneSlideMutation(MutationOperator):
         )
         magnitudes: list[float] = []
         for value in raw_magnitudes:
-            if value < self.min_displacement - 1e-9:
-                continue
-            if value > self.max_displacement + 1e-9:
+            if value <= 1e-12 or value < self.min_displacement - 1e-9:
                 continue
             if any(abs(value - existing) <= 1e-8 for existing in magnitudes):
                 continue
@@ -153,8 +148,6 @@ class InPlaneSlideMutation(MutationOperator):
         candidate_shifts: list[np.ndarray] = []
         for magnitude in magnitudes:
             for direction in ordered_directions:
-                if magnitude <= 1e-12:
-                    continue
                 shift_2d = magnitude * direction
                 shift = np.zeros(3, dtype=float)
                 shift[in_plane[0]] = shift_2d[0]

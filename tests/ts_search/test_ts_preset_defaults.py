@@ -21,8 +21,6 @@ from tests.ts_search.neb_fixtures import _prepared_search_config
 def _stub_ts_pipeline(
     monkeypatch: pytest.MonkeyPatch,
     minima_by_formula: dict[str, list[tuple[float, Atoms]]],
-    *,
-    system_type: str,
 ) -> dict[str, Any]:
     """Stub minima loading/pairing; capture the NebRunConfig reaching NEB."""
     captured: dict[str, Any] = {}
@@ -73,7 +71,6 @@ def test_gas_adsorbate_direct_call_resolves_adsorbate_presets(monkeypatch, tmp_p
     captured = _stub_ts_pipeline(
         monkeypatch,
         {formula: [(0.0, atoms), (0.3, atoms.copy())]},
-        system_type="gas_cluster_adsorbate",
     )
 
     ts_run_mod.run_transition_state_search(
@@ -115,7 +112,6 @@ def test_surface_adsorbate_direct_call_keeps_registry_safe_rotation(
     captured = _stub_ts_pipeline(
         monkeypatch,
         {formula: [(0.0, combined), (0.3, combined.copy())]},
-        system_type="surface_adsorbate",
     )
     ads_def = AdsorbateDefinition(
         core_symbols=[],

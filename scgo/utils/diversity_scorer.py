@@ -36,8 +36,6 @@ class DiversityScorer:
     Attributes:
         comparator: Comparator used for descriptor extraction.
         reference_structures: List of reference Atoms objects.
-        _ref_descriptors: Lazily materialized descriptor matrix
-            ``(N_refs, descriptor_length)``, or ``None`` when empty/ragged.
     """
 
     def __init__(
@@ -110,22 +108,6 @@ class DiversityScorer:
             False,
         )
 
-    def _compute_descriptors(
-        self,
-        structures: list[Atoms],
-    ) -> np.ndarray | None:
-        """Convert structures to descriptor matrix.
-
-        Args:
-            structures: List of Atoms objects to convert.
-
-        Returns:
-            (N_refs, descriptor_length) array, or None if the input is empty or
-            the descriptors have mismatched layouts/lengths.
-        """
-        matrix, _, _ = self._compute_descriptors_with_layout(structures)
-        return matrix
-
     def _atoms_to_descriptor_with_layout(
         self, atoms: Atoms
     ) -> tuple[np.ndarray, DescriptorLayout]:
@@ -153,22 +135,6 @@ class DiversityScorer:
 
         descriptor = np.concatenate(parts) if parts else np.array([], dtype=float)
         return descriptor, layout
-
-    def _atoms_to_descriptor(self, atoms: Atoms) -> np.ndarray:
-        """Convert Atoms to flat descriptor vector.
-
-        Legacy mode flattens sorted interatomic distances ordered by atomic
-        number. Block-aware mode concatenates the comparator's distance units
-        in canonical order (intra-block before cross-block).
-
-        Args:
-            atoms: Atoms object to convert.
-
-        Returns:
-            1D numpy array of sorted interatomic distances.
-        """
-        descriptor, _ = self._atoms_to_descriptor_with_layout(atoms)
-        return descriptor
 
     def _slice_weight_vector(
         self, layout: DescriptorLayout, descriptor_length: int

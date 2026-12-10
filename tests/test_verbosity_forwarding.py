@@ -23,20 +23,10 @@ from scgo.runner_api import run_go, run_go_campaign
 from scgo.ts_search.parallel_neb import run_parallel_neb_search
 from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.logging import log_info_v
+from tests.helpers import capture_logger_records
 from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
 CORE_LOGGER_NAME = "scgo.minima_search.core"
-
-
-class _RecordingHandler(logging.Handler):
-    """Collect every record that reaches it, regardless of level."""
-
-    def __init__(self) -> None:
-        super().__init__(level=logging.NOTSET)
-        self.records: list[logging.LogRecord] = []
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
 
 
 @pytest.fixture
@@ -90,7 +80,7 @@ def test_run_go_verbosity_gates_run_trials_info_logs(
     monkeypatch, tmp_path, verbosity, expect_info
 ):
     """``verbosity=0`` must silence INFO logging emitted from ``run_trials``."""
-    handler = _RecordingHandler()
+    captured_records: list[logging.LogRecord] = []
     core_logger = logging.getLogger(CORE_LOGGER_NAME)
 
     def _fake_run_trials(**kwargs):
@@ -100,15 +90,15 @@ def test_run_go_verbosity_gates_run_trials_info_logs(
         root = logging.getLogger()
         previous_level = root.level
         root.setLevel(logging.INFO)
-        core_logger.addHandler(handler)
         try:
-            log_info_v(
-                core_logger,
-                "run_trials info message",
-                verbosity=kwargs.get("verbosity", 1),
-            )
+            with capture_logger_records(CORE_LOGGER_NAME) as records:
+                log_info_v(
+                    core_logger,
+                    "run_trials info message",
+                    verbosity=kwargs.get("verbosity", 1),
+                )
+                captured_records.extend(records)
         finally:
-            core_logger.removeHandler(handler)
             root.setLevel(previous_level)
         return []
 
@@ -125,7 +115,7 @@ def test_run_go_verbosity_gates_run_trials_info_logs(
 
     info_messages = [
         record.getMessage()
-        for record in handler.records
+        for record in captured_records
         if record.levelno >= logging.INFO
     ]
     assert bool(info_messages) is expect_info

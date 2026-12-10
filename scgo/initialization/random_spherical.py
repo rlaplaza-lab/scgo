@@ -42,7 +42,6 @@ from .geometry_helpers import (
     _generate_batch_positions_on_convex_hull,
     _set_cubic_cell_and_center,
     _verify_exact_composition,
-    analyze_disconnection,
     compute_bond_distance_params,
     format_composition_counts_short,
     format_placement_error_message,
@@ -1096,8 +1095,8 @@ def _add_atoms_single_mode(
             and not cf.is_global()
             and not is_cluster_connected(new_atoms, connectivity_factor, use_mic=False)
         ):
-            suggested_factor, analysis_msg = analyze_disconnection(
-                new_atoms, connectivity_factor, use_mic=False
+            diagnostics = get_structure_diagnostics(
+                new_atoms, min_distance_factor, connectivity_factor, use_mic=False
             )
             remaining_atoms = atoms_to_add[atom_idx + 1 :]
             remaining_counts = (
@@ -1105,15 +1104,13 @@ def _add_atoms_single_mode(
                 if remaining_atoms
                 else Counter()
             )
-            diagnostics = get_structure_diagnostics(
-                new_atoms, min_distance_factor, connectivity_factor, use_mic=False
-            )
 
             additional_info = (
                 f"disconnected after placing {atom_symbol} "
                 f"({len(new_atoms)}/{len(base_atoms) + len(atoms_to_add)} placed); "
                 f"remaining: {format_composition_counts_short(remaining_counts)}; "
-                f"{analysis_msg}; suggested connectivity_factor→{suggested_factor:.2f}"
+                f"{diagnostics.disconnection_message}; "
+                f"suggested connectivity_factor→{diagnostics.suggested_connectivity_factor:.2f}"
             )
 
             error_msg = format_placement_error_message(
@@ -1335,17 +1332,15 @@ def _add_atoms_batch_mode(
             and not cf.is_global()
             and not is_cluster_connected(new_atoms, connectivity_factor, use_mic=False)
         ):
-            suggested_factor, analysis_msg = analyze_disconnection(
-                new_atoms, connectivity_factor, use_mic=False
-            )
-            remaining_counts = get_composition_counts(atoms_to_add)
             diagnostics = get_structure_diagnostics(
                 new_atoms, min_distance_factor, connectivity_factor, use_mic=False
             )
+            remaining_counts = get_composition_counts(atoms_to_add)
 
             additional_info = (
                 f"remaining: {format_composition_counts_short(remaining_counts)}; "
-                f"{analysis_msg}; suggested connectivity_factor→{suggested_factor:.2f}"
+                f"{diagnostics.disconnection_message}; "
+                f"suggested connectivity_factor→{diagnostics.suggested_connectivity_factor:.2f}"
             )
 
             error_msg = format_placement_error_message(
@@ -1365,7 +1360,6 @@ def _add_atoms_batch_mode(
             return None
 
         # Reset batch attempt counter on successful placement
-        if valid_placements:
-            batch_attempt = 0
+        batch_attempt = 0
 
     return new_atoms

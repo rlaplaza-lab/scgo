@@ -19,6 +19,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.surface import make_surface_config
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
+from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import (
     AdsorbateDefinition,
     StructureValidationPolicy,
@@ -178,7 +179,7 @@ def test_gateway_honors_cluster_adsorbate_config() -> None:
         "Pt2", positions=[[0, 0, 0], [4.0, 0, 0]], cell=[20, 20, 20], pbc=False
     )
     # Default factor (1.2) -> threshold 3.26 < 4.0 -> disconnected -> reject.
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="not connected"):
         validate_structure_for_system_type(atoms, system_type="gas_cluster")
     # High factor via ClusterAdsorbateConfig -> connected -> accept.
     cfg = ClusterAdsorbateConfig(structure_connectivity_factor=3.0)
@@ -198,7 +199,7 @@ def test_gas_adsorbate_requires_whole_region_connectivity() -> None:
     )
     fragment = Atoms("O", positions=[[15.0, 0, 0]], cell=[20, 20, 20], pbc=False)
     combined = core + fragment
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="not connected"):
         validate_structure_for_system_type(
             combined, system_type="gas_cluster_adsorbate"
         )
@@ -212,7 +213,7 @@ def test_gas_adsorbate_rejects_clashing_minimum() -> None:
         cell=[20.0, 20.0, 20.0],
         pbc=False,
     )
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="Atomic clashes detected"):
         validate_structure_for_system_type(clashing, system_type="gas_cluster")
 
 
@@ -279,21 +280,15 @@ def test_surface_validation_mic_true() -> None:
     # inside the 1.2 Pt–Pt cutoff (3.26 A) and outside the 0.7 steric floor.
     combined = _combined(0.5, 7.6)
     # use_mic=False -> genuinely disconnected -> rejected.
-    ok, _ = validate_supported_cluster_deposit_wrapped(combined, n_slab, use_mic=False)
+    ok, _ = validate_supported_cluster_deposit(
+        combined, n_slab, surface_normal_axis=2, use_mic=False
+    )
     assert not ok
     # use_mic=True -> bonded through the periodic image and slab-bound -> accepted.
-    ok, _ = validate_supported_cluster_deposit_wrapped(combined, n_slab, use_mic=True)
-    assert ok
-
-
-def validate_supported_cluster_deposit_wrapped(
-    combined: Atoms, n_slab: int, *, use_mic: bool
-) -> tuple[bool, str]:
-    from scgo.surface.validation import validate_supported_cluster_deposit
-
-    return validate_supported_cluster_deposit(
-        combined, n_slab, surface_normal_axis=2, use_mic=use_mic
+    ok, _ = validate_supported_cluster_deposit(
+        combined, n_slab, surface_normal_axis=2, use_mic=True
     )
+    assert ok
 
 
 # --- Task 9: TS gate matches the GO gate -------------------------------------

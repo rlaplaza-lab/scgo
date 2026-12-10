@@ -52,16 +52,15 @@ class DatabaseRegistry:
         """
         # Build database entry
         db_path_resolved = db_path.resolve()
-        base_dir_resolved = self.base_dir.resolve()
 
         try:
-            db_key = str(db_path_resolved.relative_to(base_dir_resolved))
+            db_key = str(db_path_resolved.relative_to(self.base_dir))
         except ValueError as e:
             logger.warning(
                 "Cannot register database: path mismatch between db_path=%s and "
                 "base_dir=%s: %s",
                 db_path_resolved,
-                base_dir_resolved,
+                self.base_dir,
                 e,
             )
             return

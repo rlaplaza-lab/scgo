@@ -60,7 +60,7 @@ from scgo.initialization.initialization_config import (
     MIN_DISTANCE_FACTOR_DEFAULT,
 )
 from scgo.initialization.initializers import (
-    _boltzmann_sample,
+    _boltzmann_sample_index,
     _find_smaller_candidates,
     _try_exact_match,
 )
@@ -262,8 +262,7 @@ class TestDegenerateGeometries:
         is_valid, msg = validate_cluster_structure(
             atoms, min_distance_factor=0.5, connectivity_factor=CONNECTIVITY_FACTOR
         )
-        # Should detect clash
-        assert is_valid is False or "clash" in msg.lower()
+        assert is_valid is False and "clash" in msg.lower()
 
 
 # Mode-switching basic invariants live in tests/initialization/test_initialization_modes.py.
@@ -734,7 +733,6 @@ class TestDatabaseIntegration:
         with connect(db_path) as db:
             # Add a Pt2 structure
             pt2 = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
-            pt2.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 pt2,
                 relaxed=True,
@@ -744,7 +742,6 @@ class TestDatabaseIntegration:
 
             # Add a Pt3 structure
             pt3 = Atoms("Pt3", positions=[[0, 0, 0], [0, 0, 2.5], [0, 2.5, 0]])
-            pt3.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 pt3,
                 relaxed=True,
@@ -758,7 +755,6 @@ class TestDatabaseIntegration:
 
             # Add a PtAu structure
             ptau = Atoms("PtAu", positions=[[0, 0, 0], [0, 0, 2.6]])
-            ptau.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 ptau,
                 relaxed=True,
@@ -856,36 +852,33 @@ class TestSortAtomsByElement:
 
 
 class TestBoltzmannSample:
-    """Tests for _boltzmann_sample internal function."""
+    """Tests for _boltzmann_sample_index internal function."""
 
     def test_basic_sampling(self, rng):
-        """Test Boltzmann sampling basic functionality."""
+        """Test Boltzmann index sampling basic functionality."""
         atoms1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         atoms2 = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
         candidates = [(-10.0, atoms1), (-5.0, atoms2)]
-        result = _boltzmann_sample(candidates, rng)
-        assert result is not None
-        energy, sampled = result
-        assert energy in [-10.0, -5.0]
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx in (0, 1)
+        energy, sampled = candidates[idx]
+        assert energy in (-10.0, -5.0)
         assert len(sampled) == 2
 
     def test_edge_cases(self, rng):
         """Test empty list and single candidate."""
-        # Empty list
-        assert _boltzmann_sample([], rng) is None
+        assert _boltzmann_sample_index([], rng) is None
 
-        # Single candidate
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        result = _boltzmann_sample([(-10.0, atoms)], rng)
-        assert result is not None
+        assert _boltzmann_sample_index([(-10.0, atoms)], rng) == 0
 
     def test_mixed_sizes_same_element_raises_error(self, rng):
-        """Test that different cluster sizes (even same element) raises ValueError."""
+        """Test that different cluster sizes (even same element) raises SCGOValidationError."""
         atoms_pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         atoms_pt3 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])
         candidates = [(-10.0, atoms_pt2), (-10.0, atoms_pt3)]
         with pytest.raises(SCGOValidationError, match="same composition"):
-            _boltzmann_sample(candidates, rng)
+            _boltzmann_sample_index(candidates, rng)
 
     def test_same_composition_multiple_candidates(self, rng):
         """Test that sampling works correctly with multiple candidates of same composition."""
@@ -893,9 +886,11 @@ class TestBoltzmannSample:
         atoms2 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1, 2.5, 0]])
         atoms3 = Atoms("Pt3", positions=[[0, 0, 0], [3, 0, 0], [1, 3, 0]])
         candidates = [(1.0, atoms1), (1.5, atoms2), (2.0, atoms3)]
-        energy, sampled = _boltzmann_sample(candidates, rng)
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx in (0, 1, 2)
+        energy, sampled = candidates[idx]
         assert sampled.get_chemical_formula() == "Pt3"
-        assert energy in [1.0, 1.5, 2.0]
+        assert energy in (1.0, 1.5, 2.0)
 
     def test_permuted_order_same_formula_succeeds(self, rng):
         """Permuted atom order with identical composition counts must be allowed."""
@@ -908,8 +903,8 @@ class TestBoltzmannSample:
             positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
         )
         candidates = [(-10.0, atoms_a), (-8.0, atoms_b)]
-        result = _boltzmann_sample(candidates, rng)
-        assert result is not None
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx in (0, 1)
 
     def test_filters_non_finite_energies(self, rng):
         """Non-finite energies (NaN, inf) are ignored rather than corrupting weights."""
@@ -917,21 +912,19 @@ class TestBoltzmannSample:
         a2 = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
         a3 = Atoms("Pt2", positions=[[0, 0, 0], [2.7, 0, 0]])
         candidates = [(float("nan"), a1), (float("inf"), a2), (-10.0, a3)]
-        result = _boltzmann_sample(candidates, rng)
-        assert result is not None
-        energy, _atoms = result
-        assert energy == pytest.approx(-10.0)
+        idx = _boltzmann_sample_index(candidates, rng)
+        assert idx == 2
+        assert candidates[idx][0] == pytest.approx(-10.0)
 
-        # All non-finite energies -> returns None cleanly
         all_bad = [(float("nan"), a1), (float("-inf"), a2)]
-        assert _boltzmann_sample(all_bad, rng) is None
+        assert _boltzmann_sample_index(all_bad, rng) is None
 
     @pytest.mark.parametrize("bad_temp", [0.0, -1.0, float("nan"), float("inf")])
     def test_invalid_temperature_raises(self, rng, bad_temp):
         """Non-positive or non-finite explicit temperatures raise SCGOValidationError."""
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         with pytest.raises(SCGOValidationError, match="finite and positive"):
-            _boltzmann_sample([(-10.0, atoms)], rng, temperature=bad_temp)
+            _boltzmann_sample_index([(-10.0, atoms)], rng, temperature=bad_temp)
 
 
 class TestReorderClusterToComposition:
@@ -1094,11 +1087,8 @@ class TestLoadDbCandidates:
             db.write(pt2, relaxed=True, gaid=1)  # Missing raw_score
         _stamp_init_test_db(db_path)
 
-        # Should skip invalid entries
-        mtime, entries = _load_db_candidates(str(db_path))
-        # May have 0 entries if validation fails, or may raise exception
-        # Either behavior is acceptable
-        assert isinstance(entries, list)
+        _mtime, entries = _load_db_candidates(str(db_path))
+        assert entries == []
 
     def test_extract_minima_require_final(self, tmp_path):
         """Default extract returns only ``final_unique_minimum`` relaxed rows."""
@@ -1107,7 +1097,6 @@ class TestLoadDbCandidates:
         db_path = tmp_path / "test.db"
         with connect(str(db_path)) as db:
             a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-            a1.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 a1,
                 relaxed=True,
@@ -1150,9 +1139,6 @@ class TestFindSmallerCandidates:
         db_path = _discovery_db_path(tmp_path, "Pt2")
         with connect(str(db_path)) as db:
             pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-            # Mark this candidate as a final unique minimum so it is available
-            # to seed+growth selection (seed strategy only uses final-tagged minima).
-            pt2.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 pt2,
                 relaxed=True,
@@ -1163,87 +1149,51 @@ class TestFindSmallerCandidates:
 
         target = ["Pt", "Pt", "Pt", "Pt"]  # Pt4
         candidates = _find_smaller_candidates(target, str(db_path))
-        assert "Pt2" in candidates or len(candidates) > 0
+        assert set(candidates.keys()) == {"Pt2"} and len(candidates["Pt2"]) == 1
 
     def test_filters_larger_candidates(self, tmp_path):
         """Test that candidates larger than target are filtered out."""
         db_path = _discovery_db_path(tmp_path, "Pt5", "large.db")
         with connect(str(db_path)) as db:
             pt5 = Atoms("Pt5", positions=[[i * 2.5, 0, 0] for i in range(5)])
-            db.write(pt5, relaxed=True, key_value_pairs={"raw_score": -25.0}, gaid=1)
+            db.write(
+                pt5,
+                relaxed=True,
+                key_value_pairs={"raw_score": -25.0, "final_unique_minimum": True},
+                gaid=1,
+            )
         _stamp_init_test_db(db_path)
 
         target = ["Pt", "Pt", "Pt"]  # Pt3
         candidates = _find_smaller_candidates(target, str(db_path))
-        # Should not include Pt5 (or any formula with 5 atoms)
-        # Check that no candidate has 5 atoms
-        for candidate_list in candidates.values():
-            if candidate_list:
-                # Each candidate is (energy, atoms) tuple
-                sample_atoms = candidate_list[0][1]
-                assert len(sample_atoms) < len(target), (
-                    "Should not include larger candidates"
-                )
+        assert candidates == {}
 
-    def test_cache_invalidation(self, tmp_path, pt2_atoms):
-        """Test cache invalidation automatically detects new final rows in the same DB."""
+    def test_cache_invalidation_and_requires_final_flag(self, tmp_path, pt2_atoms):
+        """Non-final rows are ignored; adding a final row invalidates cache on mtime update."""
         db_path = _discovery_db_path(tmp_path, "Pt2")
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
-            # not final - should not be considered by seed finder
             db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
         _stamp_init_test_db(db_path)
 
-        target = ["Pt", "Pt", "Pt"]
-        candidates1 = _find_smaller_candidates(target, str(db_path))
-        assert candidates1 == {}
+        target = ["Pt", "Pt", "Pt", "Pt"]
+        assert _find_smaller_candidates(target, str(db_path)) == {}
 
-        # Modify database: add a final-tagged candidate
         with connect(str(db_path)) as db:
             pt_new = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
             db.write(
                 pt_new,
                 relaxed=True,
                 key_value_pairs={"raw_score": -11.0, "final_unique_minimum": True},
-                gaid=3,
+                gaid=2,
             )
 
         future = time.time() + 2.0
         os.utime(str(db_path), (future, future))
 
         candidates2 = _find_smaller_candidates(target, str(db_path))
-        assert "Pt2" in candidates2
-        assert len(candidates2["Pt2"]) == 1
+        assert set(candidates2.keys()) == {"Pt2"} and len(candidates2["Pt2"]) == 1
         assert candidates2["Pt2"][0][0] == pytest.approx(11.0)
-
-    def test_finds_smaller_candidates_requires_final_flag(self, tmp_path, pt2_atoms):
-        """Ensure non-final relaxed candidates are ignored and final ones are found."""
-        db_path = _discovery_db_path(tmp_path, "Pt2", "test2.db")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
-
-        target = ["Pt", "Pt", "Pt", "Pt"]  # Pt4
-        candidates = _find_smaller_candidates(target, str(db_path))
-        assert candidates == {}
-
-        # Now add a final-tagged candidate to the same DB and verify automatic refresh
-        with connect(str(db_path)) as db:
-            pt2_final = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
-            db.write(
-                pt2_final,
-                relaxed=True,
-                key_value_pairs={"raw_score": -9.0, "final_unique_minimum": True},
-                gaid=2,
-            )
-        future = time.time() + 2.0
-        os.utime(str(db_path), (future, future))
-
-        candidates_after = _find_smaller_candidates(target, str(db_path))
-        assert "Pt2" in candidates_after
-        assert len(candidates_after["Pt2"]) == 1
-        assert candidates_after["Pt2"][0][0] == pytest.approx(9.0)
 
 
 class TestClassifySeedGeometry:
@@ -1679,7 +1629,6 @@ class TestReproducibilityAllModes:
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
     @pytest.mark.parametrize("seed", [0, 42])
     def test_reproducibility_single_element(self, mode, seed):
         comp = ["Pt"] * 30
@@ -1691,7 +1640,6 @@ class TestReproducibilityAllModes:
         )
 
     @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
     @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
     @pytest.mark.parametrize("seed", [0, 42])
     def test_reproducibility_bimetallic(self, mode, seed):

@@ -77,6 +77,7 @@ from scgo.utils.ts_runner_kwargs import NebRunConfig
 from scgo.utils.validation import validate_composition
 
 from .neb_endpoints import prepare_neb_endpoints
+from .neb_surface import ensure_symmetry_copy_energy
 from .parallel_neb import (
     _evaluate_bands_in_chunks,
     normalize_parallel_neb_band_cap,
@@ -243,6 +244,13 @@ def _prioritize_adsorbate_pairs_by_idpp(
     ranked: list[tuple[tuple[int, float, float], int, int, list[Any]]] = []
     for (i, j, images), energies in zip(valid_pairs, band_energy_lists, strict=True):
         try:
+            ensure_symmetry_copy_energy(
+                float(energies[-1]) if energies else None,
+                float(minima[j][0]),
+                used_symmetry_copy=bool(
+                    images and images[-1].info.get("scgo_symmetry_copy")
+                ),
+            )
             validate_initial_neb_energy_profile(
                 energies,
                 reference_reactant_energy=float(minima[i][0]),
@@ -421,8 +429,7 @@ def _run_serial_neb_search(
                 error=str(e),
             )
 
-        if result.get("transition_state") is not None:
-            _detach_calc(result["transition_state"])
+        _detach_calc(result.get("transition_state"))
         record_pair_result(
             result,
             minima,
@@ -816,6 +823,8 @@ def run_transition_state_search(
         system_type=system_type,
         surface_config=surface_config,
     )
+    if run_id is not None and str(run_id).strip():
+        _validate_safe_id(str(run_id).strip(), "run_id")
     adsorbate_composition = list(composition)
     if system_policy.uses_surface:
         assert surface_config is not None
@@ -1273,10 +1282,10 @@ def run_transition_state_search(
         verbosity=verbosity,
     )
 
-    ts_results_root.mkdir(parents=True, exist_ok=True)
     run_id = ensure_run_id(run_id, verbosity=verbosity, logger=logger)
     run_id = _validate_safe_id(run_id, "run_id")
     run_dir = _resolve_child_under(ts_results_root, run_id, "run_id")
+    ts_results_root.mkdir(parents=True, exist_ok=True)
     run_dir.mkdir(parents=True, exist_ok=True)
 
     save_run_dir_record(
@@ -1481,17 +1490,16 @@ def run_transition_state_campaign(
     if not isinstance(surface_cfg, SurfaceSystemConfig):
         surface_cfg = None
 
+    campaign_root = (
+        str(Path(output_dir).expanduser().resolve()) if output_dir is not None else None
+    )
+
     for composition in compositions:
         path_key = resolve_run_path_key(
             composition,
             system_type=system_type,
             adsorbate_definition=ads_def,
             surface_config=surface_cfg,
-        )
-        campaign_root = (
-            str(Path(output_dir).expanduser().resolve())
-            if output_dir is not None
-            else None
         )
         log_info_v(
             logger,
@@ -1510,10 +1518,6 @@ def run_transition_state_campaign(
                 system_type=system_type,
                 **ts_kwargs,
             )
-
-            for r in results:
-                if r.get("transition_state") is not None:
-                    _detach_calc(r["transition_state"])
             campaign_results[path_key] = results
         except (SCGOError, ValueError, RuntimeError, OSError) as exc:
             logger.error(

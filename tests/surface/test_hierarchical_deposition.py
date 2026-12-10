@@ -5,24 +5,25 @@ from __future__ import annotations
 from ase import Atoms
 from ase.build import fcc111
 from ase.db import connect
-from ase_ga.utilities import closest_distances_generator
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.cluster_adsorbate.hierarchical import build_hierarchical_core_fragment_cluster
-from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.initialization import create_initial_cluster
+from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import stamp_db
 from scgo.surface.config import SurfaceSystemConfig, describe_surface_config
-from scgo.surface.deposition import create_deposited_cluster, slab_surface_extreme
-from scgo.surface.fragment_templates import build_default_fragment_template
+from scgo.surface.deposition import (
+    _build_adsorbate_fragments_on_slab,
+    create_deposited_cluster,
+    slab_surface_extreme,
+)
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.surface.presets import (
     build_graphite_slab,
     make_n_doped_graphite_surface_config,
 )
 from scgo.system_types import AdsorbateDefinition
-from tests.helpers import assert_supported_cluster_binding
+from tests.helpers import assert_supported_cluster_binding, oh_template
 
 
 def _small_slab() -> SurfaceSystemConfig:
@@ -38,16 +39,10 @@ def _small_slab() -> SurfaceSystemConfig:
 
 
 def _blmin_with_zs(slab: Atoms, extra_zs: set[int]) -> dict:
-    return closest_distances_generator(
+    return build_blmin_from_zs(
         list({int(z) for z in slab.numbers} | extra_zs),
-        ratio_of_covalent_radii=0.7,
+        ratio=0.7,
     )
-
-
-def test_build_default_fragment_template_oh_dimer() -> None:
-    frag = build_default_fragment_template(["O", "H", "O", "H"])
-    assert frag is not None
-    assert frag.get_chemical_symbols() == ["O", "H", "O", "H"]
 
 
 def test_describe_surface_config_smoke() -> None:
@@ -69,8 +64,7 @@ def test_hierarchical_deposition_ordering_and_slab_prefix(rng) -> None:
         adsorbate_fragment_lengths=[2, 2],
     )
     blmin = _blmin_with_zs(slab, {78, 8, 1})
-    oh = build_default_fragment_template(["O", "H"])
-    assert oh is not None
+    oh = oh_template()
     out = create_deposited_cluster(
         mobile,
         slab,
@@ -102,8 +96,7 @@ def test_surface_deposition_accepts_empty_core_symbols(rng) -> None:
         adsorbate_fragment_lengths=[2, 2],
     )
     blmin = _blmin_with_zs(slab, {8, 1})
-    oh = build_default_fragment_template(["O", "H"])
-    assert oh is not None
+    oh = oh_template()
     out = create_deposited_cluster(
         mobile,
         slab,
@@ -125,8 +118,7 @@ def test_empty_core_forwards_surface_heights_unless_ca_overrides(rng) -> None:
     z_top = slab_surface_extreme(slab, 2, upper=True)
     ads_def = AdsorbateDefinition(adsorbate_symbols=["O", "H"], core_symbols=[])
     blmin = _blmin_with_zs(slab, {8, 1})
-    oh = build_default_fragment_template(["O", "H"])
-    assert oh is not None
+    oh = oh_template()
 
     cfg = SurfaceSystemConfig(
         slab=slab,
@@ -184,8 +176,7 @@ def test_surface_deposition_empty_core_on_graphite(rng) -> None:
         adsorbate_fragment_lengths=[2],
     )
     blmin = _blmin_with_zs(cfg.slab, {8, 1})
-    oh = build_default_fragment_template(["O", "H"])
-    assert oh is not None
+    oh = oh_template()
     out = create_deposited_cluster(
         ["O", "H"],
         cfg.slab,
@@ -213,12 +204,8 @@ def test_create_deposited_cluster_core_bearing_one_build_per_outer_attempt(
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    tmpl = build_default_fragment_template(["O", "H"])
-    assert tmpl is not None
-    blmin = closest_distances_generator(
-        list({int(z) for z in cfg.slab.numbers} | {78, 8, 1}),
-        ratio_of_covalent_radii=0.7,
-    )
+    tmpl = oh_template()
+    blmin = _blmin_with_zs(cfg.slab, {78, 8, 1})
     calls: list[int] = []
     monkeypatch.setattr(
         "scgo.surface.deposition.build_hierarchical_core_fragment_cluster",
@@ -239,32 +226,6 @@ def test_create_deposited_cluster_core_bearing_one_build_per_outer_attempt(
         is None
     )
     assert calls == [1] * cfg.max_placement_attempts
-
-
-def test_gas_hierarchical_core_fragment_smoke(rng):
-    """Gas-phase hierarchical build matches core then fragment symbol order."""
-    ads_def = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H"],
-        adsorbate_fragment_lengths=[2],
-    )
-    tmpl = build_default_fragment_template(["O", "H"])
-    assert tmpl is not None
-    out = build_hierarchical_core_fragment_cluster(
-        ads_def,
-        rng,
-        "**/*.db",
-        tmpl,
-        None,
-        cluster_init_vacuum=8.0,
-        init_mode="random_spherical",
-        max_placement_attempts=400,
-    )
-    assert out is not None
-    assert out.get_chemical_symbols()[:2] == ["Pt", "Pt"]
-    assert out.get_chemical_symbols()[2:] == ["O", "H"]
-    ok, err = validate_combined_cluster_structure(out)
-    assert ok, err
 
 
 def test_surface_deposition_reuses_exact_prior_minimum(rng, tmp_path):
@@ -292,9 +253,7 @@ def test_surface_deposition_reuses_exact_prior_minimum(rng, tmp_path):
     stamp_db(db_path)
     glob = str(tmp_path / "**" / "*.db")
 
-    blmin = closest_distances_generator(
-        list({int(z) for z in slab.numbers}), ratio_of_covalent_radii=0.7
-    )
+    blmin = build_blmin_from_zs(slab.numbers, ratio=0.7)
     cfg = SurfaceSystemConfig(
         slab=slab,
         adsorption_height_min=1.5,
@@ -317,3 +276,51 @@ def test_surface_deposition_reuses_exact_prior_minimum(rng, tmp_path):
     assert sym[:n_slab] == list(slab.get_chemical_symbols())
     assert sym[n_slab:] == mobile
     assert get_tag(out, "final_unique_minimum") is None
+
+
+def test_build_adsorbate_fragments_on_slab_explicit_none_bond_axis_preserves_anchor(
+    monkeypatch, rng
+) -> None:
+    """Explicit bond_axis=None must neither re-resolve metadata nor overwrite anchor."""
+    cfg = _small_slab()
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H"],
+        fragment_anchor_index=0,
+        fragment_bond_axis=[0, 1],
+    )
+    seen_anchors: list[int] = []
+    seen_axes: list[tuple[int, int] | None] = []
+
+    def _boom(_ads_def):
+        raise AssertionError("resolve_fragment_anchor_and_bond_axis should not run")
+
+    monkeypatch.setattr(
+        "scgo.surface.deposition.resolve_fragment_anchor_and_bond_axis", _boom
+    )
+
+    from scgo.cluster_adsorbate import placement as placement_mod
+
+    real_place = placement_mod.place_fragments_on_core
+
+    def _spy_place(*args, **kwargs):
+        seen_anchors.append(int(kwargs["anchor_index"]))
+        seen_axes.append(kwargs["bond_axis"])
+        return real_place(*args, **kwargs)
+
+    monkeypatch.setattr("scgo.surface.deposition.place_fragments_on_core", _spy_place)
+    out = _build_adsorbate_fragments_on_slab(
+        cfg.slab,
+        [oh_template()],
+        ads_def,
+        rng,
+        None,
+        None,
+        axis=2,
+        max_placement_attempts=5,
+        anchor=1,
+        bond_axis=None,
+    )
+    assert out is not None
+    assert seen_anchors and all(a == 1 for a in seen_anchors)
+    assert all(ax is None for ax in seen_axes)

@@ -23,6 +23,7 @@ from scgo.param_presets import (
     get_testing_params,
     get_uma_ga_benchmark_params,
 )
+from scgo.utils.helpers import auto_niter_local_relaxation
 from scgo.utils.run_helpers import (
     _get_calculators,
     _normalize_optimizer_class,
@@ -38,6 +39,7 @@ from scgo.utils.run_helpers import (
     resolve_diversity_params,
     validate_algorithm_params,
 )
+from scgo.utils.search_budget import bh_auto_budget, ga_auto_budget
 
 
 def test_get_default_params_structure():
@@ -371,7 +373,7 @@ class TestResolveAutoParams:
     """Tests for resolve_auto_params function."""
 
     @pytest.mark.parametrize(
-        "key,value,composition_len,chosen_go,expect_missing,expect_value",
+        "key,value,composition_len,chosen_go,expect_missing,expected_fn",
         [
             pytest.param(
                 "niter",
@@ -379,7 +381,7 @@ class TestResolveAutoParams:
                 5,
                 "bh",
                 False,
-                None,
+                lambda comp: bh_auto_budget(comp, system_type="gas_cluster"),
                 id="niter_auto_resolves",
             ),
             pytest.param(
@@ -388,7 +390,7 @@ class TestResolveAutoParams:
                 5,
                 "bh",
                 False,
-                None,
+                lambda comp: bh_auto_budget(comp, system_type="gas_cluster"),
                 id="niter_none_resolves",
             ),
             pytest.param(
@@ -397,7 +399,7 @@ class TestResolveAutoParams:
                 5,
                 "bh",
                 False,
-                42,
+                lambda _comp: 42,
                 id="niter_explicit_preserved",
             ),
             pytest.param(
@@ -406,7 +408,7 @@ class TestResolveAutoParams:
                 5,
                 "bh",
                 False,
-                None,
+                auto_niter_local_relaxation,
                 id="niter_local_relaxation_auto_resolves",
             ),
             pytest.param(
@@ -415,7 +417,7 @@ class TestResolveAutoParams:
                 10,
                 "ga",
                 False,
-                None,
+                lambda comp: ga_auto_budget(comp, system_type="gas_cluster")[0],
                 id="population_size_auto_ga_resolves",
             ),
             pytest.param(
@@ -430,7 +432,7 @@ class TestResolveAutoParams:
         ],
     )
     def test_resolve_auto_params_single_key(
-        self, key, value, composition_len, chosen_go, expect_missing, expect_value
+        self, key, value, composition_len, chosen_go, expect_missing, expected_fn
     ):
         composition = ["Pt"] * composition_len
         resolved = resolve_auto_params({key: value}, composition, chosen_go)
@@ -439,12 +441,8 @@ class TestResolveAutoParams:
             assert key not in resolved
             return
 
-        assert key in resolved
-        if expect_value is not None:
-            assert resolved[key] == expect_value
-        else:
-            assert isinstance(resolved[key], int)
-            assert resolved[key] > 0
+        assert expected_fn is not None
+        assert resolved[key] == expected_fn(composition)
 
     def test_resolve_auto_params_mixed(self):
         """Test resolve_auto_params handles multiple auto parameters."""
@@ -457,9 +455,14 @@ class TestResolveAutoParams:
 
         resolved = resolve_auto_params(algo_params, composition, "ga")
 
-        assert isinstance(resolved["niter"], int)
-        assert isinstance(resolved["niter_local_relaxation"], int)
-        assert isinstance(resolved["population_size"], int)
+        expected_pop, expected_gen = ga_auto_budget(
+            composition, system_type="gas_cluster"
+        )
+        assert resolved == {
+            "niter": expected_gen,
+            "niter_local_relaxation": auto_niter_local_relaxation(composition),
+            "population_size": expected_pop,
+        }
 
     def test_prepare_algorithm_kwargs_surface_ga_floors_niter_local(self):
         from ase.build import fcc111
@@ -498,11 +501,9 @@ class TestNormalizeOptimizerClass:
 
     def test_normalize_optimizer_string(self):
         """Test _normalize_optimizer_class converts optimizer string to class."""
-        optimizer_class = _normalize_optimizer_class("LBFGS")
+        from ase.optimize import LBFGS
 
-        # Optimizer should be converted to class
-        assert not isinstance(optimizer_class, str)
-        assert callable(optimizer_class)
+        assert _normalize_optimizer_class("LBFGS") is LBFGS
 
     def test_normalize_optimizer_class(self):
         """Test _normalize_optimizer_class preserves optimizer class."""
@@ -712,9 +713,10 @@ class TestGetCalculatorClass:
     """Tests for get_calculator_class function."""
 
     def test_get_calculator_class_valid(self):
-        """Test get_calculator_class returns class for valid calculator name."""
-        calc_cls = get_calculator_class("EMT")
-        assert calc_cls is not None
+        """Test get_calculator_class returns exact ASE EMT class."""
+        from ase.calculators.emt import EMT
+
+        assert get_calculator_class("EMT") is EMT
 
     def test_get_calculator_class_unknown_raises(self):
         """Test get_calculator_class raises error for unknown calculator."""

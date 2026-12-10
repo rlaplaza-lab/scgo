@@ -687,7 +687,7 @@ def _write_relaxed_candidate(
             if raw_forces is not None:
                 forces = np.asarray(raw_forces, dtype=float).copy()
     if forces is not None:
-        original.arrays["forces"] = forces.copy()
+        original.arrays["forces"] = forces
 
     # Energy tags before validate so PG tags are not overwritten by stale ones.
     set_tags(
@@ -807,7 +807,7 @@ def _read_candidate_batch(
     """Read a batch of unrelaxed candidates under a single DB connection.
 
     Uses metadata-only (no blob) indexed ``relaxed`` / ``queued`` filters to
-    build the exclusion set, then ``get_atoms`` only for the taken gaids.  This
+    build the exclusion set, then ``get_atoms`` only for the taken gaids. This
     avoids deserializing position / force blobs for every row on every call.
 
     Rows without a ``gaid`` (e.g. the stoichiometry template row written at
@@ -816,11 +816,14 @@ def _read_candidate_batch(
     row and leaves the original ``relaxed=0`` row in place. Up to ``to_take``
     gaids, sorted by gaid, are returned as ``Atoms`` with ``confid`` set.
 
-    Parameters
-    ----------
-    to_take:
-        Maximum number of gaids to return.  Pass ``None`` to return all
-        pending gaids (no cap).
+    Args:
+        da: Active ASE GA ``DataConnection`` instance.
+        to_take: Maximum number of gaids to return, or ``None`` to return all
+            pending gaids.
+
+    Returns:
+        List of unrelaxed ``Atoms`` objects sorted by ``gaid``, each with
+        ``info["confid"]`` and ``info["data"]`` populated.
     """
     with da.c:
         excluded_gaids: set[int] = set()
@@ -1645,7 +1648,6 @@ def ga_go(
     use_adaptive_mutations: bool = True,
     stagnation_trigger: int = 4,
     stagnation_full_trigger: int = 8,
-    recovery_window: int = 2,
     aggressive_burst_multiplier: float = 1.8,
     max_mutation_probability: float = 0.65,
     early_stopping_niter: int = 10,
@@ -1688,7 +1690,7 @@ def ga_go(
 
     Genetic algorithm with batched relaxations (TorchSim for MLIPs, ASE batch otherwise).
     The ``relaxer`` argument controls batching; when omitted the function builds a
-    :class:`TorchSimBatchRelaxer` for MLIP calculators and an
+    :class:`~scgo.calculators.TorchSimBatchRelaxer` for MLIP calculators and an
     :class:`~scgo.calculators.ase_batch_relaxer.AseBatchRelaxer` otherwise, using
     ``fmax`` as the force tolerance and ``niter_local_relaxation`` as the step cap.
 
@@ -1726,7 +1728,8 @@ def ga_go(
             ``run_trials`` sets this to the run directory alongside ``metadata.json``.
         timing_collector: Optional list appended with the timing payload after the run.
         torchsim_dtype: Optional TorchSim compute dtype, ``"float32"`` or ``"float64"``.
-            Defaults to ``None``, which keeps the :class:`TorchSimBatchRelaxer`
+            Defaults to ``None``, which keeps the
+            :class:`~scgo.calculators.TorchSimBatchRelaxer`
             default of ``float32``. Set ``"float64"`` for ASE MACE wrapper parity.
             Only applies when this function builds the relaxer; ignored when
             ``relaxer`` is supplied.
@@ -1948,7 +1951,6 @@ def ga_go(
         generations_without_improvement=0,
         stagnation_trigger=stagnation_trigger,
         stagnation_full_trigger=stagnation_full_trigger,
-        recovery_window=recovery_window,
         aggressive_burst_multiplier=aggressive_burst_multiplier,
         max_mutation_probability=max_mutation_probability,
         system_type=system_type,
@@ -2475,7 +2477,6 @@ def ga_go(
                     generations_without_improvement=generations_without_improvement,
                     stagnation_trigger=stagnation_trigger,
                     stagnation_full_trigger=stagnation_full_trigger,
-                    recovery_window=recovery_window,
                     aggressive_burst_multiplier=aggressive_burst_multiplier,
                     max_mutation_probability=max_mutation_probability,
                     system_type=system_type,

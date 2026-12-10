@@ -136,8 +136,9 @@ def test_ga_go_mock_relaxer_stays_serial(tmp_path, rng):
             detailed_timing=True,
             rng=rng,
         )
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
     timing = json.loads(next(out.rglob("timing.json")).read_text())
+    assert len(timing["per_generation"]) == 1
     for gen in timing["per_generation"]:
         assert float(gen["timings_s"].get("pipeline_overlapped_s", 0.0)) == 0.0
 
@@ -154,13 +155,18 @@ def test_gpu_relax_worker_base_exception_does_not_deadlock():
 
     worker = GpuRelaxWorker(_BaseExcRelaxer())
     worker.start()
+    worker_thread = worker._thread
+    assert worker_thread is not None
     try:
         atoms = Atoms("H", positions=[[0, 0, 0]])
         worker.submit(GpuRelaxJob(originals=[atoms], prepared=[atoms.copy()]))
         result = worker.wait_result()
         assert isinstance(result.error, _FatalError)
+        assert result.relaxed_results == []
     finally:
         worker.shutdown()
+    assert worker._thread is None
+    assert not worker_thread.is_alive()
 
 
 def test_double_buffered_drains_in_flight_job_when_produce_wave_raises():
@@ -259,8 +265,9 @@ def test_ga_go_batch_size_none_reports_no_pipeline_overlap(tmp_path, rng):
         detailed_timing=True,
         rng=rng,
     )
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
     timing = json.loads(next(out.rglob("timing.json")).read_text())
+    assert len(timing["per_generation"]) == 1
     for gen in timing["per_generation"]:
         assert float(gen["timings_s"].get("pipeline_overlapped_s", 0.0)) == 0.0
 

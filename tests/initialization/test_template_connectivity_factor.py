@@ -46,19 +46,19 @@ def _valid_type_cache_keys() -> set[tuple]:
     }
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def isolated_template_cache():
     """Give each test a clean valid-template-types cache namespace."""
     cache = get_global_cache()
     cache.clear_namespace(_VALID_TEMPLATE_TYPES_CACHE_NS)
-    yield cache
+    yield
     cache.clear_namespace(_VALID_TEMPLATE_TYPES_CACHE_NS)
 
 
 class TestConnectivityFactorCacheKey:
     """The cache key must distinguish connectivity factors."""
 
-    def test_cache_key_includes_connectivity_factor(self, isolated_template_cache):
+    def test_cache_key_includes_connectivity_factor(self):
         """Two factors produce two cache entries, not one."""
         _find_valid_template_types(8, STRICT_FACTOR)
         _find_valid_template_types(8, LENIENT_FACTOR)
@@ -68,7 +68,7 @@ class TestConnectivityFactorCacheKey:
             _cache_key(8, LENIENT_FACTOR),
         }
 
-    def test_repeated_calls_reuse_the_same_entry(self, isolated_template_cache):
+    def test_repeated_calls_reuse_the_same_entry(self):
         """The same factor still hits the cache instead of re-probing."""
         first = _find_valid_template_types(8, STRICT_FACTOR)
         second = _find_valid_template_types(8, STRICT_FACTOR)
@@ -76,7 +76,7 @@ class TestConnectivityFactorCacheKey:
         assert first == second
         assert _valid_type_cache_keys() == {_cache_key(8, STRICT_FACTOR)}
 
-    def test_default_factor_matches_explicit_default(self, isolated_template_cache):
+    def test_default_factor_matches_explicit_default(self):
         """Omitting the factor is equivalent to passing the default."""
         implicit = _find_valid_template_types(13)
         explicit = _find_valid_template_types(13, CONNECTIVITY_FACTOR)
@@ -84,7 +84,7 @@ class TestConnectivityFactorCacheKey:
         assert implicit == explicit
         assert _valid_type_cache_keys() == {_cache_key(13, CONNECTIVITY_FACTOR)}
 
-    def test_dict_factor_gets_its_own_cache_entry(self, isolated_template_cache):
+    def test_dict_factor_gets_its_own_cache_entry(self):
         """Element/pair dicts must not collide with a global float key."""
         _find_valid_template_types(8, 1.4)
         _find_valid_template_types(8, {"Pt": 1.4})
@@ -93,9 +93,7 @@ class TestConnectivityFactorCacheKey:
             _cache_key(8, {"Pt": 1.4}),
         }
 
-    def test_non_global_factor_probes_with_caller_elements(
-        self, isolated_template_cache
-    ):
+    def test_non_global_factor_probes_with_caller_elements(self):
         """Per-element dict factors must probe with caller elements, not hardcoded Pt."""
         # Au has lenient factor 1.5 while Pt is strict 0.3
         factor = {"Au": 1.5, "Pt": 0.3}
@@ -107,7 +105,7 @@ class TestConnectivityFactorCacheKey:
 class TestConnectivityFactorAffectsValidity:
     """A stricter connectivity factor must be able to invalidate templates."""
 
-    def test_strict_factor_yields_fewer_valid_types(self, isolated_template_cache):
+    def test_strict_factor_yields_fewer_valid_types(self):
         """The strict probe is a strict subset of the lenient probe for 8 atoms."""
         strict = set(_find_valid_template_types(8, STRICT_FACTOR))
         lenient = set(_find_valid_template_types(8, LENIENT_FACTOR))
@@ -115,16 +113,14 @@ class TestConnectivityFactorAffectsValidity:
         assert strict != lenient
         assert strict < lenient
 
-    def test_moderate_factor_difference_is_visible(self, isolated_template_cache):
+    def test_moderate_factor_difference_is_visible(self):
         """Two plausible factors give different validity sets for 20 atoms."""
         stricter = set(_find_valid_template_types(20, 0.8))
         default = set(_find_valid_template_types(20, LENIENT_FACTOR))
 
         assert stricter != default
 
-    def test_cached_strict_result_does_not_leak_to_default(
-        self, isolated_template_cache
-    ):
+    def test_cached_strict_result_does_not_leak_to_default(self):
         """A strict probe cached first does not poison the default probe."""
         strict = _find_valid_template_types(8, STRICT_FACTOR)
         default = _find_valid_template_types(8)

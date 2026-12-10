@@ -19,12 +19,12 @@ from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
     periodic_sheet_tag_to_skip,
 )
-from scgo.ase_ga_patches._vector_utils import (
+from scgo.system_types import uses_surface
+from scgo.utils.geometry_math import (
     append_unique_unit_vector as _append_unique_unit_vector,
     random_unit_vector as _random_unit_vector,
+    rotation_matrix_axis_angle,
 )
-from scgo.system_types import uses_surface
-from scgo.utils.geometry_math import rotation_matrix_axis_angle
 from scgo.utils.helpers import get_composition_counts
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
@@ -126,18 +126,14 @@ class Positions:
         distance,
         origin,
         *,
-        tag=None,
         n_atoms=None,
-        is_target_tag=True,
     ):
         self.scaled_positions = scaled_positions
         self.cop = cop
         self.symbols = symbols
         self.distance = distance
         self.origin = origin
-        self.tag = tag
         self.n_atoms = len(scaled_positions) if n_atoms is None else int(n_atoms)
-        self.is_target_tag = bool(is_target_tag)
 
     def to_use(self):
         """Tells whether this position is at the right side."""
@@ -959,38 +955,22 @@ class CutAndSplicePairing(OffspringCreator):
         # Partition groups into target (cut-and-spliced) and fixed (parent 0).
         p1: list[Positions] = []
         p2: list[Positions] = []
-        target_groups: list[tuple[str, np.ndarray]] = []
-        fixed_groups: list[tuple[np.ndarray, Positions]] = []
+        target_groups: list[tuple[str, np.ndarray, int]] = []
+        fixed_groups: list[np.ndarray] = []
         mix_group_sizes: list[int] = []
         for tag_value in np.unique(group_tags):
             for indices in self._cut_unit_index_groups(group_tags, int(tag_value)):
                 orig_tag = int(orig_tags[indices[0]])
                 is_target_tag = target_tags_set is None or orig_tag in target_tags_set
-                s = "".join(symbols[j] for j in indices)
                 if not is_target_tag:
                     # Keep non-target tag groups fixed to parent 0 outside the
                     # symbol-matched pool so they can never swap slots with
                     # target groups of identical chemical signature.
-                    spos = parent_spos[0][indices]
-                    scop = np.mean(spos, axis=0)
-                    fixed_groups.append(
-                        (
-                            indices,
-                            Positions(
-                                spos,
-                                scop,
-                                s,
-                                1.0,
-                                0,
-                                tag=orig_tag,
-                                n_atoms=len(indices),
-                                is_target_tag=False,
-                            ),
-                        )
-                    )
+                    fixed_groups.append(indices)
                     continue
 
-                target_groups.append((s, indices))
+                s = "".join(symbols[j] for j in indices)
+                target_groups.append((s, indices, orig_tag))
                 mix_group_sizes.append(len(indices))
                 for parent_idx, (a, p) in enumerate(
                     zip([a1, a2], [p1, p2], strict=True)
@@ -1007,16 +987,14 @@ class CutAndSplicePairing(OffspringCreator):
                             s,
                             d,
                             parent_idx,
-                            tag=orig_tag,
                             n_atoms=len(indices),
-                            is_target_tag=True,
                         )
                     )
 
         if not target_groups:
             return None
 
-        target_syms = [s for s, _ in target_groups]
+        target_syms = [s for s, _, _ in target_groups]
         all_points = p1 + p2
         unique_sym = sorted(set(target_syms))
         types = {s: target_syms.count(s) for s in unique_sym}
@@ -1075,8 +1053,13 @@ class CutAndSplicePairing(OffspringCreator):
         N_total = len(a1)
         newpos = np.empty((N_total, 3), dtype=float)
         pbc = a1.get_pbc()
+        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
 
-        def _place_group(p_obj: Positions) -> np.ndarray:
+        def _place_group(
+            p_obj: Positions, *, is_periodic_sheet: bool = False
+        ) -> np.ndarray:
+            if is_periodic_sheet:
+                return np.dot(p_obj.scaled_positions, cell)
             newcop = np.dot(p_obj.cop, cell)
             if p_obj.n_atoms == 1:
                 return newcop.reshape(1, 3)
@@ -1086,12 +1069,17 @@ class CutAndSplicePairing(OffspringCreator):
             vectors, _lengths = find_mic(pos - cop, c, pbc)
             return newcop + vectors
 
-        for indices, p_obj in fixed_groups:
-            newpos[indices] = _place_group(p_obj)
+        same_parent0_cell = np.array_equal(cell, parent_cells[0])
+        for indices in fixed_groups:
+            if same_parent0_cell:
+                newpos[indices] = a1.positions[indices]
+            else:
+                newpos[indices] = np.dot(parent_spos[0][indices], cell)
 
-        for s, indices in target_groups:
+        for s, indices, orig_tag in target_groups:
             p_obj = use_total[s].pop()
-            newpos[indices] = _place_group(p_obj)
+            is_sheet = skip_tag is not None and orig_tag == int(skip_tag)
+            newpos[indices] = _place_group(p_obj, is_periodic_sheet=is_sheet)
 
         num = a1.get_atomic_numbers()
         return Atoms(numbers=num, positions=newpos, pbc=pbc, cell=cell, tags=orig_tags)

@@ -195,10 +195,3 @@ def get_global_cache(max_size: int = 1000) -> UnifiedCache:
             if _global_cache is None:
                 _global_cache = UnifiedCache(max_size=max_size)
     return _global_cache
-
-
-def reset_global_cache() -> None:
-    """Reset the global cache singleton (for testing)."""
-    global _global_cache
-    with _global_cache_lock:
-        _global_cache = None

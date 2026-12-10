@@ -7,7 +7,6 @@ from ase import Atoms
 from ase.cluster import Octahedron
 
 from scgo.cluster_adsorbate.sites import (
-    clear_surface_site_cache,
     compute_surface_site_candidates,
     count_site_candidates,
     dedupe_sites_by_point_group_orbits,
@@ -15,13 +14,6 @@ from scgo.cluster_adsorbate.sites import (
 )
 
 pytestmark = pytest.mark.requires_molsymm
-
-
-@pytest.fixture(autouse=True)
-def _clear_site_cache() -> None:
-    clear_surface_site_cache()
-    yield
-    clear_surface_site_cache()
 
 
 def test_octahedron_site_orbit_dedupe_reduces_count() -> None:

@@ -17,7 +17,7 @@ from scgo.system_types import (
     AdsorbateFragmentInput,
     resolve_adsorbate_fragments,
 )
-from scgo.utils.geometry_math import kabsch_rotation, mic_displacement
+from scgo.utils.geometry_math import kabsch_rotation, unwrap_fragment_positions
 
 
 def _kabsch_place_template(template: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -49,7 +49,7 @@ def restore_rigid_adsorbate_fragments(
         raise SCGOValidationError(f"n_slab must be non-negative, got {n_slab_int}")
     core_symbols = adsorbate_definition.core_symbols
     lengths = parse_positive_fragment_lengths(
-        adsorbate_definition.adsorbate_fragment_lengths
+        adsorbate_definition.effective_fragment_lengths
     )
     if len(lengths) != len(fragment_templates):
         raise SCGOValidationError(
@@ -68,21 +68,12 @@ def restore_rigid_adsorbate_fragments(
         )
 
     positions = atoms.get_positions()
-    use_pbc = bool(np.any(atoms.pbc))
     offset = 0
     for frag_len, template in zip(lengths, fragment_templates, strict=True):
         start = ads_start + offset
         end = start + frag_len
         template_pos = np.asarray(template.get_positions(), dtype=float)
-        current = np.asarray(positions[start:end], dtype=float)
-        if use_pbc and len(current) > 1:
-            unwrapped = current.copy()
-            origin = current[0]
-            for k in range(1, len(current)):
-                unwrapped[k] = origin + mic_displacement(
-                    origin, current[k], atoms.cell, atoms.pbc
-                )
-            current = unwrapped
+        current = unwrap_fragment_positions(positions[start:end], atoms.cell, atoms.pbc)
         positions[start:end] = _kabsch_place_template(template_pos, current)
         offset += frag_len
     atoms.set_positions(positions, apply_constraint=False)

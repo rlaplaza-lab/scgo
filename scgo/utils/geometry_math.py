@@ -25,9 +25,26 @@ def normalize_or(v: np.ndarray, *, tol: float = 1e-12) -> np.ndarray:
     return arr / norm
 
 
-def random_unit_vector(rng) -> np.ndarray:
+def random_unit_vector(rng: Any) -> np.ndarray:
     """Unit vector from ``rng.standard_normal``. A near-zero draw becomes ``[0, 0, 1]``."""
     return normalize_or(rng.standard_normal(3))
+
+
+def append_unique_unit_vector(
+    candidates: list[np.ndarray],
+    vector: Any,
+    tol: float = 0.995,
+) -> None:
+    """Normalize ``vector`` and append to ``candidates`` unless nearly parallel to an existing entry."""
+    unit = np.array(vector, dtype=float, copy=True)
+    norm = float(np.linalg.norm(unit))
+    if norm <= 1e-12:
+        return
+    unit /= norm
+    for existing in candidates:
+        if float(np.dot(unit, existing)) > tol:
+            return
+    candidates.append(unit)
 
 
 def pairwise_distances(
@@ -204,3 +221,39 @@ def mic_displacement(
         return delta
     mic, _dist = find_mic(delta.reshape(1, 3), cell, pbc)
     return np.asarray(mic[0], dtype=float)
+
+
+def unwrap_fragment_positions(
+    positions: np.ndarray,
+    cell: Any,
+    pbc: Any,
+    *,
+    use_mic: bool = True,
+) -> np.ndarray:
+    """Unwrap ``positions`` around ``positions[0]`` via minimum-image displacements."""
+    arr = np.asarray(positions, dtype=float)
+    if len(arr) <= 1 or not use_mic or pbc is None or cell is None or not np.any(pbc):
+        return arr.copy()
+    unwrapped = arr.copy()
+    origin = arr[0]
+    mic_deltas, _ = find_mic(arr[1:] - origin, cell, pbc)
+    unwrapped[1:] = origin + np.asarray(mic_deltas, dtype=float)
+    return unwrapped
+
+
+__all__ = [
+    "DEGENERATE_AXIS",
+    "ROTATION_AXIS_TOLERANCE",
+    "append_unique_unit_vector",
+    "kabsch_rotation",
+    "kabsch_rotation_in_plane",
+    "mic_displacement",
+    "normalize_or",
+    "pairwise_distances",
+    "random_rotation_matrix",
+    "random_unit_vector",
+    "rotate_positions_about_point",
+    "rotation_matrix_a_to_b",
+    "rotation_matrix_axis_angle",
+    "unwrap_fragment_positions",
+]

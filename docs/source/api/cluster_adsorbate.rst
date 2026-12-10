@@ -2,39 +2,18 @@ Cluster adsorbate placement
 ===========================
 
 Hierarchical core + rigid fragment initialization and GA repositioning.
+Configuration (:class:`~scgo.cluster_adsorbate.config.ClusterAdsorbateConfig`),
+convex-hull / planar-layer surface site discovery
+(:mod:`scgo.cluster_adsorbate.sites`), single-fragment placement
+(:mod:`scgo.cluster_adsorbate.placement`), and structural checks
+(:mod:`scgo.cluster_adsorbate.validation`) are documented under
+*Submodule reference* below.
 
-Configuration
--------------
+Hierarchical builds
+-------------------
 
-.. autoclass:: scgo.cluster_adsorbate.config.ClusterAdsorbateConfig
-   :members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
-
-Surface site discovery
-----------------------
-
-Convex-hull vertex, edge, and facet candidates for adsorbate placement on
-clusters and slabs.
-
-.. autoclass:: scgo.cluster_adsorbate.sites.SurfaceSiteCandidate
-   :members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
-
-.. autofunction:: scgo.cluster_adsorbate.sites.compute_surface_site_candidates
-   :no-index:
-
-Placement and hierarchical builds
----------------------------------
-
-.. autofunction:: scgo.cluster_adsorbate.placement.place_fragment_on_cluster
-   :no-index:
-.. autofunction:: scgo.cluster_adsorbate.placement.radii_derived_height_bounds
-   :no-index:
 .. autofunction:: scgo.cluster_adsorbate.hierarchical.build_hierarchical_core_fragment_cluster
+.. autofunction:: scgo.cluster_adsorbate.hierarchical.build_hierarchical_core_fragment_cluster_batch
 .. autofunction:: scgo.cluster_adsorbate.hierarchical.build_adsorbate_only_cluster
 
 Pre-GO feasibility checks
@@ -44,11 +23,13 @@ Pre-GO feasibility checks
 .. autofunction:: scgo.cluster_adsorbate.feasibility.estimate_fragment_footprint_radius
 
 GA repositioning and rigid geometry
--------------------------------------
+-----------------------------------
 
 .. autoclass:: scgo.cluster_adsorbate.reposition.FragmentRepositionMutation
    :members:
-   :exclude-members: _*
+
+.. autoclass:: scgo.cluster_adsorbate.detach.FragmentDetachMutation
+   :members:
 
 .. autofunction:: scgo.cluster_adsorbate.rigid.enforce_frozen_adsorbate_geometry
 .. autofunction:: scgo.cluster_adsorbate.rigid.restore_rigid_adsorbate_fragments

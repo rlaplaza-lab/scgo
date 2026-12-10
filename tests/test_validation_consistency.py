@@ -56,11 +56,11 @@ def _connected_gas_cluster() -> Atoms:
 def test_bare_gas_cluster_connectivity_rejected() -> None:
     # Rejected both via the public gateway and the shared minimum-structure
     # helper (both route through the same consolidated policy).
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="not connected"):
         validate_structure_for_system_type(
             _disconnected_gas_cluster(), system_type="gas_cluster"
         )
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="not connected"):
         validate_minimum_structure(
             _disconnected_gas_cluster(), system_type="gas_cluster"
         )
@@ -225,7 +225,7 @@ def test_final_gate_honors_top_level_connectivity_factor() -> None:
 
 def test_validate_initial_neb_energy_profile_bare_gas_prominence() -> None:
     # Interior max prominence 0.05 eV < 0.10 eV floor -> rejected.
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="min_saddle_prominence"):
         validate_initial_neb_energy_profile(
             [0.0, 0.05, 0.0],
             reference_reactant_energy=0.0,

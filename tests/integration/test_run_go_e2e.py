@@ -18,7 +18,6 @@ from scgo.surface.presets import (
     make_n_doped_graphite_surface_config,
 )
 from scgo.system_types import SystemType, get_system_policy
-from scgo.utils.helpers import get_cluster_formula
 from tests.constants import PT4_EMT_BARRIER_EV
 from tests.helpers import (
     adsorbates_oh as _adsorbates_oh,
@@ -27,6 +26,7 @@ from tests.helpers import (
     assert_e2e_go_ts_summary,
     assert_e2e_minima_list,
     assert_supported_cluster_binding,
+    expected_case_formula,
 )
 
 SEED = 42
@@ -236,20 +236,6 @@ def _build_ts_params(case: EmtE2eCase) -> dict:
     return params
 
 
-def _expected_formula(case: EmtE2eCase) -> str:
-    if case.expected_formula is not None:
-        return case.expected_formula
-    if case.composition:
-        symbols = list(case.composition)
-        if case.adsorbates is not None:
-            for ads in case.adsorbates:
-                symbols.extend(ads.get_chemical_symbols())
-        return get_cluster_formula(symbols)
-    if case.surface_config is not None:
-        return case.surface_config.name or "surface"
-    return ""
-
-
 @pytest.mark.slow
 @pytest.mark.integration
 @pytest.mark.parametrize("case", EMT_E2E_CASES, ids=lambda c: c.system_type)
@@ -305,7 +291,7 @@ def test_run_go_e2e_system_type_matrix(tmp_path: Path, case: EmtE2eCase) -> None
         )
         assert_e2e_go_ts_summary(
             summary,
-            expected_formula=_expected_formula(case),
+            expected_formula=expected_case_formula(case),
             expected_mobile_atoms=case.expected_mobile_atoms,
             output_dir=output_dir,
             surface_config=case.surface_config,

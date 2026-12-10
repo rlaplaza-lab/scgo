@@ -1,4 +1,4 @@
-r"""Structure tags on ASE Atoms (single bag: ``key_value_pairs``).
+"""Structure tags on ASE Atoms (single bag: ``key_value_pairs``).
 
 All structure annotations go through this API. ASE persists
 ``atoms.info['key_value_pairs']`` into SQLite ``systems.key_value_pairs``.
@@ -6,11 +6,11 @@ All structure annotations go through this API. ASE persists
 Encoding (ASE requires scalars only):
 
 - ``bool`` / ``int`` / ``float`` (incl. numpy scalars) stored as-is
-- Everything else stored as ``j:`` + ``json.dumps(value)`` when the raw value
-  is rejected by ASE or is a non-scalar (lists, dicts, ambiguous strings like
-  ``\"0_1\"``)
+- Non-primitive values (lists, dicts, etc.), ``str`` values starting with
+  ``"j:"``, and strings rejected by ASE (such as ambiguous ``"0_1"``) are
+  stored as ``"j:" + json.dumps(value)`` for lossless round-trips
 
-:func:`get_tag` / :func:`get_tags` reverse ``j:`` encoding only.
+:func:`get_tag` / :func:`get_tags` reverse ``"j:"`` encoding only.
 """
 
 from __future__ import annotations

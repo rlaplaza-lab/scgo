@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -257,7 +257,7 @@ def _run_go_campaign_compositions(
     clean: bool = False,
     output_dir: str | Path | None = None,
     calculator_for_global_optimization: Calculator | None = None,
-    composition_adsorbate: list[tuple[AdsorbateDefinition | None, object]]
+    composition_adsorbate: Sequence[tuple[AdsorbateDefinition | None, Any]]
     | None = None,
 ) -> dict[str, list[tuple[float, Atoms]]]:
     """Run global optimization for an iterable of compositions; map path key->minima."""

@@ -1401,7 +1401,7 @@ def _generate_truncated_octahedron_positions(
             f"truncated_octahedron template requires exactly 24 positions, "
             f"got {len(unique_positions)}"
         )
-    return unique_positions[:24]
+    return unique_positions
 
 
 @dataclass

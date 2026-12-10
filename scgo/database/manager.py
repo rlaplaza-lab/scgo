@@ -232,7 +232,6 @@ class SCGODatabaseManager:
             tuple(composition) if composition else None,
             max_structures,
         )
-        full_pattern = str(self.base_dir / db_glob_pattern)
         matched_paths = discover_db_files(
             self.base_dir,
             pattern=db_glob_pattern,
@@ -258,7 +257,7 @@ class SCGODatabaseManager:
             logger.debug("Loading reference structures (all compositions)")
 
         structures = load_reference_structures(
-            db_glob_pattern=full_pattern,
+            db_glob_pattern=str(self.base_dir / db_glob_pattern),
             composition=composition,
             max_structures=max_structures,
             base_dir=self.base_dir,

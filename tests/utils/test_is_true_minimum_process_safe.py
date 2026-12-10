@@ -63,7 +63,7 @@ def _vib_leftovers() -> list[str]:
     return found
 
 
-def test_is_true_minimum_parallel_matches_serial_and_leaves_no_files(tmp_path):
+def test_is_true_minimum_parallel_matches_serial_and_leaves_no_files():
     """Concurrent calls must not collide and must return the serial verdicts."""
     before = set(_vib_leftovers())
 

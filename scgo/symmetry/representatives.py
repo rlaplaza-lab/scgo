@@ -55,10 +55,18 @@ _LOOSENED_TOL_CAP = 0.5
 def _principal_axis(positions: np.ndarray) -> np.ndarray | None:
     """Return the unit principal axis of ``positions``, or ``None`` if undefined."""
     pos = np.asarray(positions, dtype=np.float64)
-    if pos.shape[0] < 2:
+    if (
+        pos.ndim != 2
+        or pos.shape[1] != 3
+        or pos.shape[0] < 2
+        or not np.all(np.isfinite(pos))
+    ):
         return None
     centered = pos - pos.mean(axis=0)
-    _u, s, vt = np.linalg.svd(centered, full_matrices=False)
+    try:
+        _u, s, vt = np.linalg.svd(centered, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
     if s.size == 0 or float(s[0]) < 1e-12:
         return None
     axis = np.asarray(vt[0], dtype=np.float64)
@@ -112,7 +120,9 @@ def _dinfh_inversion_pairs(
     com = pos.mean(axis=0)
     used: set[int] = set()
     pairs: list[tuple[int, int]] = []
-    pair_tol = max(float(tol), 1e-3)
+    pair_tol = float(tol)
+    if not np.isfinite(pair_tol) or pair_tol <= 0.0:
+        return None
     center_tol = 0.5 * pair_tol
     for i in range(n):
         if i in used:
@@ -139,6 +149,48 @@ def _dinfh_inversion_pairs(
         used.add(i)
         used.add(best_j)
     return pairs
+
+
+def validated_linear_axis(
+    pos: np.ndarray,
+    *,
+    point_group: str,
+    tol: float,
+    atomic_numbers: Sequence[int] | None = None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Validate finite collinearity (and ``Dinfh`` inversion) and return ``(com, axis)``."""
+    pg = normalize_point_group(point_group)
+    if pg not in {"Cinfv", "Dinfh"}:
+        return None
+    tol_f = float(tol)
+    if not np.isfinite(tol_f) or tol_f <= 0.0:
+        return None
+    arr = np.asarray(pos, dtype=np.float64)
+    if (
+        arr.ndim != 2
+        or arr.shape[1] != 3
+        or len(arr) == 0
+        or not np.all(np.isfinite(arr))
+    ):
+        return None
+    com = arr.mean(axis=0)
+    centered = arr - com
+    if len(arr) <= 1 or float(np.max(np.linalg.norm(centered, axis=1))) <= tol_f:
+        axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        pa = _principal_axis(arr)
+        if pa is None:
+            return None
+        axis = pa
+    if len(arr) > 1:
+        radial_err = float(
+            np.max(np.linalg.norm(centered - (centered @ axis)[:, None] * axis, axis=1))
+        )
+        if radial_err > tol_f:
+            return None
+    if pg == "Dinfh" and _dinfh_inversion_pairs(arr, atomic_numbers, tol=tol_f) is None:
+        return None
+    return com, axis
 
 
 def _signed_step(rng: Generator, strength: float, *, min_frac: float = 0.5) -> float:
@@ -195,9 +247,12 @@ def _displace_infinite_group_core(
     n = len(pos)
     if pg is None or pg == "Kh" or n <= 1:
         return None
-    axis = _principal_axis(pos)
-    if axis is None:
+    linear = validated_linear_axis(
+        pos, point_group=pg, tol=tol, atomic_numbers=atomic_numbers
+    )
+    if linear is None:
         return None
+    com, axis = linear
     out = pos.copy()
     if pg == "Cinfv":
         n_move = max(1, int(round(n * float(move_frac))))
@@ -206,7 +261,6 @@ def _displace_infinite_group_core(
             out[i] = out[i] + _signed_step(rng, strength) * axis
         return out
     if pg == "Dinfh":
-        com = out.mean(axis=0)
         pairs = _dinfh_inversion_pairs(out, atomic_numbers, tol=tol)
         if pairs is None or not pairs:
             return None
@@ -654,12 +708,16 @@ def _match_infinite_group_cores(
         or sorted(int(z) for z in zs_a) != sorted(int(z) for z in zs_b)
     ):
         return None
-    axis_a = _principal_axis(pos_a)
-    axis_b = _principal_axis(pos_b)
-    if axis_a is None or axis_b is None:
+    linear_a = validated_linear_axis(
+        pos_a, point_group=pg, tol=tol, atomic_numbers=zs_a
+    )
+    linear_b = validated_linear_axis(
+        pos_b, point_group=pg, tol=tol, atomic_numbers=zs_b
+    )
+    if linear_a is None or linear_b is None:
         return None
-    com_a = pos_a.mean(axis=0)
-    com_b = pos_b.mean(axis=0)
+    com_a, axis_a = linear_a
+    com_b, axis_b = linear_b
 
     if pg == "Cinfv":
         aligned = _cinfv_axial_alignment(
@@ -734,17 +792,18 @@ def _blend_infinite_group_cores(
     zs_b = _atomic_numbers_from_atoms(core_b)
     pos_a = np.asarray(core_a.get_positions(), dtype=np.float64)
     pos_b = np.asarray(core_b.get_positions(), dtype=np.float64)
-    axis_a = _principal_axis(pos_a)
-    axis_b = _principal_axis(pos_b)
-    if (
-        axis_a is None
-        or axis_b is None
-        or len(pos_a) != len(pos_b)
-        or sorted(zs_a) != sorted(zs_b)
-    ):
+    if len(pos_a) != len(pos_b) or len(pos_a) == 0 or sorted(zs_a) != sorted(zs_b):
         return None, 0
-    com_a = pos_a.mean(axis=0)
-    com_b = pos_b.mean(axis=0)
+    linear_a = validated_linear_axis(
+        pos_a, point_group=pg, tol=tol, atomic_numbers=zs_a
+    )
+    linear_b = validated_linear_axis(
+        pos_b, point_group=pg, tol=tol, atomic_numbers=zs_b
+    )
+    if linear_a is None or linear_b is None:
+        return None, 0
+    com_a, axis_a = linear_a
+    com_b, axis_b = linear_b
 
     if pg == "Cinfv":
         aligned = _cinfv_axial_alignment(

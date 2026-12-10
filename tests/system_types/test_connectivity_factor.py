@@ -97,29 +97,29 @@ def test_mixed_pair_overrides_element() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad_spec",
+    ("bad_spec", "match"),
     [
-        {},
-        0,
-        0.0,
-        -1.0,
-        math.nan,
-        math.inf,
-        -math.inf,
-        True,
-        False,
-        {"Pt": -1.0},
-        {"Pt": 0.0},
-        {"Pt": math.nan},
-        {"Pt": math.inf},
-        {"Pt": True},
-        {"Pt-C": False},
-        {"Pt-C-O": 1.5},
-        "1.4",
+        ({}, "mapping must not be empty"),
+        (0, "positive"),
+        (0.0, "positive"),
+        (-1.0, "positive"),
+        (math.nan, "positive"),
+        (math.inf, "positive"),
+        (-math.inf, "positive"),
+        (True, "float or a mapping"),
+        (False, "float or a mapping"),
+        ({"Pt": -1.0}, "positive"),
+        ({"Pt": 0.0}, "positive"),
+        ({"Pt": math.nan}, "positive"),
+        ({"Pt": math.inf}, "positive"),
+        ({"Pt": True}, "positive"),
+        ({"Pt-C": False}, "positive"),
+        ({"Pt-C-O": 1.5}, "element symbol"),
+        ("1.4", "float or a mapping"),
     ],
 )
-def test_normalize_rejects_invalid(bad_spec: object) -> None:
-    with pytest.raises(SCGOValidationError):
+def test_normalize_rejects_invalid(bad_spec: object, match: str) -> None:
+    with pytest.raises(SCGOValidationError, match=match):
         normalize_connectivity_factor(bad_spec)  # type: ignore[arg-type]
 
 

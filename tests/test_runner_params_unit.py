@@ -14,7 +14,6 @@ from ase.build import fcc111
 from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import get_testing_params, get_ts_search_params
 from scgo.runner_params import (
-    _as_int_seed,
     _copy_params,
     _optimizer_write_timing_json_enabled,
     _prepare_run_go_context,
@@ -27,6 +26,7 @@ from scgo.runner_params import (
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import AdsorbateDefinition
+from scgo.utils.validation import as_int_like
 
 
 def _pt111() -> SurfaceSystemConfig:
@@ -84,16 +84,16 @@ def test_copy_params_isolates_optimizer_slots() -> None:
     assert merged["optimizer_params"]["ga"]["relaxer"] is relaxer
 
 
-def test_as_int_seed_and_workflow_seed() -> None:
-    assert _as_int_seed("seed", 7) == 7
-    assert _as_int_seed("seed", "7") == 7
-    assert _as_int_seed("seed", 1.0) == 1
+def test_as_int_like_and_workflow_seed() -> None:
+    assert as_int_like("seed", 7) == 7
+    assert as_int_like("seed", "7") == 7
+    assert as_int_like("seed", 1.0) == 1
     with pytest.raises(SCGOValidationError, match="must be int-like"):
-        _as_int_seed("seed", 1.5)
+        as_int_like("seed", 1.5)
     with pytest.raises(SCGOValidationError, match="must be int-like"):
-        _as_int_seed("seed", "not_a_seed")
+        as_int_like("seed", "not_a_seed")
     with pytest.raises(SCGOValidationError, match="must be int-like"):
-        _as_int_seed("seed", {})
+        as_int_like("seed", {})
     assert resolve_workflow_seed(seed_kw="7") == 7  # type: ignore[arg-type]
     assert resolve_workflow_seed(go_params={"seed": "3"}) == 3
 
@@ -279,17 +279,27 @@ def test_composition_parsing_edge_cases() -> None:
     from scgo.runner_composition import _as_composition, parse_composition_arg
 
     for bad in (",", " , , ", "Pt00Au", "Au00"):
-        with pytest.raises(SCGOValidationError):
+        with pytest.raises(
+            SCGOValidationError, match="Unable to parse composition string"
+        ):
             parse_composition_arg(bad)
 
     assert _as_composition("", allow_empty=True) == []
     assert _as_composition("   ", allow_empty=True) == []
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(SCGOValidationError, match="Empty composition string"):
         _as_composition("", allow_empty=False)
 
     assert _as_composition(Atoms(), allow_empty=True) == []
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="composition Atoms must not be empty"
+    ):
         _as_composition(Atoms(), allow_empty=False)
+
+    with pytest.raises(
+        SCGOValidationError,
+        match="composition list must contain only string element symbols",
+    ):
+        _as_composition([78, 78])  # type: ignore[list-item]
 
 
 def test_resolve_surface_config_rejects_invalid_type() -> None:

@@ -18,7 +18,8 @@ machine-learning potential needs exactly one extra. Do not mix ``[mace]``,
 Current pins (see ``pyproject.toml``):
 
 - ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.6.2``,
-  ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``
+  ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.5.0``,
+  ``nvidia-nccl-cu12>=2.28``
 - ``[uma]``: ``fairchem-core>=2.25.0``, ``torch-sim-atomistic[fairchem]==0.6.2``
 - ``[upet]``: ``upet>=0.3.1``, ``metatomic-torchsim>=0.1.3``,
   ``torch-sim-atomistic==0.6.2``
@@ -63,7 +64,9 @@ the same parent usually write different ``*.db`` files. Prefer one output
 directory (or scratch) per job when sharing a filesystem.
 
 SQLite defaults to WAL off (fewer ``-wal``/``-shm`` issues on Lustre/GPFS/NFS).
-Database discovery uses an in-process registry with a filesystem glob fallback.
+Database discovery always merges the in-process registry with a ``run_*/``
+filesystem scan so databases written on disk outside the current registry are
+never missed.
 
 Set ``SCGO_LOCAL_DEV=1`` or ``configure_logging(..., hpc_mode=False)`` for
 noisier local logs.
@@ -75,8 +78,8 @@ once (GA population initialization, GA offspring construction, post-GO
 validation):
 
 - ``1`` (default): sequential
-- ``-1``: use every logical CPU
-- ``-2``: use every logical CPU except one (good default on shared nodes)
+- ``-1``: use every process-available CPU (respects CPU affinity and cgroup limits)
+- ``-2``: use every process-available CPU except one (respects CPU affinity and cgroup limits; good default on shared nodes)
 - ``N``: cap to ``N`` workers
 
 Per-stage keys (``optimizer_params["ga"]["n_jobs_population_init"]``,

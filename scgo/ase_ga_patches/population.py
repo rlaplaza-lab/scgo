@@ -8,6 +8,7 @@ from math import sqrt, tanh
 from typing import Any
 
 import numpy as np
+from ase import Atoms
 from ase.db.core import now
 
 from scgo.exceptions import SCGOValidationError
@@ -50,13 +51,18 @@ def _raw_score(a):
     return float(raw)
 
 
-def _population_candidate_sort_key(a):
-    """Stable ordering for population candidates with tied raw_score."""
-    return (
-        -_raw_score(a),
-        a.info.get("relax_id", 0),
-        a.info.get("confid", 0),
-    )
+def _population_tie_id(a: Atoms) -> int:
+    """Stable integer tie-breaker from ``relax_id`` (or integer ``confid``, else 0)."""
+    for key in ("relax_id", "confid"):
+        val = a.info.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return int(val)
+    return 0
+
+
+def _population_candidate_sort_key(a: Atoms) -> tuple[float, int]:
+    """Stable default ordering for population candidates with tied raw_score."""
+    return (-_raw_score(a), _population_tie_id(a))
 
 
 class Population:
@@ -147,6 +153,14 @@ class Population:
         candidates = self._filter_candidates_by_run_id(candidates)
         return self._filter_candidates_by_ga_eligibility(candidates)
 
+    def _candidate_rank_score(self, atoms: Atoms) -> float:
+        """Return scalar ranking score for ``atoms`` (higher is better)."""
+        return _raw_score(atoms)
+
+    def _candidate_sort_key(self, atoms: Atoms) -> tuple[float, int]:
+        """Sort key placing higher-ranked candidates first with stable tie-breaking."""
+        return (-self._candidate_rank_score(atoms), _population_tie_id(atoms))
+
     def __initialize_pop__(self):
         """Private method that initializes the population when
         the population is created.
@@ -154,7 +168,7 @@ class Population:
         # Get all relaxed candidates from the database
         ue = self.use_extinct
         all_cand = self._get_all_relaxed_candidates(use_extinct=ue)
-        all_cand.sort(key=_population_candidate_sort_key)
+        all_cand.sort(key=self._candidate_sort_key)
 
         # Fill the population with the fittest unique candidates.
         # Each new candidate is checked only against the already-accepted pop
@@ -233,7 +247,7 @@ class Population:
                     if gaid is not None:
                         already.add(int(gaid))
 
-        new_cand.sort(key=_population_candidate_sort_key)
+        new_cand.sort(key=self._candidate_sort_key)
 
         for a in new_cand:
             self.__add_candidate__(a)
@@ -243,13 +257,13 @@ class Population:
 
     def __add_candidate__(self, a):
         """Adds a single candidate to the population."""
+        score_a = self._candidate_rank_score(a)
+
         # An empty population accepts the candidate unconditionally.
         if not self.pop:
             a.info["looks_like"] = 0
             self.pop.append(a)
             return
-
-        raw_score_a = _raw_score(a)
 
         # Check duplicates against current population members first so
         # looks_like rediscovery counts match __initialize_pop__ even when a
@@ -260,13 +274,13 @@ class Population:
                 # elites are no exception, otherwise a better copy of the best
                 # candidate would be discarded and the population could never
                 # improve past it. Ties keep the incumbent.
-                if _raw_score(b) < raw_score_a:
+                if self._candidate_rank_score(b) < score_a:
                     # Newcomer inherits the incumbent's rediscovery count + 1
                     # so the fitness penalty is not reset on replacement.
                     a.info["looks_like"] = int(b.info.get("looks_like", 0)) + 1
                     del self.pop[i]
                     self.pop.append(a)
-                    self.pop.sort(key=_population_candidate_sort_key)
+                    self.pop.sort(key=self._candidate_sort_key)
                 else:
                     # Incumbent keeps its seat; count this as another rediscovery.
                     b.info["looks_like"] = int(b.info.get("looks_like", 0)) + 1
@@ -274,9 +288,7 @@ class Population:
 
         # The newcomer is unique; check whether it beats the worst incumbent.
         if len(self.pop) == self.population_size:
-            if _population_candidate_sort_key(a) >= _population_candidate_sort_key(
-                self.pop[-1]
-            ):
+            if self._candidate_sort_key(a) >= self._candidate_sort_key(self.pop[-1]):
                 return
             # Remove the worst candidate (best-first).
             del self.pop[-1]
@@ -284,7 +296,7 @@ class Population:
         # add the new candidate
         a.info["looks_like"] = 0
         self.pop.append(a)
-        self.pop.sort(key=_population_candidate_sort_key)
+        self.pop.sort(key=self._candidate_sort_key)
 
     def __get_fitness__(self, indecies, with_history=True):
         """Calculates the fitness using the formula from
@@ -481,6 +493,17 @@ class FitnessStrategyPopulation(Population):
             run_id=run_id,
         )
 
+    def _candidate_rank_score(self, atoms: Atoms) -> float:
+        """Compute and stamp strategy-specific fitness for ``atoms`` (higher is better)."""
+        fitness = calculate_fitness(
+            energy=-_raw_score(atoms),
+            atoms=atoms,
+            strategy=self.fitness_strategy,
+            diversity_scorer=self.diversity_scorer,
+        )
+        set_fitness_in_atoms(atoms, fitness, self.fitness_strategy)
+        return float(fitness)
+
     def __get_fitness__(self, indecies, with_history=True):
         """Calculate fitness based on configured strategy.
 
@@ -499,23 +522,7 @@ class FitnessStrategyPopulation(Population):
             return super().__get_fitness__(indecies, with_history)
 
         # Calculate fitness for each candidate
-        fitness_values = []
-        for i in indecies:
-            atoms = self.pop[i]
-            energy = -_raw_score(atoms)
-
-            # Calculate fitness based on strategy
-            fitness = calculate_fitness(
-                energy=energy,
-                atoms=atoms,
-                strategy=self.fitness_strategy,
-                diversity_scorer=self.diversity_scorer,
-            )
-
-            # Store fitness in atoms for later retrieval
-            set_fitness_in_atoms(atoms, fitness, self.fitness_strategy)
-
-            fitness_values.append(fitness)
+        fitness_values = [self._candidate_rank_score(self.pop[i]) for i in indecies]
 
         # Normalize fitness to a strictly positive range (0.1..1.0) so even the
         # lowest-scoring candidate retains non-zero selection weight for pairing.
@@ -554,6 +561,10 @@ class FitnessStrategyPopulation(Population):
                 self._generation_count % self.diversity_update_interval == 0
                 and self.pop
             ):
-                # Add best new structure to references
-                best = max(self.pop, key=_raw_score)
+                # Add best structure under the active strategy to references,
+                # then refresh fitnesses and population ordering immediately.
+                best = max(self.pop, key=self._candidate_rank_score)
                 self.diversity_scorer.add_reference(best)
+                for atoms in self.pop:
+                    self._candidate_rank_score(atoms)
+                self.pop.sort(key=self._candidate_sort_key)

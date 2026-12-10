@@ -18,16 +18,10 @@ from scgo.cluster_adsorbate.placement import (
     place_fragments_on_core,
     radii_derived_height_bounds,
 )
-from scgo.cluster_adsorbate.sites import clear_surface_site_cache
+from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.exceptions import SCGOValidationError
-from tests.helpers import oh_template as _oh_template
-
-
-@pytest.fixture(autouse=True)
-def _clear_site_cache() -> None:
-    clear_surface_site_cache()
-    yield
-    clear_surface_site_cache()
+from scgo.initialization.atomic_radii import get_covalent_radius
+from tests.helpers import oh_template
 
 
 def _pt3_triangle() -> Atoms:
@@ -44,32 +38,38 @@ def _pt3_triangle() -> Atoms:
 
 def test_radii_derived_height_bounds_positive() -> None:
     core = _pt3_triangle()
-    frag = _oh_template()
+    frag = oh_template()
     h_min, h_max = radii_derived_height_bounds(frag, core, anchor_index=0)
-    assert h_min > 0.0
-    assert h_max > h_min
+    r_o = get_covalent_radius("O")
+    r_pt = get_covalent_radius("Pt")
+    assert h_min == pytest.approx(0.7 * (r_o + r_pt), abs=1e-12)
+    assert h_max == pytest.approx(1.2 * (r_o + r_pt), abs=1e-12)
 
 
 def test_ranked_placement_succeeds_with_few_attempts() -> None:
     core = _pt3_triangle()
-    frag = _oh_template()
+    frag = oh_template()
     cfg = ClusterAdsorbateConfig(max_placement_attempts=20)
     rng = default_rng(42)
     placed = place_fragment_on_cluster(core, frag, rng, cfg, bond_axis=(0, 1))
     assert placed is not None
     assert len(placed) == 2
+    assert placed.get_distance(0, 1) == pytest.approx(0.96, abs=1e-6)
+    ok, err = validate_combined_cluster_structure(core + placed)
+    assert ok, err
 
 
 def test_multi_fragment_placement_with_relaxation() -> None:
     core = _pt3_triangle()
-    oh1 = _oh_template()
-    oh2 = _oh_template()
+    oh1 = oh_template()
+    oh2 = oh_template()
     cfg = ClusterAdsorbateConfig(max_placement_attempts=120)
     rng = default_rng(7)
     first = place_fragment_on_cluster(
         core, oh1, rng, cfg, bond_axis=(0, 1), anchor_index=0
     )
     assert first is not None
+    assert first.get_distance(0, 1) == pytest.approx(0.96, abs=1e-6)
     combined = core + first
     second = place_fragment_on_cluster(
         core,
@@ -82,6 +82,9 @@ def test_multi_fragment_placement_with_relaxation() -> None:
         clash_atoms=combined,
     )
     assert second is not None
+    assert second.get_distance(0, 1) == pytest.approx(0.96, abs=1e-6)
+    ok, err = validate_combined_cluster_structure(combined + second)
+    assert ok, err
 
 
 def _ooh_template() -> Atoms:
@@ -101,7 +104,7 @@ def _hydrogen_points_outward(core: Atoms, placed: Atoms) -> bool:
 
 
 def test_infer_bond_axis_for_single_neighbor_anchors() -> None:
-    assert infer_fragment_bond_axis(_oh_template(), 0) == (0, 1)
+    assert infer_fragment_bond_axis(oh_template(), 0) == (0, 1)
     assert infer_fragment_bond_axis(_ooh_template(), 0) == (0, 1)
     assert infer_fragment_bond_axis(Atoms("O", positions=[[0.0, 0.0, 0.0]]), 0) is None
     assert infer_fragment_bond_axis(molecule("H2O"), 0) is None
@@ -111,7 +114,7 @@ def test_omitted_bond_axis_points_oh_hydrogen_outward() -> None:
     core = _pt3_triangle()
     placed = place_fragment_on_cluster(
         core,
-        _oh_template(),
+        oh_template(),
         default_rng(3),
         ClusterAdsorbateConfig(max_placement_attempts=20),
     )
@@ -123,7 +126,7 @@ def test_explicit_bond_axis_is_not_replaced() -> None:
     core = _pt3_triangle()
     placed = place_fragment_on_cluster(
         core,
-        _oh_template(),
+        oh_template(),
         default_rng(4),
         ClusterAdsorbateConfig(max_placement_attempts=30),
         bond_axis=(1, 0),
@@ -141,7 +144,7 @@ def test_exhausted_placement_logs_only_at_debug(caplog, monkeypatch) -> None:
     with caplog.at_level(logging.INFO, logger=logger_name):
         placed = place_fragment_on_cluster(
             _pt3_triangle(),
-            _oh_template(),
+            oh_template(),
             default_rng(5),
             ClusterAdsorbateConfig(max_placement_attempts=2),
         )
@@ -152,7 +155,7 @@ def test_exhausted_placement_logs_only_at_debug(caplog, monkeypatch) -> None:
     with caplog.at_level(logging.DEBUG, logger=logger_name):
         place_fragment_on_cluster(
             _pt3_triangle(),
-            _oh_template(),
+            oh_template(),
             default_rng(5),
             ClusterAdsorbateConfig(max_placement_attempts=2),
         )
@@ -188,7 +191,7 @@ def test_surface_site_cache_reuses_hull_for_identical_core() -> None:
 
 def test_radii_bounds_and_height_window_validation() -> None:
     core = _pt3_triangle()
-    oh = _oh_template()
+    oh = oh_template()
     with pytest.raises(SCGOValidationError, match="anchor_index"):
         radii_derived_height_bounds(oh, core, anchor_index=5)
     with pytest.raises(SCGOValidationError, match="site_index"):
@@ -202,7 +205,7 @@ def test_radii_bounds_and_height_window_validation() -> None:
 def test_place_fragments_on_core_mixed_lengths_with_bond_axis() -> None:
     """Monatomic fragments ignore multi-atom bond_axis in mixed fragment lists."""
     core = _pt3_triangle()
-    oh = _oh_template()
+    oh = oh_template()
     h_atom = Atoms("H", positions=[[0.0, 0.0, 0.0]], pbc=False)
     out = place_fragments_on_core(
         core,
@@ -218,5 +221,9 @@ def test_place_fragments_on_core_mixed_lengths_with_bond_axis() -> None:
     )
     assert out is not None
     combined, site_types = out
-    assert len(combined) == 6
+    assert combined.get_chemical_symbols() == ["Pt", "Pt", "Pt", "O", "H", "H"]
+    assert combined.get_distance(3, 4) == pytest.approx(0.96, abs=1e-6)
+    ok, err = validate_combined_cluster_structure(combined)
+    assert ok, err
     assert len(site_types) == 2
+    assert set(site_types).issubset({"vertex", "edge", "facet", "directional_fallback"})

@@ -36,9 +36,11 @@ class _DispersionUnset:
 
 
 DISPERSION_UNSET: _DispersionUnset = _DispersionUnset()
-# Internal only. Public signatures use ``str | None`` so docs do not link
-# this private marker; ``None`` turns the correction off, and omitting the
-# argument (the marker) follows the MatPES default.
+# Static type alias used on ``MACE`` and ``TorchSimBatchRelaxer`` signatures so
+# ``DISPERSION_UNSET`` type-checks cleanly; ``None`` turns the correction off,
+# and omitting the argument follows the MatPES default. Sphinx ignores the
+# private ``_DispersionUnset`` marker cross-reference via ``nitpick_ignore`` in
+# ``docs/source/conf.py``.
 DispersionXC = str | None | _DispersionUnset
 
 

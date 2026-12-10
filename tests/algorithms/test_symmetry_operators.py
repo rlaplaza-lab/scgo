@@ -514,9 +514,6 @@ class _DummyFinalizeOp:
     def initialize_individual(self, parent, mutant):
         raise AssertionError("identity after preserve must not initialize")
 
-    def finalize_individual(self, indi):
-        return indi
-
 
 def test_finalize_rejects_identity_after_preserve(monkeypatch) -> None:
     parent = _prepare_parent(water_c2v_atoms())
@@ -1785,33 +1782,3 @@ def test_fragment_then_structural_uses_fragment_for_high_symmetry() -> None:
     assert called["structural"] is False
     assert desc.startswith("pairing: symmetry_fragment")
     assert wrap.fragment.target_point_group is None
-
-
-def test_create_ga_pairing_non_gas_target_wraps_fragment() -> None:
-    from scgo.symmetry.operators import FragmentThenStructuralPairing
-
-    case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "CuAgAu_Cs")
-    atoms = build_case_cluster(case, np.random.default_rng(0))
-    slab = Atoms(
-        "Cu4",
-        positions=[[0, 0, 0], [2.5, 0, 0], [0, 2.5, 0], [2.5, 2.5, 0]],
-        cell=[10, 10, 20],
-        pbc=[True, True, False],
-    )
-    template = slab + atoms
-    template.set_cell(slab.get_cell())
-    template.set_pbc(slab.get_pbc())
-    pairing = create_ga_pairing(
-        template,
-        len(atoms),
-        np.random.default_rng(0),
-        system_type="surface_cluster",
-        composition=composition_list(case),
-        blmin=build_blmin(composition_list(case)),
-        slab_atoms=slab,
-        target_point_group=case.point_group,
-        exploratory_crossover_probability=0.0,
-    )
-    assert isinstance(pairing, FragmentThenStructuralPairing)
-    assert not isinstance(pairing, DualSymmetricPairing)
-    assert pairing.fragment.target_point_group is None

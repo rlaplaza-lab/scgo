@@ -113,24 +113,14 @@ def attach_slab_constraints(
     else:
         slab_positions = atoms.get_positions()[:n_slab]
 
-    if n_relax_top_slab_layers is not None:
-        fixed, _mobile = resolve_slab_mobile_or_fixed_indices(
-            np.asarray(slab_positions),
-            surface_normal_axis,
-            n_relax_top_slab_layers=n_relax_top_slab_layers,
-            threshold=layer_cluster_threshold_ang,
-        )
-        fix_idx = sorted(fixed)
-        _replace_slab_fixatoms(atoms, fix_idx or None)
-        return
-
-    if n_fix_bottom_slab_layers is None:
+    if n_relax_top_slab_layers is None and n_fix_bottom_slab_layers is None:
         _replace_slab_fixatoms(atoms, None)
         return
 
     fixed, _mobile = resolve_slab_mobile_or_fixed_indices(
         np.asarray(slab_positions),
         surface_normal_axis,
+        n_relax_top_slab_layers=n_relax_top_slab_layers,
         n_fix_bottom_slab_layers=n_fix_bottom_slab_layers,
         threshold=layer_cluster_threshold_ang,
     )

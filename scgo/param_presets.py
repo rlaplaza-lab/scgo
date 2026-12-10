@@ -163,11 +163,11 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "binding_penetration_tolerance_a": 0.1,
     "layer_cluster_threshold_ang": 0.4,
     "neb_interpolation_bond_tolerance_a": 0.5,
-    # None = all selected bands in one ParallelNEBBatch.
+    # None = no explicit band-count cap (chunked by atom budget below).
     "parallel_neb_max_bands": None,
-    # Atom budget per fused force batch (sum of n_images * n_atoms), used when
-    # parallel_neb_max_bands is None. Gas cells are small, so a larger budget
-    # keeps the GPU saturated; parallel_neb_max_bands still overrides it.
+    # Atom budget per fused force batch (sum of n_images * n_atoms). Both band
+    # and atom caps apply simultaneously when set; gas cells are small, so a
+    # larger atom budget keeps the GPU saturated.
     "parallel_neb_max_batch_atoms": 6000,
 }
 
@@ -201,10 +201,10 @@ _SURFACE_TS_NEB_DEFAULTS: dict[str, Any] = {
     # still OOMs is retried once at half the atom budget before its bands fail,
     # so lower this (down to 1) only for very large slab cells.
     "parallel_neb_max_bands": 4,
-    # Atom budget per fused force batch (sum of n_images * n_atoms), applied
-    # when parallel_neb_max_bands is cleared to None. Kept at/below the previous
-    # 4-band x ~130-atom x 7-image path (~3.6k) so the on-disk memory-scaler
-    # cache bucket is reused instead of re-probed.
+    # Atom budget per fused force batch (sum of n_images * n_atoms); both band
+    # and atom caps apply simultaneously. Kept at/below the previous 4-band x
+    # ~130-atom x 7-image path (~3.6k) so the on-disk memory-scaler cache bucket
+    # is reused instead of re-probed.
     "parallel_neb_max_batch_atoms": 4000,
 }
 
@@ -360,7 +360,6 @@ def _get_default_params_template() -> GLOptimizerParams:
                 "use_adaptive_mutations": True,
                 "stagnation_trigger": 4,
                 "stagnation_full_trigger": 8,
-                "recovery_window": 2,
                 "aggressive_burst_multiplier": 1.8,
                 "max_mutation_probability": 0.65,
                 "early_stopping_niter": 10,  # Stop if no improvement after N generations
@@ -692,7 +691,8 @@ def get_default_uma_params() -> GLOptimizerParams:
 
     Pass as-is to ``run_*`` or override keys. For typical campaigns with default
     GA settings: ``niter_local_relaxation`` is ``"auto"`` and the TorchSim relaxer
-    uses 250 max steps in that case. Autobatcher and memory-probe defaults follow
+    is attached with ``max_steps=None``, resolved at run time from
+    ``niter_local_relaxation``. Autobatcher and memory-probe defaults follow
     :class:`~scgo.calculators.TorchSimBatchRelaxer` (``autobatcher`` None: CUDA on, CPU off). Use
     :func:`get_uma_ga_benchmark_params` when you need the same structure as the MACE
     benchmark preset (fixed local steps, explicit autobatcher/expected_max_atoms).

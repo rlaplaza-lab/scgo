@@ -83,3 +83,12 @@ def get_child_rng_or_none(
         New child RNG if parent was provided, otherwise None.
     """
     return create_child_rng(rng) if rng is not None else None
+
+
+__all__ = [
+    "create_child_rng",
+    "ensure_rng",
+    "ensure_rng_or_create",
+    "get_child_rng_or_none",
+    "offspring_rng_triple",
+]

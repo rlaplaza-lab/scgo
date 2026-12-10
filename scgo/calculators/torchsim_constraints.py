@@ -1,11 +1,14 @@
 """TorchSim-side constraint implementations not provided by upstream torch-sim.
 
-torch-sim ships ``FixAtoms``, ``FixCom`` and ``FixSymmetry`` but no bond-length
-constraint. SCGO needs to honor ASE ``FixBondLengths`` during batched TorchSim
-relaxation, so this module provides a TorchSim ``Constraint`` that restores
-fixed bond lengths after every optimizer step, mirroring the ASE
-``FixBondLengths`` semantics (project positions and forces so the constrained
-relative distances are preserved).
+torch-sim ships ``FixAtoms``, ``FixCom`` and ``FixSymmetry`` but neither a
+bond-length constraint nor a molecular point-group projector. This module
+provides:
+
+- :class:`TorchSimFixBondLengths`: convergent iterative SHAKE/RATTLE bond-length
+  constraint honoring ASE ``FixBondLengths`` and :class:`torch_sim.constraints.FixAtoms`
+  (fixed endpoints treated as infinitely massive).
+- :class:`TorchSimPointGroupProjection`: exact bare-gas point-group position and
+  force projector backed by ``libmolsymm``.
 """
 
 from __future__ import annotations
@@ -200,6 +203,11 @@ class TorchSimFixBondLengths(Constraint):
         else:
             self.system_idx = _as_tensor(
                 system_idx, dtype=torch.long, device=target_device
+            )
+        if self.system_idx.ndim != 1 or self.system_idx.shape[0] != self.pairs.shape[0]:
+            raise SCGOValidationError(
+                "FixBondLengths system_idx must have shape "
+                f"({self.pairs.shape[0]},), got {tuple(self.system_idx.shape)}"
             )
         if fixed_atom_indices is None:
             self.fixed_atom_indices = torch.empty(
@@ -758,6 +766,12 @@ class TorchSimPointGroupProjection(Constraint):
         offsets: list[int] = []
         sys_ids: list[int] = []
         for c in pg_constraints:
+            if c.point_group != first.point_group or c.tol != first.tol:
+                raise SCGOValidationError(
+                    f"{cls.__name__}.merge requires matching point_group and tol "
+                    f"across merged constraints; got ({first.point_group!r}, "
+                    f"tol={first.tol}) vs ({c.point_group!r}, tol={c.tol})."
+                )
             zs_all.extend(c.atomic_numbers)
             offsets.extend(c.system_offsets)
             sys_ids.extend(c.system_idx)
@@ -880,7 +894,7 @@ def build_torchsim_fixbondlengths_from_ase_batch(
 ) -> TorchSimFixBondLengths | None:
     """Map per-structure ASE ``FixBondLengths`` to one global TorchSim constraint.
 
-    Mirrors :func:`build_torchsim_fixatoms_from_ase_batch`: torch-sim does not
+    Mirrors :func:`~scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch`: torch-sim does not
     read ``atoms.constraints`` so SCGO builds the TorchSim constraint explicitly
     and attaches it to the ``SimState`` before calling ``ts.optimize``.
 

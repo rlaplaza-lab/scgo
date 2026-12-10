@@ -39,21 +39,21 @@ def test_ga_go_generational_smoke(tmp_path, rng):
 def test_ga_go_accepts_optimizer(tmp_path, rng):
     from ase.optimize import LBFGS
 
-    calc = EMT()
-    relaxer = MockRelaxer(max_steps=1)
     minima = ga_go(
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "ga_go_opt"),
-        calculator=calc,
-        relaxer=relaxer,
+        calculator=EMT(),
         niter=1,
         population_size=3,
-        niter_local_relaxation=1,
+        niter_local_relaxation=2,
         batch_size=2,
         optimizer=LBFGS,
+        verbosity=0,
         rng=rng,
+        previous_search_glob=".__scgo_no_prior_runs__/**/*.db",
     )
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
+    assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
 def test_ga_go_optimizer_default_is_fire():
@@ -273,7 +273,15 @@ def test_offspring_build_context_picklable(rng):
         name_map=name_map,
         operators_epoch=0,
     )
-    pickle.loads(pickle.dumps(ctx))
+    unpickled = pickle.loads(pickle.dumps(ctx))
+    assert unpickled.n_to_optimize == 3
+    assert unpickled.composition == composition
+    assert unpickled.blmin == blmin
+    assert unpickled.system_type == "gas_cluster"
+    assert unpickled.current_mutation_probability == pytest.approx(0.3)
+    assert unpickled.name_map == name_map
+    assert len(unpickled.operators_list) == len(operators_list)
+    assert unpickled.atoms_template.calc is None
 
 
 def test_ga_go_parallel_offspring_handles_worker_failures(tmp_path, rng, monkeypatch):
@@ -558,8 +566,17 @@ def test_per_gen_max_targets_population_when_batch_size_none(tmp_path, rng):
     assert sum(rec_capped.batch_sizes) == 8
 
 
-def test_ga_fast_prefilter_disabled_runs_real_pairing(tmp_path, rng):
+def test_ga_fast_prefilter_disabled_runs_real_pairing(tmp_path, rng, monkeypatch):
     """ga_fast_prefilter_enabled=False still passes real blmin to CutAndSplicePairing."""
+    seen_blmins: list[dict] = []
+    real_create_pairing = ga_mod.create_ga_pairing
+
+    def _spy_pairing(*args, **kwargs):
+        seen_blmins.append(dict(kwargs.get("blmin") or {}))
+        return real_create_pairing(*args, **kwargs)
+
+    monkeypatch.setattr(ga_mod, "create_ga_pairing", _spy_pairing)
+    timings: list[dict] = []
     minima = ga_go(
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "ga_no_prefilter"),
@@ -572,10 +589,13 @@ def test_ga_fast_prefilter_disabled_runs_real_pairing(tmp_path, rng):
         ga_fast_prefilter_enabled=False,
         n_jobs_offspring=1,
         verbosity=0,
+        timing_collector=timings,
         rng=rng,
         previous_search_glob=".__scgo_no_prior_runs__/**/*.db",
     )
     assert len(minima) >= 1
+    assert seen_blmins and all(len(b) > 0 for b in seen_blmins)
+    assert timings and timings[-1]["counters"]["offspring_created"] >= 1
 
 
 def test_ga_batch_size_smaller_than_offspring_drains_and_chunks_flush(tmp_path):
@@ -702,11 +722,22 @@ def test_offspring_worker_reuses_pairing_across_epochs(monkeypatch):
         comp, 3, blmin, rng=np.random.default_rng(0), use_adaptive=True
     )
     adaptive0 = get_adaptive_mutation_config(
-        composition=comp, current_generation=0, total_generations=2, use_adaptive=True
+        composition=comp, current_generation=0, total_generations=10, use_adaptive=True
     )
-    adaptive1 = get_adaptive_mutation_config(
-        composition=comp, current_generation=1, total_generations=2, use_adaptive=True
-    )
+    adaptive1 = dict(adaptive0)
+    adaptive1["rattle_strength"] = 0.91
+    adaptive1["operator_weights"] = {
+        **dict(adaptive0["operator_weights"]),
+        "rattle": 2.5,
+        "rotational": 0.01,
+    }
+    adaptive2 = dict(adaptive0)
+    adaptive2["rattle_strength"] = 0.27
+    adaptive2["operator_weights"] = {
+        **dict(adaptive0["operator_weights"]),
+        "rattle": 0.05,
+        "rotational": 2.5,
+    }
     ctx = ga_mod.OffspringBuildContext(
         atoms_template=tmpl.copy(),
         n_to_optimize=3,
@@ -750,7 +781,10 @@ def test_offspring_worker_reuses_pairing_across_epochs(monkeypatch):
         p2.positions += 0.1
         p2.info = {"confid": 2, "key_value_pairs": {}, "data": {}}
 
-        for epoch, cfg in [(1, adaptive1), (1, adaptive1), (2, adaptive1)]:
+        rattle_idx = name_map["rattle"]
+        rot_idx = name_map["rotational"]
+
+        for epoch, cfg in [(1, adaptive1), (1, adaptive1)]:
             ga_mod._build_offspring_worker(
                 {
                     "index": 0,
@@ -764,6 +798,28 @@ def test_offspring_worker_reuses_pairing_across_epochs(monkeypatch):
                     "current_mutation_probability": 0.0,
                 }
             )
+        weights_epoch1 = list(ga_mod._OFFSPRING_WORKER_STATE["mutation_weights"])
+        rattle_op = ga_mod._OFFSPRING_WORKER_STATE["operators"][rattle_idx]
+        assert rattle_op.rattle_strength == pytest.approx(0.91)
+        assert weights_epoch1[rattle_idx] > weights_epoch1[rot_idx]
+
+        ga_mod._build_offspring_worker(
+            {
+                "index": 0,
+                "a1": p1.copy(),
+                "a2": p2.copy(),
+                "mobile_only": False,
+                "mutation_only": False,
+                "task_seed": 125,
+                "operators_epoch": 2,
+                "adaptive_config": adaptive2,
+                "current_mutation_probability": 0.0,
+            }
+        )
+        weights_epoch2 = list(ga_mod._OFFSPRING_WORKER_STATE["mutation_weights"])
+        assert rattle_op.rattle_strength == pytest.approx(0.27)
+        assert weights_epoch2[rot_idx] > weights_epoch2[rattle_idx]
+        assert weights_epoch2 != weights_epoch1
 
         assert load_calls["n"] == 0
         assert ga_mod._OFFSPRING_WORKER_STATE["pairing"] is initial_pairing
@@ -814,16 +870,19 @@ def test_ga_go_reports_mutation_counters(tmp_path, rng):
         population_size=4,
         niter_local_relaxation=1,
         batch_size=2,
+        use_adaptive_mutations=False,
+        mutation_probability=1.0,
         rng=rng,
         timing_collector=payloads,
     )
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
     assert payloads, "timing collector received no payload"
     counters = payloads[-1]["counters"]
     assert counters["offspring_attempts_total"] > 0
     assert counters["offspring_created"] > 0
-    assert counters["offspring_mutations_requested"] >= 0
+    assert counters["offspring_mutations_requested"] > 0
     assert (
-        counters["offspring_mutations_applied"]
+        0
+        < counters["offspring_mutations_applied"]
         <= counters["offspring_mutations_requested"]
     )

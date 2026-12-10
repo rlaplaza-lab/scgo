@@ -24,8 +24,9 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
     VACUUM_DEFAULT,
 )
-from scgo.symmetry.assembly import _group_order_hint, build_wyckoff_cluster
+from scgo.symmetry.assembly import build_wyckoff_cluster
 from scgo.symmetry.policy import (
+    _group_order_hint,
     iter_finite_point_groups,
     normalize_point_group,
     require_point_group_label,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase.data import atomic_numbers
+from ase.geometry import find_mic
 from numpy.random import default_rng
 
 from scgo.exceptions import SCGOValidationError
@@ -25,7 +26,6 @@ from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.presets import (
     GRAPHITE_INTERLAYER_DISTANCE,
     HOPG_5X5_CELL_HEIGHT_ANGSTROM,
-    HOPG_5X5_MIN_Z_CLEARANCE_ANGSTROM,
     HOPG_5X5_REPEAT_XY,
     HOPG_5X5_VACUUM,
     build_hopg_5x5_graphite_slab,
@@ -75,11 +75,24 @@ def test_monovacancy_removes_one_and_records_info() -> None:
 
 def test_reconstruct_does_not_change_count() -> None:
     pristine = build_graphene_slab(nx=4, ny=4)
+    unreconstructed = build_monovacancy_graphene_slab(nx=4, ny=4, reconstruct=False)
     defective = build_monovacancy_graphene_slab(
         nx=4, ny=4, reconstruct=True, reconstruction_shift=0.10
     )
-    assert len(defective) == len(pristine) - 1
-    assert "vacancy_cartesian_angstrom" in defective.info
+    assert len(defective) == len(pristine) - 1 == len(unreconstructed)
+    vac = np.asarray(defective.info["vacancy_cartesian_angstrom"], dtype=float)
+    _, vac_dists = find_mic(
+        unreconstructed.get_positions() - vac, defective.cell, defective.pbc
+    )
+    neighbors = np.argsort(vac_dists)
+    _, shift_dists = find_mic(
+        defective.get_positions() - unreconstructed.get_positions(),
+        defective.cell,
+        defective.pbc,
+    )
+    assert shift_dists[neighbors[0]] == pytest.approx(0.10, abs=1e-9)
+    assert shift_dists[neighbors[1]] == pytest.approx(0.10, abs=1e-9)
+    assert np.allclose(shift_dists[neighbors[2:]], 0.0, atol=1e-12)
 
 
 def test_make_graphene_surface_config_monovacancy() -> None:
@@ -92,9 +105,16 @@ def test_make_graphene_surface_config_monovacancy() -> None:
 
 
 def test_defected_graphite_records_vacancy() -> None:
-    slab = build_defected_graphite_slab(n_vacancies=1, seed=0)
+    slab = build_defected_graphite_slab(n_vacancies=2, seed=0)
     assert "vacancy_cartesian_angstrom" in slab.info
     assert "vacancy_removed_original_index_zero_based" in slab.info
+    vacs = slab.info["vacancies_cartesian_angstrom"]
+    assert len(vacs) == 2
+    assert vacs[0] == slab.info["vacancy_cartesian_angstrom"]
+    assert not np.allclose(vacs[0], vacs[1])
+    z_top = float(np.max(slab.get_positions()[:, 2]))
+    for vac in vacs:
+        assert float(vac[2]) == pytest.approx(z_top, abs=1e-9)
 
     cfg = make_defected_graphite_surface_config(
         slab_layers=3, slab_repeat_xy=2, n_vacancies=1, seed=0
@@ -115,29 +135,31 @@ def test_defected_graphite_records_vacancy() -> None:
 
 def test_graphite_vacuum_is_total_padding() -> None:
     mono = build_graphite_slab(layers=1, vacuum=12.0, repeat_xy=2)
-    assert mono.cell[2, 2] == pytest.approx(12.0)
-    assert abs(float(mono.get_positions()[0, 2]) - 6.0) < 1.0
+    assert mono.cell[2, 2] == pytest.approx(12.0, abs=1e-9)
+    assert np.allclose(mono.get_positions()[:, 2], 6.0, atol=1e-9)
     bi = build_graphite_slab(layers=2, vacuum=12.0, repeat_xy=2)
-    assert bi.cell[2, 2] == pytest.approx(GRAPHITE_INTERLAYER_DISTANCE + 12.0)
+    assert bi.cell[2, 2] == pytest.approx(GRAPHITE_INTERLAYER_DISTANCE + 12.0, abs=1e-9)
+    assert float(bi.get_positions()[:, 2].min()) == pytest.approx(6.0, abs=1e-9)
+    assert float(bi.cell[2, 2] - bi.get_positions()[:, 2].max()) == pytest.approx(
+        6.0, abs=1e-9
+    )
 
 
 def test_hopg_5x5_benchmark_slab_size() -> None:
     slab = build_hopg_5x5_graphite_slab()
     assert len(slab) == 150
-    assert slab.cell[2, 2] == pytest.approx(HOPG_5X5_CELL_HEIGHT_ANGSTROM)
+    assert slab.cell[2, 2] == pytest.approx(HOPG_5X5_CELL_HEIGHT_ANGSTROM, abs=1e-9)
     assert slab.cell[2, 2] == pytest.approx(
-        HOPG_5X5_VACUUM + 2 * GRAPHITE_INTERLAYER_DISTANCE
+        HOPG_5X5_VACUUM + 2 * GRAPHITE_INTERLAYER_DISTANCE, abs=1e-9
     )
     in_plane = np.linalg.norm(np.asarray(slab.cell)[:2], axis=1)
-    assert in_plane[0] == pytest.approx(in_plane[1], abs=0.05)
-    assert in_plane[0] == pytest.approx(HOPG_5X5_REPEAT_XY * 2.46, abs=0.15)
+    assert in_plane[0] == pytest.approx(in_plane[1], abs=1e-9)
+    assert in_plane[0] == pytest.approx(HOPG_5X5_REPEAT_XY * 2.46, abs=1e-9)
     positions = slab.get_positions()
     z_min = float(positions[:, 2].min())
     z_top_clearance = float(slab.cell[2, 2] - positions[:, 2].max())
-    # ASE graphene(formula="C2", vacuum=0) can leave a ~0.5 Å z offset;
-    # the stack is still centered to ~vacuum/2 on each side.
-    assert z_min == pytest.approx(HOPG_5X5_MIN_Z_CLEARANCE_ANGSTROM, abs=1.0)
-    assert z_top_clearance == pytest.approx(HOPG_5X5_MIN_Z_CLEARANCE_ANGSTROM, abs=1.0)
+    assert z_min == pytest.approx(HOPG_5X5_VACUUM / 2.0, abs=1e-9)
+    assert z_top_clearance == pytest.approx(HOPG_5X5_VACUUM / 2.0, abs=1e-9)
 
     hopg_cfg = make_hopg_5x5_graphite_surface_config()
     default_graphite = make_graphite_surface_config()

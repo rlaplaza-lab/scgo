@@ -35,8 +35,8 @@ Entry points
 Shared CLI flags (see ``benchmark.benchmark_common.add_common_benchmark_cli``):
 
 - ``--backend {mace,uma,upet}``: default from ``SCGO_BENCHMARK_BACKEND`` (``mace``)
-- ``--model-name``, ``--seed``, ``--uma-task``, ``--clusters``, ``--niter``,
-  ``--population-size``
+- ``--model-name``, ``--seed``, ``--uma-task``, ``--upet-version``,
+  ``--clusters``, ``--niter``, ``--population-size``
 
 Pytest
 ------

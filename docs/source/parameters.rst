@@ -59,8 +59,9 @@ All high-level ``run_*`` functions follow the same rule:
      - These belong on the ``run_*`` call: ``system_type``,
        ``surface_config``, ``adsorbates``, ``seed``, ``verbosity``,
        ``output_*``. A top-level ``surface_config`` or adsorbate key in
-       ``go_params`` (or ``surface_config`` in ``ts_params``) is enough when
-       the run argument is omitted. If both are set, they must agree.
+       ``go_params`` (or ``surface_config`` / ``cluster_adsorbate_config`` in
+       ``ts_params``) is enough when the run argument is omitted. If both are
+       set, they must agree.
 
 With ``verbosity >= 1``, SCGO logs where defaults came from and which keys you
 overrode. It then logs the resolved GO or TS settings. See :doc:`/api/utils`.
@@ -206,13 +207,16 @@ Runners call :func:`~scgo.runner_api.select_scgo_minima_algorithm` automatically
        a top-level key in ``go_params`` is enough when that argument is omitted.
    * - ``cluster_adsorbate_config``
      - ``None``
-     - Adsorbate placement knobs (in ``go_params`` only)
+     - Adsorbate placement and fallback connectivity knobs
+       (:class:`~scgo.cluster_adsorbate.config.ClusterAdsorbateConfig`);
+       accepted in both ``go_params`` and ``ts_params``.
    * - ``n_jobs``
      - ``1``
-     - Single CPU parallelism knob. ``1`` = sequential; ``-1`` = all CPUs;
-       ``-2`` = all but one CPU; or a positive worker count. Inherited by GA
-       population init, GA offspring, and post-GO validation unless those
-       stages are set explicitly.
+     - Single CPU parallelism knob. ``1`` = sequential; ``-1`` = all available
+       CPUs; ``-2`` = all but one available CPU (both ``-1`` and ``-2`` respect
+       process CPU affinity and cgroup limits); or a positive worker count.
+       Inherited by GA population init, GA offspring, and post-GO validation
+       unless those stages are set explicitly.
    * - ``validation_n_jobs``
      - (optional)
      - Parallel workers for post-GO Hessian/force validation. ``None`` (default)
@@ -288,6 +292,10 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
 .. list-table::
    :widths: 25 10 65
 
+   * - ``optimizer``
+     - ``"FIRE"``
+     - Local optimizer name (or ASE ``Optimizer`` class) when using ASE local
+       relaxation
    * - ``population_size``
      - ``"auto"``
      - Number of structures in each generation. ``"auto"`` widens this when
@@ -298,6 +306,11 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
      - ``"auto"``
      - Number of generations. ``"auto"`` follows how many atoms are moving,
        until the population would pass 1000. See :doc:`/search_effort`.
+   * - ``niter_local_relaxation``
+     - ``"auto"``
+     - Local relaxation step budget per candidate. ``"auto"`` scales with the
+       moving-atom count and is floored at ``400`` on surface GA runs. See
+       :doc:`/search_effort`.
    * - ``mutation_probability``
      - ``0.4``
      - Probability of mutating each structure
@@ -310,6 +323,10 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
    * - ``vacuum``
      - ``10.0``
      - Vacuum around clusters (\ :math:`\AA`)
+   * - ``previous_search_glob``
+     - (optional, ``"**/*.db"``)
+     - Optional override for the glob pattern used to discover prior ``*.db``
+       searches during GA population initialization
    * - ``energy_tolerance``
      - ``0.1`` eV
      - Energy window for in-search and campaign uniqueness (see :doc:`/uniqueness`)
@@ -346,7 +363,7 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
        ``n_jobs_population_init``.
    * - ``write_timing_json``
      - ``False``
-     - Write ``{run_dir}/timing.json``; enables ``go_ts_timing.json`` rollup in ``run_go_ts``
+     - Write ``{run_dir}/timing.json``; enables GO+TS rollup timing JSON in ``run_go_ts*``
    * - ``detailed_timing``
      - ``False``
      - Include per-generation timing
@@ -356,9 +373,6 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
    * - ``stagnation_full_trigger``
      - ``8``
      - Stronger stagnation threshold
-   * - ``recovery_window``
-     - ``2``
-     - Generations to watch after a mutation boost
    * - ``aggressive_burst_multiplier``
      - ``1.8``
      - Mutation-rate multiplier on stagnation
@@ -374,11 +388,25 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
      - ``None``
      - Optional TorchSim relaxer instance
 
+Per-slot overrides are also allowlisted in ``optimizer_params["ga"]`` (and
+``optimizer_params["bh"]``) for ``fitness_strategy``,
+``diversity_reference_db``, ``diversity_max_references``,
+``diversity_update_interval`` (preset slot defaults are ``None``, inheriting
+top-level ``go_params``), ``enforce_adsorbate_subgraph_integrity``, and
+``freeze_adsorbate_internal_geometry``.
+
 **BH** (``optimizer_params["bh"]``):
 
 .. list-table::
    :widths: 25 10 65
 
+   * - ``optimizer``
+     - ``"FIRE"``
+     - Local optimizer name in :func:`~scgo.param_presets.get_default_params`
+       (raw ``bh_go`` defaults to ``"LBFGS"``)
+   * - ``fmax``
+     - ``0.05``
+     - Force convergence (eV/\ :math:`\AA`)
    * - ``niter``
      - ``"auto"``
      - Number of basin-hopping moves. ``"auto"`` grows from a unary three-atom
@@ -386,6 +414,10 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
        between the moving-atom hop count and 1000, and for a slab or an empty
        core scales that hop count by the site term instead of the slot square.
        See :doc:`/search_effort`.
+   * - ``niter_local_relaxation``
+     - ``"auto"``
+     - Local relaxation step budget per trial move (scales with moving-atom
+       count; see :doc:`/search_effort`)
    * - ``temperature``
      - ``1.0`` eV
      - Metropolis energy scale for accepting uphill moves (eV; not a physical temperature)
@@ -445,8 +477,21 @@ system type and rarely need edits.
      - ``"MACE"``
      - Calculator for TS search
    * - ``calculator_kwargs``
-     - ``{}``
-     - Calculator options
+     - ``default_calculator_kwargs(calculator)``
+     - Calculator options, resolved via
+       :func:`~scgo.param_presets.default_calculator_kwargs` (for ``"MACE"``,
+       ``{"model_name": "mace_matpes_0", "dispersion_xc": "r2scan"}``; in
+       ``run_go_ts*``, inherited from merged ``go_params`` unless ``ts_params``
+       changes ``calculator``)
+   * - ``surface_config``
+     - ``None`` (required on surface types)
+     - :class:`~scgo.surface.config.SurfaceSystemConfig` for surface system
+       types; must agree with the run ``surface_config=`` argument when both are
+       set
+   * - ``seed``
+     - ``None``
+     - Optional random seed; must agree with ``seed=`` and
+       ``go_params["seed"]`` when more than one is set
    * - ``max_pairs``
      - ``None``
      - Maximum endpoint pairs that run NEB (``None`` = all survivors). Soft
@@ -460,6 +505,10 @@ system type and rarely need edits.
    * - ``use_torchsim``
      - ``True``
      - Use TorchSim for NEB
+   * - ``torchsim_params``
+     - ``None``
+     - Optional dict of extra overrides merged onto the runner-constructed
+       TorchSim relaxer parameters
    * - ``dedupe_minima``
      - ``True``
      - Drop duplicate GO minima before pairing (GO uniqueness; see
@@ -475,6 +524,22 @@ system type and rarely need edits.
      - ``1.2``
      - Same bond-cutoff spec as GO (float or per-element/pair dict); resolved
        with the same precedence for TS structural gates.
+   * - ``cluster_adsorbate_config``
+     - ``None``
+     - Optional :class:`~scgo.cluster_adsorbate.config.ClusterAdsorbateConfig`;
+       supplies fallback ``structure_connectivity_factor`` for TS validation
+       when ``connectivity_factor`` is omitted.
+   * - ``allow_cluster_fragmentation``
+     - ``True`` (``surface_cluster``, ``surface``, ``surface_adsorbate``) / ``False`` (otherwise)
+     - Allow multiple disconnected mobile core/slab subgroups along NEB paths on
+       surfaces (kept ``False`` by default for ``surface_cluster_adsorbate`` and
+       gas types).
+   * - ``allow_adsorbate_surface_detachment``
+     - ``False``
+     - Allow adsorbate-only mobile subgroups on the slab without cluster contact.
+   * - ``enforce_adsorbate_subgraph_integrity``
+     - ``True``
+     - Require each adsorbate fragment to remain internally connected.
    * - ``similarity_tolerance``
      - ``0.05``
      - Overall shape mismatch for TS uniqueness (same role as GO
@@ -505,7 +570,7 @@ system type and rarely need edits.
        ``similarity_*``)
    * - ``write_timing_json``
      - ``False``
-     - Write ``{ts_run_dir}/timing.json``; enables ``go_ts_timing.json`` rollup in ``run_go_ts``
+     - Write ``{ts_run_dir}/timing.json``; enables ``go_ts_timing.json`` (or ``{path_key}_go_ts_timing.json`` in campaigns)
 
 Unknown ``ts_params`` keys fail fast. They raise
 :class:`~scgo.exceptions.SCGOValidationError` and list the bad keys and the
@@ -659,16 +724,19 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - Batch multiple NEB bands in one TorchSim force eval (all system types)
    * - ``parallel_neb_max_bands``
      - ``None`` / ``4`` (surface)
-     - Explicit cap on concurrent bands in the parallel NEB runner. Surface
-       defaults to ``4`` bands per force batch for OOM safety on large slab
-       cells. When ``None``, bands are chunked by
-       ``parallel_neb_max_batch_atoms`` instead
+     - Cap on concurrent bands per fused parallel NEB force batch. Surface
+       defaults to ``4`` bands per batch for OOM safety on large slab cells.
+       Applies **simultaneously** with ``parallel_neb_max_batch_atoms`` (both
+       bounds hold); setting ``parallel_neb_max_bands=None`` disables only the
+       band-count cap.
    * - ``parallel_neb_max_batch_atoms``
      - ``6000`` / ``4000`` (surface)
      - Atom budget (sum of ``n_images * n_atoms``) per fused parallel NEB force
-       batch, used only when ``parallel_neb_max_bands`` is ``None``. Also sizes
-       the TorchSim relaxer's ``expected_max_atoms`` / ``max_atoms_to_try``. A
-       chunk that hits CUDA OOM is retried once at half the budget
+       batch. Applies **simultaneously** with ``parallel_neb_max_bands``
+       (setting ``parallel_neb_max_batch_atoms=None`` disables only the atom
+       cap). Also sizes the TorchSim relaxer's ``expected_max_atoms`` /
+       ``max_atoms_to_try``. A chunk that hits CUDA OOM is retried once at half
+       the budget.
    * - ``max_endpoint_mismatch``
      - ``None`` (bare gas) / ``1.25`` (gas adsorbate) / ``2.5`` (surface cluster) / ``1.5`` (surface cluster adsorbate) / ``3.0`` (bare surface and surface adsorbate)
      - Geometric gate (Å) on comparator difference. When set, it also enables
@@ -694,8 +762,21 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - ``True``
      - Align endpoints before interpolation
    * - ``neb_interpolation_mic``
-     - ``False`` / ``True``
+     - ``False`` (gas) / ``True`` (surface)
      - Use minimum image convention
+   * - ``neb_surface_cell_remap``
+     - ``False`` (gas) / ``True`` (surface)
+     - Remap product mobile fragments across in-plane periodic lattice images
+       before NEB interpolation
+   * - ``neb_surface_lattice_rotation``
+     - ``False`` / ``True`` (bare ``surface`` only)
+     - Allow in-plane lattice/Kabsch rotation during surface endpoint alignment;
+       ``False`` (and policy AND-gated off) for ``surface_cluster``,
+       ``surface_cluster_adsorbate``, and ``surface_adsorbate``
+   * - ``neb_surface_max_lattice_shift``
+     - ``1``
+     - Maximum integer in-plane lattice shift searched per periodic axis during
+       ``neb_surface_cell_remap``
    * - ``neb_perturb_sigma``
      - ``0.0``
      - Gaussian perturbation on band (Å)
@@ -754,10 +835,9 @@ leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
   the policy default is off, an explicit ``True`` override stays off (same
   gate applies to GO slab final-write alignment).
 - ``neb_surface_max_lattice_shift=1``
-- ``parallel_neb_max_bands=4`` (bands chunked four at a time for large slab
-  cells)
-- ``parallel_neb_max_batch_atoms=4000`` (atom budget used when the band cap is
-  cleared to ``None``)
+- ``parallel_neb_max_bands=4`` and ``parallel_neb_max_batch_atoms=4000`` (both
+  caps apply simultaneously per fused force batch on large slab cells; setting
+  either to ``None`` disables only that cap)
 
 Surface path prep (always on for slab / 2D-PBC bands):
 
@@ -816,9 +896,14 @@ Surface Config
      - ``None``
      - Bottom layers to freeze
    * - ``defect_bias_probability``
-     - ``0.0`` (class) / ``0.5`` if ``monovacancy`` else ``0.0`` (preset)
-     - Fraction (0.0 to 1.0) of placements biased onto a recorded slab vacancy;
-       ignored when the slab has no vacancy (see :doc:`/surface_slab_guide`).
+     - ``0.0`` (class & pristine/doped presets) / ``0.5`` (all vacancy presets)
+     - Fraction (0.0 to 1.0) of placements biased onto a recorded slab vacancy.
+       Defaults to ``0.5`` on all vacancy presets
+       (``make_defected_graphite_surface_config``,
+       ``make_hopg_5x5_defected_graphite_surface_config``, and
+       ``make_graphene_surface_config(..., monovacancy=True)``) and ``0.0``
+       otherwise; ignored when the slab has no vacancy (see
+       :doc:`/surface_slab_guide`).
    * - ``comparator_use_mic``
      - ``True``
      - Use MIC in structure comparator on surfaces
@@ -843,10 +928,14 @@ Surface Config
    Use only one of the layer options, not both. See :doc:`/api/surface`.
 
 .. note::
-   Graphite and defected-graphite presets pass **0.5 / 1.0 Å**; graphene and
-   n-doped graphite pass **0.5 / 1.5 Å**. Those bands are intersected with the
-   covalent window. ``make_surface_config`` passes **2.0 / 3.5 Å** the same way.
-   The class default is ``None``. See :doc:`/surface_slab_guide`.
+   All graphite and graphene presets leave ``adsorption_height_min`` and
+   ``adsorption_height_max`` as ``None`` (matching the
+   :class:`~scgo.surface.config.SurfaceSystemConfig` class default) so
+   deposition samples the full species-derived covalent window from
+   ``0.7 * (r_i + r_j)`` to ``connectivity_factor * (r_i + r_j)``. Only the
+   generic :func:`~scgo.surface.make_surface_config` helper defaults to
+   **2.0 / 3.5 Å**, intersected with that covalent window. See
+   :doc:`/surface_slab_guide`.
 
 .. note::
    Graphite and graphene presets default to the HOPG 5×5 × 3-layer footprint
@@ -876,6 +965,18 @@ Adsorbate Config
    * - ``blmin_ratio``
      - ``0.7``
      - Steric floor. Placement does not go below ``0.7``.
+   * - ``cell_margin``
+     - ``6.0``
+     - Extra cubic cell padding (\ :math:`\AA`) around combined gas-phase
+       core + adsorbate structures.
+   * - ``random_spin_about_normal``
+     - ``True``
+     - Randomly spin multi-atom fragments around the outward site normal during
+       placement.
+   * - ``validate_combined_structure``
+     - ``True``
+     - Run combined steric and connectivity validation on placed core +
+       adsorbate structures.
    * - ``structure_min_distance_factor``
      - ``0.7``
      - Same floor for the combined-structure check.
@@ -883,6 +984,13 @@ Adsorbate Config
      - ``1.2``
      - Fallback bond-cutoff spec (float or dict; same forms as top-level
        ``connectivity_factor``) when the GO/TS param is omitted.
+   * - ``structure_check_clashes``
+     - ``True``
+     - Enforce steric clash checking during combined-structure validation.
+   * - ``structure_check_connectivity``
+     - ``True``
+     - Enforce connectivity checking during combined-structure validation
+       (suppressed for slab-only placement where supported-deposit rules apply).
 
 See Also
 ----------

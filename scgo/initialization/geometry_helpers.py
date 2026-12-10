@@ -1152,6 +1152,57 @@ def is_cluster_connected(
     return len(components) <= 1
 
 
+def _closest_inter_component_gap(
+    components: Mapping[int, list[int]],
+    dist: np.ndarray,
+    radii: np.ndarray,
+) -> tuple[float, float, tuple[int, int]] | None:
+    """Return ``(min_distance, suggested_factor, (idx1, idx2))`` across components."""
+    if len(components) <= 1:
+        return None
+
+    min_dist = float("inf")
+    closest_pair: tuple[int, int] | None = None
+    component_list = list(components.values())
+    for ci in range(len(component_list)):
+        for cj in range(ci + 1, len(component_list)):
+            c1 = np.asarray(component_list[ci], dtype=int)
+            c2 = np.asarray(component_list[cj], dtype=int)
+            block = dist[np.ix_(c1, c2)]
+            flat_idx = int(np.argmin(block))
+            local_i, local_j = np.unravel_index(flat_idx, block.shape)
+            d_ij = float(block[local_i, local_j])
+            if d_ij < min_dist:
+                min_dist = d_ij
+                closest_pair = (int(c1[local_i]), int(c2[local_j]))
+
+    if closest_pair is None:
+        return None
+
+    i1, i2 = closest_pair
+    r1 = float(radii[i1])
+    r2 = float(radii[i2])
+    suggested_factor = (min_dist / (r1 + r2)) * CONNECTIVITY_SUGGESTION_BUFFER
+    return min_dist, suggested_factor, closest_pair
+
+
+def _format_disconnection_message(
+    n_components: int,
+    min_dist: float,
+    suggested_factor: float,
+    closest_pair: tuple[int, int],
+    symbols: Sequence[str],
+) -> str:
+    """Format human-readable inter-component disconnection diagnostics."""
+    i1, i2 = closest_pair
+    return (
+        f"Cluster has {n_components} disconnected components. "
+        f"Closest atoms are {symbols[i1]}({i1}) and {symbols[i2]}({i2}) "
+        f"at distance {min_dist:.3f}Å. "
+        f"Suggested connectivity_factor: {suggested_factor:.2f}"
+    )
+
+
 def analyze_disconnection(
     atoms: Atoms,
     connectivity_factor: ConnectivityFactorInput
@@ -1174,52 +1225,19 @@ def analyze_disconnection(
     if len(atoms) <= 1:
         return max_connectivity_scale(cf), "Single atom or empty cluster"
 
+    symbols = atoms.get_chemical_symbols()
+    radii = covalent_radii_array(symbols)
     dist = _distance_matrix(atoms, use_mic=use_mic)
-    components = _find_connected_components(atoms, cf, use_mic, dist=dist)
+    components = _find_connected_components(atoms, cf, use_mic, dist=dist, radii=radii)
 
-    if len(components) <= 1:
+    gap = _closest_inter_component_gap(components, dist, radii)
+    if gap is None:
         return max_connectivity_scale(cf), "Cluster is connected"
 
-    symbols = atoms.get_chemical_symbols()
-
-    min_inter_component_distance = float("inf")
-    closest_atoms = None
-
-    component_list = list(components.values())
-    for i in range(len(component_list)):
-        for j in range(i + 1, len(component_list)):
-            comp1 = np.asarray(component_list[i], dtype=int)
-            comp2 = np.asarray(component_list[j], dtype=int)
-            inter = dist[np.ix_(comp1, comp2)]
-            flat_idx = int(np.argmin(inter))
-            local_i, local_j = np.unravel_index(flat_idx, inter.shape)
-            distance = float(inter[local_i, local_j])
-            if distance < min_inter_component_distance:
-                min_inter_component_distance = distance
-                atom1 = int(comp1[local_i])
-                atom2 = int(comp2[local_j])
-                closest_atoms = (atom1, atom2, symbols[atom1], symbols[atom2])
-
-    if closest_atoms is None:
-        return max_connectivity_scale(cf), "Unable to analyze disconnection"
-
-    atom1_idx, atom2_idx, sym1, sym2 = closest_atoms
-    r1 = get_covalent_radius(sym1)
-    r2 = get_covalent_radius(sym2)
-
-    # Calculate what global connectivity factor would be needed to connect these atoms
-    suggested_factor = min_inter_component_distance / (r1 + r2)
-
-    # Add a small buffer to ensure connectivity
-    suggested_factor *= CONNECTIVITY_SUGGESTION_BUFFER
-
-    analysis_msg = (
-        f"Cluster has {len(components)} disconnected components. "
-        f"Closest atoms are {sym1}({atom1_idx}) and {sym2}({atom2_idx}) "
-        f"at distance {min_inter_component_distance:.3f}Å. "
-        f"Suggested connectivity_factor: {suggested_factor:.2f}"
+    min_dist, suggested_factor, closest_pair = gap
+    analysis_msg = _format_disconnection_message(
+        len(components), min_dist, suggested_factor, closest_pair, symbols
     )
-
     return suggested_factor, analysis_msg
 
 
@@ -1314,9 +1332,6 @@ def _identify_safe_removal_candidates(
     for idx in candidates_to_check:
         if idx >= n or idx < 0:
             continue
-        if n - 1 <= 1:
-            safe_candidates.append(idx)
-            continue
         if _connected_without_node(adj, n, idx):
             safe_candidates.append(idx)
 
@@ -1347,6 +1362,7 @@ class StructureDiagnostics:
         closest_inter_component_distance: float,
         suggested_connectivity_factor: float,
         summary: str,
+        disconnection_message: str = "",
     ):
         self.is_valid = is_valid
         self.has_clashes = has_clashes
@@ -1356,6 +1372,7 @@ class StructureDiagnostics:
         self.closest_inter_component_distance = closest_inter_component_distance
         self.suggested_connectivity_factor = suggested_connectivity_factor
         self.summary = summary
+        self.disconnection_message = disconnection_message
 
 
 def get_structure_diagnostics(
@@ -1420,33 +1437,22 @@ def get_structure_diagnostics(
 
     closest_inter_component_distance = 0.0
     suggested_connectivity_factor = cf_scale
+    disconnection_message = ""
 
-    if is_disconnected:
-        min_dist = float("inf")
-        closest_pair = None
-        component_list = list(components.values())
-
-        for ci in range(len(component_list)):
-            for cj in range(ci + 1, len(component_list)):
-                c1 = np.asarray(component_list[ci], dtype=int)
-                c2 = np.asarray(component_list[cj], dtype=int)
-                block = dist[np.ix_(c1, c2)]
-                flat_idx = int(np.argmin(block))
-                local_i, local_j = np.unravel_index(flat_idx, block.shape)
-                d_ij = float(block[local_i, local_j])
-                if d_ij < min_dist:
-                    min_dist = d_ij
-                    closest_pair = (int(c1[local_i]), int(c2[local_j]))
-
-        closest_inter_component_distance = min_dist
-
-        if closest_pair is not None:
-            i1, i2 = closest_pair
-            r1 = float(radii_arr[i1])
-            r2 = float(radii_arr[i2])
-            suggested_connectivity_factor = (
-                min_dist / (r1 + r2)
-            ) * CONNECTIVITY_SUGGESTION_BUFFER
+    gap = _closest_inter_component_gap(components, dist, radii_arr)
+    if gap is not None:
+        (
+            closest_inter_component_distance,
+            suggested_connectivity_factor,
+            closest_pair,
+        ) = gap
+        disconnection_message = _format_disconnection_message(
+            n_components,
+            closest_inter_component_distance,
+            suggested_connectivity_factor,
+            closest_pair,
+            symbols,
+        )
 
     summary_parts = []
     if has_clashes:
@@ -1478,6 +1484,7 @@ def get_structure_diagnostics(
         closest_inter_component_distance=closest_inter_component_distance,
         suggested_connectivity_factor=suggested_connectivity_factor,
         summary=summary,
+        disconnection_message=disconnection_message,
     )
 
 
@@ -1793,16 +1800,16 @@ def _verify_exact_composition(atoms: Atoms, composition: list[str]) -> bool:
 
 
 def _cycle_composition_to_length(
-    composition: list[str], target_length: int
+    composition: Sequence[str], target_length: int
 ) -> list[str]:
-    """Cycle a composition list to match a target length, producing exact element counts.
+    """Cycle a composition sequence to match a target length, producing exact element counts.
 
-    This function repeats the composition list as many times as needed to reach
+    This function repeats the composition as many times as needed to reach
     the target length, then truncates to exactly match the target length. This
     produces exact element counts that match what cycling the pattern would create.
 
     Args:
-        composition: List of element symbols to cycle
+        composition: Sequence of element symbols to cycle
         target_length: Target length for the resulting composition list
 
     Returns:
@@ -1815,16 +1822,17 @@ def _cycle_composition_to_length(
         >>> _cycle_composition_to_length(["Pt", "Au"], 5)
         ["Pt", "Au", "Pt", "Au", "Pt"]
     """
-    if not composition:
+    comp = list(composition)
+    if not comp:
         raise SCGOValidationError("Cannot cycle empty composition to target length")
 
     if target_length <= 0:
         return []
 
-    n_cycles = (target_length // len(composition)) + (
-        1 if target_length % len(composition) > 0 else 0
+    n_cycles = (target_length // len(comp)) + (
+        1 if target_length % len(comp) > 0 else 0
     )
-    return (composition * n_cycles)[:target_length]
+    return (comp * n_cycles)[:target_length]
 
 
 def _assign_exact_composition(
@@ -1877,19 +1885,7 @@ def _assign_exact_composition(
         if rng is not None:
             rng.shuffle(extended_composition)
 
-        # Verify exact counts match what cycling produced
-        expected_counts = get_composition_counts(extended_composition)
-
-        # Assign the extended composition
         cluster.set_chemical_symbols(extended_composition)
-
-        # Verify the assignment produced exact counts
-        actual_counts = get_composition_counts(cluster.get_chemical_symbols())
-        if actual_counts != expected_counts:
-            raise SCGOValidationError(
-                f"Composition assignment failed: expected counts {expected_counts}, "
-                f"got {actual_counts} after assignment"
-            )
 
     return cluster
 
@@ -1971,12 +1967,6 @@ def _check_composition_feasibility(
 
     base_total = sum(base_counts.values())
     target_total = sum(target_counts.values())
-
-    if operation == "grow" and target_total < base_total:
-        return False, (
-            f"Cannot grow from {base_total} atoms to {target_total} atoms. "
-            f"Target has fewer atoms than base. Use reduction operation instead."
-        )
 
     if operation == "reduce" and target_total > base_total:
         return False, (

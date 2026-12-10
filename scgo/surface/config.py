@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import cast
 
 from ase import Atoms
 
@@ -27,7 +28,7 @@ _SURFACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 DEFAULT_SURFACE_NAME = "slab"
 
 
-def validate_surface_name(name: str) -> str:
+def _validate_surface_name(name: str) -> str:
     """Return a filesystem-safe surface path-key segment."""
     cleaned = str(name).strip()
     if not cleaned:
@@ -98,7 +99,7 @@ class SurfaceSystemConfig:
     def __post_init__(self) -> None:
         # Copy slab so post-init pbc adjustments do not mutate a shared Atoms.
         object.__setattr__(self, "slab", self.slab.copy())
-        object.__setattr__(self, "name", validate_surface_name(self.name))
+        object.__setattr__(self, "name", _validate_surface_name(self.name))
         slab = self.slab
         validate_surface_normal_axis(self.surface_normal_axis)
         if self.adsorption_height_min is not None:
@@ -218,7 +219,7 @@ def make_surface_config(
 def describe_surface_config(cfg: SurfaceSystemConfig) -> str:
     """Summarize key surface/deposition fields for logging and provenance."""
     cf_str = format_connectivity_factor(
-        normalize_connectivity_factor(cfg.structure_connectivity_factor)
+        cast(NormalizedConnectivityFactor, cfg.structure_connectivity_factor)
     )
     return (
         f"SurfaceSystemConfig(name={cfg.name!r}, n_slab={len(cfg.slab)}, "

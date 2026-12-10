@@ -36,7 +36,9 @@ from scgo.utils.validation import (
 )
 @pytest.mark.parametrize("strict", [True, False])
 def test_validate_positive_rejects_bool_nan_inf_and_non_numeric(bad, strict):
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match=r"param must be (a real number|finite)"
+    ):
         validate_positive("param", bad, strict=strict)
 
 
@@ -49,7 +51,10 @@ def test_validate_integer_rejects_bool(strict):
 
 @pytest.mark.parametrize("bad", [True, False, 0.0, 1.0, 2.0, -1, 3, "2"])
 def test_validate_surface_normal_axis_rejects_non_int_and_bool(bad):
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError,
+        match=r"surface_normal_axis must be (an integer )?0, 1, or 2",
+    ):
         validate_surface_normal_axis(bad)  # type: ignore[arg-type]
 
 
@@ -89,7 +94,10 @@ def test_as_int_like_accepts_int_integral_float_and_int_str():
     ],
 )
 def test_validate_composition_rejects_empty_and_traversal_symbols(bad_comp):
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError,
+        match=r"composition (must not contain empty|contains unsafe symbol)",
+    ):
         validate_composition(bad_comp)
 
 

@@ -8,14 +8,18 @@ import numpy as np
 import pytest
 from ase.calculators.emt import EMT
 from ase.optimize import FIRE, LBFGS
+from ase_ga.offspring_creator import OperationSelector
 
 from scgo.algorithms import ga_go
 from scgo.algorithms.basinhopping_go import bh_go
-from scgo.algorithms.ga_common import update_mutation_weights
+from scgo.algorithms.ga_common import (
+    apply_adaptive_operator_params,
+    apply_unary_exploration,
+    compute_mutation_weights,
+)
 from scgo.database import close_data_connection
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
-from scgo.minima_search import scgo
 from scgo.param_presets import get_testing_params
 from scgo.runner_api import build_one_element_compositions
 from scgo.runner_go import _run_go_campaign_compositions
@@ -213,31 +217,24 @@ def test_torchsim_ga_reproducible_single_vs_multi_cpu_init_and_genetic(tmp_path)
     assert compare_minima_lists(minima_single, minima_multi)
 
 
-def test_update_mutation_weights_requires_explicit_rng():
-    """OperationSelector creation must not fall back to unseeded global RNG state."""
+def test_apply_unary_exploration_requires_explicit_rng():
+    """apply_unary_exploration must require an explicit RNG argument."""
+    from ase import Atoms
 
     class _StubOp:
-        def __init__(self, name):
-            self.name = name
-
-        def mutate(self, atoms):
+        def mutate_few_atom_kick(self, atoms):
             return atoms
 
-    ops = [_StubOp("a"), _StubOp("b")]
-    name_map = {"a": 0, "b": 1}
-    adaptive = {
-        "operator_weights": {"a": 0.5, "b": 0.5},
-        "rattle_strength": 0.5,
-        "rattle_prop": 0.5,
-    }
+    ops = [_StubOp()]
+    name_map = {"rattle": 0}
     with pytest.raises(
         TypeError, match="missing 1 required positional argument: 'rng'"
     ):
-        update_mutation_weights(ops, name_map, adaptive)  # type: ignore[call-arg]
+        apply_unary_exploration(ops, name_map, Atoms("Pt2"))  # type: ignore[call-arg]
 
 
-def test_update_mutation_weights_operator_selection_reproducible():
-    """OperationSelector must use the passed RNG for deterministic operator choice."""
+def test_mutation_selector_operator_selection_reproducible():
+    """OperationSelector built with compute_mutation_weights uses passed RNG deterministically."""
     from scgo.utils.rng_helpers import offspring_rng_triple
 
     class _StubOp:
@@ -256,11 +253,15 @@ def test_update_mutation_weights_operator_selection_reproducible():
     }
     task_seed = 424242
     _, _, decision_rng = offspring_rng_triple(task_seed)
-    selector = update_mutation_weights(ops, name_map, adaptive, rng=decision_rng)
+    apply_adaptive_operator_params(ops, name_map, adaptive)
+    weights = compute_mutation_weights(ops, name_map, adaptive)
+    selector = OperationSelector(weights, ops, rng=decision_rng)
     indices = [selector.__get_index__() for _ in range(8)]
     _, _, decision_rng_repeat = offspring_rng_triple(task_seed)
-    selector_repeat = update_mutation_weights(
-        ops, name_map, adaptive, rng=decision_rng_repeat
+    selector_repeat = OperationSelector(
+        compute_mutation_weights(ops, name_map, adaptive),
+        ops,
+        rng=decision_rng_repeat,
     )
     indices_repeat = [selector_repeat.__get_index__() for _ in range(8)]
     assert indices == indices_repeat
@@ -299,20 +300,6 @@ def test_bh_go_smoke(tmp_path, rng):
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
     # Optimization must not raise the energy above the starting cluster.
     assert min(e for e, _ in minima) <= e0 + 1e-6
-
-
-def test_scgo_unknown_optimizer(tmp_path, rng):
-    """Test that unknown optimizer raises error."""
-    outdir = str(tmp_path / "out")
-    with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
-        scgo(
-            ["Pt", "Pt"],
-            global_optimizer="unknown",
-            global_optimizer_kwargs={"system_type": "gas_cluster"},
-            output_dir=outdir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-        )
 
 
 def test_bh_go_single_iteration(tmp_path, rng):

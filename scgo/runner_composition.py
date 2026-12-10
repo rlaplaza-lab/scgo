@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from typing import TypeAlias
 
 from ase import Atoms
 from ase.data import atomic_numbers
@@ -21,7 +22,7 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-type CompositionInput = str | list[str] | Atoms
+CompositionInput: TypeAlias = str | list[str] | Atoms  # noqa: UP040
 
 
 def _compact_formula_error(comp_str: str, detail: str) -> SCGOValidationError:
@@ -141,7 +142,13 @@ def _as_composition(
     if isinstance(composition, list):
         if not composition and not allow_empty:
             raise SCGOValidationError("composition list must not be empty")
-        return [str(s) for s in composition]
+        for symbol in composition:
+            if not isinstance(symbol, str):
+                raise SCGOValidationError(
+                    "composition list must contain only string element symbols, "
+                    f"got {type(symbol).__name__}"
+                )
+        return list(composition)
     raise SCGOValidationError(
         f"composition must be str, list[str], or Atoms, got {type(composition).__name__}"
     )

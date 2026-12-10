@@ -19,6 +19,7 @@ logger = get_logger(__name__)
 
 
 _VALID_ISOLATION_LEVELS = frozenset({"DEFERRED", "IMMEDIATE", "EXCLUSIVE"})
+_SCGO_TX_DEPTH_ATTR = "_scgo_tx_depth"
 
 
 @contextmanager
@@ -62,44 +63,50 @@ def database_transaction(
         )
 
     level = isolation_level.upper()
+    ase_db = db.c
+    depth = int(getattr(ase_db, _SCGO_TX_DEPTH_ATTR, 0))
+    setattr(ase_db, _SCGO_TX_DEPTH_ATTR, depth + 1)
+    try:
+        # Use managed_connection() to get actual SQLite connection
+        with ase_db.managed_connection() as conn:
+            started = False
+            savepoint: str | None = None
+            savepoint_active = False
+            try:
+                if not conn.in_transaction:
+                    conn.execute(f"BEGIN {level}")
+                    started = True
+                    logger.debug("Started %s transaction", level)
+                else:
+                    savepoint = f"scgo_sp_{uuid.uuid4().hex}"
+                    conn.execute(f"SAVEPOINT {savepoint}")
+                    savepoint_active = True
+                    logger.debug(
+                        "Started savepoint %s inside an existing transaction",
+                        savepoint,
+                    )
 
-    # Use managed_connection() to get actual SQLite connection
-    with db.c.managed_connection() as conn:
-        started = False
-        savepoint: str | None = None
-        savepoint_active = False
-        try:
-            if not conn.in_transaction:
-                conn.execute(f"BEGIN {level}")
-                started = True
-                logger.debug("Started %s transaction", level)
-            else:
-                savepoint = f"scgo_sp_{uuid.uuid4().hex}"
-                conn.execute(f"SAVEPOINT {savepoint}")
-                savepoint_active = True
-                logger.debug(
-                    "Started savepoint %s inside an existing transaction",
-                    savepoint,
-                )
+                yield conn
 
-            yield conn
-
-            if started:
-                conn.commit()
-                logger.debug("Transaction committed")
-            elif savepoint_active and savepoint is not None:
-                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                logger.debug("Released savepoint %s", savepoint)
-        except (
-            BaseException
-        ):  # broad by design: rollback then re-raise the original error
-            if started:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.rollback()
-                logger.debug("Transaction rolled back")
-            elif savepoint_active and savepoint is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                if started:
+                    conn.commit()
+                    logger.debug("Transaction committed")
+                elif savepoint_active and savepoint is not None:
                     conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-                logger.debug("Rolled back savepoint %s", savepoint)
-            raise
+                    logger.debug("Released savepoint %s", savepoint)
+            except (
+                BaseException
+            ):  # broad by design: rollback then re-raise the original error
+                if started:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.rollback()
+                    logger.debug("Transaction rolled back")
+                elif savepoint_active and savepoint is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                    logger.debug("Rolled back savepoint %s", savepoint)
+                raise
+    finally:
+        remaining = max(0, int(getattr(ase_db, _SCGO_TX_DEPTH_ATTR, 1)) - 1)
+        setattr(ase_db, _SCGO_TX_DEPTH_ATTR, remaining)

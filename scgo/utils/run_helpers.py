@@ -115,7 +115,6 @@ _VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
             "stagnation_trigger",
             "stagnation_full_trigger",
             "aggressive_burst_multiplier",
-            "recovery_window",
             "early_stopping_niter",
             "batch_size",
             "relaxer",
@@ -591,12 +590,10 @@ def _resolve_fitness_strategy(
         SCGOValidationError: If fitness strategy is invalid.
     """
     top_level_fitness_strategy = params.get("fitness_strategy", "low_energy")
-    resolved = resolve_fitness_strategy(
+    return resolve_fitness_strategy(
         algo_params.get("fitness_strategy"),
         inherit_from=top_level_fitness_strategy,
     )
-    assert resolved is not None
-    return resolved
 
 
 def resolve_diversity_params(

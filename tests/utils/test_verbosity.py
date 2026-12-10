@@ -409,3 +409,24 @@ def test_runtime_warning_filters_reapply_after_capture_reset(caplog):
     with caplog.at_level(logging.WARNING, logger="py.warnings"):
         warnings.warn("reapplied warning test", UserWarning, stacklevel=1)
     assert "reapplied warning test" in caplog.text
+
+
+def test_matching_stdout_filter_delegates_fileno(monkeypatch):
+    """_MatchingStdoutFilter.fileno() delegates to the underlying stream (not StringIO)."""
+    import io
+    import sys
+
+    class _FakeStream(io.StringIO):
+        def fileno(self) -> int:
+            return 42
+
+    fake_stdout = _FakeStream()
+    monkeypatch.setattr(sys, "stdout", fake_stdout)
+
+    with suppress_matching_stdout("DROP_ME"):
+        assert sys.stdout.fileno() == 42
+        assert sys.stdout.writable() is True
+        print("KEEP_ME")
+        print("DROP_ME now")
+
+    assert fake_stdout.getvalue() == "KEEP_ME\n"

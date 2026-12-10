@@ -28,12 +28,20 @@ class TestMaceHelpers:
     @pytest.mark.slow
     def test_mace_calculator_initialization(self):
         from scgo.calculators.mace_helpers import MACE
+        from scgo.exceptions import SCGOConfigurationError
 
         try:
             calc = MACE(model_name="mace_mp_small")
-        except (FileNotFoundError, OSError, RuntimeError) as e:
-            pytest.skip(f"MACE init failed (e.g. missing model): {e}")
+        except (FileNotFoundError, OSError, RuntimeError, SCGOConfigurationError) as e:
+            pytest.skip(f"MACE init failed (e.g. missing model or mixed MLIP env): {e}")
         assert calc is not None
+        assert calc.model_name == "mace_mp_small"
+        assert calc.default_dtype == "float64"
+        assert calc.dispersion_xc is None
+        assert isinstance(calc.device, str) and calc.device
+        assert calc._inner is not None
+        assert calc.implemented_properties == ["energy", "forces"]
+        assert not hasattr(calc, "_mace_calc")
 
 
 class TestAseBatchRelaxerSurfaceMode:
@@ -142,6 +150,12 @@ def test_mace_calculator_stores_resolved_device(monkeypatch):
 
     calc = mace_helpers.MACE(model_name="mace_matpes_0", device="cpu")
     assert calc.device == "cpu"
+    assert calc.model_name == "mace_matpes_0"
+    assert calc.default_dtype == "float64"
+    assert calc.dispersion_xc == "r2scan"
+    assert calc._inner is not None
+    assert calc.implemented_properties == ["energy", "forces"]
+    assert not hasattr(calc, "_mace_calc")
 
 
 def test_mace_calculate_skips_d3_forces_when_forces_not_requested(monkeypatch):

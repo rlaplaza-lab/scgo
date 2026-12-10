@@ -146,20 +146,22 @@ def test_pt4_isomerization_barrier_emt(pt4_tetrahedron, tmp_path) -> None:
 
 @pytest.mark.slow
 def test_misaligned_vs_aligned_neb_max_energy(h2_reactant, h2_product) -> None:
-    """Aligned interpolation should yield a lower maximum image energy than misaligned."""
+    """Permuted H2 product causes an atom-crossing clash unless endpoints are aligned."""
     calc = EMT()
+    permuted_product = h2_product[[1, 0]]
+    permuted_product.calc = EMT()
     aligned = interpolate_path(
         h2_reactant,
-        h2_product,
+        permuted_product,
         n_images=5,
-        method="idpp",
+        method="linear",
         align_endpoints=True,
     )
     misaligned = interpolate_path(
         h2_reactant,
-        h2_product,
+        permuted_product,
         n_images=5,
-        method="idpp",
+        method="linear",
         align_endpoints=False,
     )
     for img in aligned + misaligned:
@@ -168,4 +170,4 @@ def test_misaligned_vs_aligned_neb_max_energy(h2_reactant, h2_product) -> None:
     def _max_energy(images: list[Atoms]) -> float:
         return max(img.get_potential_energy() for img in images)
 
-    assert _max_energy(aligned) <= _max_energy(misaligned) + 0.05
+    assert _max_energy(aligned) < _max_energy(misaligned) - 1.0

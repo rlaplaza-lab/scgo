@@ -131,9 +131,11 @@ def test_diversity_scorer_block_descriptors_match_comparator() -> None:
     scorer = DiversityScorer([ref_b], comparator)
 
     assert comparator.get_differences(ref_b, ref_b) == (0.0, 0.0)
-    # Descriptor extraction must not raise and must stay length-stable.
-    desc = scorer._atoms_to_descriptor(ref_b)
-    assert len(desc) == len(scorer._atoms_to_descriptor(ref_b.copy()))
+    # Descriptor extraction must not raise and must stay length- and layout-stable.
+    desc, layout = scorer._atoms_to_descriptor_with_layout(ref_b)
+    desc_copy, layout_copy = scorer._atoms_to_descriptor_with_layout(ref_b.copy())
+    assert len(desc) == len(desc_copy)
+    assert layout == layout_copy
 
 
 def test_calculate_structure_similarity_with_blocks_skips_slicing() -> None:

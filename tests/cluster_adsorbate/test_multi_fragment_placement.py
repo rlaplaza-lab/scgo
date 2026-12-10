@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -17,26 +19,26 @@ from scgo.cluster_adsorbate.hierarchical import (
 )
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import get_vdw_radius
 from scgo.metadata.atoms import get_tag
 from scgo.system_types import (
     AdsorbateDefinition,
     build_adsorbate_definition_from_inputs,
     resolve_adsorbate_fragments,
 )
+from tests.helpers import oh_template
 
 _SITE_TYPE_VOCABULARY = {"vertex", "edge", "facet", "directional_fallback"}
 
 
-def _oh_template(offset_x: float = 0.0) -> Atoms:
-    return Atoms(
-        symbols=["O", "H"],
-        positions=[[offset_x, 0.0, 0.0], [offset_x, 0.0, 0.96]],
-        pbc=False,
-    )
+def _shifted_oh(offset_x: float) -> Atoms:
+    frag = oh_template()
+    frag.positions[:, 0] += offset_x
+    return frag
 
 
 def test_resolve_rejects_combined_template_for_multiple_fragments() -> None:
-    combined = _oh_template(0.0) + _oh_template(2.2)
+    combined = oh_template() + _shifted_oh(2.2)
     ads_def = AdsorbateDefinition(
         core_symbols=["Pt", "Pt", "Pt"],
         adsorbate_symbols=["O", "H", "O", "H"],
@@ -58,7 +60,7 @@ def test_adsorbate_only_batch_records_site_type() -> None:
         ads_def,
         default_rng(3),
         "**/*.db",
-        [_oh_template(), _oh_template(2.2)],
+        [oh_template(), _shifted_oh(2.2)],
         None,
         n_structures=2,
         max_placement_attempts=200,
@@ -67,6 +69,9 @@ def test_adsorbate_only_batch_records_site_type() -> None:
     )
     assert len(batch) == 2
     assert sum(counts.values()) == 2
+    stamped = Counter(get_tag(atoms, "adsorbate_site_type") for atoms in batch)
+    assert set(stamped).issubset(_SITE_TYPE_VOCABULARY)
+    assert {k: v for k, v in counts.items() if v > 0} == dict(stamped)
 
 
 def test_gas_hierarchical_places_two_oh_separately() -> None:
@@ -81,7 +86,7 @@ def test_gas_hierarchical_places_two_oh_separately() -> None:
         ads_def,
         rng,
         "**/*.db",
-        [_oh_template(), _oh_template()],
+        [oh_template(), oh_template()],
         None,
         cluster_init_vacuum=8.0,
         init_mode="random_spherical",
@@ -127,7 +132,7 @@ def test_hierarchical_site_core_stays_metal_core(monkeypatch) -> None:
         ads_def,
         default_rng(11),
         "**/*.db",
-        [_oh_template(), _oh_template()],
+        [oh_template(), oh_template()],
         None,
         cluster_init_vacuum=8.0,
         init_mode="random_spherical",
@@ -143,19 +148,38 @@ def test_feasibility_rejects_too_many_fragments_on_tiny_core() -> None:
         validate_adsorbate_placement_feasibility(
             ["Pt"],
             [2, 2, 2],
-            [_oh_template(), _oh_template(), _oh_template()],
+            [oh_template(), oh_template(), oh_template()],
         )
 
 
 def test_feasibility_capacity_is_monotonic_and_supports_anchor_index() -> None:
-    """Heuristic core capacity never decreases as core size grows."""
-    # n_core=4 must allow at least as many fragments as n_core=3 (2 fragments).
-    validate_adsorbate_placement_feasibility(["Pt"] * 3, [2, 2])
-    validate_adsorbate_placement_feasibility(["Pt"] * 4, [2, 2])
-    oh = _oh_template()
-    r0 = estimate_fragment_footprint_radius(oh, anchor_index=0)
-    r1 = estimate_fragment_footprint_radius(oh, anchor_index=1)
-    assert r0 > 0.0 and r1 == pytest.approx(r0)
+    """Heuristic core capacity never decreases as core size grows, and footprint uses anchor_index."""
+    capacities: list[int] = []
+    for n_core in range(1, 10):
+        expected_cap = max(min(n_core, 2), (n_core + 1) // 2)
+        validate_adsorbate_placement_feasibility(["Pt"] * n_core, [1] * expected_cap)
+        with pytest.raises(SCGOValidationError, match="heuristic site capacity"):
+            validate_adsorbate_placement_feasibility(
+                ["Pt"] * n_core, [1] * (expected_cap + 1)
+            )
+        capacities.append(expected_cap)
+    assert capacities == sorted(capacities)
+
+    tri = Atoms(
+        "COH",
+        positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [2.16, 0.0, 0.0]],
+        pbc=False,
+    )
+    vdw_pad = max(get_vdw_radius(s) for s in ("C", "O", "H"))
+    r_end = estimate_fragment_footprint_radius(tri, anchor_index=0)
+    r_center = estimate_fragment_footprint_radius(tri, anchor_index=1)
+    assert r_end > r_center
+    assert r_end == pytest.approx(2.16 + vdw_pad, abs=1e-12)
+    assert r_center == pytest.approx(1.2 + vdw_pad, abs=1e-12)
+    with pytest.raises(SCGOValidationError, match="anchor_index"):
+        estimate_fragment_footprint_radius(tri, anchor_index=3)
+    with pytest.raises(SCGOValidationError, match="anchor_index"):
+        estimate_fragment_footprint_radius(tri, anchor_index=-1)
 
 
 def test_adsorbate_only_single_call_forwards_counts_and_metadata() -> None:
@@ -170,16 +194,21 @@ def test_adsorbate_only_single_call_forwards_counts_and_metadata() -> None:
         ads_def,
         default_rng(3),
         "**/*.db",
-        [_oh_template(), _oh_template(2.2)],
+        [oh_template(), _shifted_oh(2.2)],
         None,
         max_placement_attempts=200,
         batch_site_counts=counts,
         placement_metadata=metadata,
     )
     assert out is not None
+    site_type = metadata["site_type"]
+    assert site_type in _SITE_TYPE_VOCABULARY
+    assert metadata["site_types"].split(",") == get_tag(
+        out, "adsorbate_site_types_json"
+    )
+    assert site_type == get_tag(out, "adsorbate_site_type")
+    assert counts[site_type] == 1
     assert sum(counts.values()) == 1
-    assert "site_type" in metadata
-    assert "site_types" in metadata
 
 
 def test_build_adsorbate_definition_runs_feasibility() -> None:
@@ -187,6 +216,6 @@ def test_build_adsorbate_definition_runs_feasibility() -> None:
         build_adsorbate_definition_from_inputs(
             system_type="gas_cluster_adsorbate",
             composition=["Pt"],
-            adsorbates=[_oh_template(), _oh_template(), _oh_template()],
+            adsorbates=[oh_template(), oh_template(), oh_template()],
             context="test",
         )

@@ -101,3 +101,17 @@ def test_heterogeneous_batch_reindex_merge_and_select() -> None:
         merged.select_constraint(atom_mask_0, torch.tensor([True, False, False]))
         is None
     )
+
+
+def test_merge_rejects_heterogeneous_point_group_or_tol() -> None:
+    """Merging projections with differing point_group or tol must raise."""
+    from scgo.exceptions import SCGOValidationError
+
+    c_td = TorchSimPointGroupProjection([[78, 78, 78, 78]], "Td", tol=1e-2)
+    c_oh = TorchSimPointGroupProjection([[78, 78, 78, 78, 78, 78]], "Oh", tol=1e-2)
+    c_td_tight = TorchSimPointGroupProjection([[78, 78, 78, 78]], "Td", tol=1e-3)
+
+    with pytest.raises(SCGOValidationError, match="matching point_group and tol"):
+        TorchSimPointGroupProjection.merge([c_td, c_oh])
+    with pytest.raises(SCGOValidationError, match="matching point_group and tol"):
+        TorchSimPointGroupProjection.merge([c_td, c_td_tight])

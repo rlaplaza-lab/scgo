@@ -1356,3 +1356,59 @@ def _pt3_with_calc() -> tuple[Atoms, Any]:
     calc = EMT()
     atoms.calc = calc
     return atoms, calc
+
+
+@contextmanager
+def capture_logger_records(logger_name: str) -> Iterator[list[Any]]:
+    """Attach a NOTSET handler to ``logger_name`` and yield captured LogRecords."""
+    import logging
+
+    class _RecordListHandler(logging.Handler):
+        def __init__(self) -> None:
+            super().__init__(level=logging.NOTSET)
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record: logging.LogRecord) -> None:
+            self.records.append(record)
+
+    target_logger = logging.getLogger(logger_name)
+    handler = _RecordListHandler()
+    target_logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        target_logger.removeHandler(handler)
+
+
+def final_minima_kvp(
+    score: float,
+    run_id: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    """Standard ASE DB key-value pairs for a final unique minimum row."""
+    kvp: dict[str, Any] = {
+        "raw_score": score,
+        "final_unique_minimum": 1,
+        "final_rank": 1,
+    }
+    if run_id is not None:
+        kvp["run_id"] = run_id
+    kvp.update(extra)
+    return kvp
+
+
+def expected_case_formula(case: Any) -> str:
+    """Resolve expected output formula/name for a runner integration test case."""
+    from scgo.utils.helpers import get_cluster_formula
+
+    if getattr(case, "expected_formula", None) is not None:
+        return str(case.expected_formula)
+    if case.composition:
+        symbols = list(case.composition)
+        if getattr(case, "adsorbates", None) is not None:
+            for ads in case.adsorbates:
+                symbols.extend(ads.get_chemical_symbols())
+        return get_cluster_formula(symbols)
+    if getattr(case, "surface_config", None) is not None:
+        return case.surface_config.name or "surface"
+    return ""

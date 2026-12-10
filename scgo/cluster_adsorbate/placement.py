@@ -14,12 +14,6 @@ from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
 )
-from scgo.cluster_adsorbate.geometry import (
-    outermost_point_along_normal,
-    random_rotation_matrix,
-    random_spin_about_normal,
-    rotation_matrix_a_to_b,
-)
 from scgo.cluster_adsorbate.sites import (
     SiteType,
     SurfaceSiteCandidate,
@@ -37,7 +31,12 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
-from scgo.utils.geometry_math import random_unit_vector
+from scgo.utils.geometry_math import (
+    random_rotation_matrix,
+    random_unit_vector,
+    rotation_matrix_a_to_b,
+    rotation_matrix_axis_angle,
+)
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -69,6 +68,22 @@ def _intersect_height_window(
     if height_max < height_min:
         height_max = height_min
     return height_min, height_max
+
+
+def _pair_height_bounds(
+    anchor_sym: str,
+    r_anchor: float,
+    site_sym: str,
+    spec: NormalizedConnectivityFactor,
+) -> tuple[float, float]:
+    """Steric floor and bond-threshold ceiling for ``(anchor_sym, site_sym)``."""
+    r_site = get_covalent_radius(site_sym)
+    floor = (r_anchor + r_site) * BLMIN_RATIO_DEFAULT
+    ceiling = max(
+        floor,
+        pair_bond_threshold(r_anchor, r_site, anchor_sym, site_sym, spec),
+    )
+    return float(floor), float(ceiling)
 
 
 def radii_derived_height_bounds(
@@ -108,14 +123,12 @@ def radii_derived_height_bounds(
             raise SCGOValidationError(
                 f"site_index={site_index} invalid for core with {len(core)} atoms"
             )
-    site_sym = core.get_chemical_symbols()[resolved_site_index]
-    r_site = get_covalent_radius(site_sym)
-    spec = normalize_connectivity_factor(connectivity_factor)
-    ceiling = pair_bond_threshold(r_anchor, r_site, anchor_sym, site_sym, spec)
-    floor = (r_anchor + r_site) * BLMIN_RATIO_DEFAULT
-    if ceiling < floor:
-        ceiling = floor
-    return float(floor), float(ceiling)
+    return _pair_height_bounds(
+        anchor_sym,
+        r_anchor,
+        core.get_chemical_symbols()[resolved_site_index],
+        normalize_connectivity_factor(connectivity_factor),
+    )
 
 
 def _select_site_type(
@@ -162,8 +175,10 @@ def _build_fragment_positions(
             v = v / vn
             r_align = rotation_matrix_a_to_b(v, n_dir)
             pos = (r_align @ pos.T).T
-            if random_spin:
-                r_spin = random_spin_about_normal(rng, n_dir)
+            if random_spin and float(np.linalg.norm(n_dir)) >= 1e-14:
+                r_spin = rotation_matrix_axis_angle(
+                    n_dir, float(rng.uniform(0.0, 2.0 * np.pi))
+                )
                 pos = (r_spin @ pos.T).T
         else:
             r_rand = random_rotation_matrix(rng)
@@ -197,14 +212,8 @@ def _precompute_atom_height_bounds(
     for site_sym in site_symbols:
         bounds = by_symbol.get(site_sym)
         if bounds is None:
-            r_site = get_covalent_radius(site_sym)
-            ceiling = pair_bond_threshold(r_anchor, r_site, anchor_sym, site_sym, spec)
-            floor = (r_anchor + r_site) * BLMIN_RATIO_DEFAULT
-            if ceiling < floor:
-                ceiling = floor
-            bounds = _intersect_height_window(
-                float(floor), float(ceiling), cfg_min, cfg_max
-            )
+            floor, ceiling = _pair_height_bounds(anchor_sym, r_anchor, site_sym, spec)
+            bounds = _intersect_height_window(floor, ceiling, cfg_min, cfg_max)
             by_symbol[site_sym] = bounds
         out.append(bounds)
     return out
@@ -246,10 +255,8 @@ def _generate_placement_trials(
             selected_type = None
             site_type = "directional_fallback"
             n_dir = random_unit_vector(rng)
-            anchor_surf = outermost_point_along_normal(
-                site_pos, relative_site_pos, n_dir
-            )
-            site_index = int(np.argmin(np.linalg.norm(site_pos - anchor_surf, axis=1)))
+            site_index = int(np.argmax(relative_site_pos @ n_dir))
+            anchor_surf = site_pos[site_index].copy()
             height_min, height_max = atom_height_bounds[site_index]
         height = (
             float(rng.uniform(height_min, height_max))

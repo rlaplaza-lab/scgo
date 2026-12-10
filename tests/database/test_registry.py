@@ -221,8 +221,8 @@ def test_setup_database_context_manager(tmp_path, pt2_atoms):
         assert u is not None
         u.info.setdefault("key_value_pairs", {})["raw_score"] = -0.5
         da.add_relaxed_step(u)
-        assert len(da.get_all_relaxed_candidates()) >= 1
+        assert len(da.get_all_relaxed_candidates()) == 1
 
     # After exiting the context, DB should be readable and contain the relaxed row
     with get_connection(tmp_path / "cm.db") as da2:
-        assert len(da2.get_all_relaxed_candidates()) >= 1
+        assert len(da2.get_all_relaxed_candidates()) == 1

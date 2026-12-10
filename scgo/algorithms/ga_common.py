@@ -1288,9 +1288,9 @@ def _append_partitioned_mutation(
     include_ads_variant: bool,
     kwargs_for: typing.Callable[[str], dict[str, typing.Any]],
 ) -> None:
-    r"""Register a mutation as plain or ``_core`` / ``_ads`` partition variants.
+    """Register a mutation as plain or ``_core`` / ``_ads`` partition variants.
 
-    ``kwargs_for`` receives ``\"plain\"``, ``\"core\"``, or ``\"ads\"`` and must
+    ``kwargs_for`` receives ``"plain"``, ``"core"``, or ``"ads"`` and must
     return constructor kwargs for that variant (including ``target_tags`` when
     partitioned).
     """
@@ -1793,29 +1793,6 @@ def compute_mutation_weights(
         )
         return [1.0 / len(weights)] * len(weights)
     return weights
-
-
-def update_mutation_weights(
-    operators_list: list,
-    name_map: dict[str, int],
-    adaptive_config: dict,
-    rng: Generator,
-) -> OperationSelector:
-    """Update operator weights without recreating operators.
-
-    Args:
-        operators_list: List of operator instances.
-        name_map: Mapping from operator names to list indices.
-        adaptive_config: Config dict with operator_weights.
-        rng: Explicit RNG for reproducible operator selection. Required so
-            serial and parallel offspring paths never fall back to global state.
-
-    Returns:
-        Updated OperationSelector with new weights.
-    """
-    apply_adaptive_operator_params(operators_list, name_map, adaptive_config)
-    weights = compute_mutation_weights(operators_list, name_map, adaptive_config)
-    return OperationSelector(weights, operators_list, rng=rng)
 
 
 def _selector_weights(selector: OperationSelector) -> np.ndarray:

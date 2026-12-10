@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from ase import Atoms
 from ase.build import fcc111
 from numpy.random import default_rng
@@ -12,7 +13,14 @@ from scgo.algorithms.ga_common import apply_mobile_core_ads_tags
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.initialization.atomic_radii import build_blmin_from_zs
-from scgo.system_types import AdsorbateDefinition
+from scgo.surface.partition import prepare_slab_search_surface_config
+from scgo.surface.presets import make_n_doped_graphite_surface_config
+from scgo.system_types import (
+    AdsorbateDefinition,
+    StructureValidationPolicy,
+    validate_minimum_structure,
+)
+from tests.helpers import oh_template
 
 
 def _pt3_oh_system() -> tuple[Atoms, Atoms]:
@@ -133,7 +141,7 @@ def test_fragment_reposition_does_not_move_core_on_surface() -> None:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]], pbc=False)
+    oh = oh_template()
     op = FragmentRepositionMutation(
         build_blmin_from_zs(full.numbers, ratio=0.7),
         n_top=5,
@@ -222,3 +230,69 @@ def test_fragment_reposition_rejects_cross_fragment_bonding(monkeypatch) -> None
 
     monkeypatch.setattr(reposition_mod, "place_fragment_on_cluster", _fake_place)
     assert op.mutate(combined) is None
+
+
+def test_fragment_reposition_succeeds_on_surface_adsorbate_graphite_omitted_lengths() -> (
+    None
+):
+    """surface_adsorbate on 3-layer graphite succeeds even with omitted fragment lengths."""
+    cfg, part = prepare_slab_search_surface_config(
+        make_n_doped_graphite_surface_config(
+            slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
+        )
+    )
+    n_slab = len(cfg.slab)
+    z_top = float(np.max(cfg.slab.positions[:, 2]))
+    top_atom_xy = cfg.slab.positions[part.n_fixed, :2]
+    oh = Atoms(
+        "OH",
+        positions=[
+            [top_atom_xy[0], top_atom_xy[1], z_top + 1.45],
+            [top_atom_xy[0], top_atom_xy[1], z_top + 2.41],
+        ],
+        cell=cfg.slab.cell,
+        pbc=cfg.slab.pbc,
+    )
+    parent = cfg.slab.copy() + oh
+    tags = np.zeros(len(parent), dtype=int)
+    tags[n_slab:] = 1
+    parent.set_tags(tags)
+
+    # Leave adsorbate_fragment_lengths=[] omitted to exercise effective_fragment_lengths.
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[],
+    )
+    op = FragmentRepositionMutation(
+        build_blmin_from_zs(parent.numbers, ratio=0.7),
+        n_top=part.n_mobile_slab + 2,
+        system_type="surface_adsorbate",
+        adsorbate_definition=ads_def,
+        fragment_templates=[oh_template()],
+        rng=default_rng(0),
+    )
+
+    slab_parent = parent.positions[:n_slab].copy()
+    for seed in range(25):
+        op.rng = default_rng(seed)
+        out = op.mutate(parent)
+        if out is None:
+            continue
+        np.testing.assert_allclose(out.positions[:n_slab], slab_parent, atol=1e-12)
+        assert not np.allclose(out.positions[n_slab:], parent.positions[n_slab:])
+        assert out.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
+            0.96, abs=1e-6
+        )
+        assert float(np.min(out.positions[n_slab:, 2])) > z_top
+        validate_minimum_structure(
+            out,
+            system_type="surface_adsorbate",
+            surface_config=cfg,
+            adsorbate_definition=ads_def,
+            validation=StructureValidationPolicy(n_slab_deposit=part.n_fixed),
+        )
+        return
+    raise AssertionError(
+        "FragmentRepositionMutation did not succeed on graphite surface_adsorbate within 25 seeds"
+    )

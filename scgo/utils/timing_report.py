@@ -24,6 +24,7 @@ from scgo.exceptions import (
 )
 from scgo.metadata.provenance import output_json_provenance
 from scgo.utils.atomic_json import atomic_write_json
+from scgo.utils.validation import validate_safe_path_segment
 
 TIMING_JSON_FILENAME = "timing.json"
 GO_TS_TIMING_JSON_FILENAME = "go_ts_timing.json"
@@ -146,18 +147,7 @@ def write_timing_file(
     filename: str | None = None,
 ) -> str:
     name = filename if filename is not None else TIMING_JSON_FILENAME
-    if (
-        not isinstance(name, str)
-        or not name
-        or not name.strip()
-        or name in (".", "..")
-        or "/" in name
-        or "\\" in name
-        or "\x00" in name
-    ):
-        raise SCGOValidationError(
-            f"Timing filename must be a safe single basename, got {name!r}."
-        )
+    validate_safe_path_segment(name, "timing filename")
     path = os.path.join(output_dir, name)
     atomic_write_json(path, payload)
     return path

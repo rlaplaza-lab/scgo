@@ -16,8 +16,6 @@ from scgo.ts_search.transition_state import (
 )
 from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
-pytestmark = [pytest.mark.requires_cuda, pytest.mark.requires_mace]
-
 
 def _unique_neb_image_count(*image_lists: list) -> int:
     keys = {_neb_image_dedup_key(atoms) for images in image_lists for atoms in images}
@@ -53,13 +51,15 @@ def _assert_one_global_relax_batch(
 ) -> None:
     batch = ParallelNEBBatch([neb1, neb2], relaxer, max_total_steps=5)
     batch.run_optimization(fmax=1.0, max_steps=1)
-    # One optimization eval + one post-loop PES refresh
-    assert relaxer.calls == 2
-    assert relaxer.batch_sizes == [expected_unique, expected_unique]
+    # Zero PES forces converge both bands on step 0 in one deduplicated global batch.
+    assert relaxer.calls == 1
+    assert relaxer.batch_sizes == [expected_unique]
     assert neb1.get_force_calls() >= 1
     assert neb2.get_force_calls() >= 1
 
 
+@pytest.mark.requires_cuda
+@pytest.mark.requires_mace
 class TestParallelNEBBatch:
     """Tests for ParallelNEBBatch parallel NEB optimization."""
 
@@ -121,9 +121,10 @@ class TestParallelNEBBatch:
             assert "force_calls" in result
             assert "error" in result
 
-        # All should have run at least one step
+        # All should have run at least one step without error
         for result in results:
-            assert result["steps_taken"] > 0 or result["error"] is not None
+            assert result["error"] is None
+            assert result["steps_taken"] > 0
 
     @pytest.mark.slow
     def test_parallel_neb_summary(self, cu3_triangle, cu3_linear):
@@ -169,9 +170,11 @@ class TestParallelNEBBatch:
         # Run one step and verify both NEBs got evaluated
         results = batch.run_optimization(fmax=1.0, max_steps=1)
 
-        # After 1 step, both should have attempted force evaluation
-        assert results[0]["steps_taken"] >= 1 or results[0]["error"] is not None
-        assert results[1]["steps_taken"] >= 1 or results[1]["error"] is not None
+        # After 1 step, both should have completed force evaluation without error
+        assert results[0]["error"] is None
+        assert results[1]["error"] is None
+        assert results[0]["steps_taken"] >= 1
+        assert results[1]["steps_taken"] >= 1
 
     def test_parallel_neb_partial_convergence(self, cu3_triangle, cu3_linear, cu3_bent):
         """Test parallel NEB with different convergence rates."""
@@ -194,10 +197,9 @@ class TestParallelNEBBatch:
         # Run with loose convergence to allow some to finish
         results = batch.run_optimization(fmax=2.0, max_steps=200)
 
-        # Check that at least one NEB attempted optimization or both have errors
-        assert any(r["steps_taken"] > 0 for r in results) or any(
-            r["error"] is not None for r in results
-        )
+        # Both bands must run optimization steps without error
+        assert all(r["error"] is None for r in results)
+        assert all(r["steps_taken"] > 0 for r in results)
 
 
 def test_parallel_neb_relax_batch_dedups_identical_cu3_paths(cu3_triangle, cu3_linear):
@@ -389,11 +391,9 @@ def test_parallel_neb_skips_endpoints_after_first_step(cu3_triangle, cu3_linear)
 
     neb.get_forces = always_high_forces  # type: ignore[method-assign]
     batch.run_optimization(fmax=1e-6, max_steps=2)
-    # step 0: all images; step 1: interiors; final PES refresh: all images again
+    # step 0: all images; step 1 & final PES refresh: moved interiors only (endpoints stay cached)
     assert relaxer.calls == 3
-    assert relaxer.batch_sizes[0] == 5  # all images on step 0
-    assert relaxer.batch_sizes[1] == 3  # interiors only
-    assert relaxer.batch_sizes[2] == 5  # post-loop refresh
+    assert relaxer.batch_sizes == [5, 3, 3]
 
 
 def test_parallel_neb_refuses_step_on_nonfinite_fmax(cu3_triangle, cu3_linear):
@@ -1650,6 +1650,8 @@ def _ase_neb_reference(images):
     return forces0, positions, energies
 
 
+@pytest.mark.requires_cuda
+@pytest.mark.requires_mace
 def test_torchsim_neb_step0_forces_match_ase_neb(cu3_triangle, cu3_linear):
     """TorchSimNEB reproduces ASE NEB forces at fixed geometry."""
     images = interpolate_path(cu3_triangle, cu3_linear, n_images=5, method="idpp")
@@ -1666,6 +1668,8 @@ def test_torchsim_neb_step0_forces_match_ase_neb(cu3_triangle, cu3_linear):
     ).max()
 
 
+@pytest.mark.requires_cuda
+@pytest.mark.requires_mace
 def test_parallel_nebbatch_bands_match_serial_ase_bands(
     cu3_triangle, cu3_linear, cu3_bent
 ):

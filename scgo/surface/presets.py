@@ -38,7 +38,6 @@ HOPG_5X5_VACUUM = 30.0
 HOPG_5X5_CELL_HEIGHT_ANGSTROM = (
     HOPG_5X5_LAYERS - 1
 ) * GRAPHITE_INTERLAYER_DISTANCE + HOPG_5X5_VACUUM
-HOPG_5X5_MIN_Z_CLEARANCE_ANGSTROM = HOPG_5X5_VACUUM / 2.0
 
 # Shared defaults for all graphite / graphene surface presets (same supercell).
 DEFAULT_GRAPHITE_SLAB_LAYERS = HOPG_5X5_LAYERS
@@ -487,7 +486,6 @@ __all__ = [
     "HOPG_5X5_REPEAT_XY",
     "HOPG_5X5_CELL_HEIGHT_ANGSTROM",
     "HOPG_5X5_VACUUM",
-    "HOPG_5X5_MIN_Z_CLEARANCE_ANGSTROM",
     "build_graphite_slab",
     "build_hopg_5x5_graphite_slab",
     "build_hopg_5x5_defected_graphite_slab",

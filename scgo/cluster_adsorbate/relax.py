@@ -128,17 +128,11 @@ def relax_metal_cluster_with_adsorbate(
                 + err0
             )
 
-    constraints: list = []
     if fix_core:
-        constraints.append(FixAtoms(indices=list(range(n_core))))
-
+        combined.set_constraint([FixAtoms(indices=list(range(n_core)))])
     global_pairs = [(n_core + i, n_core + j) for i, j in bond_pairs]
     if global_pairs:
-        if fix_core:
-            combined.set_constraint(constraints)
         attach_fix_bond_lengths(combined, global_pairs)
-    elif fix_core:
-        combined.set_constraint(constraints)
 
     combined.calc = calculator
     e0 = float(combined.get_potential_energy())
@@ -200,12 +194,7 @@ def relax_metal_cluster_with_adsorbate(
         )
     )
     sym = combined.get_chemical_symbols()
-    if (
-        n_frag == 2
-        and n_core + 1 < len(sym)
-        and sym[n_core] == "O"
-        and sym[n_core + 1] == "H"
-    ):
+    if n_frag == 2 and sym[n_core] == "O" and sym[n_core + 1] == "H":
         info["oh_distance"] = float(
             combined.get_distance(n_core, n_core + 1, mic=use_mic)
         )

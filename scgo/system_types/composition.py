@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, TypeAlias
 
 from ase import Atoms
 
@@ -18,8 +18,8 @@ from scgo.system_types.policy import SystemType, get_system_policy
 from scgo.utils.composition import get_composition_counts
 from scgo.utils.messages import validation_context_prefix
 
-type AdsorbatesInput = Atoms | list[Atoms]
-type AdsorbateFragmentInput = AdsorbatesInput
+AdsorbatesInput: TypeAlias = Atoms | list[Atoms]  # noqa: UP040
+AdsorbateFragmentInput: TypeAlias = AdsorbatesInput  # noqa: UP040
 
 
 def _is_int_not_bool(value: object) -> bool:

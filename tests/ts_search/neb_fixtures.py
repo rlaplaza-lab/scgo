@@ -1,8 +1,4 @@
-"""Shared NEB test helpers that must stay importable from the CPU suite.
-
-``test_parallel_neb.py`` is module-marked ``requires_cuda`` / ``requires_mace``.
-CPU tests import these factories instead of that module.
-"""
+"""Shared NEB test helpers importable across the CPU and GPU TS test suites."""
 
 from __future__ import annotations
 

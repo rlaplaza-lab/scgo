@@ -56,9 +56,13 @@ def _validate_assembled(atoms, composition: list[str]) -> bool:
 
 def test_incompatible_atom_count_fails_fast() -> None:
     check_composition_compatible_with_point_group(3, "C2v")
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Single-atom clusters cannot have point group"
+    ):
         check_composition_compatible_with_point_group(1, "Td")
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Single-atom clusters cannot have point group"
+    ):
         check_composition_compatible_with_point_group(1, "C2")
     check_composition_compatible_with_point_group(1, "Kh")
     check_composition_compatible_with_point_group(1, "C1")
@@ -66,7 +70,9 @@ def test_incompatible_atom_count_fails_fast() -> None:
 
 def test_impossible_oh_multiplicity_fails_build(rng) -> None:
     """5 Pt atoms cannot occupy Oh orbits; assembly must raise, not return C1."""
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="Failed to assemble a valid 'Oh' cluster"
+    ):
         build_symmetric_cluster(
             ["Pt"] * 5,
             "Oh",
@@ -144,7 +150,9 @@ def test_random_spherical_target_point_group_enforces_blmin_ratio(rng) -> None:
 
     # An extreme blmin_ratio that contradicts the assembled Pt-Pt spacing must be rejected
     # even when min_distance_factor is lenient (0.3).
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="validate_fn rejected assembled cluster"
+    ):
         random_spherical(
             composition,
             cell_side=cell_side_for_composition(composition),

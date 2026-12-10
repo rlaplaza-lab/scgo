@@ -230,7 +230,7 @@ def test_get_run_directories(tmp_path):
     assert all(os.path.isdir(d) for d in run_dirs)
 
 
-def test_extract_minima_from_database_file(tmp_path, pt3_atoms):
+def test_extract_minima_from_database_file(tmp_path):
     """Test extracting minima from database file."""
     # This function is tested indirectly by test_load_previous_run_results
     # and test_result_merging_across_runs. Just verify it handles missing files gracefully.
@@ -296,7 +296,7 @@ def test_extract_minima_no_persist_leaves_db_unchanged(test_database):
         assert cur.fetchone()[0] == 0
 
 
-def test_load_previous_run_results(tmp_path, pt3_atoms):
+def test_load_previous_run_results(tmp_path):
     """Test loading results from previous runs."""
     # This function is tested more thoroughly by test_result_merging_across_runs
     # Here we just verify it handles empty directories and non-existent paths
@@ -319,21 +319,44 @@ def test_load_previous_run_results(tmp_path, pt3_atoms):
     # Full database loading is tested by integration tests
 
 
-def test_result_merging_across_runs(tmp_path, rng):
-    """Test that results from multiple runs are merged and deduplicated."""
-    # EMT H–H is 0.78 Å, past the 1.2 cutoff, so this run passes a 1.6 factor.
-    # The test exercises run_trials merge/dedup logic, not a specific metal.
-    composition = ["H", "H"]
-    output_dir = str(tmp_path / "H2_searches")
+def test_result_merging_across_runs(tmp_path, rng, pt4_tetrahedron, monkeypatch):
+    """Results from two runs finding distinct Pt4 isomers are merged into 2 unique minima."""
+    from ase import Atoms
 
-    # First run
+    from scgo.minima_search import core as core_mod
+    from tests.constants import EMT_PT2_BOND_ANG
+
+    composition = ["Pt", "Pt", "Pt", "Pt"]
+    output_dir = str(tmp_path / "Pt4_searches")
+
+    square_planar = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [EMT_PT2_BOND_ANG, 0.0, 0.0],
+            [EMT_PT2_BOND_ANG, EMT_PT2_BOND_ANG, 0.0],
+            [0.0, EMT_PT2_BOND_ANG, 0.0],
+        ],
+        cell=[15.0, 15.0, 15.0],
+        pbc=False,
+    )
+    seeds = iter([pt4_tetrahedron.copy(), square_planar])
+    monkeypatch.setattr(
+        core_mod,
+        "create_initial_cluster",
+        lambda *_a, **_kw: next(seeds),
+    )
+
+    # First run: relaxes Pt4 tetrahedron (niter=0 -> pure local relaxation)
     results1 = run_trials(
         composition=composition,
-        global_optimizer="simple",
+        global_optimizer="bh",
         global_optimizer_kwargs={
             "niter": 1,
+            "dr": 0.01,
+            "temperature": 0.0,
+            "niter_local_relaxation": 80,
             "system_type": "gas_cluster",
-            "connectivity_factor": 1.6,
         },
         output_dir=output_dir,
         calculator_for_global_optimization=EMT(),
@@ -343,15 +366,18 @@ def test_result_merging_across_runs(tmp_path, rng):
         run_id="run_20250124_143022",
         clean=False,
     )
+    assert len(results1) == 1
 
-    # Second run (should merge with first)
+    # Second run: relaxes Pt4 square-planar isomer and merges Run 1 DB
     results2 = run_trials(
         composition=composition,
-        global_optimizer="simple",
+        global_optimizer="bh",
         global_optimizer_kwargs={
             "niter": 1,
+            "dr": 0.01,
+            "temperature": 0.0,
+            "niter_local_relaxation": 80,
             "system_type": "gas_cluster",
-            "connectivity_factor": 1.6,
         },
         output_dir=output_dir,
         calculator_for_global_optimization=EMT(),
@@ -362,23 +388,20 @@ def test_result_merging_across_runs(tmp_path, rng):
         clean=False,
     )
 
-    # Results should include minima from both runs (after deduplication)
-    assert len(results2) >= len(results1)
+    assert len(results2) == 2
+    assert len(results2) > len(results1)
 
-    # Verify final_unique_minima directory contains files from both runs
     final_dir = Path(output_dir) / "final_unique_minima"
     assert final_dir.exists(), "Expected final_unique_minima directory to exist"
-    xyz_files = list(final_dir.glob("*.xyz"))
-    assert xyz_files, "Expected at least one .xyz file in final_unique_minima"
-    run_ids_in_files = set()
-    for xyz_file in xyz_files:
-        if "run_20250124_143022" in xyz_file.name:
-            run_ids_in_files.add("run_20250124_143022")
-        if "run_20250125_091500" in xyz_file.name:
-            run_ids_in_files.add("run_20250125_091500")
-
-    # Should have files from at least one run (might have duplicates filtered)
-    assert run_ids_in_files
+    xyz_files = sorted(final_dir.glob("*.xyz"))
+    assert len(xyz_files) == 2
+    run_ids_in_files = {
+        rid
+        for xyz_file in xyz_files
+        for rid in ("run_20250124_143022", "run_20250125_091500")
+        if rid in xyz_file.name
+    }
+    assert run_ids_in_files == {"run_20250124_143022", "run_20250125_091500"}
 
 
 def test_clean_mode(tmp_path, rng):

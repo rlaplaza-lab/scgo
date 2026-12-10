@@ -25,13 +25,14 @@ _MISSING_UPET_MSG = (
 
 
 class UPET(InnerDelegatingCalculator):
-    r"""ASE calculator wrapping UPET checkpoints via ``upet.calculator.UPETCalculator``.
+    """ASE calculator wrapping UPET checkpoints via ``upet.calculator.UPETCalculator``.
 
     Parameters mirror common SCGO ``calculator_kwargs`` patterns: ``model_name``
-    is a UPET model identifier (e.g. ``\"pet-mad-s\"``); ``version`` selects the
-    checkpoint release (default ``\"1.5.0\"``). A ``checkpoint_path`` takes
-    precedence over ``model_name``. Device defaults to CUDA when available,
-    else CPU.
+    is a UPET model identifier (e.g. ``"pet-mad-s"``); ``version`` selects the
+    checkpoint release (default ``"1.5.0"``); ``checkpoint_path`` takes
+    precedence over ``model_name`` when set; and ``non_conservative`` enables
+    direct force prediction (default ``False``). Device defaults to CUDA when
+    available, else CPU.
     """
 
     def __init__(

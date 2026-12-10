@@ -350,20 +350,25 @@ def _periodic_frac_dedup_key(
     return (r0, r1)
 
 
+@dataclass(frozen=True)
+class _PlanarPeriodicSetup:
+    in_plane: list[int]
+    proj: np.ndarray
+    in_plane_cell: np.ndarray
+    periodic: bool
+    inv: np.ndarray | None
+    wrapped_proj: np.ndarray
+    tiled: np.ndarray | None
+    tree: cKDTree
+    nn_dists: np.ndarray
+
+
 def _planar_periodic_setup(
     layer: Atoms,
     pos: np.ndarray,
     axis: int,
-) -> tuple[
-    list[int],
-    np.ndarray,
-    np.ndarray,
-    bool,
-    np.ndarray | None,
-    np.ndarray,
-    np.ndarray | None,
-]:
-    """Extract in-plane projection and optional wrapped 3x3 periodic tiling."""
+) -> _PlanarPeriodicSetup:
+    """Extract in-plane projection, optional 3x3 periodic tiling, and cKDTree."""
     in_plane = [i for i in (0, 1, 2) if i != axis]
     proj = pos[:, in_plane]
     cell = np.asarray(layer.cell.array, dtype=float)
@@ -372,17 +377,43 @@ def _planar_periodic_setup(
     pbc = np.asarray(layer.get_pbc(), dtype=bool)
     periodic = bool(pbc[in_plane[0]] and pbc[in_plane[1]]) and abs(det) > 1e-8
     if not periodic:
-        return in_plane, proj, in_plane_cell, False, None, proj, None
+        tree = cKDTree(proj)
+        nn_dists, _ = tree.query(proj, k=2)
+        return _PlanarPeriodicSetup(
+            in_plane=in_plane,
+            proj=proj,
+            in_plane_cell=in_plane_cell,
+            periodic=False,
+            inv=None,
+            wrapped_proj=proj,
+            tiled=None,
+            tree=tree,
+            nn_dists=np.asarray(nn_dists, dtype=float),
+        )
     inv = np.linalg.inv(in_plane_cell)
     wrapped_proj = _wrap_fractional_2d(proj @ inv) @ in_plane_cell
     tiled = np.vstack([wrapped_proj + s @ in_plane_cell for s in _PERIODIC_SHIFTS_2D])
-    return in_plane, proj, in_plane_cell, True, inv, wrapped_proj, tiled
+    tree = cKDTree(tiled)
+    nn_dists, _ = tree.query(wrapped_proj, k=2)
+    return _PlanarPeriodicSetup(
+        in_plane=in_plane,
+        proj=proj,
+        in_plane_cell=in_plane_cell,
+        periodic=True,
+        inv=inv,
+        wrapped_proj=wrapped_proj,
+        tiled=tiled,
+        tree=tree,
+        nn_dists=np.asarray(nn_dists, dtype=float),
+    )
 
 
 def _planar_hollow_sites(
     layer: Atoms,
     *,
     surface_normal_axis: int,
+    _pos: np.ndarray | None = None,
+    _setup: _PlanarPeriodicSetup | None = None,
 ) -> list[SurfaceSiteCandidate]:
     """Hollow (3-fold) adsorption sites for a flat slab layer via Voronoi.
 
@@ -410,12 +441,16 @@ def _planar_hollow_sites(
     """
     axis = validate_surface_normal_axis(int(surface_normal_axis))
     out: list[SurfaceSiteCandidate] = []
-    pos = np.asarray(layer.get_positions(), dtype=float)
+    pos = np.asarray(layer.get_positions(), dtype=float) if _pos is None else _pos
     if len(pos) < 4:
         return out
-    in_plane, proj, in_plane_cell, periodic, inv, wrapped_proj, tiled = (
-        _planar_periodic_setup(layer, pos, axis)
-    )
+    setup = _planar_periodic_setup(layer, pos, axis) if _setup is None else _setup
+    in_plane = setup.in_plane
+    proj = setup.proj
+    in_plane_cell = setup.in_plane_cell
+    periodic = setup.periodic
+    inv = setup.inv
+    tiled = setup.tiled
 
     try:
         if periodic and inv is not None and tiled is not None:
@@ -439,14 +474,8 @@ def _planar_hollow_sites(
 
     # Median in-plane nearest-neighbor spacing sets the on-top/bridge overlap floor.
     n_atoms = len(proj)
-    if periodic and tiled is not None:
-        tree = cKDTree(tiled)
-        nn_dists, _ = tree.query(wrapped_proj, k=2)
-    else:
-        tree = cKDTree(proj)
-        nn_dists, _ = tree.query(proj, k=2)
-    nn = nn_dists[:, 1]
-    median_nn = float(np.median(nn))
+    tree = setup.tree
+    median_nn = float(np.median(setup.nn_dists[:, 1]))
     min_dist = 0.5 * median_nn
     if min_dist <= 0.0:
         return out
@@ -515,16 +544,18 @@ def planar_layer_site_candidates(
     if len(pos) < 2:
         return out
 
-    in_plane, proj, in_plane_cell, periodic, inv, wrapped_proj, tiled = (
-        _planar_periodic_setup(layer, pos, axis)
-    )
+    setup = _planar_periodic_setup(layer, pos, axis)
+    in_plane = setup.in_plane
+    proj = setup.proj
+    in_plane_cell = setup.in_plane_cell
+    inv = setup.inv
+    wrapped_proj = setup.wrapped_proj
+    tree = setup.tree
     n_atoms = len(pos)
-    if periodic and inv is not None and tiled is not None:
-        tree = cKDTree(tiled)
+    if setup.periodic and inv is not None and setup.tiled is not None:
         periodic_edges: set[tuple[int, int, int, int]] = set()
         for i in range(n_atoms):
-            dists, _ = tree.query(wrapped_proj[i], k=2)
-            d_min = float(dists[1])
+            d_min = float(setup.nn_dists[i, 1])
             if d_min <= 0.0:
                 continue
             for tiled_idx in tree.query_ball_point(
@@ -555,11 +586,9 @@ def planar_layer_site_candidates(
                 )
             )
     else:
-        tree = cKDTree(proj)
         nn_pairs: set[tuple[int, int]] = set()
         for i in range(n_atoms):
-            dists, _ = tree.query(proj[i], k=2)
-            d_min = float(dists[1])
+            d_min = float(setup.nn_dists[i, 1])
             if d_min <= 0.0:
                 continue
             for j in tree.query_ball_point(proj[i], r=(1.0 + _PLANAR_NN_TOL) * d_min):
@@ -575,7 +604,9 @@ def planar_layer_site_candidates(
             )
 
     # Hollow (facet) sites from the in-plane Voronoi vertices.
-    out["facet"] = _planar_hollow_sites(layer, surface_normal_axis=axis)
+    out["facet"] = _planar_hollow_sites(
+        layer, surface_normal_axis=axis, _pos=pos, _setup=setup
+    )
     return out
 
 

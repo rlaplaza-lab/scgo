@@ -52,7 +52,7 @@ def _markers_from_expr(expr: ast.AST) -> set[str]:
                 names |= _markers_from_expr(kw.value)
         return names
     if isinstance(expr, (ast.List, ast.Tuple)):
-        names: set[str] = set()
+        names = set()
         for elt in expr.elts:
             names |= _markers_from_expr(elt)
         return names

@@ -312,7 +312,7 @@ def _run_fixbondlengths_simstate_pop(*, device: object) -> None:
     stretched[1, 2] = 5.0
     state.set_constrained_positions(stretched)
     dist = torch.linalg.norm(state.positions[1] - state.positions[0]).item()
-    assert abs(dist - 1.2) <= 1e-5
+    assert abs(dist - 1.2) <= 1e-9
 
 
 def test_fixbondlengths_survives_simstate_pop_of_system_zero(monkeypatch) -> None:
@@ -371,7 +371,7 @@ def test_fixbondlengths_adjust_positions_uses_minimum_image() -> None:
         cell=state.cell[0],
         pbc=state.pbc,
     )
-    assert torch.linalg.norm(delta).item() == pytest.approx(0.5, abs=1e-5)
+    assert torch.linalg.norm(delta).item() == pytest.approx(0.5, abs=1e-9)
 
 
 def test_fixbondlengths_mic_with_metatomic_zeroed_vacuum_vector() -> None:
@@ -417,7 +417,7 @@ def test_fixbondlengths_mic_with_metatomic_zeroed_vacuum_vector() -> None:
 
     restored = atoms.copy()
     restored.positions = state.positions.detach().cpu().numpy()
-    assert restored.get_distance(0, 1, mic=True) == pytest.approx(0.5, abs=1e-5)
+    assert restored.get_distance(0, 1, mic=True) == pytest.approx(0.5, abs=1e-9)
 
 
 def test_complete_cell_matches_ase_for_missing_lattice_vectors() -> None:
@@ -614,3 +614,25 @@ def test_fixbondlengths_respects_fixed_atom_indices_positions_and_forces() -> No
     assert torch.allclose(
         forces[1], torch.tensor([1.5, 0.0, 0.0], dtype=torch.float64), atol=1e-10
     )
+
+
+def test_fixbondlengths_rejects_mismatched_system_idx() -> None:
+    """TorchSimFixBondLengths rejects system_idx whose ndim or length != n_bonds."""
+    torch = pytest.importorskip("torch")
+    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
+    from scgo.exceptions import SCGOValidationError
+
+    with pytest.raises(SCGOValidationError, match="system_idx"):
+        TorchSimFixBondLengths(
+            [[0, 1], [2, 3]],
+            [1.0, 1.0],
+            system_idx=[0],
+            device=torch.device("cpu"),
+        )
+    with pytest.raises(SCGOValidationError, match="system_idx"):
+        TorchSimFixBondLengths(
+            [[0, 1]],
+            [1.0],
+            system_idx=[[0]],
+            device=torch.device("cpu"),
+        )

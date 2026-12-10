@@ -385,41 +385,34 @@ def test_large_batch_validity(rng):
     )
 
     assert len(batch) == n_structures
-
-    # Check all invariants and track failures
-    invalid_count = 0
-    failures = []
-    for i, atoms in enumerate(batch):
-        try:
-            assert_cluster_valid(atoms, composition)
-        except AssertionError as e:
-            invalid_count += 1
-            failures.append((i, str(e)))
-
-    # Allow very small failure rate (< 1%) for edge cases
-    failure_rate = invalid_count / n_structures
-    assert failure_rate < 0.01, (
-        f"Invalid cluster rate {failure_rate:.1%} exceeds 1% threshold. "
-        f"Found {invalid_count} invalid clusters out of {n_structures}. "
-        f"First failures: {failures[:5]}"
-    )
+    for atoms in batch:
+        assert_cluster_valid(atoms, composition)
 
 
-def test_create_initial_cluster_batch_parallel(rng):
-    """Test parallel batch generation with n_jobs > 1."""
+def test_create_initial_cluster_batch_parallel():
+    """Test parallel batch generation with n_jobs > 1 matches serial output."""
     composition = ["Pt"] * 10
     n_structures = 10
+    rng_serial, rng_parallel = create_paired_rngs(42)
+    serial = create_initial_cluster_batch(
+        composition=composition,
+        n_structures=n_structures,
+        rng=rng_serial,
+        mode="smart",
+        n_jobs=1,
+    )
     results = create_initial_cluster_batch(
         composition=composition,
         n_structures=n_structures,
-        rng=rng,
+        rng=rng_parallel,
         mode="smart",
         n_jobs=2,
     )
-    assert len(results) == n_structures
-    from ase import Atoms
-
-    assert all(isinstance(r, Atoms) for r in results)
+    assert len(serial) == len(results) == n_structures
+    for s_atoms, p_atoms in zip(serial, results, strict=True):
+        assert_cluster_valid(p_atoms, composition)
+        assert positions_equal(s_atoms, p_atoms)
+        assert s_atoms.get_chemical_symbols() == p_atoms.get_chemical_symbols()
 
 
 @pytest.mark.parametrize(

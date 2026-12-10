@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -33,10 +32,24 @@ from tests.helpers import (
 )
 
 
+class _FakeZeroRelaxer:
+    """Lightweight TorchSimBatchRelaxer stand-in returning zero energies and forces."""
+
+    def __init__(self, **kwargs):
+        pass
+
+    def relax_batch(self, atoms_list, steps=0):
+        results = []
+        for a in atoms_list:
+            ra = a.copy()
+            ra.arrays["forces"] = np.zeros((len(a), 3))
+            results.append((0.0, ra))
+        return results
+
+
 @pytest.fixture
-def mock_database_dir():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        yield str(create_cu2_ts_searches_dir(tmpdir, n_minima=3))
+def mock_database_dir(tmp_path):
+    return str(create_cu2_ts_searches_dir(tmp_path / "cu2_db", n_minima=3))
 
 
 def test_load_minima_by_composition(mock_database_dir):
@@ -51,81 +64,76 @@ def test_load_minima_by_composition(mock_database_dir):
     assert energies == sorted(energies)
 
 
-def test_save_transition_state_results():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # Mock results
-        ts_results = [
-            {
-                "status": "success",
-                "pair_id": "0_1",
-                "minima_indices": [0, 1],
-                "minima_provenance": [
-                    {"run_id": "run_a", "systems_row_id": 7, "source_db": "ga_go.db"},
-                    {"run_id": "run_a", "systems_row_id": 9, "source_db": "ga_go.db"},
-                ],
-                "neb_converged": True,
-                "n_images": 5,
-                "spring_constant": 0.1,
-                "reactant_energy": -1.0,
-                "product_energy": -0.9,
-                "ts_energy": -0.5,
-                "barrier_height": 0.5,
-                "error": None,
-                "ts_image_index": 3,
-            },
-            {
-                "status": "failed",
-                "pair_id": "1_2",
-                "neb_converged": False,
-                "n_images": 5,
-                "spring_constant": 0.1,
-                "reactant_energy": -1.0,
-                "product_energy": -0.8,
-                "ts_energy": None,
-                "barrier_height": None,
-                "error": "Test error",
-            },
-        ]
+def test_save_transition_state_results(tmp_path):
+    ts_results = [
+        {
+            "status": "success",
+            "pair_id": "0_1",
+            "minima_indices": [0, 1],
+            "minima_provenance": [
+                {"run_id": "run_a", "systems_row_id": 7, "source_db": "ga_go.db"},
+                {"run_id": "run_a", "systems_row_id": 9, "source_db": "ga_go.db"},
+            ],
+            "neb_converged": True,
+            "n_images": 5,
+            "spring_constant": 0.1,
+            "reactant_energy": -1.0,
+            "product_energy": -0.9,
+            "ts_energy": -0.5,
+            "barrier_height": 0.5,
+            "error": None,
+            "ts_image_index": 3,
+        },
+        {
+            "status": "failed",
+            "pair_id": "1_2",
+            "neb_converged": False,
+            "n_images": 5,
+            "spring_constant": 0.1,
+            "reactant_energy": -1.0,
+            "product_energy": -0.8,
+            "ts_energy": None,
+            "barrier_height": None,
+            "error": "Test error",
+        },
+    ]
 
-        save_transition_state_results(ts_results, tmpdir, composition=["Cu", "Cu"])
+    save_transition_state_results(ts_results, str(tmp_path), composition=["Cu", "Cu"])
 
-        # Check summary file created
-        summary_path = Path(tmpdir) / "results_summary.json"
-        assert summary_path.exists()
+    summary_path = tmp_path / "results_summary.json"
+    assert summary_path.exists()
 
-        # Check content
-        with open(summary_path) as f:
-            summary = json.load(f)
+    with open(summary_path) as f:
+        summary = json.load(f)
 
-        assert summary["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION
-        assert "scgo_version" in summary and summary["scgo_version"] != "unknown"
-        assert "created_at" in summary
-        assert summary["formula"] == "Cu2"
-        assert summary["num_total_pairs"] == 2
-        assert summary["num_successful"] == 1
-        assert summary["num_converged"] == 1
-        assert len(summary["results"]) == 2
+    assert summary["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION
+    assert "scgo_version" in summary and summary["scgo_version"] != "unknown"
+    assert "created_at" in summary
+    assert summary["formula"] == "Cu2"
+    assert summary["num_total_pairs"] == 2
+    assert summary["num_successful"] == 1
+    assert summary["num_converged"] == 1
+    assert len(summary["results"]) == 2
 
 
-def test_save_transition_state_results_skipped_pair():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        ts_results = [
-            {
-                "status": "skipped",
-                "pair_id": "0_1",
-                "error": "validation failed",
-            },
-        ]
-        save_transition_state_results(ts_results, tmpdir, composition=["Cu", "Cu"])
-        summary_path = Path(tmpdir) / "results_summary.json"
-        assert summary_path.exists()
-        with open(summary_path) as f:
-            summary = json.load(f)
-        assert summary["num_total_pairs"] == 1
-        assert summary["num_successful"] == 0
-        assert summary["num_converged"] == 0
-        assert summary["results"][0]["status"] == "skipped"
-        assert summary["results"][0]["error"] == "validation failed"
+def test_save_transition_state_results_skipped_pair(tmp_path):
+    ts_results = [
+        {
+            "status": "skipped",
+            "pair_id": "0_1",
+            "error": "validation failed",
+        },
+    ]
+    save_transition_state_results(ts_results, str(tmp_path), composition=["Cu", "Cu"])
+    summary_path = tmp_path / "results_summary.json"
+    assert summary_path.exists()
+    with open(summary_path) as f:
+        summary = json.load(f)
+    assert summary["num_total_pairs"] == 1
+    assert summary["num_successful"] == 0
+    assert summary["num_converged"] == 0
+    assert summary["results"][0]["status"] == "skipped"
+    assert summary["results"][0]["error"] == "validation failed"
 
 
 def test_run_transition_state_search_parallel_neb_requires_torchsim(mock_database_dir):
@@ -174,27 +182,8 @@ def test_max_bands_still_uses_parallel_runner(monkeypatch, tmp_path):
         parallel_calls.append(kwargs)
         return [], {}
 
-    class FakeRelaxer:
-        """Stand-in for the shared TorchSim relaxer.
-
-        This test only asserts serial-vs-parallel dispatch, so it must not
-        depend on any MLIP extra. Without this the real relaxer would load a
-        MACE model and the test would fail on the UMA/UPET CI suites.
-        """
-
-        def __init__(self, **kwargs):
-            pass
-
-        def relax_batch(self, atoms_list, steps=0):
-            results = []
-            for a in atoms_list:
-                ra = a.copy()
-                ra.arrays["forces"] = np.zeros((len(a), 3))
-                results.append((0.0, ra))
-            return results
-
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", FakeRelaxer
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
     )
 
     monkeypatch.setattr(
@@ -233,32 +222,15 @@ def test_max_bands_still_uses_parallel_runner(monkeypatch, tmp_path):
 
 
 @pytest.mark.slow
-@pytest.mark.requires_mace
 def test_run_transition_state_search_parallel_neb_executes(
     monkeypatch, mock_database_dir
 ):
-    """Ensure run_transition_state_search can run multiple TorchSim NEBs via ParallelNEBBatch.
-
-    We monkeypatch TorchSimBatchRelaxer with a lightweight fake that simply
-    returns zero energies and zero forces so the parallel runner can exercise
-    its batching logic without requiring real TorchSim/GPU.
-    """
-
-    class FakeRelaxer:
-        def __init__(self, **kwargs):
-            pass
-
-        def relax_batch(self, atoms_list, steps=0):
-            results = []
-            for a in atoms_list:
-                ra = a.copy()
-                # zero forces sufficient for NEB bookkeeping
-                ra.arrays["forces"] = np.zeros((len(a), 3))
-                results.append((0.0, ra))
-            return results
-
+    """Ensure run_transition_state_search can run multiple TorchSim NEBs via ParallelNEBBatch."""
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", FakeRelaxer
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.get_calculator_class", lambda _n: object
     )
 
     params = {"calculator": "MACE", "calculator_kwargs": {}}
@@ -286,34 +258,17 @@ def test_run_transition_state_search_parallel_neb_executes(
         assert "neb_converged" in r
 
 
-@pytest.mark.requires_mace
 def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
     monkeypatch, mock_database_dir
 ):
-    """Parallel NEB path should forward `neb_perturb_sigma` and the shared RNG to `interpolate_path()`.
-
-    We monkeypatch the TorchSim relaxer (as in the existing parallel test) and
-    wrap `interpolate_path` in `transition_state_run` to capture the kwargs
-    it receives.
-    """
-
-    class FakeRelaxer:
-        def __init__(self, **kwargs):
-            pass
-
-        def relax_batch(self, atoms_list, steps=0):
-            results = []
-            for a in atoms_list:
-                ra = a.copy()
-                ra.arrays["forces"] = np.zeros((len(a), 3))
-                results.append((0.0, ra))
-            return results
-
+    """Parallel NEB path should forward `neb_perturb_sigma` and the shared RNG to `interpolate_path()`."""
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", FakeRelaxer
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.get_calculator_class", lambda _n: object
     )
 
-    # Wrap the interpolate_path used by the run() routine so we can inspect kwargs
     import scgo.ts_search.transition_state as ts_mod
 
     real_interp = ts_mod.interpolate_path
@@ -355,20 +310,18 @@ def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
         assert kw.get("perturb_sigma") == pytest.approx(neb_pert)
 
 
-def test_run_transition_state_search_no_minima():
-    with tempfile.TemporaryDirectory() as tmpdir:
-        params = {"calculator": "EMT"}
+def test_run_transition_state_search_no_minima(tmp_path):
+    params = {"calculator": "EMT"}
 
-        results = run_transition_state_search(
-            composition=["Cu", "Cu"],
-            system_type="gas_cluster",
-            output_dir=tmpdir,
-            params=params,
-            verbosity=0,
-        )
+    results = run_transition_state_search(
+        composition=["Cu", "Cu"],
+        system_type="gas_cluster",
+        output_dir=str(tmp_path),
+        params=params,
+        verbosity=0,
+    )
 
-        # Should return empty list
-        assert results == []
+    assert results == []
 
 
 def test_run_transition_state_search_deduplicates_minima(tmp_path):
@@ -597,8 +550,46 @@ def test_run_transition_state_search_tags_non_ga_db_files(tmp_path, monkeypatch)
 @pytest.mark.slow
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
-def test_run_transition_state_search_torchsim(mock_database_dir):
-    """Test TS search with TorchSim batched forces (requires GPU)."""
+def test_run_transition_state_search_torchsim(tmp_path):
+    """Test TS search with TorchSim batched forces finds a converged interior saddle on GPU."""
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    composition = ["Cu", "Ag", "Au", "Au"]
+    isomer_a = Atoms(
+        "CuAgAu2",
+        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.2, 0.0], [1.3, -2.2, 0.0]],
+    )
+    isomer_a.center(vacuum=6.0)
+    isomer_b = Atoms(
+        "CuAgAu2",
+        positions=[[0.0, 0.0, 0.0], [1.3, 2.2, 0.0], [2.6, 0.0, 0.0], [1.3, -2.2, 0.0]],
+    )
+    isomer_b.center(vacuum=6.0)
+
+    relaxer = TorchSimBatchRelaxer(
+        device="cuda",
+        mace_model_name="mace_matpes_0",
+        force_tol=0.02,
+        max_steps=100,
+    )
+    (e_a, rel_a), (e_b, rel_b) = relaxer.relax_batch([isomer_a, isomer_b], steps=100)
+
+    run_dir = tmp_path / "AgAu2Cu_searches" / "run_20260101_120000"
+    run_dir.mkdir(parents=True)
+    db_path = run_dir / "candidates.db"
+    db = create_preparedb(Atoms("CuAgAu2"), db_path, population_size=10)
+    energies_by_confid: dict[int, float] = {}
+    for idx, (energy, struct) in enumerate([(e_a, rel_a), (e_b, rel_b)], start=1):
+        cand = struct.copy()
+        cand.calc = None
+        db.add_unrelaxed_candidate(cand, description=f"isomer_{idx}")
+        energies_by_confid[int(cand.info["confid"])] = float(energy)
+    da = DataConnection(str(db_path))
+    while da.get_number_of_unrelaxed_candidates() > 0:
+        a = da.get_an_unrelaxed_candidate()
+        set_tags(a, raw_score=-energies_by_confid[int(a.info["confid"])])
+        da.add_relaxed_step(a)
+    mark_test_minima_as_final(db_path)
 
     torchsim_params = {
         "device": "cuda",
@@ -607,25 +598,28 @@ def test_run_transition_state_search_torchsim(mock_database_dir):
     }
 
     results = run_transition_state_search(
-        composition=["Cu", "Cu"],
+        composition=composition,
         system_type="gas_cluster",
-        output_dir=mock_database_dir,
+        output_dir=str(tmp_path),
         params={"calculator": "MACE", "calculator_kwargs": {}},
-        verbosity=1,
+        verbosity=0,
         max_pairs=1,
-        neb_n_images=3,
+        dedupe_minima=False,
+        neb_n_images=5,
         neb_fmax=0.2,
-        neb_steps=10,
+        neb_steps=100,
+        neb_climb=True,
         use_torchsim=True,
+        use_parallel_neb=False,
         torchsim_params=torchsim_params,
     )
 
-    assert len(results) > 0
+    assert len(results) == 1
     for result in results:
         assert result.get("use_torchsim") is True
-        if result["status"] == "success":
-            # Should have force call tracking
-            assert "force_calls" in result
+        assert result["status"] == "success"
+        assert result["neb_converged"] is True
+        assert result.get("force_calls", 0) > 0
 
 
 def test_run_transition_state_search_auto_tags_mixed_db_formats(tmp_path, monkeypatch):

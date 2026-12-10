@@ -399,17 +399,18 @@ def test_different_n_top_keys_coexist_in_cache() -> None:
 def test_old_flat_cache_format_gracefully_replaced() -> None:
     """An atoms.info with the old flat-dict cache must not crash; new entry wins."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    # Simulate old flat-format cache
+    # Simulate old flat-format cache with stale distance
     atoms.info[_SORTED_DIST_FP_INFO_KEY] = {
-        "pair_cor": {78: np.array([2.5])},
+        "pair_cor": {78: np.array([9.9])},
         "mic": False,
         "dirty_token": (),
         "content_key": (),
     }
     # Must not raise and must return a fresh fingerprint
     result = get_sorted_dist_list(atoms, mic=False)
-    assert isinstance(result, dict)
-    assert 78 in result
+    assert list(result.keys()) == [78]
+    np.testing.assert_allclose(result[78], np.array([2.5]))
+    assert atoms.info[_SORTED_DIST_FP_INFO_KEY] == "cached"
 
 
 def _pt4_cluster() -> Atoms:

@@ -178,16 +178,16 @@ def test_validate_adsorbate_definition_accepts_core_only_composition_with_length
 
 
 def test_adsorbate_definition_rejects_bool_and_non_str_symbols_with_prefix() -> None:
-    for bad in (
-        {"core_symbols": [123]},
-        {"core_symbols": [None]},
-        {"core_symbols": [""]},
-        {"adsorbate_symbols": [123]},
-        {"adsorbate_fragment_lengths": [True]},
-        {"fragment_anchor_index": True},
-        {"fragment_bond_axis": [True, 1]},
+    for bad, match in (
+        ({"core_symbols": [123]}, "core_symbols"),
+        ({"core_symbols": [None]}, "core_symbols"),
+        ({"core_symbols": [""]}, "core_symbols"),
+        ({"adsorbate_symbols": [123]}, "adsorbate_symbols"),
+        ({"adsorbate_fragment_lengths": [True]}, "adsorbate_fragment_lengths"),
+        ({"fragment_anchor_index": True}, "fragment_anchor_index"),
+        ({"fragment_bond_axis": [True, 1]}, "fragment_bond_axis"),
     ):
-        with pytest.raises(SCGOValidationError):
+        with pytest.raises(SCGOValidationError, match=match):
             AdsorbateDefinition.from_dict(bad)
 
     with pytest.raises(SCGOValidationError, match=r"^myctx:"):

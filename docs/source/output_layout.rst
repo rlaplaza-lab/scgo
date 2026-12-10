@@ -64,7 +64,7 @@ directory; the campaign root becomes ``searches_dir.parent``.
 .. code-block:: text
 
    results/pt5_gas_mace/
-   ├── go_ts_timing.json              # optional (write_timing_json in go/ts params)
+   ├── go_ts_timing.json              # optional ({path_key}_go_ts_timing.json in run_go_ts_campaign)
    ├── Pt5_searches/
    │   ├── run_20260703_120000_123456/
    │   │   ├── metadata.json
@@ -193,10 +193,11 @@ Campaign-level files:
 - ``final_unique_minima/`` or ``final_unique_ts/``: unique-structure
   exports (see :doc:`/uniqueness`)
 - ``ts_network_metadata.json``: minima connectivity graph (TS only)
-- ``go_ts_timing.json``: GO+TS pipeline rollup at the campaign root when timing
-  JSON is enabled in ``go_params`` and/or ``ts_params``; includes
-  ``current_go_run_id``, ``current_ts_run_id``, and relative paths to per-run
-  ``timing.json`` files when present
+- ``go_ts_timing.json`` (``run_go_ts``) or ``{path_key}_go_ts_timing.json`` per
+  composition (``run_go_ts_campaign``): GO+TS pipeline rollup at the campaign
+  root when timing JSON is enabled in ``go_params`` and/or ``ts_params``;
+  includes ``current_go_run_id``, ``current_ts_run_id``, and relative paths to
+  per-run ``timing.json`` files when present
 
 See :mod:`scgo.utils.timing_report` for timing JSON layout.
 
@@ -283,12 +284,18 @@ To reload minima from completed searches without re-running GO:
    from scgo import load_previous_run_results, SCGODatabaseManager
 
    minima = load_previous_run_results("Pt5_searches")
-   # Or browse databases with context-manager cleanup:
+   # Or browse databases with cached reads (context exit leaves shared cache intact):
    with SCGODatabaseManager(base_dir="Pt5_searches") as manager:
        refs = manager.load_reference_structures("**/*.db", composition=["Pt"] * 5)
+       # Optional explicit eviction scoped to this manager's base_dir:
+       manager.clear_cache()
 
-``SCGODatabaseManager`` caching uses both TTL and a lightweight filesystem
-fingerprint (database file count/path/mtime), so cached reads are invalidated
-when matching database files are added, removed, or updated.
+``SCGODatabaseManager`` exiting a ``with`` block (``__exit__``) does not wipe
+shared cache entries; call ``manager.clear_cache()`` to evict only entries
+scoped to ``base_dir``. Cache validation combines TTL with a lightweight
+filesystem fingerprint covering each database file's resolved path and
+``(mtime_ns, size)`` plus any companion ``-wal`` file's ``(mtime_ns, size)``, so
+cached reads invalidate immediately when matching databases or their WAL files
+are added, removed, or updated.
 
 See :doc:`/api/database` for HPC-oriented database access patterns.

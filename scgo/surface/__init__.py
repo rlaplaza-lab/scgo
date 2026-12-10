@@ -13,7 +13,6 @@ from scgo.surface.config import (
     describe_surface_config,
     make_surface_config,
 )
-from scgo.surface.fragment_templates import build_default_fragment_template
 from scgo.surface.objectives import adsorption_energy
 from scgo.surface.partition import (
     SlabSearchPartition,
@@ -51,7 +50,6 @@ __all__ = [
     "SurfaceSystemConfig",
     "describe_surface_config",
     "make_surface_config",
-    "build_default_fragment_template",
     "full_adsorbate_slab_composition",
     "adsorption_energy",
     "attach_slab_constraints",

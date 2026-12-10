@@ -34,7 +34,7 @@ class ClusterAdsorbateConfig:
     validate_combined_structure: bool = True
     structure_min_distance_factor: float = BLMIN_RATIO_DEFAULT
     structure_connectivity_factor: (
-        float | ConnectivityFactorInput | NormalizedConnectivityFactor
+        ConnectivityFactorInput | NormalizedConnectivityFactor
     ) = CONNECTIVITY_FACTOR
     structure_check_clashes: bool = True
     structure_check_connectivity: bool = True

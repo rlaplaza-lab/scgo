@@ -16,15 +16,28 @@ class TestEnsureRng:
 
     def test_with_seed(self):
         rng = ensure_rng(42)
+        expected = np.random.default_rng(42)
         assert isinstance(rng, np.random.Generator)
+        assert (
+            rng.integers(0, 10**9, size=4).tolist()
+            == expected.integers(0, 10**9, size=4).tolist()
+        )
 
     def test_with_none(self):
-        rng = ensure_rng(None)
-        assert isinstance(rng, np.random.Generator)
+        rng_a = ensure_rng(None)
+        rng_b = ensure_rng(None)
+        assert isinstance(rng_a, np.random.Generator)
+        assert rng_a is not rng_b
+        assert 0.0 <= rng_a.random() < 1.0
 
     def test_with_zero_seed(self):
         rng = ensure_rng(0)
+        expected = np.random.default_rng(0)
         assert isinstance(rng, np.random.Generator)
+        assert (
+            rng.integers(0, 10**9, size=4).tolist()
+            == expected.integers(0, 10**9, size=4).tolist()
+        )
 
     @pytest.mark.reproducibility
     def test_reproducibility_same_seed(self):
@@ -60,7 +73,10 @@ class TestCreateChildRng:
     def test_creates_generator(self):
         parent = np.random.default_rng(42)
         child = create_child_rng(parent)
+        expected_seed = int(np.random.default_rng(42).integers(0, 2**63 - 1))
         assert isinstance(child, np.random.Generator)
+        assert child is not parent
+        assert child.random() == np.random.default_rng(expected_seed).random()
 
     def test_child_independence(self):
         parent = np.random.default_rng(42)
@@ -153,7 +169,7 @@ class TestOffspringRngTriple:
             ]
 
 
-def test_rattle_mutation_deterministic_and_accepts_generator(pt3_atoms, rng):
+def test_rattle_mutation_deterministic_and_accepts_generator(pt3_atoms):
     # Operator-level determinism: same seed -> same mutation
     rng1 = np.random.default_rng(2021)
     rng2 = np.random.default_rng(2021)

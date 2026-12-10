@@ -4,8 +4,10 @@ from pathlib import Path
 
 import pytest
 
+from scgo.database.connection import get_connection
 from scgo.database.discovery import DatabaseDiscovery
-from scgo.database.streaming import iter_database_minima
+from scgo.database.helpers import extract_minima_from_database_file
+from scgo.database.streaming import iter_relaxed_structures
 from scgo.metadata.db_stamp import get_db_stamp, is_scgo_db
 
 
@@ -52,13 +54,32 @@ def test_find_databases_skips_non_scgo_db(tmp_path: Path):
     assert found == []
 
 
-def test_iter_database_minima_skips_non_scgo_db(tmp_path: Path):
+def test_extract_minima_and_iter_relaxed_structures_on_non_scgo_db(tmp_path: Path):
+    from ase import Atoms
+    from ase.db import connect as ase_db_connect
+
     run_dir = tmp_path / "run_000"
     db_path = run_dir / "ga_go.db"
     _create_dummy_db(db_path)
 
-    items = list(iter_database_minima(db_path))
-    assert items == []
+    # Non-SCGO SQLite file is skipped before opening ASE DataConnection.
+    assert extract_minima_from_database_file(db_path, "run_000") == []
+
+    # A valid unstamped ASE DB is also skipped by extract_minima_from_database_file,
+    # while iter_relaxed_structures streams its relaxed rows when given an open connection.
+    ase_only_path = run_dir / "plain_ase.db"
+    with ase_db_connect(str(ase_only_path)) as db:
+        db.write(
+            Atoms("Pt", positions=[[0.0, 0.0, 0.0]]),
+            relaxed=1,
+            raw_score=-1.5,
+        )
+    assert is_scgo_db(ase_only_path) is False
+    assert extract_minima_from_database_file(ase_only_path, "run_000") == []
+    with get_connection(ase_only_path) as da:
+        streamed = list(iter_relaxed_structures(da, ase_only_path))
+    assert len(streamed) == 1
+    assert streamed[0][0] == pytest.approx(1.5)
 
 
 def test_setup_database_marks_scgo_db(tmp_path: Path):

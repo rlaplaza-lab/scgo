@@ -19,12 +19,7 @@ project = "SCGO"
 copyright = "2026, R. Laplaza"
 author = "R. Laplaza"
 
-try:
-    from importlib.metadata import version as _pkg_version
-
-    release = _pkg_version("scgo")
-except Exception:
-    from scgo import __version__ as release
+from scgo._version import __version__ as release
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -40,7 +35,7 @@ extensions = [
     "sphinx_autodoc_typehints",
 ]
 
-# Napoleon settings for Google-style docstrings
+# Napoleon settings for Google- and NumPy-style docstrings
 napoleon_google_docstring = True
 napoleon_numpy_docstring = False
 napoleon_use_param = True
@@ -69,12 +64,15 @@ nitpick_ignore = [
     ("py:class", "ase_ga.offspring_creator.OffspringCreator"),
     ("py:func", "ase.Atoms.get_distance"),
     ("py:class", "scipy.spatial._qhull.ConvexHull"),
-    ("py:class", "InFlightAutoBatcher"),
     ("py:class", "scgo.calculators.inner_calculator.InnerDelegatingCalculator"),
     ("py:class", "scgo.ase_ga_patches.mutations._common.MutationOperator"),
+    ("py:class", "scgo.calculators.dispersion._DispersionUnset"),
+    ("py:class", "scgo.surface.deposition._SlabDepositionContext"),
+    ("py:class", "scgo.cluster_adsorbate._fragment_mutation._FragmentMutation"),
 ]
 
 nitpick_ignore_regex = [
+    (r"py:(class|func|method|mod|data|attr|exc|meth)", r"torch\..*"),
     (r"py:(class|func|method|mod|data|attr|exc|meth)", r"torch_sim\..*"),
     (r"py:(class|func|method|mod|data|attr|exc|meth)", r"ase\..*"),
     (r"py:(class|func|method|mod|data|attr|exc|meth)", r"ase_ga\..*"),
@@ -113,6 +111,9 @@ autodoc_mock_imports = [
     "fairchem.core",
     "e3nn",
     "nvalchemi_toolkit_ops",
+    "nvalchemiops",
+    "upet",
+    "metatomic_torchsim",
 ]
 
 autodoc_default_options = {

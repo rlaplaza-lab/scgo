@@ -24,7 +24,7 @@ from scgo.initialization.initialization_config import (
 )
 
 
-def _pt4_valid(rng: np.random.Generator) -> tuple[Atoms, dict]:
+def _pt4_valid() -> tuple[Atoms, dict]:
     atoms = Atoms(
         "Pt4",
         positions=[
@@ -37,7 +37,6 @@ def _pt4_valid(rng: np.random.Generator) -> tuple[Atoms, dict]:
     atoms.center(vacuum=8.0)
     blmin = closest_distances_generator(get_all_atom_types(atoms, range(4)), 0.7)
     assert not atoms_too_close(atoms, blmin)
-    _ = rng
     return atoms, blmin
 
 
@@ -67,7 +66,7 @@ def _tight_pt3_oh_on_slab() -> tuple[Atoms, dict, int]:
 
 
 def test_overlap_relief_does_not_return_unchanged_valid_parent(rng) -> None:
-    atoms, blmin = _pt4_valid(rng)
+    atoms, blmin = _pt4_valid()
     mut = OverlapReliefMutation(
         blmin,
         len(atoms),
@@ -82,7 +81,7 @@ def test_overlap_relief_does_not_return_unchanged_valid_parent(rng) -> None:
 
 
 def test_flattening_skips_identity_and_changes_geometry(rng) -> None:
-    atoms, blmin = _pt4_valid(rng)
+    atoms, blmin = _pt4_valid()
     mut = FlatteningMutation(
         blmin,
         len(atoms),

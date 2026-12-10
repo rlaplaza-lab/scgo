@@ -11,7 +11,7 @@ SCGO Documentation
 metal nanoparticle. An **adsorbate** is a molecule or fragment on that cluster
 or on a surface. A **slab** is the periodic surface underneath. The search
 uses basin hopping or a genetic algorithm. Transition states use nudged
-elastic band. MACE, UMA, and UPET are optional and run through ASE.
+elastic band. MACE, UMA, and UPET are optional and run through ASE and TorchSim.
 
 Install the base package and run the first example in :doc:`/quickstart`.
 

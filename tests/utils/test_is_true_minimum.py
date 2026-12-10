@@ -115,7 +115,7 @@ class MockVibrationsCapture:
         (MockVibrationsTrueMinimum, True),
     ],
 )
-def test_is_true_minimum_via_vibrations_mock(tmp_path, monkeypatch, mock_cls, expected):
+def test_is_true_minimum_via_vibrations_mock(monkeypatch, mock_cls, expected):
     """Mocked vibration spectra drive the Hessian-based minimum verdict.
 
     Each mock encodes a distinct spectrum behavior (imaginary complex mode,
@@ -138,7 +138,7 @@ def test_is_true_minimum_via_vibrations_mock(tmp_path, monkeypatch, mock_cls, ex
     assert is_min is expected
 
 
-def test_is_true_minimum_high_forces(tmp_path):
+def test_is_true_minimum_high_forces():
     # Create an unrelaxed structure with high forces
     atoms = Atoms(["Pt", "Pt"], positions=[[0, 0, 0], [0, 0, 1.0]])
     atoms.calc = EMT()
@@ -153,7 +153,7 @@ def test_is_true_minimum_high_forces(tmp_path):
     assert is_min is False
 
 
-def test_is_true_minimum_hessian_skipped(tmp_path):
+def test_is_true_minimum_hessian_skipped():
     # Test case where Hessian check is explicitly skipped
     atoms = Atoms(["Pt"], positions=[[0, 0, 0]])
     atoms.calc = EMT()
@@ -219,7 +219,7 @@ def test_is_true_minimum_real_hessian(tmp_path, monkeypatch):
 
 
 @pytest.mark.slow
-def test_is_true_minimum_fmax_threshold_variations(tmp_path):
+def test_is_true_minimum_fmax_threshold_variations():
     """Test various fmax_threshold values."""
     # Create a structure with moderate forces
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.0]])
@@ -252,14 +252,13 @@ def test_is_true_minimum_fmax_threshold_variations(tmp_path):
         check_hessian=False,
     )
 
-    # Strict should be False, loose should be True
+    # Strict should be False, moderate (~0.021 eV/A < 0.1) and loose should be True
     assert is_min_strict is False
+    assert is_min_moderate is True
     assert is_min_loose is True
-    # Moderate result should be between strict and loose
-    assert isinstance(is_min_moderate, bool)
 
 
-def test_is_true_minimum_imag_freq_threshold_variations(tmp_path, monkeypatch):
+def test_is_true_minimum_imag_freq_threshold_variations(monkeypatch):
     """Test various imag_freq_threshold values with mocked vibrations."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
     atoms.calc = EMT()
@@ -304,7 +303,7 @@ def test_is_true_minimum_imag_freq_threshold_variations(tmp_path, monkeypatch):
     assert is_min_loose is True
 
 
-def test_is_true_minimum_single_atom_edge_case(tmp_path):
+def test_is_true_minimum_single_atom_edge_case():
     """Test single atom - edge case with no vibrations."""
     atoms = Atoms("Pt", positions=[[0, 0, 0]])
     atoms.calc = EMT()
@@ -319,7 +318,7 @@ def test_is_true_minimum_single_atom_edge_case(tmp_path):
     assert is_min is True
 
 
-def test_is_true_minimum_pathological_geometry_close_atoms(tmp_path):
+def test_is_true_minimum_pathological_geometry_close_atoms():
     """Test pathological geometry with very close atoms."""
     # Very close atoms (should cause high forces)
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 0.1]])
@@ -335,7 +334,7 @@ def test_is_true_minimum_pathological_geometry_close_atoms(tmp_path):
     assert is_min is False
 
 
-def test_is_true_minimum_pathological_geometry_overlapping_atoms(tmp_path):
+def test_is_true_minimum_pathological_geometry_overlapping_atoms():
     """Test pathological geometry with overlapping atoms."""
     # Overlapping atoms (should cause very high forces)
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 0.01]])
@@ -351,7 +350,7 @@ def test_is_true_minimum_pathological_geometry_overlapping_atoms(tmp_path):
     assert is_min is False
 
 
-def test_is_true_minimum_force_threshold_boundary(tmp_path):
+def test_is_true_minimum_force_threshold_boundary():
     """Test force threshold boundary conditions."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.0]])
     atoms.calc = EMT()
@@ -382,7 +381,7 @@ def test_is_true_minimum_force_threshold_boundary(tmp_path):
     assert is_min_above is True
 
 
-def test_is_true_minimum_passes_explicit_vibration_indices(tmp_path, monkeypatch):
+def test_is_true_minimum_passes_explicit_vibration_indices(monkeypatch):
     """SCGO derives Vibrations indices from FixAtoms and passes them explicitly."""
     from ase.constraints import FixAtoms
 
@@ -408,7 +407,7 @@ def test_is_true_minimum_passes_explicit_vibration_indices(tmp_path, monkeypatch
     assert MockVibrationsCapture.call_count == 1
 
 
-def test_is_true_minimum_unconstrained_full_indices(tmp_path, monkeypatch):
+def test_is_true_minimum_unconstrained_full_indices(monkeypatch):
     """Without FixAtoms, every atom is displaced (full range indices)."""
     atoms = Atoms("Pt3", positions=[[0, 0, 0], [0, 0, 2.0], [0, 0, 4.0]])
     atoms.calc = EMT()
@@ -427,7 +426,7 @@ def test_is_true_minimum_unconstrained_full_indices(tmp_path, monkeypatch):
     assert list(MockVibrationsCapture.last_indices) == [0, 1, 2]
 
 
-def test_is_true_minimum_all_fixed_skips_hessian(tmp_path, monkeypatch):
+def test_is_true_minimum_all_fixed_skips_hessian(monkeypatch):
     """When every atom is fixed, the Hessian check is skipped (no Vibrations call)."""
     from ase.constraints import FixAtoms
 
@@ -450,7 +449,7 @@ def test_is_true_minimum_all_fixed_skips_hessian(tmp_path, monkeypatch):
     assert MockVibrationsCapture.call_count == 0
 
 
-def test_is_true_minimum_no_moments_of_inertia_for_periodic(tmp_path, monkeypatch):
+def test_is_true_minimum_no_moments_of_inertia_for_periodic(monkeypatch):
     """Periodic / constrained checks log zero modes as 0, skipping inertia calc."""
     atoms = Atoms(
         "Pt2",

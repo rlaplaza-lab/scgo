@@ -166,14 +166,31 @@ def test_graphite_and_graphene_presets_use_covalent_height_window():
 
 def test_defected_graphite_records_all_vacancies_and_reconstruct_uses_mic():
     slab = build_defected_graphite_slab(layers=2, repeat_xy=3, n_vacancies=2, seed=4)
-    assert len(slab.info["vacancies_cartesian_angstrom"]) == 2
-    assert (
-        slab.info["vacancies_cartesian_angstrom"][0]
-        == (slab.info["vacancy_cartesian_angstrom"])
+    vacs = slab.info["vacancies_cartesian_angstrom"]
+    assert len(vacs) == 2
+    assert vacs[0] == slab.info["vacancy_cartesian_angstrom"]
+    assert not np.allclose(vacs[0], vacs[1])
+    z_top = float(np.max(slab.get_positions()[:, 2]))
+    for vac in vacs:
+        assert float(vac[2]) == pytest.approx(z_top, abs=1e-9)
+
+    # 2x2 monovacancy with reconstruct=True shifts the 2 nearest neighbors by 0.10 Å via MIC.
+    unreconstructed = build_monovacancy_graphene_slab(nx=2, ny=2, reconstruct=False)
+    mono = build_monovacancy_graphene_slab(
+        nx=2, ny=2, reconstruct=True, reconstruction_shift=0.10
     )
-    # 2x2 monovacancy with reconstruct=True works cleanly across PBC boundaries.
-    mono = build_monovacancy_graphene_slab(nx=2, ny=2, reconstruct=True)
-    assert len(mono) == 7
+    assert len(mono) == len(unreconstructed) == 7
+    vac_pos = np.asarray(mono.info["vacancy_cartesian_angstrom"], dtype=float)
+    _, vac_dists = find_mic(
+        unreconstructed.get_positions() - vac_pos, mono.cell, mono.pbc
+    )
+    neighbors = np.argsort(vac_dists)
+    _, shift_dists = find_mic(
+        mono.get_positions() - unreconstructed.get_positions(), mono.cell, mono.pbc
+    )
+    assert shift_dists[neighbors[0]] == pytest.approx(0.10, abs=1e-9)
+    assert shift_dists[neighbors[1]] == pytest.approx(0.10, abs=1e-9)
+    assert np.allclose(shift_dists[neighbors[2:]], 0.0, atol=1e-12)
 
 
 def test_surface_and_cluster_adsorbate_packages_defer_heavy_exports():

@@ -112,32 +112,64 @@ def test_bh_invalid_initial_seed_does_not_poison_later_trials(
     )
 
 
-def test_bh_go_clean_false_reuses_existing_db(tmp_path, rng) -> None:
-    """Second bh_go call with clean=False succeeds when no unrelaxed rows remain."""
+def test_bh_go_clean_false_reuses_existing_db(tmp_path, monkeypatch, rng) -> None:
+    """clean=False inserts and relaxes the new caller atoms even after a rejected Run 1 trial."""
+    import ase.db
+    from ase.calculators.emt import EMT
+
+    from scgo.metadata.atoms import get_tag
+
     out_dir = str(tmp_path / "bh_reuse")
+    # Fail Run 1's first trial post-relax so a rejected relaxed=0 row exists in bh_go.db.
+    _patch_validation_failure(monkeypatch, fail_on_call=3)
     first = bh_go(
         atoms=_pt3_with_calc()[0],
         output_dir=out_dir,
         niter=1,
-        dr=0.2,
+        dr=0.15,
         niter_local_relaxation=2,
         verbosity=0,
+        run_id="run_1",
         clean=True,
         rng=rng,
     )
-    assert len(first) >= 1
+    assert len(first) == 1
 
+    # Restore normal validation and pass a distinct linear Pt3 geometry on Run 2.
+    monkeypatch.undo()
+    atoms2 = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.45, 0.0, 0.0], [4.90, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    atoms2.calc = EMT()
     second = bh_go(
-        atoms=_pt3_with_calc()[0],
+        atoms=atoms2,
         output_dir=out_dir,
         niter=1,
-        dr=0.2,
-        niter_local_relaxation=2,
+        dr=0.01,
+        temperature=0.0,
+        niter_local_relaxation=1,
         verbosity=0,
+        run_id="run_2",
         clean=False,
         rng=rng,
     )
     assert len(second) >= 1
+    assert all(get_tag(a, "run_id") == "run_2" for _, a in second)
+    # Linear Pt3 end-to-end distance (>4.0 A) confirms atoms2 was relaxed, not Run 1's triangle (~2.5 A).
+    assert all(a.get_distance(0, 2) > 4.0 for _, a in second)
+
+    with ase.db.connect(str(tmp_path / "bh_reuse" / "bh_go.db")) as conn:
+        relaxed_gaids = {r.gaid for r in conn.select(relaxed=1) if hasattr(r, "gaid")}
+        orphan_unrelaxed = [
+            r
+            for r in conn.select(relaxed=0)
+            if hasattr(r, "gaid") and r.gaid not in relaxed_gaids
+        ]
+        assert orphan_unrelaxed
+        assert all(int(getattr(r, "extinct", 0)) == 1 for r in orphan_unrelaxed)
 
 
 def test_bh_go_preserve_trial_none_counts_rejected_invalid(

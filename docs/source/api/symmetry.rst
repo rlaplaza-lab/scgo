@@ -26,12 +26,20 @@ Policy
 Analysis and validation
 -----------------------
 
+When a target point group is not detected at strict ``tol`` and ``rmsd_max``
+(``symmetry_rmsd_max``) is provided,
+:func:`~scgo.symmetry.representatives.symmetrize_cluster_core` retries
+``molsymm.analyze`` across escalating loosened primary tolerances before
+projecting, then checks ``rms <= rmsd_max`` and verifies post-projection
+containment back at strict ``tol``.
+
 .. autoclass:: scgo.symmetry.analyze.ClusterSymmetry
    :members:
    :undoc-members:
 
 .. autofunction:: scgo.symmetry.analyze.analyze_cluster_symmetry
 .. autofunction:: scgo.symmetry.validate.apply_point_group_validation
+.. autofunction:: scgo.symmetry.representatives.symmetrize_cluster_core
 
 Assembly and operators
 ----------------------
@@ -63,4 +71,14 @@ Assembly and operators
 .. autoclass:: scgo.symmetry.constraints.PointGroupProjection
    :members:
    :undoc-members:
-   :exclude-members: _*
+
+.. autofunction:: scgo.symmetry.constraints.attach_point_group_constraint
+.. autofunction:: scgo.symmetry.constraints.strip_point_group_constraints
+
+.. note::
+
+   :meth:`~scgo.symmetry.constraints.PointGroupProjection.todict` raises
+   :class:`NotImplementedError` because ASE databases cannot deserialize the
+   live ``molsymm``-backed projection constraint. Call
+   :func:`~scgo.symmetry.constraints.strip_point_group_constraints` after local
+   relaxation and before serializing structures to an ASE database or trajectory.

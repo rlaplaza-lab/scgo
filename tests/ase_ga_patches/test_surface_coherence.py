@@ -72,15 +72,22 @@ def _make_gas_phase_cluster(seed=0):
 
     Returns (atoms, blmin).
     """
-    atoms = Atoms(
-        "Pt4",
-        positions=[
-            [0, 0, 0],
-            [2.5, 0, 0],
-            [1.25, 2.165, 0],
+    rng = np.random.default_rng(seed)
+    base_positions = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [1.25, 2.165, 0.0],
             [1.25, 0.721, 2.357],
         ],
+        dtype=float,
     )
+    perturbation = (
+        rng.uniform(-0.05, 0.05, size=base_positions.shape)
+        if seed
+        else np.zeros_like(base_positions)
+    )
+    atoms = Atoms("Pt4", positions=base_positions + perturbation)
     atoms.set_cell([10, 10, 10])
     atoms.set_pbc(False)
     all_types = get_all_atom_types(atoms, range(len(atoms)))
@@ -389,6 +396,7 @@ class TestCutAndSpliceSurfaceCoherence:
     def test_pairing_gas_phase_centers(self):
         atoms1, blmin = _make_gas_phase_cluster(seed=0)
         atoms2, _ = _make_gas_phase_cluster(seed=1)
+        assert not np.allclose(atoms1.positions, atoms2.positions)
         # Gas-phase: empty slab
         empty_slab = Atoms(cell=atoms1.cell, pbc=atoms1.pbc)
         pairing = CutAndSplicePairing(

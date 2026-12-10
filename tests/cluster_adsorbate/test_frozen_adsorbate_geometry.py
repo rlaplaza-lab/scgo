@@ -8,7 +8,6 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms, FixBondLengths
 from ase.optimize import LBFGS
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 from numpy.random import default_rng
 
 from scgo.algorithms.ga_common import create_mutation_operators
@@ -23,6 +22,7 @@ from scgo.cluster_adsorbate.rigid import (
     restore_rigid_adsorbate_fragments,
 )
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.system_types import AdsorbateDefinition
 from scgo.utils.geometry_math import mic_displacement
 
@@ -92,7 +92,7 @@ def test_prepare_atoms_for_local_relax_does_not_accumulate_fix_bond_lengths() ->
 
 def test_overlap_relief_use_tags_preserves_intra_fragment_geometry() -> None:
     combined, _ = _oh_on_pt2()
-    blmin = closest_distances_generator([78, 8, 1], ratio_of_covalent_radii=0.7)
+    blmin = build_blmin_from_zs([78, 8, 1], ratio=0.7)
     op = OverlapReliefMutation(
         blmin,
         len(combined),
@@ -107,7 +107,7 @@ def test_overlap_relief_use_tags_preserves_intra_fragment_geometry() -> None:
 
 def test_mirror_target_tags_only_mutates_core() -> None:
     combined, _ = _oh_on_pt2()
-    blmin = closest_distances_generator([78, 8, 1], ratio_of_covalent_radii=0.7)
+    blmin = build_blmin_from_zs([78, 8, 1], ratio=0.7)
     ads_pos_before = combined.get_positions()[2:].copy()
     op = MirrorMutation(
         blmin,
@@ -229,10 +229,7 @@ def test_freeze_omits_overlap_relief_operator() -> None:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    tmpl = Atoms(symbols=comp, positions=np.zeros((4, 3)), pbc=False)
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, [0, 1, 2, 3]), ratio_of_covalent_radii=0.7
-    )
+    blmin = build_blmin_from_zs([78, 8, 1], ratio=0.7)
     _ops, name_map = create_mutation_operators(
         composition=comp,
         n_to_optimize=4,
@@ -275,13 +272,13 @@ def test_restore_rigid_adsorbate_fragments_unwraps_pbc_fragment() -> None:
         fragment_templates=[oh_template],
     )
     # MIC bond length matches template.
-    assert atoms.get_distance(1, 2, mic=True) == pytest.approx(0.96, abs=1e-6)
+    assert atoms.get_distance(1, 2, mic=True) == pytest.approx(0.96, abs=1e-12)
     # Orientation is preserved (still points along -x via MIC) and did not jump to x=5.
     mic_oh = mic_displacement(
         atoms.positions[1], atoms.positions[2], atoms.cell, atoms.pbc
     )
-    assert mic_oh[0] == pytest.approx(-0.96, abs=1e-6)
-    assert abs(atoms.positions[1, 0] - 0.03) < 0.2
+    assert mic_oh == pytest.approx([-0.96, 0.0, 0.0], abs=1e-12)
+    assert atoms.positions[1] == pytest.approx([0.03, 5.0, 5.0], abs=1e-12)
 
 
 def test_rigid_and_constraints_validate_slab_and_atom_counts() -> None:

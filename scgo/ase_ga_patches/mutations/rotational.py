@@ -403,14 +403,13 @@ class RotationalMutation(MutationOperator):
             return self._twist_mobile(slab, top)
 
         n_rot = int(np.ceil(len(indices) * self.fraction))
-        if n_rot > 0 and len(indices) > 0:
-            chosen_tags = self.rng.choice(
-                list(indices.keys()),
-                size=min(n_rot, len(indices)),
-                replace=False,
-            )
-        else:
+        if n_rot <= 0:
             return None
+        chosen_tags = self.rng.choice(
+            list(indices.keys()),
+            size=min(n_rot, len(indices)),
+            replace=False,
+        )
 
         configs = self._rotation_configs(chosen_tags, indices, pos)
         if not configs:

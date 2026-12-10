@@ -235,3 +235,23 @@ def validate_composition(
             )
         if "/" in symbol or "\\" in symbol or ".." in symbol or "\x00" in symbol:
             raise SCGOValidationError(f"composition contains unsafe symbol {symbol!r}")
+
+
+def validate_safe_path_segment(value: Any, label: str) -> str:
+    """Require ``value`` to be a non-empty single path basename without traversal or separators."""
+    if not isinstance(value, str):
+        raise SCGOValidationError(
+            f"Invalid {label}: must be a string, got {type(value).__name__}"
+        )
+    if (
+        not value
+        or not value.strip()
+        or value in (".", "..")
+        or "/" in value
+        or "\\" in value
+        or "\x00" in value
+    ):
+        raise SCGOValidationError(
+            f"Invalid {label}: must be a safe single basename, got {value!r}"
+        )
+    return value

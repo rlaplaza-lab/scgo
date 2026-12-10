@@ -165,6 +165,8 @@ def _symbols_from_formula_segment(segment: str) -> Counter[str] | None:
         if symbol not in _VALID_ELEMENT_SYMBOLS:
             return None
         count_str = match.group(2)
+        if len(count_str) > 6:
+            return None
         count = int(count_str) if count_str else 1
         if count < 1:
             return None
@@ -446,20 +448,7 @@ def _discover_all_candidates(
     )
     cached_entry = get_global_cache().get(_COMPOSITION_CACHE_NS, cache_key)
     if cached_entry is not None:
-        stale_cache = False
-        for bucket in cached_entry:
-            for entries in bucket.values():
-                for _energy, atom in entries:
-                    if not _get_db_tag(atom, "final_unique_minimum", False):
-                        stale_cache = True
-                        break
-                if stale_cache:
-                    break
-            if stale_cache:
-                break
-
-        if not stale_cache:
-            return _copy_candidate_buckets(cached_entry)
+        return _copy_candidate_buckets(cached_entry)
 
     for db_file in filtered_matches:
         try:

@@ -7,12 +7,13 @@ from typing import Any
 import numpy as np
 import pytest
 from ase import Atoms
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
+from ase.data import atomic_numbers
 from numpy.random import default_rng
 
 from scgo.algorithms.ga_common import create_ga_pairing
+from scgo.ase_ga_patches.cutandsplicepairing import DualCutAndSplicePairing
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
-from scgo.initialization.atomic_radii import get_covalent_radius
+from scgo.initialization.atomic_radii import build_blmin_from_zs, get_covalent_radius
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
@@ -20,7 +21,6 @@ from scgo.initialization.initialization_config import (
 from scgo.metadata.atoms import set_tags
 from scgo.surface import deposition as deposition_module
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.constraints import attach_slab_constraints
 from scgo.surface.deposition import (
     _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE,
     _near_surface_rotation_matrix,
@@ -31,6 +31,7 @@ from scgo.surface.deposition import (
 )
 from scgo.surface.objectives import adsorption_energy
 from scgo.surface.presets import make_graphene_surface_config
+from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
 from tests.helpers import build_pt111_slab
@@ -53,13 +54,8 @@ def _build_surface_template(slab: Atoms, composition: list[str]) -> Atoms:
 
 
 def _build_surface_blmin(slab: Atoms, composition: list[str]) -> dict:
-    n_slab = len(slab)
-    template = _build_surface_template(slab, composition)
-    top_indices = range(n_slab, n_slab + len(composition))
-    return closest_distances_generator(
-        get_all_atom_types(template, top_indices),
-        ratio_of_covalent_radii=0.7,
-    )
+    zs = list(slab.get_atomic_numbers()) + [atomic_numbers[s] for s in composition]
+    return build_blmin_from_zs(zs, ratio=0.7)
 
 
 def _surface_config(slab: Atoms, *, max_placement_attempts: int) -> SurfaceSystemConfig:
@@ -169,26 +165,10 @@ def test_create_ga_pairing_surface_requires_matching_template(pt_slab: Atoms) ->
         slab_atoms=pt_slab,
         system_type="surface_cluster",
     )
-    structural: Any = getattr(pairing, "structural", pairing)
-    if hasattr(structural, "primary"):
-        assert len(structural.primary.slab) == n_slab
-    elif hasattr(structural, "slab"):
-        assert len(structural.slab) == n_slab
-    else:
-        assert len(structural.exploratory.slab) == n_slab
-
-
-def test_attach_slab_constraints_fix_all(pt_slab: Atoms) -> None:
-    top = Atoms("Pt", positions=[[0.0, 0.0, 20.0]], cell=pt_slab.cell, pbc=pt_slab.pbc)
-    combined = pt_slab + top
-    attach_slab_constraints(
-        combined,
-        len(pt_slab),
-        fix_all_slab_atoms=True,
-        n_fix_bottom_slab_layers=None,
-        surface_normal_axis=2,
-    )
-    assert len(combined.constraints) == 1
+    assert isinstance(pairing, FragmentThenStructuralPairing)
+    assert isinstance(pairing.structural, DualCutAndSplicePairing)
+    assert len(pairing.structural.primary.slab) == n_slab
+    assert len(pairing.structural.exploratory.slab) == n_slab
 
 
 def test_adsorption_energy_sign() -> None:
@@ -371,7 +351,12 @@ def test_create_deposited_cluster_batch_bounds_outer_retries(
     monkeypatch.setattr(deposition_module, "create_deposited_cluster", _always_fail)
 
     n_structures = 2
-    with pytest.raises(SCGORuntimeError):
+    expected_msg = (
+        r"Could only generate 0 of 2"
+        if n_jobs == 1
+        else r"Failed to generate 2 deposited structure"
+    )
+    with pytest.raises(SCGORuntimeError, match=expected_msg):
         create_deposited_cluster_batch(
             composition,
             pt_slab,

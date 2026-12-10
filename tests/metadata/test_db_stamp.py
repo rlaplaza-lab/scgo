@@ -87,7 +87,83 @@ def test_is_scgo_db_cache_is_bounded(
         paths.append(p)
         is_scgo_db(p)
 
-    assert len(db_stamp._scgo_database_cache) <= 2
+    assert len(db_stamp._scgo_database_cache) == 2
+    assert list(db_stamp._scgo_database_cache.keys()) == [
+        str(paths[2].resolve()),
+        str(paths[3].resolve()),
+    ]
+
+    # Touching paths[2] promotes it to MRU so inserting db_4 evicts paths[3].
+    assert is_scgo_db(paths[2]) is False
+    p4 = tmp_path / "db_4.db"
+    sqlite3.connect(str(p4)).close()
+    assert is_scgo_db(p4) is False
+    assert len(db_stamp._scgo_database_cache) == 2
+    assert list(db_stamp._scgo_database_cache.keys()) == [
+        str(paths[2].resolve()),
+        str(p4.resolve()),
+    ]
+
+    # stamp_db invalidates only the stamped path, leaving unrelated entries cached.
+    stamp_db(paths[2])
+    assert list(db_stamp._scgo_database_cache.keys()) == [str(p4.resolve())]
+    assert is_scgo_db(paths[2]) is True
+
+
+def test_is_scgo_db_invalidates_on_wal_only_write_and_is_thread_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    clear_db_stamp_cache()
+    wal_db = tmp_path / "wal_only.db"
+    with sqlite3.connect(str(wal_db)) as setup_conn:
+        setup_conn.execute("PRAGMA journal_mode=WAL;")
+        setup_conn.execute("CREATE TABLE dummy (x INTEGER);")
+        setup_conn.execute("INSERT INTO dummy VALUES (1);")
+        setup_conn.commit()
+
+    # Hold an active read transaction so subsequent writes stay in -wal without
+    # checkpointing into the main .db file.
+    reader = sqlite3.connect(str(wal_db))
+    try:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT x FROM dummy").fetchall() == [(1,)]
+
+        assert is_scgo_db(wal_db) is False
+        main_stat_before = (wal_db.stat().st_mtime_ns, wal_db.stat().st_size)
+
+        with sqlite3.connect(str(wal_db)) as writer:
+            db_stamp._upsert_scgo_metadata_keys(writer, schema_version=2)
+            writer.commit()
+
+        main_stat_after = (wal_db.stat().st_mtime_ns, wal_db.stat().st_size)
+        assert main_stat_after == main_stat_before
+        assert Path(f"{wal_db}-wal").exists()
+        assert is_scgo_db(wal_db) is True
+    finally:
+        reader.rollback()
+        reader.close()
+
+    # Exercise concurrent LRU reads/evictions/stamps under lock contention.
+    monkeypatch.setattr(db_stamp, "_MAX_DB_STAMP_CACHE_SIZE", 4)
+    pool_dbs = []
+    for i in range(12):
+        p = tmp_path / f"concurrent_{i}.db"
+        sqlite3.connect(str(p)).close()
+        if i % 2 == 0:
+            stamp_db(p)
+        pool_dbs.append(p)
+
+    def _worker(idx: int) -> bool:
+        target = pool_dbs[idx % len(pool_dbs)]
+        return is_scgo_db(target)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        verdicts = list(ex.map(_worker, range(64)))
+
+    assert verdicts == [(i % len(pool_dbs)) % 2 == 0 for i in range(64)]
+    assert len(db_stamp._scgo_database_cache) == 4
 
 
 def test_mark_final_minima_propagates_database_errors(tmp_path: Path) -> None:
@@ -97,7 +173,7 @@ def test_mark_final_minima_propagates_database_errors(tmp_path: Path) -> None:
     corrupt_db.write_bytes(b"not a valid sqlite database file at all")
 
     atoms = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
-    with pytest.raises(SCGODatabaseError):
+    with pytest.raises(SCGODatabaseError, match="Failed marking final minima"):
         mark_final_minima_in_db(
             [{"atoms": atoms, "final_id": "fid-1", "rank": 1}],
             base_dir=tmp_path,

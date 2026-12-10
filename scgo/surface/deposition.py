@@ -55,18 +55,17 @@ from scgo.system_types import (
     AdsorbateFragmentInput,
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
+    as_adsorbate_definition,
     normalize_connectivity_factor,
     resolve_adsorbate_fragments,
     resolve_connectivity_factor,
 )
-from scgo.system_types.connectivity_factor import bond_thresholds_for_cross_pairs
+from scgo.system_types.connectivity_factor import bond_thresholds_to_atom
 from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc,
     random_rotation_matrix,
+    slab_surface_extreme,
     top_layer_indices,
-)
-from scgo.utils.combine_atoms import (
-    slab_surface_extreme as _shared_slab_surface_extreme,
 )
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
 from scgo.utils.logging import get_logger
@@ -84,6 +83,13 @@ logger = get_logger(__name__)
 # Bounded outer retries per structure in create_deposited_cluster_batch;
 # create_deposited_cluster already loops config.max_placement_attempts internally.
 _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE = 3
+
+
+class _UnsetType:
+    pass
+
+
+_BOND_AXIS_UNSET = _UnsetType()
 
 
 def _slab_surface_layer(
@@ -161,7 +167,7 @@ def _build_adsorbate_fragments_on_slab(
     site_core: Atoms | None = None,
     precomputed_sites: dict[SiteType, list[SurfaceSiteCandidate]] | None = None,
     anchor: int | None = None,
-    bond_axis: np.ndarray | None = None,
+    bond_axis: tuple[int, int] | None | _UnsetType = _BOND_AXIS_UNSET,
 ) -> Atoms | None:
     """Place molecular fragments on slab top-layer hull sites (no metal core)."""
     if not fragments:
@@ -177,8 +183,18 @@ def _build_adsorbate_fragments_on_slab(
         site_core = _slab_surface_layer(slab, axis)
     if precomputed_sites is None:
         precomputed_sites = _outward_slab_site_candidates(site_core, axis)
-    if anchor is None or bond_axis is None:
-        anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(adsorbate_definition)
+    resolved_bond_axis: tuple[int, int] | None
+    if anchor is None or isinstance(bond_axis, _UnsetType):
+        default_anchor, default_bond_axis = resolve_fragment_anchor_and_bond_axis(
+            adsorbate_definition
+        )
+        if anchor is None:
+            anchor = default_anchor
+        resolved_bond_axis = (
+            default_bond_axis if isinstance(bond_axis, _UnsetType) else bond_axis
+        )
+    else:
+        resolved_bond_axis = bond_axis
 
     def _slab_clash(current: Atoms) -> Atoms:
         return slab if len(current) == 0 else slab + current
@@ -197,7 +213,7 @@ def _build_adsorbate_fragments_on_slab(
             rng,
             ca,
             anchor_index=anchor,
-            bond_axis=bond_axis,
+            bond_axis=resolved_bond_axis,
             site_candidates=precomputed_sites,
             clash_atoms_for=_slab_clash,
             initial_mobile=mobile,
@@ -223,21 +239,13 @@ def _near_surface_rotation_matrix(rng: Generator, axis: int) -> np.ndarray:
     tilt_azimuth = float(rng.uniform(0.0, 2.0 * np.pi))
     normal = np.zeros(3, dtype=float)
     normal[axis] = 1.0
-    if axis == 0:
-        rot_axis = np.array([0.0, np.cos(tilt_azimuth), np.sin(tilt_azimuth)])
-    elif axis == 1:
-        rot_axis = np.array([np.cos(tilt_azimuth), 0.0, np.sin(tilt_azimuth)])
-    else:
-        rot_axis = np.array([np.cos(tilt_azimuth), np.sin(tilt_azimuth), 0.0])
-    rot_axis /= max(np.linalg.norm(rot_axis), 1e-12)
+    in_plane = [i for i in range(3) if i != axis]
+    rot_axis = np.zeros(3, dtype=float)
+    rot_axis[in_plane[0]] = np.cos(tilt_azimuth)
+    rot_axis[in_plane[1]] = np.sin(tilt_azimuth)
     return rotation_matrix_axis_angle(rot_axis, tilt) @ rotation_matrix_axis_angle(
         normal, in_plane_angle
     )
-
-
-def slab_surface_extreme(slab: Atoms, axis: int, *, upper: bool = True) -> float:
-    """Return max (or min) Cartesian coordinate of slab atoms along ``axis``."""
-    return _shared_slab_surface_extreme(slab, axis, upper=upper)
 
 
 def _in_plane_translation_near_slab_atom(
@@ -336,14 +344,11 @@ class _SlabDepositionContext:
         if cached is not None:
             return cached
         r_bottom = get_covalent_radius(bottom_symbol)
-        n_top = len(self.top_radii)
-        bond_limits = bond_thresholds_for_cross_pairs(
-            np.array([r_bottom], dtype=float),
-            [bottom_symbol],
-            np.zeros(n_top, dtype=int),
+        bond_limits = bond_thresholds_to_atom(
             self.top_radii,
-            list(self.top_symbols),
-            np.arange(n_top, dtype=int),
+            self.top_symbols,
+            r_bottom,
+            bottom_symbol,
             self.connectivity_factor,
         )
         steric = (r_bottom + self.top_radii) * BLMIN_RATIO_DEFAULT
@@ -549,8 +554,6 @@ def create_deposited_cluster(
             noisy DB scan runs once per batch instead of once per candidate.
         allocation: Override the ``(strategy, template_index)`` allocation for
             this single cluster (used with ``plan`` to preserve diversity).
-        slab_context: Optional precomputed slab top-layer context shared across
-            a batch.
         emit_diagnostics: When ``False``, suppress the per-call diagnostic
             summary (the batch owner emits the aggregate summary).
         verbosity: Verbosity for initialization diagnostic summaries (0-3).
@@ -566,13 +569,7 @@ def create_deposited_cluster(
     axis = config.surface_normal_axis
     slab_top = slab_surface_extreme(slab, axis, upper=True)
 
-    # Callers may pass a plain dict (runtime boundary) or an already-constructed
-    # ``AdsorbateDefinition`` (e.g. the GA acceptance tests). Normalize to the
-    # dataclass so the body and the downstream helpers all use attribute access.
-    if adsorbate_definition is not None and not isinstance(
-        adsorbate_definition, AdsorbateDefinition
-    ):
-        adsorbate_definition = AdsorbateDefinition.from_dict(dict(adsorbate_definition))
+    adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
 
     if slab_context is None:
         slab_context = _build_slab_deposition_context(
@@ -586,7 +583,7 @@ def create_deposited_cluster(
     empty_core_site_core: Atoms | None = None
     empty_core_sites: dict[SiteType, list[SurfaceSiteCandidate]] | None = None
     empty_core_anchor: int | None = None
-    empty_core_bond_axis: np.ndarray | None = None
+    empty_core_bond_axis: tuple[int, int] | None = None
     empty_core_ca = cluster_adsorbate_config
     if adsorbate_definition is not None:
         if adsorbate_fragment_template is None:
@@ -831,10 +828,7 @@ def create_deposited_cluster_batch(
     if n_structures <= 0:
         return []
 
-    if adsorbate_definition is not None and not isinstance(
-        adsorbate_definition, AdsorbateDefinition
-    ):
-        adsorbate_definition = AdsorbateDefinition.from_dict(dict(adsorbate_definition))
+    adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
 
     n_jobs = resolve_n_jobs(n_jobs)
     max_outer_attempts = n_structures * _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE

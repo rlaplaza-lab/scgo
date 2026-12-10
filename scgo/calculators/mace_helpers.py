@@ -203,14 +203,6 @@ class MACE(InnerDelegatingCalculator):
         # D3 only augments energy/forces; do not advertise inner-only properties.
         self.implemented_properties = list(type(self).implemented_properties)
 
-    @property
-    def _mace_calc(self) -> Calculator | None:
-        return self._inner
-
-    @_mace_calc.setter
-    def _mace_calc(self, value: Calculator | None) -> None:
-        self._inner = value
-
     def calculate(
         self,
         atoms: Atoms | None = None,
@@ -265,11 +257,12 @@ def try_extract_torchsim_model_from_mace_calculator(
 ) -> object | None:
     """Return the raw MACE torch module already loaded on an ASE MACE calculator.
 
-    Returns ``None`` when the calculator exposes no module (the caller then lets
-    TorchSim reload the checkpoint); TorchSim wraps the module in ``MaceModel``
-    before use.
+    Accepts either SCGO's :class:`MACE` wrapper (unwrapping ``_inner``) or a
+    raw ASE ``MACECalculator`` directly. Returns ``None`` when the calculator
+    exposes no module (the caller then lets TorchSim reload the checkpoint);
+    TorchSim wraps the module in ``MaceModel`` before use.
     """
-    mace_calc = getattr(calculator, "_mace_calc", None)
+    mace_calc = getattr(calculator, "_inner", None) or calculator
     if mace_calc is None:
         return None
     models = getattr(mace_calc, "models", None)

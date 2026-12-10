@@ -24,7 +24,7 @@ def test_surface_adsorbate_dedupe_keeps_distinct_top_layer_registries(
     monkeypatch, tmp_path
 ):
     """Adsorbate-identical minima with distinct mobile top layers stay unique."""
-    cfg, n_fixed, n_slab = _prepared_search_config()
+    cfg, n_fixed, _n_slab = _prepared_search_config()
     z_top = float(cfg.slab.positions[n_fixed:, 2].max())
     xy = cfg.slab.positions[n_fixed, :2].copy()
     oh_z = z_top + 1.6
@@ -119,7 +119,7 @@ def test_bare_surface_dedupe_ignores_frozen_slab_and_keeps_top_layers(
     monkeypatch, tmp_path
 ):
     """Bare ``surface`` compares the mobile tail, not the full frozen slab."""
-    cfg, n_fixed, n_slab = _prepared_search_config()
+    cfg, n_fixed, _n_slab = _prepared_search_config()
 
     def _slab_only(shift_first_mobile: bool) -> Atoms:
         atoms = cfg.slab.copy()

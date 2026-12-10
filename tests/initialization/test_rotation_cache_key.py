@@ -48,14 +48,14 @@ def _rotate(atoms: Atoms, seed: int = 0) -> Atoms | None:
     )
 
 
-@pytest.mark.requires_cache_isolation
+pytestmark = pytest.mark.requires_cache_isolation
+
+
 class TestRotationCacheKey:
     """Distinct compositions must not share rotation cache entries."""
 
     def test_pt3_and_au3_use_distinct_cache_keys(self):
         """Identical geometries with different elements get different keys."""
-        get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-
         assert _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS)) is not None
         keys_after_pt = _rotation_cache_keys()
         assert len(keys_after_pt) == 1
@@ -71,8 +71,6 @@ class TestRotationCacheKey:
 
     def test_cached_rotations_keep_their_composition(self):
         """A cache hit never swaps the chemical symbols of the template."""
-        get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-
         pt_result = _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS))
         au_result = _rotate(Atoms("Au3", positions=TRIANGLE_POSITIONS))
 
@@ -83,8 +81,6 @@ class TestRotationCacheKey:
 
     def test_same_composition_reuses_cache_entry(self):
         """Repeating the same template does not add a second cache entry."""
-        get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-
         _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS))
         _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS), seed=1)
 
@@ -92,8 +88,6 @@ class TestRotationCacheKey:
 
     def test_cell_side_still_part_of_key(self):
         """The cell side remains part of the cache key."""
-        get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-
         atoms = Atoms("Pt3", positions=TRIANGLE_POSITIONS)
         _apply_template_rotation_and_validate(
             atoms,

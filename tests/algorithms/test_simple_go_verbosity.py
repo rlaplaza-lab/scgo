@@ -115,27 +115,56 @@ def test_simple_go_uses_rng_to_break_coincident_atoms(tmp_path) -> None:
 
 
 def test_simple_go_clean_false_reuses_existing_db(tmp_path) -> None:
-    """Second simple_go call with clean=False inserts a fresh seed when DB has no unrelaxed rows."""
+    """clean=False inserts and relaxes caller's atoms2 even after Run 1's structure was rejected."""
+    import ase.db
+
+    from scgo.metadata.atoms import get_tag
+
     out_dir = str(tmp_path / "reuse")
+    # Disconnected Pt2 (8.0 A) fails post-relax validation in Run 1 -> rejected relaxed=0 row.
+    atoms1 = Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    atoms1.calc = EMT()
     first = simple_go(
-        _pt2_with_calc(),
+        atoms1,
         out_dir,
         rng=np.random.default_rng(1),
-        niter_local_relaxation=5,
+        niter_local_relaxation=1,
         verbosity=0,
+        run_id="run_1",
         clean=True,
     )
-    assert len(first) == 1
+    assert first == []
 
+    # Distinct bonded Pt2 (2.6 A) in Run 2 must be inserted fresh and relaxed.
+    atoms2 = _pt2_with_calc()
     second = simple_go(
-        _pt2_with_calc(),
+        atoms2,
         out_dir,
         rng=np.random.default_rng(2),
-        niter_local_relaxation=5,
+        niter_local_relaxation=15,
         verbosity=0,
+        run_id="run_2",
         clean=False,
     )
-    assert len(second) == 2
+    assert len(second) == 1
+    _e2, relaxed_atoms2 = second[0]
+    assert get_tag(relaxed_atoms2, "run_id") == "run_2"
+    assert relaxed_atoms2.get_distance(0, 1) < 3.0
+
+    with ase.db.connect(str(tmp_path / "reuse" / "simple_go.db")) as conn:
+        relaxed_gaids = {r.gaid for r in conn.select(relaxed=1) if hasattr(r, "gaid")}
+        orphan_unrelaxed = [
+            r
+            for r in conn.select(relaxed=0)
+            if hasattr(r, "gaid") and r.gaid not in relaxed_gaids
+        ]
+        assert len(orphan_unrelaxed) == 1
+        assert int(getattr(orphan_unrelaxed[0], "extinct", 0)) == 1
 
 
 def test_simple_go_invalid_structure_not_persisted_as_valid_minimum(

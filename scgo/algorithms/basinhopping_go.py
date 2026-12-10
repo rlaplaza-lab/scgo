@@ -7,7 +7,9 @@ local minimizations, with Metropolis acceptance criteria.
 
 from __future__ import annotations
 
+import contextlib
 import os
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
@@ -36,7 +38,7 @@ from scgo.constants import (
 )
 from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import set_tags
@@ -72,6 +74,7 @@ from scgo.utils.fitness_strategies import (
 from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
 from scgo.utils.helpers import (
     calculator_detached,
+    copy_atoms,
     filter_unique_minima,
     perform_local_relaxation,
 )
@@ -580,13 +583,15 @@ def bh_go(
         verbosity=verbosity,
     )
 
+    db_file = str((Path(output_dir).resolve() / "bh_go.db").resolve())
+    db_preexisted = not clean and os.path.exists(db_file)
     # Detach calculator temporarily for DB setup to avoid pickling issues
     with calculator_detached(atoms):
         da = setup_database(
             output_dir,
             "bh_go.db",
             atoms,
-            initial_candidate=atoms,
+            initial_candidate=None if db_preexisted else atoms,
             remove_existing=clean,
             enable_expression_indexes=db_enable_expression_indexes,
             run_id=run_id,
@@ -636,16 +641,16 @@ def bh_go(
                 timing_collector=timing_collector,
             )
 
-        try:
-            a_current = database_retry(
-                da.get_an_unrelaxed_candidate,
-                config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
-            )
-        except ValueError:
-            a_current = None
+        a_current: Atoms | None = None
+        if not db_preexisted:
+            with contextlib.suppress(ValueError):
+                a_current = database_retry(
+                    da.get_an_unrelaxed_candidate,
+                    config=PRESET_HPC,
+                    exception_types=HPC_DATABASE_EXCEPTIONS,
+                )
         if a_current is None:
-            seed = atoms.copy()
+            seed = copy_atoms(atoms)
             seed.calc = None
             seed.info.setdefault("key_value_pairs", {})
             seed.info.setdefault("data", {})
@@ -656,15 +661,14 @@ def bh_go(
                 config=PRESET_HPC,
                 exception_types=HPC_DATABASE_EXCEPTIONS,
             )
+            seed_confid = int(seed.info["confid"])
             a_current = database_retry(
-                da.get_an_unrelaxed_candidate,
+                lambda: da.get_atoms(seed_confid),
                 config=PRESET_HPC,
                 exception_types=HPC_DATABASE_EXCEPTIONS,
             )
-        if a_current is None:
-            raise SCGORuntimeError(
-                "bh_go could not obtain an unrelaxed initial candidate from database"
-            )
+            a_current.info["confid"] = seed_confid
+            a_current.info.setdefault("data", {})
         a_current = prepare_atoms_for_local_relax(
             a_current,
             surface_mode=surface_mode,
@@ -675,6 +679,13 @@ def bh_go(
             adsorbate_fragment_templates=adsorbate_fragment_template,
         )
         if not _attach_exact_pg(a_current):
+            seed_confid_rejected = a_current.info.get("confid")
+            if seed_confid_rejected is not None:
+                database_retry(
+                    lambda _cid=int(seed_confid_rejected): da.kill_candidate(_cid),
+                    config=PRESET_HPC,
+                    exception_types=HPC_DATABASE_EXCEPTIONS,
+                )
             logger.warning(
                 "bh_go rejecting run: cannot attach point-group projection to "
                 "the initial seed."
@@ -937,6 +948,13 @@ def bh_go(
                 # A single invalid trial must not abort the whole run: count it as
                 # rejected and continue with the next move.
                 profile_counters["rejected_invalid"] += 1
+                trial_confid = a_trial.info.get("confid")
+                if trial_confid is not None:
+                    database_retry(
+                        lambda _cid=int(trial_confid): da.kill_candidate(_cid),
+                        config=PRESET_HPC,
+                        exception_types=HPC_DATABASE_EXCEPTIONS,
+                    )
                 log_debug_v(
                     logger,
                     "Iteration %d: rejecting invalid trial structure (%s)",

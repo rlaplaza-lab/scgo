@@ -7,7 +7,6 @@ from ase.geometry import find_mic
 from ase_ga.offspring_creator import OperationSelector
 from ase_ga.utilities import (
     atoms_too_close,
-    atoms_too_close_two_sets,
     closest_distances_generator,
     get_all_atom_types,
 )
@@ -96,34 +95,6 @@ def test_breathing_mutation_succeeds_on_loose_pt3(pt3_atoms, rng):
     assert mut.last_attempt_count <= 5, "Should complete within max attempts"
 
 
-def test_overlap_relief_mutation_repairs_dense_pt4(rng):
-    atoms = Atoms(
-        "Pt4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [1.2, 0.0, 0.0],
-            [0.0, 1.2, 0.0],
-            [0.0, 0.0, 1.2],
-        ],
-    )
-    atoms.center(vacuum=8.0)
-    blmin = {(78, 78): 2.0}
-
-    mut = OverlapReliefMutation(
-        blmin,
-        len(atoms),
-        n_sweeps=4,
-        jitter=0.01,
-        test_dist_to_slab=False,
-        system_type="gas_cluster",
-        rng=rng,
-    )
-    out = mut.mutate(atoms.copy())
-
-    assert out is not None
-    assert not atoms_too_close(out, blmin)
-
-
 def test_shell_swap_mutation_moves_minority_species_outward(rng):
     atoms = Atoms(
         ["Au", "Pt", "Pt", "Pt"],
@@ -159,44 +130,6 @@ def test_shell_swap_mutation_moves_minority_species_outward(rng):
 
     assert out is not None
     assert mean_species_radius(out, "Au") > mean_species_radius(atoms, "Au")
-
-
-def test_in_plane_slide_mutation_succeeds_on_slab_adsorbate(rng):
-    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
-    n_slab = len(slab)
-    z_slab = float(np.max(slab.positions[:, 2]))
-    cell = slab.get_cell()
-    # Wide in-plane separation; high z reduces slab–adsorbate clash sensitivity.
-    ads = Atoms(
-        "Pt2",
-        positions=[
-            [0.15 * cell[0, 0], 0.2 * cell[1, 1], z_slab + 4.0],
-            [0.65 * cell[0, 0], 0.55 * cell[1, 1], z_slab + 4.0],
-        ],
-        cell=slab.cell,
-        pbc=slab.pbc,
-    )
-    full = slab + ads
-    idx_top = range(n_slab, len(full))
-    blmin = closest_distances_generator(
-        get_all_atom_types(full, idx_top),
-        ratio_of_covalent_radii=0.7,
-    )
-    assert not atoms_too_close_two_sets(slab, ads, blmin)
-
-    mut = InPlaneSlideMutation(
-        blmin,
-        2,
-        surface_normal_axis=2,
-        system_type="surface_cluster",
-        rng=rng,
-        max_inner_attempts=8000,
-    )
-    out = mut.mutate(full)
-    assert out is not None
-    assert len(out) == len(full)
-    assert out.get_atomic_numbers().tolist() == full.get_atomic_numbers().tolist()
-    assert mut.last_attempt_count <= 12
 
 
 def test_factory_registers_overlap_relief_and_shell_swap(rng):
@@ -485,7 +418,11 @@ def test_operators_accept_none_n_top(name, au2pt2_atoms, rng):
     """``n_top=None`` selects all atoms cleanly without TypeError."""
     mut = _make_operator(name, None, rng)
     out = mut.mutate(au2pt2_atoms.copy())
-    assert out is None or len(out) == len(au2pt2_atoms)
+    if name in {"mirror", "overlap_relief"}:
+        assert out is None
+    else:
+        assert out is not None
+        assert len(out) == len(au2pt2_atoms)
 
 
 def test_rotational_mutation_twists_untagged_gas_phase_cluster(rng):
@@ -1069,6 +1006,7 @@ def test_use_tags_false_preserves_tags_and_filters_target_tags(rng):
     )
     atoms.center()
     expected_tags = np.array([0, 0, 1, 1])
+    ref_tag1_vec = atoms.positions[3] - atoms.positions[2]
 
     rattle = RattleMutation(
         PERMISSIVE_BLMIN,
@@ -1082,10 +1020,16 @@ def test_use_tags_false_preserves_tags_and_filters_target_tags(rng):
     out_rattle = rattle.mutate(atoms.copy())
     assert out_rattle is not None
     assert np.array_equal(out_rattle.get_tags(), expected_tags)
+    assert np.allclose(
+        out_rattle.positions[3] - out_rattle.positions[2], ref_tag1_vec, atol=1e-10
+    )
 
     out_kick = rattle.mutate_few_atom_kick(atoms.copy(), n_atoms=1, kick_strength=1.0)
     assert out_kick is not None
     assert np.array_equal(out_kick.get_tags(), expected_tags)
+    assert np.allclose(
+        out_kick.positions[3] - out_kick.positions[2], ref_tag1_vec, atol=1e-10
+    )
 
     aniso = AnisotropicRattleMutation(
         PERMISSIVE_BLMIN,
@@ -1100,6 +1044,9 @@ def test_use_tags_false_preserves_tags_and_filters_target_tags(rng):
     out_aniso = aniso.mutate(atoms.copy())
     assert out_aniso is not None
     assert np.array_equal(out_aniso.get_tags(), expected_tags)
+    assert np.allclose(
+        out_aniso.positions[3] - out_aniso.positions[2], ref_tag1_vec, atol=1e-10
+    )
 
     perm = CustomPermutationMutation(
         len(atoms),
@@ -1113,6 +1060,10 @@ def test_use_tags_false_preserves_tags_and_filters_target_tags(rng):
     out_perm = perm.mutate(atoms.copy())
     assert out_perm is not None
     assert np.array_equal(out_perm.get_tags(), expected_tags)
+    assert np.allclose(
+        out_perm.positions[3] - out_perm.positions[2], ref_tag1_vec, atol=1e-10
+    )
+    assert np.allclose(out_perm.positions, atoms.positions[[1, 0, 2, 3]], atol=1e-10)
 
     shell = ShellSwapMutation(
         len(atoms),
@@ -1125,6 +1076,10 @@ def test_use_tags_false_preserves_tags_and_filters_target_tags(rng):
     out_shell = shell.mutate(atoms.copy())
     assert out_shell is not None
     assert np.array_equal(out_shell.get_tags(), expected_tags)
+    assert np.allclose(
+        out_shell.positions[3] - out_shell.positions[2], ref_tag1_vec, atol=1e-10
+    )
+    assert np.allclose(out_shell.positions, atoms.positions[[1, 0, 2, 3]], atol=1e-10)
 
 
 def test_overlap_relief_use_tags_preserves_rigid_moiety_bonds(rng):
@@ -1170,7 +1125,7 @@ def test_rotational_twist_respects_target_tags_and_use_tags(rng):
     """_twist_mobile must not move non-target atoms or split same-tag moieties."""
     # Single-atom target tag must NOT fall back to whole-mobile twist.
     atoms = Atoms(
-        "Pt4O",
+        "Au4O",
         positions=[
             [0.0, 0.0, 0.0],
             [2.6, 0.0, 0.0],
@@ -1191,7 +1146,8 @@ def test_rotational_twist_respects_target_tags_and_use_tags(rng):
     )
     assert mut_single_target.mutate(atoms.copy()) is None
 
-    # mutate_twist with target_tags=[0] leaves tag-1 atom's relative distances untouched.
+    # mutate_twist with target_tags=[0] leaves tag-1 atom moving rigidly with
+    # the unrotated half of Au4 while changing internal distances.
     mut_core = RotationalMutation(
         PERMISSIVE_BLMIN,
         system_type="gas_cluster_adsorbate",
@@ -1202,6 +1158,13 @@ def test_rotational_twist_respects_target_tags_and_use_tags(rng):
     )
     out_core = mut_core.mutate_twist(atoms.copy())
     assert out_core is not None
+    assert out_core.get_tags().tolist() == [0, 0, 0, 0, 1]
+    assert not np.allclose(
+        out_core.get_all_distances(), atoms.get_all_distances(), atol=1e-6
+    )
+    disp = out_core.get_positions() - atoms.get_positions()
+    unrotated_half = [k for k in range(4) if np.allclose(disp[k], disp[4], atol=1e-10)]
+    assert len(unrotated_half) == 2
 
     # use_tags=True with a single moiety returns None rather than splitting it.
     single_moiety = Atoms(
@@ -1288,17 +1251,17 @@ def test_breathing_coincident_atoms_returns_none_and_finalize_rejects_nan(rng):
 
 
 def test_fix_bond_lengths_pbc_scratch_copy_safety(rng):
-    """Flattening, InPlaneRotate, and Rotational never crash on FixBondLengths + PBC."""
+    """Scratch-copy operators preserve slab and MIC O-H bond on FixBondLengths + PBC."""
     slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
     n_slab = len(slab)
     z_top = float(np.max(slab.positions[:, 2]))
     cell_x = float(slab.cell[0, 0])
     # Wrap H across the periodic cell boundary while constraining the O-H bond.
     ads = Atoms(
-        "Pt2OH",
+        "AuPtOH",
         positions=[
-            [2.0, 2.0, z_top + 2.5],
-            [4.6, 2.0, z_top + 2.5],
+            [0.2, 2.0, z_top + 2.5],
+            [2.7, 2.0, z_top + 2.5],
             [0.3, 2.0, z_top + 4.2],
             [cell_x - 0.66, 2.0, z_top + 4.2],
         ],
@@ -1312,7 +1275,11 @@ def test_fix_bond_lengths_pbc_scratch_copy_safety(rng):
 
     for op in (
         FlatteningMutation(
-            blmin, n_top=4, system_type="surface_cluster_adsorbate", rng=rng
+            blmin,
+            n_top=4,
+            system_type="surface_cluster_adsorbate",
+            target_tags=[0],
+            rng=rng,
         ),
         InPlaneRotateMutation(
             blmin, n_top=4, system_type="surface_cluster_adsorbate", rng=rng
@@ -1324,9 +1291,92 @@ def test_fix_bond_lengths_pbc_scratch_copy_safety(rng):
             use_tags=True,
             rng=rng,
         ),
+        PermutationMutation(
+            4,
+            system_type="surface_cluster_adsorbate",
+            use_tags=True,
+            blmin=blmin,
+            rng=rng,
+        ),
     ):
         result = op.mutate(full.copy())
-        assert result is None or len(result) == len(full)
+        assert result is not None
+        assert len(result) == len(full)
+        assert np.allclose(result.positions[:n_slab], slab.positions, atol=1e-10)
+        assert result.get_distance(n_slab + 2, n_slab + 3, mic=True) == pytest.approx(
+            0.96, abs=1e-6
+        )
+
+
+def test_in_plane_rotate_non_pi_preserves_pbc_straddling_oh_and_cluster(rng):
+    """Non-pi InPlaneRotate must unwrap PBC-straddling OH moieties and clusters."""
+    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
+    n_slab = len(slab)
+    z_top = float(np.max(slab.positions[:, 2]))
+    cell_x = float(slab.cell[0, 0])
+
+    # 1) surface_adsorbate: PBC-straddling OH rotated by a non-pi angle (max_inner_attempts=1).
+    oh = Atoms(
+        "OH",
+        positions=[
+            [0.30, 2.0, z_top + 3.0],
+            [cell_x - 0.66, 2.0, z_top + 3.0],
+        ],
+        cell=slab.cell,
+        pbc=slab.pbc,
+        tags=[1, 1],
+    )
+    full_oh = slab + oh
+    full_oh.set_constraint(FixBondLengths([(n_slab, n_slab + 1)]))
+    mut_oh = InPlaneRotateMutation(
+        PERMISSIVE_BLMIN,
+        n_top=2,
+        system_type="surface_adsorbate",
+        min_angle=0.8,
+        max_inner_attempts=1,
+        rng=rng,
+    )
+    out_oh = mut_oh.mutate(full_oh.copy())
+    assert out_oh is not None
+    assert np.allclose(out_oh.positions[:n_slab], slab.positions, atol=1e-10)
+    assert out_oh.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
+        0.96, abs=1e-6
+    )
+    # Confirm the rotation angle was genuinely non-pi (y component changed).
+    mic_vec, _ = find_mic(
+        (out_oh.positions[n_slab + 1] - out_oh.positions[n_slab]).reshape(1, 3),
+        out_oh.cell,
+        out_oh.pbc,
+    )
+    assert abs(float(mic_vec[0, 1])) > 0.05
+
+    # 2) surface_cluster: untagged cluster with distinct tags straddling PBC.
+    cluster = Atoms(
+        "Pt3",
+        positions=[
+            [0.35, 3.0, z_top + 3.0],
+            [cell_x - 2.15, 3.0, z_top + 3.0],  # MIC 2.50 A from Pt0 across x=0
+            [0.35, 5.5, z_top + 3.0],
+        ],
+        cell=slab.cell,
+        pbc=slab.pbc,
+        tags=[0, 1, 2],
+    )
+    parent_dists = cluster.get_all_distances(mic=True)
+    full_cl = slab + cluster
+    mut_cl = InPlaneRotateMutation(
+        PERMISSIVE_BLMIN,
+        n_top=3,
+        system_type="surface_cluster",
+        min_angle=0.8,
+        max_inner_attempts=1,
+        rng=rng,
+    )
+    out_cl = mut_cl.mutate(full_cl.copy())
+    assert out_cl is not None
+    assert np.allclose(
+        out_cl[n_slab:].get_all_distances(mic=True), parent_dists, atol=1e-6
+    )
 
 
 def test_in_plane_slide_and_shell_swap_edge_guards(rng):

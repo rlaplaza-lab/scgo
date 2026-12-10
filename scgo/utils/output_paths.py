@@ -12,28 +12,9 @@ from typing import Any
 
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.calculator_names import normalize_calculator_name
+from scgo.utils.validation import validate_safe_path_segment as _validate_path_segment
 
 _ROOT_SUFFIXES: tuple[str, ...] = ("_searches", "_ts_results")
-
-
-def _validate_path_segment(value: str, label: str) -> str:
-    """Require ``value`` to be a safe single path segment (no traversal or separators)."""
-    if not isinstance(value, str):
-        raise SCGOValidationError(
-            f"{label} must be a string, got {type(value).__name__}"
-        )
-    if (
-        not value
-        or not value.strip()
-        or value in (".", "..")
-        or "/" in value
-        or "\\" in value
-        or "\x00" in value
-    ):
-        raise SCGOValidationError(
-            f"{label} must be a safe single path segment, got {value!r}"
-        )
-    return value
 
 
 def _resolve_child_under(base: Path, child_name: str, label: str) -> Path:

@@ -118,24 +118,26 @@ def test_bh_extreme_temperature_zero(tmp_path, rng):
 
 @pytest.mark.slow
 def test_bh_extreme_temperature_high(tmp_path, rng):
-    """Test Basin Hopping with very high temperature (always accept)."""
+    """Test Basin Hopping with very high temperature accepts uphill moves."""
     comp = ["Pt", "Pt"]
     atoms = create_initial_cluster(comp, rng=rng)
     atoms.calc = EMT()
+    timings: list[dict] = []
 
-    # With very high temperature, should accept all moves
     minima = bh_go(
         atoms=atoms,
         output_dir=str(tmp_path / "bh_high_temp"),
-        niter=3,
+        niter=5,
         temperature=100.0,  # Very high temperature
-        dr=0.2,
+        dr=0.15,
         niter_local_relaxation=2,
+        timing_collector=timings,
         rng=rng,
     )
 
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
+    assert timings and timings[-1]["counters"]["accepted"] >= 1
 
 
 def test_bh_no_movement(tmp_path, rng):

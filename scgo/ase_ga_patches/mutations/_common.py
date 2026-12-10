@@ -17,11 +17,6 @@ from scgo.ase_ga_patches._slab_clash import (
     mobile_too_close_no_copy,
     mobile_too_close_tagged,
 )
-
-from scgo.ase_ga_patches._vector_utils import (
-    append_unique_unit_vector as _append_unique_unit_vector,
-)
-from scgo.ase_ga_patches._vector_utils import random_unit_vector as _random_unit_vector
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.geometry_helpers import (
     _find_connected_components,
@@ -43,7 +38,11 @@ from scgo.system_types.connectivity_factor import (
     pair_bond_threshold,
 )
 from scgo.system_types.policy import SystemType, get_system_policy
-from scgo.utils.geometry_math import mic_displacement
+from scgo.utils.geometry_math import (
+    append_unique_unit_vector as _append_unique_unit_vector,
+    mic_displacement,
+    random_unit_vector as _random_unit_vector,
+)
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
 __all__ = [
@@ -69,6 +68,8 @@ __all__ = [
     "_reanchor_positions_to_slab",
     "_resolve_op_connectivity_factor",
     "_select_target_group_tags",
+    "split_slab_and_mobile",
+    "swap_tag_group_centroids",
 ]
 
 
@@ -375,9 +376,9 @@ def _preserves_mobile_connectivity(
 
 def _prepare_mobile_target(operator, atoms):
     """Return slab, mobile arrays, and tag mask, or ``None`` if nothing matches."""
-    n_mobile = len(atoms) if operator.n_top is None else operator.n_top
-    slab = atoms[: len(atoms) - n_mobile]
-    top = atoms[len(atoms) - n_mobile :]
+    slab, top, n_mobile = split_slab_and_mobile(atoms, operator.n_top)
+    if n_mobile == 0:
+        return None
     tags = top.get_tags()
     unique_tags = _filter_unique_tags(np.unique(tags), operator.target_tags)
     if unique_tags is None:

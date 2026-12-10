@@ -8,7 +8,11 @@ import numpy as np
 from ase import Atoms
 from numpy.random import default_rng
 
-from scgo.cluster_adsorbate import ClusterAdsorbateConfig, place_fragment_on_cluster
+from scgo.cluster_adsorbate import (
+    ClusterAdsorbateConfig,
+    place_fragment_on_cluster,
+    validate_combined_cluster_structure,
+)
 from scgo.cluster_adsorbate.placement import _select_site_type
 from scgo.cluster_adsorbate.sites import compute_surface_site_candidates
 
@@ -44,6 +48,7 @@ def test_site_type_selector_prefers_underrepresented_types() -> None:
         for _ in range(200)
     ]
     counts = Counter(picks)
+    assert counts["edge"] > 140
     assert counts["edge"] > counts["facet"] > counts["vertex"]
 
 
@@ -67,11 +72,13 @@ def test_fragment_placement_spans_vertex_edge_and_facet_sites() -> None:
             placement_metadata=metadata,
         )
         assert frag is not None
+        ok, err = validate_combined_cluster_structure(core + frag)
+        assert ok, err
         site_type = metadata.get("site_type")
-        assert site_type is not None
-        if site_type in batch_counts:
-            batch_counts[site_type] += 1
-            observed.add(site_type)
+        assert site_type in batch_counts
+        batch_counts[site_type] += 1
+        observed.add(site_type)
+    assert sum(batch_counts.values()) == 40
     assert observed == {"vertex", "edge", "facet"}
     arr = np.array(
         [batch_counts["vertex"], batch_counts["edge"], batch_counts["facet"]]

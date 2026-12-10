@@ -128,7 +128,6 @@ class OverlapReliefMutation(MutationOperator):
         for _ in range(self.n_sweeps):
             displacements = np.zeros_like(positions)
             moved = False
-            n_mobile = len(positions)
 
             if n_mobile >= 2:
                 iu, ju = np.triu_indices(n_mobile, k=1)

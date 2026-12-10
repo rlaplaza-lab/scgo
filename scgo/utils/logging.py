@@ -358,8 +358,8 @@ class _MatchingStdoutFilter(io.StringIO):
     def encoding(self) -> str:  # type: ignore[override]
         return getattr(self._underlying, "encoding", "utf-8")
 
-    def writable(self) -> bool:
-        return True
+    def fileno(self) -> int:
+        return self._underlying.fileno()
 
     def isatty(self) -> bool:
         return self._underlying.isatty()

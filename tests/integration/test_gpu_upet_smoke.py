@@ -13,14 +13,6 @@ from tests.integration.gpu_smoke_common import (
     build_cuda_relaxer,
 )
 
-
-@pytest.fixture(autouse=True)
-def _require_upet_stack() -> None:
-    pytest.importorskip("upet")
-    pytest.importorskip("metatomic_torchsim")
-    pytest.importorskip("torch_sim")
-
-
 _UPET_RELAXER = {
     "model_kind": "upet",
     "upet_model_name": "pet-mad-s",

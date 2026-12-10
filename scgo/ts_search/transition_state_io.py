@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -60,9 +61,20 @@ logger = get_logger(__name__)
 _ADSORBATE_PAIR_OVERSAMPLE_CAP = 50
 
 
-def _write_json_summary(path: str, payload: dict[str, Any]) -> None:
-    """Write ``payload`` as indented JSON."""
-    atomic_write_json(path, payload)
+def _finite_float_or_none(value: Any) -> float | None:
+    """Return ``float(value)`` when finite, else ``None`` (RFC 8259 JSON-safe)."""
+    if value is None:
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
+
+
+def _prune_stale_final_ts_xyz(final_dir: str | Path, formula: str) -> None:
+    """Remove superseded ``{formula}_ts_*.xyz`` files in ``final_dir``."""
+    if not formula:
+        return
+    for stale in Path(final_dir).glob(f"{formula}_ts_*.xyz"):
+        stale.unlink(missing_ok=True)
 
 
 def adsorbate_pair_select_cap(max_pairs: int) -> int:
@@ -795,7 +807,7 @@ def save_transition_state_results(
     summary["statistics"] = compute_ts_statistics(ts_results)
 
     summary_path = os.path.join(output_dir, "results_summary.json")
-    _write_json_summary(summary_path, summary)
+    atomic_write_json(summary_path, summary)
 
     logger.info(
         "TS summary %s: %s, %s",
@@ -935,7 +947,6 @@ def write_final_unique_ts(
     """
     if path_key is not None:
         path_key = _validate_safe_id(path_key, "path_key")
-    os.makedirs(output_dir, exist_ok=True)
     formula = path_key or get_cluster_formula(composition)
     if formula:
         formula = _validate_safe_id(formula, "path_key")
@@ -948,7 +959,7 @@ def write_final_unique_ts(
         if not result.get("neb_converged", False):
             continue
         ts_atoms = result.get("transition_state")
-        ts_energy = result.get("ts_energy")
+        ts_energy = _finite_float_or_none(result.get("ts_energy"))
         pair_id = result.get("pair_id")
         if ts_atoms is None or ts_energy is None or pair_id is None:
             continue
@@ -956,12 +967,12 @@ def write_final_unique_ts(
 
         minima_indices = validate_pair_id(pair_id)
 
-        candidates.append(
-            (float(ts_energy), ts_atoms.copy(), pair_id, minima_indices, result)
-        )
+        candidates.append((ts_energy, ts_atoms.copy(), pair_id, minima_indices, result))
 
+    os.makedirs(output_dir, exist_ok=True)
     final_dir = os.path.join(output_dir, "final_unique_ts")
     os.makedirs(final_dir, exist_ok=True)
+    _prune_stale_final_ts_xyz(final_dir, formula)
 
     summary_list: list[dict[str, Any]] = []
 
@@ -971,7 +982,7 @@ def write_final_unique_ts(
         empty_data.update({"formula": formula, "unique_ts": []})
         if minima_base_dir is not None:
             empty_data["minima_base_dir"] = minima_base_dir
-        _write_json_summary(summary_path, empty_data)
+        atomic_write_json(summary_path, empty_data)
         logger.info("No successful TSs to deduplicate for %s", formula)
         return []
 
@@ -999,12 +1010,12 @@ def write_final_unique_ts(
             edge: dict[str, Any] = {
                 "pair_id": pair_id,
                 "minima_indices": [int(minima_indices[0]), int(minima_indices[1])],
-                "barrier_height": result.get("barrier_height"),
+                "barrier_height": _finite_float_or_none(result.get("barrier_height")),
                 "neb_converged": bool(result.get("neb_converged", False)),
-                "reactant_energy": result.get("reactant_energy"),
-                "product_energy": result.get("product_energy"),
-                "barrier_forward": result.get("barrier_forward"),
-                "barrier_reverse": result.get("barrier_reverse"),
+                "reactant_energy": _finite_float_or_none(result.get("reactant_energy")),
+                "product_energy": _finite_float_or_none(result.get("product_energy")),
+                "barrier_forward": _finite_float_or_none(result.get("barrier_forward")),
+                "barrier_reverse": _finite_float_or_none(result.get("barrier_reverse")),
             }
             if minima is not None:
                 i, j = minima_indices
@@ -1046,7 +1057,7 @@ def write_final_unique_ts(
         item: dict[str, Any] = {
             "pair_id": pair_id,
             "ts_energy": float(energy),
-            "barrier_height": result.get("barrier_height"),
+            "barrier_height": _finite_float_or_none(result.get("barrier_height")),
             "minima_indices": first_minima_indices,
             "connected_edges": connected_edges,
             "connected_minima": connected_minima_sorted,
@@ -1073,7 +1084,7 @@ def write_final_unique_ts(
     summary_data.update({"formula": formula, "unique_ts": serializable_summary})
     if minima_base_dir is not None:
         summary_data["minima_base_dir"] = minima_base_dir
-    _write_json_summary(summary_path, summary_data)
+    atomic_write_json(summary_path, summary_data)
     logger.info(
         "Unique TS: %d structures in %s, summary %s",
         len(summary_list),

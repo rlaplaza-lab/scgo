@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import sqlite3
 from collections import defaultdict
@@ -26,6 +27,14 @@ from scgo.utils.logging import get_logger
 from scgo.utils.path_keys import resolve_run_path_key
 
 logger = get_logger(__name__)
+
+
+def _finite_float_or_none(value: Any) -> float | None:
+    """Return ``float(value)`` when finite, else ``None`` (RFC 8259 JSON-safe)."""
+    if value is None:
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
 
 
 def _stamp_ts_metadata(
@@ -505,11 +514,11 @@ def save_ts_network_metadata(
         if result.get("status") != "success":
             continue
 
-        # Validate required numeric fields are present; skip and warn otherwise.
-        reactant_energy = result.get("reactant_energy")
-        product_energy = result.get("product_energy")
-        ts_energy = result.get("ts_energy")
-        barrier_height = result.get("barrier_height")
+        # Validate required numeric fields are present and finite; skip and warn otherwise.
+        reactant_energy = _finite_float_or_none(result.get("reactant_energy"))
+        product_energy = _finite_float_or_none(result.get("product_energy"))
+        ts_energy = _finite_float_or_none(result.get("ts_energy"))
+        barrier_height = _finite_float_or_none(result.get("barrier_height"))
 
         if (
             reactant_energy is None
@@ -521,10 +530,10 @@ def save_ts_network_metadata(
                 "Skipping malformed successful TS result for pair %s: "
                 "reactant=%s product=%s ts=%s barrier=%s",
                 result.get("pair_id"),
-                reactant_energy,
-                product_energy,
-                ts_energy,
-                barrier_height,
+                result.get("reactant_energy"),
+                result.get("product_energy"),
+                result.get("ts_energy"),
+                result.get("barrier_height"),
             )
             continue
 
@@ -543,20 +552,12 @@ def save_ts_network_metadata(
             "status": "success",
             "pair_id": result["pair_id"],
             "minima_indices": [min_idx_1, min_idx_2],
-            "reactant_energy": float(reactant_energy),
-            "product_energy": float(product_energy),
-            "ts_energy": float(ts_energy),
-            "barrier_height": float(barrier_height),
-            "barrier_forward": (
-                float(result["barrier_forward"])
-                if result.get("barrier_forward") is not None
-                else None
-            ),
-            "barrier_reverse": (
-                float(result["barrier_reverse"])
-                if result.get("barrier_reverse") is not None
-                else None
-            ),
+            "reactant_energy": reactant_energy,
+            "product_energy": product_energy,
+            "ts_energy": ts_energy,
+            "barrier_height": barrier_height,
+            "barrier_forward": _finite_float_or_none(result.get("barrier_forward")),
+            "barrier_reverse": _finite_float_or_none(result.get("barrier_reverse")),
             "neb_converged": bool(result.get("neb_converged")),
             "n_images": int(result.get("n_images", 0)),
         }

@@ -21,41 +21,15 @@ own modules; cross-references use the fully qualified paths.
    :members:
    :undoc-members:
    :show-inheritance:
-   :exclude-members: _*
    :no-index:
 
-.. automodule:: scgo.initialization.initialization_config
-   :members:
-   :undoc-members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
-
-.. automodule:: scgo.cluster_adsorbate.validation
-   :members:
-   :undoc-members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
-
-.. automodule:: scgo.cluster_adsorbate.relax
-   :members:
-   :undoc-members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
-
-.. automodule:: scgo.cluster_adsorbate.constraints
-   :members:
-   :undoc-members:
-   :show-inheritance:
-   :exclude-members: _*
-   :no-index:
-
-.. autofunction:: scgo.cluster_adsorbate.constraints.attach_adsorbate_internal_geometry_constraints
-   :no-index:
-.. autofunction:: scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate
-   :no-index:
+Initialization steric/connectivity constants
+(:mod:`scgo.initialization.initialization_config`) are documented in
+:doc:`initialization`. Adsorbate structure validation, rigid-bond constraints,
+and local relaxation helpers (:mod:`scgo.cluster_adsorbate.validation`,
+:func:`~scgo.cluster_adsorbate.constraints.attach_adsorbate_internal_geometry_constraints`,
+and :func:`~scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate`)
+are documented in :doc:`cluster_adsorbate`.
 
 .. automodule:: scgo.algorithms.ga_common
    :members:

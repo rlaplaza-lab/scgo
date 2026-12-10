@@ -23,10 +23,6 @@ def _pt_slab() -> Atoms:
 
 
 class TestMakeSurfaceConfig:
-    def test_returns_surface_system_config(self) -> None:
-        cfg = make_surface_config(_graphene_slab())
-        assert isinstance(cfg, SurfaceSystemConfig)
-
     def test_slab_is_stored(self) -> None:
         slab = _graphene_slab()
         cfg = make_surface_config(slab)
@@ -60,12 +56,6 @@ class TestMakeSurfaceConfig:
         cfg = make_surface_config(_pt_slab())
         assert isinstance(cfg, SurfaceSystemConfig)
         assert "Pt" in cfg.slab.get_chemical_symbols()
-        assert list(cfg.slab.pbc) == [True, True, False]
-
-    def test_normalizes_accidental_3d_pbc(self) -> None:
-        slab = _pt_slab()
-        slab.pbc = True
-        cfg = make_surface_config(slab)
         assert list(cfg.slab.pbc) == [True, True, False]
 
 

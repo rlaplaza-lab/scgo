@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from ase import Atoms
 from ase.build import fcc111
 from ase.constraints import FixBondLengths
@@ -97,9 +98,13 @@ def test_surface_pairing_with_frozen_oh_does_not_raise() -> None:
     n_fixed = int(part.n_fixed)
     z_top = float(np.max(cfg.slab.positions[:, 2]))
     xy = np.mean(cfg.slab.positions[n_fixed:, :2], axis=0)
+    dz = float(np.sqrt(0.96**2 - 0.6**2))
     oh = Atoms(
         "OH",
-        positions=[[xy[0], xy[1], z_top + 1.5], [xy[0], xy[1], z_top + 2.46]],
+        positions=[
+            [0.3, xy[1], z_top + 2.0],
+            [0.3 - 0.6, xy[1], z_top + 2.0 + dz],
+        ],
         cell=cfg.slab.cell,
         pbc=cfg.slab.pbc,
     )
@@ -108,11 +113,16 @@ def test_surface_pairing_with_frozen_oh_does_not_raise() -> None:
     tags[-2:] = 1
     combined.set_tags(tags)
     combined.set_constraint(FixBondLengths([(len(combined) - 2, len(combined) - 1)]))
-    # Wrap H across the in-plane cell so a constraint-applying reset after
-    # MIC gather would formerly raise FixBondLengths "Did not converge".
-    combined.positions[-1, 0] += float(combined.cell[0, 0]) * 0.8
+    # Wrap H across the in-plane cell by an exact lattice vector so MIC O-H stays
+    # 0.96 A while a constraint-applying reset after gather would formerly fail.
+    combined.positions[-1] += np.asarray(combined.cell[0], dtype=float)
+    assert combined.get_distance(
+        len(combined) - 2, len(combined) - 1, mic=True
+    ) == pytest.approx(0.96, abs=1e-6)
     parent1 = combined.copy()
     parent2 = combined.copy()
+    # Displace parent2's adsorbate and top layer slightly so parents are distinct.
+    parent2.positions[-2:] += np.array([0.4, 0.3, 0.1])
     parent1.info["confid"] = "p1"
     parent2.info["confid"] = "p2"
     n_top = len(combined) - n_fixed
@@ -125,8 +135,13 @@ def test_surface_pairing_with_frozen_oh_does_not_raise() -> None:
         blmin,
         system_type="surface_adsorbate",
         use_tags=True,
-        target_tags=[0],
+        split_core_tag=True,
+        target_tags=[0, 1],
         rng=np.random.default_rng(0),
     )
     child = op.cross(parent1, parent2)
-    assert child is None or len(child) == len(combined)
+    assert child is not None
+    assert len(child) == len(combined)
+    assert child.get_distance(
+        len(child) - 2, len(child) - 1, mic=True
+    ) == pytest.approx(0.96, abs=1e-6)

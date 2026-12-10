@@ -21,10 +21,7 @@ from scgo.system_types import (
     resolve_adsorbate_run_composition,
     validate_adsorbate_definition,
 )
-
-
-def _oh() -> Atoms:
-    return Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
+from tests.helpers import oh_template
 
 
 def test_adsorbate_definition_frozen_and_effective_lengths() -> None:
@@ -107,7 +104,7 @@ def test_extract_adsorbate_definition_from_params() -> None:
 
 
 def test_normalize_and_flatten_adsorbates() -> None:
-    oh = _oh()
+    oh = oh_template()
     one = normalize_adsorbates_input(oh, context="test")
     assert len(one) == 1
     assert one[0] is not oh
@@ -128,7 +125,7 @@ def test_normalize_and_flatten_adsorbates() -> None:
 
 
 def test_resolve_adsorbate_run_composition() -> None:
-    oh = _oh()
+    oh = oh_template()
     with pytest.raises(SCGOValidationError, match="does not accept adsorbates"):
         resolve_adsorbate_run_composition(
             system_type="gas_cluster",

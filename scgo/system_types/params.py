@@ -43,7 +43,6 @@ class OptimizerSlotParams(TypedDict, total=False):
     use_adaptive_mutations: bool
     stagnation_trigger: int
     stagnation_full_trigger: int
-    recovery_window: int
     aggressive_burst_multiplier: float
     max_mutation_probability: float
     early_stopping_niter: int

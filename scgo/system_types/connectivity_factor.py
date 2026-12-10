@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from numbers import Real
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 import numpy as np
 
@@ -26,12 +26,12 @@ from scgo.initialization.initialization_config import (
 )
 
 # User-facing input: real scalar or element/pair mapping.
-type ConnectivityFactorInput = int | float | Mapping[Any, float]
+ConnectivityFactorInput: TypeAlias = int | float | Mapping[Any, float]  # noqa: UP040
 
 # Canonical pair key after normalize: sorted chemical symbols.
-type PairKey = tuple[str, str]
+PairKey: TypeAlias = tuple[str, str]  # noqa: UP040
 
-type SpecKind = Literal["global", "element", "pair", "mixed"]
+SpecKind: TypeAlias = Literal["global", "element", "pair", "mixed"]  # noqa: UP040
 
 
 @dataclass(frozen=True)
@@ -189,7 +189,7 @@ def _element_scales_array(
     symbols: Sequence[str], spec: NormalizedConnectivityFactor
 ) -> np.ndarray:
     """Per-atom element scales (length ``len(symbols)``)."""
-    if spec.global_factor is not None and not spec.element_items:
+    if spec.global_factor is not None:
         return np.full(len(symbols), float(spec.global_factor), dtype=float)
     lookup = spec._element_dict
     default = float(CONNECTIVITY_FACTOR)
@@ -208,7 +208,7 @@ def pair_bond_threshold(
     pair_map = spec._pair_dict
     if pair in pair_map:
         return (r_i + r_j) * float(pair_map[pair])
-    if spec.global_factor is not None and not spec.element_items:
+    if spec.global_factor is not None:
         return (r_i + r_j) * float(spec.global_factor)
     el_map = spec._element_dict
     f_i = float(el_map.get(sym_i, CONNECTIVITY_FACTOR))
@@ -466,14 +466,12 @@ def _scale_values(spec: NormalizedConnectivityFactor) -> list[float]:
 
 def max_connectivity_scale(spec: NormalizedConnectivityFactor) -> float:
     """Largest multiplier in the spec (KDTree query radius / conservative bounds)."""
-    values = _scale_values(spec)
-    return max(values) if values else float(CONNECTIVITY_FACTOR)
+    return max(_scale_values(spec))
 
 
 def min_connectivity_scale(spec: NormalizedConnectivityFactor) -> float:
     """Smallest multiplier in the spec (steric-floor comparisons)."""
-    values = _scale_values(spec)
-    return min(values) if values else float(CONNECTIVITY_FACTOR)
+    return min(_scale_values(spec))
 
 
 def format_connectivity_factor(spec: NormalizedConnectivityFactor) -> str:

@@ -19,12 +19,13 @@ from scgo.cluster_adsorbate.detach import FragmentDetachMutation
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import AdsorbateDefinition, StructureValidationPolicy
+from scgo.utils.geometry_math import mic_displacement, unwrap_fragment_positions
 from scgo.utils.mutation_weights import (
     _apply_stagnation_boost,
     calculate_system_type_weights,
     get_adaptive_mutation_config,
 )
-from tests.helpers import oh_template as _oh_template
+from tests.helpers import oh_template
 
 
 def _ads() -> AdsorbateDefinition:
@@ -66,7 +67,7 @@ def _operator(full: Atoms, n_slab: int, seed: int = 0) -> FragmentDetachMutation
         n_top=len(full) - n_slab,
         system_type="surface_cluster_adsorbate",
         adsorbate_definition=_ads(),
-        fragment_templates=[_oh_template()],
+        fragment_templates=[oh_template()],
         rng=default_rng(seed),
     )
 
@@ -203,7 +204,7 @@ def test_fragment_detach_is_unregistered_without_the_flag() -> None:
         system_type="surface_cluster_adsorbate",
         n_slab=len(slab),
         adsorbate_definition=ads,
-        adsorbate_fragment_template=[_oh_template()],
+        adsorbate_fragment_template=[oh_template()],
         allow_adsorbate_surface_detachment=False,
     )
     assert "fragment_detach" not in names
@@ -236,7 +237,7 @@ def test_fragment_detach_is_registered_and_weighted_when_flag_is_on() -> None:
         system_type="surface_cluster_adsorbate",
         n_slab=len(slab),
         adsorbate_definition=ads,
-        adsorbate_fragment_template=[_oh_template()],
+        adsorbate_fragment_template=[oh_template()],
         allow_adsorbate_surface_detachment=True,
     )
     assert "fragment_detach" in names
@@ -259,7 +260,7 @@ def test_fragment_detach_is_registered_and_weighted_when_flag_is_on() -> None:
         rng=default_rng(1),
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
-        adsorbate_fragment_template=[_oh_template()],
+        adsorbate_fragment_template=[oh_template()],
         allow_adsorbate_surface_detachment=True,
     )
     assert "fragment_detach" not in gas_names
@@ -312,4 +313,52 @@ def test_filter_spillover_sites_handles_pbc_wrapped_core_and_large_fragment() ->
         axis=2,
         connectivity_factor=1.2,
     )
-    assert count_site_candidates(kept) > 0
+    assert 0 < count_site_candidates(kept) < count_site_candidates(raw_sites)
+    length = detach_mod._max_pair_threshold(
+        large_frag.get_chemical_symbols(),
+        core.get_chemical_symbols(),
+        1.2,
+    )
+    minimum = (
+        length
+        + detach_mod._fragment_extent(large_frag, 0)
+        + detach_mod._DETACH_CLEARANCE_A
+    )
+    maximum = max(detach_mod._NEIGHBORHOOD_LENGTHS * length, minimum + length)
+    unwrapped_core = unwrap_fragment_positions(
+        core.get_positions(), slab.cell, slab.pbc
+    )
+    for candidates in kept.values():
+        for cand in candidates:
+            nearest = min(
+                detach_mod._in_plane_distance(
+                    mic_displacement(cp, cand.anchor, slab.cell, slab.pbc), 2
+                )
+                for cp in unwrapped_core
+            )
+            assert minimum < nearest <= maximum
+
+
+def test_fragment_detach_accepts_omitted_fragment_lengths() -> None:
+    """FragmentDetachMutation works when adsorbate_fragment_lengths=[] is omitted."""
+    full, n_slab = _supported_oh()
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[],
+    )
+    op = FragmentDetachMutation(
+        build_blmin_from_zs(full.numbers, ratio=0.7),
+        n_top=len(full) - n_slab,
+        system_type="surface_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        fragment_templates=[oh_template()],
+        rng=default_rng(0),
+    )
+    for seed in range(40):
+        op.rng = default_rng(seed)
+        out = op.mutate(full)
+        if out is not None:
+            assert abs(out.get_distance(n_slab + 3, n_slab + 4) - 0.96) < 1e-6
+            return
+    raise AssertionError("fragment_detach with omitted lengths did not succeed")

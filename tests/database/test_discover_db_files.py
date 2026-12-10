@@ -165,3 +165,48 @@ def test_discovery_falls_back_on_corrupt_metadata_and_surface_slab_formula(tmp_p
     resolved_pt2 = {p.resolve() for p in found_pt2}
     assert corrupt_db.resolve() in resolved_pt2
     assert slab_db.resolve() not in resolved_pt2
+
+
+def test_discover_db_files_applies_explicit_composition_filter_to_registry_entries(
+    tmp_path,
+):
+    """Explicit composition_filter must also filter registry hits when merge_registry=True."""
+    kept = _create_relaxed_scgo_db(tmp_path / "run_keep", "Pt2")
+    dropped = _create_relaxed_scgo_db(tmp_path / "run_drop", "Pt2")
+    unregistered_kept = _create_relaxed_scgo_db(tmp_path / "run_unreg_keep", "Pt2")
+
+    reg = get_registry(tmp_path)
+    reg.clear()
+    reg.register_database(kept, composition=["Pt", "Pt"], run_id="run_keep")
+    reg.register_database(dropped, composition=["Pt", "Pt"], run_id="run_drop")
+
+    filter_seen: list[Path] = []
+
+    def _custom_comp_filter(files: list[Path], comp: list[str]) -> list[Path]:
+        assert comp == ["Pt", "Pt"]
+        filter_seen.extend(files)
+        return [p for p in files if "drop" not in str(p)]
+
+    found = discover_db_files(
+        tmp_path,
+        composition=["Pt", "Pt"],
+        merge_registry=True,
+        require_scgo=True,
+        composition_filter=_custom_comp_filter,
+    )
+    resolved = {p.resolve() for p in found}
+    assert resolved == {kept.resolve(), unregistered_kept.resolve()}
+    assert dropped.resolve() in {p.resolve() for p in filter_seen}
+
+
+def test_discover_db_files_allows_double_dots_within_safe_basename(tmp_path):
+    """Safe single basenames containing '..' (like 'a..b.db') are valid."""
+    dotted = tmp_path / "run_001" / "a..b.db"
+    _touch_scgo_db(dotted)
+    found = discover_db_files(
+        tmp_path,
+        db_filename="a..b.db",
+        merge_registry=False,
+        require_scgo=True,
+    )
+    assert [p.resolve() for p in found] == [dotted.resolve()]

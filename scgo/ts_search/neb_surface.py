@@ -28,6 +28,7 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
+from scgo.utils.geometry_math import rotation_matrix_axis_angle
 from scgo.utils.logging import get_logger
 
 # Symmetry-aligned product single-point may not match the GO minimum.
@@ -395,17 +396,9 @@ def _compact_bonded_positions(
 
 
 def _rotation_about_normal(angle_deg: float, normal_axis: int) -> np.ndarray:
-    angle = np.deg2rad(angle_deg)
-    c, s = float(np.cos(angle)), float(np.sin(angle))
-    rot = np.eye(3, dtype=float)
-    axes = [0, 1, 2]
-    axes.remove(normal_axis)
-    i, j = axes[0], axes[1]
-    rot[i, i] = c
-    rot[i, j] = -s
-    rot[j, i] = s
-    rot[j, j] = c
-    return rot
+    return rotation_matrix_axis_angle(
+        np.eye(3, dtype=float)[normal_axis], float(np.deg2rad(angle_deg))
+    )
 
 
 def _slab_maps_to_itself(
@@ -590,16 +583,13 @@ def ensure_symmetry_copy_energy(
     Raises:
         SCGOValidationError: If the drift check fails.
     """
-    if (
-        product_energy is None
-        or reference_product_energy is None
-        or not symmetry_product_rejected(
-            product_energy,
-            reference_product_energy,
-            used_symmetry_copy=used_symmetry_copy,
-        )
+    if not symmetry_product_rejected(
+        product_energy,
+        reference_product_energy,
+        used_symmetry_copy=used_symmetry_copy,
     ):
         return
+    assert product_energy is not None and reference_product_energy is not None
     drift = abs(float(product_energy) - float(reference_product_energy))
     raise SCGOValidationError(
         "Initial NEB path rejected (symmetry copy): "
@@ -742,16 +732,21 @@ def classify_band(
     return single_step, bool(energy_in_transition)
 
 
+def _mobile_hessian_indices(atoms: Atoms, *, n_slab: int = 0) -> list[int]:
+    """Mobile indices at or above ``n_slab`` excluding ``FixAtoms`` constraints."""
+    n_slab_i = max(0, int(n_slab))
+    fixed = _fixed_atom_indices(atoms)
+    return [i for i in range(n_slab_i, len(atoms)) if i not in fixed]
+
+
 def displaced_mobile_images(
     atoms: Atoms,
     *,
     n_slab: int = 0,
     delta: float = FD_DELTA_A,
 ) -> list[Atoms]:
-    """``6 * n_mobile`` copies for central-difference Hessian (mobile only)."""
-    n_slab_i = max(0, int(n_slab))
-    n_atoms = len(atoms)
-    mobile = list(range(n_slab_i, n_atoms))
+    """``6 * n_mobile`` copies for central-difference Hessian (unfixed mobile only)."""
+    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab)
     out: list[Atoms] = []
     pos0 = atoms.get_positions()
     for idx in mobile:
@@ -819,7 +814,9 @@ def finite_difference_hessian(
     ``F = -k x`` yields positive curvature.
     """
     n_slab_i = max(0, int(n_slab))
-    mobile = list(range(n_slab_i, len(atoms)))
+    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
+    if not mobile:
+        return np.zeros((0, 0), dtype=float)
     n_dof = 3 * len(mobile)
     displaced = displaced_mobile_images(atoms, n_slab=n_slab_i, delta=delta)
     force_list = force_fn(displaced)
@@ -851,7 +848,7 @@ def count_imaginary_modes_from_forces(
 ) -> int:
     """Finite-difference imaginary-mode count for mobile atoms."""
     n_slab_i = max(0, int(n_slab))
-    mobile = list(range(n_slab_i, len(atoms)))
+    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
     if not mobile:
         return 0
     hessian = finite_difference_hessian(atoms, force_fn, n_slab=n_slab_i)

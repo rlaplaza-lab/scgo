@@ -499,12 +499,6 @@ def test_two_oh_fragments_can_mix_across_parents():
 class _StubCreator:
     descriptor = "StubMutation"
 
-    def initialize_individual(self, parent, mutant):
-        return mutant
-
-    def finalize_individual(self, indi):
-        return indi
-
 
 def test_assert_offspring_integrity_rejects_dropped_atom() -> None:
     parent = Atoms("Au4", positions=np.zeros((4, 3)))
@@ -717,7 +711,7 @@ def test_pairing_use_tags_false_preserves_original_tags_and_filters_target_tags(
     )
     p2 = p1.copy()
     p2.positions += np.array(
-        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.15, 0.0, 0.1], [0.0, -0.15, 0.0]]
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.15, 0.0, 0.1], [0.8, -0.6, 0.5]]
     )
     op = CutAndSplicePairing(
         slab=Atoms(cell=p1.cell, pbc=False),
@@ -731,6 +725,70 @@ def test_pairing_use_tags_false_preserves_original_tags_and_filters_target_tags(
     child = op.cross(p1, p2)
     assert child is not None
     assert np.array_equal(child.get_tags(), [0, 0, 1, 1])
+    # Non-target tag-1 internal vector comes from parent 0 even after centering.
+    assert np.allclose(
+        child.positions[3] - child.positions[2],
+        p1.positions[3] - p1.positions[2],
+        atol=1e-10,
+    )
+
+
+def test_pairing_surface_adsorbate_periodic_sheet_tag_zero_preserves_slab_coords():
+    """Periodic-sheet tag 0 on surface_adsorbate keeps exact parent-0 coords in [0, L)."""
+    from scgo.ase_ga_patches.cutandsplicepairing import Positions
+
+    pos_obj = Positions(np.zeros((1, 3)), np.zeros(3), "C", 1.0, 0)
+    assert not hasattr(pos_obj, "tag")
+    assert not hasattr(pos_obj, "is_target_tag")
+
+    cell = np.diag([10.0, 10.0, 20.0])
+    pbc = [True, True, False]
+    fixed_slab = Atoms(
+        "C2", positions=[[1.0, 1.0, 2.0], [6.0, 6.0, 2.0]], cell=cell, pbc=pbc
+    )
+    fixed_slab.set_tags([0, 0])
+    # Sheet x coords [0.05, 3.5, 7.35, 9.9] have cop_x = 5.20, so rigid find_mic
+    # around cop would wrap x = 0.05 to 5.20 + 4.85 = 10.05 >= L.
+    sheet_pos = np.array(
+        [
+            [0.05, 1.0, 5.0],
+            [3.50, 4.0, 5.0],
+            [7.35, 7.0, 5.0],
+            [9.90, 9.0, 5.0],
+        ],
+        dtype=float,
+    )
+    p1_top = Atoms(
+        "C4OH",
+        positions=np.vstack(
+            [
+                sheet_pos,
+                [[2.0, 2.0, 7.2], [7.5, 7.5, 7.4]],
+            ]
+        ),
+        cell=cell,
+        pbc=pbc,
+        tags=[0, 0, 0, 0, 1, 2],
+    )
+    p2_top = p1_top.copy()
+    p2_top.positions[4:] = np.array([[2.5, 7.0, 7.3], [8.0, 2.5, 7.6]])
+
+    p1 = fixed_slab + p1_top
+    p2 = fixed_slab + p2_top
+    op = CutAndSplicePairing(
+        slab=fixed_slab,
+        n_top=len(p1_top),
+        blmin=_permissive_blmin(1, 6, 8),
+        use_tags=True,
+        target_tags=[1, 2],
+        system_type="surface_adsorbate",
+        rng=np.random.default_rng(4),
+    )
+    child = op.cross(p1, p2)
+    assert child is not None
+    child_sheet = child.positions[len(fixed_slab) : len(fixed_slab) + 4]
+    assert np.array_equal(child_sheet, sheet_pos)
+    assert np.all((child_sheet[:, 0] >= 0.0) & (child_sheet[:, 0] < 10.0))
 
 
 def test_pairing_unsorted_interleaved_tags_preserves_species_coordinates():

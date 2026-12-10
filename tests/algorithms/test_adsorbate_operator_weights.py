@@ -5,12 +5,14 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 from ase.build import fcc111
-from numpy.random import default_rng
+from ase_ga.offspring_creator import OperationSelector
+from numpy.random import Generator, default_rng
 
 from scgo.algorithms.ga_common import (
     _effective_operator_weight,
+    apply_adaptive_operator_params,
+    compute_mutation_weights,
     create_mutation_operators,
-    update_mutation_weights,
 )
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.system_types import AdsorbateDefinition
@@ -18,6 +20,18 @@ from scgo.utils.mutation_weights import (
     _apply_stagnation_boost,
     get_adaptive_mutation_config,
 )
+
+
+def _build_selector(
+    ops: list,
+    name_map: dict[str, int],
+    adaptive: dict,
+    *,
+    rng: Generator,
+) -> OperationSelector:
+    apply_adaptive_operator_params(ops, name_map, adaptive)
+    weights = compute_mutation_weights(ops, name_map, adaptive)
+    return OperationSelector(weights, ops, rng=rng)
 
 
 def test_partitioned_operators_inherit_base_weights() -> None:
@@ -68,7 +82,7 @@ def test_adsorbate_operator_selector_assigns_weight_to_partitioned_ops() -> None
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
     )
-    selector = update_mutation_weights(ops, name_map, adaptive, rng=default_rng(0))
+    selector = _build_selector(ops, name_map, adaptive, rng=default_rng(0))
     assert selector.rho[name_map["flattening_core"]] > 0.0
     reposition_weight = float(
         np.diff(
@@ -114,7 +128,7 @@ def test_surface_cluster_adsorbate_selector_splits_in_plane_slide_budget() -> No
         system_type="surface_cluster_adsorbate",
         adsorbate_definition=ads,
     )
-    selector = update_mutation_weights(ops, name_map, adaptive, rng=default_rng(0))
+    selector = _build_selector(ops, name_map, adaptive, rng=default_rng(0))
     increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)
     slide_names = ("in_plane_slide", "in_plane_slide_core", "in_plane_slide_ads")
     slide_weights = np.array([increments[name_map[n]] for n in slide_names])
@@ -193,7 +207,7 @@ def test_zero_weights_uniform_fallback() -> None:
     adaptive = get_adaptive_mutation_config(comp, use_adaptive=True)
     adaptive["operator_weights"] = dict.fromkeys(name_map, 0.0)
 
-    selector = update_mutation_weights(ops, name_map, adaptive, rng=default_rng(0))
+    selector = _build_selector(ops, name_map, adaptive, rng=default_rng(0))
 
     n_ops = len(ops)
     increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)

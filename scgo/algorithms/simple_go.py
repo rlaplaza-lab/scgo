@@ -8,6 +8,9 @@ optimization without iterations.
 
 from __future__ import annotations
 
+import contextlib
+import os
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -20,7 +23,7 @@ from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import DEFAULT_FMAX_THRESHOLD
 from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.symmetry.constraints import (
@@ -38,6 +41,7 @@ from scgo.system_types import (
 )
 from scgo.utils.helpers import (
     calculator_detached,
+    copy_atoms,
     perform_local_relaxation,
 )
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
@@ -170,13 +174,15 @@ def simple_go(
         relaxation_kwargs["logfile"] = logfile
     if trajectory is not None:
         relaxation_kwargs["trajectory"] = trajectory
+    db_file = str((Path(output_dir).resolve() / "simple_go.db").resolve())
+    db_preexisted = not clean and os.path.exists(db_file)
     # Detach calculator temporarily for DB setup to avoid pickling issues
     with calculator_detached(atoms):
         da = setup_database(
             output_dir,
             "simple_go.db",
             atoms,
-            initial_candidate=atoms,
+            initial_candidate=None if db_preexisted else atoms,
             remove_existing=clean,
             run_id=run_id,
         )
@@ -189,16 +195,16 @@ def simple_go(
     )
 
     try:
-        try:
-            a_optimized = database_retry(
-                da.get_an_unrelaxed_candidate,
-                config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
-            )
-        except ValueError:
-            a_optimized = None
+        a_optimized: Atoms | None = None
+        if not db_preexisted:
+            with contextlib.suppress(ValueError):
+                a_optimized = database_retry(
+                    da.get_an_unrelaxed_candidate,
+                    config=PRESET_HPC,
+                    exception_types=HPC_DATABASE_EXCEPTIONS,
+                )
         if a_optimized is None:
-            seed = atoms.copy()
+            seed = copy_atoms(atoms)
             seed.calc = None
             seed.info.setdefault("key_value_pairs", {})
             seed.info.setdefault("data", {})
@@ -209,15 +215,14 @@ def simple_go(
                 config=PRESET_HPC,
                 exception_types=HPC_DATABASE_EXCEPTIONS,
             )
+            seed_confid = int(seed.info["confid"])
             a_optimized = database_retry(
-                da.get_an_unrelaxed_candidate,
+                lambda: da.get_atoms(seed_confid),
                 config=PRESET_HPC,
                 exception_types=HPC_DATABASE_EXCEPTIONS,
             )
-        if a_optimized is None:
-            raise SCGORuntimeError(
-                "simple_go could not obtain an unrelaxed candidate from database"
-            )
+            a_optimized.info["confid"] = seed_confid
+            a_optimized.info.setdefault("data", {})
         if _break_coincident_atoms(a_optimized, create_child_rng(rng)):
             logger.warning(
                 "Coincident atoms in starting geometry: applied a random "
@@ -234,6 +239,13 @@ def simple_go(
                     adsorbate_definition=adsorbate_definition,
                 )
             except SCGOValidationError as exc:
+                pg_confid = a_optimized.info.get("confid")
+                if pg_confid is not None:
+                    database_retry(
+                        lambda _cid=int(pg_confid): da.kill_candidate(_cid),
+                        config=PRESET_HPC,
+                        exception_types=HPC_DATABASE_EXCEPTIONS,
+                    )
                 logger.warning(
                     "simple_go rejecting structure: cannot attach point-group "
                     "projection (%s)",
@@ -290,6 +302,14 @@ def simple_go(
                 config=PRESET_HPC,
                 exception_types=HPC_DATABASE_EXCEPTIONS,
             )
+        else:
+            rejected_confid = a_optimized.info.get("confid")
+            if rejected_confid is not None:
+                database_retry(
+                    lambda _cid=int(rejected_confid): da.kill_candidate(_cid),
+                    config=PRESET_HPC,
+                    exception_types=HPC_DATABASE_EXCEPTIONS,
+                )
 
         all_minima = collect_run_minima(
             da,

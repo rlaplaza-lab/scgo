@@ -13,14 +13,14 @@ import pytest
 from ase import Atoms
 from ase.db import connect
 
-from scgo.database import get_global_cache
 from scgo.initialization import candidate_discovery
 from scgo.initialization.candidate_discovery import (
     _find_smaller_candidates,
     deduplicate_seed_candidates,
 )
-from scgo.initialization.initialization_config import _COMPOSITION_CACHE_NS
 from scgo.metadata.db_stamp import stamp_db
+
+pytestmark = pytest.mark.requires_cache_isolation
 
 # raw_score values written to the DB; the discovery energy is -raw_score.
 PT2_RAW_SCORES = [-1.0, -5.0, -3.0, -2.0, -4.0]
@@ -50,14 +50,6 @@ def _write_discovery_db(tmp_path: Path) -> str:
 
     stamp_db(db_path)
     return str(db_path)
-
-
-@pytest.fixture(autouse=True)
-def _clear_composition_cache():
-    """Keep the discovery cache from leaking between these tests."""
-    get_global_cache().clear_namespace(_COMPOSITION_CACHE_NS)
-    yield
-    get_global_cache().clear_namespace(_COMPOSITION_CACHE_NS)
 
 
 class TestSeedCandidateTruncation:

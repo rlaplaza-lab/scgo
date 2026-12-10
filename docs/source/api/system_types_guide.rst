@@ -37,8 +37,10 @@ Surface mobile connectivity
 :func:`~scgo.system_types.validate_structure_for_system_type` checks supported
 cluster deposits through
 :func:`~scgo.surface.validation.validate_supported_cluster_deposit`. Two runtime
-flags (default ``False`` in GO and TS presets) control mobile-region
-fragmentation:
+flags control mobile-region fragmentation (both default to ``False`` in GO
+presets; TS presets default ``allow_cluster_fragmentation=True`` for
+``surface_cluster``, ``surface``, and ``surface_adsorbate`` and ``False``
+otherwise, while keeping ``allow_adsorbate_surface_detachment=False``):
 
 - ``allow_cluster_fragmentation``: allow multiple disconnected core/mixed
   mobile subgroups.
@@ -67,8 +69,9 @@ SCGO rejects disconnected adsorbate subgraphs.
 Adsorbate placement tuning
 --------------------------
 
-For ``*_adsorbate`` GO runs, the placement and validation knobs live in
-``go_params`` only:
+For ``*_adsorbate`` runs, ``connectivity_factor`` and
+``cluster_adsorbate_config`` are accepted in both ``go_params`` and
+``ts_params`` (``freeze_adsorbate_internal_geometry`` is a ``go_params`` knob):
 
 - ``connectivity_factor``: bond cutoff (default ``1.2``, float or
   per-element/pair dict; see :doc:`/validation_and_constraints`).

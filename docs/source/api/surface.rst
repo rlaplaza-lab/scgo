@@ -10,7 +10,7 @@ see :doc:`/surface_slab_guide`.
 Deposition and adsorbate initialization
 ---------------------------------------
 
-:func:`~scgo.surface.create_deposited_cluster` builds initial
+:func:`~scgo.surface.deposition.create_deposited_cluster` builds initial
 structures for ``surface_cluster`` and ``surface_cluster_adsorbate``:
 
 - **Plain cluster**: gas-phase seed via :mod:`scgo.initialization` (``init_mode``
@@ -36,17 +36,7 @@ searches top layers plus adsorbates. Planar graphite/graphene top layers use
    :exclude-members: _*
 
 .. autofunction:: scgo.surface.make_surface_config
-.. autofunction:: scgo.surface.make_graphite_surface_config
-.. autofunction:: scgo.surface.make_hopg_5x5_graphite_surface_config
-.. autofunction:: scgo.surface.make_defected_graphite_surface_config
-.. autofunction:: scgo.surface.make_hopg_5x5_defected_graphite_surface_config
-.. autofunction:: scgo.surface.make_n_doped_graphite_surface_config
-.. autofunction:: scgo.surface.build_graphene_slab
-.. autofunction:: scgo.surface.build_monovacancy_graphene_slab
-.. autofunction:: scgo.surface.make_graphene_surface_config
 .. autofunction:: scgo.surface.describe_surface_config
-.. autofunction:: scgo.surface.create_deposited_cluster
-.. autofunction:: scgo.surface.create_deposited_cluster_batch
 .. autofunction:: scgo.surface.adsorption_energy
 
 Slab search partitioning

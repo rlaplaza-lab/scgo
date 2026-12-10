@@ -21,11 +21,7 @@ from scgo.database import (
 )
 from scgo.database.cache import UnifiedCache
 from scgo.exceptions import SCGOValidationError
-
-
-def _final_kvp(raw_score: float) -> dict[str, float | bool]:
-    """``key_value_pairs`` for relaxed rows that are canonical final minima."""
-    return {"raw_score": raw_score, "final_unique_minimum": True}
+from tests.helpers import final_minima_kvp
 
 
 def test_unified_cache_max_size_validation():
@@ -132,10 +128,7 @@ def _make_run_with_minima(base_dir: Path, n_rows: int) -> None:
         for i in range(n_rows):
             a = template.copy()
             a.positions[1][0] += 0.05 * i
-            a.info["key_value_pairs"] = {
-                "raw_score": -10.0 - i,
-                "final_unique_minimum": True,
-            }
+            a.info["key_value_pairs"] = final_minima_kvp(-10.0 - i)
             a.info["data"] = {"tag": f"row_{i}"}
             da.add_relaxed_step(a)
     finally:
@@ -190,7 +183,7 @@ class TestDatabaseManagerCaching:
         for i in range(5):
             a = atoms.copy()
             a.positions += rng.random((3, 3)) * 0.1
-            a.info["key_value_pairs"] = _final_kvp(-30.0 - i)
+            a.info["key_value_pairs"] = final_minima_kvp(-30.0 - i)
             a.info["data"] = {"tag": f"test_{i}"}
             da.add_relaxed_step(a)
 
@@ -243,7 +236,7 @@ class TestDatabaseManagerCaching:
         for i in range(3):
             a = atoms.copy()
             a.positions += rng.random((2, 3)) * 0.1
-            a.info["key_value_pairs"] = _final_kvp(-10.0 - i)
+            a.info["key_value_pairs"] = final_minima_kvp(-10.0 - i)
             a.info["data"] = {"tag": f"test_{i}"}
             da.add_relaxed_step(a)
 
@@ -292,7 +285,7 @@ class TestDatabaseManagerCaching:
         for i in range(10):
             a = atoms.copy()
             a.positions += rng.random((2, 3)) * 0.1
-            a.info["key_value_pairs"] = _final_kvp(-10.0 - i)
+            a.info["key_value_pairs"] = final_minima_kvp(-10.0 - i)
             a.info["data"] = {"tag": f"test_{i}"}
             da.add_relaxed_step(a)
 
@@ -331,7 +324,7 @@ class TestDatabaseManagerCaching:
 
         manager.close()
 
-    def test_load_reference_structures_uses_datetime_run_id(self, tmp_path, rng):
+    def test_load_reference_structures_uses_datetime_run_id(self, tmp_path):
         """Reference structures inherit run_id from parent run_* directory."""
         from scgo.database.helpers import load_reference_structures
         from scgo.metadata.atoms import get_tag
@@ -343,7 +336,7 @@ class TestDatabaseManagerCaching:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         da = setup_database(run_dir, "ga_go.db", atoms, initial_candidate=atoms)
         a = atoms.copy()
-        a.info["key_value_pairs"] = _final_kvp(-5.0)
+        a.info["key_value_pairs"] = final_minima_kvp(-5.0)
         a.info["data"] = {"tag": "test_min"}
         da.add_relaxed_step(a)
         close_data_connection(da)
@@ -371,7 +364,7 @@ class TestDatabaseManagerCaching:
             for j in range(5):
                 a = atoms.copy()
                 a.positions += rng.random((3, 3)) * 0.1
-                a.info["key_value_pairs"] = _final_kvp(-30.0 - j)
+                a.info["key_value_pairs"] = final_minima_kvp(-30.0 - j)
                 a.info["data"] = {"tag": f"test_{j}"}
                 da.add_relaxed_step(a)
 
@@ -425,7 +418,7 @@ class TestDatabaseManagerCaching:
             for j in range(3):
                 a = atoms.copy()
                 a.positions += rng.random((2, 3)) * 0.1
-                a.info["key_value_pairs"] = _final_kvp(-10.0 - j)
+                a.info["key_value_pairs"] = final_minima_kvp(-10.0 - j)
                 a.info["data"] = {"tag": f"test_{j}"}
                 da.add_relaxed_step(a)
 
@@ -544,7 +537,7 @@ def test_manager_cache_invalidates_on_wal_write_and_skips_probe_on_hit(
     )
     try:
         a = template.copy()
-        a.info["key_value_pairs"] = _final_kvp(-10.0)
+        a.info["key_value_pairs"] = final_minima_kvp(-10.0)
         a.info["data"] = {}
         da.add_relaxed_step(a)
     finally:
@@ -575,7 +568,7 @@ def test_manager_cache_invalidates_on_wal_write_and_skips_probe_on_hit(
             with get_connection(db_file) as writer_da:
                 b = template.copy()
                 b.positions[1][0] += 0.2
-                b.info["key_value_pairs"] = _final_kvp(-12.0)
+                b.info["key_value_pairs"] = final_minima_kvp(-12.0)
                 b.info["data"] = {}
                 writer_da.add_relaxed_step(b)
             # While reader is open, -wal carries the new frame -> cache must miss.
@@ -612,7 +605,7 @@ def test_load_reference_structures_edge_cases_and_early_exit(tmp_path):
                 a = template.copy()
                 a.positions[1][0] += 0.05 * j
                 # raw_score = -energy -> energy = -(base_score - j) = -base_score + j
-                a.info["key_value_pairs"] = _final_kvp(base_score - j)
+                a.info["key_value_pairs"] = final_minima_kvp(base_score - j)
                 a.info["data"] = {}
                 da.add_relaxed_step(a)
         finally:

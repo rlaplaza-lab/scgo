@@ -76,105 +76,55 @@ def test_xyz_file_provenance_tracking(tmp_path, pt2_with_calc):
     assert get_tag(read_atoms, "optimizer") == "bh"
 
 
-def test_directory_structure_creation(tmp_path, rng):
-    """Test that output directories are created correctly."""
-    comp = ["Pt", "Pt"]
-    output_dir = str(tmp_path / "test_campaign")
-
-    # Run a single datetime-tagged run
-    run_trials(
-        composition=comp,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "niter_local_relaxation": 2,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-    )
-
-    # Verify directory structure (new structure: run_*/)
-    assert os.path.exists(output_dir)
-
-    # Find run directory (auto-generated run_id)
+def test_bh_run_trials_directory_files_and_db_output(tmp_path, rng):
+    """Verify BH run_trials directory layout, permissions, XYZ naming, and SQLite DB."""
     from scgo.metadata.run_dir import get_run_directories
 
-    run_dirs = get_run_directories(output_dir)
-    assert len(run_dirs) > 0
-    run_dir = run_dirs[0]
-    assert os.path.exists(run_dir)
-    assert os.path.exists(os.path.join(output_dir, "final_unique_minima"))
-    assert os.path.exists(os.path.join(run_dir, "bh_go.db"))
-
-
-def test_file_naming_convention(tmp_path, rng):
-    """Test that output files follow correct naming convention."""
     comp = ["Pt", "Pt"]
-    output_dir = str(tmp_path / "naming_test")
+    output_dir = str(tmp_path / "bh_output_test")
 
-    # Run trial
-    run_trials(
+    results = run_trials(
         composition=comp,
         global_optimizer="bh",
         global_optimizer_kwargs={
-            "niter": 1,
-            "niter_local_relaxation": 2,
+            "niter": 2,
+            "niter_local_relaxation": 3,
             "system_type": "gas_cluster",
         },
         output_dir=output_dir,
         calculator_for_global_optimization=EMT(),
         validate_with_hessian=False,
         rng=rng,
+        verbosity=0,
     )
 
-    # Check XYZ file naming when run_trials produced at least one minimum
+    assert len(results) >= 1
+    assert os.path.exists(output_dir)
+    assert os.access(output_dir, os.W_OK)
+
+    run_dirs = get_run_directories(output_dir)
+    assert len(run_dirs) == 1
+    run_dir = run_dirs[0]
+    assert os.path.exists(run_dir)
+    assert os.access(run_dir, os.W_OK)
+
     xyz_dir = os.path.join(output_dir, "final_unique_minima")
+    assert os.path.exists(xyz_dir)
+    assert os.access(xyz_dir, os.W_OK)
+
     xyz_files = list(Path(xyz_dir).glob("*.xyz"))
-    assert len(xyz_files) > 0
-
-    # Check naming convention: Pt2_minimum_01_run_{run_id}.xyz
-    xyz_file = xyz_files[0]
-    filename = xyz_file.name
-
+    assert len(xyz_files) >= 1
+    filename = xyz_files[0].name
     assert "minimum_" in filename
     assert "run_" in filename
     assert filename.endswith(".xyz")
-    assert "Pt2" in filename  # Should contain formula
+    assert "Pt2" in filename
 
-
-def test_database_file_creation_and_format(tmp_path, rng):
-    """Test that database files are created and are valid SQLite."""
-    comp = ["Pt", "Pt"]
-    output_dir = str(tmp_path / "db_test")
-
-    # Run BH trial
-    run_trials(
-        composition=comp,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "niter_local_relaxation": 2,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-    )
-
-    # Check BH database (new structure: run_*/)
-    from scgo.metadata.run_dir import get_run_directories
-
-    run_dirs = get_run_directories(output_dir)
-    assert len(run_dirs) > 0
-    run_dir = run_dirs[0]
     bh_db_path = os.path.join(run_dir, "bh_go.db")
     assert os.path.exists(bh_db_path)
+    file_size = os.path.getsize(bh_db_path)
+    assert 1000 < file_size < 10 * 1024 * 1024
 
-    # Verify it's a valid SQLite database
     with sqlite3.connect(bh_db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
@@ -261,44 +211,6 @@ def test_xyz_file_coordinate_validation(tmp_path, pt3_with_calc):
     assert np.allclose(positions, atoms.get_positions())
 
 
-def test_multiple_xyz_files_generation(tmp_path):
-    """Test generation of multiple XYZ files for different minima."""
-    # Create multiple test structures using helper
-    structures = []
-    from tests.helpers import create_test_atoms
-
-    for i in range(3):
-        atoms = create_test_atoms(
-            ["Pt", "Pt"],
-            positions=[[0, 0, 0], [2.5 + i * 0.1, 0, 0]],
-            calc=EMT(),
-            raw_score=-10.0 - i,
-            trial=1,
-        )
-        atoms.info.setdefault("key_value_pairs", {})["minimum_id"] = i + 1
-        structures.append(atoms)
-
-    # Write multiple XYZ files
-    xyz_dir = tmp_path / "multiple_xyz"
-    xyz_dir.mkdir()
-
-    # Use new filename format with run_id
-    run_id = "run_20250124_143022"
-    for i, atoms in enumerate(structures):
-        xyz_path = xyz_dir / f"Pt2_minimum_{i + 1:02d}_{run_id}.xyz"
-        atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    # Verify all files were created
-    xyz_files = list(xyz_dir.glob("*.xyz"))
-    assert len(xyz_files) == 3
-
-    # Verify naming convention (new format with run_id)
-    for i, xyz_file in enumerate(sorted(xyz_files)):
-        assert f"minimum_{i + 1:02d}" in xyz_file.name
-        assert "run_" in xyz_file.name
-        assert run_id in xyz_file.name
-
-
 def test_xyz_file_with_bimetallic_clusters(tmp_path, au2pt2_atoms):
     """Test XYZ file generation for bimetallic clusters."""
     atoms = au2pt2_atoms.copy()
@@ -316,72 +228,6 @@ def test_xyz_file_with_bimetallic_clusters(tmp_path, au2pt2_atoms):
     assert set(read_atoms.get_chemical_symbols()) == {"Au", "Pt"}
     assert read_atoms.get_chemical_symbols().count("Au") == 2
     assert read_atoms.get_chemical_symbols().count("Pt") == 2
-
-
-def test_database_file_size_validation(tmp_path, rng):
-    """Test that database files have reasonable sizes."""
-    comp = ["Pt", "Pt", "Pt"]
-    output_dir = str(tmp_path / "size_test")
-
-    # Run trial
-    run_trials(
-        composition=comp,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 3,
-            "niter_local_relaxation": 5,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-    )
-
-    # Check database file size (new structure: run_*/)
-    from scgo.metadata.run_dir import get_run_directories
-
-    run_dirs = get_run_directories(output_dir)
-    assert len(run_dirs) > 0
-    run_dir = run_dirs[0]
-    db_path = os.path.join(run_dir, "bh_go.db")
-    assert os.path.exists(db_path)
-
-    file_size = os.path.getsize(db_path)
-    assert file_size > 1000  # Should be at least 1KB
-    assert file_size < 10 * 1024 * 1024  # Should be less than 10MB
-
-
-def test_output_directory_permissions(tmp_path, rng):
-    """Test that output directories have correct permissions."""
-    comp = ["Pt", "Pt"]
-    output_dir = str(tmp_path / "perm_test")
-
-    # Run trial
-    run_trials(
-        composition=comp,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 1,
-            "niter_local_relaxation": 2,
-            "system_type": "gas_cluster",
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-    )
-
-    # Check that directories are writable
-    assert os.access(output_dir, os.W_OK)
-    # Check permissions (new structure: run_*/)
-    from scgo.metadata.run_dir import get_run_directories
-
-    run_dirs = get_run_directories(output_dir)
-    assert len(run_dirs) > 0
-    run_dir = run_dirs[0]
-    assert os.access(run_dir, os.W_OK)
-    assert os.access(os.path.join(output_dir, "final_unique_minima"), os.W_OK)
 
 
 def test_xyz_file_encoding(tmp_path):
@@ -402,41 +248,36 @@ def test_xyz_file_encoding(tmp_path):
         assert "2" in content  # Number of atoms
 
 
-def test_empty_results_handling(tmp_path, rng):
-    """Test handling when no minima are found."""
-    # This is harder to test directly, but we can test the directory structure
-    # is still created even if no results are found
-    comp = ["Pt"]
-    output_dir = str(tmp_path / "empty_test")
+def test_empty_results_handling(tmp_path, rng, monkeypatch):
+    """Test directory structure and empty final_unique_minima when no minima are found."""
+    from scgo.metadata.run_dir import get_run_directories
+    from scgo.minima_search import core as core_mod
 
-    # Run with very short optimization (might find no minima)
-    run_trials(
-        composition=comp,
-        global_optimizer="bh",
+    monkeypatch.setattr(core_mod, "scgo", lambda **_kw: [])
+
+    output_dir = str(tmp_path / "empty_test")
+    results = run_trials(
+        composition=["Pt"],
+        global_optimizer="simple",
         global_optimizer_kwargs={
             "niter": 1,
-            "niter_local_relaxation": 1,
             "system_type": "gas_cluster",
         },
         output_dir=output_dir,
         calculator_for_global_optimization=EMT(),
         validate_with_hessian=False,
         rng=rng,
+        verbosity=0,
     )
 
-    # Directory structure should still be created (new structure: run_*/)
+    assert results == []
     assert os.path.exists(output_dir)
-    from scgo.metadata.run_dir import get_run_directories
-
     run_dirs = get_run_directories(output_dir)
-    assert len(run_dirs) > 0, "Expected at least one run directory"
-    run_dir = run_dirs[0]
-    assert os.path.exists(run_dir)
-    assert os.path.exists(os.path.join(output_dir, "final_unique_minima"))
-
-    # Database should exist even if empty
-    db_path = os.path.join(run_dir, "bh_go.db")
-    assert os.path.exists(db_path)
+    assert len(run_dirs) == 1
+    assert os.path.exists(run_dirs[0])
+    final_dir = Path(output_dir) / "final_unique_minima"
+    assert final_dir.exists()
+    assert list(final_dir.glob("*.xyz")) == []
 
 
 def test_final_xyz_is_canonicalized_before_write(tmp_path, rng, monkeypatch):

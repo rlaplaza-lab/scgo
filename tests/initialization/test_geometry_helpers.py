@@ -9,6 +9,7 @@ from ase.cluster import Octahedron
 from ase.constraints import FixAtoms
 
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.geometry_helpers import (
     _check_composition_feasibility,
     _compute_composition_delta,
@@ -21,6 +22,10 @@ from scgo.initialization.geometry_helpers import (
     place_multi_atom_seed_on_facet,
     reorder_cluster_to_composition,
     resolve_cluster_extent,
+)
+from scgo.initialization.initialization_config import (
+    CONNECTIVITY_FACTOR,
+    CONNECTIVITY_SUGGESTION_BUFFER,
 )
 from tests.helpers import create_paired_rngs
 
@@ -78,22 +83,22 @@ class TestAnalyzeDisconnection:
         """Test analyze_disconnection with empty cluster."""
         atoms = Atoms()
         factor, msg = analyze_disconnection(atoms)
-        assert isinstance(factor, float)
-        assert "Single atom or empty cluster" in msg
+        assert factor == pytest.approx(CONNECTIVITY_FACTOR)
+        assert msg == "Single atom or empty cluster"
 
     def test_single_atom(self):
         """Test analyze_disconnection with single atom."""
         atoms = Atoms("Pt", positions=[[0, 0, 0]])
         factor, msg = analyze_disconnection(atoms)
-        assert isinstance(factor, float)
-        assert "Single atom or empty cluster" in msg
+        assert factor == pytest.approx(CONNECTIVITY_FACTOR)
+        assert msg == "Single atom or empty cluster"
 
     def test_connected_cluster(self):
         """Test analyze_disconnection with connected cluster."""
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         factor, msg = analyze_disconnection(atoms)
-        assert isinstance(factor, float)
-        assert "Cluster is connected" in msg
+        assert factor == pytest.approx(CONNECTIVITY_FACTOR)
+        assert msg == "Cluster is connected"
 
     def test_disconnected_cluster_two_components(self):
         """Test analyze_disconnection with disconnected cluster (2 components)."""
@@ -101,12 +106,15 @@ class TestAnalyzeDisconnection:
             "Pt4", positions=[[0, 0, 0], [2.5, 0, 0], [10, 0, 0], [12.5, 0, 0]]
         )
         factor, msg = analyze_disconnection(atoms)
-        assert factor > 1.0  # Suggested factor should be reasonable
+        expected = (7.5 / (2.0 * get_covalent_radius("Pt"))) * (
+            CONNECTIVITY_SUGGESTION_BUFFER
+        )
+        assert factor == pytest.approx(expected)
         assert "2 disconnected components" in msg
+        assert "at distance 7.500Å" in msg
 
     def test_disconnected_cluster_multiple_components(self):
         """Test analyze_disconnection with multiple disconnected components."""
-        # Create 3 separate clusters
         positions = [
             [0, 0, 0],
             [2.5, 0, 0],  # Cluster 1
@@ -116,38 +124,43 @@ class TestAnalyzeDisconnection:
         ]
         atoms = Atoms("Pt5", positions=positions)
         factor, msg = analyze_disconnection(atoms)
-        assert isinstance(factor, float)
+        expected = (7.5 / (2.0 * get_covalent_radius("Pt"))) * (
+            CONNECTIVITY_SUGGESTION_BUFFER
+        )
+        assert factor == pytest.approx(expected)
         assert "3 disconnected components" in msg
+        assert "at distance 7.500Å" in msg
 
     def test_exactly_at_threshold(self):
         """Test analyze_disconnection at connectivity threshold."""
-        # Create atoms exactly at threshold
-        from ase.data import atomic_numbers, covalent_radii
-
-        r_pt = covalent_radii[atomic_numbers["Pt"]]
-        TEST_FACTOR = 2.5  # Specific factor for testing threshold behavior
+        r_pt = get_covalent_radius("Pt")
+        TEST_FACTOR = 2.5
         threshold = 2 * r_pt * TEST_FACTOR
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [threshold, 0, 0]])
         factor, msg = analyze_disconnection(atoms, connectivity_factor=TEST_FACTOR)
-        # Should be connected at this threshold
-        assert "Cluster is connected" in msg
+        assert factor == pytest.approx(TEST_FACTOR)
+        assert msg == "Cluster is connected"
 
     def test_very_large_connectivity_factor(self):
         """Test analyze_disconnection with very large connectivity factor."""
-        VERY_LARGE_FACTOR = 10.0  # Very large factor for testing boundary conditions
+        VERY_LARGE_FACTOR = 10.0
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [10, 0, 0]])
         factor, msg = analyze_disconnection(
             atoms, connectivity_factor=VERY_LARGE_FACTOR
         )
-        # Should be connected with large factor
-        assert "Cluster is connected" in msg
+        assert factor == pytest.approx(VERY_LARGE_FACTOR)
+        assert msg == "Cluster is connected"
 
     def test_mixed_elements(self):
         """Test analyze_disconnection with mixed element types."""
         atoms = Atoms("PtAu", positions=[[0, 0, 0], [10, 0, 0]])
         factor, msg = analyze_disconnection(atoms)
-        assert isinstance(factor, float)
-        assert isinstance(msg, str)
+        expected = (
+            10.0 / (get_covalent_radius("Pt") + get_covalent_radius("Au"))
+        ) * CONNECTIVITY_SUGGESTION_BUFFER
+        assert factor == pytest.approx(expected)
+        assert "2 disconnected components" in msg
+        assert "Pt(0) and Au(1) at distance 10.000Å" in msg
 
     def test_mic_gap_uses_closest_image(self):
         """The closest inter-component pair follows ``use_mic``, not bare Cartesian distance."""
@@ -308,18 +321,43 @@ class TestPlaceMultiAtomSeedOnFacet:
         # Seed should be translated/rotated, so positions should change
         assert not np.allclose(placed.get_positions(), seed.get_positions())
 
-    def test_parallel_normals_edge_case(self, rng):
-        """Test placement when seed normal and target normal are parallel."""
-        seed = Atoms("Pt", positions=[[0, 0, 0]])
-        target_centroid = np.array([5, 0, 0])
-        target_normal = np.array([1, 0, 0])
-        # Place seed so its normal is also [1, 0, 0] (parallel)
-        # Function should handle this gracefully
+    def test_parallel_normals_edge_case(self):
+        """Multi-atom seed whose outward normal parallels target_normal rotates 180°."""
+        # Asymmetric Pt4 pyramid whose largest facet lies at x=0 with outward normal [1, 0, 0]
+        seed = Atoms(
+            "Pt4",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [0.0, 3.0, 0.0],
+                [0.0, 1.5, 2.6],
+                [-1.0, 1.5, 0.87],
+            ],
+        )
+        _, seed_normal, _ = get_largest_facets(seed, n_facets=1)[0]
+        assert np.allclose(seed_normal, [1.0, 0.0, 0.0], atol=1e-6)
+
+        target_centroid = np.array([5.0, 0.0, 0.0])
+        target_normal = np.array([1.0, 0.0, 0.0])
+        bond_distance = 2.5
 
         placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=2.5
+            seed, target_centroid, target_normal, bond_distance=bond_distance
         )
         assert isinstance(placed, Atoms)
+        assert len(placed) == 4
+        placed_pos = placed.get_positions()
+        assert np.all(np.isfinite(placed_pos))
+
+        # Rigid transformation preserves internal bond lengths while placing facet at bond_distance
+        seed_d01 = float(np.linalg.norm(seed.positions[1] - seed.positions[0]))
+        placed_d01 = float(np.linalg.norm(placed_pos[1] - placed_pos[0]))
+        assert placed_d01 == pytest.approx(seed_d01, abs=1e-6)
+
+        new_centroid, new_normal, _ = get_largest_facets(placed, n_facets=1)[0]
+        assert float(np.dot(new_normal, target_normal)) == pytest.approx(-1.0, abs=1e-6)
+        assert float(np.linalg.norm(new_centroid - target_centroid)) == pytest.approx(
+            bond_distance, abs=1e-6
+        )
 
     def test_very_large_bond_distance(self, rng):
         """Test placement with very large bond distance."""
@@ -403,7 +441,6 @@ class TestPlaceMultiAtomSeedOnFacet:
         assert placed.get_chemical_symbols() == seed.get_chemical_symbols()
 
     @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
     def test_reproducibility(self, rng):
         """Test that same RNG produces same placement."""
         seed = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
@@ -544,7 +581,6 @@ class TestGenerateBatchPositionsOnConvexHull:
             assert dist < 10.0  # Not too far
 
     @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
     def test_reproducibility(self, rng):
         """Test that same RNG produces same batch of candidates."""
         atoms = Atoms(
@@ -671,7 +707,6 @@ class TestGeneratePositionsAllFacets:
             assert pos.shape == (3,)
 
     @pytest.mark.reproducibility
-    @pytest.mark.requires_cache_isolation
     def test_reproducibility_same_rng(self, rng):
         """Same RNG yields identical all-facets positions."""
         atoms = Atoms(

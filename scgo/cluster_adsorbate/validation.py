@@ -29,8 +29,7 @@ def validate_combined_cluster_structure(
     atoms: Atoms,
     *,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
-    connectivity_factor: float
-    | ConnectivityFactorInput
+    connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     check_clashes: bool = True,
     check_connectivity: bool = True,
@@ -57,8 +56,7 @@ def validate_adsorbate_fragment_integrity(
     n_slab: int,
     n_core_mobile: int,
     adsorbate_fragment_lengths: Sequence[int],
-    connectivity_factor: float
-    | ConnectivityFactorInput
+    connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     use_mic: bool = False,
 ) -> tuple[bool, str]:

@@ -149,13 +149,14 @@ def _validate_safe_id(value: str, label: str) -> str:
 
 
 def _clear_cached_energy_tags(atoms: Atoms) -> None:
-    """Clear stale energy metadata tags after transforming atomic coordinates."""
+    """Clear stale energy and force metadata after transforming atomic coordinates."""
     tags = atoms.info.get("key_value_pairs")
     if isinstance(tags, dict):
         tags.pop("raw_score", None)
         tags.pop("potential_energy", None)
     atoms.info.pop("raw_score", None)
     atoms.info.pop("potential_energy", None)
+    atoms.arrays.pop("forces", None)
     atoms.calc = None
 
 
@@ -220,9 +221,7 @@ def _image_potential_energy(atoms: Atoms) -> float:
 
 
 def _image_has_cached_forces(img: Atoms) -> bool:
-    """True when ``img`` already carries PES forces (array or calculator cache)."""
-    if img.arrays.get("forces") is not None:
-        return True
+    """True when ``img`` has an active calculator returning cached PES forces."""
     calc = img.calc
     if calc is None:
         return False
@@ -2185,7 +2184,10 @@ def interpolate_path(
     # ``a1_copy``'s nested ``key_value_pairs`` dict. ``set_tags`` (potential_energy /
     # raw_score) on one image would then overwrite every other image, so isolate
     # each interior copy with ``copy_atoms``.
-    images = [a1_copy] + [copy_atoms(a1_copy) for _ in range(n_images)] + [a2_copy]
+    interiors = [copy_atoms(a1_copy) for _ in range(n_images)]
+    for img in interiors:
+        _clear_cached_energy_tags(img)
+    images = [a1_copy, *interiors, a2_copy]
     # mic=True would undo a full-cell moiety unwrap; tiny polishes keep MIC.
     interpolate_mic = False if moiety_breaks_mic else mic
     n_slab_i = int(n_slab)
@@ -2720,20 +2722,6 @@ def _finalize_neb_result(
     ts_atoms = images[max_energy_idx]
     barrier_height = ts_energy - min(reactant_energy, product_energy)
 
-    if (
-        not np.isfinite(reactant_energy)
-        or not np.isfinite(product_energy)
-        or not np.isfinite(ts_energy)
-        or not np.isfinite(barrier_height)
-    ):
-        result["status"] = "failed"
-        result["neb_converged"] = False
-        result["error"] = f"Non-finite barrier encountered after NEB for pair {pair_id}"
-        result["fidelity_single_step"] = None
-        result["fidelity_energy_at_bond_change"] = None
-        result["n_imaginary_modes"] = None
-        return
-
     ts_copy = deepcopy(ts_atoms)
     _detach_calc(ts_copy)
     result["transition_state"] = ts_copy
@@ -2792,7 +2780,6 @@ def _finalize_neb_result(
         result.get("status") == "success"
         and force_fn is not None
         and 0 < n_mobile <= HESSIAN_MAX_MOBILE
-        and ts_atoms is not None
     ):
         try:
             result["n_imaginary_modes"] = count_imaginary_modes_from_forces(

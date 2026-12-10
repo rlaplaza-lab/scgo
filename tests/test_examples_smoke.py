@@ -11,6 +11,7 @@ import pytest
 from ase import Atoms
 
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.system_types import get_system_policy
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 EXAMPLE_SCRIPTS = sorted(EXAMPLES_DIR.glob("example_*.py"))
@@ -144,15 +145,14 @@ def test_example_main_calls_run_go_ts_with_current_api(
     assert kwargs["output_stem"] == _EXPECTED_OUTPUT_STEMS[script_path.name]
     _assert_ga_timing_and_identity(kwargs["go_params"])
     assert kwargs["ts_params"]["write_timing_json"] is True
-    if kwargs.get("surface_config") is not None:
-        # Surface examples may stamp top-level surface_config via the preset;
-        # it must agree with the run argument when both are set.
-        go_sc = kwargs["go_params"].get("surface_config")
-        if go_sc is not None:
-            assert go_sc is kwargs["surface_config"]
-        ts_sc = kwargs["ts_params"].get("surface_config")
-        if ts_sc is not None:
-            assert ts_sc is kwargs["surface_config"]
+    if get_system_policy(kwargs["system_type"]).uses_surface:
+        assert isinstance(kwargs.get("surface_config"), SurfaceSystemConfig)
+        assert kwargs["go_params"]["surface_config"] is kwargs["surface_config"]
+        assert kwargs["ts_params"]["surface_config"] is kwargs["surface_config"]
+    else:
+        assert kwargs.get("surface_config") is None
+        assert "surface_config" not in kwargs["go_params"]
+        assert "surface_config" not in kwargs["ts_params"]
 
 
 @pytest.mark.parametrize("script_path", _GO_ONLY_SCRIPT_PATHS, ids=lambda p: p.name)
@@ -187,10 +187,8 @@ def test_example_main_calls_run_go_with_current_api(
         assert kwargs["params"]["connectivity_factor"] == 1.8
         assert kwargs["params"]["n_jobs"] == -2
         _assert_ga_timing_and_identity(kwargs["params"])
-        go_sc = kwargs["params"].get("surface_config")
-        if go_sc is not None:
-            assert go_sc is kwargs["surface_config"]
-        assert kwargs["surface_config"] is not None
+        assert isinstance(kwargs["surface_config"], SurfaceSystemConfig)
+        assert kwargs["params"]["surface_config"] is kwargs["surface_config"]
         output_dir = Path(kwargs["output_dir"])
         assert output_dir.parent == campaign_root
         assert output_dir.name.endswith("_searches")

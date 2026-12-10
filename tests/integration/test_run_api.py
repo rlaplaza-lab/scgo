@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
@@ -335,7 +336,7 @@ def test_run_go_partial_params_end_to_end_emt(tmp_path):
 
     assert minima
     energy, atoms = minima[0]
-    assert isinstance(float(energy), float)
+    assert np.isfinite(float(energy))
     assert atoms.get_chemical_symbols() == ["Pt", "Pt"]
 
 

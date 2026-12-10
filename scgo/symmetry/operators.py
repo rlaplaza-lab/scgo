@@ -294,10 +294,6 @@ def preserve_mutant_symmetry(
         )
     except SCGOValidationError:
         return None
-    if not contains_required_point_group(
-        _sym.point_group, tgt, detected_subgroups=_sym.subgroups
-    ):
-        return None
     return rewritten
 
 

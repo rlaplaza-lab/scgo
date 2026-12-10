@@ -18,13 +18,6 @@ from scgo.cluster_adsorbate.sites import (
 )
 
 
-@pytest.fixture(autouse=True)
-def _clear_site_cache() -> None:
-    clear_surface_site_cache()
-    yield
-    clear_surface_site_cache()
-
-
 def test_planar_layer_site_candidates_for_graphene() -> None:
     layer = graphene(size=(2, 2, 1), vacuum=8.0)
     sites = planar_layer_site_candidates(layer, surface_normal_axis=2)

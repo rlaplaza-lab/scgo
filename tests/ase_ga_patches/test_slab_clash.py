@@ -41,9 +41,9 @@ from scgo.ase_ga_patches._slab_clash import (
     mobile_too_close_no_copy,
     mobile_too_close_tagged,
 )
-from scgo.ase_ga_patches._vector_utils import append_unique_unit_vector
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
 from scgo.system_types import StructureValidationPolicy
+from scgo.utils.geometry_math import append_unique_unit_vector
 from scgo.utils.mutation_weights import get_adaptive_mutation_config
 
 # ---------------------------------------------------------------------------
@@ -483,8 +483,8 @@ def test_mobile_only_copy_and_reconstruct():
 # ---------------------------------------------------------------------------
 
 
-def test_pairing_attempt_count_in_worker_result():
-    """_build_offspring_worker returns 'pairing_attempt_count' > 0 when pairing succeeds."""
+def _make_offspring_context(*, operators_epoch: int = 0) -> tuple[Atoms, dict]:
+    """Initialize worker state for a 3-atom gas-phase Pt cluster pairing test."""
     composition = ["Pt", "Pt", "Pt"]
     atoms_template = Atoms(
         symbols=composition,
@@ -529,10 +529,16 @@ def test_pairing_attempt_count_in_worker_result():
         current_mutation_probability=0.0,
         operators_list=operators_list,
         name_map=name_map,
-        operators_epoch=0,
+        operators_epoch=operators_epoch,
     )
     _OFFSPRING_WORKER_STATE.clear()
     _load_offspring_worker_state(ctx)
+    return atoms_template, adaptive_config
+
+
+def test_pairing_attempt_count_in_worker_result():
+    """_build_offspring_worker returns 'pairing_attempt_count' > 0 when pairing succeeds."""
+    atoms_template, adaptive_config = _make_offspring_context(operators_epoch=0)
 
     p1 = atoms_template.copy()
     p1.calc = None
@@ -574,54 +580,7 @@ def test_pairing_attempt_count_in_worker_result():
 
 def test_unary_failure_falls_back_to_crossover(monkeypatch):
     """A missed twist or kick still yields the ordinary cut-and-splice child."""
-    composition = ["Pt", "Pt", "Pt"]
-    atoms_template = Atoms(
-        symbols=composition,
-        positions=[[i * 2.5, 0, 0] for i in range(3)],
-        cell=[20, 20, 20],
-        pbc=False,
-    )
-    atoms_template.calc = EMT()
-    all_atom_types = get_all_atom_types(atoms_template, [78])
-    blmin = closest_distances_generator(all_atom_types, ratio_of_covalent_radii=0.7)
-    operators_list, name_map = create_mutation_operators(
-        composition=composition,
-        n_to_optimize=3,
-        blmin=blmin,
-        rng=np.random.default_rng(0),
-        use_adaptive=False,
-    )
-    adaptive_config = get_adaptive_mutation_config(
-        composition=composition,
-        current_generation=0,
-        total_generations=1,
-        use_adaptive=False,
-        generations_without_improvement=0,
-    )
-    ctx = OffspringBuildContext(
-        atoms_template=_picklable_atoms_copy(atoms_template),
-        n_to_optimize=3,
-        composition=composition,
-        blmin=blmin,
-        system_type="gas_cluster",
-        n_slab=0,
-        n_frozen_prefix=0,
-        use_mic=False,
-        slab_for_pairing=None,
-        surface_normal_axis=2,
-        adsorbate_definition=None,
-        validation=StructureValidationPolicy(),
-        freeze_adsorbate_internal_geometry=False,
-        adsorbate_fragment_templates=None,
-        surface_config=None,
-        adaptive_config=adaptive_config,
-        current_mutation_probability=0.0,
-        operators_list=operators_list,
-        name_map=name_map,
-        operators_epoch=1,
-    )
-    _OFFSPRING_WORKER_STATE.clear()
-    _load_offspring_worker_state(ctx)
+    atoms_template, adaptive_config = _make_offspring_context(operators_epoch=1)
     monkeypatch.setattr(
         "scgo.algorithms.geneticalgorithm_go_torchsim.apply_unary_exploration",
         lambda *_args, **_kwargs: (None, ["rotational"]),

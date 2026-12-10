@@ -5,6 +5,8 @@ to their corresponding ASE optimizer classes.
 """
 
 import pytest
+from ase import Atoms
+from ase.optimize import BFGS, FIRE, LBFGS
 
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.optimizer_utils import get_optimizer_class
@@ -15,33 +17,26 @@ class TestGetOptimizerClass:
 
     def test_fire_optimizer(self):
         """Test getting FIRE optimizer class."""
-        optimizer_class = get_optimizer_class("FIRE")
-        assert optimizer_class.__name__ == "FIRE"
+        assert get_optimizer_class("FIRE") is FIRE
 
     def test_bfgs_optimizer(self):
         """Test getting BFGS optimizer class."""
-        optimizer_class = get_optimizer_class("BFGS")
-        assert optimizer_class.__name__ == "BFGS"
+        assert get_optimizer_class("BFGS") is BFGS
 
     def test_lbfgs_optimizer(self):
         """Test getting LBFGS optimizer class."""
-        optimizer_class = get_optimizer_class("LBFGS")
-        assert optimizer_class.__name__ == "LBFGS"
+        assert get_optimizer_class("LBFGS") is LBFGS
 
     def test_case_insensitive_fire(self):
         """Test case-insensitive optimizer name."""
-        optimizer1 = get_optimizer_class("fire")
-        optimizer2 = get_optimizer_class("FIRE")
-        optimizer3 = get_optimizer_class("Fire")
-
-        assert optimizer1 == optimizer2 == optimizer3
+        assert get_optimizer_class("fire") is FIRE
+        assert get_optimizer_class("FIRE") is FIRE
+        assert get_optimizer_class("Fire") is FIRE
 
     def test_case_insensitive_lbfgs(self):
         """Test case-insensitive LBFGS."""
-        optimizer1 = get_optimizer_class("lbfgs")
-        optimizer2 = get_optimizer_class("LBFGS")
-
-        assert optimizer1 == optimizer2
+        assert get_optimizer_class("lbfgs") is LBFGS
+        assert get_optimizer_class("LBFGS") is LBFGS
 
     def test_none_input_raises_error(self):
         """Test that None input raises SCGOValidationError."""
@@ -56,8 +51,8 @@ class TestGetOptimizerClass:
 
     def test_whitespace_padded_name_accepted(self):
         """Test that leading/trailing whitespace around valid names is stripped."""
-        assert get_optimizer_class("  fire  ").__name__ == "FIRE"
-        assert get_optimizer_class("\tLBFGS\n").__name__ == "LBFGS"
+        assert get_optimizer_class("  fire  ") is FIRE
+        assert get_optimizer_class("\tLBFGS\n") is LBFGS
 
     def test_unknown_optimizer_raises_error(self):
         """Test that unknown optimizer raises SCGOValidationError."""
@@ -87,18 +82,12 @@ class TestGetOptimizerClass:
         assert "BFGS" in error_msg
         assert "LBFGS" in error_msg
 
-    def test_returned_class_is_callable(self):
-        """Test that returned optimizer class is callable."""
-        optimizer_class = get_optimizer_class("FIRE")
-        assert callable(optimizer_class)
-
     def test_optimizer_instance_creation(self):
         """Test creating optimizer instance from returned class."""
-        from ase import Atoms
-
         optimizer_class = get_optimizer_class("FIRE")
+        assert optimizer_class is FIRE
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
 
-        # Should be able to create optimizer instance
         optimizer = optimizer_class(atoms)
-        assert optimizer is not None
+        assert isinstance(optimizer, FIRE)
+        assert optimizer.atoms is atoms

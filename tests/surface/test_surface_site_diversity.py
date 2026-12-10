@@ -2,36 +2,26 @@
 
 from __future__ import annotations
 
-import numpy as np
+from collections import Counter
+
 from ase import Atoms
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
+from ase.data import atomic_numbers
 from numpy.random import default_rng
 
+from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.metadata.atoms import get_tag
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import create_deposited_cluster_batch
 from scgo.system_types import AdsorbateDefinition
-from tests.helpers import build_pt111_slab
+from tests.helpers import build_pt111_slab, oh_template
 
 _SITE_COUNTER_KEYS = ("vertex", "edge", "facet", "directional_fallback")
-
-
-def _oh_template() -> Atoms:
-    return Atoms(symbols=["O", "H"], positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]])
+_HULL_SITE_KEYS = {"vertex", "edge", "facet"}
 
 
 def _blmin_for(slab: Atoms, composition: list[str]) -> dict:
-    n_slab = len(slab)
-    template = Atoms(
-        symbols=list(slab.get_chemical_symbols()) + composition,
-        positions=np.vstack([slab.get_positions(), np.zeros((len(composition), 3))]),
-        cell=slab.cell,
-        pbc=slab.pbc,
-    )
-    return closest_distances_generator(
-        get_all_atom_types(template, range(n_slab, n_slab + len(composition))),
-        ratio_of_covalent_radii=0.7,
-    )
+    zs = list(slab.get_atomic_numbers()) + [atomic_numbers[s] for s in composition]
+    return build_blmin_from_zs(zs, ratio=0.7)
 
 
 def _deposit_batch_with_counters(
@@ -57,7 +47,7 @@ def _deposit_batch_with_counters(
         default_rng(seed),
         cfg,
         adsorbate_definition=adsorbate_definition,
-        adsorbate_fragment_template=[_oh_template()],
+        adsorbate_fragment_template=[oh_template()],
         batch_site_counts=counts,
         n_jobs=1,
     )
@@ -76,10 +66,14 @@ def test_deposited_batch_stamps_site_type_for_cluster_seed_path() -> None:
         composition, ads_def, n_structures=4, seed=3
     )
     assert len(batch) == 4
+    observed: list[str] = []
     for atoms in batch:
         site_type = get_tag(atoms, "adsorbate_site_type")
-        assert isinstance(site_type, str) and site_type
-        assert get_tag(atoms, "adsorbate_site_types_json") is not None
+        assert site_type in _HULL_SITE_KEYS
+        assert get_tag(atoms, "adsorbate_site_types_json") == [site_type]
+        observed.append(site_type)
+    assert len(set(observed)) >= 2
+    assert {k: v for k, v in counts.items() if v > 0} == dict(Counter(observed))
     assert sum(counts.values()) == len(batch)
 
 
@@ -95,7 +89,12 @@ def test_deposited_batch_stamps_site_type_for_fragments_on_slab_path() -> None:
         composition, ads_def, n_structures=4, seed=5
     )
     assert len(batch) == 4
+    observed: list[str] = []
     for atoms in batch:
         site_type = get_tag(atoms, "adsorbate_site_type")
-        assert isinstance(site_type, str) and site_type
+        assert site_type in _HULL_SITE_KEYS
+        assert get_tag(atoms, "adsorbate_site_types_json") == [site_type]
+        observed.append(site_type)
+    assert len(set(observed)) >= 2
+    assert {k: v for k, v in counts.items() if v > 0} == dict(Counter(observed))
     assert sum(counts.values()) == len(batch)

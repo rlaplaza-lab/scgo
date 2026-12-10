@@ -500,14 +500,15 @@ def run_ts_search(
     from scgo import configure
 
     configure()
-    if cluster_adsorbate_config is not None:
-        warnings.warn(
-            "run_ts_search(cluster_adsorbate_config=...) is deprecated; "
-            "set ts_params['cluster_adsorbate_config'] instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
     try:
+        configure_logging(verbosity)
+        if cluster_adsorbate_config is not None:
+            warnings.warn(
+                "run_ts_search(cluster_adsorbate_config=...) is deprecated; "
+                "set ts_params['cluster_adsorbate_config'] instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         context = _prepare_run_ts_search_context(
             composition,
             ts_params=ts_params,
@@ -523,7 +524,6 @@ def run_ts_search(
     except SCGOValidationError as exc:
         _log_validation_error(exc)
         raise
-    configure_logging(verbosity)
     log_ts_configuration(
         context.ts_params,
         context.ts_kwargs,
@@ -573,10 +573,42 @@ def run_ts_campaign(
     adsorbates: AdsorbatesInput | None = None,
     log_summary: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
+    """Run transition-state search across multiple compositions in sequence.
+
+    ``output_dir`` is the shared campaign root. For each composition, minima are
+    loaded from ``{output_dir}/{path_key}_searches/`` (or under the current
+    working directory when ``output_dir`` is ``None``) and transition-state
+    artifacts are written to sibling ``{path_key}_ts_results/`` directories.
+
+    Args:
+        compositions: Iterable of compositions (formula strings, symbol lists,
+            or ``Atoms`` templates).
+        ts_params: Transition-state search parameter dictionary (built from or
+            merged onto :func:`~scgo.param_presets.get_ts_search_params`).
+        output_dir: Campaign root directory containing ``*_searches`` and
+            receiving ``*_ts_results``.
+        seed: Optional random seed unified with ``ts_params['seed']``.
+        verbosity: Logging verbosity level (``0``..``3``).
+        surface_config: Slab configuration for surface system types.
+        system_type: Explicit system type governing pairing and NEB policy.
+        adsorbates: Optional adsorbate fragment(s) attached to each core
+            composition for adsorbate system types.
+        log_summary: If ``True``, log overall NEB completion counts and elapsed
+            wall time.
+
+    Returns:
+        Mapping from resolved ``path_key`` to the list of per-pair NEB result
+        dictionaries for that composition.
+
+    Raises:
+        SCGOValidationError: If ``verbosity``, ``system_type``, ``ts_params``,
+            ``surface_config``, ``compositions``, or ``adsorbates`` are invalid.
+    """
     from scgo import configure
 
     configure()
     try:
+        configure_logging(verbosity)
         prepared = _prepare_ts_preamble(
             context="run_ts_campaign",
             system_type=system_type,
@@ -588,13 +620,8 @@ def run_ts_campaign(
         resolved_surface = prepared.resolved_surface
         ts_mat = prepared.ts_mat
         ts_kwargs = prepared.ts_kwargs
-        # ``params`` (calculator name/kwargs) is a named argument of the campaign
-        # runner, which forwards it to ``run_transition_state_search`` alongside
-        # ``**ts_kwargs``; leaving it inside ``ts_kwargs`` duplicates the keyword.
-        ts_calc_params = ts_kwargs.pop("params", None)
 
-        full_compositions: list[list[str]] = []
-        composition_ads_defs: list[AdsorbateDefinition | None] = []
+        resolved_compositions: list[tuple[list[str], AdsorbateDefinition | None]] = []
         preset_ads = (
             extract_adsorbate_definition_from_params(ts_mat)
             if adsorbates is None
@@ -612,12 +639,11 @@ def run_ts_campaign(
                     ts_mat, resolved_surface
                 ),
             )
-            full_compositions.append(full)
-            composition_ads_defs.append(ads_def)
+            resolved_compositions.append((full, ads_def))
     except SCGOValidationError as exc:
         _log_validation_error(exc)
         raise
-    configure_logging(verbosity)
+
     log_ts_configuration(
         ts_mat,
         ts_kwargs,
@@ -625,15 +651,21 @@ def run_ts_campaign(
         user_params=ts_params,
         base=prepared.ts_base,
     )
+    # ``params`` (calculator name/kwargs) is a named argument of the campaign
+    # runner, which forwards it to ``run_transition_state_search`` alongside
+    # ``**ts_kwargs``; pop it after logging so ``log_ts_configuration`` sees it.
+    ts_calc_params = ts_kwargs.pop("params", None)
+    ts_kwargs.pop("adsorbate_definition", None)
+
     out_path = _resolved_path(output_dir)
     t0 = perf_counter()
     campaign: dict[str, list[dict[str, Any]]] = {}
-    for comp, comp_ads_def in zip(full_compositions, composition_ads_defs, strict=True):
-        comp_ts_kwargs = dict(ts_kwargs)
-        if comp_ads_def is not None:
-            comp_ts_kwargs["adsorbate_definition"] = comp_ads_def
-        else:
-            comp_ts_kwargs.pop("adsorbate_definition", None)
+    for comp, comp_ads_def in resolved_compositions:
+        comp_ts_kwargs = (
+            {**ts_kwargs, "adsorbate_definition": comp_ads_def}
+            if comp_ads_def is not None
+            else ts_kwargs
+        )
         campaign.update(
             _ts_campaign(
                 [comp],

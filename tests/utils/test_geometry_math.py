@@ -7,24 +7,19 @@ import pytest
 from ase import Atoms
 from ase_ga.utilities import get_rotation_matrix
 
-from scgo.ase_ga_patches._vector_utils import (
-    random_unit_vector as ga_random_unit_vector,
-)
 from scgo.initialization.geometry_helpers import _unit_vector
 from scgo.utils.geometry_math import (
     DEGENERATE_AXIS,
     ROTATION_AXIS_TOLERANCE,
+    append_unique_unit_vector,
     normalize_or,
     pairwise_distances,
+    random_unit_vector,
     rotation_matrix_axis_angle,
 )
-from scgo.utils.geometry_math import random_unit_vector as cluster_random_unit_vector
 
 
 class _Zeros:
-    def normal(self, *_args):
-        return np.zeros(3)
-
     def standard_normal(self, _n):
         return np.zeros(3)
 
@@ -32,9 +27,6 @@ class _Zeros:
 class _Fixed:
     def __init__(self, value):
         self._value = np.asarray(value, dtype=float)
-
-    def normal(self, *_args):
-        return self._value.copy()
 
     def standard_normal(self, _n):
         return self._value.copy()
@@ -49,13 +41,24 @@ def test_normalize_or_degenerate_axis_and_unit_vector_band():
     assert pytest.approx(1e-10) == ROTATION_AXIS_TOLERANCE
 
 
-def test_random_unit_vectors_share_degenerate_axis():
+def test_random_unit_vector_and_append_unique_unit_vector():
     zeros = _Zeros()
-    assert np.allclose(ga_random_unit_vector(zeros), DEGENERATE_AXIS)
-    assert np.allclose(cluster_random_unit_vector(zeros), DEGENERATE_AXIS)
+    assert np.allclose(random_unit_vector(zeros), DEGENERATE_AXIS)
     direction = np.array([3.0, 0.0, 0.0])
-    assert np.allclose(ga_random_unit_vector(_Fixed(direction)), [1.0, 0.0, 0.0])
-    assert np.allclose(cluster_random_unit_vector(_Fixed(direction)), [1.0, 0.0, 0.0])
+    assert np.allclose(random_unit_vector(_Fixed(direction)), [1.0, 0.0, 0.0])
+
+    candidates: list[np.ndarray] = []
+    append_unique_unit_vector(candidates, np.zeros(3))
+    assert candidates == []
+    append_unique_unit_vector(candidates, [2.0, 0.0, 0.0])
+    assert len(candidates) == 1
+    np.testing.assert_allclose(candidates[0], [1.0, 0.0, 0.0])
+    # Nearly parallel vector is skipped; orthogonal vector is appended.
+    append_unique_unit_vector(candidates, [1.0, 1e-4, 0.0])
+    assert len(candidates) == 1
+    append_unique_unit_vector(candidates, [0.0, 5.0, 0.0])
+    assert len(candidates) == 2
+    np.testing.assert_allclose(candidates[1], [0.0, 1.0, 0.0])
 
 
 def test_rotation_matches_ase_and_identity_below_tolerance():
@@ -137,7 +140,9 @@ def test_kabsch_rotation_in_plane_aligns_and_fixes_normal_axis():
     assert np.allclose(recovered[:, 2], [0.0, 0.0, 1.0])
     assert np.allclose(recovered[2, :], [0.0, 0.0, 1.0])
 
-    with pytest.raises(SCGOValidationError):
+    with pytest.raises(
+        SCGOValidationError, match="surface_normal_axis must be 0, 1, or 2"
+    ):
         kabsch_rotation_in_plane(ref, moving, surface_normal_axis=3)
 
 

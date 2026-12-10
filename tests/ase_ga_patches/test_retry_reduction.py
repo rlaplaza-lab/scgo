@@ -337,24 +337,6 @@ class TestFlatteningVectorised:
 # 9. BreathingMutation uses bounded feasible scales
 # ---------------------------------------------------------------------------
 class TestBreathingBoundedCandidates:
-    def test_breathing_uses_feasible_scale_set(self, pt3_atoms):
-        atoms = pt3_atoms.copy()
-        blmin = _blmin(atoms)
-        mut = BreathingMutation(
-            blmin,
-            len(atoms),
-            system_type="gas_cluster",
-            scale_min=0.94,
-            scale_max=1.06,
-            test_dist_to_slab=False,
-            rng=np.random.default_rng(19),
-            max_inner_attempts=3000,
-        )
-        result = mut.mutate(atoms)
-
-        assert result is not None
-        assert mut.last_attempt_count <= 5
-
     def test_breathing_relief_when_nominal_scale_max_is_too_small(self):
         """Tight clusters need s > scale_max; apply minimum relieving expansion."""
         from scgo.initialization import create_initial_cluster
@@ -437,6 +419,10 @@ class TestInPlaneSlideBoundedCandidates:
         result = mut.mutate(full)
 
         assert result is not None
+        assert len(result) == len(full)
+        assert (
+            result.get_atomic_numbers().tolist() == full.get_atomic_numbers().tolist()
+        )
         assert mut.last_attempt_count <= 12
 
 

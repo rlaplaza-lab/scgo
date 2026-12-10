@@ -16,6 +16,7 @@ from scgo.cluster_adsorbate import (
     attach_adsorbate_internal_geometry_constraints,
     place_fragment_on_cluster,
     relax_metal_cluster_with_adsorbate,
+    validate_combined_cluster_structure,
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.system_types import (
@@ -50,6 +51,8 @@ def test_place_atomic_oxygen_pt3() -> None:
     assert len(frag) == 1
     assert np.all(np.isfinite(frag.get_positions()))
     assert frag.get_chemical_symbols() == ["O"]
+    ok, err = validate_combined_cluster_structure(core + frag)
+    assert ok, err
 
 
 def test_place_atomic_hydrogen_pt3() -> None:
@@ -62,6 +65,8 @@ def test_place_atomic_hydrogen_pt3() -> None:
     assert len(frag) == 1
     assert np.all(np.isfinite(frag.get_positions()))
     assert frag.get_chemical_symbols() == ["H"]
+    ok, err = validate_combined_cluster_structure(core + frag)
+    assert ok, err
 
 
 def test_place_water_pt3() -> None:
@@ -76,6 +81,12 @@ def test_place_water_pt3() -> None:
     assert len(frag) == 3
     assert np.all(np.isfinite(frag.get_positions()))
     assert frag.get_chemical_symbols() == ["O", "H", "H"]
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        assert frag.get_distance(i, j) == pytest.approx(
+            h2o.get_distance(i, j), abs=1e-6
+        )
+    ok, err = validate_combined_cluster_structure(core + frag)
+    assert ok, err
 
 
 def test_relax_water_connected_structure_emt() -> None:
@@ -361,6 +372,16 @@ def test_parse_positive_fragment_lengths_strict_validation() -> None:
     assert parse_positive_fragment_lengths([2, 1]) == [2, 1]
     assert parse_positive_fragment_lengths((np.int64(3), 2)) == [3, 2]
 
-    for bad in ("21", b"21", [], [True], [2, False], [2, 0], [2, -1], [2, 1.5], ["2"]):
-        with pytest.raises(SCGOValidationError):
+    for bad, match in (
+        ("21", "sequence of positive ints"),
+        (b"21", "sequence of positive ints"),
+        ([], "must contain positive integers"),
+        ([True], r"adsorbate_fragment_lengths\[0\] must be a positive int"),
+        ([2, False], r"adsorbate_fragment_lengths\[1\] must be a positive int"),
+        ([2, 0], r"adsorbate_fragment_lengths\[1\] must be > 0"),
+        ([2, -1], r"adsorbate_fragment_lengths\[1\] must be > 0"),
+        ([2, 1.5], r"adsorbate_fragment_lengths\[1\] must be a positive int"),
+        (["2"], r"adsorbate_fragment_lengths\[0\] must be a positive int"),
+    ):
+        with pytest.raises(SCGOValidationError, match=match):
             parse_positive_fragment_lengths(bad)
