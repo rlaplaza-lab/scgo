@@ -897,3 +897,160 @@ def test_imaginary_modes_from_negative_curvature_force_fn():
     _finalize_neb_result(result2, images, n_slab=0, force_fn=boom)
     assert result2["status"] == "success"
     assert result2["n_imaginary_modes"] is None
+
+
+def test_interpolate_path_sets_moiety_breaks_mic_without_double_unwrap():
+    """Removing redundant unwrap in _align_product_surface_pbc lets interpolate_path
+    detect full-cell unwraps and set interpolate_mic=False so dimers stay intact."""
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.get_positions()[:, 2].max()) + 1.8
+    a_vec = np.asarray(slab.cell[0], dtype=float)
+
+    # Intact O-H dimer on slab; product wraps only the H atom across one full cell vector.
+    o_pos = np.array([1.0, 1.0, z0])
+    h_pos = np.array([1.0, 1.0, z0 + 0.98])
+    react = slab.copy() + Atoms("OH", positions=[o_pos, h_pos])
+    prod = slab.copy() + Atoms(
+        "OH", positions=[o_pos + [0.4, 0.0, 0.0], h_pos + [0.4, 0.0, 0.0] + a_vec]
+    )
+
+    images = interpolate_path(
+        react,
+        prod,
+        n_images=3,
+        method="linear",
+        mic=True,
+        align_endpoints=True,
+        n_slab=n_slab,
+        n_core_mobile=0,
+        n_adsorbate_mobile=2,
+        neb_surface_lattice_rotation=False,
+        allow_symmetry_copies=False,
+    )
+    assert images[-1].info.get("scgo_moiety_unwrapped") is True
+    assert images[-1].info.get("scgo_moiety_breaks_mic") is True
+    # Every interior image keeps the O-H bond intact (not split across the cell).
+    for img in images[1:-1]:
+        d_oh = float(np.linalg.norm(img.positions[n_slab + 1] - img.positions[n_slab]))
+        assert d_oh == pytest.approx(0.98, abs=0.05)
+
+
+def test_alloy_slab_maps_to_itself_rejects_species_swap():
+    """An alloy slab must not accept rotations that map one element onto another."""
+    from scgo.ts_search.neb_surface import _rotation_about_normal, _slab_maps_to_itself
+
+    # 2x2 square grid with alternating Pt (78) and Au (79) along x vs y:
+    # 90° rotation maps Pt onto Au, whereas 180° maps Pt->Pt and Au->Au.
+    cell = np.diag([4.0, 4.0, 12.0])
+    pbc = np.array([True, True, False])
+    slab_pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0],
+            [2.0, 2.0, 0.0],
+        ],
+        dtype=float,
+    )
+    # Row y=0 is Pt, row y=2 is Au -> 90° maps (2,0)[Pt] -> (0,2)[Au]!
+    slab_nums = np.array([78, 78, 79, 79], dtype=int)
+    rot90 = _rotation_about_normal(90.0, 2)
+    rot180 = _rotation_about_normal(180.0, 2)
+    center = slab_pos[0]
+
+    assert (
+        _slab_maps_to_itself(slab_pos, rot90, center, cell, pbc, slab_numbers=slab_nums)
+        is False
+    )
+    assert (
+        _slab_maps_to_itself(
+            slab_pos, rot180, center, cell, pbc, slab_numbers=slab_nums
+        )
+        is True
+    )
+
+    alloy = Atoms(
+        numbers=list(slab_nums) + [8],
+        positions=np.vstack([slab_pos, [[0.1, 0.1, 2.0]]]),
+        cell=cell,
+        pbc=pbc,
+    )
+    mats = inplane_symmetry_matrices(alloy, n_slab=4)
+    # 90° and 270° must be excluded; only identity and 180° remain.
+    assert len(mats) == 2
+    assert any(np.allclose(m, rot180, atol=1e-6) for m in mats)
+    assert not any(np.allclose(m, rot90, atol=1e-6) for m in mats)
+
+
+def test_hessian_symmetrization_and_mass_validation():
+    """finite_difference_hessian symmetrizes H; mass_weighted_hessian_omega2 validates masses."""
+    from scgo.ts_search.neb_surface import (
+        finite_difference_hessian,
+        mass_weighted_hessian_omega2,
+    )
+
+    atoms = Atoms("O", positions=[[0.0, 0.0, 0.0]])
+    # Deliberately asymmetric linear force field F = -A x with A != A^T.
+    a_mat = np.array(
+        [
+            [2.0, 0.4, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, 0.0, 4.0],
+        ],
+        dtype=float,
+    )
+
+    def asymmetric_force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
+        return [-(img.get_positions() @ a_mat.T) for img in displaced]
+
+    h = finite_difference_hessian(atoms, asymmetric_force_fn, n_slab=0)
+    np.testing.assert_allclose(h, h.T, atol=1e-12)
+    np.testing.assert_allclose(h, 0.5 * (a_mat + a_mat.T), atol=1e-8)
+
+    # Non-positive or non-finite masses must raise SCGOValidationError.
+    with pytest.raises(SCGOValidationError, match="finite and positive"):
+        mass_weighted_hessian_omega2(h, np.array([0.0]))
+    with pytest.raises(SCGOValidationError, match="finite and positive"):
+        mass_weighted_hessian_omega2(h, np.array([float("nan")]))
+
+
+def test_consistent_product_positions_pins_slab_when_no_intact_bonds():
+    """Even with no intact mobile bonds (lone adatom), pinned slab coords are reset."""
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.get_positions()[:, 2].max()) + 1.8
+    react = slab.copy() + Atoms("O", positions=[[0.5, 0.5, z0]])
+    prod_pos = react.get_positions().copy()
+    prod_pos[0, 0] += 0.25  # drift on slab atom 0
+    prod_pos[-1, 0] += 0.5
+
+    out = consistent_product_positions(react, prod_pos, n_slab=n_slab)
+    np.testing.assert_allclose(out[:n_slab], react.get_positions()[:n_slab], atol=1e-12)
+
+
+def test_forces_from_torchsim_batch_chunks_by_atom_budget():
+    """forces_from_torchsim_batch respects max_batch_atoms."""
+    from scgo.ts_search.force_batch import forces_from_torchsim_batch
+
+    seen_batch_sizes: list[int] = []
+
+    class _ChunkSpyRelaxer:
+        def relax_batch(self, batch, steps=0):
+            seen_batch_sizes.append(len(batch))
+            out = []
+            for a in batch:
+                c = a.copy()
+                c.arrays["forces"] = np.ones((len(a), 3), dtype=float)
+                out.append((0.0, c))
+            return out
+
+    displaced = [Atoms("Pt4", positions=np.eye(4, 3)) for _ in range(5)]
+    forces = forces_from_torchsim_batch(
+        _ChunkSpyRelaxer(), displaced, max_batch_atoms=8
+    )
+    assert len(forces) == 5
+    # 4 atoms/structure, budget 8 -> chunks of [2, 2, 1] structures.
+    assert seen_batch_sizes == [2, 2, 1]

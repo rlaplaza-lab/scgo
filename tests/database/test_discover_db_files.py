@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import pytest
+from ase import Atoms
+
+from scgo.database import close_data_connection, setup_database
 from scgo.database.discovery import DatabaseDiscovery, discover_db_files
+from scgo.database.registry import get_registry
+from scgo.exceptions import SCGOValidationError
 from scgo.metadata.db_stamp import stamp_db
 
 
@@ -12,6 +19,27 @@ def _touch_scgo_db(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"")
     stamp_db(path)
+
+
+def _create_relaxed_scgo_db(
+    run_dir: Path, symbols: str, filename: str = "ga_go.db"
+) -> Path:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    n = len(Atoms(symbols))
+    positions = [[i * 2.5, 0.0, 0.0] for i in range(n)]
+    atoms = Atoms(symbols, positions=positions)
+    da = setup_database(run_dir, filename, atoms, initial_candidate=atoms)
+    try:
+        cand = atoms.copy()
+        cand.info["key_value_pairs"] = {
+            "raw_score": -1.0,
+            "final_unique_minimum": True,
+        }
+        cand.info["data"] = {}
+        da.add_relaxed_step(cand)
+    finally:
+        close_data_connection(da)
+    return run_dir / filename
 
 
 def test_nested_db_under_run_is_discovered(tmp_path):
@@ -28,3 +56,112 @@ def test_nested_db_under_run_is_discovered(tmp_path):
     resolved = nested.resolve()
     assert resolved in {p.resolve() for p in via_helper}
     assert resolved in {p.resolve() for p in via_discovery}
+
+
+def test_path_filter_applies_to_registry_and_glob_hits(tmp_path):
+    kept = tmp_path / "run_keep" / "ga_go.db"
+    dropped = tmp_path / "run_drop" / "ga_go.db"
+    _touch_scgo_db(kept)
+    _touch_scgo_db(dropped)
+
+    reg = get_registry(tmp_path)
+    reg.clear()
+    reg.register_database(kept, run_id="run_keep")
+    reg.register_database(dropped, run_id="run_drop")
+
+    found = discover_db_files(
+        tmp_path,
+        merge_registry=True,
+        require_scgo=True,
+        path_filter=lambda p: "run_drop" not in str(p),
+    )
+    resolved = {p.resolve() for p in found}
+    assert kept.resolve() in resolved
+    assert dropped.resolve() not in resolved
+
+
+def test_discover_db_files_applies_default_composition_filter(tmp_path):
+    pt2_db = _create_relaxed_scgo_db(tmp_path / "run_pt2", "Pt2")
+    au2_db = _create_relaxed_scgo_db(tmp_path / "run_au2", "Au2")
+
+    found = discover_db_files(
+        tmp_path,
+        composition=["Pt", "Pt"],
+        merge_registry=False,
+        require_scgo=True,
+    )
+    resolved = {p.resolve() for p in found}
+    assert pt2_db.resolve() in resolved
+    assert au2_db.resolve() not in resolved
+
+
+@pytest.mark.parametrize("bad_value", ["../escape", "a/b", r"a\b", "..", "."])
+def test_discover_db_files_rejects_traversal_in_run_id_and_filename(
+    tmp_path, bad_value
+):
+    with pytest.raises(SCGOValidationError, match="run_id"):
+        discover_db_files(tmp_path, run_id=bad_value)
+
+    with pytest.raises(SCGOValidationError, match="db_filename"):
+        discover_db_files(tmp_path, db_filename=bad_value)
+
+
+def test_discover_db_files_handles_glob_metachars_and_containment_and_dirs(tmp_path):
+    # Base dir with glob brackets must be escaped cleanly.
+    bracket_root = tmp_path / "work[1]"
+    inside_db = bracket_root / "run_001" / "ga_go.db"
+    _touch_scgo_db(inside_db)
+
+    # A directory matching *.db must be ignored (is_file() check).
+    fake_dir = bracket_root / "run_001" / "fake.db"
+    fake_dir.mkdir(parents=True)
+
+    # A database outside bracket_root must not be returned via a relative .. pattern.
+    outside_db = tmp_path / "outside.db"
+    _touch_scgo_db(outside_db)
+
+    found = discover_db_files(
+        bracket_root,
+        merge_registry=False,
+        require_scgo=True,
+    )
+    assert {p.resolve() for p in found} == {inside_db.resolve()}
+
+    escaped = discover_db_files(
+        bracket_root,
+        pattern="../*.db",
+        merge_registry=False,
+        require_scgo=False,
+    )
+    assert escaped == []
+
+
+def test_discovery_falls_back_on_corrupt_metadata_and_surface_slab_formula(tmp_path):
+    # 1. Corrupt metadata.json (missing required path_key) falls back to DB probe.
+    corrupt_run = tmp_path / "run_corrupt"
+    corrupt_db = _create_relaxed_scgo_db(corrupt_run, "Pt2")
+    (corrupt_run / "metadata.json").write_text(
+        json.dumps({"run_id": "run_corrupt"}), encoding="utf-8"
+    )
+
+    # 2. Surface slab run has mobile-only formula "Pt2" but path_key "Pt2_on_Cu4"
+    # and actual DB atoms Cu4Pt2 -> must NOT short-circuit and match gas Pt2.
+    slab_run = tmp_path / "run_slab"
+    slab_db = _create_relaxed_scgo_db(slab_run, "Cu4Pt2")
+    (slab_run / "metadata.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run_slab",
+                "path_key": "Pt2_on_Cu4",
+                "formula": "Pt2",
+                "composition": ["Pt", "Pt"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    get_registry(tmp_path).clear()
+    found_pt2 = DatabaseDiscovery(tmp_path).find_databases(composition=["Pt", "Pt"])
+    resolved_pt2 = {p.resolve() for p in found_pt2}
+    assert corrupt_db.resolve() in resolved_pt2
+    assert slab_db.resolve() not in resolved_pt2

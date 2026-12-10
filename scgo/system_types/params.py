@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, NotRequired, TypedDict
+from typing import Any, TypedDict
 
 from ase import Atoms
 
@@ -31,34 +31,36 @@ class OptimizerSlotParams(TypedDict, total=False):
     fmax: float
     niter: int | str
     niter_local_relaxation: int | str
-    temperature: NotRequired[float]
-    dr: NotRequired[float]
-    move_fraction: NotRequired[float]
-    move_strategy: NotRequired[str]
-    deduplicate: NotRequired[bool]
-    population_size: NotRequired[int | str]
-    mutation_probability: NotRequired[float]
-    offspring_fraction: NotRequired[float]
-    vacuum: NotRequired[float]
-    use_adaptive_mutations: NotRequired[bool]
-    stagnation_trigger: NotRequired[int]
-    stagnation_full_trigger: NotRequired[int]
-    recovery_window: NotRequired[int]
-    aggressive_burst_multiplier: NotRequired[float]
-    max_mutation_probability: NotRequired[float]
-    early_stopping_niter: NotRequired[int]
-    n_jobs_population_init: NotRequired[int | None]
-    n_jobs_offspring: NotRequired[int | None]
-    batch_size: NotRequired[int | None]
-    relaxer: NotRequired[Any]
-    energy_tolerance: NotRequired[float]
-    comparator_tol: NotRequired[float]
-    comparator_pair_cor_max: NotRequired[float]
-    comparator_n_top: NotRequired[int | None]
-    fitness_strategy: NotRequired[str | None]
-    diversity_reference_db: NotRequired[str | None]
-    diversity_max_references: NotRequired[int]
-    diversity_update_interval: NotRequired[int]
+    temperature: float
+    dr: float
+    move_fraction: float
+    move_strategy: str
+    deduplicate: bool
+    population_size: int | str
+    mutation_probability: float
+    offspring_fraction: float
+    vacuum: float
+    use_adaptive_mutations: bool
+    stagnation_trigger: int
+    stagnation_full_trigger: int
+    recovery_window: int
+    aggressive_burst_multiplier: float
+    max_mutation_probability: float
+    early_stopping_niter: int
+    n_jobs_population_init: int | None
+    n_jobs_offspring: int | None
+    batch_size: int | None
+    relaxer: Any
+    energy_tolerance: float
+    comparator_tol: float
+    comparator_pair_cor_max: float
+    comparator_n_top: int | None
+    comparator_component_weights: dict[str, float] | None
+    comparator_cross_weight: float
+    fitness_strategy: str | None
+    diversity_reference_db: str | None
+    diversity_max_references: int | None
+    diversity_update_interval: int | None
 
 
 class GLOptimizerParams(TypedDict, total=False):
@@ -66,28 +68,28 @@ class GLOptimizerParams(TypedDict, total=False):
 
     calculator: str
     calculator_kwargs: CalculatorKwargs
-    surface_config: NotRequired[SurfaceSystemConfig]
+    surface_config: SurfaceSystemConfig
     validate_with_hessian: bool
     fmax_threshold: float
     check_hessian: bool
     imag_freq_threshold: float
     optimizer_params: dict[str, OptimizerSlotParams]
     fitness_strategy: str
-    diversity_reference_db: NotRequired[str | None]
-    diversity_max_references: NotRequired[int]
-    diversity_update_interval: NotRequired[int]
-    adsorbate_definition: NotRequired[AdsorbateDefinition]
-    adsorbate_fragment_template: NotRequired[Atoms | list[Atoms]]
-    cluster_adsorbate_config: NotRequired[Any]
+    diversity_reference_db: str | None
+    diversity_max_references: int | None
+    diversity_update_interval: int | None
+    adsorbate_definition: AdsorbateDefinition
+    adsorbate_fragment_template: Atoms | list[Atoms]
+    cluster_adsorbate_config: Any
     connectivity_factor: ConnectivityFactorInput
     allow_cluster_fragmentation: bool
     allow_adsorbate_surface_detachment: bool
     enforce_adsorbate_subgraph_integrity: bool
     freeze_adsorbate_internal_geometry: bool
-    target_point_group: NotRequired[str | None]
-    symmetry_tol: NotRequired[float]
-    symmetry_rmsd_max: NotRequired[float]
-    n_jobs: NotRequired[int]
-    validation_n_jobs: NotRequired[int | None]
-    seed: NotRequired[int | None]
+    target_point_group: str | None
+    symmetry_tol: float
+    symmetry_rmsd_max: float
+    n_jobs: int
+    validation_n_jobs: int | None
+    seed: int | None
     tag_final_minima: bool

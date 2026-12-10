@@ -29,7 +29,8 @@ def validate_combined_cluster_structure(
     atoms: Atoms,
     *,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
-    connectivity_factor: ConnectivityFactorInput
+    connectivity_factor: float
+    | ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     check_clashes: bool = True,
     check_connectivity: bool = True,
@@ -56,7 +57,8 @@ def validate_adsorbate_fragment_integrity(
     n_slab: int,
     n_core_mobile: int,
     adsorbate_fragment_lengths: Sequence[int],
-    connectivity_factor: ConnectivityFactorInput
+    connectivity_factor: float
+    | ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     use_mic: bool = False,
 ) -> tuple[bool, str]:
@@ -81,20 +83,29 @@ def validate_adsorbate_fragment_integrity(
         )
 
     ads_mobile_len = mobile_len - n_core_mobile
-    if sum(int(x) for x in adsorbate_fragment_lengths) != ads_mobile_len:
+    parsed_lengths: list[int] = []
+    for frag_idx, frag_len_raw in enumerate(adsorbate_fragment_lengths):
+        frag_len = int(frag_len_raw)
+        if frag_len <= 0:
+            return (
+                False,
+                f"Invalid adsorbate_fragment_lengths[{frag_idx}]={frag_len}: "
+                "fragment lengths must be positive.",
+            )
+        parsed_lengths.append(frag_len)
+
+    if sum(parsed_lengths) != ads_mobile_len:
         return (
             False,
             "adsorbate_fragment_lengths must sum to mobile adsorbate length "
-            f"(sum={sum(int(x) for x in adsorbate_fragment_lengths)}, "
-            f"expected={ads_mobile_len})",
+            f"(sum={sum(parsed_lengths)}, expected={ads_mobile_len})",
         )
 
     mobile_start = n_slab
     ads_start = mobile_start + n_core_mobile
     fragment_index_ranges: list[list[int]] = []
     offset = 0
-    for frag_idx, frag_len_raw in enumerate(adsorbate_fragment_lengths):
-        frag_len = int(frag_len_raw)
+    for frag_idx, frag_len in enumerate(parsed_lengths):
         frag_global_indices = list(
             range(ads_start + offset, ads_start + offset + frag_len)
         )
@@ -124,21 +135,23 @@ def validate_adsorbate_fragment_integrity(
     symbols = atoms.get_chemical_symbols()
     positions = atoms.get_positions()
     cf = normalize_connectivity_factor(connectivity_factor)
+    frag_syms = [[symbols[k] for k in frag] for frag in fragment_index_ranges]
+    frag_radii = [
+        np.array([get_covalent_radius(s) for s in syms], dtype=float)
+        for syms in frag_syms
+    ]
     for i, fragment_i in enumerate(fragment_index_ranges):
+        pos_i = positions[fragment_i]
+        radii_i = frag_radii[i]
+        sym_i = frag_syms[i]
         for j in range(i + 1, len(fragment_index_ranges)):
             fragment_j = fragment_index_ranges[j]
             dist = pairwise_distances(
-                positions[fragment_i], positions[fragment_j], atoms, use_mic=use_mic
+                pos_i, positions[fragment_j], atoms, use_mic=use_mic
             )
-            radii_i = np.array(
-                [get_covalent_radius(symbols[k]) for k in fragment_i], dtype=float
+            thresholds = bond_threshold_cross_matrix(
+                radii_i, sym_i, frag_radii[j], frag_syms[j], cf
             )
-            radii_j = np.array(
-                [get_covalent_radius(symbols[k]) for k in fragment_j], dtype=float
-            )
-            sym_i = [symbols[k] for k in fragment_i]
-            sym_j = [symbols[k] for k in fragment_j]
-            thresholds = bond_threshold_cross_matrix(radii_i, sym_i, radii_j, sym_j, cf)
             violations = np.argwhere(dist <= thresholds)
             if violations.size == 0:
                 continue

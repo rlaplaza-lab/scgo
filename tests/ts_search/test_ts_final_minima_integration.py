@@ -4,10 +4,7 @@ import sqlite3
 from ase import Atoms
 
 from scgo.database.connection import close_data_connection
-from scgo.database.discovery import (
-    clear_discovery_cache,
-    list_discovered_db_paths_with_run,
-)
+from scgo.database.discovery import list_discovered_db_paths_with_run
 from scgo.database.helpers import extract_minima_from_database_file, setup_database
 from scgo.database.registry import get_registry
 from scgo.metadata.atoms import ensure_final_id
@@ -156,7 +153,6 @@ def test_load_minima_by_composition_returns_all_tagged_finals(tmp_path):
     Also covers same-process GO→TS handoff: discovering prior runs must not
     hide a newly written/tagged current DB from prefer_final_unique=True.
     """
-    clear_discovery_cache()
     formula_dir = tmp_path / "Pt2_searches"
     composition = ["Pt", "Pt"]
 

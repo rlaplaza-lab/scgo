@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from dataclasses import asdict, dataclass, is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,8 +18,10 @@ from scgo.utils.atomic_json import atomic_write_json
 from scgo.utils.helpers import get_cluster_formula
 from scgo.utils.logging import get_logger, log_info_v
 
-_LOGGER = get_logger(__name__)
-logger = _LOGGER
+logger = get_logger(__name__)
+
+_run_id_lock = threading.Lock()
+_last_run_id_us: int = 0
 
 
 class RunDirJSONEncoder(json.JSONEncoder):
@@ -76,22 +80,27 @@ class RunDirRecord:
 
 
 def generate_run_id() -> str:
-    """Generate timestamp-based run ID with microsecond granularity.
+    """Generate a strictly monotonic timestamp-based run ID with microsecond granularity.
 
     Returns:
         Run ID in format: run_YYYYMMDD_HHMMSS_ffffff
     """
-    now = datetime.now(UTC)
-    timestamp = now.strftime("%Y%m%d_%H%M%S")
-    microseconds = now.microsecond
-    return f"run_{timestamp}_{microseconds:06d}"
+    global _last_run_id_us
+    with _run_id_lock:
+        now_us = time.time_ns() // 1_000
+        if now_us <= _last_run_id_us:
+            now_us = _last_run_id_us + 1
+        _last_run_id_us = now_us
+    seconds, microseconds = divmod(now_us, 1_000_000)
+    dt = datetime.fromtimestamp(seconds, tz=UTC)
+    return f"run_{dt.strftime('%Y%m%d_%H%M%S')}_{microseconds:06d}"
 
 
 def ensure_run_id(run_id: str | None, verbosity: int = 0, logger=None) -> str:
     """Ensure a run_id exists, generating one if needed and logging if appropriate."""
     if run_id is None:
         run_id = generate_run_id()
-        active_logger = _LOGGER if logger is None else logger
+        active_logger = get_logger(__name__) if logger is None else logger
         log_info_v(active_logger, "Generated run ID: %s", run_id, verbosity=verbosity)
     return run_id
 
@@ -179,35 +188,37 @@ def resolve_run_id_from_db_path(
     *,
     base_dir: str | Path | None = None,
 ) -> str | None:
-    """Resolve GO run ID from a database path (``run_*`` segment when present).
+    """Resolve GO run ID from a database path (``run_*`` parent directory when present).
 
-    Returns ``None`` when no ``run_*`` segment is found (do not use the basename).
+    Returns ``None`` when no ``run_*`` parent directory segment is found (never uses
+    the filename). Scans innermost-to-outermost, preferring canonical
+    :func:`get_run_id_from_dir` matches before generic ``run_*`` directory names.
     Discovery emits the warning once via ``list_discovered_db_paths_with_run``.
     """
-    db_path_str = os.path.abspath(str(db_path))
+    parent_path = Path(os.path.abspath(str(db_path))).parent
     if base_dir is not None:
-        base_s = os.path.abspath(str(base_dir))
+        base_path = Path(os.path.abspath(str(base_dir)))
         try:
-            rel = os.path.relpath(db_path_str, base_s)
-            parts = rel.split(os.sep)
+            parts: tuple[str, ...] = parent_path.relative_to(base_path).parts
         except ValueError:
-            parts = Path(db_path_str).parts
+            parts = parent_path.parts
     else:
-        parts = Path(db_path_str).parts
+        parts = parent_path.parts
 
-    for part in parts:
+    fallback: str | None = None
+    for part in reversed(parts):
         resolved = get_run_id_from_dir(part)
         if resolved is not None:
             return resolved
-        if part.startswith("run_"):
-            return part
+        if fallback is None and part.startswith("run_"):
+            fallback = part
 
-    return None
+    return fallback
 
 
-def get_run_id_from_dir(run_dir: str) -> str | None:
+def get_run_id_from_dir(run_dir: str | Path) -> str | None:
     """Extract run ID from directory name, or None if it is not canonical."""
-    dir_name = os.path.basename(run_dir)
+    dir_name = Path(run_dir).name
     if dir_name.startswith("run_") and len(dir_name) == 26:
         parts = dir_name.split("_")
         if (

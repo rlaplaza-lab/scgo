@@ -2,33 +2,104 @@
 
 from __future__ import annotations
 
-import numpy as np
-from ase.geometry import get_distances
-from scipy.spatial.distance import cdist, pdist
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
 
-# (unique Z, id(blmin)) → (blmin, z_to_i, table); re-check ``is`` on hit.
+import numpy as np
+from scipy.spatial.distance import pdist
+
+from scgo.utils.geometry_math import pairwise_distances
+
 _STERIC_BLMIN_CACHE_MAX = 64
-_STERIC_BLMIN_CACHE: dict[
-    tuple[tuple[int, ...], int], tuple[dict, dict[int, int], np.ndarray]
-] = {}
+_STERIC_BLMIN_LOCK = threading.Lock()
+_STERIC_BLMIN_CACHE: OrderedDict[
+    tuple[tuple[int, int, float], ...],
+    tuple[dict[int, int], dict[int, int], np.ndarray],
+] = OrderedDict()
 
 
 def clear_steric_blmin_cache() -> None:
     """Drop cached dense blmin tables used by steric deficit scoring."""
-    _STERIC_BLMIN_CACHE.clear()
+    with _STERIC_BLMIN_LOCK:
+        _STERIC_BLMIN_CACHE.clear()
 
 
 def get_blmin_distance(
-    blmin: dict, atomic_number_a: int, atomic_number_b: int
+    blmin: Mapping[tuple[int, int], float], atomic_number_a: int, atomic_number_b: int
 ) -> float:
     """Minimum allowed distance for an element pair from an ASE-style blmin table."""
     key = (int(atomic_number_a), int(atomic_number_b))
     if key in blmin:
-        return blmin[key]
-    return blmin[(int(atomic_number_b), int(atomic_number_a))]
+        return float(blmin[key])
+    return float(blmin[(int(atomic_number_b), int(atomic_number_a))])
 
 
-def _blmin_matrix(atomic_numbers, blmin: dict, other=None) -> np.ndarray:
+def _blmin_lookup(
+    unique_a: tuple[int, ...],
+    unique_b: tuple[int, ...],
+    blmin: Mapping[tuple[int, int], float],
+    *,
+    symmetric: bool,
+) -> tuple[dict[int, int], dict[int, int], np.ndarray]:
+    """Return ``(row_map, col_map, dense_table)`` cached by immutable pair thresholds."""
+    n_a = len(unique_a)
+    n_b = len(unique_b)
+    if symmetric:
+        cache_key = tuple(
+            (
+                unique_a[i],
+                unique_a[j],
+                get_blmin_distance(blmin, unique_a[i], unique_a[j]),
+            )
+            for i in range(n_a)
+            for j in range(i, n_a)
+        )
+    else:
+        cache_key = tuple(
+            (zi, zj, get_blmin_distance(blmin, zi, zj))
+            for zi in unique_a
+            for zj in unique_b
+        )
+
+    with _STERIC_BLMIN_LOCK:
+        cached = _STERIC_BLMIN_CACHE.get(cache_key)
+        if cached is not None:
+            _STERIC_BLMIN_CACHE.move_to_end(cache_key)
+            return cached
+
+    row_map = {z: i for i, z in enumerate(unique_a)}
+    if symmetric:
+        col_map = row_map
+        table = np.empty((n_a, n_a), dtype=float)
+        pos = 0
+        for i in range(n_a):
+            for j in range(i, n_a):
+                dist = cache_key[pos][2]
+                table[i, j] = dist
+                table[j, i] = dist
+                pos += 1
+    else:
+        col_map = {z: j for j, z in enumerate(unique_b)}
+        table = np.empty((n_a, n_b), dtype=float)
+        pos = 0
+        for i in range(n_a):
+            for j in range(n_b):
+                table[i, j] = cache_key[pos][2]
+                pos += 1
+
+    entry = (row_map, col_map, table)
+    with _STERIC_BLMIN_LOCK:
+        _STERIC_BLMIN_CACHE[cache_key] = entry
+        _STERIC_BLMIN_CACHE.move_to_end(cache_key)
+        if len(_STERIC_BLMIN_CACHE) > _STERIC_BLMIN_CACHE_MAX:
+            _STERIC_BLMIN_CACHE.popitem(last=False)
+    return entry
+
+
+def _blmin_matrix(
+    atomic_numbers, blmin: Mapping[tuple[int, int], float], other=None
+) -> np.ndarray:
     """Dense ``(n_a × n_b)`` blmin threshold matrix for element-number arrays.
 
     ``atomic_numbers`` gives the row elements; ``other`` (defaults to the same
@@ -41,26 +112,22 @@ def _blmin_matrix(atomic_numbers, blmin: dict, other=None) -> np.ndarray:
     if a.size == 0 or b.size == 0:
         return np.zeros((a.size, b.size), dtype=float)
 
-    unique = tuple(sorted({int(z) for z in a} | {int(z) for z in b}))
-    cache_key = (unique, id(blmin))
-    cached = _STERIC_BLMIN_CACHE.get(cache_key)
-    if cached is not None and cached[0] is blmin:
-        _, z_to_i, table = cached
-    else:
-        z_to_i = {z: i for i, z in enumerate(unique)}
-        table = np.empty((len(unique), len(unique)), dtype=float)
-        for i, zi in enumerate(unique):
-            for j, zj in enumerate(unique):
-                table[i, j] = float(get_blmin_distance(blmin, zi, zj))
-        if len(_STERIC_BLMIN_CACHE) >= _STERIC_BLMIN_CACHE_MAX:
-            _STERIC_BLMIN_CACHE.pop(next(iter(_STERIC_BLMIN_CACHE)))
-        _STERIC_BLMIN_CACHE[cache_key] = (blmin, z_to_i, table)
-    row_index = np.array([z_to_i[int(z)] for z in a], dtype=int)
-    col_index = np.array([z_to_i[int(z)] for z in b], dtype=int)
+    unique_a = tuple(sorted({int(z) for z in a}))
+    if other is None:
+        row_map, _, table = _blmin_lookup(unique_a, unique_a, blmin, symmetric=True)
+        row_index = np.fromiter((row_map[int(z)] for z in a), dtype=int, count=a.size)
+        return table[row_index[:, None], row_index[None, :]]
+
+    unique_b = tuple(sorted({int(z) for z in b}))
+    row_map, col_map, table = _blmin_lookup(unique_a, unique_b, blmin, symmetric=False)
+    row_index = np.fromiter((row_map[int(z)] for z in a), dtype=int, count=a.size)
+    col_index = np.fromiter((col_map[int(z)] for z in b), dtype=int, count=b.size)
     return table[row_index[:, None], col_index[None, :]]
 
 
-def steric_deficit(positions, atomic_numbers, blmin: dict) -> float:
+def steric_deficit(
+    positions, atomic_numbers, blmin: Mapping[tuple[int, int], float]
+) -> float:
     """Sum of blmin violations within a single structure (lower is better)."""
     n_atoms = len(positions)
     if n_atoms <= 1:
@@ -68,9 +135,14 @@ def steric_deficit(positions, atomic_numbers, blmin: dict) -> float:
 
     distances = pdist(positions)
     numbers = np.asarray(atomic_numbers, dtype=int)
-    required = _blmin_matrix(numbers, blmin)
-    iu, ju = np.triu_indices(n_atoms, k=1)
-    required_u = required[iu, ju]
+    unique = tuple(sorted({int(z) for z in numbers}))
+    z_to_i, _, table = _blmin_lookup(unique, unique, blmin, symmetric=True)
+    if len(unique) == 1:
+        required_u: float | np.ndarray = float(table[0, 0])
+    else:
+        idx = np.fromiter((z_to_i[int(z)] for z in numbers), dtype=int, count=n_atoms)
+        iu, ju = np.triu_indices(n_atoms, k=1)
+        required_u = table[idx[iu], idx[ju]]
     return float(np.maximum(required_u - distances, 0.0).sum())
 
 
@@ -79,7 +151,7 @@ def steric_deficit_two_sets(
     left_numbers,
     right_positions,
     right_numbers,
-    blmin: dict,
+    blmin: Mapping[tuple[int, int], float],
     *,
     cell=None,
     pbc=None,
@@ -93,10 +165,14 @@ def steric_deficit_two_sets(
 
     left = np.asarray(left_positions, dtype=float)
     right = np.asarray(right_positions, dtype=float)
-    if cell is not None and pbc is not None and bool(np.any(pbc)):
-        _, distances = get_distances(left, right, cell=cell, pbc=pbc)
-    else:
-        distances = cdist(left, right)
+    distances = pairwise_distances(
+        left,
+        right,
+        cell=cell,
+        pbc=pbc,
+        use_mic=True,
+        require_any_pbc=True,
+    )
     required = _blmin_matrix(left_numbers, blmin, right_numbers)
     deficit = float(np.maximum(required - distances, 0.0).sum())
     is_hard_clash = bool(np.any(distances < required))

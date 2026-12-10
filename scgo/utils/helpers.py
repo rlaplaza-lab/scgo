@@ -21,6 +21,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms as ASEFixAtoms
+from ase.geometry import wrap_positions
 from ase.optimize.optimize import Optimizer
 from ase.vibrations import Vibrations
 from scipy.spatial import KDTree
@@ -48,6 +49,7 @@ from scgo.utils.comparators import (
     PureInteratomicDistanceComparator,
 )
 from scgo.utils.composition import get_composition_counts
+from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -80,11 +82,13 @@ def adsorbate_primary_cell_shift(
     """Cartesian shift that moves the mobile-region COM into the primary cell on PBC axes."""
     shift = np.zeros(3, dtype=float)
     n = len(atoms)
-    if n_slab >= n:
+    if not np.any(atoms.pbc) or n_slab < 0 or n_slab >= n:
         return shift
     pos = atoms.get_positions()
     masses = atoms.get_masses()
-    com = np.average(pos[n_slab:], axis=0, weights=masses[n_slab:])
+    mobile_masses = masses[n_slab:]
+    weights = mobile_masses if np.any(mobile_masses > 0) else None
+    com = np.average(pos[n_slab:], axis=0, weights=weights)
     com_s = atoms.cell.scaled_positions(com.reshape(1, 3))[0]
     for i in range(3):
         if bool(atoms.pbc[i]):
@@ -92,12 +96,28 @@ def adsorbate_primary_cell_shift(
     return shift
 
 
-def apply_primary_cell_shift(atoms: Atoms, shift: np.ndarray) -> None:
-    """Apply a uniform Cartesian lattice shift and wrap (in-place)."""
+def apply_primary_cell_shift(
+    atoms: Atoms,
+    shift: np.ndarray,
+    *,
+    n_slab: int | None = None,
+) -> None:
+    """Apply a uniform Cartesian lattice shift and wrap periodic axes (in-place).
+
+    When ``n_slab`` is provided, only slab atoms ``[:n_slab]`` are wrapped so
+    mobile adsorbates/clusters straddling a cell boundary remain intact while
+    their center of mass stays in the primary cell.
+    """
     if np.any(shift != 0):
         atoms.positions = atoms.get_positions() - shift
-    if np.any(atoms.get_pbc()):
+    if not np.any(atoms.get_pbc()):
+        return
+    if n_slab is None:
         atoms.wrap()
+    elif 0 < n_slab <= len(atoms):
+        atoms.positions[:n_slab] = wrap_positions(
+            atoms.positions[:n_slab], atoms.cell, pbc=atoms.pbc
+        )
 
 
 def canonicalize_storage_frame(
@@ -114,14 +134,17 @@ def canonicalize_storage_frame(
 
     Slab + adsorbate (``pbc_aware=True`` and ``n_slab > 0``): shift all atoms by
     integer lattice translations so the mobile-region (indices ``n_slab:``)
-    center of mass sits in the primary cell on periodic axes, then wrap. When
+    center of mass sits in the primary cell on periodic axes, then wrap the slab
+    atoms so adsorbates straddling cell boundaries stay intact. When
     ``n_slab == 0``, falls back to the gas-like path (wrap + optional centering).
     """
     if pbc_aware and n_slab > 0:
         n = len(atoms)
         if n_slab < n:
             apply_primary_cell_shift(
-                atoms, adsorbate_primary_cell_shift(atoms, n_slab=n_slab)
+                atoms,
+                adsorbate_primary_cell_shift(atoms, n_slab=n_slab),
+                n_slab=n_slab,
             )
         return
 
@@ -229,9 +252,16 @@ def perform_local_relaxation(
     except KeyboardInterrupt:
         raise
     except (RuntimeError, ValueError, FloatingPointError) as e:
+        if is_cuda_oom_error(e):
+            release_gpu_memory(logger=logger)
+            raise
         logger.warning("Local relaxation failed: %s", e)
         logger.warning("Assigning large penalty energy to this structure")
         return _assign_penalty_energy(atoms)
+    finally:
+        if hasattr(dyn, "close"):
+            with contextlib.suppress(OSError, RuntimeError):
+                dyn.close()
 
 
 def ensure_float64_forces(atoms: Atoms) -> np.ndarray:
@@ -299,9 +329,9 @@ def calculator_detached(atoms: Atoms):
 
 
 def _extxyz_info_value_serializable(value: object) -> bool:
-    """True if ASE ``extxyz`` can JSON-encode ``value`` (after ndarray→list)."""
+    """True if ASE ``extxyz`` can JSON-encode ``value`` (after ndarray/scalar→Python)."""
     candidate: object = value
-    if isinstance(candidate, np.ndarray):
+    if isinstance(candidate, (np.ndarray, np.generic)):
         candidate = candidate.tolist()
     try:
         json.dumps(candidate)
@@ -367,11 +397,11 @@ def validate_pair_id(pair_id: str) -> tuple[int, int]:
     r"""Validate canonical pair identifier 'i_j' and return (i, j).
 
     Raises:
-        SCGOValidationError: If `pair_id` is not a string matching "^\d+_\d+$".
+        SCGOValidationError: If `pair_id` is not a string matching "^[0-9]+_[0-9]+$".
     """
     if not isinstance(pair_id, str):
         raise SCGOValidationError(f"Invalid pair_id type: {pair_id!r}")
-    if not re.fullmatch(r"\d+_\d+", pair_id):
+    if not re.fullmatch(r"[0-9]+_[0-9]+", pair_id):
         raise SCGOValidationError(
             f"Invalid pair_id format: {pair_id!r} (expected 'i_j')"
         )
@@ -494,6 +524,11 @@ def get_system_path_key(
     if surface_name is not None:
         name = str(surface_name).strip()
         if name:
+            if "/" in name or "\\" in name or ".." in name or "\x00" in name:
+                raise SCGOValidationError(
+                    f"Invalid surface_name {surface_name!r}: must not contain "
+                    "path separators, '..', or NUL bytes."
+                )
             parts.append(name)
     return "_".join(parts)
 
@@ -537,15 +572,22 @@ def is_true_minimum(
         True when the structure passes the force check (and, if requested, the
         constrained-Hessian check).
     """
+    if len(atoms) == 0:
+        logger.debug("Check failed: Empty Atoms object cannot be a true minimum")
+        return False
+
     atoms_check: Atoms = atoms.copy()
     atoms_check.calc = calculator
 
-    forces = atoms_check.get_forces()
-    max_force = np.sqrt((forces**2).sum(axis=1).max())
+    forces = np.asarray(atoms_check.get_forces(), dtype=float)
+    if forces.size == 0:
+        logger.debug("Check failed: Empty forces array")
+        return False
+    max_force = float(np.sqrt((forces**2).sum(axis=1).max()))
 
-    if max_force > fmax_threshold:
+    if not np.isfinite(max_force) or max_force > fmax_threshold:
         logger.debug(
-            "Check failed: Max force (%.4f eV/Å) > threshold (%.4f eV/Å)",
+            "Check failed: Max force (%.4f eV/Å) is non-finite or > threshold (%.4f eV/Å)",
             max_force,
             fmax_threshold,
         )
@@ -615,6 +657,10 @@ def is_true_minimum(
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 vib.clean()
         shutil.rmtree(vib_dir, ignore_errors=True)
+
+    if not np.all(np.isfinite(frequencies)):
+        logger.debug("Check failed: Non-finite vibrational frequencies detected")
+        return False
 
     # ASE returns *complex* frequencies for imaginary modes (e.g. 0+965j), so a
     # plain ``frequencies < -threshold`` comparison never fires. Check the
@@ -984,6 +1030,19 @@ def auto_niter_ts(
     )
 
 
+def _copy_override_value(value: Any) -> Any:
+    """Recursively copy mutable Python containers while preserving arbitrary objects."""
+    if isinstance(value, dict):
+        return {k: _copy_override_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_override_value(v) for v in value]
+    if isinstance(value, set):
+        return {_copy_override_value(v) for v in value}
+    if type(value) is tuple:
+        return tuple(_copy_override_value(v) for v in value)
+    return value
+
+
 def deep_merge_dicts(
     base: dict[str, Any],
     override: dict[str, Any],
@@ -994,6 +1053,8 @@ def deep_merge_dicts(
 
     Recursively merges nested dictionaries, allowing override values
     to override base values while preserving unmodified base structure.
+    Mutable container values (``dict``, ``list``, ``set``) from ``override``
+    are copied so later mutations of the merged result never mutate ``override``.
 
     Args:
         base: Base dictionary (from get_default_params).
@@ -1014,7 +1075,7 @@ def deep_merge_dicts(
         if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
             merged[key] = deep_merge_dicts(merged[key], value, copy_base=False)
         else:
-            merged[key] = value
+            merged[key] = _copy_override_value(value)
 
     return merged
 

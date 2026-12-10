@@ -7,12 +7,15 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from scgo.database.cache import get_global_cache
 from scgo.initialization import is_cluster_connected
 from scgo.initialization import templates as templates_module
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.initialization.templates import (
+    _VALID_TEMPLATE_TYPES_CACHE_NS,
     _find_valid_template_types,
     _generate_template_with_atom_adjustment,
+    _get_or_create_rotated_variants,
     generate_template_matches,
     generate_template_structure,
     get_nearest_magic_number,
@@ -80,9 +83,6 @@ class TestMagicNumberDetection:
         assert (
             is_near_magic_number(100, tolerance=2) is False
         )  # 100 is distance 5 from 105, outside tolerance of 2
-        assert (
-            is_near_magic_number(100, tolerance=2) is False
-        )  # Far from any magic number
 
 
 class TestIcosahedronGeneration:
@@ -317,18 +317,41 @@ class TestTemplateEdgeCases:
         assert len(atoms) == 1
 
     def test_very_small_cluster(self, rng):
-        """Test generation of very small cluster."""
+        """Test generation of very small 3-atom cluster."""
         atoms = generate_template_structure(["Pt"], 3, template_type="auto", rng=rng)
-        # May or may not succeed depending on template availability
-        if atoms is not None:
-            assert len(atoms) == 3
+        _assert_template_ok(atoms, 3, composition=["Pt"])
 
     def test_large_cluster(self, rng):
         """Test generation of large cluster."""
         atoms = generate_template_structure(["Pt"], 200, template_type="auto", rng=rng)
-        # May or may not succeed
-        if atoms is not None:
-            assert len(atoms) == 200
+        _assert_template_ok(atoms, 200, composition=["Pt"])
+
+    def test_symmetry_template_empty_or_zero_returns_none(self):
+        """symmetry:<PG> returns None when composition is empty or n_atoms <= 0."""
+        assert generate_template_structure([], 13, template_type="symmetry:Oh") is None
+        assert (
+            generate_template_structure(["Pt"], 0, template_type="symmetry:Oh") is None
+        )
+        assert (
+            generate_template_structure(["Pt"], -3, template_type="symmetry:Oh") is None
+        )
+
+    def test_rotated_variants_return_defensive_copies(self):
+        """Mutating a returned rotation variant must not corrupt the cache."""
+        base = Atoms(
+            "Pt3",
+            positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]],
+            cell=[20.0, 20.0, 20.0],
+        )
+        base.center()
+        first = _get_or_create_rotated_variants(base, 20.0)
+        original_pos = first[0].get_positions().copy()
+        first[0].positions += 100.0
+        first[0].symbols[0] = "Au"
+
+        second = _get_or_create_rotated_variants(base, 20.0)
+        assert np.allclose(second[0].get_positions(), original_pos)
+        assert second[0].get_chemical_symbols() == ["Pt", "Pt", "Pt"]
 
     def test_many_atoms_to_add(self, rng):
         """Test adding many atoms to base structure."""
@@ -407,15 +430,16 @@ class TestFindValidTemplateTypes:
         monkeypatch.setattr(
             templates_module, "_TEMPLATE_GENERATORS", {"fake": _fake_generator}
         )
-        monkeypatch.setattr(templates_module, "_VALID_TEMPLATE_TYPES_CACHE", {})
-        monkeypatch.setattr(templates_module, "_VALID_TEMPLATE_TYPES_INFLIGHT", {})
+        get_global_cache().clear_namespace(_VALID_TEMPLATE_TYPES_CACHE_NS)
+        try:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futures = [ex.submit(_find_valid_template_types, 13) for _ in range(24)]
+                results = [f.result() for f in futures]
 
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            futures = [ex.submit(_find_valid_template_types, 13) for _ in range(24)]
-            results = [f.result() for f in futures]
-
-        assert all(r == ["fake"] for r in results)
-        assert call_count == 1
+            assert all(r == ["fake"] for r in results)
+            assert call_count == 1
+        finally:
+            get_global_cache().clear_namespace(_VALID_TEMPLATE_TYPES_CACHE_NS)
 
 
 class TestTemplateConnectivity:
@@ -510,31 +534,40 @@ class TestGenerateAllExactTemplateMatches:
         """Test generating all exact matches with multi-element composition."""
         matches = generate_template_matches(
             ["Pt", "Au"] * 7, 13, rng, include_exact=True, include_near=False
-        )  # 13 atoms
-        assert isinstance(matches, list)
-        if len(matches) > 0:
-            for atoms in matches:
-                _assert_template_ok(atoms, 13, composition=["Pt", "Au"])
+        )
+        assert len(matches) > 0
+        for atoms in matches:
+            _assert_template_ok(atoms, 13, composition=["Pt", "Au"])
+            assert type(atoms) is Atoms
+
+    @pytest.mark.parametrize("n_atoms", [12, 13])
+    def test_generate_exact_matches_short_pattern_composition(self, n_atoms, rng):
+        """Short pattern ['Pt', 'Au'] with magic n_atoms=12/13 cycles cleanly and never truncates."""
+        matches = generate_template_matches(
+            ["Pt", "Au"], n_atoms, rng, include_exact=True, include_near=False
+        )
+        assert len(matches) > 0
+        expected_symbols = (["Pt", "Au"] * n_atoms)[:n_atoms]
+        for atoms in matches:
+            _assert_template_ok(atoms, n_atoms, composition=["Pt", "Au"])
+            assert atoms.get_chemical_symbols() == expected_symbols
+            assert type(atoms) is Atoms
 
     def test_generate_all_exact_matches_empty_composition(self, rng):
         """Test that empty composition returns empty list (no valid templates)."""
-        # Empty composition will cause template generators to raise ValueError,
-        # which is caught and logged, resulting in an empty list
         matches = generate_template_matches(
             [], 13, rng, include_exact=True, include_near=False
         )
-        assert isinstance(matches, list)
-        assert len(matches) == 0
+        assert matches == []
 
     def test_generate_all_exact_matches_large_size(self, rng):
         """Test generating all exact matches for large size."""
         matches = generate_template_matches(
             ["Pt"] * 147, 147, rng, include_exact=True, include_near=False
         )
-        assert isinstance(matches, list)
-        if len(matches) > 0:
-            for atoms in matches:
-                _assert_template_ok(atoms, 147)
+        assert len(matches) > 0
+        for atoms in matches:
+            _assert_template_ok(atoms, 147)
 
     def test_generate_all_exact_matches_reproducible(self):
         """Test that generating all exact matches is reproducible."""
@@ -552,22 +585,20 @@ class TestGenerateNearMatchTemplates:
     """Tests for generating near-match templates."""
 
     def test_generate_near_matches_within_tolerance(self, rng):
-        """Test generating near matches within tolerance."""
-        # 12 is near magic number 13; nearest-magic logic generates from 13.
-        matches = generate_template_matches(
-            ["Pt"] * 12,
-            12,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-        assert isinstance(matches, list)
-        assert is_near_magic_number(12)
-        # May have matches from nearby magic numbers (13, 11, etc.)
-        for atoms in matches:
-            assert atoms is not None
-            assert len(atoms) == 12
+        """Test generating near matches within tolerance (14 is near magic 13, 18 near 19)."""
+        for n_atoms in (14, 18):
+            matches = generate_template_matches(
+                ["Pt"] * n_atoms,
+                n_atoms,
+                rng=rng,
+                connectivity_factor=TEMPLATE_GENERATION_FACTOR,
+                include_exact=False,
+                include_near=True,
+            )
+            assert is_near_magic_number(n_atoms)
+            assert len(matches) > 0
+            for atoms in matches:
+                _assert_template_ok(atoms, n_atoms, composition=["Pt"])
 
     def test_generate_near_matches_outside_tolerance_returns_empty(self, rng):
         """Sizes far from any magic number must not produce near-match templates."""
@@ -584,105 +615,93 @@ class TestGenerateNearMatchTemplates:
         assert matches == []
 
     def test_generate_near_matches_exact_magic(self, rng):
-        """Test generating near matches for exact magic number."""
-        # Should return empty since exact matches are handled separately
-        matches = generate_template_matches(
-            ["Pt"] * 13,
-            13,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-        assert isinstance(matches, list)
-        # Should be empty or only near matches (not exact)
-
-    def test_generate_near_matches_zero_tolerance(self, rng):
-        """Test generating near matches with zero tolerance."""
-        matches = generate_template_matches(
-            ["Pt"] * 12,
-            12,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-        assert isinstance(matches, list)
-        # With zero tolerance, should only match exact magic numbers
-
-    def test_generate_near_matches_large_tolerance(self, rng):
-        """Test generating near matches with large tolerance."""
-        matches = generate_template_matches(
-            ["Pt"] * 20,
-            20,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-        assert isinstance(matches, list)
-        # May have more matches with larger tolerance
+        """Exact magic numbers return empty when include_exact=False, include_near=True."""
+        for n_atoms in (12, 13):
+            matches = generate_template_matches(
+                ["Pt"] * n_atoms,
+                n_atoms,
+                rng=rng,
+                connectivity_factor=TEMPLATE_GENERATION_FACTOR,
+                include_exact=False,
+                include_near=True,
+            )
+            assert matches == []
 
     def test_generate_near_matches_no_nearby_magic(self, rng):
-        """Test generating near matches when no nearby magic numbers."""
-        # Use a size far from any magic number
+        """Sizes outside MAGIC_NUMBER_TOLERANCE (e.g. 16) return empty near matches."""
+        assert is_near_magic_number(16) is False
         matches = generate_template_matches(
-            ["Pt"] * 50,
-            50,
+            ["Pt"] * 16,
+            16,
             rng=rng,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
             include_exact=False,
             include_near=True,
         )
-        assert isinstance(matches, list)
-        # May or may not have matches
+        assert matches == []
 
     def test_generate_near_matches_multi_element(self, rng):
         """Test generating near matches with multi-element composition."""
         matches = generate_template_matches(
-            ["Pt", "Au"] * 6,
-            12,
+            ["Pt", "Au"] * 7,
+            14,
             rng=rng,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
             include_exact=False,
             include_near=True,
         )
-        assert isinstance(matches, list)
+        assert len(matches) > 0
         for atoms in matches:
-            if atoms is not None:
-                _assert_template_ok(atoms, 12, composition=["Pt", "Au"])
+            _assert_template_ok(atoms, 14, composition=["Pt", "Au"])
+            assert atoms.get_chemical_symbols() == ["Pt", "Au"] * 7
+
+    def test_generate_near_matches_short_pattern_composition(self, rng):
+        """Short pattern ['Pt', 'Au'] with near-magic n_atoms=14 cycles cleanly."""
+        matches = generate_template_matches(
+            ["Pt", "Au"],
+            14,
+            rng=rng,
+            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
+            include_exact=False,
+            include_near=True,
+        )
+        assert len(matches) > 0
+        for atoms in matches:
+            _assert_template_ok(atoms, 14, composition=["Pt", "Au"])
+            assert atoms.get_chemical_symbols() == ["Pt", "Au"] * 7
+            assert type(atoms) is Atoms
 
     def test_generate_near_matches_connectivity_failure(self, rng):
         """Test that connectivity failures are handled gracefully."""
-        # Use very strict connectivity factor that may cause failures
-        STRICT_FACTOR = 1.0  # Very strict connectivity requirement for testing
+        STRICT_FACTOR = 1.0
         matches = generate_template_matches(
-            ["Pt"] * 12,
-            12,
+            ["Pt"] * 14,
+            14,
             rng=rng,
             connectivity_factor=STRICT_FACTOR,
             include_exact=False,
             include_near=True,
         )
         assert isinstance(matches, list)
-        # Should not raise exception even if some attempts fail
+        for atoms in matches:
+            _assert_template_ok(atoms, 14, composition=["Pt"])
+            assert is_cluster_connected(atoms, connectivity_factor=STRICT_FACTOR)
 
     def test_generate_near_matches_cell_side(self, rng):
         """Test generating near matches with custom cell side."""
         matches = generate_template_matches(
-            ["Pt"] * 12,
-            12,
+            ["Pt"] * 14,
+            14,
             rng=rng,
             cell_side=30.0,
             include_exact=False,
             include_near=True,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
         )
-        assert isinstance(matches, list)
+        assert len(matches) > 0
         for atoms in matches:
-            if atoms is not None:
-                cell = atoms.get_cell()
-                assert cell is not None
+            _assert_template_ok(atoms, 14, composition=["Pt"])
+            assert np.allclose(atoms.cell.lengths(), [30.0, 30.0, 30.0])
 
 
 class TestGenerateTemplateWithAtomAdjustment:
@@ -760,9 +779,7 @@ class TestGenerateTemplateWithAtomAdjustment:
             rng=rng,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
         )
-        # May succeed or fail depending on connectivity
-        if result is not None:
-            assert len(result) == 30
+        _assert_template_ok(result, 30, composition=["Pt"])
 
     def test_adjustment_many_atoms_to_remove(self, rng):
         """Test adjustment when removing many atoms."""
@@ -773,8 +790,7 @@ class TestGenerateTemplateWithAtomAdjustment:
             composition=["Pt"] * 50,
             rng=rng,
         )
-        assert result is not None
-        assert len(result) == 50
+        _assert_template_ok(result, 50, composition=["Pt"])
 
     def test_adjustment_multi_element(self, rng):
         """Grow icosahedron 13→15 with Pt/Au via grow_template_via_facets."""
@@ -789,18 +805,17 @@ class TestGenerateTemplateWithAtomAdjustment:
             rng=rng,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
         )
-        if result is not None:
-            expected = target_composition[:15]
-            _assert_template_ok(result, 15, composition=expected)
-            assert get_composition_counts(
-                result.get_chemical_symbols()
-            ) == get_composition_counts(expected)
-            assert is_cluster_connected(
-                result, connectivity_factor=TEMPLATE_GENERATION_FACTOR
-            )
+        expected = target_composition[:15]
+        _assert_template_ok(result, 15, composition=expected)
+        assert get_composition_counts(
+            result.get_chemical_symbols()
+        ) == get_composition_counts(expected)
+        assert is_cluster_connected(
+            result, connectivity_factor=TEMPLATE_GENERATION_FACTOR
+        )
 
     def test_adjustment_zero_atoms(self, rng):
-        """Test adjustment with zero atoms."""
+        """Test adjustment with zero atoms returns None."""
         result = _generate_template_with_atom_adjustment(
             base_template_type="icosahedron",
             base_n_atoms=13,
@@ -808,5 +823,4 @@ class TestGenerateTemplateWithAtomAdjustment:
             composition=[],
             rng=rng,
         )
-        # Should fail or return None
-        assert result is None or len(result) == 0
+        assert result is None

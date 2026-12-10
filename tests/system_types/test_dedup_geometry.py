@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from types import MappingProxyType
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -18,7 +21,7 @@ from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.system_types import AdsorbateDefinition
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
-from scgo.utils.comparators import UniquenessSettings
+from scgo.utils.comparators import UniquenessSettings, create_geometry_comparator
 
 
 def _layered_slab(n_per_layer: int = 2, n_layers: int = 3) -> Atoms:
@@ -264,3 +267,120 @@ def test_gas_core_adsorbate_splits_blocks() -> None:
     sizes = {b.role: len(b.indices) for b in geo.blocks.blocks}
     assert sizes["deposit"] == 1
     assert sizes["adsorbate"] == 4
+
+
+def test_settings_component_weights_propagated_and_safe_for_single_role() -> None:
+    """Multi-role settings carry resolved weights; single-role settings keep None."""
+    cfg = SurfaceSystemConfig(slab=_layered_slab())
+    multi = resolve_uniqueness_geometry(
+        system_type="surface_cluster",
+        n_atoms=len(cfg.slab) + 4,
+        surface_config=cfg,
+    )
+    assert multi.blocks is not None
+    assert multi.settings.component_weights is not None
+    assert multi.settings.component_weights["mobile_slab"] == pytest.approx(
+        DEFAULT_SUPPORTED_SLAB_WEIGHT
+    )
+    comp_multi = create_geometry_comparator(
+        n_top=4, mic=True, settings=multi.settings, blocks=multi.blocks
+    )
+    assert comp_multi.component_weights["mobile_slab"] == pytest.approx(
+        DEFAULT_SUPPORTED_SLAB_WEIGHT
+    )
+
+    single = resolve_uniqueness_geometry(system_type="gas_cluster", n_atoms=6)
+    assert single.blocks is None
+    assert single.settings.component_weights is None
+    comp_single = create_geometry_comparator(
+        n_top=6, mic=False, settings=single.settings, blocks=single.blocks
+    )
+    assert comp_single.component_weights == {}
+
+
+def test_layer_frozen_slab_keeps_mobile_slab_block_for_empty_core_adsorbate() -> None:
+    """Empty-core surface_cluster_adsorbate on layer-frozen slab keeps support block."""
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    cfg = SurfaceSystemConfig(
+        slab=slab,
+        fix_all_slab_atoms=False,
+        n_fix_bottom_slab_layers=2,
+    )
+    geo = resolve_uniqueness_geometry(
+        system_type="surface_cluster_adsorbate",
+        n_atoms=len(slab) + 2,
+        surface_config=cfg,
+        adsorbate_definition=_ads(2),
+    )
+    assert geo.blocks is not None
+    roles = [b.role for b in geo.blocks.blocks]
+    assert roles == ["mobile_slab", "adsorbate"]
+    assert geo.blocks.blocks[0].indices == tuple(range(len(slab)))
+
+
+def test_bare_surface_rejects_atom_count_mismatch() -> None:
+    cfg, _part = prepare_slab_search_surface_config(
+        SurfaceSystemConfig(
+            slab=_layered_slab(), fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+        )
+    )
+    with pytest.raises(
+        SCGOValidationError, match="expected \\[slab\\]\\[adsorbates\\]"
+    ):
+        resolve_uniqueness_geometry(
+            system_type="surface",
+            n_atoms=len(cfg.slab) + 1,
+            surface_config=cfg,
+        )
+
+
+def test_counts_and_cross_weight_validation() -> None:
+    cfg = SurfaceSystemConfig(slab=_layered_slab())
+    n_slab = len(cfg.slab)
+
+    with pytest.raises(SCGOValidationError, match="non-negative"):
+        resolve_uniqueness_geometry(
+            system_type="surface_cluster",
+            n_atoms=n_slab + 2,
+            surface_config=cfg,
+            counts=(-1, 0),
+        )
+    with pytest.raises(SCGOValidationError, match="does not have adsorbates"):
+        resolve_uniqueness_geometry(
+            system_type="surface_cluster",
+            n_atoms=n_slab + 2,
+            surface_config=cfg,
+            counts=(1, 1),
+        )
+    with pytest.raises(SCGOValidationError, match="inconsistent"):
+        resolve_uniqueness_geometry(
+            system_type="surface_cluster",
+            n_atoms=n_slab + 3,
+            surface_config=cfg,
+            counts=(2, 0),
+        )
+    with pytest.raises(SCGOValidationError, match="inconsistent"):
+        resolve_uniqueness_geometry(
+            system_type="gas_cluster",
+            n_atoms=4,
+            counts=(2, 0),
+        )
+    for bad_cross in (-0.1, math.nan, math.inf, True):
+        with pytest.raises(SCGOValidationError, match="comparator_cross_weight"):
+            resolve_uniqueness_geometry(
+                system_type="gas_cluster",
+                n_atoms=4,
+                settings=UniquenessSettings(cross_weight=bad_cross),  # type: ignore[arg-type]
+            )
+
+    # MappingProxyType accepted as component_weights override.
+    geo = resolve_uniqueness_geometry(
+        system_type="surface_cluster",
+        n_atoms=n_slab + 2,
+        surface_config=cfg,
+        settings=UniquenessSettings(
+            component_weights=MappingProxyType({"mobile_slab": 0.4})
+        ),
+    )
+    assert geo.component_weights["mobile_slab"] == pytest.approx(0.4)

@@ -16,8 +16,8 @@ from tests.helpers import assert_minima_structurally_valid
 
 @pytest.mark.slow
 def test_bh_temperature_zero_rejects_uphill(tmp_path, rng) -> None:
-    """At T=0, the best returned minimum is no worse than the first relaxed basin."""
-    # Bonded dimer so the seed passes the connectivity gate (ga_eligible).
+    """At T=0, uphill trials are rejected and never replace the current basin."""
+    # Bonded dimer relaxed to its EMT equilibrium so perturbations are uphill.
     atoms = Atoms(
         "Pt2",
         positions=[[0.0, 0.0, 0.0], [EMT_PT2_BOND_ANG, 0.0, 0.0]],
@@ -26,22 +26,27 @@ def test_bh_temperature_zero_rejects_uphill(tmp_path, rng) -> None:
     )
     atoms.center()
     atoms.calc = EMT()
-    perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.05, steps=20)
+    perform_local_relaxation(atoms, EMT(), LBFGS, fmax=1e-4, steps=50)
     reference_energy = float(atoms.get_potential_energy())
 
+    timings: list[dict] = []
     minima = bh_go(
         atoms=atoms,
         output_dir=str(tmp_path / "bh_zero"),
         niter=5,
         temperature=0.0,
-        dr=0.2,
-        niter_local_relaxation=5,
+        dr=0.4,
+        niter_local_relaxation=1,
+        timing_collector=timings,
         rng=rng,
     )
     assert len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=2)
     best_energy = min(float(e) for e, _a in minima)
     assert best_energy <= reference_energy + 1e-5
+    # Starting from the converged dimer minimum with 1-step relaxations, every
+    # valid displaced trial is uphill and must be rejected at T=0.
+    assert timings and timings[-1]["counters"]["accepted"] == 0
 
 
 @pytest.mark.slow

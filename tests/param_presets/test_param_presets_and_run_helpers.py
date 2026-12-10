@@ -732,6 +732,8 @@ class TestGetCalculatorClass:
             get_calculator_class("TEST")
 
 
+@pytest.mark.requires_upet
+@pytest.mark.slow
 def test_get_low_effort_upet_ga_params_structure():
     """UPET low-effort GO preset: reduced budget + attached relaxer (no CUDA)."""
     pytest.importorskip("upet")
@@ -785,6 +787,7 @@ def test_get_low_effort_upet_ga_params_relaxer_matches_nondefault_model(monkeypa
 
 
 @pytest.mark.requires_uma
+@pytest.mark.slow
 def test_get_low_effort_uma_ga_params_structure():
     """UMA low-effort GO preset: reduced budget + attached relaxer (no CUDA)."""
     pytest.importorskip("fairchem")
@@ -842,6 +845,8 @@ def _skip_if_model_unavailable(get_params):
         pytest.skip(f"TorchSim model load unavailable in this env: {exc}")
 
 
+@pytest.mark.requires_mace
+@pytest.mark.slow
 def test_get_torchsim_ga_params_relaxer_invariants():
     """T1.3: MACE TorchSim preset exposes the expected relaxer invariants."""
     pytest.importorskip("mace")
@@ -860,6 +865,8 @@ def test_get_torchsim_ga_params_relaxer_invariants():
     assert ga["population_size"] == "auto"
 
 
+@pytest.mark.requires_uma
+@pytest.mark.slow
 def test_get_uma_ga_benchmark_params_relaxer_invariants():
     """T1.3: UMA benchmark preset exposes the expected relaxer invariants."""
     pytest.importorskip("fairchem")
@@ -873,6 +880,8 @@ def test_get_uma_ga_benchmark_params_relaxer_invariants():
     assert relaxer.max_steps is None
 
 
+@pytest.mark.requires_uma
+@pytest.mark.slow
 def test_get_default_uma_params_relaxer_invariants():
     """T1.3: UMA default preset exposes the expected relaxer invariants."""
     pytest.importorskip("fairchem")
@@ -886,6 +895,8 @@ def test_get_default_uma_params_relaxer_invariants():
     assert relaxer.max_steps is None
 
 
+@pytest.mark.requires_upet
+@pytest.mark.slow
 def test_get_upet_ga_benchmark_params_relaxer_invariants():
     """T1.3: UPET benchmark preset exposes the expected relaxer invariants."""
     pytest.importorskip("upet")
@@ -899,6 +910,8 @@ def test_get_upet_ga_benchmark_params_relaxer_invariants():
     assert relaxer.max_steps is None
 
 
+@pytest.mark.requires_upet
+@pytest.mark.slow
 def test_get_default_upet_params_relaxer_invariants():
     """T1.3: UPET default preset exposes the expected relaxer invariants."""
     pytest.importorskip("upet")

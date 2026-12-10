@@ -46,11 +46,11 @@ _IDENTITY_KEYS = {
 }
 
 
-def _load_example_module(path: Path):
+def _load_example_module(path: Path, monkeypatch: pytest.MonkeyPatch):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[path.stem] = module
+    monkeypatch.setitem(sys.modules, path.stem, module)
     spec.loader.exec_module(module)
     return module
 
@@ -122,7 +122,7 @@ def test_example_main_calls_run_go_ts_with_current_api(
         captured["kwargs"] = kwargs
         return {"ts_results": []}
 
-    module = _load_example_module(script_path)
+    module = _load_example_module(script_path, monkeypatch)
     monkeypatch.setattr(module, "get_low_effort_torchsim_ga_params", _fake_go_params)
     monkeypatch.setattr(module, "get_low_effort_ts_search_params", _fake_ts_params)
     monkeypatch.setattr(module, "run_go_ts", _fake_run_go_ts)
@@ -165,7 +165,7 @@ def test_example_main_calls_run_go_with_current_api(
         captured_calls.append({"args": args, "kwargs": kwargs})
         return []
 
-    module = _load_example_module(script_path)
+    module = _load_example_module(script_path, monkeypatch)
     monkeypatch.setattr(module, "get_low_effort_torchsim_ga_params", _fake_go_params)
     monkeypatch.setattr(module, "run_go", _fake_run_go)
     _patch_surface_makers(module, monkeypatch)

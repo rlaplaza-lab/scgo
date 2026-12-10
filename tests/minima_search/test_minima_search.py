@@ -1273,3 +1273,123 @@ def test_bh_surface_gates_accept_conforming_trials(tmp_path, rng):
         rng=rng,
     )
     assert len(minima) >= 1
+
+
+@pytest.mark.parametrize(
+    "bad_run_id",
+    ["", "   ", ".", "..", "../escape", "a/b", r"a\b", "bad\x00id"],
+)
+def test_run_trials_rejects_traversal_run_id_without_creating_dirs(
+    tmp_path, rng, bad_run_id
+):
+    """run_trials rejects unsafe run_id values before creating any directory."""
+    output_dir = tmp_path / "Pt2_searches"
+    with pytest.raises(SCGOValidationError, match="Invalid run_id"):
+        run_trials(
+            composition=["Pt", "Pt"],
+            global_optimizer="simple",
+            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
+            output_dir=str(output_dir),
+            calculator_for_global_optimization=EMT(),
+            validate_with_hessian=False,
+            rng=rng,
+            verbosity=0,
+            run_id=bad_run_id,
+            clean=True,
+        )
+    assert not output_dir.exists()
+
+
+def test_run_trials_sanitizes_db_sourced_atoms_run_id(tmp_path, rng, monkeypatch):
+    """DB-sourced provenance run_id with path traversal cannot escape final_unique_minima."""
+    from scgo.metadata.atoms import set_tags
+
+    atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
+    set_tags(atoms, raw_score=-1.0, run_id="../../escape")
+
+    monkeypatch.setattr(main_mod, "scgo", lambda **kw: [(-1.0, atoms.copy())])
+
+    output_dir = tmp_path / "Pt2_searches"
+    run_trials(
+        composition=["Pt", "Pt"],
+        global_optimizer="simple",
+        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
+        output_dir=str(output_dir),
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=False,
+        tag_final_minima=False,
+        rng=rng,
+        verbosity=0,
+        run_id="run_safe",
+        clean=True,
+    )
+
+    final_dir = output_dir / "final_unique_minima"
+    xyz_files = list(final_dir.glob("*.xyz"))
+    assert len(xyz_files) == 1
+    assert xyz_files[0].resolve().is_relative_to(final_dir.resolve())
+    assert ".." not in xyz_files[0].name
+    assert not (tmp_path / "escape").exists()
+
+
+def test_run_trials_invalid_global_optimizer_leaves_no_orphan_dir(tmp_path, rng):
+    """Unknown global_optimizer fails before creating run_output_dir or metadata.json."""
+    output_dir = tmp_path / "Pt2_searches"
+    with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
+        run_trials(
+            composition=["Pt", "Pt"],
+            global_optimizer="not_an_optimizer",
+            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
+            output_dir=str(output_dir),
+            calculator_for_global_optimization=EMT(),
+            validate_with_hessian=False,
+            rng=rng,
+            verbosity=0,
+            run_id="run_orphan_check",
+            clean=True,
+        )
+    assert not output_dir.exists()
+
+
+def test_run_trials_zero_minima_prunes_stale_xyz_and_uses_metadata_formula(
+    tmp_path, rng, monkeypatch
+):
+    """0-minima runs remove stale final_unique_minima/*.xyz and record non-empty formula."""
+    import json
+
+    from scgo.surface import make_defected_graphite_surface_config
+
+    surface_config = make_defected_graphite_surface_config(
+        slab_layers=2, slab_repeat_xy=1, n_vacancies=1, seed=0
+    )
+    output_dir = tmp_path / "defected_graphite_searches"
+    final_dir = output_dir / "final_unique_minima"
+    final_dir.mkdir(parents=True)
+    stale = final_dir / "defected_graphite_minimum_01_run_old.xyz"
+    stale.write_text("stale\n")
+
+    monkeypatch.setattr(main_mod, "scgo", lambda **kw: [])
+
+    result = run_trials(
+        composition=[],
+        global_optimizer="ga",
+        global_optimizer_kwargs={
+            "niter": 1,
+            "niter_local_relaxation": 1,
+            "population_size": 2,
+            "system_type": "surface",
+            "surface_config": surface_config,
+        },
+        output_dir=str(output_dir),
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=False,
+        rng=rng,
+        verbosity=0,
+        run_id="run_empty_slab",
+        clean=True,
+    )
+
+    assert result == []
+    assert not stale.exists()
+    summary = json.loads((output_dir / "results_summary.json").read_text())
+    assert summary["composition"] == "defected_graphite"

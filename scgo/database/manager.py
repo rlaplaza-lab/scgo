@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Any, Literal
 
 from ase import Atoms
 
@@ -21,6 +22,9 @@ from scgo.utils.helpers import get_cluster_formula
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+_FileFingerprintEntry = tuple[str, int, int, tuple[int, int] | None]
+_FilesFingerprint = tuple[_FileFingerprintEntry, ...]
 
 
 class SCGODatabaseManager:
@@ -55,6 +59,7 @@ class SCGODatabaseManager:
         # Initialize unified cache
         self._cache = get_global_cache()
         self._cache_namespace = "db_manager"
+        self._cache_key_prefix = f"{self.base_dir.resolve()}:"
 
         logger.debug(
             "Initialized SCGODatabaseManager: base_dir=%s, caching=%s",
@@ -62,85 +67,72 @@ class SCGODatabaseManager:
             "enabled" if enable_caching else "disabled",
         )
 
-    def _compute_files_fingerprint(
-        self, paths: list[Path]
-    ) -> tuple[int, int, tuple[str, ...]]:
-        max_mtime_ns = 0
-        stable_paths: list[str] = []
-        count = 0
+    def _make_cache_key(self, kind: str, *parts: Any) -> str:
+        """Build a base_dir-scoped string cache key for ``clear_prefix``."""
+        return f"{self._cache_key_prefix}{kind}:{parts!r}"
+
+    def _compute_files_fingerprint(self, paths: list[Path]) -> _FilesFingerprint:
+        entries: list[_FileFingerprintEntry] = []
         for path in paths:
             try:
                 stat = path.stat()
             except OSError:
                 logger.debug("Skipping unreadable path in fingerprint: %s", path)
                 continue
-            count += 1
-            max_mtime_ns = max(max_mtime_ns, int(stat.st_mtime_ns))
-            stable_paths.append(str(path))
-        if count == 0:
-            return (0, 0, ())
-        return (count, max_mtime_ns, tuple(sorted(stable_paths)))
+            wal_path = Path(f"{path}-wal")
+            wal_info: tuple[int, int] | None = None
+            try:
+                wal_stat = wal_path.stat()
+                wal_info = (int(wal_stat.st_mtime_ns), int(wal_stat.st_size))
+            except OSError:
+                wal_info = None
+            entries.append(
+                (
+                    str(path.resolve()),
+                    int(stat.st_mtime_ns),
+                    int(stat.st_size),
+                    wal_info,
+                )
+            )
+        return tuple(sorted(entries))
 
-    def _is_cache_valid(
-        self, cache_key: tuple, fingerprint: tuple[int, int, tuple[str, ...]]
-    ) -> bool:
-        """Check whether a cached entry can still be reused.
+    def _get_valid_cached(
+        self, cache_key: str, fingerprint: _FilesFingerprint
+    ) -> tuple[bool, Any]:
+        """Atomically fetch and validate a cached entry.
 
-        An entry is reusable only when caching is enabled, the value is still
-        present in the shared cache, the recorded file fingerprint is unchanged,
-        and the entry is younger than ``cache_ttl_seconds``.
-
-        Args:
-            cache_key: Cache key to check
-            fingerprint: Current fingerprint of the database files backing the
-                entry, as returned by ``_compute_files_fingerprint``
-
-        Returns:
-            True if the cache entry is valid, False if caching is disabled, the
-            entry is missing, the files changed, or the TTL expired
+        Returns ``(True, value)`` when caching is enabled, the entry is present,
+        the recorded file fingerprint matches *fingerprint*, and the entry age
+        is strictly less than ``cache_ttl_seconds``. Otherwise returns
+        ``(False, None)``.
         """
         if not self.enable_caching:
-            return False
+            return False, None
 
         entry = self._cache.get(self._cache_namespace, cache_key)
         if entry is None:
-            return False
-        fp_stored, timestamp = entry[1], entry[2]
+            return False, None
+        value, fp_stored, timestamp = entry
         if fp_stored != fingerprint:
-            return False
+            return False, None
 
         age = time.time() - timestamp
-        return age < self.cache_ttl_seconds
+        if age >= self.cache_ttl_seconds:
+            return False, None
+        return True, value
 
-    def _get_cached(self, cache_key):
-        """Return the cached value for ``cache_key`` (or ``None`` if absent).
-
-        The cache stores ``(value, fingerprint, timestamp)`` tuples; callers only
-        need the wrapped value.
-        """
-        entry = self._cache.get(self._cache_namespace, cache_key)
-        if entry is None:
-            return None
-        return entry[0]
-
-    def _store_cached(self, cache_key, value, fingerprint):
+    def _store_cached(
+        self, cache_key: str, value: Any, fingerprint: _FilesFingerprint
+    ) -> None:
         """Store ``value`` alongside its ``fingerprint`` and a fresh timestamp."""
         self._cache.set(
             self._cache_namespace, cache_key, (value, fingerprint, time.time())
         )
 
-    def clear_cache(self):
-        """Clear all cached results.
-
-        Note:
-            The value cache is the process-wide :func:`get_global_cache`
-            namespace shared by every manager instance, so this wipes cached
-            entries for *all* managers, not just this one. Cache keys are
-            prefixed with the resolved ``base_dir``, so entries stay isolated
-            per manager while they live.
-        """
-        self._cache.clear_namespace(self._cache_namespace)
-        logger.debug("Cleared database manager caches")
+    def clear_cache(self) -> None:
+        """Clear cached results scoped to this manager's ``base_dir``."""
+        self._cache.clear_prefix(self._cache_namespace, self._cache_key_prefix)
+        logger.debug("Cleared database manager cache for %s", self.base_dir)
 
     def load_previous_results(
         self,
@@ -167,29 +159,36 @@ class SCGODatabaseManager:
             List of (energy, Atoms) tuples from all previous runs
         """
         formula = get_cluster_formula(composition)
-        cache_key = (
-            str(self.base_dir.resolve()),
+        cache_key = self._make_cache_key(
             "prev_results",
             tuple(composition),
             current_run_id,
             db_filename,
             prefer_final_unique,
         )
+        # Cheap file discovery (stat + glob only, no SQLite opens) to validate cache.
+        candidate_paths = discover_db_files(
+            self.base_dir,
+            db_filename=db_filename if db_filename else "*.db",
+            merge_registry=True,
+            require_scgo=False,
+            nested_under_run=True,
+        )
+        fp = self._compute_files_fingerprint(candidate_paths)
+
+        if not force_reload:
+            hit, cached = self._get_valid_cached(cache_key, fp)
+            if hit:
+                logger.debug("Using cached previous results for %s", formula)
+                return cached
+
+        logger.info("Attempting to load previous results for %s", formula)
+
         discovered = list_discovered_db_paths_with_run(
             self.base_dir,
             composition=composition,
             db_filename=db_filename,
         )
-        db_paths = [Path(p) for p, _ in discovered]
-        fp = self._compute_files_fingerprint(db_paths)
-
-        # Check cache
-        if not force_reload and self._is_cache_valid(cache_key, fp):
-            logger.debug("Using cached previous results for %s", formula)
-            return self._get_cached(cache_key)
-
-        logger.info("Attempting to load previous results for %s", formula)
-
         minima = load_previous_run_results(
             base_output_dir=str(self.base_dir),
             db_filename=db_filename,
@@ -227,8 +226,7 @@ class SCGODatabaseManager:
         Returns:
             List of Atoms objects sorted by energy (lowest first)
         """
-        cache_key = (
-            str(self.base_dir.resolve()),
+        cache_key = self._make_cache_key(
             "ref_structs",
             db_glob_pattern,
             tuple(composition) if composition else None,
@@ -243,14 +241,15 @@ class SCGODatabaseManager:
         )
         fp = self._compute_files_fingerprint(matched_paths)
 
-        # Check cache
-        if not force_reload and self._is_cache_valid(cache_key, fp):
-            if composition:
-                formula = get_cluster_formula(composition)
-                logger.debug("Using cached reference structures for %s", formula)
-            else:
-                logger.debug("Using cached reference structures")
-            return self._get_cached(cache_key)
+        if not force_reload:
+            hit, cached = self._get_valid_cached(cache_key, fp)
+            if hit:
+                if composition:
+                    formula = get_cluster_formula(composition)
+                    logger.debug("Using cached reference structures for %s", formula)
+                else:
+                    logger.debug("Using cached reference structures")
+                return cached
 
         if composition:
             formula = get_cluster_formula(composition)
@@ -273,13 +272,12 @@ class SCGODatabaseManager:
         logger.debug("Loaded %s reference structures", len(structures))
         return structures
 
-    def close(self):
-        """Release resources held by manager caches."""
-        self.clear_cache()
+    def close(self) -> None:
+        """Close the manager without evicting shared cache entries."""
 
-    def __enter__(self):
+    def __enter__(self) -> SCGODatabaseManager:
         return self
 
-    def __exit__(self, *args):
+    def __exit__(self, *args: Any) -> Literal[False]:
         self.close()
         return False

@@ -154,20 +154,51 @@ def test_registry_eviction_and_clear(tmp_path):
 
     # Pin the first registry instance; it must be evicted once the cap is exceeded.
     first = get_registry(tmp_path / "oldest")
-    for i in range(_REGISTRY_MAX_SIZE):
-        get_registry(tmp_path / f"d{i}")
+    kept = [get_registry(tmp_path / f"d{i}") for i in range(_REGISTRY_MAX_SIZE)]
 
     # Cache stays bounded by the cap.
     assert len(_global_registries) == _REGISTRY_MAX_SIZE
 
+    # Recently-used entries remain cached (exact same instance returned).
+    assert get_registry(tmp_path / f"d{_REGISTRY_MAX_SIZE - 1}") is kept[-1]
+    assert get_registry(tmp_path / "d1") is kept[1]
+
     # Oldest entry was evicted; a fresh instance is now returned for it.
     assert get_registry(tmp_path / "oldest") is not first
 
-    # Recently-used entries remain cached (same instance returned).
-    assert get_registry(tmp_path / "d0") is not None
-
     clear_registry()
     assert len(_global_registries) == 0
+
+
+def test_registry_thread_safety(tmp_path):
+    """Concurrent register_database and find_databases calls do not race."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    reg = get_registry(tmp_path)
+    reg.clear()
+
+    db_paths = []
+    for i in range(20):
+        p = tmp_path / f"run_{i:03d}" / "ga_go.db"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+        db_paths.append(p)
+
+    def _writer(idx: int) -> None:
+        reg.register_database(
+            db_paths[idx], composition=["Pt", "Pt"], run_id=f"run_{idx:03d}"
+        )
+
+    def _reader() -> int:
+        return len(reg.find_databases(composition=["Pt", "Pt"]))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(_writer, i) for i in range(len(db_paths))]
+        futs.extend(pool.submit(_reader) for _ in range(20))
+        for fut in futs:
+            fut.result()
+
+    assert len(reg.find_databases(composition=["Pt", "Pt"])) == len(db_paths)
 
 
 def test_setup_database_context_manager(tmp_path, pt2_atoms):

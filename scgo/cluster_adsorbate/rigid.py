@@ -6,7 +6,6 @@ from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixBondLengths
 
 from scgo.cluster_adsorbate.constraints import (
     attach_adsorbate_internal_geometry_constraints,
@@ -18,7 +17,7 @@ from scgo.system_types import (
     AdsorbateFragmentInput,
     resolve_adsorbate_fragments,
 )
-from scgo.utils.geometry_math import kabsch_rotation
+from scgo.utils.geometry_math import kabsch_rotation, mic_displacement
 
 
 def _kabsch_place_template(template: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -45,6 +44,9 @@ def restore_rigid_adsorbate_fragments(
 
     Each fragment keeps its current center and best-fit rigid orientation.
     """
+    n_slab_int = int(n_slab)
+    if n_slab_int < 0:
+        raise SCGOValidationError(f"n_slab must be non-negative, got {n_slab_int}")
     core_symbols = adsorbate_definition.core_symbols
     lengths = parse_positive_fragment_lengths(
         adsorbate_definition.adsorbate_fragment_lengths
@@ -56,14 +58,31 @@ def restore_rigid_adsorbate_fragments(
             f"adsorbate_fragment_lengths ({lengths})"
         )
 
+    ads_start = n_slab_int + len(core_symbols)
+    expected_atoms = ads_start + sum(lengths)
+    if expected_atoms != len(atoms):
+        raise SCGOValidationError(
+            f"Expected {expected_atoms} atoms "
+            f"(n_slab={n_slab_int}, n_core={len(core_symbols)}, fragments={lengths}), "
+            f"got {len(atoms)}"
+        )
+
     positions = atoms.get_positions()
-    ads_start = int(n_slab) + len(core_symbols)
+    use_pbc = bool(np.any(atoms.pbc))
     offset = 0
     for frag_len, template in zip(lengths, fragment_templates, strict=True):
         start = ads_start + offset
         end = start + frag_len
         template_pos = np.asarray(template.get_positions(), dtype=float)
         current = np.asarray(positions[start:end], dtype=float)
+        if use_pbc and len(current) > 1:
+            unwrapped = current.copy()
+            origin = current[0]
+            for k in range(1, len(current)):
+                unwrapped[k] = origin + mic_displacement(
+                    origin, current[k], atoms.cell, atoms.pbc
+                )
+            current = unwrapped
         positions[start:end] = _kabsch_place_template(template_pos, current)
         offset += frag_len
     atoms.set_positions(positions, apply_constraint=False)
@@ -93,12 +112,6 @@ def enforce_frozen_adsorbate_geometry(
         fragment_templates=fragments,
     )
     if reattach_constraints:
-        # Drop only the previously attached adsorbate bond-length constraints;
-        # every other constraint (notably the slab ``FixAtoms``) must survive.
-        kept = [
-            c for c in (atoms.constraints or []) if not isinstance(c, FixBondLengths)
-        ]
-        atoms.set_constraint(kept)
         attach_adsorbate_internal_geometry_constraints(
             atoms,
             n_slab=n_slab,

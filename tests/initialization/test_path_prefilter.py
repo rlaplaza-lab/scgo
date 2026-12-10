@@ -25,3 +25,20 @@ def test_rejects_path_when_composition_cannot_be_parsed_from_path():
     target = Counter({"Pt": 2})
     db_path = "some/flat/dir/minima.db"
     assert not _path_relevance_status(db_path, target)[0]
+
+
+def test_prefilter_handles_algorithm_and_date_tags_without_oom():
+    """Algorithm tags (GA) and date tags (D20261209/C20261209) prefilter safely."""
+    target = Counter({"Pt": 6})
+    assert _path_relevance_status(
+        "runs/Pt5_GA_searches/run_001/cluster.db", target
+    ) == (
+        True,
+        True,
+    )
+    assert _path_relevance_status(
+        "runs/Pt5_D20261209_searches/run_001/cluster.db", target
+    ) == (True, True)
+    assert _path_relevance_status(
+        "runs/Pt5_C20261209_searches/run_001/cluster.db", target
+    ) == (False, True)

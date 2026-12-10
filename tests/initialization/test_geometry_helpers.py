@@ -1,18 +1,26 @@
 """Tests for geometry helper functions in scgo.initialization.geometry_helpers."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.cluster import Octahedron
+from ase.constraints import FixAtoms
 
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import (
     _check_composition_feasibility,
     _compute_composition_delta,
+    _compute_facet_properties,
     _generate_batch_positions_on_convex_hull,
+    _sort_atoms_by_element,
     analyze_disconnection,
     compute_bond_distance_params,
-    get_convex_hull_vertex_indices,
     get_largest_facets,
     place_multi_atom_seed_on_facet,
+    reorder_cluster_to_composition,
+    resolve_cluster_extent,
 )
 from tests.helpers import create_paired_rngs
 
@@ -161,13 +169,11 @@ class TestAnalyzeDisconnection:
 
     def test_suggested_factor_includes_buffer(self):
         """Test that suggested factor includes 5% buffer."""
-        # Use a test connectivity factor to verify buffer calculation
         TEST_FACTOR = 1.5
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [5.0, 0, 0]])
         factor, msg = analyze_disconnection(atoms, connectivity_factor=TEST_FACTOR)
-        if "disconnected" in msg:
-            # Suggested factor should be at least the required factor
-            assert factor >= TEST_FACTOR
+        assert "disconnected" in msg
+        assert factor > TEST_FACTOR
 
 
 class TestGetLargestFacets:
@@ -331,21 +337,52 @@ class TestPlaceMultiAtomSeedOnFacet:
         assert distance > 50.0
 
     def test_empty_seed_handling(self, rng):
-        """Test handling of empty seed."""
+        """Test handling of empty seed returns an empty copy."""
         seed = Atoms()
         target_centroid = np.array([0, 0, 0])
         target_normal = np.array([1, 0, 0])
 
-        # Should handle gracefully (though this case is unusual)
-        try:
-            placed = place_multi_atom_seed_on_facet(
-                seed, target_centroid, target_normal, bond_distance=2.5
-            )
-            # If it doesn't raise, should return empty Atoms
-            assert len(placed) == 0
-        except (ValueError, IndexError):
-            # Or may raise an error, which is acceptable
-            pass
+        placed = place_multi_atom_seed_on_facet(
+            seed, target_centroid, target_normal, bond_distance=2.5
+        )
+        assert len(placed) == 0
+
+    def test_antiparallel_180_degree_rotation(self):
+        """When seed normal equals target normal (180° to -target), seed must rotate 180°."""
+        # Asymmetric pyramid whose largest facet is its base at z=0 with normal [0, 0, -1]
+        seed = Atoms(
+            "Pt4",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [1.5, 2.6, 0.0],
+                [1.5, 0.87, 1.0],
+            ],
+        )
+        _, seed_normal, _ = get_largest_facets(seed, n_facets=1)[0]
+        # Target normal equals seed_normal, so -target_normal is 180° opposite to seed_normal
+        target_centroid = np.array([10.0, 0.0, 0.0])
+        target_normal = seed_normal.copy()
+        bond_distance = 2.5
+
+        placed = place_multi_atom_seed_on_facet(
+            seed, target_centroid, target_normal, bond_distance=bond_distance
+        )
+        new_centroid, new_normal, _ = get_largest_facets(placed, n_facets=1)[0]
+
+        # Largest facet normal must now point opposite to target_normal (dot == -1)
+        assert float(np.dot(new_normal, target_normal)) == pytest.approx(-1.0, abs=1e-6)
+        # Rotated facet centroid must sit at target_centroid + target_normal * bond_distance
+        expected_centroid = target_centroid + target_normal * bond_distance
+        assert np.allclose(new_centroid, expected_centroid, atol=1e-6)
+
+        # Unnormalized target_normal must produce the exact same placement
+        placed_unnorm = place_multi_atom_seed_on_facet(
+            seed, target_centroid, target_normal * 4.0, bond_distance=bond_distance
+        )
+        assert np.allclose(
+            placed.get_positions(), placed_unnorm.get_positions(), atol=1e-6
+        )
 
     def test_rotation_and_translation(self, rng):
         """Test that seed is properly rotated and translated."""
@@ -559,22 +596,23 @@ class TestGenerateBatchPositionsOnConvexHull:
             assert candidate.shape == (3,)
 
 
-class TestGetConvexHullVertexIndices:
-    """Tests for get_convex_hull_vertex_indices."""
+class TestResolveClusterExtentVertices:
+    """Tests for resolve_cluster_extent(...).vertices."""
 
-    def test_single_atom_returns_empty(self):
-        """Clusters with fewer than two atoms return an empty array."""
+    def test_single_atom_is_insufficient(self):
+        """Single atom has kind 'insufficient' and vertex [0]."""
         atoms = Atoms("Pt", positions=[[0, 0, 0]])
-        idx = get_convex_hull_vertex_indices(atoms)
-        assert isinstance(idx, np.ndarray)
-        assert idx.dtype == np.intp
-        assert len(idx) == 0
+        extent = resolve_cluster_extent(atoms.get_positions())
+        assert extent.kind == "insufficient"
+        assert extent.vertices.dtype == np.intp
+        assert list(extent.vertices) == [0]
 
     def test_dimer_returns_both_endpoints(self):
         """Linear dimers expose both atom indices as extent vertices."""
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2, 0, 0]])
-        idx = get_convex_hull_vertex_indices(atoms)
-        assert set(idx) == {0, 1}
+        extent = resolve_cluster_extent(atoms.get_positions())
+        assert extent.kind == "linear"
+        assert set(extent.vertices) == {0, 1}
 
     def test_tetrahedron_returns_four_vertices(self):
         """Tetrahedron has 4 hull vertices (all atoms)."""
@@ -582,11 +620,11 @@ class TestGetConvexHullVertexIndices:
             "Pt4",
             positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
         )
-        idx = get_convex_hull_vertex_indices(atoms)
-        assert isinstance(idx, np.ndarray)
-        assert idx.dtype == np.intp
-        assert len(idx) == 4
-        assert set(idx) == {0, 1, 2, 3}
+        extent = resolve_cluster_extent(atoms.get_positions())
+        assert extent.kind == "3d"
+        assert extent.vertices.dtype == np.intp
+        assert len(extent.vertices) == 4
+        assert set(extent.vertices) == {0, 1, 2, 3}
 
     def test_vertices_are_valid_atom_indices(self):
         """Vertex indices are in [0, len(atoms))."""
@@ -601,7 +639,7 @@ class TestGetConvexHullVertexIndices:
                 [0, 0, -2],
             ],
         )
-        idx = get_convex_hull_vertex_indices(atoms)
+        idx = resolve_cluster_extent(atoms.get_positions()).vertices
         assert len(idx) <= 6
         assert np.all((idx >= 0) & (idx < 6))
 
@@ -652,78 +690,136 @@ class TestGeneratePositionsAllFacets:
             assert np.allclose(p, q)
 
 
-# Guards the disjointed-cluster regression (wrap with PBC off, connectivity).
-class TestDisjointedClustersBug:
-    """Test suite to prevent regression of the disjointed clusters bug."""
+class TestZeroAreaFacetsAndGuards:
+    """Regression tests for zero-area hull simplices and n_candidates <= 0."""
 
-    def test_wrap_with_pbc_false(self):
-        """Test that wrap() works correctly with PBC=False after our fix."""
-        from tests.helpers import setup_test_atoms
-
-        # Create a cluster with atoms outside the cell
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [25, 0, 0]])
-        setup_test_atoms(atoms)
-
-        # Verify atoms are outside cell
-        assert atoms.positions[1, 0] > atoms.cell[0, 0]
-
-        # Apply our fix: temporarily enable PBC for wrapping
-        original_pbc = atoms.get_pbc()
-        atoms.set_pbc(True)
-        atoms.wrap()
-        atoms.set_pbc(original_pbc)
-
-        # Verify atoms are now inside cell
-        assert atoms.positions[1, 0] < atoms.cell[0, 0]
-        assert atoms.positions[1, 0] >= 0
-
-    def test_scaled_position_wrapping(self):
-        """Test that scaled position wrapping maintains structure integrity."""
-        from tests.helpers import setup_test_atoms
-
-        # Create a cluster with atoms outside the cell
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [25, 0, 0]])
-        setup_test_atoms(atoms)
-
-        # Apply manual wrapping
-        scaled_pos = atoms.get_scaled_positions(wrap=False)
-        atoms.set_scaled_positions(scaled_pos % 1.0)
-
-        # Verify atoms are now inside cell
-        assert atoms.positions[1, 0] < atoms.cell[0, 0]
-        assert atoms.positions[1, 0] >= 0
-
-
-# Consolidated basic position generation tests
-class TestGenerateBatchPositionsBasic:
-    """Consolidated basic tests for batch position generation."""
-
-    def test_edge_cases(self, rng):
-        """Test fallback for small/degenerate clusters."""
-        atoms_small = Atoms("Pt", positions=[[0, 0, 0]])
-        candidates = _generate_batch_positions_on_convex_hull(
-            atoms_small,
-            n_candidates=1,
-            bond_distance=2.0,
-            rng=rng,
-            use_all_facets=False,
-        )
-        pos = (
-            candidates[0]
-            if candidates
-            else atoms_small.get_center_of_mass() + rng.standard_normal(3) * 2.0
-        )
-        assert isinstance(pos, np.ndarray) and pos.shape == (3,)
-
-    def test_standard_cluster(self, rng):
-        """Test with standard 4-atom cluster."""
+    def test_compute_facet_properties_handles_zero_area_simplex(self):
+        """Collinear simplex produces finite unit normal and zero area, never NaN."""
         atoms = Atoms(
-            "Pt4", positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]]
+            "Pt5",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [1.0, 0.5, 2.0],
+            ],
         )
+        fake_hull = SimpleNamespace(
+            simplices=np.array([[0, 1, 2], [0, 2, 3], [0, 3, 4]]),
+            equations=np.array(
+                [
+                    [0.0, 0.0, -1.0, 0.0],
+                    [0.0, 0.0, -1.0, 0.0],
+                    [-0.8, 0.4, 0.4, 0.0],
+                ]
+            ),
+        )
+        props = _compute_facet_properties(fake_hull, atoms)
+        assert len(props) == 3
+        _centroid0, normal0, area0, _dists0 = props[0]
+        assert area0 == 0.0
+        assert np.all(np.isfinite(normal0))
+        assert np.linalg.norm(normal0) == pytest.approx(1.0)
+        assert props[1][2] > 0.0
+
+    def test_batch_positions_non_positive_n_candidates_returns_empty(self, rng):
+        atoms = Atoms(
+            "Pt4",
+            positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
+        )
+        assert (
+            _generate_batch_positions_on_convex_hull(
+                atoms, n_candidates=0, bond_distance=2.0, rng=rng, use_all_facets=False
+            )
+            == []
+        )
+        assert (
+            _generate_batch_positions_on_convex_hull(
+                atoms, n_candidates=-2, bond_distance=2.0, rng=rng, use_all_facets=False
+            )
+            == []
+        )
+
+    def test_batch_positions_with_zero_area_facets_does_not_crash(
+        self, monkeypatch, rng
+    ):
+        """rng.choice must not fail when fewer facets have non-zero area than requested."""
+        from scgo.initialization import geometry_helpers as gh
+
+        atoms = Atoms(
+            "Pt4",
+            positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
+        )
+        orig_compute = gh._compute_facet_properties
+
+        def _with_zero_areas(hull, a):
+            props = orig_compute(hull, a)
+            # Zero out all but one facet area
+            return [
+                (c, n, area if i == 0 else 0.0, d)
+                for i, (c, n, area, d) in enumerate(props)
+            ]
+
+        monkeypatch.setattr(gh, "_compute_facet_properties", _with_zero_areas)
         candidates = _generate_batch_positions_on_convex_hull(
-            atoms, n_candidates=5, bond_distance=2.0, rng=rng, use_all_facets=False
+            atoms, n_candidates=4, bond_distance=2.0, rng=rng, use_all_facets=False
         )
-        assert len(candidates) > 0
+        assert len(candidates) == 1
+        assert np.all(np.isfinite(candidates[0]))
+
+
+class TestReorderAndSortAtoms:
+    """Regression tests for reorder_cluster_to_composition and _sort_atoms_by_element."""
+
+    def test_reorder_length_mismatch_raises(self):
+        """Short composition list must raise instead of silently truncating atoms."""
+        cluster = Atoms("Pt3Au", positions=[[i * 2.5, 0.0, 0.0] for i in range(4)])
+        with pytest.raises(SCGOValidationError, match="expected 2"):
+            reorder_cluster_to_composition(cluster, ["Pt", "Au"])
+        with pytest.raises(SCGOValidationError, match="expected 5"):
+            reorder_cluster_to_composition(cluster, ["Pt", "Pt", "Pt", "Au", "Au"])
+
+    def test_reorder_octahedron_returns_plain_atoms_and_copies_cleanly(self):
+        """ASE Octahedron subclass must be converted to plain Atoms so .copy() works."""
+        oct_cluster = Octahedron("Pt", length=2, cutoff=0)  # 6 atoms
+        assert type(oct_cluster) is not Atoms
+        assert len(oct_cluster) == 6
+
+        same_order = reorder_cluster_to_composition(
+            oct_cluster, ["Pt"] * len(oct_cluster)
+        )
+        assert type(same_order) is Atoms
+        assert len(same_order.copy()) == 6
+
+        oct_alloy = Octahedron("Pt", length=2, cutoff=0)
+        oct_alloy.set_chemical_symbols(["Pt", "Au", "Pt", "Au", "Pt", "Au"])
+        reordered = reorder_cluster_to_composition(
+            oct_alloy, ["Au", "Au", "Au", "Pt", "Pt", "Pt"]
+        )
+        assert type(reordered) is Atoms
+        assert reordered.get_chemical_symbols() == ["Au", "Au", "Au", "Pt", "Pt", "Pt"]
+        assert len(reordered.copy()) == 6
+
+    def test_sort_atoms_by_element_preserves_tags_and_constraints(self):
+        """_sort_atoms_by_element preserves tags, remapped constraints, and info."""
+        atoms = Atoms(
+            "PtAuPt",
+            positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [5.0, 0.0, 0.0]],
+            cell=[15.0, 15.0, 15.0],
+            pbc=False,
+        )
+        atoms.set_tags([10, 20, 30])
+        atoms.set_constraint(FixAtoms(indices=[0]))
+        atoms.info["marker"] = "keep"
+
+        sorted_atoms = _sort_atoms_by_element(atoms)
+        assert type(sorted_atoms) is Atoms
+        assert sorted_atoms.get_chemical_symbols() == ["Au", "Pt", "Pt"]
+        assert list(sorted_atoms.get_tags()) == [20, 10, 30]
+        assert len(sorted_atoms.constraints) == 1
+        assert list(sorted_atoms.constraints[0].get_indices()) == [1]
+        assert sorted_atoms.info["marker"] == "keep"
 
 
 class TestCompositionDelta:
@@ -771,3 +867,12 @@ class TestCompositionDelta:
         )
         assert ok is False
         assert "more atoms" in msg
+
+    def test_reduce_rejects_missing_elements(self):
+        """Reduction cannot succeed when target needs elements absent from base."""
+        ok, msg = _check_composition_feasibility(
+            ["Pt", "Pt", "Pt"], ["Pt", "Au"], "reduce"
+        )
+        assert ok is False
+        assert "Au" in msg
+        assert "missing" in msg

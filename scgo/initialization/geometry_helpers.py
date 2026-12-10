@@ -40,7 +40,8 @@ from scgo.system_types.connectivity_factor import (
 from scgo.utils.geometry_math import (
     ROTATION_AXIS_TOLERANCE,
     normalize_or,
-    rotation_matrix_axis_angle,
+    rotate_positions_about_point,
+    rotation_matrix_a_to_b,
 )
 from scgo.utils.geometry_math import (
     pairwise_distances as _pairwise_distances,
@@ -185,6 +186,12 @@ def _get_positions_hash(positions: np.ndarray) -> str:
     return hashlib.sha256(positions.tobytes()).hexdigest()
 
 
+def _positions_cache_token(positions: np.ndarray) -> tuple[str, bytes]:
+    """Return ``(sha256_hex, raw_bytes)`` with a single ``tobytes()`` call."""
+    raw = positions.tobytes()
+    return hashlib.sha256(raw).hexdigest(), raw
+
+
 def _get_cached_hull(positions: np.ndarray) -> ConvexHull:
     """Get 3D convex hull from cache or compute it.
 
@@ -196,8 +203,7 @@ def _get_cached_hull(positions: np.ndarray) -> ConvexHull:
             f"Convex hull requires at least 4 points in 3D, got {len(positions)}"
         )
 
-    positions_hash = _get_positions_hash(positions)
-    positions_bytes = positions.tobytes()
+    positions_hash, positions_bytes = _positions_cache_token(positions)
 
     def compute_hull() -> ConvexHull:
         try:
@@ -300,7 +306,8 @@ def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
 def resolve_cluster_extent(positions: np.ndarray) -> ClusterExtent:
     """Cached PCA + optional 3D hull; avoids Qhull dumps on linear/planar sets."""
     positions = np.ascontiguousarray(positions, dtype=np.float64)
-    key = ("extent", _get_positions_hash(positions), positions.tobytes())
+    pos_hash, pos_bytes = _positions_cache_token(positions)
+    key = ("extent", pos_hash, pos_bytes)
     return get_global_cache().get_or_compute(
         _CONVEX_HULL_CACHE_NS, key, lambda: _compute_cluster_extent(positions)
     )
@@ -319,15 +326,6 @@ def try_convex_hull(positions: np.ndarray) -> ConvexHull | None:
         )
         return None
     return extent.hull
-
-
-def get_convex_hull_vertex_indices(atoms: Atoms) -> np.ndarray:
-    """Extreme-point indices: 3D hull, 2D hull, or linear endpoints."""
-    if len(atoms) < 2:
-        return np.array([], dtype=np.intp)
-    return np.asarray(
-        resolve_cluster_extent(atoms.get_positions()).vertices, dtype=np.intp
-    )
 
 
 def _adjust_bond_distance_for_facet_geometry(
@@ -452,35 +450,79 @@ def _compute_facet_properties(
     """
     positions = atoms.get_positions()
     center_of_mass = atoms.get_center_of_mass()
+    equations = getattr(hull, "equations", None)
     facet_properties = []
 
-    for simplex_indices in hull.simplices:
+    for simplex_idx, simplex_indices in enumerate(hull.simplices):
         facet_positions = positions[simplex_indices]
 
         v1 = facet_positions[1] - facet_positions[0]
         v2 = facet_positions[2] - facet_positions[0]
-        area = 0.5 * np.linalg.norm(np.cross(v1, v2))
-
         centroid = np.mean(facet_positions, axis=0)
 
         centroid_to_vertices = [
-            np.linalg.norm(vertex_pos - centroid) for vertex_pos in facet_positions
+            float(np.linalg.norm(vertex_pos - centroid))
+            for vertex_pos in facet_positions
         ]
         min_centroid_dist = min(centroid_to_vertices)
         max_centroid_dist = max(centroid_to_vertices)
 
-        normal = np.cross(v1, v2)
-        normal /= np.linalg.norm(normal)
+        cross = np.cross(v1, v2)
+        cross_norm = float(np.linalg.norm(cross))
+        if cross_norm <= 1e-12:
+            area = 0.0
+            if equations is not None and simplex_idx < len(equations):
+                normal = normalize_or(equations[simplex_idx, :3])
+            else:
+                normal = normalize_or(centroid - center_of_mass)
+        else:
+            area = 0.5 * cross_norm
+            normal = cross / cross_norm
 
         # Ensure normal points outwards from the center of mass
         if np.dot(normal, centroid - center_of_mass) < 0:
-            normal *= -1
+            normal = -normal
 
         facet_properties.append(
             (centroid, normal, area, (min_centroid_dist, max_centroid_dist))
         )
 
     return facet_properties
+
+
+def _compute_facet_placement_base(
+    centroid: np.ndarray,
+    min_centroid_dist: float,
+    max_connectivity_dist: float | None,
+    positions: np.ndarray,
+    hull: ConvexHull | None,
+    original_facet_idx: int | None,
+) -> np.ndarray:
+    """Return placement anchor on a facet (centroid, or interpolated toward nearest vertex)."""
+    facet_size_ratio = (
+        min_centroid_dist / max_connectivity_dist
+        if max_connectivity_dist is not None and max_connectivity_dist > 0
+        else 0.0
+    )
+    if (
+        facet_size_ratio > 0.6
+        and hull is not None
+        and original_facet_idx is not None
+        and original_facet_idx < len(hull.simplices)
+    ):
+        facet_vertex_positions = positions[hull.simplices[original_facet_idx]]
+        vertex_dists = np.linalg.norm(facet_vertex_positions - centroid, axis=1)
+        nearest_vertex = facet_vertex_positions[int(np.argmin(vertex_dists))]
+
+        if facet_size_ratio <= 1.0:
+            interpolation_factor = (facet_size_ratio - 0.6) / 0.4 * 0.5
+        else:
+            interpolation_factor = min(1.0, 0.5 + (facet_size_ratio - 1.0) / 0.5 * 0.5)
+        return (
+            centroid * (1.0 - interpolation_factor)
+            + nearest_vertex * interpolation_factor
+        )
+    return centroid
 
 
 def _filter_safe_facets_for_placement(
@@ -494,6 +536,9 @@ def _filter_safe_facets_for_placement(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     bond_thresholds: np.ndarray | None = None,
+    *,
+    hull: ConvexHull | None = None,
+    facet_order: Sequence[int] | None = None,
 ) -> list[int]:
     """Filter facets that can safely accommodate atom placement.
 
@@ -522,6 +567,9 @@ def _filter_safe_facets_for_placement(
         bond_thresholds: Per-existing-atom bond cutoff for the atom being placed.
             When set, a facet is connected only if some neighbor is inside its
             own pair threshold.
+        hull: Optional convex hull for large-facet vertex interpolation.
+        facet_order: Optional mapping from ``facet_properties`` index to
+            ``hull.simplices`` index.
 
     Returns:
         List of facet indices that are safe for placement.
@@ -547,8 +595,22 @@ def _filter_safe_facets_for_placement(
             max_connectivity_dist,
         )
 
+        original_facet_idx = (
+            facet_order[idx]
+            if facet_order is not None and idx < len(facet_order)
+            else None
+        )
+        placement_base = _compute_facet_placement_base(
+            centroid,
+            min_centroid_dist,
+            max_connectivity_dist,
+            positions,
+            hull,
+            original_facet_idx,
+        )
+
         # Calculate expected placement position (without perturbation for analysis)
-        expected_pos = centroid + normal * adjusted_bond_distance
+        expected_pos = placement_base + normal * adjusted_bond_distance
 
         # Single vectorized pass over existing atoms for both the clash and
         # connectivity checks (replaces the previous two Python atom loops).
@@ -584,7 +646,7 @@ def _generate_batch_positions_on_convex_hull(
     Linear/planar clusters with ≥4 atoms place along ±PCA normal from the COM
     and extent vertices.
     """
-    if len(atoms) < 4:
+    if len(atoms) < 4 or (not use_all_facets and n_candidates <= 0):
         return []
 
     cf = normalize_connectivity_factor(connectivity_factor)
@@ -686,6 +748,8 @@ def _generate_batch_positions_on_convex_hull(
             positions,
             connectivity_factor=cf,
             bond_thresholds=bond_thresholds,
+            hull=hull,
+            facet_order=facet_order,
         )
         n_safe_facets = len(safe_sorted_indices)
     else:
@@ -698,17 +762,18 @@ def _generate_batch_positions_on_convex_hull(
         n_to_select = len(selected_indices)
     else:
         n_to_select = min(n_candidates, n_safe_facets)
-        if n_to_select == 0:
+        if n_to_select <= 0:
             return []
         if smart_facet_filtering and len(safe_sorted_indices) > 0:
             # Select from safe facets based on area
             sorted_safe_areas = sorted_areas[safe_sorted_indices]
             safe_total_area = float(sorted_safe_areas.sum())
-            if safe_total_area > 0:
-                probabilities = np.array(sorted_safe_areas) / safe_total_area
+            if safe_total_area > 0.0:
+                probabilities = sorted_safe_areas / safe_total_area
+                n_draw = min(n_to_select, int(np.count_nonzero(probabilities)))
                 selected_safe = rng.choice(
                     len(safe_sorted_indices),
-                    size=n_to_select,
+                    size=n_draw,
                     replace=False,
                     p=probabilities,
                 )
@@ -716,10 +781,15 @@ def _generate_batch_positions_on_convex_hull(
             else:
                 selected_indices = safe_sorted_indices[:n_to_select]
         else:
-            probabilities = sorted_areas / float(sorted_areas.sum())
-            selected_indices = rng.choice(
-                len(sorted_areas), size=n_to_select, replace=False, p=probabilities
-            )
+            remaining_total_area = float(sorted_areas.sum())
+            if remaining_total_area > 0.0:
+                probabilities = sorted_areas / remaining_total_area
+                n_draw = min(n_to_select, int(np.count_nonzero(probabilities)))
+                selected_indices = rng.choice(
+                    len(sorted_areas), size=n_draw, replace=False, p=probabilities
+                ).tolist()
+            else:
+                selected_indices = list(range(n_to_select))
 
     # Generate candidate positions for selected facets
     candidates = []
@@ -734,50 +804,15 @@ def _generate_batch_positions_on_convex_hull(
                 min_centroid_dist,
                 max_centroid_dist,
             ),
-        ) = sorted_facet_properties[
-            idx
-        ]  # For large facets, place closer to vertices instead of centroid
-        # This ensures atoms are within connectivity distance of existing atoms
-        facet_size_ratio = (
-            min_centroid_dist / max_connectivity_dist
-            if max_connectivity_dist is not None and max_connectivity_dist > 0
-            else 0.0
+        ) = sorted_facet_properties[idx]
+        placement_base = _compute_facet_placement_base(
+            chosen_centroid,
+            min_centroid_dist,
+            max_connectivity_dist,
+            positions,
+            hull,
+            facet_order[idx],
         )
-        if facet_size_ratio > 0.6:
-            # Large facet: interpolate between centroid and nearest vertex
-            original_facet_idx = facet_order[idx]
-            if original_facet_idx < len(hull.simplices):
-                facet_vertex_indices = hull.simplices[original_facet_idx]
-                facet_vertex_positions = positions[facet_vertex_indices]
-
-                # Find nearest vertex to centroid
-                vertex_dists = [
-                    np.linalg.norm(vpos - chosen_centroid)
-                    for vpos in facet_vertex_positions
-                ]
-                nearest_vertex_idx = np.argmin(vertex_dists)
-                nearest_vertex = facet_vertex_positions[nearest_vertex_idx]
-
-                # Interpolate: for ratio > 0.6, move from centroid toward nearest vertex
-                # At ratio=0.6: use centroid (0% interpolation)
-                # At ratio=1.0: use 50% toward vertex
-                # At ratio=1.5: use 100% at vertex
-                if facet_size_ratio <= 1.0:
-                    # 0 to 0.5 interpolation
-                    interpolation_factor = (facet_size_ratio - 0.6) / 0.4 * 0.5
-                else:
-                    # 0.5 to 1.0 interpolation
-                    interpolation_factor = 0.5 + (facet_size_ratio - 1.0) / 0.5 * 0.5
-
-                placement_base = (
-                    chosen_centroid * (1 - interpolation_factor)
-                    + nearest_vertex * interpolation_factor
-                )
-            else:
-                placement_base = chosen_centroid
-        else:
-            # Small/medium facets: use centroid
-            placement_base = chosen_centroid
 
         # Adjust bond_distance based on facet geometry if constraints are provided
         adjusted_bond_distance = _adjust_bond_distance_for_facet_geometry(
@@ -792,7 +827,6 @@ def _generate_batch_positions_on_convex_hull(
         effective_perturbation_scale = perturbation_scale
         if (
             max_connectivity_dist is not None
-            and min_centroid_dist is not None
             and min_centroid_dist > max_connectivity_dist * 0.8
         ):
             # Reduce perturbation when close to connectivity limit
@@ -863,10 +897,11 @@ def get_largest_facets(
     # Facets share the hull cache namespace (keyed by positions + masses).
     positions = np.ascontiguousarray(atoms.get_positions(), dtype=np.float64)
     masses = np.ascontiguousarray(atoms.get_masses(), dtype=np.float64)
+    pos_hash, pos_bytes = _positions_cache_token(positions)
     facet_key = (
         "facets",
-        _get_positions_hash(positions),
-        positions.tobytes(),
+        pos_hash,
+        pos_bytes,
         masses.tobytes(),
     )
     facet_properties = get_global_cache().get_or_compute(
@@ -907,47 +942,28 @@ def place_multi_atom_seed_on_facet(
         A copy of the seed with rotated and translated positions
 
     """
-    # Largest seed facet (never empty; synthesizes a COM facet if needed).
-    seed_facets = get_largest_facets(seed_atoms, n_facets=1)
-    _, seed_facet_normal, _ = seed_facets[0]
-    seed_normal = seed_facet_normal
-
-    # Create a copy to work with
     placed_seed = seed_atoms.copy()
+    if len(placed_seed) == 0:
+        return placed_seed
 
-    # Step 1: Rotate the seed so its facet normal aligns with the target normal
-    # We want the seed normal to point towards the target (opposite direction)
-    target_direction = -target_facet_normal
+    # Largest seed facet (never empty; synthesizes a COM facet if needed).
+    seed_facet_centroid, seed_facet_normal, _ = get_largest_facets(
+        seed_atoms, n_facets=1
+    )[0]
 
-    # Calculate rotation axis and angle
-    rotation_axis = np.cross(seed_normal, target_direction)
-    rotation_axis_norm = np.linalg.norm(rotation_axis)
+    # Step 1: Rotate the seed so its facet normal faces the target facet
+    target_normal = normalize_or(target_facet_normal)
+    R = rotation_matrix_a_to_b(seed_facet_normal, -target_normal)
 
-    if rotation_axis_norm > 1e-6:  # Not parallel
-        rotation_axis /= rotation_axis_norm
-        cos_angle = np.dot(seed_normal, target_direction)
-        cos_angle = np.clip(cos_angle, -1.0, 1.0)  # Handle numerical errors
-        rotation_angle = np.arccos(cos_angle)
+    center = placed_seed.get_center_of_mass()
+    placed_seed.set_positions(
+        rotate_positions_about_point(placed_seed.get_positions(), center, R)
+    )
 
-        # Apply rotation using Rodrigues' formula
-        R = rotation_matrix_axis_angle(rotation_axis, rotation_angle)
-
-        # Apply rotation around the center of mass
-        center = placed_seed.get_center_of_mass()
-        positions = placed_seed.get_positions()
-        rotated_positions = center + (positions - center) @ R.T
-        placed_seed.set_positions(rotated_positions)
-
-    # Step 2: Translate the seed so its facet contacts the target facet
-    new_facet_centroid, _, _ = get_largest_facets(placed_seed, n_facets=1)[0]
-
-    # Calculate translation vector
-    # The facet centroids may be inside the clusters, so we need separation
-    target_position = target_facet_centroid + target_facet_normal * bond_distance
-    translation = target_position - new_facet_centroid
-
-    # Apply translation
-    placed_seed.translate(translation)
+    # Step 2: Compute rotated facet centroid analytically and translate to contact
+    new_facet_centroid = rotate_positions_about_point(seed_facet_centroid, center, R)
+    target_position = target_facet_centroid + target_normal * bond_distance
+    placed_seed.translate(target_position - new_facet_centroid)
 
     return placed_seed
 
@@ -1051,9 +1067,9 @@ def _bonded_pairs(
     Optional ``dist`` / ``radii`` reuse a caller-built matrix.
     """
     n_atoms = len(atoms)
-    if radii is None:
-        radii = covalent_radii_array(atoms.get_chemical_symbols())
     symbols = atoms.get_chemical_symbols()
+    if radii is None:
+        radii = covalent_radii_array(symbols)
     cf = normalize_connectivity_factor(connectivity_factor)
     cf_max = max_connectivity_scale(cf)
 
@@ -1158,12 +1174,12 @@ def analyze_disconnection(
     if len(atoms) <= 1:
         return max_connectivity_scale(cf), "Single atom or empty cluster"
 
-    components = _find_connected_components(atoms, cf, use_mic)
+    dist = _distance_matrix(atoms, use_mic=use_mic)
+    components = _find_connected_components(atoms, cf, use_mic, dist=dist)
 
     if len(components) <= 1:
         return max_connectivity_scale(cf), "Cluster is connected"
 
-    positions = atoms.get_positions()
     symbols = atoms.get_chemical_symbols()
 
     min_inter_component_distance = float("inf")
@@ -1174,9 +1190,7 @@ def analyze_disconnection(
         for j in range(i + 1, len(component_list)):
             comp1 = np.asarray(component_list[i], dtype=int)
             comp2 = np.asarray(component_list[j], dtype=int)
-            inter = pairwise_distances(
-                positions[comp1], positions[comp2], atoms, use_mic=use_mic
-            )
+            inter = dist[np.ix_(comp1, comp2)]
             flat_idx = int(np.argmin(inter))
             local_i, local_j = np.unravel_index(flat_idx, inter.shape)
             distance = float(inter[local_i, local_j])
@@ -1380,7 +1394,7 @@ def get_structure_diagnostics(
         )
 
     symbols = atoms.get_chemical_symbols()
-    radii_arr = covalent_radii_array(atoms.get_chemical_symbols())
+    radii_arr = covalent_radii_array(symbols)
     dist = _distance_matrix(atoms, use_mic=use_mic)
 
     clash_thresh = clash_threshold_matrix(radii_arr, min_distance_factor)
@@ -1575,8 +1589,13 @@ def reorder_cluster_to_composition(cluster: Atoms, composition: Sequence[str]) -
     """
     desired = list(composition)
     current = cluster.get_chemical_symbols()
+    if len(current) != len(desired):
+        raise SCGOValidationError(
+            f"Generated cluster has {len(current)} atoms, expected {len(desired)} "
+            "for requested composition."
+        )
     if current == desired:
-        return cluster
+        return cluster if type(cluster) is Atoms else Atoms(cluster)
 
     by_symbol: dict[str, list[int]] = {}
     for idx, sym in enumerate(current):
@@ -1590,7 +1609,7 @@ def reorder_cluster_to_composition(cluster: Atoms, composition: Sequence[str]) -
                 "Generated cluster symbols do not match requested composition."
             )
         selection.append(matching.pop(0))
-    return cluster[selection].copy()
+    return Atoms(cluster[selection])
 
 
 def validate_cluster(
@@ -1643,8 +1662,9 @@ def validate_cluster(
         check_connectivity = _should_check_connectivity(atoms)
 
     # Use default min_distance_factor if not provided and checks are requested
-    if min_distance_factor is None and (check_clashes or check_connectivity):
-        min_distance_factor = BLMIN_RATIO_DEFAULT
+    effective_min_distance = (
+        BLMIN_RATIO_DEFAULT if min_distance_factor is None else min_distance_factor
+    )
 
     # Verify exact composition if provided
     if composition is not None and not _verify_exact_composition(atoms, composition):
@@ -1670,7 +1690,7 @@ def validate_cluster(
     if check_clashes or check_connectivity:
         is_valid, error_message = validate_cluster_structure(
             atoms,
-            min_distance_factor,
+            effective_min_distance,
             connectivity_factor,
             check_clashes=check_clashes,
             check_connectivity=check_connectivity,
@@ -1707,10 +1727,11 @@ def _sort_atoms_by_element(atoms: Atoms) -> Atoms:
     # Early exit: check if already sorted
     is_sorted = all(symbols[i] <= symbols[i + 1] for i in range(len(symbols) - 1))
     if is_sorted:
-        # Already sorted, return copy to maintain API contract
-        return atoms.copy()
-
-    positions = atoms.get_positions()
+        # Already sorted, return plain Atoms copy to maintain API contract
+        copied = Atoms(atoms)
+        if atoms.calc is not None:
+            copied.calc = atoms.calc
+        return copied
 
     # Create tuples of (element_symbol, original_index) for stable sorting
     indexed_symbols = [(symbol, i) for i, symbol in enumerate(symbols)]
@@ -1718,25 +1739,11 @@ def _sort_atoms_by_element(atoms: Atoms) -> Atoms:
     # Sort by element symbol (alphabetically), then by original index for stability
     indexed_symbols.sort(key=lambda x: (x[0], x[1]))
 
-    # Extract sorted indices
+    # Extract sorted indices and preserve tags, constraints, cell, pbc, and info
     sorted_indices = [idx for _, idx in indexed_symbols]
-
-    # Create new Atoms object with sorted order
-    sorted_symbols = [symbols[i] for i in sorted_indices]
-    sorted_positions = positions[sorted_indices]
-
-    sorted_atoms = Atoms(
-        symbols=sorted_symbols,
-        positions=sorted_positions,
-        cell=atoms.get_cell(),
-        pbc=atoms.get_pbc(),
-    )
-
-    # Copy calculator and info if present
+    sorted_atoms = Atoms(atoms[sorted_indices])
     if atoms.calc is not None:
         sorted_atoms.calc = atoms.calc
-    if hasattr(atoms, "info") and atoms.info:
-        sorted_atoms.info = atoms.info.copy()
 
     return sorted_atoms
 
@@ -1949,7 +1956,9 @@ def _check_composition_feasibility(
     base_counts = get_composition_counts(base_composition)
     target_counts = get_composition_counts(target_composition)
 
-    _, atoms_to_remove = _compute_composition_delta(base_counts, target_counts)
+    atoms_to_add, atoms_to_remove = _compute_composition_delta(
+        base_counts, target_counts
+    )
 
     if operation == "grow" and atoms_to_remove:
         removal_details = ", ".join(
@@ -1973,6 +1982,17 @@ def _check_composition_feasibility(
         return False, (
             f"Cannot reduce from {base_total} atoms to {target_total} atoms. "
             f"Target has more atoms than base. Use growth operation instead."
+        )
+
+    if operation == "reduce" and atoms_to_add:
+        missing_counts = Counter(atoms_to_add)
+        missing_details = ", ".join(
+            f"{elem} (missing {count})"
+            for elem, count in sorted(missing_counts.items())
+        )
+        return False, (
+            f"Cannot reduce from {base_composition} to {target_composition}: "
+            f"target requires atoms absent from base ({missing_details})"
         )
 
     return True, ""

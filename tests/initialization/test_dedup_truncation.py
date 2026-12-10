@@ -125,3 +125,23 @@ class TestDeduplicateSeedCandidates:
         assert [energy for energy, _ in deduped[:2]] == pytest.approx(
             sorted(-score for score in PT2_RAW_SCORES)[:2]
         )
+
+    def test_dedup_preserves_multi_element_homotops(self):
+        """Distinct homotops sharing identical coordinates are not collapsed."""
+        coords = [
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [0.0, 2.7, 0.0],
+            [0.0, 0.0, 2.9],
+        ]
+        # Same geometry, different Pt/Au assignments -> different Pt-Pt / Au-Au distances
+        homotop_a = Atoms(["Pt", "Pt", "Au", "Au"], positions=coords)
+        homotop_b = Atoms(["Pt", "Au", "Pt", "Au"], positions=coords)
+        assert candidate_discovery.get_structure_signature(
+            homotop_a
+        ) != candidate_discovery.get_structure_signature(homotop_b)
+
+        deduped = deduplicate_seed_candidates(
+            [(1.0, homotop_a), (1.0, homotop_b)], energy_bin=0.0
+        )
+        assert len(deduped) == 2

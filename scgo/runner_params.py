@@ -16,6 +16,7 @@ from typing import Any
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
+from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.runner_composition import (
     CompositionInput,
@@ -228,13 +229,23 @@ def _resolve_surface_config(
     params: dict[str, Any] | None,
 ) -> SurfaceSystemConfig | None:
     """Prefer the run argument; else a top-level ``params['surface_config']``."""
-    if surface_config is not None:
-        return surface_config
+    if surface_config is not None and not isinstance(
+        surface_config, SurfaceSystemConfig
+    ):
+        raise SCGOValidationError(
+            "surface_config must be a SurfaceSystemConfig instance or None, "
+            f"got {type(surface_config).__name__}."
+        )
     if params is not None:
         top_sc = params.get("surface_config")
-        if isinstance(top_sc, SurfaceSystemConfig):
+        if top_sc is not None and not isinstance(top_sc, SurfaceSystemConfig):
+            raise SCGOValidationError(
+                "params['surface_config'] must be a SurfaceSystemConfig instance or None, "
+                f"got {type(top_sc).__name__}."
+            )
+        if surface_config is None:
             return top_sc
-    return None
+    return surface_config
 
 
 def _connectivity_for_adsorbate_inputs(
@@ -907,6 +918,7 @@ def _prepare_run_ts_search_context(
     surface_config: SurfaceSystemConfig | None,
     system_type: SystemType | None,
     adsorbates: AdsorbatesInput | None,
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
 ) -> RunTSContext:
     context_name = "run_ts_search"
     prepared = _prepare_ts_preamble(
@@ -916,11 +928,14 @@ def _prepare_run_ts_search_context(
         ts_params=ts_params,
         seed=seed,
     )
+    context_params = dict(prepared.ts_mat)
+    if cluster_adsorbate_config is not None:
+        context_params["cluster_adsorbate_config"] = cluster_adsorbate_config
     _, _, ads_def, _, comp, _ = _prepare_run_context(
         composition,
         system_type=prepared.system_type,
         surface_config=prepared.resolved_surface,
-        params=None,
+        params=context_params,
         adsorbates=adsorbates,
         context=context_name,
     )

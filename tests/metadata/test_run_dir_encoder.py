@@ -71,3 +71,61 @@ def test_save_run_dir_record_with_numpy_int_params(tmp_path):
     loaded = load_run_dir_record(run_dir)
     assert loaded is not None
     assert loaded.params["n_atoms"] == 3
+
+
+def test_get_run_id_from_dir_handles_trailing_slash():
+    from scgo.metadata.run_dir import get_run_id_from_dir
+
+    assert (
+        get_run_id_from_dir("/tmp/out/run_20250124_143022_123456/")
+        == "run_20250124_143022_123456"
+    )
+    assert get_run_id_from_dir("/tmp/out/not_a_run/") is None
+
+
+def test_resolve_run_id_from_db_path_ignores_filename_and_prefers_canonical(tmp_path):
+    from scgo.metadata.run_dir import resolve_run_id_from_db_path
+
+    # Filename starting with run_ must never be mistaken for a run directory.
+    db_file = tmp_path / "orphan" / "run_20250124_143022_123456.db"
+    assert resolve_run_id_from_db_path(db_file, base_dir=tmp_path) is None
+
+    # Innermost canonical run ID wins over an outer generic run_* directory.
+    nested = (
+        tmp_path / "run_wrapper" / "Pt3" / "run_20250124_143022_123456" / "ga_go.db"
+    )
+    assert (
+        resolve_run_id_from_db_path(nested, base_dir=tmp_path)
+        == "run_20250124_143022_123456"
+    )
+
+    # Canonical outer run ID beats an inner generic run_* subdir.
+    inner_generic = tmp_path / "run_20250124_143022_123456" / "run_custom" / "ga_go.db"
+    assert (
+        resolve_run_id_from_db_path(inner_generic, base_dir=tmp_path)
+        == "run_20250124_143022_123456"
+    )
+
+    # Innermost canonical wins when multiple canonical run IDs are nested.
+    double_canonical = (
+        tmp_path
+        / "run_20240101_000000_000001"
+        / "run_20250124_143022_123456"
+        / "ga_go.db"
+    )
+    assert (
+        resolve_run_id_from_db_path(double_canonical, base_dir=tmp_path)
+        == "run_20250124_143022_123456"
+    )
+
+
+def test_generate_run_id_strictly_monotonic_within_same_microsecond(monkeypatch):
+    import scgo.metadata.run_dir as run_dir_mod
+
+    frozen_ns = 1_750_000_000_123_456_000
+    monkeypatch.setattr(run_dir_mod.time, "time_ns", lambda: frozen_ns)
+    monkeypatch.setattr(run_dir_mod, "_last_run_id_us", 0)
+
+    ids = [run_dir_mod.generate_run_id() for _ in range(5)]
+    assert len(set(ids)) == 5
+    assert ids == sorted(ids)

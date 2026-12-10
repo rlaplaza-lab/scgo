@@ -19,7 +19,7 @@ from scgo.database import (
     close_data_connection,
     setup_database,
 )
-from scgo.database.cache import UnifiedCache, reset_global_cache
+from scgo.database.cache import UnifiedCache
 from scgo.exceptions import SCGOValidationError
 
 
@@ -36,7 +36,6 @@ def test_unified_cache_max_size_validation():
 
 
 def test_unified_cache_eviction_and_len():
-    reset_global_cache()  # Clean slate
     c = UnifiedCache(max_size=2)
     namespace = "test_ns"
 
@@ -50,7 +49,6 @@ def test_unified_cache_eviction_and_len():
 
 
 def test_unified_cache_get_or_compute_concurrent():
-    reset_global_cache()  # Clean slate
     calls = 0
     lock = threading.Lock()
     start_event = threading.Event()
@@ -79,8 +77,25 @@ def test_unified_cache_get_or_compute_concurrent():
     assert calls == 1, f"Compute function called {calls} times (expected 1)"
 
 
+def test_unified_cache_get_or_compute_cleans_inflight_on_error():
+    cache = UnifiedCache(max_size=10)
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("boom")
+        return "recovered"
+
+    with pytest.raises(RuntimeError, match="boom"):
+        cache.get_or_compute("ns", "k", flaky)
+
+    assert ("ns", "k") not in cache._inflight
+    assert cache.get_or_compute("ns", "k", flaky) == "recovered"
+    assert calls["n"] == 2
+
+
 def test_unified_cache_namespace_isolation():
-    reset_global_cache()  # Clean slate
     c = UnifiedCache(max_size=20)
 
     # Set values in different namespaces
@@ -92,33 +107,19 @@ def test_unified_cache_namespace_isolation():
     assert c.get("ns2", "key") == "value2"
 
 
-def test_unified_cache_concurrent_get_or_compute():
-    reset_global_cache()  # Clean slate
-    c = UnifiedCache(max_size=10)
+def test_unified_cache_clear_prefix():
+    c = UnifiedCache(max_size=20)
+    c.set("db_manager", "/dir_a:k1", 1)
+    c.set("db_manager", "/dir_a:k2", 2)
+    c.set("db_manager", "/dir_b:k1", 3)
+    c.set("other_ns", "/dir_a:k1", 4)
 
-    calls = 0
-    lock = threading.Lock()
-    start_event = threading.Event()
+    c.clear_prefix("db_manager", "/dir_a:")
 
-    def compute():
-        nonlocal calls
-        # Wait for an explicit signal to simulate expensive computation (deterministic)
-        start_event.wait(timeout=1)
-        with lock:
-            calls += 1
-        return "V"
-
-    def worker():
-        return c.get_or_compute("test_ns", "x", compute)
-
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        futures = [ex.submit(worker) for _ in range(6)]
-        # Allow compute to proceed now that workers are ready
-        start_event.set()
-        results = [f.result() for f in as_completed(futures)]
-
-    assert all(r == "V" for r in results)
-    assert calls == 1
+    assert c.get("db_manager", "/dir_a:k1") is None
+    assert c.get("db_manager", "/dir_a:k2") is None
+    assert c.get("db_manager", "/dir_b:k1") == 3
+    assert c.get("other_ns", "/dir_a:k1") == 4
 
 
 def _make_run_with_minima(base_dir: Path, n_rows: int) -> None:
@@ -232,8 +233,8 @@ class TestDatabaseManagerCaching:
         assert len(result4) == len(result1)
         manager.close()
 
-    def test_cache_ttl_expiration(self, tmp_path, rng):
-        """Test that cache expires after TTL."""
+    def test_cache_ttl_expiration(self, tmp_path, rng, monkeypatch):
+        """Test that cache expires deterministically after TTL via mocked clock."""
         run_dir = tmp_path / "run_001"
         run_dir.mkdir(parents=True)
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
@@ -248,6 +249,9 @@ class TestDatabaseManagerCaching:
 
         close_data_connection(da)
         del da
+
+        now = [1000.0]
+        monkeypatch.setattr("scgo.database.manager.time.time", lambda: now[0])
 
         manager = SCGODatabaseManager(
             base_dir=tmp_path,
@@ -266,16 +270,17 @@ class TestDatabaseManagerCaching:
         )
         assert result1 is result2
 
-        # Simulate TTL expiry deterministically
-        manager.clear_cache()
+        # Advance clock past TTL without manually clearing the cache.
+        now[0] += 2.0
 
         result3 = manager.load_previous_results(
             composition=["Pt", "Pt"],
             current_run_id="run_test",
         )
         assert result1 is not result3
+        assert len(result3) == 3
 
-        manager.close()
+        manager.clear_cache()
 
     def test_concurrent_manager_access(self, tmp_path, rng):
         """Test thread-safe manager operations."""
@@ -383,7 +388,7 @@ class TestDatabaseManagerCaching:
 
         from scgo.metadata.atoms import get_tag
 
-        assert len(refs1) > 0
+        assert len(refs1) == 15
         assert all(isinstance(a, Atoms) for a in refs1)
         # Ensure only final-unique-minimum tagged structures were loaded
         assert all(get_tag(a, "final_unique_minimum", False) for a in refs1)
@@ -405,14 +410,10 @@ class TestDatabaseManagerCaching:
 
         assert refs1 is not refs3
 
-        manager.close()
+        manager.clear_cache()
 
-    @pytest.mark.requires_multicore
-    def test_load_previous_run_results_parallel_integration(self, tmp_path, rng):
-        """Ensure the parallel-capable loader returns the same minima set (integration).
-
-        Uses >=4 run directories so the parallel branch is exercised.
-        """
+    def test_load_previous_run_results_multi_run_integration(self, tmp_path, rng):
+        """Loader aggregates minima across multiple run directories."""
         # Create 4 runs each with a trial containing 3 relaxed structures
         for i in range(4):
             run_dir = tmp_path / f"run_{i:03d}"
@@ -448,7 +449,7 @@ class TestDatabaseManagerCaching:
 
 
 def test_manager_cache_metadata_folded_into_value(tmp_path):
-    """4.2: cache metadata lives in the value tuple; no parallel dict."""
+    """Cache metadata lives in the value tuple and is checked atomically."""
     from scgo.database.manager import SCGODatabaseManager
 
     manager = SCGODatabaseManager(
@@ -458,35 +459,171 @@ def test_manager_cache_metadata_folded_into_value(tmp_path):
         # The redundant side-car metadata dict is gone.
         assert not hasattr(manager, "_cache_entries")
 
-        key = (
-            str(manager.base_dir.resolve()),
-            "prev_results",
-            ("Pt", "Pt"),
-            None,
-            None,
-            True,
-        )
+        key = manager._make_cache_key("prev_results", ("Pt", "Pt"), None, None, True)
         fp = manager._compute_files_fingerprint([])
         value = [("e", None)]
 
         # Store folds (value, fingerprint, timestamp) into the cache.
         manager._store_cached(key, value, fp)
-        # Read returns just the value.
-        assert manager._get_cached(key) == value
-        # Stored object is returned by reference (no copy).
-        assert manager._get_cached(key) is value
+        # Atomic read returns (True, value) by reference (no copy).
+        hit, cached = manager._get_valid_cached(key, fp)
+        assert hit is True
+        assert cached is value
 
-        # Valid when fingerprint matches and TTL is fresh.
-        assert manager._is_cache_valid(key, fp) is True
         # Invalid on fingerprint mismatch.
-        assert manager._is_cache_valid(key, ("other",)) is False
+        assert manager._get_valid_cached(key, (("other", 0, 0, None),)) == (False, None)
         # Invalid after TTL expiry.
         manager.cache_ttl_seconds = -1
-        assert manager._is_cache_valid(key, fp) is False
+        assert manager._get_valid_cached(key, fp) == (False, None)
 
-        # clear_cache wipes the value.
+        # clear_cache wipes only this manager's entries.
+        manager.cache_ttl_seconds = 10
         manager._store_cached(key, value, fp)
         manager.clear_cache()
-        assert manager._get_cached(key) is None
+        assert manager._get_valid_cached(key, fp) == (False, None)
     finally:
-        manager.close()
+        manager.clear_cache()
+
+
+@pytest.mark.requires_cache_isolation
+def test_manager_exit_preserves_cache_and_clear_cache_is_scoped(tmp_path):
+    """Exiting SCGODatabaseManager preserves cache; clear_cache only clears its base_dir."""
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    _make_run_with_minima(dir_a, 1)
+    _make_run_with_minima(dir_b, 2)
+
+    with SCGODatabaseManager(base_dir=dir_a, enable_caching=True) as mgr_a:
+        res_a1 = mgr_a.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+    with SCGODatabaseManager(base_dir=dir_b, enable_caching=True) as mgr_b:
+        res_b1 = mgr_b.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+
+    # Exiting mgr_b must NOT have wiped mgr_a's (or its own) cached entries.
+    mgr_a2 = SCGODatabaseManager(base_dir=dir_a, enable_caching=True)
+    mgr_b2 = SCGODatabaseManager(base_dir=dir_b, enable_caching=True)
+    try:
+        assert (
+            mgr_a2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+            is res_a1
+        )
+        assert (
+            mgr_b2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+            is res_b1
+        )
+
+        # clear_cache on dir_a wipes dir_a only, leaving dir_b intact.
+        mgr_a2.clear_cache()
+        res_a3 = mgr_a2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+        assert res_a3 is not res_a1
+        assert (
+            mgr_b2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+            is res_b1
+        )
+    finally:
+        mgr_a2.clear_cache()
+        mgr_b2.clear_cache()
+
+
+@pytest.mark.requires_cache_isolation
+def test_manager_cache_invalidates_on_wal_write_and_skips_probe_on_hit(
+    tmp_path, monkeypatch
+):
+    """WAL-only writes invalidate cache; clean cache hits skip SQLite probing."""
+    import scgo.database.manager as manager_mod
+    from scgo.database.connection import get_connection
+
+    run_dir = tmp_path / "run_20250101_000000_000000"
+    run_dir.mkdir(parents=True)
+    template = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    da = setup_database(
+        run_dir,
+        "ga_go.db",
+        template,
+        initial_candidate=template,
+        enable_wal_mode=True,
+    )
+    try:
+        a = template.copy()
+        a.info["key_value_pairs"] = _final_kvp(-10.0)
+        a.info["data"] = {}
+        da.add_relaxed_step(a)
+    finally:
+        close_data_connection(da)
+
+    manager = SCGODatabaseManager(base_dir=tmp_path, enable_caching=True)
+    try:
+        first = manager.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+        assert len(first) == 1
+
+        # On a cache hit, full SQLite discovery/composition probing must NOT run.
+        def _forbid_probe(*args, **kwargs):
+            raise AssertionError("SQLite discovery probe should not run on cache hit")
+
+        monkeypatch.setattr(
+            manager_mod, "list_discovered_db_paths_with_run", _forbid_probe
+        )
+        second = manager.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+        assert second is first
+
+        monkeypatch.undo()
+
+        # Hold a reader open so a subsequent WAL write stays in the -wal file
+        # without checkpointing the main .db file.
+        db_file = run_dir / "ga_go.db"
+        with get_connection(db_file) as reader_da:
+            _ = reader_da.get_all_relaxed_candidates()
+            with get_connection(db_file) as writer_da:
+                b = template.copy()
+                b.positions[1][0] += 0.2
+                b.info["key_value_pairs"] = _final_kvp(-12.0)
+                b.info["data"] = {}
+                writer_da.add_relaxed_step(b)
+            # While reader is open, -wal carries the new frame -> cache must miss.
+            refreshed = manager.load_previous_results(
+                ["Pt", "Pt"], current_run_id="run_cur"
+            )
+            assert refreshed is not first
+            assert len(refreshed) == 2
+    finally:
+        manager.clear_cache()
+
+
+def test_load_reference_structures_edge_cases_and_early_exit(tmp_path):
+    """Validate max_structures <= 0 and top-K ordering across multiple DBs."""
+    from scgo.database.helpers import load_reference_structures
+
+    with pytest.raises(SCGOValidationError, match="max_structures"):
+        load_reference_structures("run_*/*.db", max_structures=-1, base_dir=tmp_path)
+    with pytest.raises(SCGOValidationError, match="max_structures"):
+        load_reference_structures("run_*/*.db", max_structures=True, base_dir=tmp_path)
+    assert (
+        load_reference_structures("run_*/*.db", max_structures=0, base_dir=tmp_path)
+        == []
+    )
+
+    # Create two runs with 5 structures each; top-3 lowest energies should come back sorted.
+    for run_idx, base_score in ((0, -10.0), (1, -5.0)):
+        run_dir = tmp_path / f"run_{run_idx:03d}"
+        run_dir.mkdir(parents=True)
+        template = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        da = setup_database(run_dir, "ga_go.db", template, initial_candidate=template)
+        try:
+            for j in range(5):
+                a = template.copy()
+                a.positions[1][0] += 0.05 * j
+                # raw_score = -energy -> energy = -(base_score - j) = -base_score + j
+                a.info["key_value_pairs"] = _final_kvp(base_score - j)
+                a.info["data"] = {}
+                da.add_relaxed_step(a)
+        finally:
+            close_data_connection(da)
+
+    refs = load_reference_structures(
+        "run_*/*.db",
+        composition=["Pt", "Pt"],
+        max_structures=3,
+        base_dir=tmp_path,
+    )
+    assert len(refs) == 3
+    energies = [-a.info["key_value_pairs"]["raw_score"] for a in refs]
+    assert energies == [5.0, 6.0, 7.0]

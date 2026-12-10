@@ -173,7 +173,7 @@ class TestInitializationModesParameterSensitivity:
                         rng=rng,
                     )
                     assert len(atoms) == 6
-                    assert_cluster_valid(atoms, comp)
+                    assert_cluster_valid(atoms, comp, connectivity_factor=cf)
                 except (ValueError, SCGOValidationError) as e:
                     # Some rare initialization failures are expected (e.g. very strict connectivity).
                     # Treat validation failures as an acceptable outcome for extreme parameters
@@ -292,7 +292,7 @@ class TestInitializationModesReliability:
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS)
     @pytest.mark.slow
-    def test_mode_reliability_single_element(self, mode, seed, rng):
+    def test_mode_reliability_single_element(self, mode, seed):
         """Test mode reliability with single element across seeds."""
         comp = ["Pt"] * 8
         try:

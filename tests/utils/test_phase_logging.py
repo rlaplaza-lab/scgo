@@ -139,7 +139,8 @@ def test_log_neb_search_summaries_verbosity(caplog, tmp_path):
         log_neb_search_summaries(logger, results, verbosity=2, run_dir=str(tmp_path))
     assert "Skipping pair 3_4:" in caplog.text
     assert "Skipping pair 5_6:" in caplog.text
-    assert "Skipping pair 7_8:" in caplog.text
+    assert "Failed pair 7_8:" in caplog.text
+    assert "Skipping pair 7_8:" not in caplog.text
     assert "Skipping pair 1_2:" not in caplog.text
 
 
@@ -156,6 +157,7 @@ def test_init_diagnostics_collector_emit_summary(caplog):
         logger, verbosity=2, n_structures=5, prefix="Test init"
     )
     assert caplog.text.count("Test init:") == 1
+    assert "built 5 candidates" in caplog.text
     assert "1 placement failure" in caplog.text
     assert "Init fallback: template→random_spherical" in caplog.text
     assert "Placement failure: Could not place atom Pt" in caplog.text
@@ -163,10 +165,13 @@ def test_init_diagnostics_collector_emit_summary(caplog):
     # emit_summary clears; a later window must not inherit prior records.
     caplog.clear()
     InitDiagnosticsCollector.record_fallback("random_spherical", "seed+growth")
+    InitDiagnosticsCollector.record_fallback("random_spherical", "exact")
     InitDiagnosticsCollector.emit_summary(
-        logger, verbosity=1, n_structures=2, prefix="Window2"
+        logger, verbosity=1, n_structures=1, prefix="Window2"
     )
+    assert "built 1 candidate" in caplog.text
     assert "1 seed fell back to random" in caplog.text
+    assert "1 exact fell back to random" in caplog.text
     assert "placement failure" not in caplog.text
 
 
@@ -264,3 +269,20 @@ def test_format_offspring_outcome_line():
     )
     assert "crossover succeeded" in paired
     assert "no mutation" in paired
+
+    empty_mut = format_offspring_outcome_line(
+        4,
+        failure_reason=None,
+        desc="mutation:   ",
+        mutation_applied=True,
+        validation_error=None,
+    )
+    assert "unary mutation unknown, eligible" in empty_mut
+
+
+def test_log_mutation_structure_yield_ignores_non_positive_trials(caplog):
+    logger = get_logger("test.phase_logging.mutation_yield.neg")
+    stats = {"neg": {"unique": 0, "trials": -2}, "zero": {"unique": 0, "trials": 0}}
+    with caplog.at_level(logging.INFO):
+        log_mutation_structure_yield(logger, stats, verbosity=2)
+    assert caplog.text == ""

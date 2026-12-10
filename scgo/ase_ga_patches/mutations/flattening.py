@@ -4,17 +4,16 @@ from __future__ import annotations
 
 
 import numpy as np
-from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _IDENTITY_ATOL,
     _accept_connected_candidate,
+    _accept_connected_kwargs,
     _geometry_candidate_directions,
     _pin_subset_contact_atom,
     _prepare_mobile_target,
-    _reanchor_mobile_to_slab,
-    _resolve_op_connectivity_factor,
+    _reanchor_positions_to_slab,
 )
 from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
@@ -176,11 +175,14 @@ class FlatteningMutation(MutationOperator):
         return score, candidate_positions
 
     def mutate(self, atoms):
+        if not self.blmin:
+            return None
         prepared = _prepare_mobile_target(self, atoms)
         if prepared is None:
             return None
         slab, top, pos, atomic_numbers, _, _, _, mask = prepared
         mutant = top.copy()
+        mutant.set_constraint()
 
         target_pos = pos[mask]
         target_numbers = atomic_numbers[mask]
@@ -205,7 +207,7 @@ class FlatteningMutation(MutationOperator):
 
         candidate_positions.sort(key=lambda item: item[0])
         self.last_attempt_count = 0
-        use_mic = bool(self._policy.uses_surface)
+        accept_kwargs = _accept_connected_kwargs(self, slab)
         pin_subset = not bool(np.all(mask))
         for _score, new_positions in candidate_positions:
             self.last_attempt_count += 1
@@ -217,40 +219,21 @@ class FlatteningMutation(MutationOperator):
             if rms <= _IDENTITY_ATOL:
                 continue
             if self._policy.uses_surface:
-                new_positions = _reanchor_mobile_to_slab(
-                    top,
-                    Atoms(
-                        numbers=atomic_numbers,
-                        positions=new_positions,
-                        cell=top.get_cell(),
-                        pbc=top.get_pbc(),
-                        tags=top.get_tags(),
-                    ),
+                new_positions = _reanchor_positions_to_slab(
+                    pos,
+                    new_positions,
                     slab,
                     self.surface_normal_axis,
-                ).get_positions()
-            mutant.set_positions(new_positions)
+                )
+            mutant.set_positions(new_positions, apply_constraint=False)
             # Only center gas-phase clusters; surface adsorbates must keep
             # their positions relative to the slab.
             if not self._policy.uses_surface:
                 mutant.center()
 
-            accepted = _accept_connected_candidate(
-                top,
-                mutant,
-                blmin=self.blmin,
-                slab=slab,
-                test_dist_to_slab=self.test_dist_to_slab,
-                use_tags=False,
-                use_mic=use_mic,
-                connectivity_factor=_resolve_op_connectivity_factor(self),
-            )
+            accepted = _accept_connected_candidate(top, mutant, **accept_kwargs)
             if accepted is None:
                 continue
             return slab + accepted
-
-        if len(candidate_positions) == 0:
-            self.last_attempt_count = 0
-            return None
 
         return None

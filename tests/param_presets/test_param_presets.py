@@ -27,16 +27,25 @@ from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 from tests.constants import TS_FMAX_CONVERGED
 
 
-def _surface_config_for_test() -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+def _surface_config_for_test(*, slab_target: bool = False) -> SurfaceSystemConfig:
+    layers = 2 if slab_target else 1
+    slab = fcc111("Pt", size=(2, 2, layers), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, True]
+    if slab_target:
+        return SurfaceSystemConfig(
+            slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+        )
     return SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
 
 
 def _ts_search_params_for(system_type: str) -> dict:
-    if get_system_policy(system_type).uses_surface:
+    policy = get_system_policy(system_type)
+    if policy.uses_surface:
         return get_ts_search_params(
-            system_type=system_type, surface_config=_surface_config_for_test()
+            system_type=system_type,
+            surface_config=_surface_config_for_test(
+                slab_target=policy.slab_is_search_target
+            ),
         )
     return get_ts_search_params(system_type=system_type)
 
@@ -88,8 +97,11 @@ def test_get_ts_search_params_seeds_from_per_system_defaults(system_type):
 def test_coerce_sparse_ts_params_falls_back_to_per_system_defaults(system_type):
     """A sparse `ts_params` flows through with policy-coherent NEB defaults."""
     sparse: dict = {"calculator": "MACE"}
-    if get_system_policy(system_type).uses_surface:
-        sparse["surface_config"] = _surface_config_for_test()
+    policy = get_system_policy(system_type)
+    if policy.uses_surface:
+        sparse["surface_config"] = _surface_config_for_test(
+            slab_target=policy.slab_is_search_target
+        )
     kwargs = coerce_ts_params_to_runner_kwargs(sparse, system_type=system_type)
     defaults = get_ts_defaults(system_type)
     for key in (
@@ -625,9 +637,13 @@ def test_get_torchsim_ga_params_default_relaxer_matches_default_model():
 def test_low_effort_ts_params_only_shrink_step_budget(system_type):
     """The low-effort TS preset must change budgets, never NEB physics."""
     production = _ts_search_params_for(system_type)
-    if get_system_policy(system_type).uses_surface:
+    policy = get_system_policy(system_type)
+    if policy.uses_surface:
         low = get_low_effort_ts_search_params(
-            system_type=system_type, surface_config=_surface_config_for_test()
+            system_type=system_type,
+            surface_config=_surface_config_for_test(
+                slab_target=policy.slab_is_search_target
+            ),
         )
     else:
         low = get_low_effort_ts_search_params(system_type=system_type)
@@ -751,3 +767,18 @@ def test_low_effort_ga_params_surface_local_relaxation_is_clamped_up():
         system_type="surface_cluster",
     )
     assert prepared["niter_local_relaxation"] >= 400
+
+
+def test_gas_presets_reject_surface_config():
+    """Gas system types must reject a non-None surface_config in param presets."""
+    cfg = _surface_config_for_test()
+    with pytest.raises(SCGOValidationError, match="does not allow surface_config"):
+        get_ts_search_params(system_type="gas_cluster", surface_config=cfg)
+    with pytest.raises(SCGOValidationError, match="does not allow surface_config"):
+        get_torchsim_ga_params(system_type="gas_cluster", surface_config=cfg)
+    with pytest.raises(SCGOValidationError, match="does not allow surface_config"):
+        param_presets_module._stamp_surface_config_on_params(
+            get_default_params(),
+            system_type="gas_cluster",
+            surface_config=cfg,
+        )

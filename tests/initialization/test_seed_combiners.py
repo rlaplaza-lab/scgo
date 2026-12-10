@@ -9,10 +9,12 @@ import pytest
 from ase import Atoms
 
 from scgo.initialization import combine_and_grow, combine_seeds
+from scgo.initialization import seed_combiners as seed_combiners_module
 from scgo.initialization.geometry_helpers import (
     is_cluster_connected,
 )
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+from scgo.initialization.random_spherical import _growth_order_by_composition_balance
 from scgo.utils.helpers import get_composition_counts
 from tests.helpers import create_paired_rngs
 
@@ -152,41 +154,21 @@ def test_combine_seeds_bond_distance_fix(rng):
 
 
 def test_combine_seeds_connectivity_validation(rng):
-    """Test that seed combination properly validates connectivity."""
-
-    # Create seeds that are too far apart to be connected with very strict connectivity
+    """Test that seed combination rejects impossible connectivity below steric floor."""
     seed1 = Atoms("Pt", positions=[[0, 0, 0]])
     seed2 = Atoms("Pt", positions=[[0, 0, 0]])
 
-    # Test with extremely strict connectivity factor that should cause failure
-    STRICT_FACTOR = 0.5  # Extremely strict connectivity for testing failure cases
+    # Extremely strict connectivity factor (0.5) below SEED_CLASH_FACTOR (0.7) cannot be both
+    # clash-free and connected -> must return None.
+    STRICT_FACTOR = 0.5
     combined = combine_seeds(
         seeds=[seed1, seed2],
         cell_side=20.0,
-        separation_scaling=0.1,  # Very small separation
+        separation_scaling=0.1,
         connectivity_factor=STRICT_FACTOR,
         rng=rng,
     )
-
-    # With such strict parameters, it might fail, but if it succeeds, check connectivity
-    if combined is not None:
-        # If it succeeds, it should be connected
-        assert is_cluster_connected(combined, connectivity_factor=STRICT_FACTOR), (
-            "If successful, should be connected"
-        )
-
-        # Check that distances are very small due to strict constraints
-        positions = combined.get_positions()
-        max_distance = 0.0
-        for i in range(len(positions)):
-            for j in range(i + 1, len(positions)):
-                distance = np.linalg.norm(positions[i] - positions[j])
-                max_distance = max(max_distance, distance)
-
-        # With strict connectivity, distances should be very small
-        assert max_distance < 2.0, (
-            f"With strict connectivity, distance {max_distance:.3f} Å should be small"
-        )
+    assert combined is None
 
 
 def test_combine_seeds_multi_atom_seeds(rng):
@@ -322,15 +304,11 @@ def test_combine_seeds_connectivity_factor(rng):
         rng=rng2,
     )
 
-    # Both should succeed, but lenient should be more likely to succeed
-    # Strict might fail if placement doesn't meet tight connectivity requirements
-    if combined_strict is not None:
-        assert is_cluster_connected(combined_strict, connectivity_factor=STRICT_FACTOR)
+    assert combined_strict is not None
+    assert is_cluster_connected(combined_strict, connectivity_factor=STRICT_FACTOR)
 
-    if combined_lenient is not None:
-        assert is_cluster_connected(
-            combined_lenient, connectivity_factor=LENIENT_FACTOR
-        )
+    assert combined_lenient is not None
+    assert is_cluster_connected(combined_lenient, connectivity_factor=LENIENT_FACTOR)
 
 
 @pytest.mark.reproducibility
@@ -359,16 +337,14 @@ def test_combine_seeds_reproducibility():
         rng=rng2,
     )
 
-    if combined1 is not None and combined2 is not None:
-        # Should produce identical results
-        assert np.allclose(combined1.get_positions(), combined2.get_positions())
-        assert combined1.get_chemical_symbols() == combined2.get_chemical_symbols()
+    assert combined1 is not None and combined2 is not None
+    assert np.allclose(combined1.get_positions(), combined2.get_positions())
+    assert combined1.get_chemical_symbols() == combined2.get_chemical_symbols()
 
 
 def test_combine_seeds_edge_cases(rng):
     """Test edge cases for seed combination."""
-
-    # Test with single seed (should just return the seed)
+    # Single seed (should just return the rotated/re-celled seed)
     single_seed = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])
     combined = combine_seeds(
         seeds=[single_seed],
@@ -384,15 +360,58 @@ def test_combine_seeds_edge_cases(rng):
         combined.get_chemical_symbols()
     ) == get_composition_counts(["Pt", "Pt"])
 
-    # Test with very small cell (might fail)
-    small_cell_result = combine_seeds(
-        seeds=[single_seed, Atoms("Pt", positions=[[0, 0, 0]])],
-        cell_side=5.0,  # Very small cell
+    # Empty Atoms() seeds are filtered cleanly
+    empty_only = combine_seeds(seeds=[Atoms(), Atoms()], cell_side=12.0, rng=rng)
+    assert empty_only is not None
+    assert len(empty_only) == 0
+
+    mixed_with_empty = combine_seeds(
+        seeds=[Atoms(), single_seed, Atoms(), Atoms("Au", positions=[[0, 0, 0]])],
+        cell_side=20.0,
         separation_scaling=1.0,
         connectivity_factor=CONNECTIVITY_FACTOR,
         rng=rng,
     )
+    assert mixed_with_empty is not None
+    assert len(mixed_with_empty) == 3
+    assert get_composition_counts(
+        mixed_with_empty.get_chemical_symbols()
+    ) == get_composition_counts(["Pt", "Pt", "Au"])
 
-    # Small cell might cause failure, which is acceptable
-    if small_cell_result is not None:
-        assert len(small_cell_result) == 3
+
+def test_combine_and_grow_rejects_infeasible_composition_before_combining(
+    monkeypatch, rng
+):
+    """combine_and_grow must check feasibility upfront without invoking combine_seeds."""
+    called = False
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("combine_seeds should not be called when infeasible")
+
+    monkeypatch.setattr(seed_combiners_module, "combine_seeds", _fail_if_called)
+
+    seed1 = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])
+    seed2 = Atoms("Au", positions=[[0, 0, 0]])
+    result = combine_and_grow(
+        seeds=[seed1, seed2],
+        target_composition=["Pt", "Pt"],  # excess Au in seeds
+        cell_side=15.0,
+        rng=rng,
+    )
+    assert result is None
+    assert called is False
+
+
+def test_growth_order_by_composition_balance_prioritizes_real_deficits():
+    """Elements with larger deficits relative to base_composition must be placed first."""
+    base = ["Pt", "Pt", "Pt"]
+    target = ["Pt", "Pt", "Pt", "Pt", "Au", "Au", "Au", "Au", "Cu", "Cu"]
+    # Deficits: Au=4, Cu=2, Pt=1
+    atoms_to_add = ["Pt", "Cu", "Au", "Cu", "Au", "Au", "Au"]
+    rng = np.random.default_rng(7)
+    ordered = _growth_order_by_composition_balance(atoms_to_add, base, target, rng)
+    assert ordered[:4] == ["Au", "Au", "Au", "Au"]
+    assert ordered[4:6] == ["Cu", "Cu"]
+    assert ordered[6:] == ["Pt"]

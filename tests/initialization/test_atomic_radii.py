@@ -4,14 +4,16 @@ import logging
 
 import numpy as np
 import pytest
-from ase.data import atomic_numbers, vdw_radii
+from ase.data import atomic_numbers, chemical_symbols, vdw_radii
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
+    VDW_COVALENT_FALLBACK_SCALE,
     build_blmin,
     build_blmin_from_zs,
     clear_atomic_radii_cache,
     get_covalent_radius,
+    get_covalent_radius_by_z,
     get_vdw_radius,
 )
 from scgo.initialization.initializers import compute_cell_side
@@ -60,6 +62,43 @@ class TestAtomicRadii:
         side = compute_cell_side(["Pt", "Pt", "Pt", "Pt", "Co"], vacuum=10.0)
         assert np.isfinite(side)
         assert side > 0
+
+    @pytest.mark.parametrize("symbol", ["Fm", "Md", "No", "Lr"])
+    def test_vdw_radius_z100_to_103_uses_positive_covalent_fallback(self, symbol):
+        """Z=100-103 must not linearly extrapolate into negative VdW radii."""
+        r = get_vdw_radius(symbol)
+        expected = get_covalent_radius(symbol) * VDW_COVALENT_FALLBACK_SCALE
+        assert np.isfinite(r)
+        assert r > 0
+        assert r == pytest.approx(expected)
+
+    @pytest.mark.parametrize("symbol", ["Rf", "Db", "Sg", "Fl", "Og"])
+    def test_vdw_radius_superheavy_z_ge_104_uses_covalent_fallback(self, symbol):
+        """Z>=104 (beyond ASE vdw_radii length) must fall back cleanly instead of IndexError."""
+        r = get_vdw_radius(symbol)
+        expected = get_covalent_radius(symbol) * VDW_COVALENT_FALLBACK_SCALE
+        assert np.isfinite(r)
+        assert r > 0
+        assert r == pytest.approx(expected)
+
+    def test_all_periodic_table_elements_have_positive_finite_radii(self):
+        """Every element Z=1..118 resolves finite positive covalent and VdW radii."""
+        for z in range(1, len(chemical_symbols)):
+            sym = chemical_symbols[z]
+            cov = get_covalent_radius(sym)
+            vdw = get_vdw_radius(sym)
+            assert np.isfinite(cov) and cov > 0, f"Invalid covalent radius for {sym}"
+            assert np.isfinite(vdw) and vdw > 0, f"Invalid VdW radius for {sym}"
+
+    @pytest.mark.parametrize("invalid_z", [-1, 0, len(chemical_symbols), 999])
+    def test_get_covalent_radius_by_z_rejects_out_of_range(self, invalid_z):
+        """Out-of-range atomic numbers raise SCGOValidationError (no negative indexing)."""
+        with pytest.raises(SCGOValidationError, match="Invalid atomic number"):
+            get_covalent_radius_by_z(invalid_z)
+
+    def test_build_blmin_unknown_symbol_raises_validation_error(self):
+        with pytest.raises(SCGOValidationError, match="Unknown element symbol"):
+            build_blmin(["Pt", "Xx"])
 
 
 def test_random_spherical_uses_get_covalent_radius_by_z(monkeypatch, rng):

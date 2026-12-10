@@ -6,14 +6,16 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 from ase.geometry import find_mic
-from ase_ga.utilities import atoms_too_close, atoms_too_close_two_sets
+from ase_ga.utilities import atoms_too_close_two_sets
 
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _IDENTITY_ATOL,
     _accept_connected_candidate,
     _accept_connected_kwargs,
+    _mobile_self_clashes,
     _random_unit_vector,
+    split_slab_and_mobile,
 )
 from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
@@ -89,9 +91,9 @@ class OverlapReliefMutation(MutationOperator):
         self.margin = margin
 
     def mutate(self, atoms):
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[: len(atoms) - N]
-        top = atoms[len(atoms) - N :]
+        slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
+        if n_mobile == 0:
+            return None
         positions = top.get_positions().copy()
         numbers = top.get_atomic_numbers()
         cell = top.get_cell()
@@ -99,20 +101,25 @@ class OverlapReliefMutation(MutationOperator):
         tags = top.get_tags()
 
         # Precompute the pairwise blmin threshold matrices once (constant across
-        # sweeps): within-set (symmetric) and slab cross-set.
+        # sweeps): within-set (symmetric) and optional slab cross-set.
         req_matrix = _blmin_matrix(numbers, self.blmin)
-        slab_numbers = (
-            slab.get_atomic_numbers() if len(slab) > 0 else np.array([], dtype=int)
-        )
-        req_cross = _blmin_matrix(numbers, self.blmin, slab_numbers)
-        slab_positions = slab.get_positions() if len(slab) > 0 else np.zeros((0, 3))
-        slab_clash = (
-            self.test_dist_to_slab
-            and len(slab) > 0
-            and atoms_too_close_two_sets(slab, top, self.blmin)
-        )
+        check_slab = bool(self.test_dist_to_slab and len(slab) > 0)
+        if check_slab:
+            slab_numbers = slab.get_atomic_numbers()
+            req_cross = _blmin_matrix(numbers, self.blmin, slab_numbers)
+            slab_positions = slab.get_positions()
+            slab_clash = atoms_too_close_two_sets(slab, top, self.blmin)
+        else:
+            req_cross = np.zeros((len(numbers), 0), dtype=float)
+            slab_positions = np.zeros((0, 3), dtype=float)
+            slab_clash = False
         if (
-            not atoms_too_close(top, self.blmin, use_tags=self.use_tags)
+            not _mobile_self_clashes(
+                top,
+                blmin=self.blmin,
+                use_tags=self.use_tags,
+                system_type=self.system_type,
+            )
             and not slab_clash
         ):
             return None
@@ -152,10 +159,17 @@ class OverlapReliefMutation(MutationOperator):
                         shifts = (0.5 * (clash_req - clash_d + self.margin))[
                             :, None
                         ] * directions
-                        np.add.at(displacements, clash_i, -shifts)
-                        np.add.at(displacements, clash_j, shifts)
+                        if self.use_tags:
+                            for atom_i, atom_j, shift in zip(
+                                clash_i, clash_j, shifts, strict=True
+                            ):
+                                displacements[tags == tags[atom_i]] -= shift
+                                displacements[tags == tags[atom_j]] += shift
+                        else:
+                            np.add.at(displacements, clash_i, -shifts)
+                            np.add.at(displacements, clash_j, shifts)
 
-            if self.test_dist_to_slab and len(slab) > 0:
+            if check_slab:
                 vectors, distances = _separation_vectors(
                     positions[:, None, :] - slab_positions[None, :, :],
                     cell,

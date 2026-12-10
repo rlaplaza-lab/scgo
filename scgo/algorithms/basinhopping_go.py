@@ -36,7 +36,7 @@ from scgo.constants import (
 )
 from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import set_tags
@@ -100,6 +100,19 @@ from scgo.utils.validation import (
 logger = get_logger(__name__)
 
 
+def _extract_cached_forces(atoms: Atoms) -> np.ndarray | None:
+    """Return cached forces from ``atoms.calc.results`` or ``atoms.arrays`` if present."""
+    if atoms.calc is not None:
+        calc_results = getattr(atoms.calc, "results", None)
+        if isinstance(calc_results, dict) and "forces" in calc_results:
+            val = calc_results["forces"]
+            if val is not None:
+                return np.asarray(val, dtype=float).copy()
+    if "forces" in atoms.arrays:
+        return np.asarray(atoms.arrays["forces"], dtype=float).copy()
+    return None
+
+
 def _move_atoms(
     atoms: Atoms,
     dr: float,
@@ -113,6 +126,7 @@ def _move_atoms(
     adsorbate_movable_indices: list[int] | None = None,
     adsorbate_dr: float | None = None,
     adsorbate_move_fraction: float | None = None,
+    forces: np.ndarray | None = None,
 ) -> tuple[Atoms, str]:
     """Apply a random displacement to a subset of atoms.
 
@@ -171,6 +185,14 @@ def _move_atoms(
     core_indices = [i for i in movable_indices if int(i) not in ads_set]
     ads_indices = [i for i in movable_indices if int(i) in ads_set]
 
+    cached_forces = forces
+
+    def _get_forces() -> np.ndarray:
+        nonlocal cached_forces
+        if cached_forces is None:
+            cached_forces = np.asarray(atoms.get_forces(), dtype=float)
+        return cached_forces
+
     def _select_atom_indices(
         pool: list[int],
         fraction: float,
@@ -184,8 +206,8 @@ def _move_atoms(
         if move_strategy == "random":
             return list(rng.choice(pool, size=n_to_move, replace=False))
         if move_strategy in ("highest_force", "lowest_force"):
-            forces = atoms.get_forces()
-            force_magnitudes = np.linalg.norm(forces[pool], axis=1)
+            f_arr = _get_forces()
+            force_magnitudes = np.linalg.norm(f_arr[pool], axis=1)
             sorted_local = np.argsort(force_magnitudes)
             sorted_indices = np.asarray(pool, dtype=int)[sorted_local]
             if move_strategy == "highest_force":
@@ -205,7 +227,23 @@ def _move_atoms(
         if n_groups == 0:
             return []
         n_to_move_groups = min(n_groups, max(1, int(n_groups * fraction)))
-        return list(rng.choice(pool, size=n_to_move_groups, replace=False))
+        if move_strategy == "random":
+            return list(rng.choice(pool, size=n_to_move_groups, replace=False))
+        if move_strategy in ("highest_force", "lowest_force"):
+            f_arr = _get_forces()
+            group_mags = np.array(
+                [
+                    float(np.mean(np.linalg.norm(f_arr[groups[g]], axis=1)))
+                    for g in pool
+                ],
+                dtype=float,
+            )
+            sorted_local = np.argsort(group_mags)
+            sorted_groups = [pool[int(i)] for i in sorted_local]
+            if move_strategy == "highest_force":
+                return sorted_groups[-n_to_move_groups:]
+            return sorted_groups[:n_to_move_groups]
+        raise SCGOValidationError(f"Unknown move_strategy: {move_strategy}")
 
     # Build (candidates, fraction, scale, is_group) pools. Tag-group pools move a
     # whole group rigidly (one shared displacement vector); atom pools move each
@@ -364,6 +402,8 @@ def bh_go(
     validate_atoms(atoms)
     validate_integer("niter", niter)
     validate_positive("niter", niter, strict=True)
+    validate_integer("niter_local_relaxation", niter_local_relaxation)
+    validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     calculator = validate_calculator_attached(atoms, "basin hopping")
     validate_positive("fmax", fmax, strict=True)
     validate_positive("dr", dr, strict=True)
@@ -382,30 +422,12 @@ def bh_go(
     connectivity_factor = run_ctx.connectivity_factor
     policy = run_ctx.policy
     fitness_strategy = run_ctx.fitness_strategy
-    surface_mode = policy.uses_surface
-    mobile_composition = (
-        list(atoms.get_chemical_symbols()[n_slab:])
-        if surface_mode and n_slab > 0
-        else list(atoms.get_chemical_symbols())
-    )
-    maybe_apply_mobile_core_ads_tags(
-        atoms,
-        n_slab if surface_mode else 0,
-        mobile_composition,
-        adsorbate_definition,
-        system_type,
-    )
-
-    def _run_metadata_extras() -> dict[
-        str, int | str | list[str] | list[int] | list[list[int]]
-    ]:
-        return ga_run_metadata_extras(
-            surface_config,
-            n_slab,
-            system_type,
-            mobile_composition,
-            adsorbate_definition=adsorbate_definition,
+    if fitness_strategy == FitnessStrategy.DIVERSITY:
+        validate_integer("diversity_update_interval", diversity_update_interval)
+        validate_positive(
+            "diversity_update_interval", diversity_update_interval, strict=True
         )
+    surface_mode = policy.uses_surface
 
     movable_indices = list(range(len(atoms)))
     # Match GA storage / run_trials backstop: for slab-search types the frozen
@@ -432,6 +454,30 @@ def bh_go(
             raise SCGOValidationError(
                 "Surface system has no movable atoms for basin hopping."
             )
+
+    mobile_composition = (
+        list(atoms.get_chemical_symbols()[n_slab:])
+        if surface_mode and n_slab > 0
+        else list(atoms.get_chemical_symbols())
+    )
+    maybe_apply_mobile_core_ads_tags(
+        atoms,
+        n_slab if surface_mode else 0,
+        mobile_composition,
+        adsorbate_definition,
+        system_type,
+    )
+
+    def _run_metadata_extras() -> dict[
+        str, int | str | list[str] | list[int] | list[list[int]]
+    ]:
+        return ga_run_metadata_extras(
+            surface_config,
+            n_slab,
+            system_type,
+            mobile_composition,
+            adsorbate_definition=adsorbate_definition,
+        )
 
     validation = StructureValidationPolicy.from_search_flags(
         connectivity_factor=connectivity_factor,
@@ -590,11 +636,35 @@ def bh_go(
                 timing_collector=timing_collector,
             )
 
-        a_current = database_retry(
-            da.get_an_unrelaxed_candidate,
-            config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
-        )
+        try:
+            a_current = database_retry(
+                da.get_an_unrelaxed_candidate,
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+        except ValueError:
+            a_current = None
+        if a_current is None:
+            seed = atoms.copy()
+            seed.calc = None
+            seed.info.setdefault("key_value_pairs", {})
+            seed.info.setdefault("data", {})
+            if run_id is not None:
+                set_tags(seed, run_id=run_id)
+            database_retry(
+                lambda: da.add_unrelaxed_candidate(seed, description="initial: seed"),
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+            a_current = database_retry(
+                da.get_an_unrelaxed_candidate,
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+        if a_current is None:
+            raise SCGORuntimeError(
+                "bh_go could not obtain an unrelaxed initial candidate from database"
+            )
         a_current = prepare_atoms_for_local_relax(
             a_current,
             surface_mode=surface_mode,
@@ -626,6 +696,7 @@ def bh_go(
         finally:
             _strip_exact_pg(a_current)
         profile_timings["initial_local_relaxation_s"] = perf_counter() - t_rel0
+        current_forces = _extract_cached_forces(a_current)
         initial_seed_eligible = True
         try:
             validate_minimum_structure(
@@ -717,6 +788,12 @@ def bh_go(
             )
 
         def _standard_move(current: Atoms) -> tuple[Atoms, str]:
+            nonlocal current_forces
+            if current_forces is None and move_strategy in (
+                "highest_force",
+                "lowest_force",
+            ):
+                current_forces = np.asarray(current.get_forces(), dtype=float)
             return _move_atoms(
                 current,
                 move_dr,
@@ -729,6 +806,7 @@ def bh_go(
                 adsorbate_movable_indices=ads_indices_arg,
                 adsorbate_dr=ads_dr,
                 adsorbate_move_fraction=ads_frac,
+                forces=current_forces,
             )
 
         def _symmetry_move(current: Atoms) -> tuple[Atoms, str] | None:
@@ -758,11 +836,16 @@ def bh_go(
             ):
                 moved = _symmetry_move(a_current)
                 if moved is None:
+                    profile_counters["rejected_invalid"] += 1
                     continue
                 a_trial, desc = moved
             else:
                 a_trial, desc = _standard_move(a_current)
-                a_trial = _preserve_trial(a_trial)
+                preserved_trial = _preserve_trial(a_trial)
+                if preserved_trial is None:
+                    profile_counters["rejected_invalid"] += 1
+                    continue
+                a_trial = preserved_trial
             a_trial = prepare_atoms_for_local_relax(
                 a_trial,
                 surface_mode=surface_mode,
@@ -801,17 +884,6 @@ def bh_go(
                 )
                 continue
 
-            t_ins0 = perf_counter()
-            database_retry(
-                lambda _t=a_trial, _d=desc: da.add_unrelaxed_candidate(
-                    _t, description=_d
-                ),
-                config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
-            )
-            dt_ins = perf_counter() - t_ins0
-            accumulate_timing(profile_timings, "offspring_unrelaxed_insert_s", dt_ins)
-
             if not _attach_exact_pg(a_trial):
                 profile_counters["rejected_invalid"] += 1
                 log_debug_v(
@@ -822,6 +894,27 @@ def bh_go(
                     verbosity=verbosity,
                 )
                 continue
+
+            # PointGroupProjection cannot serialize to ASE DB; hold it across insert.
+            saved_pg_constraints = (
+                list(a_trial.constraints) if exact_pg is not None else None
+            )
+            if exact_pg is not None:
+                _strip_exact_pg(a_trial)
+
+            def _insert_trial_unrelaxed(_t: Atoms = a_trial, _d: str = desc) -> Any:
+                return da.add_unrelaxed_candidate(_t, description=_d)
+
+            t_ins0 = perf_counter()
+            database_retry(
+                _insert_trial_unrelaxed,
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+            dt_ins = perf_counter() - t_ins0
+            accumulate_timing(profile_timings, "offspring_unrelaxed_insert_s", dt_ins)
+            if saved_pg_constraints is not None:
+                a_trial.set_constraint(saved_pg_constraints)
 
             t_rel0 = perf_counter()
             try:
@@ -869,9 +962,12 @@ def bh_go(
             )
             set_fitness_in_atoms(a_trial, fitness_trial, fitness_strategy)
 
+            def _add_trial_relaxed(_t: Atoms = a_trial) -> Any:
+                return da.add_relaxed_step(_t)
+
             t_w0 = perf_counter()
             database_retry(
-                lambda _t=a_trial: da.add_relaxed_step(_t),
+                _add_trial_relaxed,
                 config=PRESET_HPC,
                 exception_types=HPC_DATABASE_EXCEPTIONS,
             )
@@ -910,6 +1006,7 @@ def bh_go(
 
             if accept:
                 profile_counters["accepted"] += 1
+                current_forces = _extract_cached_forces(a_trial)
                 a_current = a_trial.copy()
                 # Atoms.copy() drops ``calc``; re-attach so force-based moves and
                 # the next relaxation keep working (MACE/UMA fail without it).
@@ -924,6 +1021,12 @@ def bh_go(
                 ):
                     assert diversity_scorer is not None
                     diversity_scorer.add_reference(a_trial)
+                    fitness_current = calculate_fitness(
+                        energy=e_current,
+                        atoms=a_current,
+                        strategy=fitness_strategy,
+                        diversity_scorer=diversity_scorer,
+                    )
                     log_debug_v(
                         logger,
                         "Updated reference structures (total: %d)",
@@ -955,20 +1058,18 @@ def bh_go(
             _finish_bh_timing()
             return []
 
-        if not deduplicate:
-            _finish_bh_timing()
-            return all_minima
-
-        unique_minima = filter_unique_minima(
-            all_minima, energy_tolerance, comparer=comparator
+        result_minima = (
+            filter_unique_minima(all_minima, energy_tolerance, comparer=comparator)
+            if deduplicate
+            else all_minima
         )
 
         sort_minima_by_fitness(
-            unique_minima, fitness_strategy, logger, verbosity=verbosity
+            result_minima, fitness_strategy, logger, verbosity=verbosity
         )
 
         _finish_bh_timing()
-        return unique_minima
+        return result_minima
 
     finally:
         close_data_connection(da, log_errors=False)

@@ -17,11 +17,16 @@ from scgo.symmetry.analyze import (
 )
 from scgo.symmetry.child_geometry import child_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
-from scgo.symmetry.policy import contains_required_point_group, normalize_point_group
-from scgo.symmetry.representatives import (
+from scgo.symmetry.policy import (
     _INFINITE_POINT_GROUPS,
-    _kabsch_align,
+    _group_order_hint,
+    contains_required_point_group,
+    normalize_point_group,
+)
+from scgo.symmetry.representatives import (
+    _align_matched_reps,
     _match_reps_by_element_and_shell,
+    _representative_multiplicities,
     _select_point_group_on_analysis,
     _signed_step,
     _write_core_positions,
@@ -30,6 +35,7 @@ from scgo.symmetry.representatives import (
 from scgo.system_types.composition import AdsorbateDefinition
 
 _MIN_CORE_RMS = 0.05
+_MAX_SUBGROUP_PROBES = 8
 
 
 def _finite_group_label(analysis: Any) -> str | None:
@@ -177,9 +183,10 @@ def _accept_child(
         apply_symmetry_tags(child, sym, target_point_group=None, broken=False)
     if _core_rms(child, start, end, ref_pos) < _MIN_CORE_RMS:
         return None
-    # Exact-target snaps can leave sub-0.1 Å orbit overlaps that local relax
-    # clears; unconstrained detected-group moves must stay clash-free up front.
-    if point_group is None and _mobile_region_clashes(child, start=start, end=end):
+    if point_group is not None:
+        if not child_geometry_ok(child, start=start, end=end):
+            return None
+    elif _mobile_region_clashes(child, start=start, end=end):
         return None
     return child
 
@@ -256,22 +263,46 @@ def exchange_core_fragments(
 
     if pg is None:
         parent_pg = _finite_group_label(analysis_a)
-        if parent_pg is None:
+        pg_b = _finite_group_label(analysis_b)
+        if parent_pg is None or pg_b is None:
             return None
-        if rng.random() < 0.5:
-            shared = [
-                s
-                for s in _listed_subgroups(analysis_a, exclude={parent_pg})
-                if s in set(_listed_subgroups(analysis_b, exclude={parent_pg}))
-            ]
-            if shared:
+        subs_b = set(_listed_subgroups(analysis_b, exclude=set())) | {pg_b}
+        subs_a_proper = _listed_subgroups(analysis_a, exclude={parent_pg})
+        shared = [s for s in subs_a_proper if s in subs_b]
+        selected_common = False
+        if shared and rng.random() < 0.5:
+            try:
+                chosen = str(rng.choice(shared))
+                _select_point_group_on_analysis(analysis_a, chosen)
+                _select_point_group_on_analysis(analysis_b, chosen)
+                selected_common = True
+            except SCGOValidationError:
+                return None
+        if not selected_common:
+            if pg_b == parent_pg:
+                pass
+            elif parent_pg in subs_b:
+                try:
+                    _select_point_group_on_analysis(analysis_b, parent_pg)
+                except SCGOValidationError:
+                    return None
+            elif pg_b in set(subs_a_proper):
+                try:
+                    _select_point_group_on_analysis(analysis_a, pg_b)
+                except SCGOValidationError:
+                    return None
+            elif shared:
                 try:
                     chosen = str(rng.choice(shared))
                     _select_point_group_on_analysis(analysis_a, chosen)
                     _select_point_group_on_analysis(analysis_b, chosen)
                 except SCGOValidationError:
                     return None
-        if _finite_group_label(analysis_a) is None:
+            else:
+                return None
+        label_a = _finite_group_label(analysis_a)
+        label_b = _finite_group_label(analysis_b)
+        if label_a is None or label_a != label_b:
             return None
 
     try:
@@ -287,6 +318,8 @@ def exchange_core_fragments(
 
     pos_a = np.asarray(parent_a.get_positions()[start_a:end_a], dtype=np.float64)
     pos_b = np.asarray(parent_b.get_positions()[start_b:end_b], dtype=np.float64)
+    mults_a = _representative_multiplicities(analysis_a, frag_a)
+    mults_b = _representative_multiplicities(analysis_b, frag_b)
     matched_b = _match_reps_by_element_and_shell(
         pos_a,
         _atomic_numbers_from_atoms(parent_a[start_a:end_a]),
@@ -294,12 +327,14 @@ def exchange_core_fragments(
         pos_b,
         _atomic_numbers_from_atoms(parent_b[start_b:end_b]),
         reps_b,
+        mults_a=mults_a,
+        mults_b=mults_b,
     )
     if matched_b is None:
         return None
 
-    pos_b_aligned = _kabsch_align(pos_b, pos_a)
-    diffs = np.linalg.norm(pos_a[reps_a] - pos_b_aligned[matched_b], axis=1)
+    aligned_b_reps = _align_matched_reps(pos_b, matched_b, pos_a, reps_a)
+    diffs = np.linalg.norm(pos_a[reps_a] - aligned_b_reps, axis=1)
     # Exchange one AU site at a time. Primary site is sampled ∝ disagreement;
     # remaining sites follow descending disagreement if the primary is rejected.
     order = [int(i) for i in np.argsort(-diffs)]
@@ -310,41 +345,40 @@ def exchange_core_fragments(
     primary = int(rng.choice(len(reps_a), p=weights / total))
     ranked = [primary] + [i for i in order if i != primary]
     for site in ranked:
-        blended = pos_a[reps_a].copy()
-        blended[site] = pos_b_aligned[matched_b[site]]
-        try:
-            full = np.asarray(frag_a.reconstruct(blended), dtype=np.float64)
-        except RuntimeError:
-            continue
-        if np.allclose(full, pos_a, atol=1e-6):
-            continue
-        accepted = _accept_child(
-            _write_core_positions(parent_a, start_a, end_a, full),
-            point_group=pg,
-            n_slab=n_slab,
-            n_core=n_core,
-            adsorbate_definition=adsorbate_definition,
-            tol=tol,
-            rmsd_max=rmsd_max,
-            start=start_a,
-            end=end_a,
-            ref_pos=pos_a,
-        )
-        if accepted is not None:
-            return accepted
+        # Try full site transfer first; if geometry/clash rejects it (e.g. a
+        # stretched parent orbit), fall back to a damped single-site pull.
+        for alpha in (1.0, float(rng.uniform(0.5, 0.8)), 0.35):
+            blended = pos_a[reps_a].copy()
+            blended[site] = (1.0 - alpha) * pos_a[
+                reps_a[site]
+            ] + alpha * aligned_b_reps[site]
+            accepted = _reconstruct_accepted(
+                parent_a,
+                frag_a,
+                blended,
+                point_group=pg,
+                n_slab=n_slab,
+                n_core=n_core,
+                adsorbate_definition=adsorbate_definition,
+                tol=tol,
+                rmsd_max=rmsd_max,
+                start=start_a,
+                end=end_a,
+                ref_pos=pos_a,
+            )
+            if accepted is not None:
+                return accepted
     return None
 
 
 def _site_freedom(
     free_axes: Sequence[Sequence[Sequence[float]]], n_reps: int
-) -> list[tuple[int, float, int]]:
-    """``(n_axes, free_span, site)`` ranked most free first."""
-    ranked: list[tuple[int, float, int]] = []
+) -> list[tuple[int, int]]:
+    """``(n_axes, site)`` ranked most free first."""
+    ranked: list[tuple[int, int]] = []
     for i in range(n_reps):
         axes = free_axes[i] if i < len(free_axes) else []
-        unit = _unit_axes(axes)
-        span = float(sum(float(np.linalg.norm(ax)) for ax in unit))
-        ranked.append((len(unit), span, i))
+        ranked.append((len(_unit_axes(axes)), i))
     ranked.sort(reverse=True)
     return ranked
 
@@ -410,15 +444,8 @@ def mutate_core_fragment(
         "ref_pos": pos,
     }
 
-    def _take(accepted: Atoms | None) -> Atoms | None:
-        if accepted is None:
-            return None
-        if pg is not None and not child_geometry_ok(accepted, start=start, end=end):
-            return None
-        return accepted
-
     # 1) Freest sites: mild scale of free radial component, else kick.
-    for _n_axes, _span, site in _site_freedom(free_axes, len(reps)):
+    for _n_axes, site in _site_freedom(free_axes, len(reps)):
         axes = free_axes[site] if site < len(free_axes) else []
         unit = _unit_axes(axes)
         if not unit:
@@ -432,33 +459,30 @@ def mutate_core_fragment(
                 factor = _scale_factor(rng, free_len)
                 trial_reps = new_reps.copy()
                 trial_reps[site] = center + (delta - free) + factor * free
-                accepted = _take(
-                    _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
-                )
+                accepted = _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
                 if accepted is not None:
                     return accepted
         for strength in (0.18, 0.12, 0.08):
             trial_reps = pos[reps].copy()
             trial_reps[site] = _kick_along_axes(trial_reps[site], axes, rng, strength)
-            accepted = _take(
-                _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
-            )
+            accepted = _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
             if accepted is not None:
                 return accepted
 
-    # 2) Swap the farthest same-element representative pair.
+    # 2) Swap the farthest same-element, same-orbit-multiplicity representative pair.
+    mults = _representative_multiplicities(analysis, frag)
     pairs = [
         (i, j, float(np.linalg.norm(pos[reps[i]] - pos[reps[j]])))
         for i in range(len(reps))
         for j in range(i + 1, len(reps))
-        if int(zs[reps[i]]) == int(zs[reps[j]])
+        if int(zs[reps[i]]) == int(zs[reps[j]]) and mults[i] == mults[j]
     ]
     if not pairs:
         return None
     i, j, _d = max(pairs, key=lambda t: t[2])
     new_reps = pos[reps].copy()
     new_reps[i], new_reps[j] = new_reps[j].copy(), new_reps[i].copy()
-    return _take(_reconstruct_accepted(atoms, frag, new_reps, **accept_kw))
+    return _reconstruct_accepted(atoms, frag, new_reps, **accept_kw)
 
 
 def mutate_core_operators(
@@ -492,10 +516,18 @@ def mutate_core_operators(
     candidates = _listed_subgroups(analysis, exclude={parent_pg})
     if not candidates:
         return None
+    # Lower-order subgroups unlock more free axes; bound the number of probes.
+    candidates.sort(
+        key=lambda label: (
+            order if (order := _group_order_hint(label)) is not None else 10**6,
+            label,
+        )
+    )
+    probed_candidates = candidates[:_MAX_SUBGROUP_PROBES]
 
     pos = np.asarray(atoms.get_positions()[start:end], dtype=np.float64)
     scored: list[tuple[int, str, Any, list[int], list]] = []
-    for chosen in candidates:
+    for chosen in probed_candidates:
         sub = _analysis_for(
             atoms,
             n_slab=n_slab,

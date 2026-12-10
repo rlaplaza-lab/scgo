@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import ceil, exp, lgamma, log
+from math import ceil, exp, isfinite, lgamma, log
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
@@ -159,25 +159,35 @@ def _dimension(system_type: SystemType) -> int | None:
     return 3
 
 
-def _mobile_symbols(
+def _mobile_and_slab_counts(
     composition: Sequence[str],
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
     adsorbate_definition: AdsorbateDefinition | None,
-) -> list[str]:
-    return resolve_search_mobile_composition(
-        system_type=system_type,
-        composition=[str(symbol) for symbol in composition],
-        surface_config=surface_config,
-        adsorbate_definition=adsorbate_definition,
-    )
-
-
-def _mobile_slab_count(surface_config: SurfaceSystemConfig | None) -> int:
+) -> tuple[list[str], int]:
+    """Return ``(mobile_symbols, n_mobile_slab)`` with at most one slab partition call."""
+    policy = get_system_policy(system_type)
+    if not policy.slab_is_search_target:
+        return [str(symbol) for symbol in composition], 0
     if surface_config is None:
-        return 0
-    return len(resolve_slab_search_partition(surface_config).mobile_slab_symbols)
+        # Delegate to resolve_search_mobile_composition for canonical error message.
+        mobile = resolve_search_mobile_composition(
+            system_type=system_type,
+            composition=[str(symbol) for symbol in composition],
+            surface_config=None,
+            adsorbate_definition=adsorbate_definition,
+        )
+        return mobile, 0
+    part = resolve_slab_search_partition(surface_config)
+    mobile = list(part.mobile_slab_symbols)
+    n_mobile_slab = len(mobile)
+    if policy.has_adsorbate:
+        if adsorbate_definition is not None:
+            mobile.extend(str(s) for s in adsorbate_definition.adsorbate_symbols)
+        elif composition:
+            mobile.extend(str(s) for s in composition)
+    return mobile, n_mobile_slab
 
 
 def _site_count(
@@ -219,7 +229,17 @@ def estimate_search_complexity(
     replace that anchor; basin hopping passes its three-atom hop count here.
     The atom-count budget is a floor on the split, not the slot count itself.
     """
-    mobile = _mobile_symbols(
+    if reference_slots is not None and (
+        isinstance(reference_slots, bool)
+        or not isinstance(reference_slots, (int, float))
+        or not isfinite(reference_slots)
+        or reference_slots <= 0
+    ):
+        raise SCGOValidationError(
+            f"reference_slots must be a positive finite number, got {reference_slots!r}"
+        )
+
+    mobile, n_mobile_slab = _mobile_and_slab_counts(
         composition,
         system_type=system_type,
         surface_config=surface_config,
@@ -232,12 +252,11 @@ def estimate_search_complexity(
     core_counts = _counts(core)
     n_core = sum(core_counts)
     fragments = _fragment_counts(adsorbate_definition)
-    n_mobile_slab = _mobile_slab_count(surface_config) if dimension is None else 0
     n_sites = _site_count(
         dimension=dimension,
         n_core=n_core,
         n_fragments=sum(fragments),
-        n_mobile_slab=n_mobile_slab,
+        n_mobile_slab=n_mobile_slab if (dimension is None and fragments) else 0,
     )
     log_sites = _log_site_assignments(n_sites, fragments)
 
@@ -300,7 +319,7 @@ def _split_slots(evaluations: float, floor: int) -> tuple[int, int, bool]:
     generations = floor
     raised = False
     if population * generations + 1e-6 < budget:
-        generations = min(MAX_GENERATIONS, max(floor, ceil(budget / population)))
+        generations = min(MAX_GENERATIONS, max(floor, ceil(budget / population - 1e-9)))
         raised = generations > floor
     return population, generations, raised
 
@@ -360,7 +379,15 @@ def bh_auto_budget(
     )
     floor = _moving_atom_count(estimate.n_mobile)
     if dimension is None or estimate.n_core <= 0:
-        hops = ceil(floor * exp(GROWTH_FACTOR * estimate.log_sites))
+        if estimate.log_sites == 0.0 or GROWTH_FACTOR == 0.0:
+            hops = floor
+        else:
+            hops = ceil(
+                _capped_exp(
+                    log(floor) + GROWTH_FACTOR * estimate.log_sites,
+                    MAX_GENERATIONS,
+                )
+            )
     else:
         hops = max(floor, ceil(estimate.evaluations))
     return min(MAX_GENERATIONS, hops)

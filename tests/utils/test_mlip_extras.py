@@ -107,3 +107,64 @@ def test_unreadable_distribution_metadata_does_not_raise(monkeypatch):
 
     assert mlip_extras.installed_mlip_stacks() == (False, False, False)
     assert mlip_extras.ensure_mace_uma_not_both_installed() is None
+
+
+def test_suppress_torch_force_no_weights_only_load_env_restores_on_exit(monkeypatch):
+    import os
+
+    monkeypatch.setenv("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "1")
+    monkeypatch.delenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", raising=False)
+
+    with mlip_extras.suppress_torch_force_no_weights_only_load_env():
+        assert "TORCH_FORCE_WEIGHTS_ONLY_LOAD" not in os.environ
+        assert "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD" not in os.environ
+
+    assert os.environ["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] == "1"
+    assert "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD" not in os.environ
+
+
+def test_suppress_torch_force_no_weights_only_load_env_restores_on_exception(
+    monkeypatch,
+):
+    import os
+
+    monkeypatch.setenv("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "0")
+    monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        mlip_extras.suppress_torch_force_no_weights_only_load_env(),
+    ):
+        assert "TORCH_FORCE_WEIGHTS_ONLY_LOAD" not in os.environ
+        raise RuntimeError("boom")
+
+    assert os.environ["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] == "0"
+    assert os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] == "1"
+
+
+def test_infer_model_name_guards_non_string_name_and_strips_version_regex():
+    class _NonStrName:
+        name = 12345
+
+    class _VersionedName:
+        name = "UPET-pet-val-v1.5.0"
+
+    class _StandardVersionedName:
+        name = "UPET-pet-mad-s-v1.5.0"
+
+    assert (
+        mlip_extras.infer_model_name_from_calculator(_NonStrName(), prefixes=("UPET-",))
+        is None
+    )
+    assert (
+        mlip_extras.infer_model_name_from_calculator(
+            _VersionedName(), prefixes=("UPET-",), strip_version_suffix=True
+        )
+        == "pet-val"
+    )
+    assert (
+        mlip_extras.infer_model_name_from_calculator(
+            _StandardVersionedName(), prefixes=("UPET-",), strip_version_suffix=True
+        )
+        == "pet-mad-s"
+    )

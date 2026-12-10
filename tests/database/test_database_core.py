@@ -7,6 +7,8 @@ the current SCGO database APIs.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import gc
 import os
 import sqlite3
@@ -30,7 +32,6 @@ from scgo.database import (
 )
 from scgo.database.discovery import (
     DatabaseDiscovery,
-    clear_discovery_cache,
     list_discovered_db_paths_with_run,
 )
 from scgo.database.exceptions import DatabaseSetupError
@@ -216,25 +217,31 @@ class TestDatabaseSetupAndFlow:
 
         assert db_file.exists()
 
-        conn = sqlite3.connect(db_file)
-        try:
+        with contextlib.closing(sqlite3.connect(db_file)) as conn:
             cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table';")
             tables = {row[0] for row in cursor.fetchall()}
             cursor.close()
-        finally:
-            conn.close()
 
         assert "systems" in tables
 
-        conn = sqlite3.connect(db_file)
-        try:
+        with contextlib.closing(sqlite3.connect(db_file)) as conn:
             cursor = conn.execute("PRAGMA table_info(systems);")
             systems_columns = {row[1] for row in cursor.fetchall()}
             cursor.close()
-        finally:
-            conn.close()
 
         assert {"id", "energy", "fmax"}.issubset(systems_columns)
+
+        with contextlib.closing(sqlite3.connect(db_file)) as conn:
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+        assert "idx_systems_relaxed_raw_score_json" in indexes
+        assert "idx_systems_final_unique_json" in indexes
+        assert "idx_systems_relaxed_json" not in indexes
+        assert "idx_systems_raw_score_json" not in indexes
 
     def test_database_error_handling(self, tmp_path, pt3_atoms):
         """Invalid candidates are handled gracefully."""
@@ -374,6 +381,118 @@ class TestDatabaseConnections:
         with get_connection(tmp_path / "test.db") as db:
             assert isinstance(db.get_all_relaxed_candidates(), list)
 
+    def test_wrapped_managed_connection_commits_inside_except_block(
+        self, tmp_path, pt2_atoms
+    ):
+        """Ephemeral managed_connection must commit even inside an active except block."""
+        from ase_ga.data import DataConnection
+
+        from scgo.database.connection import _patch_ase_managed_connection
+
+        # Patching must be idempotent.
+        _patch_ase_managed_connection()
+
+        with _setup_test_db(
+            tmp_path, "except_commit.db", pt2_atoms, initial_candidate=None
+        ) as (_da, db_path):
+            pass
+
+        # Use an unentered DataConnection so managed_connection uses an ephemeral handle.
+        da = DataConnection(str(db_path))
+        assert da.c.connection is None
+
+        try:
+            raise ValueError("outer exception")
+        except ValueError:
+            with da.c.managed_connection() as conn:
+                conn.execute(
+                    "INSERT INTO systems (username, numbers, positions, cell) "
+                    "VALUES ('inside_except', '[78,78]', '[[0,0,0],[2.5,0,0]]', "
+                    "'[[10,0,0],[0,10,0],[0,0,10]]')"
+                )
+
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            usernames = {row[0] for row in conn.execute("SELECT username FROM systems")}
+        assert "inside_except" in usernames
+
+    def test_get_connection_preserves_wal_mode_on_read_and_validates_pragmas(
+        self, tmp_path, pt2_atoms
+    ):
+        """Default wal_mode=None preserves WAL; invalid PRAGMA args fail cleanly."""
+        with _setup_test_db(
+            tmp_path,
+            "wal_preserve.db",
+            pt2_atoms,
+            initial_candidate=pt2_atoms,
+            enable_wal_mode=True,
+        ) as (_da, db_path):
+            pass
+
+        # Default reader (wal_mode=None) must NOT downgrade WAL to DELETE.
+        with get_connection(db_path) as db, db.c.managed_connection() as conn:
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            assert mode.lower() == "wal"
+
+        # Explicit wal_mode=False switches journal_mode to DELETE.
+        with (
+            get_connection(db_path, wal_mode=False) as db,
+            db.c.managed_connection() as conn,
+        ):
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            assert mode.lower() == "delete"
+
+        # Invalid PRAGMA arguments (negative, zero, or bool) raise SCGOValidationError.
+        for bad_kwargs in (
+            {"busy_timeout": -1},
+            {"busy_timeout": True},
+            {"cache_size_mb": 0},
+            {"cache_size_mb": -4},
+            {"cache_size_mb": True},
+        ):
+            with (
+                pytest.raises(SCGOValidationError),
+                get_connection(db_path, **bad_kwargs),
+            ):
+                pass
+
+    def test_get_connection_and_scgo_data_connection_rollback_on_exception(
+        self, tmp_path, pt2_atoms
+    ):
+        """Uncommitted writes roll back when exiting get_connection or SCGODataConnection on error."""
+        insert_sql = (
+            "INSERT INTO systems (username, numbers, positions, cell) "
+            "VALUES (?, '[78,78]', '[[0,0,0],[2.5,0,0]]', "
+            "'[[10,0,0],[0,10,0],[0,0,10]]')"
+        )
+
+        with _setup_test_db(tmp_path, "rb.db", pt2_atoms, initial_candidate=None) as (
+            _da,
+            db_path,
+        ):
+            pass
+
+        with (
+            pytest.raises(RuntimeError, match="abort_get_conn"),
+            get_connection(db_path) as db,
+        ):
+            db.c.connection.execute(insert_sql, ("should_rollback_gc",))
+            raise RuntimeError("abort_get_conn")
+
+        with (
+            pytest.raises(RuntimeError, match="abort_scgo_dc"),
+            setup_database(
+                tmp_path, "rb.db", pt2_atoms, remove_existing=False
+            ) as scgo_da,
+        ):
+            scgo_da._da.c.__enter__()
+            scgo_da._da.c.connection.execute(insert_sql, ("should_rollback_scgo",))
+            raise RuntimeError("abort_scgo_dc")
+
+        with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+            usernames = {row[0] for row in conn.execute("SELECT username FROM systems")}
+        assert "should_rollback_gc" not in usernames
+        assert "should_rollback_scgo" not in usernames
+
 
 class TestTransactions:
     """Transaction management utilities."""
@@ -503,7 +622,7 @@ class TestTransactions:
             )
 
     def test_retry_transaction_retries_body_operational_error(
-        self, tmp_path, pt2_atoms
+        self, tmp_path, pt2_atoms, monkeypatch
     ):
         """Body-raised retryable errors must retry (callable API, not yield CM)."""
         with _setup_test_db(tmp_path, "test.db", pt2_atoms, initial_candidate=None) as (
@@ -514,6 +633,7 @@ class TestTransactions:
 
         from scgo.database.sync import RetryConfig, retry_transaction
 
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
         attempts = {"n": 0}
 
         def _flaky(conn):
@@ -536,6 +656,88 @@ class TestTransactions:
             )
         assert result == "ok"
         assert attempts["n"] == 2
+
+    def test_retry_transaction_savepoint_prevents_duplicate_writes_in_open_tx(
+        self, tmp_path, pt2_atoms, monkeypatch
+    ):
+        """Nested SAVEPOINT rolls back failed attempt writes without aborting outer tx."""
+        from scgo.database.sync import RetryConfig, retry_transaction
+
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
+        with _setup_test_db(
+            tmp_path, "savepoint.db", pt2_atoms, initial_candidate=None
+        ) as (_da, db_path):
+            pass
+
+        insert_sql = (
+            "INSERT INTO systems (username, numbers, positions, cell) "
+            "VALUES (?, '[78,78]', '[[0,0,0],[2.5,0,0]]', "
+            "'[[10,0,0],[0,10,0],[0,0,10]]')"
+        )
+        attempts = {"n": 0}
+
+        def _flaky_inner(conn):
+            attempts["n"] += 1
+            conn.execute(insert_sql, (f"inner_attempt_{attempts['n']}",))
+            if attempts["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return "done"
+
+        with (
+            get_connection(db_path) as db,
+            db.c.managed_connection() as conn,
+        ):
+            conn.execute(insert_sql, ("outer_row",))
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            assert conn.in_transaction
+
+            res = retry_transaction(
+                db,
+                _flaky_inner,
+                config=RetryConfig(max_retries=3, initial_delay=0.01),
+            )
+            assert res == "done"
+            assert attempts["n"] == 2
+            assert conn.in_transaction
+            conn.commit()
+
+        with contextlib.closing(sqlite3.connect(str(db_path))) as raw:
+            usernames = [row[0] for row in raw.execute("SELECT username FROM systems")]
+        assert "outer_row" in usernames
+        assert "inner_attempt_1" not in usernames
+        assert "inner_attempt_2" in usernames
+
+    def test_transaction_validates_isolation_level_and_rolls_back_on_base_exception(
+        self, tmp_path, pt2_atoms
+    ):
+        """Non-string isolation_level raises SCGOValidationError; BaseException rolls back."""
+        with _setup_test_db(
+            tmp_path, "base_exc.db", pt2_atoms, initial_candidate=None
+        ) as (_da, db_path):
+            pass
+
+        with get_connection(db_path) as db:
+            with (
+                pytest.raises(SCGOValidationError, match="Invalid isolation level"),
+                database_transaction(db, isolation_level=123),  # type: ignore[arg-type]
+            ):
+                pass
+
+            with (
+                pytest.raises(KeyboardInterrupt),
+                database_transaction(db) as conn,
+            ):
+                conn.execute(
+                    "INSERT INTO systems (username, numbers, positions, cell) "
+                    "VALUES ('kb_int', '[78,78]', '[[0,0,0],[2.5,0,0]]', "
+                    "'[[10,0,0],[0,10,0],[0,0,10]]')"
+                )
+                raise KeyboardInterrupt
+
+        with contextlib.closing(sqlite3.connect(str(db_path))) as raw:
+            usernames = {row[0] for row in raw.execute("SELECT username FROM systems")}
+        assert "kb_int" not in usernames
 
 
 class TestFilesystemSync:
@@ -667,7 +869,8 @@ class TestFilesystemSync:
         assert any("flaky body: recovered after 1 retries" in m for m in messages)
         assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
-    def test_database_retry_oserror_exception_types(self):
+    def test_database_retry_oserror_exception_types(self, monkeypatch):
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
         attempts = []
 
         def flaky_operation():
@@ -683,6 +886,51 @@ class TestFilesystemSync:
         )
         assert result == "success"
         assert len(attempts) == 3
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            FileNotFoundError(errno.ENOENT, "no such file"),
+            PermissionError(errno.EACCES, "permission denied"),
+            IsADirectoryError(errno.EISDIR, "is a directory"),
+        ],
+    )
+    def test_database_retry_skips_permanent_os_errors(self, monkeypatch, exc):
+        """Permanent filesystem errors must not be retried."""
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
+        attempts = {"n": 0}
+
+        def _fail():
+            attempts["n"] += 1
+            raise exc
+
+        with pytest.raises(type(exc)):
+            database_retry(_fail, config=RetryConfig(max_retries=4, initial_delay=0.01))
+        assert attempts["n"] == 1
+
+    def test_database_retry_retries_transient_errno_and_busy_and_applies_jitter(
+        self, monkeypatch
+    ):
+        """Transient errnos and 'busy' sqlite errors retry; get_delay applies jitter."""
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
+        attempts = {"n": 0}
+
+        def _flaky():
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise OSError(errno.EAGAIN, "resource temporarily unavailable")
+            if attempts["n"] == 2:
+                raise sqlite3.OperationalError("database table is busy")
+            return "ok"
+
+        cfg = RetryConfig(max_retries=4, initial_delay=1.0, max_delay=2.0)
+        assert database_retry(_flaky, config=cfg) == "ok"
+        assert attempts["n"] == 3
+
+        for attempt in range(4):
+            cap = min(cfg.initial_delay * (cfg.backoff_factor**attempt), cfg.max_delay)
+            delays = [cfg.get_delay(attempt) for _ in range(25)]
+            assert all(0.5 * cap <= d <= cap for d in delays)
 
 
 class TestDiscovery:
@@ -738,7 +986,6 @@ class TestDiscovery:
         GO may query before any DB exists, then write one; or load prior DBs
         then write the current run. Same-process TS reload must see all of them.
         """
-        clear_discovery_cache()
         discovery = DatabaseDiscovery(tmp_path)
         atoms = Atoms("Pt3")
 
@@ -887,13 +1134,10 @@ class TestRobustness:
         ) as (_da, _db_path):
             pass
 
-        conn = sqlite3.connect(str(tmp_path / "test.db"))
-        try:
+        with contextlib.closing(sqlite3.connect(str(tmp_path / "test.db"))) as conn:
             cur = conn.execute("PRAGMA journal_mode;")
             mode = cur.fetchone()[0]
             cur.close()
-        finally:
-            conn.close()
 
         assert mode.lower() == "wal"
 
@@ -991,6 +1235,7 @@ class TestRobustness:
             raise OSError("simulated delete failure")
 
         monkeypatch.setattr(os, "remove", _boom)
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
         with pytest.raises(DatabaseSetupError, match="Failed to remove database"):
             setup_database(
                 tmp_path,
@@ -998,6 +1243,87 @@ class TestRobustness:
                 pt2_atoms,
                 remove_existing=True,
             )
+
+    @pytest.mark.parametrize(
+        "bad_name", ["../escape.db", "sub/a.db", r"sub\a.db", ".."]
+    )
+    def test_setup_database_rejects_path_traversal_filename(
+        self, tmp_path, pt2_atoms, bad_name
+    ):
+        with pytest.raises(SCGOValidationError, match="Invalid db_filename"):
+            setup_database(tmp_path, bad_name, pt2_atoms)
+
+    def test_setup_database_validates_initial_candidate_stoichiometry(
+        self, tmp_path, pt2_atoms
+    ):
+        wrong_candidate = Atoms("Au2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        with pytest.raises(SCGOValidationError, match="initial_candidate composition"):
+            setup_database(
+                tmp_path,
+                "bad_init.db",
+                pt2_atoms,
+                initial_candidate=wrong_candidate,
+            )
+
+    def test_setup_database_aux_file_cleanup_ordering(
+        self, tmp_path, pt2_atoms, monkeypatch
+    ):
+        """Do not delete aux files on reuse; delete aux files AFTER db_file on recreate."""
+        da = setup_database(
+            tmp_path,
+            "aux.db",
+            pt2_atoms,
+            initial_candidate=pt2_atoms,
+            remove_existing=True,
+            enable_wal_mode=True,
+        )
+        close_data_connection(da)
+
+        db_file = tmp_path / "aux.db"
+        wal_file = tmp_path / "aux.db-wal"
+        shm_file = tmp_path / "aux.db-shm"
+        wal_file.write_bytes(b"simulated-wal")
+        shm_file.write_bytes(b"simulated-shm")
+
+        removed: list[str] = []
+        real_remove = os.remove
+
+        def _tracking_remove(path, *args, **kwargs):
+            removed.append(str(path))
+            return real_remove(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "remove", _tracking_remove)
+
+        # Reusing an existing DB must NOT call os.remove on sidecars even if remove_aux_files=True.
+        da_reused = setup_database(
+            tmp_path,
+            "aux.db",
+            pt2_atoms,
+            remove_existing=False,
+            remove_aux_files=True,
+            enable_wal_mode=True,
+        )
+        close_data_connection(da_reused)
+        assert removed == []
+
+        # Recreating with remove_existing=True MUST delete db_file FIRST, then sidecars.
+        wal_file.write_bytes(b"simulated-wal")
+        shm_file.write_bytes(b"simulated-shm")
+        da_recreated = setup_database(
+            tmp_path,
+            "aux.db",
+            pt2_atoms,
+            remove_existing=True,
+            remove_aux_files=False,
+        )
+        close_data_connection(da_recreated)
+        assert str(db_file.resolve()) in removed
+        assert str(wal_file.resolve()) in removed
+        assert removed.index(str(db_file.resolve())) < removed.index(
+            str(wal_file.resolve())
+        )
+        assert not wal_file.exists()
+        assert not shm_file.exists()
 
 
 class TestDatabaseStreaming:
@@ -1026,7 +1352,7 @@ class TestDatabaseStreaming:
             assert isinstance(atoms_obj, Atoms)
             count += 1
 
-        assert count > 0
+        assert count == 10
 
     def test_iter_database_minima_chunked(self, tmp_path, rng, monkeypatch):
         """Ensure streaming honors chunk_size and does not call get_all_relaxed_candidates."""
@@ -1096,7 +1422,7 @@ class TestDatabaseStreaming:
         items = list(iter_database_minima(db_file))
 
         # Ensure streaming returned remaining rows and skipped the failing one
-        assert len(items) >= 2
+        assert len(items) == 2
         assert any(
             "Failed to decode atoms id=" in rec.message
             for rec in caplog.records
@@ -1123,7 +1449,7 @@ class TestDatabaseStreaming:
             assert get_tag(atoms_obj, "raw_score") == pytest.approx(-energy)
         assert len(set(row_ids)) == n_rows
 
-        with sqlite3.connect(db_file) as raw:
+        with contextlib.closing(sqlite3.connect(db_file)) as raw:
             db_ids = {
                 row[0]
                 for row in raw.execute(
@@ -1134,7 +1460,7 @@ class TestDatabaseStreaming:
         assert set(row_ids) == db_ids
 
     def test_streaming_does_not_issue_bulk_select_star(self, tmp_path, monkeypatch):
-        """Chunk load uses ``WHERE id IN``; no unbounded ``SELECT *`` or N get_atoms."""
+        """Primary query projects ASE columns directly; no ``SELECT *``, ``WHERE id IN``, or N get_atoms."""
         from ase_ga.data import DataConnection
 
         db_file = _build_relaxed_db(tmp_path, "stream_no_bulk.db", 4)
@@ -1150,26 +1476,19 @@ class TestDatabaseStreaming:
         yielded, statements = _stream_with_recording_connection(db_file)
 
         assert len(yielded) == 4
-        unbounded = [
-            s
-            for s in statements
-            if "SELECT * FROM systems" in s and "WHERE ID IN" not in s.upper()
-        ]
-        assert unbounded == [], f"unexpected unbounded bulk query: {unbounded}"
-        assert any("WHERE ID IN" in s.upper() for s in statements)
+        assert not any("SELECT * FROM systems" in s for s in statements)
+        assert not any("WHERE ID IN" in s.upper() for s in statements)
+        assert any("SELECT systems.id," in s for s in statements)
         assert get_atoms_calls == []
 
-    def test_streaming_survives_failing_bulk_query(self, tmp_path):
-        """A failing bulk id-IN query must fall back without ``UnboundLocalError``."""
+    def test_streaming_survives_failing_projected_query(self, tmp_path):
+        """A failing projected query must fall back to per-id get_atoms cleanly."""
         n_rows = 4
         db_file = _build_relaxed_db(tmp_path, "stream_failure.db", n_rows)
 
-        try:
-            yielded, _statements = _stream_with_recording_connection(
-                db_file, fail_on="WHERE id IN"
-            )
-        except UnboundLocalError as exc:  # pragma: no cover - regression guard
-            pytest.fail(f"chunk loader leaked UnboundLocalError: {exc}")
+        yielded, _statements = _stream_with_recording_connection(
+            db_file, fail_on="systems.positions"
+        )
 
         assert len(yielded) == n_rows
         assert sorted(e for e, _ in yielded) == [10.0 + i for i in range(n_rows)]
@@ -1178,11 +1497,14 @@ class TestDatabaseStreaming:
 class TestRunIdPersistence:
     """Persisting ``run_id`` back into database rows."""
 
-    def test_persisted_run_id_is_queryable_via_ase_select(self, tmp_path):
-        """``persist=True`` must update ASE's key-index tables, not just JSON."""
+    def test_persisted_run_id_is_queryable_via_ase_select(self, tmp_path, monkeypatch):
+        """``persist=True`` updates ASE key-index tables, skips already-tagged rows, and retries locks."""
         from ase.db import connect as ase_db_connect
+        from ase.db.sqlite import SQLite3Database
 
         from scgo.database.helpers import extract_minima_from_database_file
+
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
 
         run_dir = tmp_path / "run_20250101_000000_000000"
         run_dir.mkdir(parents=True)
@@ -1190,11 +1512,30 @@ class TestRunIdPersistence:
         db_file = _build_relaxed_db(run_dir, "ga_go.db", n_rows)
 
         run_id = "run_persist_index"
+        update_calls = {"n": 0}
+        real_update = SQLite3Database.update
+
+        def _flaky_update(self, *args, **kwargs):
+            update_calls["n"] += 1
+            if update_calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_update(self, *args, **kwargs)
+
+        monkeypatch.setattr(SQLite3Database, "update", _flaky_update)
+
         minima = extract_minima_from_database_file(db_file, run_id, persist=True)
         assert len(minima) == n_rows
+        # Attempt 1 failed on first row; attempt 2 updated all 3 rows.
+        assert update_calls["n"] == 1 + n_rows
 
         with ase_db_connect(str(db_file)) as ase_db:
             selected = list(ase_db.select(run_id=run_id))
 
         assert len(selected) == n_rows
         assert all(row.key_value_pairs.get("run_id") == run_id for row in selected)
+
+        # Second call with same run_id must skip rows already carrying run_id (0 updates).
+        update_calls["n"] = 0
+        minima2 = extract_minima_from_database_file(db_file, run_id, persist=True)
+        assert len(minima2) == n_rows
+        assert update_calls["n"] == 0

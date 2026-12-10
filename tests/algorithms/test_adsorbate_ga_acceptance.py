@@ -115,8 +115,7 @@ def _mutation_succeeds(
         breathing_max_inner_attempts=12,
         in_plane_slide_max_inner_attempts=12,
     )
-    if op_name not in name_map:
-        return True
+    assert op_name in name_map, f"{op_name} missing from {sorted(name_map)}"
     for attempt in range(MAX_MUTATION_ATTEMPTS):
         op = ops[name_map[op_name]]
         if hasattr(op, "rng"):

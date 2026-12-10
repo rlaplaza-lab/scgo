@@ -136,9 +136,10 @@ def test_pairwise_cleanup_even_without_errors(monkeypatch):
 
 def test_transition_state_results_do_not_retain_calculators(tmp_path):
     """Returned ts_results must not carry an attached calculator object."""
+    create_cu2_ts_searches_dir(tmp_path, n_minima=2)
     params = {"calculator": "EMT", "calculator_kwargs": {}}
     results = run_transition_state_search(
-        composition=["H", "H"],
+        composition=["Cu", "Cu"],
         system_type="gas_cluster",
         output_dir=tmp_path,
         params=params,
@@ -149,10 +150,12 @@ def test_transition_state_results_do_not_retain_calculators(tmp_path):
         neb_steps=10,
     )
     assert isinstance(results, list)
+    assert len(results) > 0
     for r in results:
-        ts = r.get("transition_state")
-        if ts is not None:
-            assert ts.calc is None
+        for key in ("transition_state", "reactant_structure", "product_structure"):
+            atoms = r.get(key)
+            if atoms is not None:
+                assert atoms.calc is None
 
 
 @pytest.mark.requires_cuda
@@ -170,9 +173,13 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
 
     from scgo.utils.run_helpers import get_calculator_class as _orig_get
 
+    create_cu2_ts_searches_dir(tmp_path, n_minima=2)
+    instantiated = {"count": 0}
+
     class GpuDummy(EMT):
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
+            instantiated["count"] += 1
             if torch.cuda.is_available():
                 # allocate a tiny tensor to tag this instance
                 self._buf = torch.zeros(1, device="cuda")
@@ -192,7 +199,7 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
 
     # baseline memory
     before = torch.cuda.memory_allocated()
-    run_transition_state_search(
+    res1 = run_transition_state_search(
         composition=["Cu", "Cu"],
         system_type="gas_cluster",
         output_dir=str(tmp_path),
@@ -207,7 +214,7 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
 
     gc.collect()
     mid = torch.cuda.memory_allocated()
-    run_transition_state_search(
+    res2 = run_transition_state_search(
         composition=["Cu", "Cu"],
         system_type="gas_cluster",
         output_dir=str(tmp_path),
@@ -221,6 +228,9 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
     gc.collect()
     after = torch.cuda.memory_allocated()
 
+    assert len(res1) > 0
+    assert len(res2) > 0
+    assert instantiated["count"] >= 2
     # allow a small tolerance for driver bookkeeping
     assert mid <= before + 10_000_000
     assert after <= before + 10_000_000

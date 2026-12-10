@@ -7,6 +7,7 @@ from math import ceil, exp, log, log1p
 import pytest
 from ase.build import fcc111
 
+from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import resolve_slab_search_partition
 from scgo.system_types import AdsorbateDefinition, SystemType
@@ -315,3 +316,65 @@ class TestResolver:
         assert auto_niter_ts(["Pt"]) == 174
         assert auto_population_size(["Pt"] * 10) == 86
         assert auto_niter(["Pt"] * 10) == 86
+
+
+def test_bh_auto_budget_handles_huge_log_sites_without_overflow(monkeypatch):
+    from scgo.utils import search_budget
+
+    huge = search_budget.ComplexityEstimate(
+        n_core=0,
+        n_mobile=4,
+        dimension=None,
+        log_core=0.0,
+        log_sites=1e6,
+        evaluations=1000.0,
+    )
+    monkeypatch.setattr(
+        search_budget, "estimate_search_complexity", lambda *_a, **_k: huge
+    )
+    assert bh_auto_budget([], system_type="surface_adsorbate") == 1000
+
+
+@pytest.mark.parametrize("bad_slots", [0, -5, float("nan"), float("inf"), True])
+def test_estimate_search_complexity_rejects_invalid_reference_slots(bad_slots):
+    with pytest.raises(SCGOValidationError, match="reference_slots"):
+        estimate_search_complexity(["Pt"] * 4, reference_slots=bad_slots)
+
+
+def test_split_slots_epsilon_avoids_spurious_generation_bump():
+    # Exact multiple with tiny float noise above 1000 * 200 should not bump to 201.
+    population, generations, raised = _split_slots(1000 * 200 + 1e-7, floor=80)
+    assert (population, generations) == (1000, 200)
+    assert raised is True
+
+
+def test_estimate_search_complexity_resolves_slab_partition_once(monkeypatch):
+    from scgo.utils import search_budget
+
+    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
+    config = SurfaceSystemConfig(
+        slab=slab,
+        fix_all_slab_atoms=False,
+        n_relax_top_slab_layers=1,
+    )
+    definition = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["H", "H"],
+        adsorbate_fragment_lengths=[1, 1],
+    )
+    calls = 0
+    real = search_budget.resolve_slab_search_partition
+
+    def counting(cfg):
+        nonlocal calls
+        calls += 1
+        return real(cfg)
+
+    monkeypatch.setattr(search_budget, "resolve_slab_search_partition", counting)
+    estimate_search_complexity(
+        ["H", "H"],
+        system_type="surface_adsorbate",
+        surface_config=config,
+        adsorbate_definition=definition,
+    )
+    assert calls == 1

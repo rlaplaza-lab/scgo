@@ -8,26 +8,21 @@ from ase import Atoms
 from ase.build import fcc111, graphene
 
 from scgo.cluster_adsorbate.sites import (
+    clear_surface_site_cache,
     compute_surface_site_candidates,
     count_site_candidates,
     filter_sites_to_outward,
     get_or_compute_planar_layer_site_candidates,
+    get_or_compute_surface_site_candidates,
     planar_layer_site_candidates,
 )
 
 
-def _unique_in_plane_nn_pairs(layer: Atoms, axis: int = 2) -> set[tuple[int, int]]:
-    """Unordered nearest-neighbour pairs of an in-plane projection."""
-    pos = np.asarray(layer.get_positions(), dtype=float)
-    in_plane = [i for i in (0, 1, 2) if i != axis]
-    pairs: set[tuple[int, int]] = set()
-    for i, pi in enumerate(pos):
-        deltas = pos - pi
-        d2 = deltas[:, in_plane[0]] ** 2 + deltas[:, in_plane[1]] ** 2
-        d2[i] = np.inf
-        j = int(np.argmin(d2))
-        pairs.add((min(i, j), max(i, j)))
-    return pairs
+@pytest.fixture(autouse=True)
+def _clear_site_cache() -> None:
+    clear_surface_site_cache()
+    yield
+    clear_surface_site_cache()
 
 
 def test_planar_layer_site_candidates_for_graphene() -> None:
@@ -35,16 +30,15 @@ def test_planar_layer_site_candidates_for_graphene() -> None:
     sites = planar_layer_site_candidates(layer, surface_normal_axis=2)
     assert count_site_candidates(sites) > 0
     assert len(sites["vertex"]) == len(layer)
+    assert [s.site_index for s in sites["vertex"]] == list(range(len(layer)))
     assert all(np.allclose(s.normal, [0.0, 0.0, 1.0]) for s in sites["vertex"])
     assert all(np.allclose(s.normal, [0.0, 0.0, 1.0]) for s in sites["edge"])
 
-    # Every unique nearest-neighbour pair yields exactly one bridge site; the
-    # nearest-neighbour relation is asymmetric, so pairs (i, j) with j < i must
-    # not be discarded.
-    expected_pairs = _unique_in_plane_nn_pairs(layer)
-    assert len(sites["edge"]) == len(expected_pairs)
+    # A 2x2 periodic graphene supercell has 8 atoms x 3 bonds / 2 = 12 unique
+    # C-C bridge sites, including bonds crossing the periodic cell boundaries.
+    assert len(sites["edge"]) == 12
     anchors = [tuple(np.round(s.anchor, 6)) for s in sites["edge"]]
-    assert len(set(anchors)) == len(anchors)
+    assert len(set(anchors)) == 12
 
     # Hollow (facet) sites: a 2x2 graphene supercell has 4 hexagon-centre
     # hollow sites at 1.42 A from each of their 3 nearest C atoms.
@@ -69,9 +63,6 @@ def test_planar_layer_site_candidates_collinear_no_facet() -> None:
 
 def test_get_or_compute_planar_layer_site_candidates_caches() -> None:
     """The cached getter must return identical objects for the same geometry."""
-    from scgo.cluster_adsorbate.sites import clear_surface_site_cache
-
-    clear_surface_site_cache()
     layer = graphene(size=(2, 2, 1), vacuum=8.0)
     a = get_or_compute_planar_layer_site_candidates(layer, surface_normal_axis=2)
     b = get_or_compute_planar_layer_site_candidates(layer, surface_normal_axis=2)
@@ -125,3 +116,83 @@ def test_filter_sites_to_outward_drops_downward_normals() -> None:
 
     # The cached input dict must never be mutated in place.
     assert count_site_candidates(unfiltered) > count_site_candidates(filtered)
+
+
+def test_linear_cluster_edge_normal_is_perpendicular_to_chain_axis() -> None:
+    """Linear clusters must emit an edge normal perpendicular to the chain axis."""
+    for axis_vec in ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]):
+        axis = np.asarray(axis_vec, dtype=float)
+        chain = Atoms(
+            "Pt4",
+            positions=[k * 2.5 * axis for k in range(4)],
+            pbc=False,
+        )
+        sites = compute_surface_site_candidates(chain)
+        assert len(sites["vertex"]) == 2
+        assert len(sites["edge"]) == 1
+        edge_normal = sites["edge"][0].normal
+        assert np.linalg.norm(edge_normal) == pytest.approx(1.0, abs=1e-10)
+        assert abs(float(np.dot(edge_normal, axis))) < 1e-10
+
+
+def test_non_periodic_planar_cluster_emits_both_facet_normals() -> None:
+    """Free-standing planar cluster exposes both +normal and -normal faces."""
+    square = Atoms(
+        "Pt4",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [2.5, 2.5, 0.0], [0.0, 2.5, 0.0]],
+        pbc=False,
+    )
+    sites = compute_surface_site_candidates(square)
+    assert len(sites["facet"]) == 2
+    assert np.allclose(sites["facet"][0].normal, -sites["facet"][1].normal)
+
+
+def test_surface_site_cache_distinguishes_pbc() -> None:
+    """Identical planar positions with different PBC must not collide in cache."""
+    pos = [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [2.5, 2.5, 0.0], [0.0, 2.5, 0.0]]
+    gas_square = Atoms("Pt4", positions=pos, cell=[10.0, 10.0, 10.0], pbc=False)
+    slab_square = Atoms(
+        "Pt4", positions=pos, cell=[10.0, 10.0, 10.0], pbc=[True, True, False]
+    )
+    gas_sites = get_or_compute_surface_site_candidates(gas_square)
+    slab_sites = get_or_compute_surface_site_candidates(slab_square)
+    assert count_site_candidates(gas_sites) > 0
+    assert count_site_candidates(slab_sites) == 0
+
+
+def test_planar_hollow_sites_on_buckled_shifted_periodic_slab() -> None:
+    """Shifting atoms outside [0, 1) and buckling z preserves all periodic hollows."""
+    from ase.geometry import get_distances
+
+    # 1) Shifted graphene still yields all 12 periodic bridges and 4 hollows.
+    graphene_layer = graphene(size=(2, 2, 1), vacuum=8.0)
+    gpos = graphene_layer.get_positions().copy()
+    gpos[:, 0] += 7.3
+    gpos[:, 1] -= 5.1
+    graphene_layer.set_positions(gpos)
+    gsites = planar_layer_site_candidates(graphene_layer, surface_normal_axis=2)
+    assert len(gsites["edge"]) == 12
+    assert len(gsites["facet"]) == 4
+
+    # 2) On a shifted, buckled triangular fcc(111) monolayer (unique 3-fold hollows),
+    # each hollow's z equals the mean z of its 3 true MIC nearest neighbors.
+    layer = fcc111("Pt", size=(2, 2, 1), vacuum=8.0)
+    pos = layer.get_positions().copy()
+    pos[:, 0] += 7.3
+    pos[:, 1] -= 5.1
+    pos[:, 2] += np.linspace(0.0, 0.4, len(pos))
+    layer.set_positions(pos)
+
+    sites = planar_layer_site_candidates(layer, surface_normal_axis=2)
+    assert len(sites["facet"]) == 8
+
+    cell = layer.cell.array
+    pbc = layer.get_pbc()
+    flat_atoms = pos.copy()
+    flat_atoms[:, 2] = 0.0
+    for facet in sites["facet"]:
+        q = np.array([[facet.anchor[0], facet.anchor[1], 0.0]], dtype=float)
+        _, dists = get_distances(q, flat_atoms, cell=cell, pbc=pbc)
+        nearest3 = np.argsort(dists[0])[:3]
+        expected_z = float(np.mean(pos[nearest3, 2]))
+        assert facet.anchor[2] == pytest.approx(expected_z, abs=1e-6)

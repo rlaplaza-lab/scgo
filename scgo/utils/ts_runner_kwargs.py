@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import numbers
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, get_args
 
 from scgo.calculators.torchsim_params import build_torchsim_params
 from scgo.exceptions import (
@@ -11,7 +12,11 @@ from scgo.exceptions import (
 )
 from scgo.param_presets import TS_POSTPROCESS_DEFAULTS, get_ts_defaults
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.system_types import ConnectivityFactorInput, SystemType, get_system_policy
+from scgo.system_types import (
+    ConnectivityFactorInput,
+    SystemType,
+    validate_system_type_settings,
+)
 from scgo.utils.calculator_names import normalize_calculator_name
 from scgo.utils.torchsim_policy import resolve_ts_torchsim_flags
 
@@ -171,11 +176,17 @@ def coerce_ts_params_to_runner_kwargs(
             "ts_params is required. Build with get_ts_search_params(system_type=...)."
         )
 
-    calc_name = normalize_calculator_name(str(ts_params["calculator"]))
-    if system_type not in SystemType.__args__:
+    raw_calc = ts_params.get("calculator")
+    if not isinstance(raw_calc, str) or not raw_calc.strip():
+        raise SCGOValidationError(
+            "ts_params must include a non-empty 'calculator' string."
+        )
+    calc_name = normalize_calculator_name(raw_calc)
+    valid_system_types = get_args(SystemType)
+    if system_type not in valid_system_types:
         raise SCGOValidationError(
             f"Unsupported system_type={system_type!r}; "
-            f"expected one of {SystemType.__args__!r}."
+            f"expected one of {valid_system_types!r}."
         )
     unknown_keys = sorted(set(ts_params) - _TS_PARAM_ALLOWLIST)
     if unknown_keys:
@@ -201,18 +212,31 @@ def coerce_ts_params_to_runner_kwargs(
     resolved_surface_config = (
         surface_config if surface_config is not None else ts_surface_config
     )
-    if get_system_policy(system_type).uses_surface and not isinstance(
+    if resolved_surface_config is not None and not isinstance(
         resolved_surface_config, SurfaceSystemConfig
     ):
         raise SCGOValidationError(
-            f"system_type={system_type!r} requires surface_config in ts_params "
-            "or as the run surface_config argument."
+            "surface_config must be a SurfaceSystemConfig instance, "
+            f"got {type(resolved_surface_config).__name__}."
         )
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=resolved_surface_config,
+    )
 
     ts_batch_atoms = ts_params.get(
         "parallel_neb_max_batch_atoms",
         ts_defaults.get("parallel_neb_max_batch_atoms"),
     )
+    if ts_batch_atoms is not None:
+        if isinstance(ts_batch_atoms, bool) or not isinstance(
+            ts_batch_atoms, numbers.Integral
+        ):
+            raise SCGOValidationError(
+                "parallel_neb_max_batch_atoms must be a non-bool integer or None, "
+                f"got {ts_batch_atoms!r}."
+            )
+        ts_batch_atoms = int(ts_batch_atoms)
     kwargs: dict[str, Any] = {
         "params": {
             "calculator": ts_params["calculator"],
@@ -228,13 +252,13 @@ def coerce_ts_params_to_runner_kwargs(
             ),
         },
     }
-    if ts_batch_atoms is not None and int(ts_batch_atoms) > 0:
+    if ts_batch_atoms is not None and ts_batch_atoms > 0:
         # Mirror the GO pattern (geneticalgorithm_go_torchsim sets
         # expected_max_atoms = mobile+fixed x pop_size): size the relaxer for the
         # largest fused NEB force batch so the autobatcher probe stays capped to the
         # real workload (native torch-sim estimation needs no synthetic probe).
-        kwargs["torchsim_params"]["expected_max_atoms"] = int(ts_batch_atoms)
-        kwargs["torchsim_params"]["max_atoms_to_try"] = int(ts_batch_atoms)
+        kwargs["torchsim_params"]["expected_max_atoms"] = ts_batch_atoms
+        kwargs["torchsim_params"]["max_atoms_to_try"] = ts_batch_atoms
     ck = ts_params.get("calculator_kwargs", {}) or {}
     if calc_name == "UMA":
         if not ck.get("model_name") or not ck.get("task_name"):
@@ -255,7 +279,12 @@ def coerce_ts_params_to_runner_kwargs(
             calc_name, ck
         )["dispersion_xc"]
     user_torchsim = ts_params.get("torchsim_params")
-    if isinstance(user_torchsim, dict):
+    if user_torchsim is not None:
+        if not isinstance(user_torchsim, dict):
+            raise SCGOValidationError(
+                "torchsim_params must be a dict or None, "
+                f"got {type(user_torchsim).__name__}."
+            )
         kwargs["torchsim_params"].update(user_torchsim)
 
     # Keys without per-system defaults: pass through as-is (None when missing
@@ -267,6 +296,7 @@ def coerce_ts_params_to_runner_kwargs(
     # NEB knobs that vary per system_type: fall back to the defaults table.
     for key in _TS_PARAM_NEB_KEYS:
         kwargs[key] = ts_params.get(key, ts_defaults[key])
+    kwargs["parallel_neb_max_batch_atoms"] = ts_batch_atoms
 
     # Generic (system-type-agnostic) defaults.
     for key, def_val in _TS_PARAM_GENERIC_DEFAULTS.items():
@@ -274,6 +304,7 @@ def coerce_ts_params_to_runner_kwargs(
 
     # Boolean with a runner-side ``True`` default: route it explicitly instead
     # of the None-passthrough loop (a None there would override the default).
-    kwargs["tag_ts_in_db"] = bool(ts_params.get("tag_ts_in_db", True))
+    raw_tag = ts_params.get("tag_ts_in_db")
+    kwargs["tag_ts_in_db"] = True if raw_tag is None else bool(raw_tag)
 
     return kwargs

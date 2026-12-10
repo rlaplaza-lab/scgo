@@ -52,15 +52,13 @@ CONVEX_HULL_VOLUME_TOLERANCE = 1e-6  # Tolerance for degenerate convex hulls
 MAGIC_NUMBER_TOLERANCE = 2
 
 # Magic numbers for high-symmetry cluster sizes, grouped by structure family.
-# Membership is what matters (the original combined these as a ``sorted(set(...))``),
-# so this single literal preserves every number from the per-family lists above.
-# Note that the decahedral group is unordered and includes both 54 and 55.
+# Note that the decahedral group includes both 54 and 55.
 #
 # Provenance: the icosahedral/decahedral/cuboctahedral families follow the LJ/Doye
 # global-minimum and magic-number surveys (Wales, Doye, etc.). These numbers only
 # gate the OPTIONAL high-symmetry templates and their allocation weights; usage is
 # bounded (a small fixed template set), so they never drive unbounded allocation
-# or physics defaults (CONNECTIVITY_FACTOR, MAGIC_NUMBERS-independent).
+# or physics defaults (CONNECTIVITY_FACTOR is independent of MAGIC_NUMBERS).
 MAGIC_NUMBERS = {
     # Platonic solid vertices: tetrahedron, octahedron, cube, icosahedron, dodecahedron
     4,
@@ -131,6 +129,7 @@ NON_TEMPLATE_MIN_FRACTION = 0.25
 # Internal caching and selection
 _FIND_SMALLER_CANDIDATES_CACHE_VERSION = 4
 _MAX_CANDIDATES_PER_FORMULA = 10000
+_MAX_VALID_SEED_COMBINATIONS = 200
 _COMPOSITION_CACHE_NS = "composition"
 
 # Exact-match reuse tier scaling (mirrors SEED_* for the bounded additive tier)
@@ -157,7 +156,7 @@ TEMPLATE_BASE_WEIGHTS: dict[str, float] = {
 SYMMETRY_TEMPLATE_BASE_WEIGHT = 0.6
 
 # Multi-element composition penalty factor
-# Subtracted from every template weight for multi-element clusters
+# Multiplicative factor applied to template weights for multi-element clusters
 # (high-symmetry motifs are less favorable for mixed compositions)
 MULTI_ELEMENT_TEMPLATE_PENALTY = 0.9
 

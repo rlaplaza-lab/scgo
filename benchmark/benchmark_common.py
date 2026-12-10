@@ -31,18 +31,12 @@ from scgo.param_presets import (
     get_upet_ga_benchmark_params,
 )
 from scgo.runner_api import run_go_campaign
-from scgo.utils.atoms_helpers import parse_energy_from_xyz_comment
 from scgo.utils.comparators import (
     PureInteratomicDistanceComparator as InteratomicDistanceComparator,
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.output_paths import formula_searches_dir
-from scgo.utils.timing_report import (
-    TIMING_JSON_FILENAME,
-    flatten_run_timing_payload,
-    load_run_timing_payload,
-    resolve_run_timing_path,
-)
+from scgo.utils.timing_report import TIMING_JSON_FILENAME
 
 logger = get_logger(__name__)
 
@@ -223,8 +217,8 @@ def load_latest_ga_profile(
         )
         return None
     latest = run_dirs[-1]
-    timing_path = resolve_run_timing_path(str(latest))
-    if not Path(timing_path).is_file():
+    timing_path = latest / TIMING_JSON_FILENAME
+    if not timing_path.is_file():
         logger.warning(
             "No %s in latest run directory %s; GA profiling unavailable for %s",
             TIMING_JSON_FILENAME,
@@ -232,15 +226,16 @@ def load_latest_ga_profile(
             cluster_formula,
         )
         return None
-    payload = load_run_timing_payload(str(latest))
-    if payload is None:
+    try:
+        payload = json.loads(timing_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
         logger.warning(
             "Failed to read %s (invalid JSON or I/O error); GA profiling unavailable for %s",
             timing_path,
             cluster_formula,
         )
         return None
-    return flatten_run_timing_payload(payload)
+    return payload if isinstance(payload, dict) else None
 
 
 def format_ga_profile_lines(
@@ -472,7 +467,15 @@ def load_ground_truth_minima(
     for atoms_obj in raw_gt_minima:
         if not isinstance(atoms_obj, Atoms):
             continue
-        energy_hartree = parse_energy_from_xyz_comment(atoms_obj.info)
+        energy_hartree: float | None = None
+        if isinstance(atoms_obj.info, dict) and atoms_obj.info:
+            raw_energy = atoms_obj.info.get("energy", atoms_obj.info.get("E"))
+            if raw_energy is None:
+                raw_energy = list(atoms_obj.info.values())[-1]
+            try:
+                energy_hartree = float(raw_energy)
+            except (ValueError, TypeError):
+                energy_hartree = None
         if energy_hartree is None:
             raise ValueError(f"Could not parse energy from comment in {benchmark_file}")
         energy_ev = energy_hartree * Hartree

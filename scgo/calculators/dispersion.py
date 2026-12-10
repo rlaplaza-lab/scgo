@@ -51,10 +51,14 @@ def resolve_mace_dispersion_xc(
     Unset means r²SCAN-D3 on ``mace_matpes_0`` and no correction otherwise.
     ``None`` turns the correction off. Any other combination raises.
     """
-    if dispersion_xc is DISPERSION_UNSET:
+    if isinstance(dispersion_xc, _DispersionUnset):
         if model_name == MATPES_R2SCAN_MODEL:
             return R2SCAN_DISPERSION_XC
         return None
+    if dispersion_xc is not None and not isinstance(dispersion_xc, str):
+        raise SCGOValidationError(
+            f"dispersion_xc must be a string or None, got {type(dispersion_xc).__name__}."
+        )
     return _require_r2scan_on_matpes(
         model_name=model_name,
         dispersion_xc=dispersion_xc,
@@ -74,7 +78,7 @@ def resolve_relaxer_dispersion_xc(
     explicitly. Loading the default MatPES checkpoint applies r²SCAN-D3.
     """
     kind = str(model_kind or "mace").strip().lower()
-    if dispersion_xc is DISPERSION_UNSET:
+    if isinstance(dispersion_xc, _DispersionUnset):
         if (
             not supplied_model
             and kind == "mace"
@@ -84,13 +88,16 @@ def resolve_relaxer_dispersion_xc(
         return None
     if dispersion_xc is None:
         return None
+    if not isinstance(dispersion_xc, str):
+        raise SCGOValidationError(
+            f"dispersion_xc must be a string or None, got {type(dispersion_xc).__name__}."
+        )
     if kind != "mace":
         raise SCGOValidationError(
             "dispersion_xc is only supported for MACE "
             f"({MATPES_R2SCAN_MODEL!r}). Got model_kind={model_kind!r}, "
             f"dispersion_xc={dispersion_xc!r}."
         )
-    assert isinstance(dispersion_xc, str)
     return _require_r2scan_on_matpes(
         model_name=mace_model_name,
         dispersion_xc=dispersion_xc,
@@ -174,6 +181,23 @@ _D3_REFERENCE_NPZ = Path(__file__).parent / "data" / "dftd3_reference.npz"
 _d3_parameter_cache: dict[tuple[str, str], Any] = {}
 
 
+def clear_d3_parameter_cache() -> None:
+    """Release cached DFT-D3 reference parameter tensors."""
+    _d3_parameter_cache.clear()
+
+
+def _device_cache_key(resolved_device: Any) -> str:
+    import torch
+
+    if (
+        resolved_device.type == "cuda"
+        and resolved_device.index is None
+        and torch.cuda.is_available()
+    ):
+        return f"cuda:{torch.cuda.current_device()}"
+    return str(resolved_device)
+
+
 def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
     """Load the Grimme DFT-D3 reference tables as ``D3Parameters``."""
     import torch
@@ -181,7 +205,7 @@ def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
 
     resolved_device = _torch_device(device)
     resolved_dtype = _torch_dtype(dtype)
-    key = (str(resolved_device), str(resolved_dtype))
+    key = (_device_cache_key(resolved_device), str(resolved_dtype))
     cached = _d3_parameter_cache.get(key)
     if cached is not None:
         return cached

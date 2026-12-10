@@ -3,7 +3,6 @@
 import pytest
 
 
-@pytest.mark.requires_mace
 class TestMaceHelpers:
     """Tests for MACE calculator helpers."""
 
@@ -15,14 +14,23 @@ class TestMaceHelpers:
     def test_mace_urls_enum(self):
         from scgo.calculators.mace_helpers import MaceUrls
 
-        assert hasattr(MaceUrls, "mace_mp_small") or hasattr(MaceUrls, "mace_matpes_0")
+        expected = {
+            "mace_mp_small",
+            "mace_mpa_medium",
+            "mace_off_small",
+            "mace_matpes_0",
+        }
+        assert expected.issubset(MaceUrls.__members__.keys())
+        for name in expected:
+            assert MaceUrls[name].startswith("https://")
 
+    @pytest.mark.requires_mace
     @pytest.mark.slow
     def test_mace_calculator_initialization(self):
         from scgo.calculators.mace_helpers import MACE
 
         try:
-            calc = MACE(model="mace_mp_small")
+            calc = MACE(model_name="mace_mp_small")
         except (FileNotFoundError, OSError, RuntimeError) as e:
             pytest.skip(f"MACE init failed (e.g. missing model): {e}")
         assert calc is not None
@@ -119,7 +127,6 @@ class TestAseBatchRelaxerSurfaceMode:
         assert captured.get("n_slab") == len(surface_config_pt111.slab)
 
 
-@pytest.mark.requires_mace
 def test_mace_calculator_stores_resolved_device(monkeypatch):
     """K6: an explicit ``device="cpu"`` must be readable from the calculator."""
     from unittest.mock import MagicMock
@@ -127,8 +134,134 @@ def test_mace_calculator_stores_resolved_device(monkeypatch):
     from scgo.calculators import mace_helpers
 
     monkeypatch.setattr(
+        mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
+    )
+    monkeypatch.setattr(
         mace_helpers, "mace_mp", lambda **_kwargs: MagicMock(name="mace_calc")
     )
 
     calc = mace_helpers.MACE(model_name="mace_matpes_0", device="cpu")
     assert calc.device == "cpu"
+
+
+def test_mace_calculate_skips_d3_forces_when_forces_not_requested(monkeypatch):
+    """D3 force addition is skipped when ``'forces'`` is not in ``properties``."""
+    import numpy as np
+    from ase import Atoms
+    from ase.calculators.calculator import Calculator
+
+    from scgo.calculators import mace_helpers
+
+    class _Inner(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            super().calculate(atoms, properties or ["energy"], system_changes or [])
+            self.results = {
+                "energy": -1.0,
+                "forces": np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]),
+            }
+
+    monkeypatch.setattr(
+        mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
+    )
+    monkeypatch.setattr(mace_helpers, "mace_mp", lambda **_kwargs: _Inner())
+
+    calc = mace_helpers.MACE(model_name="mace_matpes_0", device="cpu")
+    monkeypatch.setattr(
+        calc,
+        "_dispersion_energy_forces",
+        lambda _atoms: (-0.25, np.array([[5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]])),
+    )
+
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    calc.calculate(atoms, properties=["energy"])
+    assert calc.results["energy"] == pytest.approx(-1.25)
+    # Forces were not requested, so D3 force deltas must not be added.
+    assert np.allclose(calc.results["forces"], [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
+
+
+def test_inner_delegating_calculator_guards_none_copies_results_and_resets():
+    from ase import Atoms
+    from ase.calculators.calculator import Calculator
+
+    from scgo.calculators.inner_calculator import InnerDelegatingCalculator
+    from scgo.exceptions import SCGORuntimeError
+
+    calc = InnerDelegatingCalculator()
+    atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    with pytest.raises(SCGORuntimeError, match="no inner calculator"):
+        calc.calculate(atoms, properties=["energy"])
+
+    reset_calls: list[str] = []
+
+    class _DummyInner(Calculator):
+        implemented_properties = ["energy"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            super().calculate(atoms, properties or ["energy"], system_changes or [])
+            self.results = {"energy": -2.5}
+
+        def reset(self):
+            reset_calls.append("reset")
+            super().reset()
+
+    inner = _DummyInner()
+    calc._install_inner(inner)
+    calc.calculate(atoms, properties=["energy"])
+    assert calc.results == {"energy": -2.5}
+    assert calc.results is not inner.results
+
+    calc.reset()
+    assert reset_calls == ["reset"]
+    assert calc.results == {}
+
+
+@pytest.mark.parametrize(
+    ("device", "allow_mps", "expected"),
+    [
+        ("cpu", False, "cpu"),
+        ("cuda", False, "cuda"),
+        ("cuda:0", False, "cuda:0"),
+        ("cuda:12", False, "cuda:12"),
+        ("mps", True, "mps"),
+        ("mps:0", True, "mps:0"),
+    ],
+)
+def test_resolve_torch_device_valid(device, allow_mps, expected):
+    from scgo.calculators.torch_device import resolve_torch_device
+
+    assert (
+        resolve_torch_device(device, allow_mps=allow_mps, backend_name="Test")
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("device", "allow_mps"),
+    [
+        ("mps:0", False),
+        ("mps:1", True),
+        ("mps:bogus", True),
+        ("cuda:", False),
+        ("cuda:bogus", False),
+        ("cuda:-1", False),
+        ("tpu", True),
+    ],
+)
+def test_resolve_torch_device_invalid_raises(device, allow_mps):
+    from scgo.calculators.torch_device import resolve_torch_device
+    from scgo.exceptions import SCGOValidationError
+
+    with pytest.raises(SCGOValidationError, match="unsupported device"):
+        resolve_torch_device(device, allow_mps=allow_mps, backend_name="Test")
+
+
+def test_build_torchsim_params_fairchem_missing_model_name_raises_validation_error():
+    from scgo.calculators.torchsim_params import build_torchsim_params
+    from scgo.exceptions import SCGOValidationError
+
+    with pytest.raises(SCGOValidationError, match="model_name"):
+        build_torchsim_params("UMA", {})
+    with pytest.raises(SCGOValidationError, match="model_name"):
+        build_torchsim_params("fairchem", {"task_name": "oc25"})

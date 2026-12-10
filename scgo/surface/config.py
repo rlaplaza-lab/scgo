@@ -15,6 +15,7 @@ from scgo.surface.pbc import normalize_slab_pbc
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    format_connectivity_factor,
     normalize_connectivity_factor,
 )
 from scgo.utils.logging import get_logger
@@ -70,8 +71,8 @@ class SurfaceSystemConfig:
     high-``z`` side; fixing the bottom ``L - N`` distinct layers is the
     same as leaving only the top ``N`` layers free to relax.
 
-    Do not set ``n_relax_top_slab_layers`` together with
-    ``n_fix_bottom_slab_layers``, or together with ``fix_all_slab_atoms=True``.
+    Do not set ``n_relax_top_slab_layers`` or ``n_fix_bottom_slab_layers``
+    together, or together with ``fix_all_slab_atoms=True``.
 
     ``None`` adsorption heights derive the covalent window of the lowest
     cluster atom. Explicit heights are intersected with that window.
@@ -139,6 +140,18 @@ class SurfaceSystemConfig:
 
         normalize_slab_pbc(slab, surface_normal_axis=self.surface_normal_axis)
 
+        if not any(slab.pbc):
+            raise SCGOValidationError(
+                "Slab must have at least one periodic in-plane dimension with a "
+                "non-zero cell vector."
+            )
+
+        validate_positive("cluster_init_vacuum", self.cluster_init_vacuum, strict=True)
+        if self.max_placement_attempts < 1:
+            raise SCGOValidationError(
+                f"max_placement_attempts must be >= 1, got {self.max_placement_attempts}"
+            )
+
         vacuum_length = slab.cell.lengths()[self.surface_normal_axis]
         if vacuum_length < 10.0:
             logger.warning(
@@ -161,6 +174,10 @@ class SurfaceSystemConfig:
         if self.fix_all_slab_atoms and self.n_relax_top_slab_layers is not None:
             raise SCGOValidationError(
                 "n_relax_top_slab_layers is incompatible with fix_all_slab_atoms=True"
+            )
+        if self.fix_all_slab_atoms and self.n_fix_bottom_slab_layers is not None:
+            raise SCGOValidationError(
+                "n_fix_bottom_slab_layers is incompatible with fix_all_slab_atoms=True"
             )
         if (
             self.n_fix_bottom_slab_layers is not None
@@ -188,7 +205,7 @@ def make_surface_config(
     covalent window.
     """
     return SurfaceSystemConfig(
-        slab=slab.copy(),
+        slab=slab,
         name=name,
         adsorption_height_min=adsorption_height_min,
         adsorption_height_max=adsorption_height_max,
@@ -200,6 +217,9 @@ def make_surface_config(
 
 def describe_surface_config(cfg: SurfaceSystemConfig) -> str:
     """Summarize key surface/deposition fields for logging and provenance."""
+    cf_str = format_connectivity_factor(
+        normalize_connectivity_factor(cfg.structure_connectivity_factor)
+    )
     return (
         f"SurfaceSystemConfig(name={cfg.name!r}, n_slab={len(cfg.slab)}, "
         f"adsorption_height=({cfg.adsorption_height_min}, {cfg.adsorption_height_max}), "
@@ -210,5 +230,6 @@ def describe_surface_config(cfg: SurfaceSystemConfig) -> str:
         f"comparator_use_mic={cfg.comparator_use_mic}, "
         f"cluster_init_vacuum={cfg.cluster_init_vacuum}, init_mode={cfg.init_mode!r}, "
         f"max_placement_attempts={cfg.max_placement_attempts}, "
+        f"structure_connectivity_factor={cf_str}, "
         f"defect_bias_probability={cfg.defect_bias_probability})"
     )

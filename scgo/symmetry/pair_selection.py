@@ -15,12 +15,12 @@ from scgo.symmetry.analyze import (
     molsymm_analysis_for_core,
     resolve_core_bounds,
 )
-from scgo.symmetry.policy import normalize_point_group
+from scgo.symmetry.policy import _INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.symmetry.representatives import (
-    _INFINITE_POINT_GROUPS,
-    _kabsch_align,
+    _kabsch_align_about_origin,
     _match_infinite_group_cores,
     _match_reps_by_element_and_shell,
+    _representative_multiplicities,
     _select_point_group_on_analysis,
 )
 from scgo.system_types.composition import AdsorbateDefinition
@@ -34,6 +34,9 @@ class AuRecord:
     atomic_numbers: list[int]
     representatives: list[int] | None
     infinite: bool
+    multiplicities: list[int] | None = None
+    shell_radii: np.ndarray | None = None
+    com: np.ndarray | None = None
 
 
 def au_record(
@@ -59,11 +62,13 @@ def au_record(
         core = atoms[start:end]
         if len(core) == 0:
             return None
+        pos = np.asarray(core.get_positions(), dtype=np.float64)
         return AuRecord(
-            positions=np.asarray(core.get_positions(), dtype=np.float64),
+            positions=pos,
             atomic_numbers=_atomic_numbers_from_atoms(core),
             representatives=None,
             infinite=True,
+            com=pos.mean(axis=0),
         )
     try:
         analysis, start, end = molsymm_analysis_for_core(
@@ -81,11 +86,18 @@ def au_record(
     if not reps:
         return None
     core = atoms[start:end]
+    pos = np.asarray(core.get_positions(), dtype=np.float64)
+    com = pos.mean(axis=0)
+    shell_radii = np.linalg.norm(pos[reps] - com, axis=1)
+    mults = _representative_multiplicities(analysis, frag)
     return AuRecord(
-        positions=np.asarray(core.get_positions(), dtype=np.float64),
+        positions=pos,
         atomic_numbers=_atomic_numbers_from_atoms(core),
         representatives=reps,
         infinite=False,
+        multiplicities=mults,
+        shell_radii=shell_radii,
+        com=com,
     )
 
 
@@ -114,6 +126,28 @@ def _matched_coords(
     reps_b = record_b.representatives
     if reps_a is None or reps_b is None or len(reps_a) != len(reps_b):
         return None
+    mults_a = (
+        record_a.multiplicities
+        if record_a.multiplicities is not None
+        and len(record_a.multiplicities) == len(reps_a)
+        else None
+    )
+    mults_b = (
+        record_b.multiplicities
+        if record_b.multiplicities is not None
+        and len(record_b.multiplicities) == len(reps_b)
+        else None
+    )
+    radii_a = (
+        record_a.shell_radii
+        if record_a.shell_radii is not None and len(record_a.shell_radii) == len(reps_a)
+        else None
+    )
+    radii_b = (
+        record_b.shell_radii
+        if record_b.shell_radii is not None and len(record_b.shell_radii) == len(reps_b)
+        else None
+    )
     matched_b = _match_reps_by_element_and_shell(
         record_a.positions,
         record_a.atomic_numbers,
@@ -121,6 +155,10 @@ def _matched_coords(
         record_b.positions,
         record_b.atomic_numbers,
         reps_b,
+        mults_a=mults_a,
+        mults_b=mults_b,
+        radii_a=radii_a,
+        radii_b=radii_b,
     )
     if matched_b is None:
         return None
@@ -134,14 +172,24 @@ def paired_rmsd(
     point_group: str,
     tol: float,
 ) -> float:
-    """Kabsch RMSD of matched AU (or axial) coordinates."""
+    """Origin-fixed Kabsch RMSD of matched AU (or axial) coordinates around core COM."""
     matched = _matched_coords(record_a, record_b, point_group=point_group, tol=tol)
     if matched is None:
         return float("inf")
     coords_a, coords_b = matched
-    aligned = _kabsch_align(coords_b, coords_a)
-    diff = coords_a - aligned
-    return float(np.sqrt(float(np.sum(diff * diff)) / float(len(coords_a))))
+    com_a = (
+        record_a.com if record_a.com is not None else record_a.positions.mean(axis=0)
+    )
+    com_b = (
+        record_b.com if record_b.com is not None else record_b.positions.mean(axis=0)
+    )
+    a0 = coords_a - com_a
+    b0 = coords_b - com_b
+    if len(a0) == 1:
+        return float(abs(float(np.linalg.norm(a0[0])) - float(np.linalg.norm(b0[0]))))
+    aligned_b0 = _kabsch_align_about_origin(b0, a0)
+    diff = a0 - aligned_b0
+    return float(np.sqrt(float(np.sum(diff * diff)) / float(len(a0))))
 
 
 def select_symmetric_parent_pair(
@@ -192,19 +240,23 @@ def select_symmetric_parent_pair(
 
     diverse = [entry for entry in scored if entry[2] > float(rmsd_max)]
     pool = diverse if diverse else scored
-    fitness = population.__get_fitness__(range(len(population.pop)), with_history=False)
-    weights = np.clip(
-        np.asarray(
-            [float(fitness[i]) * float(fitness[j]) for i, j, _rmsd in pool],
-            dtype=float,
-        ),
+    raw_fitness = np.asarray(
+        population.__get_fitness__(range(len(population.pop)), with_history=False),
+        dtype=float,
+    )
+    fitness = np.clip(
+        np.nan_to_num(raw_fitness, nan=0.0, posinf=0.0, neginf=0.0),
         0.0,
         None,
+    )
+    weights = np.asarray(
+        [float(fitness[i]) * float(fitness[j]) for i, j, _rmsd in pool],
+        dtype=float,
     )
     total = float(weights.sum())
     choice = (
         int(rng.integers(0, len(pool)))
-        if total <= 0.0
+        if (not np.isfinite(total) or total <= 0.0)
         else int(rng.choice(len(pool), p=weights / total))
     )
     i, j, _rmsd = pool[choice]

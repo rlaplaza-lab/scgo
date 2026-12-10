@@ -337,8 +337,8 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
 ) -> None:
     """Authoritative test: presets flow from system type to find_transition_state.
 
-    Gas uses the loose pre-screen (clash 1.0 / prominence 0.10 / barrier 8.0);
-    surface types use the strict pre-screen (0.7 / 0.40 / 8.0). The values are
+    Gas uses the bare-gas pre-screen (clash 0.4 / prominence 0.10 / barrier 8.0);
+    surface_cluster uses (clash 0.4 / prominence 0.40 / barrier 12.0). The values are
     asserted where they are *forwarded* (not the function-side defaults).
     """
     from ase.build import fcc111

@@ -161,11 +161,15 @@ def test_parallel_final_fmax_matches_geometry_after_last_step():
     """The reported fmax is the NEB force after the last move, not before it."""
 
     class _Opt:
-        def __init__(self, atoms, logfile=None, trajectory=None):
-            pass
+        def __init__(self, neb_obj, logfile=None, trajectory=None):
+            self.neb = neb_obj
 
         def step(self):
-            pass
+            # Move the interior image so its cached SinglePointCalculator is
+            # invalidated, matching real FIRE.step() behavior.
+            pos = self.neb.images[1].get_positions().copy()
+            pos[1, 1] += 0.01
+            self.neb.images[1].set_positions(pos)
 
     class _Relaxer:
         def __init__(self):
@@ -357,8 +361,9 @@ def test_parallel_step0_reuses_energy_screen_forces(cu3_triangle, cu3_linear):
     ParallelNEBBatch([neb], relaxer, max_total_steps=5).run_optimization(
         fmax=1.0, max_steps=1
     )
-    # screen + post-loop PES refresh; step 0 reused the screen cache
-    assert relaxer.calls == 2
+    # Step 0 reused the screen cache and converged immediately, so the post-loop
+    # PES refresh skips the already-converged band (no extra relax_batch call).
+    assert relaxer.calls == 1
     assert neb.get_force_calls() == 1
 
 
@@ -490,3 +495,208 @@ def test_chunk_band_indices_by_atom_budget_keeps_oversized_band():
         [1],
         [2],
     ]
+
+
+def test_refresh_pes_after_optimization_propagates_cuda_oom():
+    """CUDA OOM during final PES refresh must propagate rather than be swallowed."""
+
+    class _StepOpt:
+        def __init__(self, neb_obj, logfile=None, trajectory=None):
+            self.neb = neb_obj
+
+        def step(self):
+            pos = self.neb.images[1].get_positions().copy()
+            pos[1, 1] += 0.05
+            self.neb.images[1].set_positions(pos)
+
+    class _OomOnRefreshRelaxer:
+        def __init__(self):
+            self.calls = 0
+
+        def relax_batch(self, images, steps=0):
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("CUDA out of memory during PES refresh")
+            out = []
+            for i, img in enumerate(images):
+                ra = img.copy()
+                forces = np.zeros((len(img), 3))
+                forces[:, 1] = 2.0
+                ra.arrays["forces"] = forces
+                out.append((float(i), ra))
+            return out
+
+    a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.2, 0.0, 0.0]], cell=[12, 12, 12])
+    mid = a.copy()
+    mid.positions[1, 0] = 2.5
+    b = a.copy()
+    b.positions[1] = [2.8, 0.2, 0.0]
+    relaxer = _OomOnRefreshRelaxer()
+    neb = TorchSimNEB([a, mid, b], relaxer, k=0.0, climb=False)
+    batch = ParallelNEBBatch([neb], relaxer, max_total_steps=1, optimizer=_StepOpt)
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        batch.run_optimization(fmax=0.05, max_steps=1)
+
+
+def test_parallel_neb_two_stage_climb_error_and_hard_fail_guard(tmp_path):
+    """Stage-2 convergence clears stage-1 soft error; stage-2 hard failure skips finalize."""
+    from unittest.mock import MagicMock, patch
+
+    from scgo.ts_search.parallel_neb import run_parallel_neb_search
+    from scgo.utils.ts_runner_kwargs import NebRunConfig
+
+    a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.3, 0.0, 0.0]], cell=[12, 12, 12])
+    b = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.8, 0.0, 0.0]], cell=[12, 12, 12])
+    minima = [(-1.0, a.copy()), (-0.9, b.copy())]
+    cfg = NebRunConfig(
+        neb_n_images=3,
+        neb_spring_constant=0.1,
+        neb_fmax=0.05,
+        neb_steps=10,
+        neb_climb=True,
+        neb_interpolation_method="linear",
+        neb_align_endpoints=False,
+        neb_perturb_sigma=0.0,
+        neb_interpolation_mic=False,
+        neb_tangent_method="improvedtangent",
+        neb_surface_cell_remap=False,
+        neb_surface_lattice_rotation=False,
+        neb_surface_max_lattice_shift=0,
+        n_slab=0,
+        n_core_mobile=None,
+        n_adsorbate_mobile=None,
+        adsorbate_fragment_lengths=None,
+        max_endpoint_mismatch=None,
+        neb_prescreen_clash_distance=0.4,
+        min_saddle_prominence=0.4,
+        neb_max_spurious_barrier=8.0,
+        layer_cluster_threshold_ang=0.4,
+        neb_interpolation_bond_tolerance_a=0.5,
+        adsorbate_definition=None,
+        connectivity_factor=None,
+        allow_cluster_fragmentation=True,
+        allow_adsorbate_surface_detachment=False,
+        enforce_adsorbate_subgraph_integrity=True,
+        system_type="gas_cluster",
+        surface_config=None,
+        torchsim_params={},
+    )
+
+    # Case 1: stage 1 does not converge (soft error), stage 2 converges -> error cleared!
+    stage_outputs_ok = iter(
+        [
+            [
+                {
+                    "converged": False,
+                    "steps_taken": 5,
+                    "final_fmax": 0.4,
+                    "error": "NEB did not converge after 5 steps",
+                    "failed": False,
+                }
+            ],
+            [
+                {
+                    "converged": True,
+                    "steps_taken": 3,
+                    "final_fmax": 0.01,
+                    "error": None,
+                    "failed": False,
+                }
+            ],
+        ]
+    )
+
+    def _fake_finalize_ok(res, _imgs, **_k):
+        res["status"] = "success"
+
+    with (
+        patch.object(
+            ParallelNEBBatch,
+            "run_optimization",
+            side_effect=lambda *a, **k: next(stage_outputs_ok),
+        ),
+        patch(
+            "scgo.ts_search.parallel_neb._finalize_neb_result",
+            side_effect=_fake_finalize_ok,
+        ) as fin_ok,
+        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+    ):
+        results, _ = run_parallel_neb_search(
+            [(0, 1)],
+            minima,
+            neb_cfg=cfg,
+            run_dir=tmp_path / "case_ok",
+            rng=None,
+            relaxer=MagicMock(),
+            verbosity=0,
+        )
+    assert fin_ok.call_count == 1
+    assert results[0]["neb_converged"] is True
+    assert results[0]["error"] is None
+    assert results[0]["status"] == "success"
+
+    # Case 2: stage 1 runs 5 steps, stage 2 hard-fails (failed=True) -> finalize skipped!
+    stage_outputs_fail = iter(
+        [
+            [
+                {
+                    "converged": False,
+                    "steps_taken": 5,
+                    "final_fmax": 0.4,
+                    "error": "NEB did not converge after 5 steps",
+                    "failed": False,
+                }
+            ],
+            [
+                {
+                    "converged": False,
+                    "steps_taken": 1,
+                    "final_fmax": 1.2,
+                    "error": "Final NEB PES refresh failed: boom",
+                    "failed": True,
+                }
+            ],
+        ]
+    )
+    with (
+        patch.object(
+            ParallelNEBBatch,
+            "run_optimization",
+            side_effect=lambda *a, **k: next(stage_outputs_fail),
+        ),
+        patch("scgo.ts_search.parallel_neb._finalize_neb_result") as fin_fail,
+        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+    ):
+        results2, _ = run_parallel_neb_search(
+            [(0, 1)],
+            minima,
+            neb_cfg=cfg,
+            run_dir=tmp_path / "case_fail",
+            rng=None,
+            relaxer=MagicMock(),
+            verbosity=0,
+        )
+    assert fin_fail.call_count == 0
+    assert results2[0]["status"] == "failed"
+    assert results2[0]["neb_converged"] is False
+
+
+def test_parallel_neb_validates_max_steps_per_band_and_skips_zero_cap():
+    """Mismatched max_steps_per_band raises; cap <= 0 bands are excluded from active_nebs."""
+    from scgo.exceptions import SCGOValidationError
+
+    relaxer = _RecordingEnergyRelaxer()
+    a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]])
+    b = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    neb0 = TorchSimNEB([a.copy(), a.copy(), b.copy()], relaxer)
+    neb1 = TorchSimNEB([a.copy(), a.copy(), b.copy()], relaxer)
+
+    batch_bad = ParallelNEBBatch([neb0, neb1], relaxer, max_total_steps=5)
+    with pytest.raises(SCGOValidationError, match="max_steps_per_band length"):
+        batch_bad.run_optimization(fmax=0.05, max_steps=5, max_steps_per_band=[1])
+
+    batch = ParallelNEBBatch([neb0, neb1], relaxer, max_total_steps=5)
+    res = batch.run_optimization(fmax=1.0, max_steps=5, max_steps_per_band=[0, 2])
+    assert res[0]["steps_taken"] == 0
+    assert res[0]["error"] == "NEB not processed"
+    assert res[1]["steps_taken"] == 1

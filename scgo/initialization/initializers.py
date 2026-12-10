@@ -23,7 +23,7 @@ from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
 )
-from scgo.metadata.atoms import set_tags
+from scgo.metadata.atoms import get_tag, set_tags
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -32,7 +32,7 @@ from scgo.utils.helpers import (
     get_cluster_formula,
     get_composition_counts,
 )
-from scgo.utils.logging import get_logger
+from scgo.utils.logging import TRACE, get_logger
 from scgo.utils.parallel_workers import resolve_n_jobs_for_tasks
 from scgo.utils.phase_logging import InitDiagnosticsCollector, format_count_summary
 from scgo.utils.validation import validate_composition
@@ -53,6 +53,7 @@ from .geometry_helpers import (
     validate_cluster,
 )
 from .initialization_config import (
+    _MAX_VALID_SEED_COMBINATIONS,
     BLMIN_RATIO_DEFAULT,
     BOLTZMANN_TEMPERATURE_MAX,
     BOLTZMANN_TEMPERATURE_MIN,
@@ -79,7 +80,22 @@ from .templates import (
 
 logger = get_logger(__name__)
 
-__all__: list[str] = []
+__all__ = [
+    "BatchInitPlan",
+    "compute_cell_side",
+    "create_initial_cluster",
+    "create_initial_cluster_batch",
+    "emit_init_diagnostics",
+    "plan_batch_initialization",
+    "reset_init_diagnostics",
+]
+
+_VALID_MODES: frozenset[str] = frozenset(
+    {"smart", "template", "seed+growth", "random_spherical"}
+)
+_VALID_STRATEGIES: frozenset[str] = frozenset(
+    {"template", "seed+growth", "exact", "random_spherical"}
+)
 
 
 class _SeedSamplingLogCollector:
@@ -171,6 +187,66 @@ def compute_cell_side(composition: list[str], vacuum: float = VACUUM_DEFAULT) ->
     return cell_side
 
 
+def _boltzmann_sample_index(
+    candidates: list[tuple[float, Atoms]],
+    rng: np.random.Generator,
+    temperature: float | None = None,
+) -> int | None:
+    """Return the index of a Boltzmann-sampled candidate, or ``None`` if none usable."""
+    if not candidates:
+        return None
+
+    if temperature is not None and (not np.isfinite(temperature) or temperature <= 0):
+        raise SCGOValidationError(
+            f"Temperature must be finite and positive, got {temperature}"
+        )
+
+    # Verify all candidates share the same composition (counts, not atom order)
+    if len(candidates) > 1:
+        first_counts = get_composition_counts(candidates[0][1].get_chemical_symbols())
+        for _energy, atoms in candidates[1:]:
+            if get_composition_counts(atoms.get_chemical_symbols()) != first_counts:
+                raise SCGOValidationError(
+                    "All candidates must have the same composition for Boltzmann sampling. "
+                    f"Found {first_counts} vs "
+                    f"{get_composition_counts(atoms.get_chemical_symbols())}"
+                )
+
+    finite_indices = [i for i, (e, _) in enumerate(candidates) if np.isfinite(e)]
+    if not finite_indices:
+        return None
+    if len(finite_indices) == 1:
+        return finite_indices[0]
+
+    energies = np.array([candidates[i][0] for i in finite_indices], dtype=float)
+    min_energy = float(np.min(energies))
+    max_energy = float(np.max(energies))
+
+    if temperature is None:
+        energy_spread = max_energy - min_energy
+        if energy_spread < ENERGY_SPREAD_TOLERANCE:
+            return finite_indices[int(rng.integers(0, len(finite_indices)))]
+
+        temperature = float(
+            np.clip(
+                energy_spread / ENERGY_SPREAD_DIVISOR,
+                BOLTZMANN_TEMPERATURE_MIN,
+                BOLTZMANN_TEMPERATURE_MAX,
+            )
+        )
+
+    # Compute Boltzmann weights: exp(-(E - E_min) / kT)
+    shifted_energies = energies - min_energy
+    weights = np.exp(-shifted_energies / temperature)
+    weight_sum = float(np.sum(weights))
+    if not np.isfinite(weight_sum) or weight_sum <= 0:
+        return finite_indices[int(np.argmin(energies))]
+
+    probabilities = weights / weight_sum
+    selected_pos = int(rng.choice(len(finite_indices), p=probabilities))
+    return finite_indices[selected_pos]
+
+
 def _boltzmann_sample(
     candidates: list[tuple[float, Atoms]],
     rng: np.random.Generator,
@@ -189,66 +265,17 @@ def _boltzmann_sample(
                     temperature is inferred from the energy span.
 
     Returns:
-        A randomly sampled (energy, atoms) tuple, or None if no candidates provided
+        A randomly sampled (energy, atoms) tuple, or None if no finite-energy
+        candidates are available.
 
     Raises:
         SCGOValidationError: If the candidates do not all share the same element
-            counts, or if an explicit ``temperature`` is not positive.
+            counts, or if an explicit ``temperature`` is not finite and positive.
 
     """
-    if not candidates:
+    selected_idx = _boltzmann_sample_index(candidates, rng, temperature=temperature)
+    if selected_idx is None:
         return None
-
-    # Fast-path for single candidate
-    if len(candidates) == 1:
-        energy, atoms = candidates[0]
-        return energy, atoms.copy()
-
-    # Verify all candidates have the same composition (counts, not atom order)
-    first_counts = get_composition_counts(candidates[0][1].get_chemical_symbols())
-    for _energy, atoms in candidates[1:]:
-        if get_composition_counts(atoms.get_chemical_symbols()) != first_counts:
-            raise SCGOValidationError(
-                "All candidates must have the same composition for Boltzmann sampling. "
-                f"Found {first_counts} vs "
-                f"{get_composition_counts(atoms.get_chemical_symbols())}"
-            )
-
-    energies = np.array([e for e, _ in candidates])
-    min_energy = float(np.min(energies))
-    max_energy = float(np.max(energies))
-
-    # Adaptive temperature if not provided
-    if temperature is None:
-        energy_spread = max_energy - min_energy
-        if energy_spread < ENERGY_SPREAD_TOLERANCE:
-            # All energies are essentially the same - use uniform sampling
-            selected_idx = int(rng.integers(0, len(candidates)))
-            energy, atoms = candidates[selected_idx]
-            return energy, atoms.copy()
-
-        # Use adaptive temperature based on energy spread
-        # Clamp to reasonable range to avoid extreme weights
-        temperature = float(
-            np.clip(
-                energy_spread / ENERGY_SPREAD_DIVISOR,
-                BOLTZMANN_TEMPERATURE_MIN,
-                BOLTZMANN_TEMPERATURE_MAX,
-            )
-        )
-
-    # Validate temperature
-    if temperature <= 0:
-        raise SCGOValidationError(f"Temperature must be positive, got {temperature}")
-
-    # Compute Boltzmann weights: exp(-E/kT)
-    # Shift energies to avoid overflow (subtract min_energy)
-    shifted_energies = energies - min_energy
-    weights = np.exp(-shifted_energies / temperature)
-    probabilities = weights / np.sum(weights)
-
-    # Sample according to probabilities
-    selected_idx = int(rng.choice(len(candidates), p=probabilities))
     energy, atoms = candidates[selected_idx]
     return energy, atoms.copy()
 
@@ -264,7 +291,7 @@ def _calculate_template_weight(
     Weights favor:
     - High-quality template types (from TEMPLATE_BASE_WEIGHTS)
     - Less common template types (diversity boost)
-    - Templates suitable for the composition (penalty for multi-element)
+    - Templates suitable for the composition (multiplicative penalty for multi-element)
 
     Args:
         template_type: Type of template (e.g., "icosahedron")
@@ -289,15 +316,13 @@ def _calculate_template_weight(
         else 0.0
     )
 
-    # Penalty for multi-element compositions (templates work better for single-element)
-    multi_element_penalty = (
-        MULTI_ELEMENT_TEMPLATE_PENALTY if n_unique_elements > 1 else 0.0
-    )
+    weight = base_weight + diversity_boost
+    if n_unique_elements > 1:
+        # Multiplicative penalty keeps low-base templates (cube/tetrahedron/symmetry:*)
+        # strictly positive while discounting high-symmetry motifs for alloys.
+        weight *= MULTI_ELEMENT_TEMPLATE_PENALTY
 
-    # Clamp at zero: the penalty can exceed the base weight of low-ranked template
-    # types (e.g. cube/tetrahedron at 0.8 vs a 0.9 penalty), and negative weights
-    # would produce negative probabilities in rng.choice(p=...).
-    return max(0.0, base_weight + diversity_boost - multi_element_penalty)
+    return max(0.0, weight)
 
 
 def _get_template_type(atoms: Atoms) -> str:
@@ -313,12 +338,13 @@ def _get_template_type(atoms: Atoms) -> str:
     return info.get("template_type", "unknown") if info else "unknown"
 
 
-def _template_sort_key(atoms: Atoms) -> tuple:
+def _template_sort_key(atoms: Atoms) -> tuple[Any, ...]:
     """Deterministic sort key for template candidates.
 
-    Sorts by template type, then by rounded center-of-mass coordinates, then by
-    atom count so candidate ordering (and thus template indices) is stable and
-    reproducible across discovery and generation.
+    Sorts by template type, rounded center-of-mass coordinates, atom count, and
+    structure signature so candidate ordering (and thus template indices) is
+    stable and reproducible across discovery and generation even for centered
+    templates of the same type.
 
     Args:
         atoms: Template Atoms object to derive a sort key from.
@@ -330,10 +356,11 @@ def _template_sort_key(atoms: Atoms) -> tuple:
     com = atoms.get_center_of_mass()
     return (
         template_type,
-        round(com[0], 8),
-        round(com[1], 8),
-        round(com[2], 8),
+        round(float(com[0]), 8),
+        round(float(com[1]), 8),
+        round(float(com[2]), 8),
         len(atoms),
+        get_structure_signature(atoms),
     )
 
 
@@ -525,15 +552,14 @@ def _try_template_generation(
         Atoms object if successful, None otherwise
     """
     # If discovery_templates is provided and template_index is valid, use it directly
-    # to maintain index alignment in batch generation
+    # to maintain index alignment in batch generation.
     if (
         discovery_templates is not None
         and template_index is not None
         and 0 <= template_index < len(discovery_templates)
     ):
-        selected = discovery_templates[template_index].copy()
         result = _apply_template_rotation_and_validate(
-            selected,
+            discovery_templates[template_index],
             cell_side,
             rng,
             min_distance_factor,
@@ -542,21 +568,21 @@ def _try_template_generation(
         )
         if result is not None:
             return result
-        # Validation failed; fall through to normal generation below
-        # IMPORTANT: Reset template_index because it refers to discovery_templates list,
-        # which may not align with the generated template_candidates list below.
+        # Validation failed; fall through to weighted random selection below.
         template_index = None
 
-    # Get all template candidates (exact and near matches) using unified function
-    template_candidates = _prepare_template_candidates(
-        composition=composition,
-        n_atoms=n_atoms,
-        rng=rng,
-        cell_side=cell_side,
-        placement_radius_scaling=placement_radius_scaling,
-        min_distance_factor=min_distance_factor,
-        connectivity_factor=connectivity_factor,
-    )
+    if discovery_templates is not None:
+        template_candidates = discovery_templates
+    else:
+        template_candidates = _prepare_template_candidates(
+            composition=composition,
+            n_atoms=n_atoms,
+            rng=rng,
+            cell_side=cell_side,
+            placement_radius_scaling=placement_radius_scaling,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
+        )
 
     if not template_candidates:
         logger.debug(
@@ -603,7 +629,7 @@ def _try_template_generation(
         else:
             selected_idx = int(rng.integers(0, len(weighted_candidates)))
 
-    selected = weighted_candidates[selected_idx][1].copy()
+    selected = weighted_candidates[selected_idx][1]
     selected_type = weighted_candidates[selected_idx][2]
     n_unique_template_types = len({t for _, _, t in weighted_candidates})
 
@@ -652,6 +678,31 @@ def _filter_candidates_by_geometry(
     return filtered
 
 
+def _sample_seed_index_with_strategy(
+    candidates: list[tuple[float, Atoms]],
+    strategy: int,
+    rng: np.random.Generator,
+) -> int | None:
+    """Return the selected candidate index for sampling ``strategy`` (0-4)."""
+    if not candidates:
+        return None
+
+    if strategy == 0:
+        return _boltzmann_sample_index(candidates, rng)
+    if strategy == 1:
+        return 0
+    if strategy == 2:
+        return len(candidates) - 1
+    if strategy == 3:
+        return len(candidates) // 2
+    if strategy == 4:
+        return int(rng.integers(0, len(candidates)))
+
+    raise SCGOValidationError(
+        f"Invalid seed sampling strategy: {strategy!r} (expected 0-4)"
+    )
+
+
 def _sample_seed_with_strategy(
     candidates: list[tuple[float, Atoms]],
     strategy: int,
@@ -677,25 +728,11 @@ def _sample_seed_with_strategy(
     Raises:
         SCGOValidationError: If ``strategy`` is not one of the indices 0-4
     """
-    if not candidates:
+    selected_idx = _sample_seed_index_with_strategy(candidates, strategy, rng)
+    if selected_idx is None:
         return None
-
-    # Strategy dispatch using dictionary for cleaner code
-    strategy_handlers = {
-        0: lambda: _boltzmann_sample(candidates, rng),
-        1: lambda: candidates[0],  # Already sorted by energy
-        2: lambda: candidates[-1],
-        3: lambda: candidates[len(candidates) // 2],
-        4: lambda: candidates[rng.integers(0, len(candidates))],
-    }
-
-    handler = strategy_handlers.get(strategy)
-    if handler is None:
-        raise SCGOValidationError(
-            f"Invalid seed sampling strategy: {strategy!r} (expected 0-4)"
-        )
-
-    return handler()
+    energy, atoms = candidates[selected_idx]
+    return energy, atoms.copy()
 
 
 def _grow_from_random_seed(
@@ -790,16 +827,20 @@ def _grow_from_random_seed(
 def _find_valid_seed_combinations(
     candidates_by_formula: dict[str, list[tuple[float, Atoms]]],
     target_counts: dict[str, int],
+    max_combinations: int = _MAX_VALID_SEED_COMBINATIONS,
 ) -> list[tuple[str, ...]]:
-    """Find all valid seed formula combinations that are sub-compositions of target.
+    """Find valid seed formula combinations that are sub-compositions of target.
 
     Combinations contain between one and three distinct formulas (each formula
     is used at most once) and are kept only when their summed element counts
-    fit within ``target_counts``.
+    fit within ``target_counts``. Empty candidate lists are skipped, and 2- and
+    3-seed combinations are capped at ``max_combinations`` total combinations.
 
     Args:
         candidates_by_formula: Dictionary mapping formulas to candidate lists
         target_counts: Target composition counts
+        max_combinations: Upper bound on total combinations returned once
+            multi-seed (2- and 3-seed) combinations are enumerated.
 
     Returns:
         List of valid formula combinations (as tuples)
@@ -807,17 +848,37 @@ def _find_valid_seed_combinations(
     seed_compositions = {
         formula: get_composition_counts(candidates[0][1].get_chemical_symbols())
         for formula, candidates in candidates_by_formula.items()
+        if candidates
     }
+    eligible_formulas = [
+        formula
+        for formula in sorted(seed_compositions)
+        if is_composition_subset(seed_compositions[formula], target_counts)
+    ]
+    if not eligible_formulas:
+        return []
 
-    valid_combinations = []
-    for n_seeds in range(1, min(len(candidates_by_formula) + 1, 4)):
-        for combo in itertools.combinations(candidates_by_formula.keys(), n_seeds):
+    valid_combinations: list[tuple[str, ...]] = [(f,) for f in eligible_formulas]
+    target_total = sum(target_counts.values())
+    formula_sizes = {f: sum(seed_compositions[f].values()) for f in eligible_formulas}
+
+    for n_seeds in (2, 3):
+        if (
+            len(eligible_formulas) < n_seeds
+            or len(valid_combinations) >= max_combinations
+        ):
+            break
+        for combo in itertools.combinations(eligible_formulas, n_seeds):
+            if sum(formula_sizes[f] for f in combo) > target_total:
+                continue
             combo_counts: Counter[str] = Counter()
             for formula in combo:
                 combo_counts.update(seed_compositions[formula])
 
             if is_composition_subset(combo_counts, target_counts):
                 valid_combinations.append(combo)
+                if len(valid_combinations) >= max_combinations:
+                    break
 
     return valid_combinations
 
@@ -832,6 +893,11 @@ def _sample_suitable_seed(
 ) -> tuple[Atoms | None, str | None]:
     """Sample a suitable seed from candidates with geometry diversity preference.
 
+    Geometry diversity is treated as a preference rather than a hard rejection:
+    the first valid same-geometry candidate is saved as a fallback (without
+    marking it tried) and returned if no different-geometry candidate is found
+    within ``max_attempts``.
+
     Args:
         candidates: List of (energy, atoms) tuples
         strategy: Sampling strategy index
@@ -843,59 +909,73 @@ def _sample_suitable_seed(
     Returns:
         Tuple of (suitable seed Atoms object or None, failure reason if None)
     """
-    # Precompute position hashes once; seeds are not mutated during sampling.
-    precomputed: list[tuple[float, Atoms, str]] = [
-        (e, a, _get_positions_hash(a.get_positions())) for e, a in candidates
-    ]
-    available_candidates = [
-        (e, a, pos_hash)
-        for e, a, pos_hash in precomputed
-        if pos_hash not in tried_positions
-    ]
+    if not candidates:
+        return None, "all candidates already tried"
 
-    if not available_candidates:
+    index_hashes: dict[int, str] = {}
+
+    def _hash_for(idx: int) -> str:
+        cached = index_hashes.get(idx)
+        if cached is None:
+            cached = _get_positions_hash(candidates[idx][1].get_positions())
+            index_hashes[idx] = cached
+        return cached
+
+    if tried_positions:
+        available_indices = [
+            idx
+            for idx in range(len(candidates))
+            if _hash_for(idx) not in tried_positions
+        ]
+    else:
+        available_indices = list(range(len(candidates)))
+
+    if not available_indices:
         return None, "all candidates already tried"
 
     rejection_counts: Counter[str] = Counter()
+    same_geometry_fallback: tuple[Atoms, str] | None = None
+    prefer_different = bool(existing_geometries) and all(
+        g == existing_geometries[0] for g in existing_geometries
+    )
 
     for attempt in range(max_attempts):
-        sampled = _sample_seed_with_strategy(
-            [(e, a) for e, a, _ in available_candidates],
+        if not available_indices:
+            break
+
+        pool = [candidates[idx] for idx in available_indices]
+        local_idx = _sample_seed_index_with_strategy(
+            pool,
             strategy=(strategy + attempt) % SEED_COMBINATION_STRATEGY_COUNT,
             rng=rng,
         )
+        if local_idx is None:
+            break
 
-        if sampled is None:
-            return None, "candidate sampling failed"
-
-        _, sampled_seed = sampled
+        cand_idx = available_indices.pop(local_idx)
+        sampled_seed = candidates[cand_idx][1]
+        pos_hash = _hash_for(cand_idx)
         geometry = _classify_seed_geometry(sampled_seed)
 
-        # Same positions as the precomputed entry even if the sampler returned a copy.
-        pos_hash = _get_positions_hash(sampled_seed.get_positions())
-        tried_positions.add(pos_hash)
-
-        available_candidates = [
-            (e, a, h) for e, a, h in available_candidates if h != pos_hash
-        ]
-
-        # Accept if suitable geometry
         if geometry not in ("planar", "3d"):
+            tried_positions.add(pos_hash)
             rejection_counts[f"unsuitable {geometry} geometry"] += 1
-            if not available_candidates:
-                break
             continue
 
-        # Prefer geometry diversity: if all existing are same, prefer different
-        if existing_geometries:
-            all_same = all(g == existing_geometries[0] for g in existing_geometries)
-            if all_same and geometry == existing_geometries[0]:
-                rejection_counts["need mixed seed geometries"] += 1
-                if not available_candidates:
-                    break
-                continue  # Prefer different geometry
+        # Prefer geometry diversity, but retain the first valid same-geometry
+        # candidate as a fallback without marking it tried yet.
+        if prefer_different and geometry == existing_geometries[0]:
+            if same_geometry_fallback is None:
+                same_geometry_fallback = (sampled_seed, pos_hash)
+            continue
 
+        tried_positions.add(pos_hash)
         return sampled_seed.copy(), None
+
+    if same_geometry_fallback is not None:
+        fallback_seed, fallback_hash = same_geometry_fallback
+        tried_positions.add(fallback_hash)
+        return fallback_seed.copy(), None
 
     if rejection_counts:
         reason, _ = rejection_counts.most_common(1)[0]
@@ -977,7 +1057,8 @@ def _try_seed_growth(
             if seed is None:
                 reason = failure_reason or "unknown"
                 _SeedSamplingLogCollector.record(formula, reason)
-                logger.trace(
+                logger.log(
+                    TRACE,
                     "Seed+growth: no suitable seed for %s (%s)",
                     formula,
                     reason,
@@ -1076,7 +1157,7 @@ def _discover_available_strategies(
 
 
 def _try_strategies_in_order(
-    strategies: list[tuple[str, Callable[..., Atoms]]],
+    strategies: list[tuple[str, Callable[..., Atoms | None]]],
     composition: list[str],
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
@@ -1216,9 +1297,9 @@ def create_initial_cluster(
             attempts fail.
         vacuum: extra padding for the generated simulation cell.
         previous_search_glob: glob pattern to find database files.
-        mode: Initialization strategy: ``smart`` (default Metropolis mix of
-            templates, seed+growth, and random_spherical), ``seed+growth``,
-            ``random_spherical``, or ``template``.
+        mode: Initialization strategy: ``smart`` (default adaptive mix of
+            templates, seed+growth, exact reuse, and random_spherical),
+            ``seed+growth``, ``random_spherical``, or ``template``.
         connectivity_factor: Factor to multiply sum of covalent radii for
             connectivity threshold. Defaults to ``CONNECTIVITY_FACTOR`` (1.2).
         plan: A pre-computed :class:`BatchInitPlan` (discovery + allocation).
@@ -1272,23 +1353,25 @@ def _try_exact_match(
     exact_candidates: dict[str, list[tuple[float, Atoms]]],
     rng: np.random.Generator,
     *,
+    cell_side: float,
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms | None:
-    """Reuse a previous exact-composition minimum as an initial seed.
+    """Reuse a previous exact-composition minimum as a clean initial seed.
 
     Selects a diverse candidate for the formula matching ``composition`` (cycling
-    through the energy-sorted, geometry-deduplicated list via ``rng``), strips the
-    ``final_unique_minimum`` / ``raw_score`` tags so it does not leak into the new
-    run's database, stamps it as a reused seed, reorders it to the target
-    composition, and validates it like any freshly built cluster.
+    through the energy-sorted, geometry-deduplicated list via ``rng``), rebuilds
+    a clean ``Atoms`` instance (clearing any stale calculator, constraints, PBC,
+    and prior-run database tags), centers it in the requested cubic cell, stamps
+    only provenance tags, and validates/reorders it to match ``composition``.
 
     Args:
         composition: Target composition list.
         exact_candidates: Mapping of formula -> ``(energy, atoms)`` candidates as
             produced by :func:`_discover_all_candidates` (exact bucket).
         rng: Random number generator for diverse candidate selection.
+        cell_side: Cubic simulation cell side length (Å) for the new run.
         min_distance_factor: Clash scale matching the rest of this run's init.
         connectivity_factor: Connectivity scale matching the rest of this run's init.
 
@@ -1296,42 +1379,41 @@ def _try_exact_match(
         A validated ``Atoms`` object, or ``None`` if no usable exact candidate
         exists or the chosen one fails validation (caller should fall back).
     """
-    if not composition:
+    if not composition or len(composition) <= 2:
         return None
     formula = get_cluster_formula(composition)
     candidates = exact_candidates.get(formula)
     if not candidates:
-        return None
-    if len(composition) <= 2:
         return None
 
     # Diverse selection across calls: cycle through the (energy-sorted,
     # geometry-deduplicated) list using rng, so a batch of "exact" allocations
     # does not all reuse the very same global minimum.
     idx = int(rng.integers(0, len(candidates))) if len(candidates) > 1 else 0
-    _energy, atoms = candidates[idx]
+    _energy, raw_atoms = candidates[idx]
 
-    atoms = atoms.copy()
-    # Atoms.copy() shares the nested key_value_pairs bag with the cached source
-    # atoms, so build a fresh bag before mutating it; otherwise stripping the
-    # tags would corrupt the global candidate cache reused across the batch.
-    bag = dict(atoms.info.get("key_value_pairs", {}))
-    atoms.info["key_value_pairs"] = bag
-    bag.pop("final_unique_minimum", None)
-    bag.pop("raw_score", None)
-    source_db = bag.get("scgo_source_db")
-    source_run = bag.get("scgo_source_run_id")
+    source_db = get_tag(raw_atoms, "scgo_source_db")
+    source_run = get_tag(raw_atoms, "scgo_source_run_id")
+
+    # Build a clean Atoms object so stale calculators, constraints, PBC, and
+    # prior-run DB tags (final_id, potential_energy, relaxed, gaid, confid,
+    # systems_row_id, run_id, final_unique_minimum, raw_score, etc.) never leak.
+    clean_atoms = Atoms(
+        symbols=raw_atoms.get_chemical_symbols(),
+        positions=raw_atoms.get_positions().copy(),
+        pbc=False,
+    )
+    _set_cubic_cell_and_center(clean_atoms, cell_side)
     set_tags(
-        atoms,
+        clean_atoms,
         scgo_reused_from_previous_search=True,
         scgo_source_db=source_db,
         scgo_source_run_id=source_run,
     )
 
     try:
-        ordered = reorder_cluster_to_composition(atoms, composition)
         validated_atoms, _, _ = validate_cluster(
-            ordered,
+            clean_atoms,
             composition=composition,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
@@ -1345,6 +1427,7 @@ def _try_exact_match(
             formula,
         )
         return None
+    validated_atoms.info["scgo_validation_complete"] = True
     return validated_atoms
 
 
@@ -1406,6 +1489,7 @@ def _generate_single_structure_internal(
             composition=composition,
             exact_candidates=exact_candidates or {},
             rng=structure_rng,
+            cell_side=cell_side,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
         )
@@ -1422,12 +1506,17 @@ def _generate_single_structure_internal(
             symmetry_tol=symmetry_tol,
         )
 
-    strategies = {
+    strategies: dict[str, Callable[[], Atoms | None]] = {
         "template": _run_template_strategy,
         "seed+growth": _run_seed_growth_strategy,
         "exact": _run_exact_strategy,
         "random_spherical": _run_random_spherical_strategy,
     }
+    if strategy not in strategies:
+        raise SCGOValidationError(
+            f'Unsupported strategy: "{strategy}" '
+            f"(expected one of {sorted(_VALID_STRATEGIES)})"
+        )
 
     # Target PG forces symmetric assembly (template/seed/exact are not safe).
     if target_point_group is not None or strategy == "random_spherical":
@@ -1437,13 +1526,15 @@ def _generate_single_structure_internal(
     sequence = [strategy, "random_spherical"]
     strategy_functions = [(name, strategies[name]) for name in sequence]
 
-    return _try_strategies_in_order(
+    out = _try_strategies_in_order(
         strategies=strategy_functions,
         composition=composition,
         connectivity_factor=connectivity_factor,
         min_distance_factor=min_distance_factor,
         return_strategy=True,
     )
+    assert isinstance(out, tuple)
+    return out
 
 
 def _generate_structure_batch_item(
@@ -1536,6 +1627,10 @@ class BatchInitPlan:
         that reuse a batch plan keep sampling the planned strategy mix instead
         of always repeating the first allocation.
         """
+        if not self.allocations:
+            raise SCGOValidationError(
+                "BatchInitPlan has no allocations; cannot resolve strategy."
+            )
         return self.allocations[index % len(self.allocations)]
 
 
@@ -1552,6 +1647,7 @@ def plan_batch_initialization(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     reuse_exact_matches: bool = True,
+    target_point_group: str | None = None,
 ) -> BatchInitPlan:
     """Run discovery + strategy allocation once for a whole batch.
 
@@ -1571,7 +1667,11 @@ def plan_batch_initialization(
     if n_structures < 1:
         raise SCGOValidationError(f"n_structures must be >= 1, got {n_structures}")
     validate_composition(composition, allow_empty=True, allow_tuple=True)
-    if not composition:
+    if mode not in _VALID_MODES:
+        raise SCGOValidationError(f'Unsupported mode: "{mode}"')
+
+    n_atoms = len(composition)
+    if n_atoms <= 2 or target_point_group is not None:
         return BatchInitPlan(
             allocations=[("random_spherical", None)] * n_structures,
             discovery_templates=None,
@@ -1579,13 +1679,12 @@ def plan_batch_initialization(
             valid_seed_combinations=[],
         )
 
-    n_atoms = len(composition)
     cell_side = compute_cell_side(composition, vacuum=vacuum)
 
     precomputed_candidates_by_formula: dict[str, list[tuple[float, Atoms]]] = {}
     valid_seed_combinations: list[tuple[str, ...]] = []
     exact_candidates: dict[str, list[tuple[float, Atoms]]] = {}
-    if mode in ("smart", "seed+growth") and n_atoms > 2:
+    if mode in ("smart", "seed+growth"):
         # In smart mode, the exact-match tier is discovered together with the
         # sub-composition (seed) tier in a single DB scan. Other modes never
         # allocate exact matches, so we keep using the cheaper sub-only scan.
@@ -1604,7 +1703,7 @@ def plan_batch_initialization(
             )
         exact_candidates = _filter_candidates_by_geometry(exact_candidates)
 
-    discovery_templates = None
+    discovery_templates: list[Atoms] | None = None
     n_exact = sum(len(cands) for cands in exact_candidates.values())
     if mode == "smart":
         discovery = _discover_available_strategies(
@@ -1629,10 +1728,19 @@ def plan_batch_initialization(
             n_exact=n_exact,
         )
         discovery_templates = discovery["templates"]
-    elif mode in ("template", "seed+growth", "random_spherical"):
-        allocations = [(mode, None)] * n_structures
+    elif mode == "template":
+        discovery_templates = _prepare_template_candidates(
+            composition=composition,
+            n_atoms=n_atoms,
+            rng=rng,
+            cell_side=cell_side,
+            placement_radius_scaling=placement_radius_scaling,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
+        )
+        allocations = [("template", None)] * n_structures
     else:
-        raise SCGOValidationError(f'Unsupported mode: "{mode}"')
+        allocations = [(mode, None)] * n_structures
 
     return BatchInitPlan(
         allocations=allocations,
@@ -1726,6 +1834,12 @@ def create_initial_cluster_batch(
     if vacuum < 0:
         raise SCGOValidationError(f"vacuum must be non-negative, got {vacuum}")
 
+    if allocation is not None and allocation[0] not in _VALID_STRATEGIES:
+        raise SCGOValidationError(
+            f'Unsupported strategy in allocation: "{allocation[0]}" '
+            f"(expected one of {sorted(_VALID_STRATEGIES)})"
+        )
+
     if plan is None:
         plan = plan_batch_initialization(
             composition,
@@ -1738,6 +1852,7 @@ def create_initial_cluster_batch(
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
             reuse_exact_matches=reuse_exact_matches,
+            target_point_group=target_point_group,
         )
 
     if allocation is not None:
@@ -1808,5 +1923,7 @@ def create_initial_cluster_batch(
                 verbosity=verbosity,
                 n_structures=n_structures,
             )
+        else:
+            InitDiagnosticsCollector.reset()
 
     return results  # type: ignore[return-value]

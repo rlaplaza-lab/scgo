@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 
+from collections.abc import Sequence
+from typing import Literal
+
 import numpy as np
 
 from ase import Atoms
 from ase.geometry import find_mic
 from ase_ga.offspring_creator import OffspringCreator
-from ase_ga.utilities import atoms_too_close, atoms_too_close_two_sets
+from ase_ga.utilities import atoms_too_close_two_sets
+
+from scgo.ase_ga_patches._slab_clash import (
+    mobile_too_close_no_copy,
+    mobile_too_close_tagged,
+)
 
 from scgo.ase_ga_patches._vector_utils import (
     append_unique_unit_vector as _append_unique_unit_vector,
@@ -47,18 +55,20 @@ __all__ = [
     "_IDENTITY_ATOL",
     "_accept_connected_candidate",
     "_accept_connected_kwargs",
+    "_classify_connected_candidate",
     "_disconnection_gap",
-    "_fails_only_slab_clash",
     "_mobile_clashes",
     "_mobile_is_connected",
+    "_mobile_self_clashes",
     "_mutation_steric_score",
     "MutationOperator",
     "_pin_subset_contact_atom",
     "_preserves_mobile_connectivity",
     "_reconnect_mobile_components",
     "_random_unit_vector",
-    "_reanchor_mobile_to_slab",
+    "_reanchor_positions_to_slab",
     "_resolve_op_connectivity_factor",
+    "_select_target_group_tags",
 ]
 
 
@@ -114,6 +124,10 @@ class MutationOperator(OffspringCreator):
         self.descriptor = type(self).descriptor
         self.min_inputs = 1
 
+    def mutate(self, atoms: Atoms) -> Atoms | None:
+        """Return a mutated copy of ``atoms``, or ``None`` if no move succeeded."""
+        raise NotImplementedError
+
     def get_new_individual(self, parents):
         # _finalize imports helpers from this module, so the import stays local.
         from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
@@ -162,7 +176,7 @@ def swap_tag_group_centroids(
 
 def _filter_unique_tags(
     unique_tags: np.ndarray,
-    target_tags: list[int] | tuple[int, ...] | set[int] | None,
+    target_tags: Sequence[int] | set[int] | np.ndarray | None,
 ) -> np.ndarray | None:
     """Return tags to mutate, or ``None`` when none remain."""
     if target_tags is not None:
@@ -171,6 +185,37 @@ def _filter_unique_tags(
     if len(unique_tags) == 0:
         return None
     return unique_tags
+
+
+def _select_target_group_tags(
+    orig_tags: np.ndarray,
+    *,
+    use_tags: bool,
+    target_tags: Sequence[int] | set[int] | np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Return ``(group_tags, unique_target_groups)`` keeping ``orig_tags`` intact.
+
+    When ``use_tags`` is False, each atom forms its own singleton group
+    (``0..N-1``), while ``target_tags`` still filters against ``orig_tags``.
+    """
+    n = len(orig_tags)
+    if n == 0:
+        return np.arange(0, dtype=int), None
+    if use_tags:
+        group_tags = np.asarray(orig_tags, dtype=int)
+        unique_groups = _filter_unique_tags(np.unique(group_tags), target_tags)
+        return group_tags, unique_groups
+    group_tags = np.arange(n, dtype=int)
+    if target_tags is None:
+        return group_tags, group_tags
+    target_set = set(target_tags)
+    selected = np.array(
+        [idx for idx in range(n) if int(orig_tags[idx]) in target_set],
+        dtype=int,
+    )
+    if len(selected) == 0:
+        return group_tags, None
+    return group_tags, selected
 
 
 def _resolve_op_connectivity_factor(
@@ -195,8 +240,8 @@ def _geometry_candidate_directions(
 ):
     """Ranked unit directions from slab normal, PCA axes, and random fill."""
     centered = positions - center_of_mass
-    candidates = []
-    outward = None
+    candidates: list[np.ndarray] = []
+    outward: np.ndarray | None = None
 
     if len(slab) > 0:
         outward = center_of_mass - np.mean(slab.get_positions(), axis=0)
@@ -266,40 +311,27 @@ def _pin_subset_contact_atom(parent_positions, new_positions, subset_mask):
     return new_positions
 
 
-def _reanchor_mobile_to_slab(
-    parent_mobile: Atoms,
-    mutant_mobile: Atoms,
+def _reanchor_positions_to_slab(
+    parent_positions: np.ndarray,
+    candidate_positions: np.ndarray,
     slab: Atoms,
     surface_normal_axis: int,
-) -> Atoms:
-    """Snap ``mutant_mobile`` back to the parent's adsorption height along the normal.
+) -> np.ndarray:
+    """Snap ``candidate_positions`` back to the parent's height along the normal.
 
-    Translates ``mutant_mobile`` only along ``surface_normal_axis`` so that the
-    lowest-atom coordinate of the mobile region matches that of ``parent_mobile``.
-    In-plane drift is irrelevant because the slab is periodic along the other axes,
-    so this keeps slab contact without wrapping through PBC.
-
-    Returns a new ``Atoms`` with the same numbers/cell/pbc/tags as
-    ``mutant_mobile``. When ``len(slab) == 0`` (gas phase) the helper is a no-op
-    and returns ``mutant_mobile`` unchanged, so gas behaviour is untouched.
+    Translates ``candidate_positions`` only along ``surface_normal_axis`` so
+    that the lowest-atom coordinate matches ``parent_positions``. When
+    ``len(slab) == 0`` (gas phase) the helper returns a copy unchanged.
     """
-    if len(slab) == 0:
-        return mutant_mobile
+    positions = np.array(candidate_positions, dtype=float, copy=True)
+    if len(slab) == 0 or len(positions) == 0 or len(parent_positions) == 0:
+        return positions
 
     axis = int(surface_normal_axis)
-    positions = mutant_mobile.get_positions().copy()
-    parent_low = float(np.min(parent_mobile.get_positions()[:, axis]))
-    mutant_low = float(np.min(positions[:, axis]))
-    shift = parent_low - mutant_low
-    positions[:, axis] += shift
-
-    return Atoms(
-        numbers=mutant_mobile.get_atomic_numbers(),
-        positions=positions,
-        cell=mutant_mobile.get_cell(),
-        pbc=mutant_mobile.get_pbc(),
-        tags=mutant_mobile.get_tags(),
-    )
+    parent_low = float(np.min(parent_positions[:, axis]))
+    candidate_low = float(np.min(positions[:, axis]))
+    positions[:, axis] += parent_low - candidate_low
+    return positions
 
 
 def _mobile_is_connected(
@@ -365,6 +397,25 @@ def _prepare_mobile_target(operator, atoms):
     )
 
 
+def _mobile_self_clashes(
+    mobile: Atoms,
+    *,
+    blmin,
+    use_tags: bool,
+    system_type: SystemType = "gas_cluster",
+) -> bool:
+    """True when ``mobile`` violates ``blmin`` internally."""
+    if use_tags:
+        return mobile_too_close_tagged(mobile, blmin, system_type=system_type)
+    return mobile_too_close_no_copy(
+        mobile.get_atomic_numbers(),
+        mobile.get_positions(),
+        mobile.get_pbc(),
+        mobile.get_cell(),
+        blmin,
+    )
+
+
 def _mobile_clashes(
     mobile: Atoms,
     *,
@@ -372,9 +423,12 @@ def _mobile_clashes(
     slab: Atoms,
     test_dist_to_slab: bool,
     use_tags: bool,
+    system_type: SystemType = "gas_cluster",
 ) -> bool:
     """True when ``mobile`` violates blmin with itself or with ``slab``."""
-    if atoms_too_close(mobile, blmin, use_tags=use_tags):
+    if _mobile_self_clashes(
+        mobile, blmin=blmin, use_tags=use_tags, system_type=system_type
+    ):
         return True
     return bool(
         test_dist_to_slab
@@ -456,30 +510,45 @@ def _reconnect_mobile_components(
     use_mic: bool,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    movable_mask: np.ndarray | None = None,
 ) -> Atoms:
     """Pull the nearest fragment onto the largest component in one step.
 
     The step follows the minimum-image gap and stops just inside the bond
-    cutoff. It is clamped so the fragment cannot tunnel across the cell.
+    cutoff. It is clamped so the fragment cannot tunnel across the cell. When
+    ``movable_mask`` is provided, only components fully contained in the mask
+    are translated so non-target atoms remain untouched.
     """
     work = mobile.copy()
+    work.set_constraint()
     groups = _component_groups(work, connectivity_factor, use_mic)
     if len(groups) < 2:
         return work
     positions = work.get_positions()
     symbols = work.get_chemical_symbols()
     spec = normalize_connectivity_factor(connectivity_factor)
+    mask = None if movable_mask is None else np.asarray(movable_mask, dtype=bool)
     largest = groups[0]
-    best: tuple[float, int, int, np.ndarray] | None = None
+    largest_movable = True if mask is None else bool(np.all(mask[largest]))
+    best: tuple[float, int, int, np.ndarray, float] | None = None
     for smaller in groups[1:]:
+        smaller_movable = True if mask is None else bool(np.all(mask[smaller]))
+        if smaller_movable:
+            moving = smaller
+            sign = 1.0
+        elif largest_movable:
+            moving = largest
+            sign = -1.0
+        else:
+            continue
         gap, small_idx, large_idx = _closest_pair_gap(
             positions, smaller, largest, work, use_mic
         )
         if best is None or gap < best[0]:
-            best = (gap, small_idx, large_idx, smaller)
+            best = (gap, small_idx, large_idx, moving, sign)
     if best is None:
         return work
-    gap, small_idx, large_idx, smaller = best
+    gap, small_idx, large_idx, moving, sign = best
     if gap <= 1e-8:
         return work
     threshold = pair_bond_threshold(
@@ -503,12 +572,12 @@ def _reconnect_mobile_components(
     if norm <= 1e-8:
         return work
     updated = positions.copy()
-    updated[smaller] += (needed / norm) * direction
-    work.set_positions(updated)
+    updated[moving] += sign * (needed / norm) * direction
+    work.set_positions(updated, apply_constraint=False)
     return work
 
 
-def _fails_only_slab_clash(
+def _classify_connected_candidate(
     parent_mobile: Atoms,
     candidate_mobile: Atoms,
     *,
@@ -519,22 +588,27 @@ def _fails_only_slab_clash(
     use_mic: bool,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-) -> bool:
-    """True when the mobile region is legal and only the slab contact clashes."""
-    if atoms_too_close(candidate_mobile, blmin, use_tags=use_tags):
-        return False
+    system_type: SystemType = "gas_cluster",
+) -> Literal["accepted", "slab_clash", "rejected"]:
+    """Classify candidate once without repeating clash or connectivity checks."""
+    if _mobile_self_clashes(
+        candidate_mobile, blmin=blmin, use_tags=use_tags, system_type=system_type
+    ):
+        return "rejected"
     if not _preserves_mobile_connectivity(
         parent_mobile,
         candidate_mobile,
         use_mic=use_mic,
         connectivity_factor=connectivity_factor,
     ):
-        return False
-    return bool(
+        return "rejected"
+    if (
         test_dist_to_slab
         and len(slab) > 0
         and atoms_too_close_two_sets(candidate_mobile, slab, blmin)
-    )
+    ):
+        return "slab_clash"
+    return "accepted"
 
 
 def _mutation_steric_score(
@@ -553,6 +627,8 @@ def _mutation_steric_score(
                 slab.get_positions(),
                 slab.numbers,
                 blmin,
+                cell=slab.get_cell(),
+                pbc=slab.get_pbc(),
             )[0]
         )
     return score
@@ -567,6 +643,7 @@ def _accept_connected_kwargs(operator, slab):
         "use_tags": operator.use_tags,
         "use_mic": bool(operator._policy.uses_surface),
         "connectivity_factor": _resolve_op_connectivity_factor(operator),
+        "system_type": operator.system_type,
     }
 
 
@@ -581,6 +658,7 @@ def _accept_connected_candidate(
     use_mic: bool,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    system_type: SystemType = "gas_cluster",
 ) -> Atoms | None:
     """Accept ``candidate_mobile`` when it is clash-free and stays connected.
 
@@ -593,6 +671,7 @@ def _accept_connected_candidate(
         slab=slab,
         test_dist_to_slab=test_dist_to_slab,
         use_tags=use_tags,
+        system_type=system_type,
     ):
         return None
     if _preserves_mobile_connectivity(

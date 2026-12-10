@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
-from scgo.cluster_adsorbate.geometry import random_rotation_matrix
+from scgo.utils.geometry_math import random_rotation_matrix
 
 __all__ = [
     "concatenate_inherit_cell_pbc",
@@ -17,9 +17,10 @@ __all__ = [
 
 def concatenate_inherit_cell_pbc(base: Atoms, mobile: Atoms) -> Atoms:
     """Concatenate ``base`` then ``mobile``; inherit cell and PBC from ``base``."""
+    out = base.copy()
     if len(mobile) == 0:
-        return base.copy()
-    out = base.copy() + mobile.copy()
+        return out
+    out.extend(mobile)
     out.set_cell(base.get_cell())
     out.set_pbc(base.get_pbc())
     return out
@@ -48,13 +49,11 @@ def top_layer_indices(
     thickness: float = 2.5,
 ) -> list[int]:
     """Indices of atoms within ``thickness`` Å of the upper surface extreme."""
-    pos = np.asarray(positions)
-    if len(pos) == 0:
+    pos = np.asarray(positions, dtype=float)
+    if len(pos) == 0 or not np.isfinite(thickness) or thickness < 0.0:
         return []
     coords = pos[:, axis]
-    order = np.argsort(coords, kind="stable")
-    cutoff = float(coords[order[-1]]) - thickness
-    start = int(np.searchsorted(coords[order], cutoff, side="left"))
-    if start >= len(order):
-        return list(range(len(pos)))
-    return np.sort(order[start:]).tolist()
+    if not np.all(np.isfinite(coords)):
+        return []
+    cutoff = float(np.max(coords)) - float(thickness)
+    return np.flatnonzero(coords >= cutoff).tolist()

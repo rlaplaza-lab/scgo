@@ -36,19 +36,20 @@ def encode_point_group_subgroups(subgroups: list[str] | tuple[str, ...] | str) -
 def decode_point_group_subgroups(value: Any) -> list[str]:
     """Decode subgroup tags written by :func:`encode_point_group_subgroups`.
 
-    Accepts legacy JSON lists (from older DBs) as well as comma-separated
-    strings.
+    Accepts legacy JSON lists/tuples (from older DBs) as well as
+    comma-separated strings.
     """
     if value is None:
         return []
-    if isinstance(value, list):
-        return [str(s) for s in value]
+    if isinstance(value, (list, tuple)):
+        return [token for s in value if (token := str(s).strip())]
     if isinstance(value, str):
         text = value.strip()
         if not text:
             return []
-        return [part for part in text.split(",") if part]
-    return [str(value)]
+        return [token for part in text.split(",") if (token := part.strip())]
+    token = str(value).strip()
+    return [token] if token else []
 
 
 def apply_symmetry_tags(

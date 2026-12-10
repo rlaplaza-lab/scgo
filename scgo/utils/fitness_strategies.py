@@ -29,7 +29,7 @@ class FitnessStrategy(StrEnum):
     DIVERSITY = "diversity"
 
 
-def validate_fitness_strategy(strategy: str) -> None:
+def validate_fitness_strategy(strategy: object) -> None:
     """Validate fitness strategy parameter.
 
     Args:
@@ -54,7 +54,7 @@ def resolve_fitness_strategy(
     *,
     inherit_from: str = "low_energy",
     allow_none: bool = True,
-) -> str | None:
+) -> str:
     """Resolve fitness strategy, honoring preset None = inherit semantics."""
     if strategy is None:
         if allow_none:
@@ -72,7 +72,7 @@ def calculate_fitness(
     diversity_scorer: DiversityScorer | None = None,
 ) -> float:
     """Return fitness for strategy: low_energy=>-energy, high_energy=>energy, diversity=>diversity_scorer.score(atoms) (requires diversity_scorer)."""
-    if isinstance(strategy, str):
+    if not isinstance(strategy, FitnessStrategy):
         validate_fitness_strategy(strategy)
         strategy = FitnessStrategy(strategy)
 
@@ -95,9 +95,9 @@ def calculate_fitness(
 
 def get_fitness_from_atoms(atoms: Atoms, default: float | None = None) -> float | None:
     """Return fitness from ``atoms.info``, else the persisted ``fitness`` tag."""
-    info = atoms.info
-    if "fitness" in info:
-        return float(info["fitness"])
+    val = atoms.info.get("fitness")
+    if val is not None:
+        return float(val)
     tagged = get_tag(atoms, "fitness", default=None)
     if tagged is not None:
         return float(tagged)

@@ -8,12 +8,13 @@ from __future__ import annotations
 import logging
 import os
 import pickle
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from ase.calculators.calculator import Calculator
 from ase_ga.utilities import get_all_atom_types
 
 from scgo.algorithms import bh_go, ga_go, simple_go
+from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.hierarchical import (
     build_hierarchical_core_fragment_cluster,
 )
@@ -59,7 +61,9 @@ from scgo.surface.validation import (
     validate_stored_slab_adsorbate_metadata,
 )
 from scgo.system_types import (
+    SYSTEM_TYPE_POLICIES,
     StructureValidationPolicy,
+    SystemType,
     as_adsorbate_definition,
     get_system_policy,
     resolve_mobile_composition,
@@ -114,10 +118,62 @@ _SYSTEM_TYPE_REQUIRED_MSG = (
 )
 
 
-def _require_system_type_str(system_type: object) -> str:
+def _require_system_type(system_type: object) -> SystemType:
     if not isinstance(system_type, str):
         raise SCGOValidationError(_SYSTEM_TYPE_REQUIRED_MSG)
-    return system_type
+    for valid_type in SYSTEM_TYPE_POLICIES:
+        if system_type == valid_type:
+            return valid_type
+    raise SCGOValidationError(
+        f"Unknown system_type: {system_type!r}. Expected one of "
+        f"{sorted(SYSTEM_TYPE_POLICIES)!r}."
+    )
+
+
+def _is_safe_path_segment(value: object) -> bool:
+    """Return True if ``value`` is a single safe path segment without traversal."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped or stripped in {".", ".."}:
+        return False
+    if "\x00" in value or "/" in value or "\\" in value:
+        return False
+    return Path(value).name == value
+
+
+def _validate_run_id(run_id: str) -> str:
+    """Reject ``run_id`` values that could escape ``output_dir``."""
+    if not _is_safe_path_segment(run_id):
+        raise SCGOValidationError(
+            f"Invalid run_id {run_id!r}: must be a single safe path segment "
+            "(non-empty, no '/', '\\\\', NUL, '.', or '..')."
+        )
+    return run_id
+
+
+def _sanitize_atoms_run_id(raw: object) -> str:
+    """Sanitize a DB-sourced ``atoms_run_id`` into a single safe filename segment."""
+    if _is_safe_path_segment(raw):
+        return str(raw)
+    text = str(raw or "")
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("._")
+    if not cleaned or not _is_safe_path_segment(cleaned):
+        return "unknown"
+    return cleaned
+
+
+def _prune_stale_final_xyz(
+    final_xyz_dir: str | Path,
+    path_key: str,
+    *,
+    keep: set[Path] | None = None,
+) -> None:
+    """Remove superseded ``{path_key}_minimum_*.xyz`` files not in ``keep``."""
+    keep_paths = keep or set()
+    for stale in Path(final_xyz_dir).glob(f"{path_key}_minimum_*.xyz"):
+        if stale not in keep_paths:
+            stale.unlink(missing_ok=True)
 
 
 def _init_validation_worker(calculator: Calculator) -> None:
@@ -154,16 +210,6 @@ def _validate_candidates_parallel(
     ``(True, validated_minima)``.
     """
     if n_workers <= 1 or not payloads:
-        return False, []
-
-    try:
-        deepcopy(calculator)
-    except Exception as e:  # noqa: BLE001 — deepcopy probe → sequential fallback
-        logger.warning(
-            "Calculator is not deep-copyable (%s); "
-            "falling back to sequential validation",
-            e,
-        )
         return False, []
 
     logger.info(
@@ -220,7 +266,7 @@ def _create_surface_initialized_atoms(
     adsorbate_definition: Any = None,
     adsorbate_fragment_template: Atoms | None = None,
     cluster_adsorbate_config: Any = None,
-    system_type: str | None = None,
+    system_type: SystemType | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = 1e-3,
 ) -> Atoms:
@@ -246,6 +292,12 @@ def _create_surface_initialized_atoms(
 
     slab = working_config.slab
     n_slab = len(slab)
+    if policy is not None and policy.slab_is_search_target and n_fixed < n_slab:
+        slab = slab.copy()
+        pos = slab.get_positions()
+        pos[n_fixed:n_slab] += rng.normal(0.0, 0.25, size=pos[n_fixed:n_slab].shape)
+        slab.set_positions(pos)
+        working_config = replace(working_config, slab=slab)
     n_top = len(deposit_composition)
     if n_top == 0 and policy is not None and policy.slab_is_search_target:
         raise SCGORuntimeError(
@@ -276,10 +328,6 @@ def _create_surface_initialized_atoms(
     )
     if deposited is None:
         raise SCGORuntimeError("Failed to create initial surface-supported structure.")
-    if policy is not None and policy.slab_is_search_target and n_fixed > 0:
-        pos = deposited.get_positions()
-        pos[n_fixed:n_slab] += rng.normal(0.0, 0.25, size=pos[n_fixed:n_slab].shape)
-        deposited.set_positions(pos)
     return deposited
 
 
@@ -332,12 +380,8 @@ def _resolve_surface_alignment_kwargs(
     global_optimizer_kwargs: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Resolve slab final-write alignment knobs from GO kwargs and system policy."""
-    system_type = global_optimizer_kwargs.get("system_type")
-    if not isinstance(system_type, str):
-        raise SCGOValidationError(
-            "system_type must be set in global_optimizer_kwargs for surface alignment."
-        )
-    policy = get_system_policy(system_type)  # type: ignore[arg-type]
+    system_type = _require_system_type(global_optimizer_kwargs.get("system_type"))
+    policy = get_system_policy(system_type)
     if not policy.uses_surface:
         return None
 
@@ -371,7 +415,7 @@ def _resolve_n_core_mobile_for_alignment(
         try:
             n_core = int(n_core_meta)
         except (TypeError, ValueError):
-            n_core = None
+            pass
         else:
             if n_core >= 0:
                 return n_core
@@ -521,18 +565,17 @@ def _validate_common_run_inputs(
     require_system_type: bool = False,
 ) -> None:
     """Validate arguments shared by :func:`scgo` and :func:`run_trials`."""
-    system_type = global_optimizer_kwargs.get("system_type")
+    raw_system_type = global_optimizer_kwargs.get("system_type")
     allow_empty = False
-    if isinstance(system_type, str):
-        try:
-            policy = get_system_policy(system_type)
-            allow_empty = policy.slab_is_search_target and not policy.has_adsorbate
-        except KeyError:
-            allow_empty = False
+    if isinstance(raw_system_type, str):
+        for valid_type, policy in SYSTEM_TYPE_POLICIES.items():
+            if raw_system_type == valid_type:
+                allow_empty = policy.slab_is_search_target and not policy.has_adsorbate
+                break
     validate_composition(composition, allow_empty=allow_empty, allow_tuple=False)
 
     if require_system_type:
-        _require_system_type_str(global_optimizer_kwargs.get("system_type"))
+        _require_system_type(raw_system_type)
 
     if not isinstance(output_dir, str) or not output_dir:
         raise SCGOValidationError("output_dir must be a non-empty string")
@@ -551,11 +594,11 @@ def _compact_structural_gate_reason(message: str) -> str:
 
 def _gate_structurally_valid_candidates(
     candidates: list[tuple[float, Atoms]],
-    system_type: str,
+    system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
     n_slab: int | None,
     global_optimizer_kwargs: dict[str, Any],
-    cluster_adsorbate_config: object,
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None,
     *,
     n_slab_deposit: int | None = None,
     verbosity: int = 1,
@@ -703,14 +746,19 @@ def scgo(
         optimizer_kwargs["fitness_strategy"] = resolve_fitness_strategy(
             optimizer_kwargs["fitness_strategy"], allow_none=False
         )
-    system_type = _require_system_type_str(optimizer_kwargs.get("system_type"))
+    if run_id is not None:
+        _validate_run_id(run_id)
+    system_type = _require_system_type(optimizer_kwargs.get("system_type"))
     policy = get_system_policy(system_type)
     surface_cfg = optimizer_kwargs.get("surface_config")
+    if surface_cfg is not None and not isinstance(surface_cfg, SurfaceSystemConfig):
+        raise SCGOValidationError(
+            "surface_config must be a SurfaceSystemConfig instance or None, "
+            f"got {type(surface_cfg).__name__}."
+        )
     validate_system_type_settings(
         system_type=system_type,
-        surface_config=surface_cfg
-        if isinstance(surface_cfg, SurfaceSystemConfig)
-        else None,
+        surface_config=surface_cfg,
     )
     ads_def = as_adsorbate_definition(optimizer_kwargs.get("adsorbate_definition"))
     if ads_def is not None:
@@ -911,24 +959,33 @@ def run_trials(
     if not isinstance(validate_with_hessian, bool):
         raise SCGOValidationError("validate_with_hessian must be a boolean")
 
+    if not isinstance(global_optimizer, str) or (
+        global_optimizer.lower() not in _ALGORITHM_REGISTRY
+    ):
+        raise SCGOValidationError(
+            f"Unknown global_optimizer: {global_optimizer}. "
+            f"Must be one of {list(_ALGORITHM_REGISTRY.keys())}"
+        )
+
     calculator_for_global_optimization = _require_calculator(
         calculator_for_global_optimization
     )
 
-    # Generate run_id if not provided
-    run_id = ensure_run_id(run_id, verbosity=verbosity, logger=logger)
+    # Generate and validate run_id before creating any directories.
+    run_id = _validate_run_id(ensure_run_id(run_id, verbosity=verbosity, logger=logger))
+    base_resolved = Path(output_dir).resolve()
+    run_resolved = (base_resolved / run_id).resolve()
+    if not run_resolved.is_relative_to(base_resolved) or run_resolved == base_resolved:
+        raise SCGOValidationError(
+            f"Invalid run_id {run_id!r}: resolved path escapes output_dir."
+        )
 
-    # Create run-specific output directory
-    run_output_dir = os.path.join(output_dir, run_id)
-    ensure_directory_exists(run_output_dir)
-
-    # Ensure final unique minima directory exists even if no minima are found
-    final_xyz_dir = os.path.join(output_dir, "final_unique_minima")
-    ensure_directory_exists(final_xyz_dir)
-
-    # Cache cluster formula (used multiple times) and path key for filenames
+    # Validate system_type and metadata payload before creating directories.
     composition_str = get_cluster_formula(composition)
-    system_type = _require_system_type_str(global_optimizer_kwargs.get("system_type"))
+    system_type = _require_system_type(global_optimizer_kwargs.get("system_type"))
+    gok_for_metadata = _sanitize_global_optimizer_kwargs_for_metadata(
+        global_optimizer_kwargs
+    )
     path_key = resolve_run_path_key(
         composition,
         system_type=system_type,
@@ -938,10 +995,15 @@ def run_trials(
     # formula); fall back to the directory identity so ``formula`` is never empty.
     metadata_formula = composition_str or path_key
 
+    # Create run-specific output directory
+    run_output_dir = os.path.join(output_dir, run_id)
+    ensure_directory_exists(run_output_dir)
+
+    # Ensure final unique minima directory exists even if no minima are found
+    final_xyz_dir = os.path.join(output_dir, "final_unique_minima")
+    ensure_directory_exists(final_xyz_dir)
+
     # Save run metadata (include formula and run parameters for traceability)
-    gok_for_metadata = _sanitize_global_optimizer_kwargs_for_metadata(
-        global_optimizer_kwargs
-    )
     params = {
         "global_optimizer": global_optimizer,
         "global_optimizer_kwargs": gok_for_metadata,
@@ -1025,10 +1087,11 @@ def run_trials(
             verbosity=verbosity,
             min_verbosity=1,
         )
+        _prune_stale_final_xyz(final_xyz_dir, path_key)
         _write_results_summary(
             output_dir=output_dir,
             final_minima=[],
-            composition_str=composition_str,
+            composition_str=metadata_formula,
             run_id=run_id,
             params=params,
         )
@@ -1116,11 +1179,16 @@ def run_trials(
     # passes connectivity / connected-components checks regardless of which
     # algorithm produced it (simple/BH/GA already gate internally; this is a
     # defense-in-depth backstop before the physical hessian/vibration gate).
-    gate_system_type = str(system_type)
+    gate_system_type: SystemType = system_type
     gate_policy = get_system_policy(gate_system_type)
     gate_surface_config_raw = global_optimizer_kwargs.get("surface_config")
     gate_cluster_adsorbate_config_raw = global_optimizer_kwargs.get(
         "cluster_adsorbate_config"
+    )
+    gate_cluster_adsorbate_config = (
+        gate_cluster_adsorbate_config_raw
+        if isinstance(gate_cluster_adsorbate_config_raw, ClusterAdsorbateConfig)
+        else None
     )
     if gate_policy.uses_surface:
         sc = gate_surface_config_raw
@@ -1145,7 +1213,7 @@ def run_trials(
             gate_surface_config,
             gate_n_slab,
             global_optimizer_kwargs,
-            gate_cluster_adsorbate_config_raw,
+            gate_cluster_adsorbate_config,
             n_slab_deposit=gate_n_slab_deposit,
             verbosity=verbosity,
         )
@@ -1156,7 +1224,7 @@ def run_trials(
             gate_surface_config_raw,
             None,
             global_optimizer_kwargs,
-            gate_cluster_adsorbate_config_raw,
+            gate_cluster_adsorbate_config,
             verbosity=verbosity,
         )
     unique_candidates = structurally_valid
@@ -1165,10 +1233,11 @@ def run_trials(
             "All dedup'd candidates rejected by the final structural gate; "
             "no minima to validate."
         )
+        _prune_stale_final_xyz(final_xyz_dir, path_key)
         _write_results_summary(
             output_dir=output_dir,
             final_minima=[],
-            composition_str=composition_str,
+            composition_str=metadata_formula,
             run_id=run_id,
             params=params,
         )
@@ -1186,7 +1255,7 @@ def run_trials(
             ensure_directory_exists(val_dir)
             calculator_for_global_optimization.directory = val_dir
 
-        validated_minima = []
+        validated_minima: list[tuple[float, Atoms]] = []
         payloads = [
             (energy, atoms, fmax_threshold, check_hessian, imag_freq_threshold)
             for energy, atoms in unique_candidates
@@ -1261,10 +1330,11 @@ def run_trials(
                 "Validation finished. No candidates were confirmed as true minima",
                 verbosity=verbosity,
             )
+            _prune_stale_final_xyz(final_xyz_dir, path_key)
             _write_results_summary(
                 output_dir=output_dir,
                 final_minima=[],
-                composition_str=composition_str,
+                composition_str=metadata_formula,
                 run_id=run_id,
                 params=params,
             )
@@ -1295,11 +1365,11 @@ def run_trials(
         os.path.basename(final_xyz_dir),
     )
 
-    # Write results summary file (composition_str already cached above)
+    # Write results summary file (metadata_formula already cached above)
     _write_results_summary(
         output_dir=output_dir,
         final_minima=final_minima,
-        composition_str=composition_str,
+        composition_str=metadata_formula,
         run_id=run_id,
         params=params,
     )
@@ -1319,13 +1389,19 @@ def run_trials(
                 reference_atoms, n_slab=reference_n_slab
             )
 
+    final_xyz_dir_resolved = Path(final_xyz_dir).resolve()
     final_minima_info: list[dict] = []
     written_xyz: set[Path] = set()
     for i, (_energy, atoms) in enumerate(final_minima):
         provenance = get_tags(atoms)
-        atoms_run_id = _provenance_run_id(provenance)
+        atoms_run_id = _sanitize_atoms_run_id(_provenance_run_id(provenance))
 
         filename = f"{path_key}_minimum_{i + 1:02d}_{atoms_run_id}.xyz"
+        filepath_resolved = (final_xyz_dir_resolved / filename).resolve()
+        if not filepath_resolved.is_relative_to(final_xyz_dir_resolved):
+            raise SCGOValidationError(
+                f"Refusing to write minimum outside final_unique_minima: {filename!r}"
+            )
         filepath = os.path.join(final_xyz_dir, filename)
 
         # Match DB rows by pre-alignment geometry (same frame as relaxed candidates).
@@ -1334,7 +1410,7 @@ def run_trials(
         atoms_clean = atoms.copy()
         atoms_clean.calc = None
         n_slab_meta = get_tag(atoms_clean, "n_slab_atoms", 0) or 0
-        system_type = get_tag(atoms_clean, "system_type")
+        atoms_system_type = get_tag(atoms_clean, "system_type")
         try:
             validate_stored_slab_adsorbate_metadata(atoms_clean)
             validate_stored_mobile_partition_metadata(atoms_clean)
@@ -1369,10 +1445,7 @@ def run_trials(
                 ):
                     apply_primary_cell_shift(atoms_clean, reference_primary_cell_shift)
         if not aligned_to_surface_reference:
-            if (
-                system_type in {"surface_cluster", "surface_cluster_adsorbate"}
-                and n_slab_meta
-            ):
+            if atoms_system_type in _SURFACE_SYSTEM_TYPES and n_slab_meta:
                 canonicalize_storage_frame(
                     atoms_clean,
                     pbc_aware=True,
@@ -1396,9 +1469,7 @@ def run_trials(
         )
 
     # Drop superseded XYZ files so the folder mirrors the deduplicated final set.
-    for stale in Path(final_xyz_dir).glob(f"{path_key}_minimum_*.xyz"):
-        if stale not in written_xyz:
-            stale.unlink(missing_ok=True)
+    _prune_stale_final_xyz(final_xyz_dir, path_key, keep=written_xyz)
 
     # Mark final minima in DB (if enabled) to avoid re-scanning later
     if tag_final_minima:

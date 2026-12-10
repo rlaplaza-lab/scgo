@@ -11,15 +11,19 @@ from ase_ga.utilities import atoms_too_close_two_sets
 from scgo.ase_ga_patches.mutations._common import (
     _preserves_mobile_connectivity,
     _resolve_op_connectivity_factor,
+    split_slab_and_mobile,
 )
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
+from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.config import resolve_cluster_adsorbate_config
 from scgo.cluster_adsorbate.helpers import (
     parse_positive_fragment_lengths,
     resolve_fragment_anchor_and_bond_axis,
 )
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
+from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
+from scgo.surface.validation import validate_supported_cluster_deposit
 
 
 class FragmentRepositionMutation(_FragmentMutation):
@@ -35,8 +39,10 @@ class FragmentRepositionMutation(_FragmentMutation):
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         n_top = int(self.n_top)
-        slab = atoms[: len(atoms) - n_top]
-        mobile = atoms[-n_top:].copy()
+        if n_top <= 0 or n_top > len(atoms):
+            return None
+        slab, mobile_slice, _ = split_slab_and_mobile(atoms, n_top)
+        mobile = mobile_slice.copy()
         tags = mobile.get_tags()
         ads_tags = sorted({int(t) for t in tags if int(t) > 0})
         if not ads_tags:
@@ -47,7 +53,7 @@ class FragmentRepositionMutation(_FragmentMutation):
         )
         target_tag = int(self.rng.choice(ads_tags))
         frag_index = target_tag - 1
-        if lengths and not (0 <= frag_index < len(lengths)):
+        if not (0 <= frag_index < len(lengths)):
             return None
 
         core_mask = tags == 0
@@ -57,6 +63,11 @@ class FragmentRepositionMutation(_FragmentMutation):
 
         metal_core = mobile[core_mask]
         clash_mobile = mobile[~ads_mask]
+        clash_target = (
+            combine_core_adsorbate(slab, clash_mobile)
+            if len(slab) > 0
+            else clash_mobile
+        )
 
         ca = resolve_cluster_adsorbate_config(self.cluster_adsorbate_config)
         anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(
@@ -64,7 +75,10 @@ class FragmentRepositionMutation(_FragmentMutation):
         )
 
         fragment_tmpl = self._fragment_template_for_tag(mobile, target_tag, frag_index)
+        frag_bond_axis = None if len(fragment_tmpl) == 1 else bond_axis
         use_mic = bool(self._policy.uses_surface)
+        connectivity_factor = _resolve_op_connectivity_factor(self)
+        n_core = int(self.adsorbate_definition.n_core)
         relaxed = replace(
             ca,
             max_placement_attempts=min(max(ca.max_placement_attempts * 3, 80), 400),
@@ -83,9 +97,10 @@ class FragmentRepositionMutation(_FragmentMutation):
                 self.rng,
                 cfg,
                 anchor_index=anchor,
-                bond_axis=bond_axis,
+                bond_axis=frag_bond_axis,
                 site_core=metal_core,
-                clash_atoms=clash_mobile,
+                clash_atoms=clash_target,
+                uses_surface=use_mic,
             )
             if placed is None:
                 continue
@@ -97,9 +112,32 @@ class FragmentRepositionMutation(_FragmentMutation):
                 mobile,
                 new_mobile,
                 use_mic=use_mic,
-                connectivity_factor=_resolve_op_connectivity_factor(self),
+                connectivity_factor=connectivity_factor,
             ):
                 continue
+            combined = slab + new_mobile if len(slab) > 0 else new_mobile
+            ok, _msg = validate_adsorbate_fragment_integrity(
+                combined,
+                n_slab=len(slab),
+                n_core_mobile=n_core,
+                adsorbate_fragment_lengths=lengths,
+                connectivity_factor=connectivity_factor,
+                use_mic=use_mic,
+            )
+            if not ok:
+                continue
+            if use_mic and len(slab) > 0:
+                ok, _msg = validate_supported_cluster_deposit(
+                    combined,
+                    len(slab),
+                    surface_normal_axis=self.surface_normal_axis,
+                    use_mic=use_mic,
+                    connectivity_factor=connectivity_factor,
+                    n_core_mobile=n_core,
+                    adsorbate_fragment_lengths=lengths,
+                )
+                if not ok:
+                    continue
             # Core atoms are not moved; do not reanchor the whole mobile region
             # (that would lift the core off the slab if the fragment becomes lowest).
             if not self._policy.uses_surface:

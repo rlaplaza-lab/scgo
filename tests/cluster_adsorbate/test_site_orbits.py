@@ -17,6 +17,13 @@ from scgo.cluster_adsorbate.sites import (
 pytestmark = pytest.mark.requires_molsymm
 
 
+@pytest.fixture(autouse=True)
+def _clear_site_cache() -> None:
+    clear_surface_site_cache()
+    yield
+    clear_surface_site_cache()
+
+
 def test_octahedron_site_orbit_dedupe_reduces_count() -> None:
     atoms = Octahedron("Pt", 2)
     atoms.center()
@@ -34,7 +41,6 @@ def test_octahedron_site_orbit_dedupe_reduces_count() -> None:
 def test_get_or_compute_skips_dedupe_unless_requested() -> None:
     atoms = Octahedron("Pt", 2)
     atoms.center()
-    clear_surface_site_cache()
     raw_n = count_site_candidates(compute_surface_site_candidates(atoms))
     default_n = count_site_candidates(get_or_compute_surface_site_candidates(atoms))
     assert default_n == raw_n
@@ -44,7 +50,23 @@ def test_get_or_compute_skips_dedupe_unless_requested() -> None:
         )
     )
     assert deduped_n < raw_n
-    clear_surface_site_cache()
+
+
+def test_site_cache_distinguishes_heterometallic_species_when_deduping() -> None:
+    """Identical positions with different species must not collide in orbit cache."""
+    homo = Octahedron("Pt", 2)
+    homo.center()
+    hetero = homo.copy()
+    hetero.symbols[0] = "Au"
+
+    homo_sites = get_or_compute_surface_site_candidates(
+        homo, dedupe_symmetry_orbits=True, symmetry_tol=1e-2
+    )
+    hetero_sites = get_or_compute_surface_site_candidates(
+        hetero, dedupe_symmetry_orbits=True, symmetry_tol=1e-2
+    )
+    assert len(homo_sites["vertex"]) == 1
+    assert len(hetero_sites["vertex"]) > len(homo_sites["vertex"])
 
 
 def test_asymmetric_core_keeps_all_sites(rng) -> None:

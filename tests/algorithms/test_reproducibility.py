@@ -120,7 +120,9 @@ def test_ga_mutation_operators_child_rngs_reproducible():
     composition = ["Pt", "Pt", "Pt"]
     n_to_optimize = 3
     atoms = Atoms("Pt3")
-    all_atom_types = get_all_atom_types(atoms, range(n_to_optimize))
+    all_atom_types = get_all_atom_types(
+        atoms, list({int(z) for z in atoms.get_atomic_numbers()})
+    )
     blmin = closest_distances_generator(all_atom_types, ratio_of_covalent_radii=0.7)
 
     parent_seed = 98765
@@ -477,7 +479,7 @@ def test_database_persistence_reproducibility(tmp_path):
 
 @pytest.mark.slow
 @pytest.mark.reproducibility
-def test_fixed_seed_exact_reproducibility(tmp_path):
+def test_fixed_seed_exact_reproducibility():
     """Test that fixed seed gives bit-for-bit identical results across runs."""
     comp = ["Pt", "Pt"]
     seed = 12345

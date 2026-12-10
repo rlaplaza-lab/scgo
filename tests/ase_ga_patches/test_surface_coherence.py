@@ -112,9 +112,9 @@ class TestSlabPositionsPreserved:
             rng=np.random.default_rng(seed),
         )
         result = mut.mutate(combined)
-        if result is not None:
-            assert len(result) == len(combined)
-            assert np.allclose(result.positions[:n_slab], slab.positions)
+        assert result is not None
+        assert len(result) == len(combined)
+        assert np.allclose(result.positions[:n_slab], slab.positions)
 
     @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
     def test_anisotropic_preserves_slab(self, surface_system, seed):
@@ -127,9 +127,9 @@ class TestSlabPositionsPreserved:
             rng=np.random.default_rng(seed),
         )
         result = mut.mutate(combined)
-        if result is not None:
-            assert len(result) == len(combined)
-            assert np.allclose(result.positions[:n_slab], slab.positions)
+        assert result is not None
+        assert len(result) == len(combined)
+        assert np.allclose(result.positions[:n_slab], slab.positions)
 
     @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
     def test_mirror_preserves_slab(self, surface_system, seed):
@@ -141,18 +141,13 @@ class TestSlabPositionsPreserved:
             rng=np.random.default_rng(seed),
         )
         result = mut.mutate(combined)
-        if result is not None:
-            assert len(result) == len(combined)
-            assert np.allclose(result.positions[:n_slab], slab.positions)
+        assert result is not None
+        assert len(result) == len(combined)
+        assert np.allclose(result.positions[:n_slab], slab.positions)
 
     @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_rotational_preserves_slab(self, surface_system, seed):
-        combined, slab, n_slab, n_top, blmin = surface_system
-        # Tag each adsorbate atom separately as a single-atom moiety
-        tags = [0] * n_slab + list(range(n_top))
-        combined.set_tags(tags)
-        # RotationalMutation only acts on multi-atom moieties.
-        # Use 2 adsorbate atoms sharing a tag to trigger rotation.
+    def test_rotational_preserves_slab(self, seed):
+        # Use 2 adsorbate pairs sharing tags to trigger moiety rotation.
         combined2, slab2, n_slab2, n_top2, blmin2 = _make_surface_system(
             n_adsorbate=4, seed=seed + 100
         )
@@ -168,9 +163,9 @@ class TestSlabPositionsPreserved:
             rng=np.random.default_rng(seed),
         )
         result = mut.mutate(combined2)
-        if result is not None:
-            assert len(result) == len(combined2)
-            assert np.allclose(result.positions[:n_slab2], slab2.positions)
+        assert result is not None
+        assert len(result) == len(combined2)
+        assert np.allclose(result.positions[:n_slab2], slab2.positions)
 
     @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
     def test_flattening_preserves_slab(self, surface_system, seed):
@@ -437,8 +432,8 @@ class TestInPlaneSlideAxes:
             rng=np.random.default_rng(42),
         )
         result = mut.mutate(combined)
-        if result is not None:
-            result_z = result.positions[n_slab:, 2]
-            assert np.allclose(result_z, original_z), (
-                "InPlaneSlideMutation moved atoms along the surface normal"
-            )
+        assert result is not None
+        result_z = result.positions[n_slab:, 2]
+        assert np.allclose(result_z, original_z), (
+            "InPlaneSlideMutation moved atoms along the surface normal"
+        )

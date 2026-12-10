@@ -51,8 +51,10 @@ def _finalize_mutant(creator, parent, mutant, description):
             f"{getattr(creator, 'descriptor', type(creator).__name__)} changed "
             f"stoichiometry: {dict(mutant_counts)} vs {dict(parent_counts)}."
         )
+    if not np.all(np.isfinite(mutant.get_positions())):
+        return None, description
     mutant = preserve_mutant_symmetry(mutant, creator=creator)
-    if mutant is None:
+    if mutant is None or not np.all(np.isfinite(mutant.get_positions())):
         return None, description
 
     if np.allclose(

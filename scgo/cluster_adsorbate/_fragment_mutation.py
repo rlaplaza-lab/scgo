@@ -40,19 +40,24 @@ class _FragmentMutation(MutationOperator):
         self._init_operator(verbose, rng, system_type, n_top=n_top, blmin=blmin)
         self.adsorbate_definition = adsorbate_definition
         self.fragment_templates = fragment_templates
+        self._resolved_fragments: list[Atoms] | None = (
+            resolve_adsorbate_fragments(
+                fragment_templates,
+                adsorbate_definition,
+                context=type(self).__name__,
+            )
+            if fragment_templates is not None
+            else None
+        )
         self.cluster_adsorbate_config = cluster_adsorbate_config
         self.surface_normal_axis = surface_normal_axis
 
     def _fragment_template_for_tag(
         self, mobile: Atoms, tag: int, frag_index: int
     ) -> Atoms:
-        if self.fragment_templates is not None:
-            fragments = resolve_adsorbate_fragments(
-                self.fragment_templates,
-                self.adsorbate_definition,
-                context=type(self).__name__,
-            )
-            if 0 <= frag_index < len(fragments):
-                return fragments[frag_index].copy()
+        if self._resolved_fragments is not None and 0 <= frag_index < len(
+            self._resolved_fragments
+        ):
+            return self._resolved_fragments[frag_index].copy()
         mask = mobile.get_tags() == tag
         return mobile[mask].copy()

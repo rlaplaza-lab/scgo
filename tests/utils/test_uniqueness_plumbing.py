@@ -117,7 +117,8 @@ def test_diversity_scorer_weighted_slab_slices() -> None:
 
     score_moved_uniform = scorer_uniform.score(moved_b)
     score_moved_low = scorer_low.score(moved_b)
-    # Support-only differences contribute less when the slab is downweighted.
+    # Support-only perturbations vanish completely when mobile_slab and cross weights are 0.
+    assert score_moved_low == pytest.approx(0.0)
     assert score_moved_low < score_moved_uniform
     # Deposit-identical structure scores exactly zero at weight zero.
     assert scorer_low.score(ref_b) == pytest.approx(0.0)

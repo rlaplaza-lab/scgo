@@ -23,7 +23,7 @@ from scgo.database import (
     extract_minima_from_database_file,
 )
 from scgo.database.discovery import list_discovered_db_paths_with_run
-from scgo.exceptions import SCGODatabaseError
+from scgo.exceptions import SCGODatabaseError, SCGOValidationError
 from scgo.metadata.atoms import get_tag
 from scgo.metadata.provenance import output_json_provenance
 from scgo.pair_selection_defaults import pair_selection_param_defaults
@@ -49,6 +49,7 @@ from scgo.utils.phase_logging import format_count_of
 from .transition_state import (
     _overlay_product_core,
     _permute_atoms_block_to_match,
+    _validate_safe_id,
     calculate_structure_similarity,
     minima_provenance_dict,
 )
@@ -403,23 +404,29 @@ def select_structure_pairs(
         adsorbate_aware=bool(adsorbate_aware),
     )
 
-    def _resolve(name: str, value: float | None) -> float | None:
+    def _resolve_optional(name: str, value: float | None) -> float | None:
         return defaults[name] if value is None else value
 
-    core_rms_limit = _resolve("pair_core_rms_max", pair_core_rms_max)
-    gap_center = float(_resolve("pair_score_gap_center", pair_score_gap_center))
-    gap_width = float(_resolve("pair_score_gap_width", pair_score_gap_width))
-    cum_scale = float(_resolve("pair_score_cum_scale", pair_score_cum_scale))
-    mismatch_scale = float(
-        _resolve("pair_score_mismatch_scale", pair_score_mismatch_scale)
+    def _resolve_float(name: str, value: float | None) -> float:
+        resolved = defaults[name] if value is None else value
+        if resolved is None:
+            raise SCGOValidationError(f"Missing default value for {name}")
+        return float(resolved)
+
+    core_rms_limit = _resolve_optional("pair_core_rms_max", pair_core_rms_max)
+    gap_center = _resolve_float("pair_score_gap_center", pair_score_gap_center)
+    gap_width = _resolve_float("pair_score_gap_width", pair_score_gap_width)
+    cum_scale = _resolve_float("pair_score_cum_scale", pair_score_cum_scale)
+    mismatch_scale = _resolve_float(
+        "pair_score_mismatch_scale", pair_score_mismatch_scale
     )
-    core_rms_scale = float(
-        _resolve("pair_score_core_rms_scale", pair_score_core_rms_scale)
+    core_rms_scale = _resolve_float(
+        "pair_score_core_rms_scale", pair_score_core_rms_scale
     )
-    w_gap = float(_resolve("pair_score_w_gap", pair_score_w_gap))
-    w_distinct = float(_resolve("pair_score_w_distinct", pair_score_w_distinct))
-    w_mismatch = float(_resolve("pair_score_w_mismatch", pair_score_w_mismatch))
-    w_core = float(_resolve("pair_score_w_core", pair_score_w_core))
+    w_gap = _resolve_float("pair_score_w_gap", pair_score_w_gap)
+    w_distinct = _resolve_float("pair_score_w_distinct", pair_score_w_distinct)
+    w_mismatch = _resolve_float("pair_score_w_mismatch", pair_score_w_mismatch)
+    w_core = _resolve_float("pair_score_w_core", pair_score_w_core)
 
     scored_pairs: list[tuple[float, int, int]] = []
     n_skipped_similar = 0
@@ -429,13 +436,32 @@ def select_structure_pairs(
     slab_len = int(n_slab) if n_slab is not None else 0
     n_core = int(n_core_mobile) if n_core_mobile is not None else 0
     fingerprint_core = bool(adsorbate_aware) and n_core > 0
-    fingerprint_n = n_core if fingerprint_core else max(0, len(minima[0][1]) - slab_len)
-    shared_comparator = PureInteratomicDistanceComparator(
-        n_top=fingerprint_n,
-        tol=similarity_tolerance,
-        pair_cor_max=similarity_pair_cor_max,
-        mic=mic,
-    )
+    if fingerprint_core:
+        shared_comparator = PureInteratomicDistanceComparator(
+            n_top=0,
+            tol=similarity_tolerance,
+            pair_cor_max=similarity_pair_cor_max,
+            mic=mic,
+            index_start=slab_len,
+            index_stop=slab_len + n_core,
+        )
+    elif adsorbate_aware and slab_len > 0:
+        shared_comparator = PureInteratomicDistanceComparator(
+            n_top=0,
+            tol=similarity_tolerance,
+            pair_cor_max=similarity_pair_cor_max,
+            mic=mic,
+            index_start=slab_len,
+            index_stop=len(minima[0][1]),
+        )
+    else:
+        fingerprint_n = max(0, len(minima[0][1]) - slab_len)
+        shared_comparator = PureInteratomicDistanceComparator(
+            n_top=fingerprint_n,
+            tol=similarity_tolerance,
+            pair_cor_max=similarity_pair_cor_max,
+            mic=mic,
+        )
 
     def _score_candidate(
         gap: float,
@@ -507,19 +533,36 @@ def select_structure_pairs(
             comparator=shared_comparator,
         )
 
+    energies_f = [float(m[0]) for m in minima]
+    all_finite_sorted = all(
+        math.isfinite(energies_f[k])
+        and math.isfinite(energies_f[k + 1])
+        and energies_f[k] <= energies_f[k + 1]
+        for k in range(len(energies_f) - 1)
+    )
+
     for i in range(len(minima)):
+        energy_i = energies_f[i]
+        atoms_i = minima[i][1]
+        if not math.isfinite(energy_i):
+            continue
         for j in range(i + 1, len(minima)):
-            energy_i, atoms_i = minima[i]
-            energy_j, atoms_j = minima[j]
+            energy_j = energies_f[j]
+            atoms_j = minima[j][1]
+            if not math.isfinite(energy_j):
+                continue
 
             gap = abs(energy_j - energy_i)
             if energy_gap_threshold is not None and gap > energy_gap_threshold:
-                n_skipped_energy += len(minima) - j
-                break
+                if all_finite_sorted:
+                    n_skipped_energy += len(minima) - j
+                    break
+                n_skipped_energy += 1
+                continue
 
             try:
                 cum_diff, max_diff, are_similar = _fingerprint_pair(atoms_i, atoms_j)
-            except (ValueError, RuntimeError) as e:
+            except (SCGOValidationError, ValueError, RuntimeError) as e:
                 logger.warning(
                     "Failed to calculate similarity for pair (%s, %s): %s: %s",
                     i,
@@ -633,15 +676,15 @@ def select_structure_pairs(
 
     if not scored_pairs:
         if adsorbate_aware:
-            e0 = float(minima[0][0])
-            e1 = float(minima[-1][0])
+            finite_e = [e for e in energies_f if math.isfinite(e)]
+            e_span = (max(finite_e) - min(finite_e)) if len(finite_e) >= 2 else 0.0
             logger.warning(
                 "Pair selection: no suitable pairs "
                 "(energy=%d, mismatch=%d, core_rms=%d); energy span=%.3f eV",
                 n_skipped_energy,
                 n_skipped_mismatch,
                 n_skipped_core_rms,
-                abs(e1 - e0),
+                e_span,
             )
         return []
 
@@ -709,6 +752,8 @@ def save_transition_state_results(
             "product_energy": result.get("product_energy"),
             "ts_energy": result.get("ts_energy"),
             "barrier_height": result.get("barrier_height"),
+            "barrier_forward": result.get("barrier_forward"),
+            "barrier_reverse": result.get("barrier_reverse"),
             "fidelity_single_step": result.get("fidelity_single_step"),
             "fidelity_energy_at_bond_change": result.get(
                 "fidelity_energy_at_bond_change"
@@ -790,13 +835,45 @@ def _cluster_ts_candidates_globally(
     clusters: list[list[tuple[float, Atoms, str, tuple[int, int], dict[str, Any]]]] = []
     representatives: list[tuple[float, Atoms]] = []
 
+    n_atoms0 = len(sorted_candidates[0][1])
+    if blocks is not None:
+        shared_comparator = PureInteratomicDistanceComparator(
+            n_top=n_atoms0,
+            tol=similarity_tolerance,
+            pair_cor_max=similarity_pair_cor_max,
+            mic=use_mic,
+            blocks=blocks,
+            component_weights=component_weights,
+            cross_weight=cross_weight,
+        )
+    elif n_slab is not None and 0 <= int(n_slab) < n_atoms0:
+        shared_comparator = PureInteratomicDistanceComparator(
+            n_top=0,
+            tol=similarity_tolerance,
+            pair_cor_max=similarity_pair_cor_max,
+            mic=use_mic,
+            index_start=int(n_slab),
+            index_stop=n_atoms0,
+        )
+    else:
+        shared_comparator = PureInteratomicDistanceComparator(
+            n_top=n_atoms0,
+            tol=similarity_tolerance,
+            pair_cor_max=similarity_pair_cor_max,
+            mic=use_mic,
+        )
+
     for cand in sorted_candidates:
         energy, atoms, *_ = cand
+        energy_f = float(energy)
         matched_idx: int | None = None
 
-        for idx, (rep_energy, rep_atoms) in enumerate(representatives):
-            if abs(float(energy) - float(rep_energy)) > energy_tolerance:
-                continue
+        # Representatives are appended in ascending energy order; scanning
+        # backwards lets us break as soon as energy falls outside the window.
+        for idx in range(len(representatives) - 1, -1, -1):
+            rep_energy, rep_atoms = representatives[idx]
+            if energy_f - rep_energy > energy_tolerance:
+                break
             _cum, _maxd, are_similar = calculate_structure_similarity(
                 rep_atoms,
                 atoms,
@@ -804,6 +881,7 @@ def _cluster_ts_candidates_globally(
                 pair_cor_max=similarity_pair_cor_max,
                 use_mic=use_mic,
                 n_slab=n_slab,
+                comparator=shared_comparator,
                 blocks=blocks,
                 component_weights=component_weights,
                 cross_weight=cross_weight,
@@ -814,7 +892,7 @@ def _cluster_ts_candidates_globally(
 
         if matched_idx is None:
             clusters.append([cand])
-            representatives.append((float(energy), atoms))
+            representatives.append((energy_f, atoms))
         else:
             clusters[matched_idx].append(cand)
 
@@ -851,10 +929,16 @@ def write_final_unique_ts(
       - ``ts_energy``, ``barrier_height`` (from lowest-energy cluster member)
       - ``filename``, ``neb_converged``
 
-    This function is best-effort and will not raise on IO errors.
+    Raises:
+        SCGOValidationError: If ``path_key`` or any candidate ``pair_id`` is invalid.
+        OSError: If output files cannot be created or written.
     """
+    if path_key is not None:
+        path_key = _validate_safe_id(path_key, "path_key")
     os.makedirs(output_dir, exist_ok=True)
     formula = path_key or get_cluster_formula(composition)
+    if formula:
+        formula = _validate_safe_id(formula, "path_key")
 
     # Collect successful TS candidates
     candidates: list[tuple[float, Atoms, str, tuple[int, int], dict[str, Any]]] = []
@@ -938,7 +1022,7 @@ def write_final_unique_ts(
 
         first_edge = connected_edges[0]
         pair_id = str(first_edge["pair_id"])
-        minima_indices = [
+        first_minima_indices = [
             int(first_edge["minima_indices"][0]),
             int(first_edge["minima_indices"][1]),
         ]
@@ -963,7 +1047,7 @@ def write_final_unique_ts(
             "pair_id": pair_id,
             "ts_energy": float(energy),
             "barrier_height": result.get("barrier_height"),
-            "minima_indices": minima_indices,
+            "minima_indices": first_minima_indices,
             "connected_edges": connected_edges,
             "connected_minima": connected_minima_sorted,
             "filename": filepath,
@@ -971,7 +1055,7 @@ def write_final_unique_ts(
             "_atoms_obj": atoms,
         }
         if minima is not None:
-            i, j = minima_indices
+            i, j = first_minima_indices
             item["minima_provenance"] = [
                 minima_provenance_dict(minima, i),
                 minima_provenance_dict(minima, j),

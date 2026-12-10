@@ -1,3 +1,4 @@
+import contextlib
 import json
 import sqlite3
 
@@ -11,7 +12,7 @@ from tests.helpers import assert_db_final_row
 
 
 def _iter_system_kvps(db_path):
-    with sqlite3.connect(str(db_path)) as conn:
+    with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
         cur = conn.cursor()
         cur.execute("SELECT key_value_pairs FROM systems")
         for (kvp_json,) in cur.fetchall():
@@ -93,7 +94,7 @@ def test_mark_final_minima_prefers_relaxed_row_when_final_id_duplicated(tmp_path
     get_registry(tmp_path).register_database(dbpath)
     mark_final_minima_in_db(final_info, base_dir=str(tmp_path))
 
-    with sqlite3.connect(str(dbpath)) as conn:
+    with contextlib.closing(sqlite3.connect(str(dbpath))) as conn:
         rows = conn.execute("SELECT key_value_pairs FROM systems").fetchall()
     assert any(
         (json.loads(r[0]) or {}).get("relaxed")

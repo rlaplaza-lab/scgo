@@ -102,7 +102,7 @@ def apply_point_group_validation(
                 f"Cluster point group {sym2.point_group!r} does not contain "
                 f"required {target!r} after symmetrize."
             )
-        atoms.set_positions(rewritten.get_positions())
+        atoms.set_positions(rewritten.get_positions(), apply_constraint=False)
         apply_symmetry_tags(atoms, sym2, target_point_group=target, broken=False)
         return atoms
 

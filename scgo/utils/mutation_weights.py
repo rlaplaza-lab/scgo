@@ -70,6 +70,25 @@ def _compute_stagnation_level(
     return float(np.clip(progress, 0.0, 1.0))
 
 
+_STAGNATION_BOOST_MULTIPLIERS: dict[str, float] = {
+    "anisotropic_rattle": 1.25,
+    "flattening": 1.15,
+    "rotational": 1.10,
+    "mirror": 1.10,
+    # Order-disorder swaps are prime stagnation escapers for alloys.
+    "permutation": 1.10,
+    "breathing": 1.08,
+    "overlap_relief": 1.12,
+    "shell_swap": 1.08,
+    "fragment_reposition": 1.15,
+    "fragment_detach": 1.15,
+    "in_plane_slide": 1.12,
+    "in_plane_rotate": 1.12,
+    "symmetry_fragment": 1.08,
+    "symmetry_operator": 1.12,
+}
+
+
 def _apply_stagnation_boost(
     base_weights: dict[str, float],
     level: float,
@@ -81,33 +100,7 @@ def _apply_stagnation_boost(
 
     boosted = dict(base_weights)
     factor = 1.0 + level * max(0.0, burst_multiplier - 1.0)
-
-    if "anisotropic_rattle" in boosted:
-        boosted["anisotropic_rattle"] *= factor * 1.25
-    if "flattening" in boosted:
-        boosted["flattening"] *= factor * 1.15
-    if "rotational" in boosted:
-        boosted["rotational"] *= factor * 1.10
-    if "mirror" in boosted:
-        boosted["mirror"] *= factor * 1.10
-    if "permutation" in boosted:
-        # Order-disorder swaps are prime stagnation escapers for alloys.
-        boosted["permutation"] *= factor * 1.10
-    if "breathing" in boosted:
-        boosted["breathing"] *= factor * 1.08
-    if "overlap_relief" in boosted:
-        boosted["overlap_relief"] *= factor * 1.12
-    if "shell_swap" in boosted:
-        boosted["shell_swap"] *= factor * 1.08
-    if "fragment_reposition" in boosted:
-        boosted["fragment_reposition"] *= factor * 1.15
-    if "fragment_detach" in boosted:
-        boosted["fragment_detach"] *= factor * 1.15
-    if "in_plane_slide" in boosted:
-        boosted["in_plane_slide"] *= factor * 1.12
-    if "in_plane_rotate" in boosted:
-        boosted["in_plane_rotate"] *= factor * 1.12
-    for name, mult in (("symmetry_fragment", 1.08), ("symmetry_operator", 1.12)):
+    for name, mult in _STAGNATION_BOOST_MULTIPLIERS.items():
         if name in boosted:
             boosted[name] *= factor * mult
 
@@ -203,10 +196,10 @@ def scale_weights_by_operator_credit(
     adjusted: list[float] = []
     for weight, name in zip(weights, names, strict=True):
         record = stats.get(name) if name else None
-        trials = int(record["trials"]) if record else 0
         if record is None:
             adjusted.append(weight)
             continue
+        trials = int(record.get("trials", 0))
         factor = operator_credit_weight_factor(
             int(record.get("unique", 0)),
             trials,
@@ -474,14 +467,11 @@ _WEIGHT_PROFILES: dict[tuple[str, WeightMode, bool], _WeightProfile] = {
 
 def _core_composition_for_weights(
     composition: list[str],
-    system_type: SystemType,
+    has_adsorbate: bool,
     adsorbate_definition: AdsorbateDefinition | None,
 ) -> list[str]:
     """Composition slice used for mono/multi-element alloy weight tables."""
-    from scgo.system_types import get_system_policy
-
-    policy = get_system_policy(system_type)
-    if policy.has_adsorbate and adsorbate_definition is not None:
+    if has_adsorbate and adsorbate_definition is not None:
         return [str(s) for s in adsorbate_definition.core_symbols]
     return list(composition)
 
@@ -509,7 +499,7 @@ def _resolve_weight_profile(
 
     policy = get_system_policy(system_type)
     core_composition = _core_composition_for_weights(
-        composition, system_type, adsorbate_definition
+        composition, policy.has_adsorbate, adsorbate_definition
     )
     n_core_elements = len(set(core_composition)) if core_composition else 1
     alloy = n_core_elements > 1 and policy.allow_composition_permutations
@@ -701,22 +691,24 @@ def get_adaptive_mutation_config(
         size_params["rattle_strength"] * gen_adjustments["rattle_strength_multiplier"]
     )
     final_rattle_prop = size_params["rattle_prop"]
-    anisotropic_in_plane_strength = np.clip(final_rattle_strength * 1.25, 0.4, 1.8)
-    anisotropic_normal_strength = np.clip(final_rattle_strength * 0.35, 0.1, 0.6)
-    anisotropic_rattle_prop = np.clip(final_rattle_prop * 1.10, 0.1, 0.9)
+    anisotropic_in_plane_strength = float(
+        np.clip(final_rattle_strength * 1.25, 0.4, 1.8)
+    )
+    anisotropic_normal_strength = float(np.clip(final_rattle_strength * 0.35, 0.1, 0.6))
+    anisotropic_rattle_prop = float(np.clip(final_rattle_prop * 1.10, 0.1, 0.9))
 
-    final_mutation_prob = np.clip(final_mutation_prob, 0.1, max_mutation_probability)
-    final_rattle_strength = np.clip(final_rattle_strength, 0.3, 1.2)
-    final_rattle_prop = np.clip(final_rattle_prop, 0.1, 0.9)
+    final_mutation_prob = float(
+        np.clip(final_mutation_prob, 0.1, max_mutation_probability)
+    )
+    final_rattle_strength = float(np.clip(final_rattle_strength, 0.3, 1.2))
+    final_rattle_prop = float(np.clip(final_rattle_prop, 0.1, 0.9))
 
+    _ = recovery_window  # Accepted for caller signature compatibility.
     level = _compute_stagnation_level(
         generations_without_improvement,
         stagnation_trigger=stagnation_trigger,
         stagnation_full_trigger=stagnation_full_trigger,
     )
-    if recovery_window > 0 and generations_without_improvement < stagnation_trigger:
-        recovery_factor = min(1.0, generations_without_improvement / recovery_window)
-        level *= recovery_factor
 
     operator_weights = _apply_stagnation_boost(
         operator_weights,
@@ -730,27 +722,37 @@ def get_adaptive_mutation_config(
     )
     if level > 0.0:
         burst_scale = 1.0 + level * max(0.0, aggressive_burst_multiplier - 1.0)
-        final_mutation_prob = np.clip(
-            final_mutation_prob * burst_scale,
-            0.1,
-            max_mutation_probability,
+        final_mutation_prob = float(
+            np.clip(
+                final_mutation_prob * burst_scale,
+                0.1,
+                max_mutation_probability,
+            )
         )
-        final_rattle_strength = np.clip(final_rattle_strength * burst_scale, 0.3, 1.2)
-        final_rattle_prop = np.clip(final_rattle_prop * burst_scale, 0.1, 0.9)
-        anisotropic_in_plane_strength = np.clip(
-            anisotropic_in_plane_strength * burst_scale,
-            0.4,
-            2.0,
+        final_rattle_strength = float(
+            np.clip(final_rattle_strength * burst_scale, 0.3, 1.2)
         )
-        anisotropic_normal_strength = np.clip(
-            anisotropic_normal_strength * (1.0 + 0.5 * level),
-            0.1,
-            0.8,
+        final_rattle_prop = float(np.clip(final_rattle_prop * burst_scale, 0.1, 0.9))
+        anisotropic_in_plane_strength = float(
+            np.clip(
+                anisotropic_in_plane_strength * burst_scale,
+                0.4,
+                2.0,
+            )
         )
-        anisotropic_rattle_prop = np.clip(
-            anisotropic_rattle_prop * burst_scale,
-            0.1,
-            0.95,
+        anisotropic_normal_strength = float(
+            np.clip(
+                anisotropic_normal_strength * (1.0 + 0.5 * level),
+                0.1,
+                0.8,
+            )
+        )
+        anisotropic_rattle_prop = float(
+            np.clip(
+                anisotropic_rattle_prop * burst_scale,
+                0.1,
+                0.95,
+            )
         )
 
     if progress < 0.3:
@@ -761,7 +763,7 @@ def get_adaptive_mutation_config(
         permutation_probability = 0.25
     else:
         explore_base = 0.12
-        permutation_probability = min(0.4, 2.0 / max(n_atoms, 1))
+        permutation_probability = float(min(0.4, 2.0 / max(n_atoms, 1)))
     exploratory_crossover_probability = float(
         np.clip(explore_base + level * (0.60 - explore_base), 0.05, 0.60)
     )
@@ -770,13 +772,13 @@ def get_adaptive_mutation_config(
     return {
         "operator_weights": operator_weights,
         "use_permutation": use_permutation,
-        "mutation_probability": final_mutation_prob,
-        "rattle_strength": final_rattle_strength,
-        "rattle_prop": final_rattle_prop,
-        "anisotropic_in_plane_strength": anisotropic_in_plane_strength,
-        "anisotropic_normal_strength": anisotropic_normal_strength,
-        "anisotropic_rattle_prop": anisotropic_rattle_prop,
+        "mutation_probability": float(final_mutation_prob),
+        "rattle_strength": float(final_rattle_strength),
+        "rattle_prop": float(final_rattle_prop),
+        "anisotropic_in_plane_strength": float(anisotropic_in_plane_strength),
+        "anisotropic_normal_strength": float(anisotropic_normal_strength),
+        "anisotropic_rattle_prop": float(anisotropic_rattle_prop),
         "exploratory_crossover_probability": exploratory_crossover_probability,
         "unary_offspring_fraction": unary_offspring_fraction,
-        "permutation_probability": permutation_probability,
+        "permutation_probability": float(permutation_probability),
     }

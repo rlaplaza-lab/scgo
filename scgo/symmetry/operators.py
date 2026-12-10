@@ -9,7 +9,6 @@ from ase import Atoms
 from numpy.random import Generator
 
 from scgo.exceptions import SCGOValidationError
-from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.metadata import (
     TAG_POINT_GROUP,
     TAG_POINT_GROUP_ORDER,
@@ -18,14 +17,23 @@ from scgo.symmetry.metadata import (
     read_symmetry_tags,
 )
 from scgo.symmetry.policy import (
+    _INFINITE_POINT_GROUPS,
     contains_required_point_group,
     enforce_exact_symmetry,
     normalize_point_group,
     point_group_applies,
 )
-from scgo.symmetry.representatives import _INFINITE_POINT_GROUPS
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.policy import SystemType
+
+
+def exact_operator_child_ok(operator: object, atoms: Atoms) -> bool:
+    """Lazily delegate to ``scgo.symmetry.child_geometry.exact_operator_child_ok``."""
+    from scgo.symmetry.child_geometry import (
+        exact_operator_child_ok as _exact_operator_child_ok,
+    )
+
+    return _exact_operator_child_ok(operator, atoms)
 
 
 def operator_symmetry_active(
@@ -62,12 +70,10 @@ def stamp_pairing_symmetry(
 ) -> None:
     """Stamp a pairing operator (and dual inner operators) with symmetry context."""
     ops = [pairing]
-    primary = getattr(pairing, "primary", None)
-    exploratory = getattr(pairing, "exploratory", None)
-    if primary is not None:
-        ops.append(primary)
-    if exploratory is not None:
-        ops.append(exploratory)
+    for attr in ("primary", "exploratory", "fragment", "structural"):
+        inner = getattr(pairing, attr, None)
+        if inner is not None and not any(inner is existing for existing in ops):
+            ops.append(inner)
     stamp_operator_symmetry(
         ops,
         system_type=system_type,
@@ -192,11 +198,15 @@ def _finish_individual(
     child: Atoms | None,
     parents: list[Atoms],
     desc: str,
+    *,
+    already_preserved: bool = False,
 ) -> tuple[Atoms | None, str]:
     """Preserve symmetry, record parent confids, and return ``(child, desc)``."""
     if child is None:
         return None, desc
-    preserved = preserve_mutant_symmetry(child, creator=creator)
+    preserved = (
+        child if already_preserved else preserve_mutant_symmetry(child, creator=creator)
+    )
     if preserved is None:
         return None, desc
     if parents and "confid" in parents[0].info:
@@ -365,6 +375,7 @@ class SymmetricCoreMutation(_SymmetryOperatorBase):
 
     def mutate_few_atom_kick(self, atoms: Atoms) -> Atoms | None:
         """Stronger AU kick used by unary exploration bursts."""
+        self.last_attempt_count = 1
         return self._displace(
             atoms,
             strength=max(self.move_strength * 1.8, 0.35),
@@ -430,6 +441,7 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
             child,
             parents[:2],
             f"pairing: symmetric_au {self.target_point_group}",
+            already_preserved=True,
         )
 
 
@@ -481,7 +493,11 @@ class SymmetryFragmentPairing(_SymmetryOperatorBase):
         )
         label = self.target_point_group or "detected"
         return _finish_individual(
-            self, child, parents[:2], f"pairing: symmetry_fragment {label}"
+            self,
+            child,
+            parents[:2],
+            f"pairing: symmetry_fragment {label}",
+            already_preserved=True,
         )
 
 
@@ -634,7 +650,13 @@ class SymmetryFragmentMutation(_SymmetryOperatorBase):
         desc = f"mutation: symmetry_fragment {label}"
         if len(parents) < 1:
             return None, self.descriptor
-        return _finish_individual(self, self.mutate(parents[0]), parents[:1], desc)
+        return _finish_individual(
+            self,
+            self.mutate(parents[0]),
+            parents[:1],
+            desc,
+            already_preserved=True,
+        )
 
 
 class SymmetryOperatorMutation(_SymmetryOperatorBase):

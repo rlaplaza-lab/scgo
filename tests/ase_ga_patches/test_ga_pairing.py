@@ -699,3 +699,116 @@ def test_parent_alignment_removes_a_rigid_offset():
     )
     op._align_moving_to_reference(reference, moving)
     assert np.linalg.norm(moving.positions - reference.positions) < 1e-6
+
+
+def test_pairing_use_tags_false_preserves_original_tags_and_filters_target_tags():
+    """use_tags=False must keep parent tags (not 0..N-1) and filter target_tags."""
+    p1 = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.1],
+        ],
+        cell=[16.0, 16.0, 16.0],
+        pbc=False,
+        tags=[0, 0, 1, 1],
+    )
+    p2 = p1.copy()
+    p2.positions += np.array(
+        [[0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [-0.15, 0.0, 0.1], [0.0, -0.15, 0.0]]
+    )
+    op = CutAndSplicePairing(
+        slab=Atoms(cell=p1.cell, pbc=False),
+        n_top=4,
+        blmin=_permissive_blmin(78),
+        use_tags=False,
+        target_tags=[0],
+        system_type="gas_cluster",
+        rng=np.random.default_rng(5),
+    )
+    child = op.cross(p1, p2)
+    assert child is not None
+    assert np.array_equal(child.get_tags(), [0, 0, 1, 1])
+
+
+def test_pairing_unsorted_interleaved_tags_preserves_species_coordinates():
+    """Unsorted tags (OHPtPt with [1, 1, 0, 0]) must not scramble O-H and Pt-Pt coords."""
+    p1 = Atoms(
+        "OHPt2",
+        positions=[
+            [1.3, 0.75, 4.0],  # O (tag 1)
+            [1.3, 0.75, 4.96],  # H (tag 1) -> O-H = 0.96 A
+            [0.0, 0.0, 0.0],  # Pt (tag 0)
+            [2.6, 0.0, 0.0],  # Pt (tag 0) -> Pt-Pt = 2.60 A
+        ],
+        cell=[16.0, 16.0, 16.0],
+        pbc=False,
+        tags=[1, 1, 0, 0],
+    )
+    p2 = p1.copy()
+    p2.positions[2:] += np.array([[0.15, 0.1, 0.0], [-0.15, 0.1, 0.0]])
+    p2.positions[:2] += np.array([[0.1, 0.0, 0.1], [0.1, 0.0, 0.1]])
+
+    op = CutAndSplicePairing(
+        slab=Atoms(cell=p1.cell, pbc=False),
+        n_top=4,
+        blmin=_permissive_blmin(1, 8, 78),
+        use_tags=True,
+        split_core_tag=True,
+        system_type="gas_cluster_adsorbate",
+        rng=np.random.default_rng(3),
+    )
+    child = op.cross(p1, p2)
+    assert child is not None
+    assert child.get_chemical_symbols() == ["O", "H", "Pt", "Pt"]
+    assert np.array_equal(child.get_tags(), [1, 1, 0, 0])
+    # O-H bond length must stay ~0.96 A, never swapped with Pt-Pt (~2.6 A).
+    assert child.get_distance(0, 1) == pytest.approx(0.96, abs=1e-6)
+    assert child.get_distance(2, 3) > 2.0
+
+
+def test_pairing_variable_cell_pbc_straddling_oh_preserves_internal_bond():
+    """Variable-cell pairing of a PBC-straddling OH keeps its bond length and PBC."""
+    p1 = Atoms(
+        "Pt2OH",
+        positions=[
+            [3.0, 5.0, 5.0],
+            [5.6, 5.0, 5.0],
+            [9.8, 5.0, 5.0],  # O near x=L
+            [0.76, 5.0, 5.0],  # H wrapped across x=0 (MIC O-H = 0.96 A)
+        ],
+        cell=[10.0, 10.0, 10.0],
+        pbc=True,
+        tags=[0, 0, 1, 1],
+    )
+    p2 = Atoms(
+        "Pt2OH",
+        positions=[
+            [4.0, 5.0, 5.0],
+            [6.6, 5.0, 5.0],
+            [13.8, 5.0, 5.0],  # O near x=14
+            [0.76, 5.0, 5.0],  # H wrapped across x=0 (MIC O-H = 0.96 A)
+        ],
+        cell=[14.0, 10.0, 10.0],
+        pbc=True,
+        tags=[0, 0, 1, 1],
+    )
+    assert p1.get_distance(2, 3, mic=True) == pytest.approx(0.96, abs=1e-6)
+    assert p2.get_distance(2, 3, mic=True) == pytest.approx(0.96, abs=1e-6)
+
+    op = CutAndSplicePairing(
+        slab=Atoms(),
+        n_top=4,
+        blmin=_permissive_blmin(1, 8, 78),
+        number_of_variable_cell_vectors=1,
+        use_tags=True,
+        split_core_tag=True,
+        system_type="gas_cluster_adsorbate",
+        rng=np.random.default_rng(7),
+    )
+    child = op.cross(p1, p2)
+    assert child is not None
+    assert all(child.get_pbc())
+    assert child.get_distance(2, 3, mic=True) == pytest.approx(0.96, abs=1e-6)

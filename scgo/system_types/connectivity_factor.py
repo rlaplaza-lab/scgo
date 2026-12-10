@@ -12,8 +12,9 @@ Bonded means ``distance <= threshold``. The default global factor is
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Real
+from types import MappingProxyType
 from typing import Any, Literal
 
 import numpy as np
@@ -24,13 +25,13 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
 )
 
-# User-facing input: real scalar (incl. numpy floats) or element/pair mapping.
-ConnectivityFactorInput = Real | Mapping[Any, float]
+# User-facing input: real scalar or element/pair mapping.
+type ConnectivityFactorInput = int | float | Mapping[Any, float]
 
 # Canonical pair key after normalize: sorted chemical symbols.
-PairKey = tuple[str, str]
+type PairKey = tuple[str, str]
 
-SpecKind = Literal["global", "element", "pair", "mixed"]
+type SpecKind = Literal["global", "element", "pair", "mixed"]
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,22 @@ class NormalizedConnectivityFactor:
     global_factor: float | None
     element_items: tuple[tuple[str, float], ...]
     pair_items: tuple[tuple[PairKey, float], ...]
+    _element_dict: dict[str, float] = field(init=False, repr=False, compare=False)
+    _pair_dict: dict[PairKey, float] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        has_global = self.global_factor is not None
+        has_overrides = bool(self.element_items or self.pair_items)
+        if has_global == has_overrides:
+            raise SCGOValidationError(
+                "NormalizedConnectivityFactor requires either global_factor alone "
+                "or element_items/pair_items with global_factor=None."
+            )
+        if has_global:
+            validated = _validate_positive_factor("global_factor", self.global_factor)
+            object.__setattr__(self, "global_factor", validated)
+        object.__setattr__(self, "_element_dict", dict(self.element_items))
+        object.__setattr__(self, "_pair_dict", dict(self.pair_items))
 
     def is_global(self) -> bool:
         return (
@@ -70,12 +87,12 @@ class NormalizedConnectivityFactor:
         return "element"
 
     @property
-    def element_factors(self) -> dict[str, float]:
-        return dict(self.element_items)
+    def element_factors(self) -> Mapping[str, float]:
+        return MappingProxyType(self._element_dict)
 
     @property
-    def pair_factors(self) -> dict[PairKey, float]:
-        return dict(self.pair_items)
+    def pair_factors(self) -> Mapping[PairKey, float]:
+        return MappingProxyType(self._pair_dict)
 
 
 def _parse_pair_key(key: object) -> PairKey | None:
@@ -94,6 +111,10 @@ def _parse_pair_key(key: object) -> PairKey | None:
 
 
 def _validate_positive_factor(name: str, value: object) -> float:
+    if isinstance(value, bool):
+        raise SCGOValidationError(
+            f"connectivity_factor {name} must be a positive number, got {value!r}"
+        )
     try:
         f = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError) as e:
@@ -142,7 +163,13 @@ def normalize_connectivity_factor(
     for key, raw in spec.items():
         pair = _parse_pair_key(key)
         if pair is not None:
-            pair_factors[pair] = _validate_positive_factor(f"{name}[{key!r}]", raw)
+            val = _validate_positive_factor(f"{name}[{key!r}]", raw)
+            if pair in pair_factors and pair_factors[pair] != val:
+                raise SCGOValidationError(
+                    f"{name} has conflicting values for pair {pair[0]}-{pair[1]}: "
+                    f"{pair_factors[pair]} vs {val}"
+                )
+            pair_factors[pair] = val
             continue
         if isinstance(key, str) and key and "-" not in key:
             element_factors[key] = _validate_positive_factor(f"{name}[{key!r}]", raw)
@@ -164,7 +191,7 @@ def _element_scales_array(
     """Per-atom element scales (length ``len(symbols)``)."""
     if spec.global_factor is not None and not spec.element_items:
         return np.full(len(symbols), float(spec.global_factor), dtype=float)
-    lookup = spec.element_factors
+    lookup = spec._element_dict
     default = float(CONNECTIVITY_FACTOR)
     return np.array([float(lookup.get(s, default)) for s in symbols], dtype=float)
 
@@ -178,12 +205,14 @@ def pair_bond_threshold(
 ) -> float:
     """Bond distance threshold for one atom pair under ``spec``."""
     pair: PairKey = (sym_i, sym_j) if sym_i <= sym_j else (sym_j, sym_i)
-    if pair in spec.pair_factors:
-        return (r_i + r_j) * float(spec.pair_factors[pair])
+    pair_map = spec._pair_dict
+    if pair in pair_map:
+        return (r_i + r_j) * float(pair_map[pair])
     if spec.global_factor is not None and not spec.element_items:
         return (r_i + r_j) * float(spec.global_factor)
-    f_i = float(spec.element_factors.get(sym_i, CONNECTIVITY_FACTOR))
-    f_j = float(spec.element_factors.get(sym_j, CONNECTIVITY_FACTOR))
+    el_map = spec._element_dict
+    f_i = float(el_map.get(sym_i, CONNECTIVITY_FACTOR))
+    f_j = float(el_map.get(sym_j, CONNECTIVITY_FACTOR))
     return r_i * f_i + r_j * f_j
 
 
@@ -212,13 +241,9 @@ def _apply_pair_overrides_matrix(
             continue
         if a == b:
             ia = np.asarray(idx_a, dtype=int)
-            for i in ia:
-                js = ia[ia > i]
-                if js.size == 0:
-                    continue
-                vals = (radii[i] + radii[js]) * f
-                thresh[i, js] = vals
-                thresh[js, i] = vals
+            vals = (radii[ia][:, None] + radii[ia][None, :]) * f
+            np.fill_diagonal(vals, 0.0)
+            thresh[np.ix_(ia, ia)] = vals
         else:
             ia = np.asarray(idx_a, dtype=int)
             ib = np.asarray(idx_b, dtype=int)
@@ -253,7 +278,7 @@ def bond_threshold_matrix(
     scales = _element_scales_array(symbols, spec)
     thresh = _element_threshold_matrix(radii, scales)
     if kind in ("pair", "mixed"):
-        _apply_pair_overrides_matrix(thresh, radii, symbols, spec.pair_factors)
+        _apply_pair_overrides_matrix(thresh, radii, symbols, spec._pair_dict)
     np.fill_diagonal(thresh, 0.0)
     return thresh
 
@@ -269,11 +294,19 @@ def _apply_pair_factor_overrides_to_1d(
     pair_map: Mapping[PairKey, float],
 ) -> None:
     """Override 1-D thresholds in-place for pairs listed in ``pair_map``."""
-    for k, (i, j) in enumerate(zip(i_idx.tolist(), j_idx.tolist(), strict=True)):
-        sym_i, sym_j = symbols_a[i], symbols_b[j]
-        pair: PairKey = (sym_i, sym_j) if sym_i <= sym_j else (sym_j, sym_i)
-        if pair in pair_map:
-            out[k] = (radii_a[i] + radii_b[j]) * float(pair_map[pair])
+    if not pair_map or i_idx.size == 0:
+        return
+    sym_a_arr = np.asarray(symbols_a)
+    sym_b_arr = np.asarray(symbols_b)
+    sa = sym_a_arr[i_idx]
+    sb = sym_b_arr[j_idx]
+    for (a, b), factor in pair_map.items():
+        if a == b:
+            mask = (sa == a) & (sb == a)
+        else:
+            mask = ((sa == a) & (sb == b)) | ((sa == b) & (sb == a))
+        if np.any(mask):
+            out[mask] = (radii_a[i_idx[mask]] + radii_b[j_idx[mask]]) * float(factor)
 
 
 def bond_thresholds_for_pairs(
@@ -293,9 +326,9 @@ def bond_thresholds_for_pairs(
 
     scales = _element_scales_array(symbols, spec)
     out = radii[i_idx] * scales[i_idx] + radii[j_idx] * scales[j_idx]
-    if kind in ("pair", "mixed") and spec.pair_factors:
+    if kind in ("pair", "mixed") and spec._pair_dict:
         _apply_pair_factor_overrides_to_1d(
-            out, radii, radii, symbols, symbols, i_idx, j_idx, spec.pair_factors
+            out, radii, radii, symbols, symbols, i_idx, j_idx, spec._pair_dict
         )
     return out
 
@@ -323,14 +356,14 @@ def bond_threshold_cross_matrix(
     scales_a = _element_scales_array(symbols_a, spec)
     scales_b = _element_scales_array(symbols_b, spec)
     thresh = radii_a[:, None] * scales_a[:, None] + radii_b[None, :] * scales_b[None, :]
-    if kind in ("pair", "mixed") and spec.pair_factors:
+    if kind in ("pair", "mixed") and spec._pair_dict:
         by_a: dict[str, list[int]] = {}
         by_b: dict[str, list[int]] = {}
         for i, sym in enumerate(symbols_a):
             by_a.setdefault(sym, []).append(i)
         for j, sym in enumerate(symbols_b):
             by_b.setdefault(sym, []).append(j)
-        for (a, b), factor in spec.pair_factors.items():
+        for (a, b), factor in spec._pair_dict.items():
             f = float(factor)
             for sym_left, sym_right in ((a, b), (b, a)) if a != b else ((a, b),):
                 ia = by_a.get(sym_left)
@@ -341,8 +374,6 @@ def bond_threshold_cross_matrix(
                 ib_arr = np.asarray(ib, dtype=int)
                 vals = (radii_a[ia_arr][:, None] + radii_b[ib_arr][None, :]) * f
                 thresh[np.ix_(ia_arr, ib_arr)] = vals
-                if a == b:
-                    break
     return thresh
 
 
@@ -366,7 +397,7 @@ def bond_thresholds_for_cross_pairs(
     scales_a = _element_scales_array(symbols_a, spec)
     scales_b = _element_scales_array(symbols_b, spec)
     out = radii_a[i_idx] * scales_a[i_idx] + radii_b[j_idx] * scales_b[j_idx]
-    if kind in ("pair", "mixed") and spec.pair_factors:
+    if kind in ("pair", "mixed") and spec._pair_dict:
         _apply_pair_factor_overrides_to_1d(
             out,
             radii_a,
@@ -375,7 +406,7 @@ def bond_thresholds_for_cross_pairs(
             symbols_b,
             i_idx,
             j_idx,
-            spec.pair_factors,
+            spec._pair_dict,
         )
     return out
 
@@ -427,15 +458,9 @@ def _require_global_factor(spec: NormalizedConnectivityFactor) -> float:
 def _scale_values(spec: NormalizedConnectivityFactor) -> list[float]:
     if spec.is_global():
         return [_require_global_factor(spec)]
-    values: list[float] = []
-    if spec.global_factor is not None:
-        values.append(float(spec.global_factor))
-    values.extend(float(v) for _, v in spec.element_items)
+    values: list[float] = [float(v) for _, v in spec.element_items]
     values.extend(float(v) for _, v in spec.pair_items)
-    if spec.element_items and spec.global_factor is None:
-        values.append(float(CONNECTIVITY_FACTOR))
-    if spec.pair_items and not spec.element_items:
-        values.append(float(CONNECTIVITY_FACTOR))
+    values.append(float(CONNECTIVITY_FACTOR))
     return values
 
 

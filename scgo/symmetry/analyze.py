@@ -8,10 +8,9 @@ from typing import Any
 import molsymm
 import numpy as np
 from ase import Atoms
-from ase.data import atomic_numbers as _symbol_to_z
 
 from scgo.exceptions import SCGOValidationError
-from scgo.symmetry.policy import normalize_point_group
+from scgo.symmetry.policy import _INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.system_types.composition import AdsorbateDefinition
 
 
@@ -81,12 +80,39 @@ def extract_cluster_core(
 
 def _atomic_numbers_from_atoms(core: Atoms) -> list[int]:
     zs: list[int] = []
-    for sym in core.get_chemical_symbols():
-        z = _symbol_to_z.get(sym)
-        if z is None:
-            raise SCGOValidationError(f"Unknown element symbol for symmetry: {sym!r}")
-        zs.append(int(z))
+    for raw in core.get_atomic_numbers():
+        z = int(raw)
+        if z <= 0:
+            raise SCGOValidationError(
+                f"Invalid atomic number for symmetry analysis: {z}."
+            )
+        zs.append(z)
     return zs
+
+
+def _validate_tol(tol: float) -> float:
+    tol_f = float(tol)
+    if not np.isfinite(tol_f) or tol_f <= 0.0:
+        raise SCGOValidationError(
+            f"Symmetry tolerance must be finite and > 0; got {tol!r}."
+        )
+    return tol_f
+
+
+def _prepare_molsymm_positions(positions: np.ndarray, expected_len: int) -> np.ndarray:
+    """Validate finite ``(n, 3)`` coordinates and convert to Fortran float64."""
+    pos = np.asarray(positions, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise SCGOValidationError(f"positions must have shape (n, 3); got {pos.shape}.")
+    if pos.shape[0] != expected_len:
+        raise SCGOValidationError(
+            "atomic_numbers and positions length mismatch for symmetry analysis."
+        )
+    if not np.all(np.isfinite(pos)):
+        raise SCGOValidationError(
+            "positions contain non-finite values (NaN or Inf) for symmetry analysis."
+        )
+    return np.asfortranarray(pos, dtype=np.float64)
 
 
 def analyze_positions(
@@ -96,6 +122,7 @@ def analyze_positions(
     tol: float = 1e-3,
 ) -> ClusterSymmetry:
     """Analyze a bare Cartesian geometry (no slab/adsorbate context)."""
+    tol_f = _validate_tol(tol)
     if len(atomic_numbers) == 0:
         return ClusterSymmetry(
             point_group="Kh",
@@ -103,20 +130,14 @@ def analyze_positions(
             symmetry_number=1,
             subgroups=["C1", "Kh"],
             representative_indices=[],
-            tol=float(tol),
+            tol=tol_f,
             n_core=0,
             core_start=0,
             atomic_numbers=[],
         )
-    pos = np.asarray(positions, dtype=np.float64)
-    if pos.ndim != 2 or pos.shape[1] != 3:
-        raise SCGOValidationError(f"positions must have shape (n, 3); got {pos.shape}.")
-    if pos.shape[0] != len(atomic_numbers):
-        raise SCGOValidationError(
-            "atomic_numbers and positions length mismatch for symmetry analysis."
-        )
+    pos = _prepare_molsymm_positions(positions, len(atomic_numbers))
     try:
-        analysis = molsymm.analyze(atomic_numbers, pos, primary=float(tol))
+        analysis = molsymm.analyze(atomic_numbers, pos, primary=tol_f)
     except RuntimeError as exc:
         raise SCGOValidationError(f"Point-group analysis failed: {exc}") from exc
 
@@ -128,7 +149,7 @@ def analyze_positions(
     pg = normalize_point_group(raw_pg) or "C1"
     subgroups = [normalize_point_group(s) or s for s in list(analysis.subgroups)]
     reps: list[int] = []
-    if int(analysis.order) > 0 and pg not in ("Cinfv", "Dinfh", "Kh"):
+    if int(analysis.order) > 0 and pg not in _INFINITE_POINT_GROUPS:
         try:
             frag = analysis.fragmentation()
             reps = [int(i) for i in frag.representatives]
@@ -143,7 +164,7 @@ def analyze_positions(
         symmetry_number=int(analysis.symmetry_number),
         subgroups=subgroups,
         representative_indices=reps,
-        tol=float(tol),
+        tol=tol_f,
         n_core=len(atomic_numbers),
         core_start=0,
         atomic_numbers=list(atomic_numbers),
@@ -192,10 +213,10 @@ def molsymm_analysis_for_core(
     zs = _atomic_numbers_from_atoms(core)
     if not zs:
         raise SCGOValidationError("Cannot build molsymm Analysis for empty core.")
+    tol_f = _validate_tol(tol)
+    pos = _prepare_molsymm_positions(core.get_positions(), len(zs))
     try:
-        analysis = molsymm.analyze(
-            zs, np.asarray(core.get_positions(), dtype=np.float64), primary=float(tol)
-        )
+        analysis = molsymm.analyze(zs, pos, primary=tol_f)
     except RuntimeError as exc:
         raise SCGOValidationError(f"Point-group analysis failed: {exc}") from exc
     return analysis, start, end

@@ -114,22 +114,131 @@ def test_gpu_relax_worker_propagates_errors():
 
 
 def test_ga_go_mock_relaxer_stays_serial(tmp_path, rng):
-    minima = ga_go(
-        composition=["Pt", "Pt", "Pt"],
-        output_dir=str(tmp_path / "ga_no_pipe"),
-        calculator=EMT(),
-        relaxer=MockRelaxer(max_steps=1),
-        niter=1,
-        population_size=4,
-        offspring_fraction=0.5,
-        niter_local_relaxation=1,
-        batch_size=2,
-        n_jobs_offspring=1,
-        write_timing_json=True,
-        detailed_timing=True,
-        rng=rng,
-    )
+    out = Path(tmp_path) / "ga_no_pipe"
+    with patch(
+        "scgo.algorithms.geneticalgorithm_go_torchsim.GpuRelaxWorker",
+        side_effect=AssertionError(
+            "GpuRelaxWorker must not be instantiated for mock relaxer"
+        ),
+    ):
+        minima = ga_go(
+            composition=["Pt", "Pt", "Pt"],
+            output_dir=str(out),
+            calculator=EMT(),
+            relaxer=MockRelaxer(max_steps=1),
+            niter=1,
+            population_size=4,
+            offspring_fraction=0.5,
+            niter_local_relaxation=1,
+            batch_size=2,
+            n_jobs_offspring=1,
+            write_timing_json=True,
+            detailed_timing=True,
+            rng=rng,
+        )
     assert isinstance(minima, list)
+    timing = json.loads(next(out.rglob("timing.json")).read_text())
+    for gen in timing["per_generation"]:
+        assert float(gen["timings_s"].get("pipeline_overlapped_s", 0.0)) == 0.0
+
+
+def test_gpu_relax_worker_base_exception_does_not_deadlock():
+    """BaseException in worker enqueues an error result and exits without hanging."""
+
+    class _FatalError(BaseException):
+        pass
+
+    class _BaseExcRelaxer:
+        def relax_batch(self, prepared):
+            raise _FatalError("fatal worker interrupt")
+
+    worker = GpuRelaxWorker(_BaseExcRelaxer())
+    worker.start()
+    try:
+        atoms = Atoms("H", positions=[[0, 0, 0]])
+        worker.submit(GpuRelaxJob(originals=[atoms], prepared=[atoms.copy()]))
+        result = worker.wait_result()
+        assert isinstance(result.error, _FatalError)
+    finally:
+        worker.shutdown()
+
+
+def test_double_buffered_drains_in_flight_job_when_produce_wave_raises():
+    """If produce_wave raises while a GPU job is in flight, it is drained cleanly."""
+    import pytest
+
+    completed = {"n": 0}
+
+    class _SlowRelaxer:
+        def relax_batch(self, prepared):
+            time.sleep(0.05)
+            completed["n"] += 1
+            return [(0.0, a.copy()) for a in prepared]
+
+    calls = {"n": 0}
+
+    def flaky_produce():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return [Atoms("H", positions=[[0, 0, 0]])]
+        raise RuntimeError("produce wave exploded")
+
+    worker = GpuRelaxWorker(_SlowRelaxer())
+    try:
+        with pytest.raises(RuntimeError, match="produce wave exploded"):
+            run_double_buffered_with_worker(
+                worker=worker,
+                produce_wave=flaky_produce,
+                prepare_batch=lambda batch: [a.copy() for a in batch],
+                commit_result=lambda _res: None,
+            )
+        # In-flight job finished and was drained, so worker queues are clean.
+        assert completed["n"] == 1
+        assert worker._results.empty()
+    finally:
+        worker.shutdown()
+    assert worker._jobs.empty()
+    assert worker._results.empty()
+
+
+def test_pipelined_cuda_ga_updates_population_once_per_generation(tmp_path, rng):
+    """Pipelined CUDA GA collects all waves and calls population.update once per generation."""
+    from scgo.ase_ga_patches.population import Population
+
+    update_calls: list[int] = []
+    real_update = Population.update
+
+    def _spy_update(self, *args, **kwargs):
+        if "new_cand" in kwargs:
+            update_calls.append(len(kwargs["new_cand"]))
+        return real_update(self, *args, **kwargs)
+
+    with (
+        patch(
+            "scgo.algorithms.geneticalgorithm_go_torchsim.relaxer_supports_cpu_gpu_pipeline",
+            return_value=True,
+        ),
+        patch.object(Population, "update", _spy_update),
+    ):
+        ga_go(
+            composition=["Pt", "Pt", "Pt"],
+            output_dir=str(tmp_path / "ga_pipe_parity"),
+            calculator=EMT(),
+            relaxer=MockRelaxer(max_steps=1),
+            niter=2,
+            population_size=6,
+            offspring_fraction=1.0,  # n_offspring=6 across 3 waves of batch_size=2
+            niter_local_relaxation=1,
+            batch_size=2,
+            n_jobs_offspring=1,
+            verbosity=0,
+            rng=rng,
+        )
+
+    # Exactly 1 population.update per generation (2 generations -> 2 updates),
+    # NOT 3 waves × 2 generations = 6 updates.
+    assert len(update_calls) == 2
+    assert all(count > 2 for count in update_calls)
 
 
 def test_ga_go_batch_size_none_reports_no_pipeline_overlap(tmp_path, rng):

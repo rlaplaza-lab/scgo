@@ -187,8 +187,8 @@ def test_compute_descriptors_returns_none_for_mixed_lengths(monkeypatch):
     lengths = iter([3, 5])
     monkeypatch.setattr(
         DiversityScorer,
-        "_atoms_to_descriptor",
-        lambda self, atoms: np.ones(next(lengths)),
+        "_atoms_to_descriptor_with_layout",
+        lambda self, atoms: (np.ones(n := next(lengths)), ((78, n),)),
     )
 
     result = scorer._compute_descriptors(structures)
@@ -213,16 +213,80 @@ def test_score_with_ragged_references_is_defined():
     assert score >= 0.0
 
 
-def test_add_reference_recovers_from_ragged_references():
-    """Adding a reference after a ragged set must not crash or mis-shape state."""
+def test_add_reference_recovers_from_ragged_references(monkeypatch):
+    """Adding a reference after a ragged set stays ragged without recomputing."""
     ref1 = Atoms("Pt2", positions=[[0, 0, 0], [2, 0, 0]])
     ref2 = Atoms("Pt4", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0], [0, 0, 2]])
 
     comparator = PureInteratomicDistanceComparator()
     scorer = DiversityScorer([ref1, ref2], comparator)
     assert scorer._ref_descriptors is None
+    assert scorer._ragged is True
 
+    calls = {"n": 0}
+    orig = scorer._atoms_to_descriptor_with_layout
+
+    def _counting(atoms):
+        calls["n"] += 1
+        return orig(atoms)
+
+    monkeypatch.setattr(scorer, "_atoms_to_descriptor_with_layout", _counting)
     scorer.add_reference(Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0]]))
 
     assert len(scorer) == 3
     assert scorer._ref_descriptors is None
+    assert calls["n"] == 0
+
+
+def test_score_empty_descriptor_single_atom_returns_zero():
+    """Monatomic structures have empty distance descriptors and must not crash."""
+    ref = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    cand = Atoms("Pt", positions=[[1.0, 0.0, 0.0]])
+    scorer = DiversityScorer([ref], PureInteratomicDistanceComparator())
+    assert scorer.score(cand) == pytest.approx(0.0)
+
+
+def test_equal_length_different_element_layout_delegates_to_pairwise():
+    """Pt3 and Au3 both have descriptor length 3 but different element layouts."""
+    pt3 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.1, 0]])
+    au3 = Atoms("Au3", positions=[[0, 0, 0], [5.0, 0, 0], [2.5, 4.3, 0]])
+    scorer = DiversityScorer([pt3], PureInteratomicDistanceComparator())
+
+    # Pairwise comparator reports (inf, inf) for different elements -> score 0.0.
+    assert scorer.score(au3) == pytest.approx(0.0)
+
+    # Mixed same-length references must also be treated as ragged.
+    mixed = DiversityScorer([pt3, au3], PureInteratomicDistanceComparator())
+    assert mixed._ragged is True
+    assert mixed._ref_descriptors is None
+
+
+def test_legacy_mode_honors_index_start_and_index_stop():
+    """Legacy descriptor extraction respects comparator index_start/index_stop."""
+    base = Atoms(
+        "Pt4",
+        positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.1, 0], [0, 0, 4.0]],
+    )
+    moved_prefix = base.copy()
+    moved_prefix.positions[0, 0] += 3.0
+
+    comp = PureInteratomicDistanceComparator(index_start=1, index_stop=4)
+    scorer = DiversityScorer([base], comp)
+    assert scorer.score(moved_prefix) == pytest.approx(0.0)
+
+
+def test_add_reference_buffers_lazily_and_materializes_on_score():
+    """Repeated add_reference buffers rows instead of calling vstack each time."""
+    comparator = PureInteratomicDistanceComparator()
+    scorer = DiversityScorer([], comparator)
+    for d in (2.0, 2.5, 3.0):
+        scorer.add_reference(Atoms("Pt2", positions=[[0, 0, 0], [d, 0, 0]]))
+
+    assert len(scorer._pending_rows) == 3
+    assert scorer._ref_matrix is None
+
+    score = scorer.score(Atoms("Pt2", positions=[[0, 0, 0], [4.0, 0, 0]]))
+    assert np.isfinite(score) and score > 0.0
+    assert scorer._pending_rows == []
+    assert scorer._ref_descriptors is not None
+    assert scorer._ref_descriptors.shape == (3, 1)

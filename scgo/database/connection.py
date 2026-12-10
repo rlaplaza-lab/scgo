@@ -44,26 +44,29 @@ def _patch_ase_managed_connection() -> None:
     on its own ``__exit__`` to commit and close them. Under heavy GC (pytest's
     ``gc_collect_harder``) that deferred close can emit a ``ResourceWarning``.
 
-    This wrapper manually drives ASE's ``managed_connection`` generator so ASE's
-    own commit/close logic runs first, then force-closes the handle. Persistent
-    connections owned by ``self.connection`` are left intact for ASE to reuse
-    and close via its own context manager.
+    Delegates to ASE's own ``managed_connection`` context manager via ``with``
+    so normal exits commit even inside an enclosing ``except`` block, then
+    force-closes ephemeral handles. Persistent connections owned by
+    ``self.connection`` are left intact for ASE to reuse and close.
     """
-    import sys
+    if getattr(_ASESQLiteDatabase.managed_connection, "_scgo_patched", False):
+        return
 
     original = _ASESQLiteDatabase.managed_connection
 
     @contextmanager
-    def _wrapped_managed_connection(self, commit_frequency=5000):
-        cm = original(self, commit_frequency)
-        conn = cm.__enter__()
+    def _wrapped_managed_connection(
+        self: _ASESQLiteDatabase, commit_frequency: int = 5000
+    ) -> Generator[sqlite3.Connection, None, None]:
+        conn: sqlite3.Connection | None = None
         try:
-            yield conn
+            with original(self, commit_frequency) as conn:
+                yield conn
         finally:
-            cm.__exit__(*sys.exc_info()[:3])
-            if self.connection is None:
+            if conn is not None and self.connection is None:
                 _force_close_ase_connection(conn)
 
+    _wrapped_managed_connection._scgo_patched = True  # type: ignore[attr-defined]
     _ASESQLiteDatabase.managed_connection = _wrapped_managed_connection
 
 
@@ -95,7 +98,7 @@ def _apply_scgo_sqlite_settings(
     da: DataConnection,
     *,
     busy_timeout: int,
-    wal_mode: bool,
+    wal_mode: bool | None,
     cache_size_mb: int,
     close_after: bool,
 ) -> None:
@@ -106,20 +109,23 @@ def _apply_scgo_sqlite_settings(
 
     _open_ase_db_backend(backend)
     conn = getattr(backend, "connection", None)
+    failed = False
     try:
         if conn is None:
             return
-        _ensure_sqlite_json1(conn=conn)
+        _ensure_sqlite_json1(conn)
         apply_sqlite_pragmas(
             conn,
             busy_timeout=busy_timeout,
             cache_size_mb=cache_size_mb,
             wal_mode=wal_mode,
         )
+    except BaseException:
+        failed = True
+        raise
     finally:
-        if close_after and getattr(backend, "connection", None) is not None:
-            with contextlib.suppress(sqlite3.DatabaseError, AttributeError):
-                backend.__exit__(None, None, None)
+        if (close_after or failed) and getattr(backend, "connection", None) is not None:
+            close_data_connection(da, rollback=failed)
 
 
 def _apply_pragma(conn: sqlite3.Connection, statement: str) -> None:
@@ -133,28 +139,43 @@ def _apply_pragma(conn: sqlite3.Connection, statement: str) -> None:
 def apply_sqlite_pragmas(
     conn: sqlite3.Connection,
     *,
-    wal_mode: bool = False,
+    wal_mode: bool | None = None,
     busy_timeout: int = 30000,
     cache_size_mb: int = 64,
 ) -> None:
     """Apply PRAGMAs appropriate for SQLite databases in SCGO.
 
     Modes:
-      wal_mode=False (HPC default): rollback journal, memory temp, delete on close.
+      wal_mode=None (default): preserve the database's existing journal mode.
+      wal_mode=False: rollback journal (DELETE), HPC-safe default for setup.
       wal_mode=True: write-ahead-logging, normal sync, autocheckpoint.
     """
-    if wal_mode:
+    if (
+        isinstance(busy_timeout, bool)
+        or not isinstance(busy_timeout, int)
+        or busy_timeout < 0
+    ):
+        raise SCGOValidationError(
+            f"busy_timeout must be a non-negative integer, got {busy_timeout!r}"
+        )
+    if (
+        isinstance(cache_size_mb, bool)
+        or not isinstance(cache_size_mb, int)
+        or cache_size_mb <= 0
+    ):
+        raise SCGOValidationError(
+            f"cache_size_mb must be a positive integer, got {cache_size_mb!r}"
+        )
+
+    _apply_pragma(conn, f"PRAGMA busy_timeout={busy_timeout};")
+    if wal_mode is True:
         _apply_pragma(conn, "PRAGMA journal_mode=WAL;")
         _apply_pragma(conn, "PRAGMA synchronous=NORMAL;")
-        _apply_pragma(conn, f"PRAGMA busy_timeout={busy_timeout};")
-        _apply_pragma(conn, "PRAGMA temp_store=MEMORY;")
-        _apply_pragma(conn, f"PRAGMA cache_size=-{cache_size_mb * 1024};")
         _apply_pragma(conn, "PRAGMA wal_autocheckpoint=1000;")
-    else:
-        _apply_pragma(conn, f"PRAGMA busy_timeout={busy_timeout};")
+    elif wal_mode is False:
         _apply_pragma(conn, "PRAGMA journal_mode=DELETE;")
-        _apply_pragma(conn, "PRAGMA temp_store=MEMORY;")
-        _apply_pragma(conn, f"PRAGMA cache_size=-{cache_size_mb * 1024};")
+    _apply_pragma(conn, "PRAGMA temp_store=MEMORY;")
+    _apply_pragma(conn, f"PRAGMA cache_size=-{cache_size_mb * 1024};")
 
 
 def open_data_connection_for_setup(
@@ -188,7 +209,7 @@ def _open_data_connection(
     db_path: str,
     *,
     busy_timeout: int,
-    wal_mode: bool,
+    wal_mode: bool | None,
     cache_size_mb: int,
 ) -> DataConnection:
     """Open a :class:`~ase_ga.data.DataConnection` and apply SCGO SQLite settings."""
@@ -213,15 +234,16 @@ _open_data_connection_with_retry = retry_on_lock(
 def get_connection(
     db_path: str | Path,
     busy_timeout: int = 30000,
-    wal_mode: bool = False,
+    wal_mode: bool | None = None,
     cache_size_mb: int = 64,
 ) -> Generator[DataConnection, None, None]:
     """Open and yield an ASE :class:`~ase_ga.data.DataConnection` (with cleanup on exit).
 
     This is the primary context manager for SCGO database access.
 
-    WAL mode is off by default (``DELETE`` journal) for shared/HPC filesystems;
-    pass ``wal_mode=True`` on local disks when you need more write concurrency.
+    By default ``wal_mode=None`` preserves the database's existing journal mode
+    so readers do not downgrade WAL-mode databases. Pass ``wal_mode=True`` to
+    enable WAL or ``wal_mode=False`` to switch to ``DELETE`` journal mode.
 
     Transient sqlite lock errors during open are retried with the same backoff
     policy used by :func:`~scgo.database.helpers.setup_database`.
@@ -229,7 +251,8 @@ def get_connection(
     Args:
         db_path: Path to the ``.db`` file.
         busy_timeout: SQLite busy timeout in milliseconds (default 30s).
-        wal_mode: If True, apply WAL-related PRAGMAs.
+        wal_mode: ``True`` for WAL, ``False`` for DELETE, or ``None`` to
+            preserve the database's existing journal mode.
         cache_size_mb: SQLite page cache size hint in MiB.
     """
     db_path = str(db_path)
@@ -240,13 +263,21 @@ def get_connection(
         cache_size_mb=cache_size_mb,
     )
 
+    exc_occurred = False
     try:
         yield da
+    except BaseException:
+        exc_occurred = True
+        raise
     finally:
-        close_data_connection(da)
+        close_data_connection(da, rollback=exc_occurred)
 
 
-def close_data_connection(da: DataConnection | None, log_errors: bool = True) -> None:
+def close_data_connection(
+    da: DataConnection | None,
+    log_errors: bool = True,
+    rollback: bool = False,
+) -> None:
     """Safely close a DataConnection object.
 
     Handles the fact that ASE's SQLite3Database doesn't have a close()
@@ -260,6 +291,8 @@ def close_data_connection(da: DataConnection | None, log_errors: bool = True) ->
     Args:
         da: DataConnection object to close (can be None)
         log_errors: Whether to log errors at debug level (default True)
+        rollback: If True, roll back any open transaction instead of committing
+            before closing (default False)
 
     Example:
         >>> da = DataConnection('path/to/db.db')
@@ -280,9 +313,12 @@ def close_data_connection(da: DataConnection | None, log_errors: bool = True) ->
     if conn is None:
         return
 
-    # Release ASE's persistent handle first (commits + closes via __exit__).
+    # Release ASE's persistent handle first (commits or rolls back + closes via __exit__).
     try:
-        backend.__exit__(None, None, None)
+        if rollback:
+            backend.__exit__(RuntimeError, None, None)
+        else:
+            backend.__exit__(None, None, None)
     except (sqlite3.DatabaseError, TypeError, AttributeError) as e:
         if log_errors:
             logger.debug("Error closing database connection: %s", e)
@@ -313,31 +349,18 @@ def _run_sqlite(
             conn.close()
 
 
-def _ensure_sqlite_json1(
-    db_path: str | None = None,
-    *,
-    conn: sqlite3.Connection | None = None,
-) -> None:
-    """Ensure the SQLite JSON1 extension is available for this database file.
+def _ensure_sqlite_json1(conn: sqlite3.Connection) -> None:
+    """Ensure the SQLite JSON1 extension is available on *conn*.
 
     Raises SCGODatabaseError with a helpful message if JSON functions (e.g. json_extract)
     are not available on the underlying SQLite build.
     """
     try:
-        if conn is not None:
-            cur = conn.execute("SELECT json_extract('{\"a\": 1}', '$.a')")
-            _ = cur.fetchone()
-            return
-        if db_path is None:
-            raise SCGOValidationError("db_path is required when conn is not provided")
-
-        def _probe(active_conn: sqlite3.Connection) -> None:
-            cur = active_conn.execute("SELECT json_extract('{\"a\": 1}', '$.a')")
-            _ = cur.fetchone()
-
-        _run_sqlite(db_path, _probe, timeout=5.0)
+        cur = conn.execute("SELECT json_extract('{\"a\": 1}', '$.a')")
+        _ = cur.fetchone()
     except sqlite3.OperationalError as e:
         raise SCGODatabaseError(
             "SQLite JSON1 extension is required but not available. "
-            "Please use a Python build or system SQLite with JSON1 support (e.g., install a sqlite3 package with JSON1 enabled)."
+            "Please use a Python build or system SQLite with JSON1 support "
+            "(e.g., install a sqlite3 package with JSON1 enabled)."
         ) from e

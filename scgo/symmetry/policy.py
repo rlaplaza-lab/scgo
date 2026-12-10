@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from threading import Lock
 
 from scgo.exceptions import SCGOValidationError
@@ -38,58 +39,71 @@ _SPECIAL_FINITE_GROUPS: tuple[str, ...] = ("Cs", "Ci")
 _AXIAL_N_CATALOG_MAX = 16
 _EXCLUDED_FINITE_CATALOG: frozenset[str] = frozenset({"C1", "S2"})
 
-# Axial families present under linear groups (molsymm omits many from subgroups).
-_CINFV_SUBGROUPS: frozenset[str] = frozenset(
-    {
-        "C1",
-        "Cs",
-        "C2",
-        "C3",
-        "C4",
-        "C5",
-        "C6",
-        "C7",
-        "C8",
-        "C2v",
-        "C3v",
-        "C4v",
-        "C5v",
-        "C6v",
-        "C7v",
-        "C8v",
-        "Cinfv",
-    }
-)
-_DINFH_SUBGROUPS: frozenset[str] = frozenset(
-    {
-        *_CINFV_SUBGROUPS,
-        "Ci",
-        "C2h",
-        "C3h",
-        "C4h",
-        "C5h",
-        "C6h",
-        "D2",
-        "D3",
-        "D4",
-        "D5",
-        "D6",
-        "D2h",
-        "D3h",
-        "D4h",
-        "D5h",
-        "D6h",
-        "D2d",
-        "D3d",
-        "D4d",
-        "D5d",
-        "D6d",
-        "S4",
-        "S6",
-        "S8",
-        "Dinfh",
-    }
-)
+_INFINITE_POINT_GROUPS: frozenset[str] = frozenset({"Cinfv", "Dinfh", "Kh"})
+_AXIAL_GROUP_RE = re.compile(r"^([CDS])(\d+)([hvd]?)$")
+_PLATONIC_ORDER: dict[str, int] = {
+    "C1": 1,
+    "Cs": 2,
+    "Ci": 2,
+    "C2": 2,
+    "S2": 2,
+    "T": 12,
+    "Td": 24,
+    "Th": 24,
+    "O": 24,
+    "Oh": 48,
+    "I": 60,
+    "Ih": 120,
+}
+
+
+def _parse_axial_group(label: str) -> tuple[str, int, str] | None:
+    """Parse canonical axial Schoenflies label into ``(family, n, suffix)``."""
+    match = _AXIAL_GROUP_RE.fullmatch(label)
+    if match is None:
+        return None
+    family = match.group(1)
+    n = int(match.group(2))
+    suffix = match.group(3)
+    if family == "C" and n >= 1 and suffix in ("", "v", "h"):
+        return family, n, suffix
+    if family == "D" and n >= 2 and suffix in ("", "h", "d"):
+        return family, n, suffix
+    if family == "S" and n >= 2 and n % 2 == 0 and suffix == "":
+        return family, n, suffix
+    return None
+
+
+def _is_valid_schoenflies_label(label: str) -> bool:
+    """True if ``label`` is a syntactically valid canonical Schoenflies symbol."""
+    if (
+        label == "C1"
+        or label in _SPECIAL_FINITE_GROUPS
+        or label in _PLATONIC_FINITE_GROUPS
+        or label in _INFINITE_POINT_GROUPS
+    ):
+        return True
+    return _parse_axial_group(label) is not None
+
+
+def _group_order_hint(point_group: str) -> int | None:
+    """Best-effort finite order; ``None`` if unknown or infinite."""
+    pg = require_point_group_label(point_group)
+    if pg in _INFINITE_POINT_GROUPS:
+        return None
+    if pg in _PLATONIC_ORDER:
+        return _PLATONIC_ORDER[pg]
+    parsed = _parse_axial_group(pg)
+    if parsed is None:
+        return None
+    family, n_s, suffix = parsed
+    if family == "C":
+        return 2 * n_s if suffix in ("v", "h") else n_s
+    if family == "D":
+        return 4 * n_s if suffix in ("h", "d") else 2 * n_s
+    if family == "S":
+        return n_s
+    return None
 
 
 def normalize_point_group(name: str | None) -> str | None:
@@ -100,6 +114,8 @@ def normalize_point_group(name: str | None) -> str | None:
     if not text:
         return None
     key = text.lower().replace("_", "").replace(" ", "")
+    if not key:
+        return None
     if key in _PG_ALIASES:
         return _PG_ALIASES[key]
     if len(key) == 1:
@@ -114,11 +130,16 @@ def normalize_point_group(name: str | None) -> str | None:
 def _known_higher_group_contains(detected: str, required: str) -> bool:
     """True for infinite groups that contain ``required`` but omit it from subgroups."""
     if detected == "Kh":
-        return True
-    if detected == "Dinfh":
-        return required in _DINFH_SUBGROUPS
+        return _is_valid_schoenflies_label(required)
     if detected == "Cinfv":
-        return required in _CINFV_SUBGROUPS
+        if required in ("C1", "Cs", "Cinfv"):
+            return True
+        parsed = _parse_axial_group(required)
+        return parsed is not None and parsed[0] == "C" and parsed[2] in ("", "v")
+    if detected == "Dinfh":
+        if required in ("C1", "Cs", "Ci", "Cinfv", "Dinfh"):
+            return True
+        return _parse_axial_group(required) is not None
     return False
 
 

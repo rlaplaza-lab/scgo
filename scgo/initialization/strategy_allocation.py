@@ -205,11 +205,49 @@ def _apply_guarantees(
     return targets
 
 
+def _allocate_single_structure(
+    templates: list[Atoms],
+    n_seed_combinations: int,
+    n_exact: int,
+    rng: np.random.Generator,
+) -> list[tuple[str, int | None]]:
+    """Probabilistically select one strategy for a single-structure smart call.
+
+    Uses the same logarithmic scaling as batch allocation, keeping selection
+    strictly monotonic in template / seed / exact availability while retaining
+    random exploration.
+    """
+    n_templates = len(templates)
+    weighted: list[tuple[str, float]] = []
+    if n_templates > 0:
+        w_template = min(
+            1.0 - NON_TEMPLATE_MIN_FRACTION,
+            TEMPLATE_BASE_PCT * math.log(1.0 + n_templates * TEMPLATE_PREFACTOR),
+        )
+        weighted.append(("template", w_template))
+    if n_seed_combinations > 0:
+        w_seed = SEED_BASE_PCT * math.log(1.0 + n_seed_combinations * SEED_PREFACTOR)
+        weighted.append(("seed+growth", w_seed))
+    if n_exact > 0:
+        w_exact = EXACT_BASE_PCT * math.log(1.0 + n_exact * EXACT_PREFACTOR)
+        weighted.append(("exact", w_exact))
+
+    non_random_total = sum(w for _, w in weighted)
+    w_random = max(NON_TEMPLATE_MIN_FRACTION, 1.0 - non_random_total)
+    weighted.append(("random_spherical", w_random))
+
+    total_weight = sum(w for _, w in weighted)
+    probs = [w / total_weight for _, w in weighted]
+    chosen_strategy = weighted[int(rng.choice(len(weighted), p=probs))][0]
+    if chosen_strategy == "template":
+        return [("template", int(rng.integers(0, n_templates)))]
+    return [(chosen_strategy, None)]
+
+
 def _generate_allocations_list(
     targets: dict[str, int],
     n_structures: int,
     templates: list[Atoms],
-    n_seed_combinations: int,
     rng: np.random.Generator,
 ) -> list[tuple[str, int | None]]:
     """Generate the list of allocation tuples from target counts."""
@@ -224,8 +262,6 @@ def _generate_allocations_list(
 
     remaining = n_structures - len(allocations)
     seed_count = min(targets["seed"], remaining)
-    if n_seed_combinations > 0 and remaining >= n_seed_combinations:
-        seed_count = min(max(seed_count, n_seed_combinations), remaining)
     allocations.extend([("seed+growth", None)] * seed_count)
 
     remaining = n_structures - len(allocations)
@@ -250,15 +286,20 @@ def _allocate_initialization_strategies(
     """Allocate structures across strategies using logarithmic scaling with caps."""
     n_templates = len(templates)
 
-    targets = _calculate_target_allocations(
-        n_templates, n_seed_combinations, n_structures, n_exact
-    )
-    targets = _apply_guarantees(
-        targets, n_templates, n_seed_combinations, n_structures, n_exact
-    )
-    allocations = _generate_allocations_list(
-        targets, n_structures, templates, n_seed_combinations, rng
-    )
+    if n_structures <= 0:
+        allocations: list[tuple[str, int | None]] = []
+    elif n_structures == 1:
+        allocations = _allocate_single_structure(
+            templates, n_seed_combinations, n_exact, rng
+        )
+    else:
+        targets = _calculate_target_allocations(
+            n_templates, n_seed_combinations, n_structures, n_exact
+        )
+        targets = _apply_guarantees(
+            targets, n_templates, n_seed_combinations, n_structures, n_exact
+        )
+        allocations = _generate_allocations_list(targets, n_structures, templates, rng)
 
     template_count = sum(1 for s, _ in allocations if s == "template")
     seed_count = sum(1 for s, _ in allocations if s == "seed+growth")

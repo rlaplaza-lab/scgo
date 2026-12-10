@@ -38,15 +38,8 @@ from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
     periodic_sheet_tag_to_skip,
 )
-from scgo.exceptions import SCGOValidationError
-
-
-def _blmin_threshold(blmin: dict, z1: int, z2: int) -> float:
-    """Clash threshold for ``(z1, z2)``; raises if the pair is missing."""
-    threshold = blmin.get((z1, z2), blmin.get((z2, z1)))
-    if threshold is None:
-        raise SCGOValidationError(f"blmin table missing pair ({z1}, {z2})")
-    return float(threshold)
+from scgo.initialization.steric_scoring import _blmin_matrix
+from scgo.system_types import SystemType
 
 
 def _pbc_neighbour_ranges(pbc) -> list[list[int]]:
@@ -80,7 +73,6 @@ class SlabClashChecker:
         blmin: dict,
     ) -> None:
         self._num_slab = np.asarray(slab_numbers, dtype=int)
-        self._unique_slab_z = sorted({int(z) for z in self._num_slab})
 
         # Build all PBC image displacements once – identical to ASE-GA logic.
         neighbours = _pbc_neighbour_ranges(pbc)
@@ -92,15 +84,7 @@ class SlabClashChecker:
             images.append(slab_pos + displacement)
         # Shape: (n_images * N_slab, 3) – pre-expanded for a single cdist call.
         self._slab_expanded = np.vstack(images)  # (n_images * N_slab, 3)
-        n_images = len(images)
-        # Repeat slab numbers along image dimension for type-pair lookup.
-        self._num_slab_expanded = np.tile(
-            self._num_slab, n_images
-        )  # (n_images * N_slab,)
-        self._slab_z_to_expanded_indices: dict[int, np.ndarray] = {
-            z: np.where(self._num_slab_expanded == z)[0] for z in self._unique_slab_z
-        }
-
+        self._n_images = len(images)
         self._blmin = blmin
 
     def is_too_close(
@@ -126,18 +110,12 @@ class SlabClashChecker:
             return False
 
         # One cdist over all PBC images of the slab – vectorised, no Python loop
-        # over images.  Shape: (N_mobile, n_images * N_slab).
-        dists = cdist(mob_pos, self._slab_expanded)
-
-        unique_mobile_z = sorted({int(z) for z in mob_num})
-        for z1 in unique_mobile_z:
-            x1 = np.where(mob_num == z1)[0]
-            for z2 in self._unique_slab_z:
-                x2 = self._slab_z_to_expanded_indices[z2]
-                threshold = _blmin_threshold(self._blmin, z1, z2)
-                if float(np.min(dists[np.ix_(x1, x2)])) < threshold:
-                    return True
-        return False
+        # over images. Shape: (N_mobile, n_images, N_slab).
+        dists = cdist(mob_pos, self._slab_expanded).reshape(
+            len(mob_pos), self._n_images, len(self._num_slab)
+        )
+        req_matrix = _blmin_matrix(mob_num, self._blmin, self._num_slab)
+        return bool(np.any(dists < req_matrix[:, None, :]))
 
 
 def mobile_too_close_no_copy(
@@ -160,8 +138,8 @@ def mobile_too_close_no_copy(
         return False
 
     cell_arr = np.asarray(cell, dtype=float)
-    unique_types = sorted({int(z) for z in num})
-
+    req_matrix = _blmin_matrix(num, blmin)
+    diag_idx = np.diag_indices(n)
     neighbours = _pbc_neighbour_ranges(pbc)
 
     for nx, ny, nz in itertools.product(*neighbours):
@@ -170,13 +148,9 @@ def mobile_too_close_no_copy(
         dists = cdist(pos, pos_new)
         if nx == 0 and ny == 0 and nz == 0:
             # Exclude self-pairs.
-            dists += 1e2 * np.eye(n)
-        for z1, z2 in itertools.combinations_with_replacement(unique_types, 2):
-            x1 = np.where(num == z1)[0]
-            x2 = np.where(num == z2)[0]
-            threshold = _blmin_threshold(blmin, z1, z2)
-            if float(np.min(dists[np.ix_(x1, x2)])) < threshold:
-                return True
+            dists[diag_idx] = np.inf
+        if bool(np.any(dists < req_matrix)):
+            return True
     return False
 
 
@@ -184,32 +158,33 @@ def mobile_too_close_tagged(
     child_atoms,
     blmin: dict,
     *,
-    system_type: str,
+    system_type: SystemType,
 ) -> bool:
     """Mobile self-clash when use_tags=True.
 
-    Makes a shallow positions-only copy so that ``gather_atoms_by_tag`` does
-    not mutate the child that will later be used in ``self.slab + child``.
-    This preserves the semantics of ``atoms_too_close(child, blmin,
-    use_tags=True)`` which also copies before gathering.
+    Makes a shallow copy so that ``gather_atoms_by_tag`` does not mutate the
+    child that will later be used in ``self.slab + child``. This preserves
+    the semantics of ``atoms_too_close(child, blmin, use_tags=True)`` which
+    also copies before gathering.
     """
     gathered = child_atoms.copy()
+    gathered.set_constraint()
     gather_atoms_by_tag(
         gathered,
         skip_tag=periodic_sheet_tag_to_skip(system_type),
     )
     pbc = gathered.get_pbc()
     cell = gathered.get_cell()
-    numbers = gathered.get_atomic_numbers()
-    positions = gathered.get_positions()
-    tags = gathered.get_tags()
+    numbers = np.asarray(gathered.get_atomic_numbers(), dtype=int)
+    positions = np.asarray(gathered.get_positions(), dtype=float)
+    tags = np.asarray(gathered.get_tags(), dtype=int)
     n = len(positions)
     if n < 2:
         return False
 
     cell_arr = np.asarray(cell, dtype=float)
-    unique_types = sorted({int(z) for z in numbers})
-
+    req_matrix = _blmin_matrix(numbers, blmin)
+    same_tag = tags[:, None] == tags[None, :]
     neighbours = _pbc_neighbour_ranges(pbc)
 
     for nx, ny, nz in itertools.product(*neighbours):
@@ -217,12 +192,7 @@ def mobile_too_close_tagged(
         pos_new = positions + displacement
         dists = cdist(positions, pos_new)
         if nx == 0 and ny == 0 and nz == 0:
-            x = tags.reshape(-1, 1)
-            dists += 1e2 * (cdist(x.astype(float), x.astype(float)) == 0)
-        for z1, z2 in itertools.combinations_with_replacement(unique_types, 2):
-            x1 = np.where(numbers == z1)[0]
-            x2 = np.where(numbers == z2)[0]
-            threshold = _blmin_threshold(blmin, z1, z2)
-            if float(np.min(dists[np.ix_(x1, x2)])) < threshold:
-                return True
+            dists[same_tag] = np.inf
+        if bool(np.any(dists < req_matrix)):
+            return True
     return False

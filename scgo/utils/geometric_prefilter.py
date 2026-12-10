@@ -13,10 +13,11 @@ from scgo.utils.geometry_math import pairwise_distances
 # Severe-clash screen: ``(r_i + r_j) * CLASH_HARD_CAP_FACTOR``, independent of
 # the 0.7 blmin table the operators enforce afterward.
 
-# Cache by (unique Z, id(blmin)). Cleared by GA each generation so recycled ids
-# and per-generation empty ``{}`` (prefilter off) cannot accumulate stale entries.
+# Value-based cache keyed by (unique Z, sorted present Z-pairs in blmin) so
+# mutated or garbage-collected blmin dicts can never return stale thresholds.
 _BLMIN_THRESH_CACHE: dict[
-    tuple[tuple[int, ...], int], tuple[np.ndarray, dict[int, int]]
+    tuple[tuple[int, ...], tuple[tuple[int, int], ...]],
+    tuple[np.ndarray, dict[int, int]],
 ] = {}
 
 # Cache of upper-triangle index pairs for the mobile–mobile clash prefilter,
@@ -31,7 +32,11 @@ def clear_blmin_threshold_cache() -> None:
 
 
 def _triu_cache(n: int) -> tuple[np.ndarray, np.ndarray]:
-    return _TRIU_CACHE.setdefault(n, np.triu_indices(n, k=1))
+    cached = _TRIU_CACHE.get(n)
+    if cached is None:
+        cached = np.triu_indices(n, k=1)
+        _TRIU_CACHE[n] = cached
+    return cached
 
 
 def _blmin_threshold_matrix(
@@ -39,19 +44,25 @@ def _blmin_threshold_matrix(
 ) -> tuple[np.ndarray, dict[int, int]]:
     """Map atomic numbers to a dense Z-pair clash-threshold matrix and Z→index."""
     unique_z = tuple(sorted(int(z) for z in np.unique(atomic_numbers)))
-    cache_key = (unique_z, id(blmin))
+    present_pairs = tuple(
+        (zi, zj)
+        for i, zi in enumerate(unique_z)
+        for zj in unique_z[i:]
+        if (zi, zj) in blmin or (zj, zi) in blmin
+    )
+    cache_key = (unique_z, present_pairs)
     cached = _BLMIN_THRESH_CACHE.get(cache_key)
     if cached is None:
         z_to_i = {z: i for i, z in enumerate(unique_z)}
         n_u = len(unique_z)
         radii = {z: get_covalent_radius_by_z(z) for z in unique_z}
         thresh = np.zeros((n_u, n_u), dtype=float)
-        for i, zi in enumerate(unique_z):
-            ri = radii[zi]
-            for j, zj in enumerate(unique_z):
-                if (zi, zj) not in blmin and (zj, zi) not in blmin:
-                    continue
-                thresh[i, j] = (ri + radii[zj]) * CLASH_HARD_CAP_FACTOR
+        for zi, zj in present_pairs:
+            i = z_to_i[zi]
+            j = z_to_i[zj]
+            val = (radii[zi] + radii[zj]) * CLASH_HARD_CAP_FACTOR
+            thresh[i, j] = val
+            thresh[j, i] = val
         _BLMIN_THRESH_CACHE[cache_key] = (thresh, z_to_i)
     else:
         thresh, z_to_i = cached

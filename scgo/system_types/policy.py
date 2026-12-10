@@ -149,6 +149,10 @@ def select_scgo_minima_algorithm(
     :mod:`scgo.runner_params` can use it without importing :mod:`scgo.runner_go`,
     which avoids a circular import between those two modules.
     """
+    if isinstance(n_atoms, bool) or not isinstance(n_atoms, int) or n_atoms < 1:
+        raise SCGOValidationError(
+            f"select_scgo_minima_algorithm requires n_atoms >= 1, got {n_atoms!r}."
+        )
     policy = get_system_policy(system_type)
     simple_allowed = not policy.uses_surface and not policy.has_adsorbate
     if n_atoms <= 2 and simple_allowed:
@@ -224,18 +228,28 @@ def validate_system_type_settings(
     surface_config: SurfaceSystemConfig | None = None,
 ) -> None:
     """Validate system-type companion settings."""
-    surface_type = get_system_policy(system_type).uses_surface
-    if surface_type and surface_config is None:
+    policy = get_system_policy(system_type)
+    if policy.uses_surface and surface_config is None:
         raise SCGOValidationError(
             f"system_type={system_type!r} requires surface_config to be provided."
         )
-    if not surface_type and surface_config is not None:
+    if not policy.uses_surface and surface_config is not None:
         raise SCGOValidationError(
             f"system_type={system_type!r} does not allow surface_config. "
-            "Use a surface_* system type."
+            "Use a surface or surface_* system type."
         )
-    if get_system_policy(system_type).slab_is_search_target:
-        assert surface_config is not None
+    if surface_config is not None and not isinstance(
+        surface_config, SurfaceSystemConfig
+    ):
+        raise SCGOValidationError(
+            "surface_config must be a SurfaceSystemConfig instance, "
+            f"got {type(surface_config).__name__}."
+        )
+    if policy.slab_is_search_target:
+        if surface_config is None:
+            raise SCGOValidationError(
+                f"system_type={system_type!r} requires surface_config to be provided."
+            )
         from scgo.surface.partition import validate_slab_search_config
 
         validate_slab_search_config(surface_config)

@@ -112,3 +112,95 @@ def test_simple_go_uses_rng_to_break_coincident_atoms(tmp_path) -> None:
     distance = float(np.linalg.norm(results[0][1] - results[0][0]))
     assert distance > 1e-3
     np.testing.assert_allclose(results[0], results[1])
+
+
+def test_simple_go_clean_false_reuses_existing_db(tmp_path) -> None:
+    """Second simple_go call with clean=False inserts a fresh seed when DB has no unrelaxed rows."""
+    out_dir = str(tmp_path / "reuse")
+    first = simple_go(
+        _pt2_with_calc(),
+        out_dir,
+        rng=np.random.default_rng(1),
+        niter_local_relaxation=5,
+        verbosity=0,
+        clean=True,
+    )
+    assert len(first) == 1
+
+    second = simple_go(
+        _pt2_with_calc(),
+        out_dir,
+        rng=np.random.default_rng(2),
+        niter_local_relaxation=5,
+        verbosity=0,
+        clean=False,
+    )
+    assert len(second) == 2
+
+
+def test_simple_go_invalid_structure_not_persisted_as_valid_minimum(
+    tmp_path, monkeypatch
+) -> None:
+    """Invalid relaxed structure is not written to DB and clean=False keeps prior valid minima."""
+    import importlib
+
+    from ase_ga.data import DataConnection
+
+    from scgo.database import close_data_connection
+    from scgo.exceptions import SCGOValidationError
+
+    simple_mod = importlib.import_module("scgo.algorithms.simple_go")
+
+    # 1. Fresh DB: invalid structure must not be persisted.
+    fresh_dir = tmp_path / "invalid_fresh"
+    monkeypatch.setattr(
+        simple_mod,
+        "validate_minimum_structure",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            SCGOValidationError("injected invalid dimer")
+        ),
+    )
+    minima = simple_go(
+        _pt2_with_calc(),
+        str(fresh_dir),
+        rng=np.random.default_rng(10),
+        niter_local_relaxation=3,
+        verbosity=0,
+        clean=True,
+    )
+    assert minima == []
+    da = DataConnection(str(fresh_dir / "simple_go.db"))
+    try:
+        assert da.get_all_relaxed_candidates() == []
+    finally:
+        close_data_connection(da, log_errors=False)
+
+    # 2. Reuse DB (clean=False): valid run followed by invalid run returns prior valid minimum.
+    reuse_dir = tmp_path / "invalid_reuse"
+    monkeypatch.undo()
+    first = simple_go(
+        _pt2_with_calc(),
+        str(reuse_dir),
+        rng=np.random.default_rng(11),
+        niter_local_relaxation=5,
+        verbosity=0,
+        clean=True,
+    )
+    assert len(first) == 1
+
+    monkeypatch.setattr(
+        simple_mod,
+        "validate_minimum_structure",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            SCGOValidationError("injected invalid second run")
+        ),
+    )
+    second = simple_go(
+        _pt2_with_calc(),
+        str(reuse_dir),
+        rng=np.random.default_rng(12),
+        niter_local_relaxation=3,
+        verbosity=0,
+        clean=False,
+    )
+    assert len(second) == 1

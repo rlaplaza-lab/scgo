@@ -87,24 +87,28 @@ def test_ts_runner_copies_default_mace_dispersion():
     assert kw["torchsim_params"]["dispersion_xc"] == R2SCAN_DISPERSION_XC
 
 
-def test_uma_task_rejects_wrong_fine_tune_task():
-    from scgo.calculators.uma_helpers import validate_uma_task
+def test_non_string_dispersion_xc_raises_validation_error():
+    with pytest.raises(SCGOValidationError, match="string or None"):
+        resolve_mace_dispersion_xc(MATPES_R2SCAN_MODEL, 123)  # type: ignore[arg-type]
+    with pytest.raises(SCGOValidationError, match="string or None"):
+        resolve_relaxer_dispersion_xc(
+            model_kind="mace",
+            mace_model_name=MATPES_R2SCAN_MODEL,
+            dispersion_xc=123,  # type: ignore[arg-type]
+            supplied_model=False,
+        )
 
-    with pytest.raises(SCGOValidationError, match="omol"):
-        validate_uma_task("uma-s-1p2p1-ft-d4rev", "oc25")
-    with pytest.raises(SCGOValidationError, match="omat"):
-        validate_uma_task("uma-s-1p2p1-ft-r2scan", "omol")
-    validate_uma_task("uma-s-1p2p1", "oc25")
 
+def test_clear_d3_parameter_cache():
+    from scgo.calculators.dispersion import (
+        _d3_parameter_cache,
+        clear_d3_parameter_cache,
+    )
 
-def test_r2scan_fine_tune_warns_about_missing_d3(caplog):
-    import logging
-
-    from scgo.calculators.uma_helpers import validate_uma_task
-
-    with caplog.at_level(logging.WARNING):
-        validate_uma_task("uma-s-1p2p1-ft-r2scan", "omat")
-    assert "does not attach DFT-D3" in caplog.text
+    _d3_parameter_cache[("cpu", "torch.float64")] = object()
+    assert len(_d3_parameter_cache) >= 1
+    clear_d3_parameter_cache()
+    assert _d3_parameter_cache == {}
 
 
 @pytest.mark.requires_mace

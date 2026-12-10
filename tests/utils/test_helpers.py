@@ -789,3 +789,136 @@ def test_assign_penalty_energy_attaches_single_point_calculator():
     forces = atoms.get_forces()
     assert forces.shape == (2, 3)
     np.testing.assert_allclose(forces, 0.0)
+
+
+def test_deep_merge_dicts_does_not_mutate_override():
+    override = {"nested": {"items": [1, 2], "tags": {"a"}}, "new_dict": {"x": 1}}
+    merged = deep_merge_dicts({"nested": {"k": 0}}, override)
+    merged["nested"]["items"].append(3)
+    merged["nested"]["tags"].add("b")
+    merged["new_dict"]["x"] = 99
+    assert override == {
+        "nested": {"items": [1, 2], "tags": {"a"}},
+        "new_dict": {"x": 1},
+    }
+
+
+def test_prepare_atoms_for_xyz_export_preserves_numpy_scalars():
+    from scgo.utils.helpers import prepare_atoms_for_xyz_export
+
+    atoms = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    atoms.info["np_int"] = np.int64(5)
+    atoms.info["np_float"] = np.float64(1.25)
+    atoms.info["np_bool"] = np.bool_(True)
+    atoms.info["bad"] = object()
+
+    exported = prepare_atoms_for_xyz_export(atoms)
+    assert exported.info["np_int"] == 5
+    assert exported.info["np_float"] == pytest.approx(1.25)
+    assert exported.info["np_bool"] is np.bool_(True)
+    assert "bad" not in exported.info
+
+
+def test_perform_local_relaxation_closes_optimizer_and_reraises_cuda_oom(monkeypatch):
+    from ase.calculators.emt import EMT
+
+    closed = {"count": 0}
+    released = {"count": 0}
+
+    class _ClosingOpt:
+        def __init__(self, atoms, **kwargs):
+            self.atoms = atoms
+
+        def run(self, fmax=0.05, steps=1):
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1 GiB")
+
+        def close(self):
+            closed["count"] += 1
+
+    monkeypatch.setattr(
+        "scgo.utils.helpers.release_gpu_memory",
+        lambda logger=None: released.__setitem__("count", released["count"] + 1) or "",
+    )
+
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        perform_local_relaxation(atoms, EMT(), _ClosingOpt, fmax=0.05, steps=5)
+
+    assert closed["count"] == 1
+    assert released["count"] == 1
+
+
+def test_adsorbate_primary_cell_shift_guards_and_straddling_adsorbate():
+    from scgo.utils.helpers import adsorbate_primary_cell_shift
+
+    # Non-PBC with zero cell must return zeros without LinAlgError.
+    gas = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], pbc=False)
+    np.testing.assert_array_equal(
+        adsorbate_primary_cell_shift(gas, n_slab=1), [0, 0, 0]
+    )
+    np.testing.assert_array_equal(
+        adsorbate_primary_cell_shift(gas, n_slab=-1), [0, 0, 0]
+    )
+
+    # Straddling 2-atom adsorbate must stay intact (not torn across periodic edge).
+    cell = [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 15.0]]
+    atoms = Atoms(
+        "Pt3",
+        positions=[[1.0, 5.0, 2.0], [9.5, 5.0, 4.0], [10.8, 5.0, 4.0]],
+        cell=cell,
+        pbc=[True, True, False],
+    )
+    canonicalize_storage_frame(atoms, pbc_aware=True, center=False, n_slab=1)
+    # Slab wraps into [0, 10); adsorbate bond length stays 1.3 Å (unbroken).
+    assert 0.0 <= atoms.positions[0, 0] < 10.0
+    bond = float(np.linalg.norm(atoms.positions[2] - atoms.positions[1]))
+    assert bond == pytest.approx(1.3, abs=1e-8)
+
+
+@pytest.mark.parametrize("bad_surface", ["../escape", "a/b", r"a\b", "bad\x00name"])
+def test_get_system_path_key_rejects_unsafe_surface_name(bad_surface):
+    from scgo.exceptions import SCGOValidationError
+
+    with pytest.raises(SCGOValidationError, match="Invalid surface_name"):
+        get_system_path_key(["Pt", "Pt"], surface_name=bad_surface)
+
+
+def test_validate_pair_id_ascii_digits_only():
+    from scgo.exceptions import SCGOValidationError
+    from scgo.utils.helpers import validate_pair_id
+
+    assert validate_pair_id("0_12") == (0, 12)
+    with pytest.raises(SCGOValidationError, match="Invalid pair_id format"):
+        validate_pair_id("\u0661_\u0662")
+
+
+def test_logging_fixes_bool_verbosity_filelock_warnings_and_stdout_filter(capfd):
+    import logging
+
+    from scgo.exceptions import SCGOValidationError
+    from scgo.utils.logging import (
+        configure_logging,
+        suppress_matching_stdout,
+        validate_verbosity,
+    )
+
+    for bad in (True, False):
+        with pytest.raises(SCGOValidationError, match="Invalid verbosity level"):
+            validate_verbosity(bad)
+
+    configure_logging(1, hpc_mode=False)
+    assert logging.getLogger("numpy").propagate is True
+
+    # filelock WARNING must still propagate to root output.
+    logging.getLogger("filelock").warning("real filelock warning")
+    assert "real filelock warning" in capfd.readouterr().out
+
+    # suppress_matching_stdout uses literal substring match (regex metachars safe).
+    captured: list[str] = []
+    with suppress_matching_stdout("[a.*b]", captured=captured):
+        print("keep axxb")
+        print("drop [a.*b] here")
+    out = capfd.readouterr().out
+    assert "keep axxb" in out
+    assert "[a.*b]" not in out
+    assert len(captured) == 1

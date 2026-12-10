@@ -12,83 +12,68 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
-from ase.io import read, write
+from ase.io import read
 
 from scgo.initialization import create_initial_cluster
+from scgo.metadata.atoms import get_tag, set_tags
 from scgo.minima_search import run_trials
+from scgo.utils.atomic_json import atomic_write_xyz
+from scgo.utils.helpers import prepare_atoms_for_xyz_export
 
 
 def test_xyz_file_format_validation(tmp_path, pt2_with_calc):
-    """Test that XYZ files are written in correct format."""
-    # Use fixture
+    """Test that SCGO XYZ export writes readable extended-XYZ with metadata."""
     atoms = pt2_with_calc.copy()
-    from scgo.metadata.atoms import set_tags
-
     set_tags(atoms, raw_score=-10.0, run_id="run_20250124_143022_123456")
 
-    # Write XYZ file
     xyz_path = tmp_path / "test.xyz"
-    write(str(xyz_path), atoms, format="xyz")
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
-    # Verify file exists
     assert xyz_path.exists()
 
-    # Read back and verify content
     read_atoms = read(str(xyz_path))
 
-    # Check basic properties
     assert len(read_atoms) == 2
     assert read_atoms.get_chemical_symbols() == ["Pt", "Pt"]
     assert np.allclose(read_atoms.get_positions(), atoms.get_positions())
-
-    # Check comment line exists (ASE's default XYZ writer may not include atoms.info)
-    with open(xyz_path) as f:
-        lines = f.readlines()
-        comment_line = lines[1].strip()  # Second line is comment
-        # Just verify the comment line exists (may be empty)
-        assert isinstance(comment_line, str)
+    assert get_tag(read_atoms, "run_id") == "run_20250124_143022_123456"
+    assert float(get_tag(read_atoms, "raw_score")) == pytest.approx(-10.0)
 
 
 def test_xyz_file_energy_comment_format(tmp_path, pt3_with_calc):
-    """Test that XYZ files can be written and read correctly."""
+    """Test that SCGO XYZ export preserves energy/raw_score metadata."""
     atoms = pt3_with_calc.copy()
-    from scgo.metadata.atoms import set_tags
-
     set_tags(atoms, raw_score=-15.5)
 
     xyz_path = tmp_path / "test_energy.xyz"
-    write(str(xyz_path), atoms, format="xyz")
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
-    # Read back and verify structure
     read_atoms = read(str(xyz_path))
     assert len(read_atoms) == 3
     assert read_atoms.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
     assert np.allclose(read_atoms.get_positions(), atoms.get_positions())
-
-    # Note: ASE's default XYZ writer doesn't include atoms.info in comment line
-    # The energy information is stored in the atoms.info dictionary, not the comment
+    assert float(get_tag(read_atoms, "raw_score")) == pytest.approx(-15.5)
 
 
 def test_xyz_file_provenance_tracking(tmp_path, pt2_with_calc):
-    """Test that XYZ files include provenance information."""
+    """Test that SCGO XYZ export round-trips provenance tags."""
     atoms = pt2_with_calc.copy()
-    atoms.info["key_value_pairs"] = {
-        "raw_score": -10.0,
-        "run_id": "run_20250124_143022_123456",
-        "optimizer": "bh",
-    }
+    set_tags(
+        atoms,
+        raw_score=-10.0,
+        run_id="run_20250124_143022_123456",
+        optimizer="bh",
+    )
 
     xyz_path = tmp_path / "test_provenance.xyz"
-    write(str(xyz_path), atoms, format="xyz")
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
-    # Read back and verify structure
     read_atoms = read(str(xyz_path))
     assert len(read_atoms) == 2
     assert read_atoms.get_chemical_symbols() == ["Pt", "Pt"]
     assert np.allclose(read_atoms.get_positions(), atoms.get_positions())
-
-    # Note: ASE's default XYZ writer doesn't include atoms.info in comment line
-    # The provenance information is stored in the atoms.info dictionary, not the comment
+    assert get_tag(read_atoms, "run_id") == "run_20250124_143022_123456"
+    assert get_tag(read_atoms, "optimizer") == "bh"
 
 
 def test_directory_structure_creation(tmp_path, rng):
@@ -156,7 +141,6 @@ def test_file_naming_convention(tmp_path, rng):
 
     assert "minimum_" in filename
     assert "run_" in filename
-    assert "minimum_" in filename
     assert filename.endswith(".xyz")
     assert "Pt2" in filename  # Should contain formula
 
@@ -249,7 +233,7 @@ def test_xyz_file_atom_count_validation(tmp_path, rng, n_atoms):
     atoms.calc = EMT()
 
     xyz_path = tmp_path / f"test_{n_atoms}.xyz"
-    write(str(xyz_path), atoms, format="xyz")
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
     # Read back and verify atom count
     read_atoms = read(str(xyz_path))
@@ -262,7 +246,7 @@ def test_xyz_file_coordinate_validation(tmp_path, pt3_with_calc):
     atoms = pt3_with_calc.copy()
 
     xyz_path = tmp_path / "test_coords.xyz"
-    write(str(xyz_path), atoms, format="xyz")
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
     # Read back and verify coordinates
     read_atoms = read(str(xyz_path))
@@ -302,7 +286,7 @@ def test_multiple_xyz_files_generation(tmp_path):
     run_id = "run_20250124_143022"
     for i, atoms in enumerate(structures):
         xyz_path = xyz_dir / f"Pt2_minimum_{i + 1:02d}_{run_id}.xyz"
-        write(str(xyz_path), atoms, format="xyz")
+        atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
     # Verify all files were created
     xyz_files = list(xyz_dir.glob("*.xyz"))
@@ -324,7 +308,7 @@ def test_xyz_file_with_bimetallic_clusters(tmp_path, au2pt2_atoms):
     set_tags(atoms, raw_score=-20.0)
 
     xyz_path = tmp_path / "test_bimetallic.xyz"
-    write(str(xyz_path), atoms, format="xyz")
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
     # Read back and verify
     read_atoms = read(str(xyz_path))
@@ -409,7 +393,7 @@ def test_xyz_file_encoding(tmp_path):
     set_tags(atoms, raw_score=-10.0)
 
     xyz_path = tmp_path / "test_encoding.xyz"
-    write(str(xyz_path), atoms, format="xyz")
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
 
     # Verify file can be read with UTF-8 encoding
     with open(xyz_path, encoding="utf-8") as f:

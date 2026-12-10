@@ -231,3 +231,69 @@ def test_prepare_atoms_for_local_relax_attaches_fixatoms() -> None:
     )
     assert out is not cand
     assert _fix_indices(out) == [0, 1, 2, 3]
+
+
+def test_attach_slab_constraints_from_surface_config_handles_buckled_top_layer() -> (
+    None
+):
+    """Buckled top-layer atoms must not cause the rest of the top layer to freeze."""
+    pos = _three_layer_slab_positions()
+    slab = Atoms("Pt6", positions=pos, cell=[10, 10, 15], pbc=[True, True, False])
+    cfg = SurfaceSystemConfig(
+        slab=slab,
+        fix_all_slab_atoms=False,
+        n_relax_top_slab_layers=1,
+    )
+    ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=slab.pbc)
+    buckled = slab + ads
+    # Pull one top-layer atom (index 5) up by 1.0 Å (> layer threshold 0.4 Å),
+    # simulating relaxation / NEB surface buckling.
+    bpos = buckled.get_positions()
+    bpos[5, 2] += 1.0
+    buckled.set_positions(bpos)
+
+    attach_slab_constraints_from_surface_config(buckled, cfg)
+    assert _fix_indices(buckled) == [0, 1, 2, 3]
+
+
+def test_attach_slab_constraints_rejects_invalid_counts_and_handles_single_atom() -> (
+    None
+):
+    single = Atoms(
+        "Pt", positions=[[0.0, 0.0, 5.0]], cell=[10, 10, 15], pbc=[True, True, False]
+    )
+    with pytest.raises(SCGOValidationError, match="n_slab must be >= 0"):
+        attach_slab_constraints(
+            single,
+            -1,
+            fix_all_slab_atoms=False,
+            n_fix_bottom_slab_layers=None,
+            surface_normal_axis=2,
+        )
+    with pytest.raises(SCGOValidationError, match="n_relax_top_slab_layers"):
+        attach_slab_constraints(
+            single,
+            1,
+            fix_all_slab_atoms=False,
+            n_fix_bottom_slab_layers=None,
+            n_relax_top_slab_layers=0,
+            surface_normal_axis=2,
+        )
+    with pytest.raises(SCGOValidationError, match="n_fix_bottom_slab_layers"):
+        attach_slab_constraints(
+            single,
+            1,
+            fix_all_slab_atoms=False,
+            n_fix_bottom_slab_layers=0,
+            surface_normal_axis=2,
+        )
+    # 1-atom slab with n_relax_top_slab_layers=1 leaves the single atom unconstrained.
+    attach_slab_constraints(
+        single,
+        1,
+        fix_all_slab_atoms=False,
+        n_fix_bottom_slab_layers=None,
+        n_relax_top_slab_layers=1,
+        surface_normal_axis=2,
+    )
+    assert single.constraints == []

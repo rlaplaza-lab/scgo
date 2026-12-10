@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import numpy as np
@@ -11,10 +12,13 @@ from ase.constraints import FixConstraint
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.analyze import (
     _atomic_numbers_from_atoms,
+    _validate_tol,
     resolve_core_bounds,
 )
 from scgo.symmetry.policy import normalize_point_group
 from scgo.system_types.composition import AdsorbateDefinition
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "PointGroupProjection",
@@ -37,13 +41,30 @@ def _project_core_positions_and_forces(
     pg = normalize_point_group(point_group)
     if pg is None:
         return None
+    tol_f = float(tol)
+    if not np.isfinite(tol_f) or tol_f <= 0.0:
+        return None
+    pos = np.asarray(positions, dtype=np.float64)
+    if (
+        pos.ndim != 2
+        or pos.shape[1] != 3
+        or pos.shape[0] != len(zs)
+        or not np.all(np.isfinite(pos))
+    ):
+        return None
+    f_arg: np.ndarray | None = None
+    if forces is not None:
+        f_arr = np.asarray(forces, dtype=np.float64)
+        if f_arr.shape != pos.shape or not np.all(np.isfinite(f_arr)):
+            return None
+        f_arg = np.asfortranarray(f_arr, dtype=np.float64)
     try:
         out = molsymm.symmetrize(
             zs,
-            np.asarray(positions, dtype=np.float64),
+            np.asfortranarray(pos, dtype=np.float64),
             pg,
-            forces=None if forces is None else np.asarray(forces, dtype=np.float64),
-            primary=float(tol),
+            forces=f_arg,
+            primary=tol_f,
         )
     except RuntimeError:
         return None
@@ -76,17 +97,21 @@ class PointGroupProjection(FixConstraint):
         pg = normalize_point_group(point_group)
         if pg is None:
             raise SCGOValidationError("PointGroupProjection requires a point group.")
+        tol_f = _validate_tol(tol)
         start, end = resolve_core_bounds(
             atoms,
             n_slab=n_slab,
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
         )
-        core = atoms[start:end]
         self.point_group = pg
-        self.tol = float(tol)
+        self.tol = tol_f
         self.core_start = int(start)
         self.core_end = int(end)
+        if end <= start:
+            self._zs = []
+            return
+        core = atoms[start:end]
         self._zs = _atomic_numbers_from_atoms(core)
         projected = _project_core_positions_and_forces(
             self._zs,
@@ -101,7 +126,7 @@ class PointGroupProjection(FixConstraint):
             )
         pos = atoms.get_positions()
         pos[start:end] = projected[0]
-        atoms.set_positions(pos)
+        atoms.set_positions(pos, apply_constraint=False)
 
     def get_removed_dof(self, atoms: Atoms) -> int:  # noqa: ARG002
         # Group-dependent; report 0 so ASE does not mis-scale step sizes.
@@ -134,6 +159,12 @@ class PointGroupProjection(FixConstraint):
             forces=core_f,
         )
         if projected is None or projected[1] is None:
+            logger.warning(
+                "PointGroupProjection(%s) lost group during force projection; "
+                "zeroing core forces.",
+                self.point_group,
+            )
+            forces[start:end] = 0.0
             return
         forces[start:end] = projected[1]
 
@@ -143,15 +174,10 @@ class PointGroupProjection(FixConstraint):
         )
 
     def todict(self) -> dict[str, Any]:
-        return {
-            "name": "PointGroupProjection",
-            "kwargs": {
-                "point_group": self.point_group,
-                "tol": self.tol,
-                "core_start": self.core_start,
-                "core_end": self.core_end,
-            },
-        }
+        raise NotImplementedError(
+            "PointGroupProjection does not support todict(); call "
+            "strip_point_group_constraints() before serializing."
+        )
 
 
 def attach_point_group_constraint(
@@ -170,16 +196,23 @@ def attach_point_group_constraint(
     pg = normalize_point_group(point_group)
     if pg is None:
         return False
-    constraint = PointGroupProjection(
-        atoms,
-        pg,
-        tol=tol,
-        n_slab=n_slab,
-        n_core=n_core,
-        adsorbate_definition=adsorbate_definition,
-    )
     existing = list(atoms.constraints)
     kept = [c for c in existing if not isinstance(c, PointGroupProjection)]
+    if len(kept) != len(existing):
+        atoms.set_constraint(kept)
+    try:
+        constraint = PointGroupProjection(
+            atoms,
+            pg,
+            tol=tol,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+        )
+    except Exception:
+        if len(kept) != len(existing):
+            atoms.set_constraint(existing)
+        raise
     atoms.set_constraint([*kept, constraint])
     return True
 

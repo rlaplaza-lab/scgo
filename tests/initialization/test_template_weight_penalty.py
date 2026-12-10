@@ -1,11 +1,9 @@
-"""Regression tests for the multi-element template weight penalty (bug 1.3.1).
+"""Regression tests for the multi-element template weight penalty.
 
-``MULTI_ELEMENT_TEMPLATE_PENALTY`` (0.9) is larger than the base weight of the
-low-ranked template types (``cube``/``tetrahedron`` at 0.8). Without clamping,
-``_calculate_template_weight`` could return a negative weight; when the pool also
-contained a high-weight type the total stayed positive and the negative entry
-reached ``rng.choice(p=...)``, which raises
-``ValueError: probabilities are not non-negative``.
+``MULTI_ELEMENT_TEMPLATE_PENALTY`` (0.9) is applied multiplicatively to template
+weights for multi-element clusters so low-base template types (``cube``,
+``tetrahedron``, and Wyckoff ``symmetry:*`` templates at 0.6) stay strictly
+positive rather than clamping to zero or going negative.
 """
 
 import numpy as np
@@ -17,6 +15,7 @@ from scgo.initialization.initialization_config import (
     MIN_DISTANCE_FACTOR_DEFAULT,
     MULTI_ELEMENT_TEMPLATE_PENALTY,
     PLACEMENT_RADIUS_SCALING_DEFAULT,
+    SYMMETRY_TEMPLATE_BASE_WEIGHT,
     TEMPLATE_BASE_WEIGHTS,
 )
 from scgo.initialization.initializers import (
@@ -31,12 +30,12 @@ MULTI_ELEMENT_COMPOSITION_8 = ["Pt"] * 4 + ["Au"] * 4
 class TestTemplateWeightNonNegative:
     """The per-template weight must never go below zero."""
 
-    @pytest.mark.parametrize("template_type", sorted(TEMPLATE_BASE_WEIGHTS))
+    @pytest.mark.parametrize(
+        "template_type", [*sorted(TEMPLATE_BASE_WEIGHTS), "symmetry:Cs", "symmetry:Oh"]
+    )
     @pytest.mark.parametrize("total_candidates", [1, 2, 3, 5, 10])
-    def test_weight_non_negative_for_multi_element(
-        self, template_type, total_candidates
-    ):
-        """Multi-element runs never produce a negative template weight."""
+    def test_weight_positive_for_multi_element(self, template_type, total_candidates):
+        """Multi-element runs keep every template type (including symmetry:*) positive."""
         counts = {template_type: total_candidates}
         weight = _calculate_template_weight(
             template_type,
@@ -44,23 +43,36 @@ class TestTemplateWeightNonNegative:
             template_type_counts=counts,
             total_candidates=total_candidates,
         )
-        assert weight >= 0.0
+        assert weight > 0.0
 
-    def test_low_base_weight_type_is_clamped_not_negative(self):
-        """A base weight below the penalty is clamped to zero, not negative."""
-        low_base_type = min(TEMPLATE_BASE_WEIGHTS, key=TEMPLATE_BASE_WEIGHTS.get)
-        assert TEMPLATE_BASE_WEIGHTS[low_base_type] < MULTI_ELEMENT_TEMPLATE_PENALTY
+    def test_low_base_weight_types_stay_positive_and_discounted(self):
+        """Low-base templates (cube, tetrahedron, symmetry:*) stay >0 and discounted."""
+        counts = {"cube": 1, "symmetry:Cs": 1, "icosahedron": 1}
+        for template_type in ("cube", "symmetry:Cs", "icosahedron"):
+            single_w = _calculate_template_weight(
+                template_type,
+                n_unique_elements=1,
+                template_type_counts=counts,
+                total_candidates=3,
+            )
+            multi_w = _calculate_template_weight(
+                template_type,
+                n_unique_elements=2,
+                template_type_counts=counts,
+                total_candidates=3,
+            )
+            assert multi_w > 0.0
+            assert multi_w == pytest.approx(single_w * MULTI_ELEMENT_TEMPLATE_PENALTY)
 
-        # Two candidates of two distinct types: the diversity boost is small
-        # (0.075), so the raw value would be 0.8 + 0.075 - 0.9 = -0.025.
-        counts = {low_base_type: 1, "icosahedron": 1}
-        weight = _calculate_template_weight(
-            low_base_type,
+        sym_w = _calculate_template_weight(
+            "symmetry:Cs",
             n_unique_elements=2,
-            template_type_counts=counts,
-            total_candidates=2,
+            template_type_counts={"symmetry:Cs": 1},
+            total_candidates=1,
         )
-        assert weight == 0.0
+        assert sym_w == pytest.approx(
+            SYMMETRY_TEMPLATE_BASE_WEIGHT * MULTI_ELEMENT_TEMPLATE_PENALTY
+        )
 
     def test_weights_form_valid_probability_vector(self):
         """Weights from a mixed pool normalize to a valid probability vector."""

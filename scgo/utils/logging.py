@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import io
 import logging
 import os
 import re
 import sys
 from collections.abc import Iterator
-from typing import TextIO
+from typing import Any, TextIO
 
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.runtime_warnings import apply_scgo_runtime_warning_filters
@@ -40,7 +41,7 @@ _TORCHINDUCTOR_LOCK_PATH_RE = re.compile(r" on (\S+\.lock)\s*$")
 
 
 class _InductorFileLockHandler(logging.Handler):
-    """Count TorchInductor filelock DEBUG records; do not propagate to console."""
+    """Count TorchInductor filelock DEBUG records."""
 
     def __init__(self) -> None:
         super().__init__(level=logging.DEBUG)
@@ -52,27 +53,43 @@ class _InductorFileLockHandler(logging.Handler):
         if "torchinductor" not in message.lower():
             return
         match = _TORCHINDUCTOR_LOCK_PATH_RE.search(message)
-        lock = self.lock
-        assert lock is not None
-        with lock:
+        self.acquire()
+        try:
             self._events += 1
             if match is not None:
                 self._paths.add(match.group(1))
+        finally:
+            self.release()
 
     def drain(self) -> tuple[int, int]:
         """Return (event_count, unique_lock_files) and reset."""
-        lock = self.lock
-        assert lock is not None
-        with lock:
+        self.acquire()
+        try:
             count, n_paths = self._events, len(self._paths)
             self._events = 0
             self._paths.clear()
+        finally:
+            self.release()
         return count, n_paths
 
 
+class _FileLockDebugFilter(logging.Filter):
+    """Suppress filelock DEBUG spam while letting WARNING/ERROR propagate."""
+
+    def __init__(self, handler: _InductorFileLockHandler) -> None:
+        super().__init__()
+        self._handler = handler
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno <= logging.DEBUG:
+            self._handler.emit(record)
+            return False
+        return True
+
+
 _filelock_handler: _InductorFileLockHandler | None = None
+_filelock_filter: _FileLockDebugFilter | None = None
 _OWNED_HANDLER_ATTR = "_scgo_owned_handler"
-_configure_state: tuple[int, str, bool] | None = None
 
 
 def get_logger(name: str) -> logging.Logger:
@@ -107,8 +124,12 @@ def resolve_log_format(format_string: str | None = None) -> str:
 
 
 def validate_verbosity(verbosity: object) -> int:
-    """Require ``verbosity`` to be an int in ``{0, 1, 2, 3}``."""
-    if not isinstance(verbosity, int) or verbosity not in VERBOSITY_LEVELS:
+    """Require ``verbosity`` to be an int in ``{0, 1, 2, 3}`` (rejecting bool)."""
+    if (
+        isinstance(verbosity, bool)
+        or not isinstance(verbosity, int)
+        or verbosity not in VERBOSITY_LEVELS
+    ):
         raise SCGOValidationError(
             f"Invalid verbosity level: {verbosity!r}. Must be 0, 1, 2, or 3."
         )
@@ -137,13 +158,11 @@ def configure_logging(
         hpc_mode: If True, suppresses more third-party logs (default when None,
             unless ``SCGO_LOCAL_DEV=1``). If False, only WARNING+ for most libs.
     """
-    global _configure_state
     if hpc_mode is None:
         hpc_mode = os.environ.get("SCGO_LOCAL_DEV") != "1"
     apply_scgo_runtime_warning_filters()
     verbosity = validate_verbosity(verbosity)
     resolved_format = resolve_log_format(format_string)
-    state = (verbosity, resolved_format, bool(hpc_mode))
 
     level = VERBOSITY_LEVELS[verbosity]
     root_logger = logging.getLogger()
@@ -163,28 +182,27 @@ def configure_logging(
     console_handler.setFormatter(formatter)
     root_logger.addHandler(console_handler)
 
-    skip_third_party = _configure_state == state
-    _configure_state = state
-
     _install_filelock_sink()
-    if not skip_third_party:
-        _suppress_third_party_loggers(level, hpc_mode=hpc_mode)
+    _suppress_third_party_loggers(level, hpc_mode=hpc_mode)
 
 
 def _install_filelock_sink() -> None:
-    """Capture TorchInductor filelock DEBUG without propagating to root.
+    """Capture filelock DEBUG spam while letting WARNING/ERROR propagate.
 
     ``filelock`` is a sibling of ``torch``, so torch suppression does not cover
-    it. Keep level DEBUG so the counting handler sees events.
+    it. A filter drops ``DEBUG`` records after counting TorchInductor compile
+    lock events, while leaving ``WARNING``/``ERROR`` records to propagate.
     """
-    global _filelock_handler
+    global _filelock_handler, _filelock_filter
     filelock_logger = logging.getLogger("filelock")
     filelock_logger.setLevel(logging.DEBUG)
-    filelock_logger.propagate = False
+    filelock_logger.propagate = True
     if _filelock_handler is None:
         _filelock_handler = _InductorFileLockHandler()
-    if _filelock_handler not in filelock_logger.handlers:
-        filelock_logger.addHandler(_filelock_handler)
+    if _filelock_filter is None:
+        _filelock_filter = _FileLockDebugFilter(_filelock_handler)
+    if _filelock_filter not in filelock_logger.filters:
+        filelock_logger.addFilter(_filelock_filter)
 
 
 def drain_inductor_filelock_summary(logger: logging.Logger) -> None:
@@ -231,7 +249,6 @@ def _suppress_third_party_loggers(level: int, hpc_mode: bool = False) -> None:
         logger = logging.getLogger(logger_name)
         suppression_level = logging.ERROR if hpc_mode else max(level, logging.WARNING)
         logger.setLevel(suppression_level)
-        logger.propagate = False
 
 
 def should_show_progress(verbosity: int) -> bool:
@@ -322,19 +339,30 @@ def log_warning_v(
     )
 
 
-class _MatchingStdoutFilter:
-    """Line-buffered stdout wrapper that drops lines matching a pattern."""
+class _MatchingStdoutFilter(io.StringIO):
+    """Line-buffered stdout wrapper that drops lines containing a literal substring."""
 
     def __init__(
         self,
         underlying: TextIO,
-        pattern: re.Pattern[str],
+        pattern: str,
         captured: list[str] | None,
     ) -> None:
+        super().__init__()
         self._underlying = underlying
         self._pattern = pattern
         self._captured = captured
         self._buf = ""
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return getattr(self._underlying, "encoding", "utf-8")
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return self._underlying.isatty()
 
     def write(self, data: str) -> int:
         if not isinstance(data, str):
@@ -344,7 +372,7 @@ class _MatchingStdoutFilter:
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
             full = line + "\n"
-            if self._pattern.search(line):
+            if self._pattern in line:
                 if self._captured is not None:
                     self._captured.append(full)
             else:
@@ -353,7 +381,7 @@ class _MatchingStdoutFilter:
 
     def flush(self) -> None:
         if self._buf:
-            if self._pattern.search(self._buf):
+            if self._pattern in self._buf:
                 if self._captured is not None:
                     self._captured.append(self._buf)
             else:
@@ -361,7 +389,7 @@ class _MatchingStdoutFilter:
             self._buf = ""
         self._underlying.flush()
 
-    def __getattr__(self, name: str):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._underlying, name)
 
 
@@ -381,8 +409,7 @@ def suppress_matching_stdout(
         pattern: Literal substring matched against each line.
         captured: If provided, append each suppressed line (including newline).
     """
-    compiled = re.compile(re.escape(pattern))
-    filter_stream = _MatchingStdoutFilter(sys.stdout, compiled, captured)
+    filter_stream = _MatchingStdoutFilter(sys.stdout, pattern, captured)
     with contextlib.redirect_stdout(filter_stream):
         try:
             yield

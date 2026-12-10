@@ -8,6 +8,7 @@ from collections.abc import Iterable
 
 import numpy as np
 from ase import Atoms
+from ase.geometry import wrap_positions
 from scipy.spatial import cKDTree
 
 from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
@@ -122,7 +123,7 @@ def validate_stored_slab_adsorbate_metadata(atoms: Atoms) -> None:
         return
     expected = _symbols_tag_list(js)
     got = atoms.get_chemical_symbols()[:n_meta]
-    if list(expected) != got:
+    if expected != got:
         raise SCGOValidationError(
             "Loaded structure disagrees with stored slab_chemical_symbols_json prefix; "
             "atom ordering may have been scrambled when reading/writing the file."
@@ -144,37 +145,57 @@ def validate_stored_mobile_partition_metadata(atoms: Atoms) -> None:
         return
     n_core = int(get_tag(atoms, "n_core_atoms", 0) or 0)
     n_ads = int(get_tag(atoms, "n_adsorbate_fragment_atoms", 0) or 0)
+    if n_core < 0 or n_ads < 0:
+        raise SCGOValidationError(
+            "Mobile partition metadata counts must be non-negative: "
+            f"n_core_atoms={n_core}, n_adsorbate_fragment_atoms={n_ads}"
+        )
+    is_surface = st in {"surface_cluster_adsorbate", "surface_adsorbate"}
+    n_slab_raw = get_tag(atoms, "n_slab_atoms", None)
+    if n_slab_raw is not None and int(n_slab_raw) < 0:
+        raise SCGOValidationError(
+            f"n_slab_atoms must be non-negative in metadata (got {int(n_slab_raw)})"
+        )
+    if is_surface:
+        n_slab = int(n_slab_raw or 0)
+        if n_slab <= 0:
+            raise SCGOValidationError(
+                f"{st} structures require n_slab_atoms > 0 in metadata (got {n_slab})"
+            )
+        if len(atoms) < n_slab:
+            raise SCGOValidationError(
+                "Slab metadata expects at least "
+                f"{n_slab} atoms (n_slab_atoms), got len(atoms)={len(atoms)}"
+            )
+    else:
+        n_slab = 0
     if n_core == 0 and n_ads == 0:
         return
-    n_slab = (
-        int(get_tag(atoms, "n_slab_atoms", 0) or 0)
-        if st in {"surface_cluster_adsorbate", "surface_adsorbate"}
-        else 0
-    )
     mobile = atoms.get_chemical_symbols()[n_slab:]
-    if len(mobile) < n_core + n_ads:
+    if len(mobile) != n_core + n_ads:
         raise SCGOValidationError(
-            "Mobile region shorter than n_core_atoms + n_adsorbate_fragment_atoms: "
+            "Mobile region length does not match n_core_atoms + "
+            "n_adsorbate_fragment_atoms: "
             f"len(mobile)={len(mobile)}, n_core={n_core}, n_ads={n_ads}"
         )
     core_js = get_tag(atoms, "core_chemical_symbols_json", None)
+    if core_js is not None:
+        core_exp = _symbols_tag_list(core_js)
+        if mobile[:n_core] != core_exp:
+            raise SCGOValidationError(
+                "Loaded structure disagrees with stored core_chemical_symbols_json for the "
+                f"mobile region (after slab). Expected core prefix (len {n_core}): "
+                f"{core_exp[:12]}{'...' if len(core_exp) > 12 else ''}; "
+                f"got: {mobile[: min(12, n_core)]!r}."
+            )
     ads_js = get_tag(atoms, "adsorbate_fragment_chemical_symbols_json", None)
-    if core_js is None or ads_js is None:
-        return
-    core_exp = _symbols_tag_list(core_js)
-    ads_exp = _symbols_tag_list(ads_js)
-    if mobile[:n_core] != list(core_exp):
-        raise SCGOValidationError(
-            "Loaded structure disagrees with stored core_chemical_symbols_json for the "
-            f"mobile region (after slab). Expected core prefix (len {n_core}): "
-            f"{core_exp[:12]}{'...' if len(core_exp) > 12 else ''}; "
-            f"got: {mobile[: min(12, n_core)]!r}."
-        )
-    if mobile[n_core : n_core + n_ads] != list(ads_exp):
-        raise SCGOValidationError(
-            "Loaded structure disagrees with stored "
-            "adsorbate_fragment_chemical_symbols_json for the mobile region."
-        )
+    if ads_js is not None:
+        ads_exp = _symbols_tag_list(ads_js)
+        if mobile[n_core : n_core + n_ads] != ads_exp:
+            raise SCGOValidationError(
+                "Loaded structure disagrees with stored "
+                "adsorbate_fragment_chemical_symbols_json for the mobile region."
+            )
 
 
 def _slab_surface_layer_indices(
@@ -186,8 +207,12 @@ def _slab_surface_layer_indices(
 ) -> list[int]:
     """Indices of slab atoms within one covalent diameter of the top surface."""
     pos = combined.get_positions()
-    if n_slab <= 0 or len(pos) < n_slab:
-        return list(range(max(n_slab, 0)))
+    if n_slab <= 0 or len(pos) == 0:
+        return []
+    if len(pos) < n_slab:
+        raise SCGOValidationError(
+            f"_slab_surface_layer_indices: n_slab={n_slab} exceeds len(combined)={len(pos)}"
+        )
     if thickness is None:
         thickness = covalent_surface_layer_thickness(
             combined.get_chemical_symbols()[:n_slab]
@@ -248,28 +273,31 @@ def _mobile_indices_touch_slab(
         else None
     )
 
-    # cKDTree over the top slab layer; expand by MIC images when needed.
-    cell = np.asarray(combined.cell)
-    pbc = np.asarray(combined.pbc)
-    if use_mic and bool(pbc.any()):
-        shifts = itertools.product(
-            *(range(-1, 2) if pbc[k] else range(1) for k in range(3))
+    # cKDTree over the top slab layer; wrap and expand by MIC images when needed.
+    cell = np.asarray(combined.cell, dtype=float)
+    pbc = np.asarray(combined.pbc, dtype=bool)
+    effective_pbc = pbc & (np.linalg.norm(cell, axis=1) > 1e-12)
+    if use_mic and bool(effective_pbc.any()):
+        slab_query_pos = wrap_positions(slab_pos, cell, pbc=effective_pbc)
+        mob_query_pos = wrap_positions(mob_pos, cell, pbc=effective_pbc)
+        shifts = np.asarray(
+            list(
+                itertools.product(
+                    *(range(-1, 2) if effective_pbc[k] else (0,) for k in range(3))
+                )
+            ),
+            dtype=float,
         )
-        exp_pos: list[np.ndarray] = []
-        exp_j: list[int] = []
-        for shift in shifts:
-            disp = cell @ np.asarray(shift, dtype=float)
-            for jj, p in enumerate(slab_pos):
-                exp_pos.append(p + disp)
-                exp_j.append(int(jj))
-        slab_tree_pos = np.asarray(exp_pos, dtype=float)
-        slab_tree_j = np.asarray(exp_j, dtype=int)
+        disps = shifts @ cell
+        slab_tree_pos = (slab_query_pos[None, :, :] + disps[:, None, :]).reshape(-1, 3)
+        slab_tree_j = np.tile(np.arange(len(slab_query_pos), dtype=int), len(shifts))
     else:
         slab_tree_pos = slab_pos
-        slab_tree_j = np.arange(len(slab_pos))
+        mob_query_pos = mob_pos
+        slab_tree_j = np.arange(len(slab_pos), dtype=int)
 
     tree = cKDTree(slab_tree_pos)
-    nearest, _nn = tree.query(mob_pos)
+    nearest, _nn = tree.query(mob_query_pos)
     nearest = np.atleast_1d(np.asarray(nearest, dtype=float))
     min_dist = float(np.min(nearest)) if len(nearest) else float("inf")
     pair_thresholds = bond_threshold_cross_matrix(
@@ -280,13 +308,15 @@ def _mobile_indices_touch_slab(
         if pair_thresholds.size
         else np.zeros(len(mobile_indices))
     )
-    neighbors = tree.query_ball_point(mob_pos, r=query_radii)
+    neighbors = tree.query_ball_point(mob_query_pos, r=query_radii)
     touched = False
     for i_local, neighs in enumerate(neighbors):
         if not neighs:
             continue
         neigh_arr = np.asarray(neighs, dtype=int)
-        dists = np.linalg.norm(slab_tree_pos[neigh_arr] - mob_pos[i_local], axis=1)
+        dists = np.linalg.norm(
+            slab_tree_pos[neigh_arr] - mob_query_pos[i_local], axis=1
+        )
         orig_j = slab_tree_j[neigh_arr]
         if np.any(dists <= pair_thresholds[i_local, orig_j]):
             touched = True
@@ -472,7 +502,7 @@ def validate_supported_cluster_deposit(
     allow_adsorbate_surface_detachment = flags.allow_adsorbate_surface_detachment
     enforce_adsorbate_subgraph_integrity = flags.enforce_adsorbate_subgraph_integrity
     n = len(combined)
-    if n_slab < 0 or n_slab > n:
+    if n_slab <= 0 or n_slab > n:
         return False, f"Invalid n_slab={n_slab} for len(combined)={n}"
     if n_slab == n:
         return False, "No mobile atoms in combined structure"

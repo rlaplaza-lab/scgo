@@ -21,6 +21,7 @@ from scgo.utils.fitness_strategies import (
     validate_fitness_strategy,
 )
 from scgo.utils.logging import get_logger
+from scgo.utils.rng_helpers import ensure_rng_or_create
 
 logger = get_logger(__name__)
 
@@ -56,9 +57,6 @@ def _population_candidate_sort_key(a):
         a.info.get("relax_id", 0),
         a.info.get("confid", 0),
     )
-
-
-from scgo.utils.rng_helpers import ensure_rng_or_create
 
 
 class Population:
@@ -120,8 +118,8 @@ class Population:
         self.rng = ensure_rng_or_create(rng)
         self.run_id = run_id
         self.pop: list[Any] = []
-        self.pairs = None
-        self.all_cand = None
+        self.pairs: set[Any] = set()
+        self.all_cand: list[Any] = []
         self.__initialize_pop__()
 
     def _filter_candidates_by_run_id(self, candidates):
@@ -216,8 +214,9 @@ class Population:
 
         When ``new_cand`` is provided the database is not read; the caller
         supplies already-in-memory Atoms (e.g. from a just-completed relax
-        batch).  Passing an empty list is valid and skips the round-trip
-        entirely.  ``None`` falls back to the database path.
+        batch).  Passing an empty list is valid and skips reading candidates
+        from the database (participation counts and logfile are still
+        refreshed).  ``None`` falls back to the database path.
         """
         if new_cand is None:
             ue = self.use_extinct
@@ -250,14 +249,11 @@ class Population:
             self.pop.append(a)
             return
 
-        # check if the structure is too low in raw score
         raw_score_a = _raw_score(a)
-        raw_score_worst = _raw_score(self.pop[-1])
-        if raw_score_a < raw_score_worst and len(self.pop) == self.population_size:
-            return
 
-        # check if the new candidate should
-        # replace a similar structure in the population
+        # Check duplicates against current population members first so
+        # looks_like rediscovery counts match __initialize_pop__ even when a
+        # worse duplicate arrives after the population is full.
         for i, b in enumerate(self.pop):
             if self.comparator.looks_like(a, b):
                 # Replace a duplicate only when the newcomer is strictly better;
@@ -276,8 +272,12 @@ class Population:
                     b.info["looks_like"] = int(b.info.get("looks_like", 0)) + 1
                 return
 
-        # the new candidate needs to be added, so ensure we have room
+        # The newcomer is unique; check whether it beats the worst incumbent.
         if len(self.pop) == self.population_size:
+            if _population_candidate_sort_key(a) >= _population_candidate_sort_key(
+                self.pop[-1]
+            ):
+                return
             # Remove the worst candidate (best-first).
             del self.pop[-1]
 
@@ -330,24 +330,32 @@ class Population:
             return None
 
         fit = self.__get_fitness__(range(len(self.pop)), with_history)
-        fmax = max(fit)
-        if fmax < 1e-12:
-            # All fitness values are near-zero; fall back to uniform random selection
-            idx = self.rng.choice(len(self.pop), size=2, replace=False)
-            return (self.pop[idx[0]].copy(), self.pop[idx[1]].copy())
+        p = np.clip(np.asarray(fit, dtype=float), 0.0, None)
+        total = float(p.sum())
+        if (
+            not np.isfinite(total)
+            or total < 1e-12
+            or int(np.count_nonzero(p > 0.0)) < 2
+        ):
+            # Fewer than two positive-weight candidates; fall back to uniform sampling.
+            probs = None
+        else:
+            probs = p / total
 
         # Fitness-proportional selection without replacement: the two indices
         # are distinct by construction, so a confid collision is impossible.
-        p = np.clip(np.asarray(fit, dtype=float), 0.0, None)
-        p = p / p.sum()
         # Bounded retry: only the pairing history can reject a drawn pair.
         for _attempt in range(100):
-            idx = self.rng.choice(len(self.pop), size=2, replace=False, p=p)
+            idx = self.rng.choice(len(self.pop), size=2, replace=False, p=probs)
             c1 = self.pop[int(idx[0])]
             c2 = self.pop[int(idx[1])]
             c1id = c1.info.get("confid")
             c2id = c2.info.get("confid")
-            used_before = (min([c1id, c2id]), max([c1id, c2id])) in self.pairs
+            used_before = (
+                c1id is not None
+                and c2id is not None
+                and (min(c1id, c2id), max(c1id, c2id)) in self.pairs
+            )
             if not used_before:
                 break
         return (c1.copy(), c2.copy())
@@ -382,7 +390,7 @@ class Population:
             timestamp: generation(if available): id1,id2,id3...
         """
         if self.logfile is not None:
-            ids = [str(a.info["relax_id"]) for a in self.pop]
+            ids = [str(a.info.get("relax_id", 0)) for a in self.pop]
             # Always touch the logfile so it exists even if the population is empty.
             # If we have IDs, write a log entry; otherwise just create the file.
             try:
@@ -448,6 +456,15 @@ class FitnessStrategyPopulation(Population):
         validate_fitness_strategy(fitness_strategy)
         if isinstance(fitness_strategy, str):
             fitness_strategy = FitnessStrategy(fitness_strategy)
+        if (
+            isinstance(diversity_update_interval, bool)
+            or not isinstance(diversity_update_interval, int)
+            or diversity_update_interval < 1
+        ):
+            raise SCGOValidationError(
+                "diversity_update_interval must be an integer >= 1, "
+                f"got {diversity_update_interval!r}"
+            )
         self.fitness_strategy = fitness_strategy
         self.diversity_scorer = diversity_scorer
         self.diversity_update_interval = diversity_update_interval
@@ -500,12 +517,19 @@ class FitnessStrategyPopulation(Population):
 
             fitness_values.append(fitness)
 
-        # Normalize fitness to 0-1 range for selection probability calculation
+        # Normalize fitness to a strictly positive range (0.1..1.0) so even the
+        # lowest-scoring candidate retains non-zero selection weight for pairing.
         if len(fitness_values) > 1:
             min_f = min(fitness_values)
             max_f = max(fitness_values)
             if max_f > min_f:
-                fitness_values = [(f - min_f) / (max_f - min_f) for f in fitness_values]
+                fitness_values = [
+                    0.1 + 0.9 * (f - min_f) / (max_f - min_f) for f in fitness_values
+                ]
+            else:
+                fitness_values = [1.0 for _ in fitness_values]
+        elif len(fitness_values) == 1:
+            fitness_values = [1.0]
 
         # Apply history-based penalties if requested
         if with_history:
@@ -520,7 +544,10 @@ class FitnessStrategyPopulation(Population):
         super().update(new_cand=new_cand)
 
         # Periodic reference update for diversity strategy
-        if self.fitness_strategy == FitnessStrategy.DIVERSITY and self.diversity_scorer:
+        if (
+            self.fitness_strategy == FitnessStrategy.DIVERSITY
+            and self.diversity_scorer is not None
+        ):
             self._generation_count += 1
 
             if (

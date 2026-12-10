@@ -5,15 +5,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.build import fcc111, graphene
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import (
     get_covalent_radius,
     pairwise_distances,
 )
+from scgo.metadata.atoms import set_tags
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
 from scgo.surface.validation import (
     _mobile_indices_touch_slab,
+    _slab_surface_layer_indices,
+    validate_stored_mobile_partition_metadata,
     validate_supported_cluster_deposit,
 )
 from scgo.system_types import (
@@ -514,3 +518,115 @@ def test_mobile_touch_slab_kdtree_matches_bruteforce():
 
     assert touches is ref_touch
     assert min_dist == pytest.approx(ref_min, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    "slab_builder",
+    [
+        lambda: graphene(size=(3, 3, 1), vacuum=10.0),
+        lambda: fcc111("Pt", size=(3, 3, 2), vacuum=10.0, orthogonal=False),
+    ],
+    ids=["graphene_120deg", "fcc111_60deg"],
+)
+def test_mobile_touch_slab_mic_non_orthogonal_and_unwrapped(slab_builder) -> None:
+    """Non-orthogonal cells and unwrapped coordinates >= 1 cell match exact MIC."""
+    slab = slab_builder()
+    cell = np.asarray(slab.cell, dtype=float)
+    z_top = slab_surface_extreme(slab, 2, upper=True)
+    # Place a mobile atom near a top-layer corner, then unwrap both slab and mobile
+    # by multiple periodic lattice vectors.
+    anchor_xy = slab.get_positions()[-1, :2]
+    unwrapped_mob_pos = (
+        np.array([anchor_xy[0] + 0.25, anchor_xy[1] - 0.15, z_top + 1.8])
+        + 4.0 * cell[0]
+        - 3.0 * cell[1]
+    )
+    shifted_slab = slab.copy()
+    shifted_slab.set_positions(
+        shifted_slab.get_positions() - 2.0 * cell[0] + 5.0 * cell[1]
+    )
+    mobile = Atoms("Pt", positions=[unwrapped_mob_pos], cell=slab.cell, pbc=slab.pbc)
+    combined = combine_slab_adsorbate(shifted_slab, mobile)
+    n_slab = len(shifted_slab)
+    mobile_global = [n_slab]
+    cf = 1.25
+
+    touches, min_dist = _mobile_indices_touch_slab(
+        combined,
+        n_slab,
+        mobile_global,
+        connectivity_factor=cf,
+        use_mic=True,
+        surface_normal_axis=2,
+    )
+
+    top_idx = _slab_surface_layer_indices(combined, n_slab, surface_normal_axis=2)
+    mob_pos = combined.get_positions()[mobile_global]
+    slab_pos = combined.get_positions()[top_idx]
+    dist = pairwise_distances(mob_pos, slab_pos, combined, use_mic=True)
+    symbols = combined.get_chemical_symbols()
+    r_mobile = np.array([get_covalent_radius(symbols[i]) for i in mobile_global])
+    r_slab = np.array([get_covalent_radius(symbols[j]) for j in top_idx])
+    thresholds = (r_mobile[:, None] + r_slab[None, :]) * cf
+    assert touches is bool(np.any(dist <= thresholds))
+    assert min_dist == pytest.approx(float(np.min(dist)), abs=1e-9)
+    assert touches is True
+
+
+def test_validation_edge_cases_n_slab_and_stored_mobile_metadata() -> None:
+    atoms = Atoms("Pt2O", positions=[[0, 0, 0], [2.5, 0, 0], [0, 0, 2.0]])
+    ok, msg = validate_supported_cluster_deposit(atoms, 0, surface_normal_axis=2)
+    assert not ok
+    assert "Invalid n_slab=0" in msg
+
+    assert _slab_surface_layer_indices(atoms, 0, surface_normal_axis=2) == []
+    with pytest.raises(SCGOValidationError, match="exceeds"):
+        _slab_surface_layer_indices(atoms, 10, surface_normal_axis=2)
+
+    # Negative counts rejected
+    neg = atoms.copy()
+    set_tags(
+        neg,
+        system_type="gas_cluster_adsorbate",
+        n_core_atoms=-1,
+        n_adsorbate_fragment_atoms=1,
+    )
+    with pytest.raises(SCGOValidationError, match="non-negative"):
+        validate_stored_mobile_partition_metadata(neg)
+
+    # Surface type with n_slab == 0 rejected
+    no_slab = atoms.copy()
+    set_tags(
+        no_slab,
+        system_type="surface_cluster_adsorbate",
+        n_slab_atoms=0,
+        n_core_atoms=2,
+        n_adsorbate_fragment_atoms=1,
+    )
+    with pytest.raises(SCGOValidationError, match="n_slab_atoms > 0"):
+        validate_stored_mobile_partition_metadata(no_slab)
+
+    # Exact mobile length enforced (extra atoms rejected)
+    extra = atoms.copy()
+    set_tags(
+        extra,
+        system_type="gas_cluster_adsorbate",
+        n_core_atoms=1,
+        n_adsorbate_fragment_atoms=1,
+    )
+    with pytest.raises(SCGOValidationError, match="does not match"):
+        validate_stored_mobile_partition_metadata(extra)
+
+    # core_js and ads_js validated independently (only one present still checked)
+    only_ads = atoms.copy()
+    set_tags(
+        only_ads,
+        system_type="gas_cluster_adsorbate",
+        n_core_atoms=2,
+        n_adsorbate_fragment_atoms=1,
+        adsorbate_fragment_chemical_symbols_json='["H"]',
+    )
+    with pytest.raises(
+        SCGOValidationError, match="adsorbate_fragment_chemical_symbols_json"
+    ):
+        validate_stored_mobile_partition_metadata(only_ads)

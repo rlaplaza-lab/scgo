@@ -29,6 +29,7 @@ from scgo.system_types import (
     SystemType,
     extract_adsorbate_definition_from_params,
     get_system_policy,
+    resolve_search_mobile_composition,
     validate_system_type_settings,
 )
 from scgo.utils.calculator_names import normalize_calculator_name
@@ -192,6 +193,27 @@ def _get_calculators() -> dict[str, Any]:
     return _CALCULATORS
 
 
+def _normalize_mace_dispersion(
+    params_dict: dict[str, Any],
+    *,
+    user_calculator_kwargs: Any,
+) -> None:
+    """Drop inherited MatPES dispersion_xc when the final MACE checkpoint is not MatPES."""
+    if normalize_calculator_name(str(params_dict.get("calculator", ""))) != "MACE":
+        return
+    ck = params_dict.get("calculator_kwargs")
+    if not isinstance(ck, dict):
+        return
+    explicit = isinstance(user_calculator_kwargs, dict) and (
+        "dispersion_xc" in user_calculator_kwargs
+    )
+    drop_mace_dispersion_unless_matpes(
+        ck,
+        str(ck.get("model_name", "")),
+        explicit=explicit,
+    )
+
+
 def _calculator_kwargs_for_change(
     calculator: str,
     user_kwargs: dict[str, Any] | None,
@@ -204,7 +226,7 @@ def _calculator_kwargs_for_change(
         drop_mace_dispersion_unless_matpes(
             merged,
             str(merged.get("model_name", "")),
-            explicit=bool(user_kwargs) and "dispersion_xc" in user_kwargs,
+            explicit=isinstance(user_kwargs, dict) and "dispersion_xc" in user_kwargs,
         )
     return merged
 
@@ -215,20 +237,22 @@ def initialize_params(params: dict[str, Any] | None) -> dict[str, Any]:
     When ``calculator`` changes vs defaults, ``calculator_kwargs`` are replaced
     wholesale (new-calculator defaults, then any user kwargs).
     """
-    default_params = get_default_params()
+    default_params: dict[str, Any] = dict(get_default_params())
     if params is None:
         return default_params
 
     # copy_base=False mutates default_params; capture calculator first.
     default_calc = normalize_calculator_name(str(default_params["calculator"]))
     merged = deep_merge_dicts(default_params, params, copy_base=False)
+    user_ck = params.get("calculator_kwargs")
     if "calculator" in params:
         user_calc = normalize_calculator_name(str(params["calculator"]))
         if user_calc != default_calc:
             merged["calculator_kwargs"] = _calculator_kwargs_for_change(
                 str(params["calculator"]),
-                params.get("calculator_kwargs"),
+                user_ck if isinstance(user_ck, dict) else None,
             )
+    _normalize_mace_dispersion(merged, user_calculator_kwargs=user_ck)
     return merged
 
 
@@ -298,16 +322,34 @@ def initialize_ts_params(
         surface_config=resolved_surface,
     )
     if ts_params is None:
+        _normalize_mace_dispersion(
+            base,
+            user_calculator_kwargs=(
+                go_params.get("calculator_kwargs") if go_params is not None else None
+            ),
+        )
         return base
 
+    user_ck = ts_params.get("calculator_kwargs")
     if calc_changed:
         # Keep kwargs atomic: base already has defaults + explicit TS overlay.
         override = {k: v for k, v in ts_params.items() if k != "calculator_kwargs"}
         merged = deep_merge_dicts(base, override, copy_base=False)
         merged["calculator_kwargs"] = dict(base["calculator_kwargs"])
-        return merged
+    else:
+        merged = deep_merge_dicts(base, ts_params, copy_base=False)
+    _normalize_mace_dispersion(merged, user_calculator_kwargs=user_ck)
+    return merged
 
-    return deep_merge_dicts(base, ts_params, copy_base=False)
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Compare parameter values safely, including NumPy arrays."""
+    if isinstance(left, np.ndarray) or isinstance(right, np.ndarray):
+        try:
+            return bool(np.array_equal(left, right))
+        except (TypeError, ValueError):
+            return False
+    return bool(left == right)
 
 
 def diff_param_overrides(
@@ -324,7 +366,7 @@ def diff_param_overrides(
         merged_val = merged.get(key)
         if isinstance(base_val, dict) and isinstance(merged_val, dict):
             overrides.update(diff_param_overrides(base_val, merged_val, prefix=path))
-        elif base_val != merged_val:
+        elif not _values_equal(base_val, merged_val):
             overrides[path] = merged_val
     return overrides
 
@@ -401,19 +443,24 @@ def validate_algorithm_params(
         chosen_go: Name of chosen algorithm ('simple', 'bh', or 'ga').
 
     Raises:
-        SCGOValidationError: If ``algo_params`` contains keys that are not
-            allowed for ``chosen_go``.
+        SCGOValidationError: If ``chosen_go`` is unknown or ``algo_params``
+            contains keys that are not allowed for ``chosen_go``.
     """
     valid_algo_params = _VALID_ALGO_PARAMS
 
-    if chosen_go in valid_algo_params:
-        unexpected_algo_keys = set(algo_params.keys()) - valid_algo_params[chosen_go]
-        if unexpected_algo_keys:
-            raise SCGOValidationError(
-                f"Unexpected {chosen_go.upper()} algorithm parameters: "
-                f"{sorted(unexpected_algo_keys)}. "
-                f"Allowed keys: {sorted(valid_algo_params[chosen_go])}"
-            )
+    if chosen_go not in valid_algo_params:
+        raise SCGOValidationError(
+            f"Unknown algorithm: {chosen_go!r}. "
+            f"Allowed algorithms: {sorted(valid_algo_params)}"
+        )
+
+    unexpected_algo_keys = set(algo_params.keys()) - valid_algo_params[chosen_go]
+    if unexpected_algo_keys:
+        raise SCGOValidationError(
+            f"Unexpected {chosen_go.upper()} algorithm parameters: "
+            f"{sorted(unexpected_algo_keys)}. "
+            f"Allowed keys: {sorted(valid_algo_params[chosen_go])}"
+        )
 
 
 def _is_auto(value: Any) -> bool:
@@ -447,41 +494,62 @@ def resolve_auto_params(
         Dictionary with resolved values to merge into global_optimizer_kwargs.
     """
     niter_val = algo_params.get("niter")
-    budget_kwargs = {
-        "system_type": system_type,
-        "surface_config": surface_config,
-        "adsorbate_definition": adsorbate_definition,
-    }
+    niter_local_val = algo_params.get("niter_local_relaxation")
+
+    def _mobile_composition() -> list[str]:
+        if (
+            surface_config is None
+            and get_system_policy(system_type).slab_is_search_target
+        ):
+            return list(composition)
+        return resolve_search_mobile_composition(
+            system_type=system_type,
+            composition=composition,
+            surface_config=surface_config,
+            adsorbate_definition=adsorbate_definition,
+        )
+
     if chosen_go == "ga":
         pop_size_val = algo_params.get("population_size")
+        auto_pop: int | None = None
+        auto_gen: int | None = None
         if _is_auto(niter_val) or _is_auto(pop_size_val):
-            population, generations = ga_auto_budget(composition, **budget_kwargs)
-        else:
-            population, generations = pop_size_val, niter_val
+            auto_pop, auto_gen = ga_auto_budget(
+                composition,
+                system_type=system_type,
+                surface_config=surface_config,
+                adsorbate_definition=adsorbate_definition,
+            )
         resolved: dict[str, Any] = {
-            "niter": generations if _is_auto(niter_val) else niter_val
+            "niter": auto_gen if _is_auto(niter_val) else niter_val
         }
         if _is_auto(pop_size_val):
-            resolved["population_size"] = population
+            resolved["population_size"] = auto_pop
         elif pop_size_val is not None:
             resolved["population_size"] = pop_size_val
     elif chosen_go == "bh":
         resolved = {
             "niter": (
-                bh_auto_budget(composition, **budget_kwargs)
+                bh_auto_budget(
+                    composition,
+                    system_type=system_type,
+                    surface_config=surface_config,
+                    adsorbate_definition=adsorbate_definition,
+                )
                 if _is_auto(niter_val)
                 else niter_val
             )
         }
     else:
         resolved = {
-            "niter": auto_niter(composition) if _is_auto(niter_val) else niter_val
+            "niter": (
+                auto_niter(_mobile_composition()) if _is_auto(niter_val) else niter_val
+            )
         }
 
-    # Resolve niter_local_relaxation for all algorithms.
-    niter_local_val = algo_params.get("niter_local_relaxation")
+    # Resolve niter_local_relaxation for all algorithms using mobile atoms.
     resolved["niter_local_relaxation"] = (
-        auto_niter_local_relaxation(composition)
+        auto_niter_local_relaxation(_mobile_composition())
         if _is_auto(niter_local_val)
         else niter_local_val
     )
@@ -523,10 +591,12 @@ def _resolve_fitness_strategy(
         SCGOValidationError: If fitness strategy is invalid.
     """
     top_level_fitness_strategy = params.get("fitness_strategy", "low_energy")
-    return resolve_fitness_strategy(
+    resolved = resolve_fitness_strategy(
         algo_params.get("fitness_strategy"),
         inherit_from=top_level_fitness_strategy,
     )
+    assert resolved is not None
+    return resolved
 
 
 def resolve_diversity_params(
@@ -614,6 +684,21 @@ def prepare_algorithm_kwargs(
         Dictionary ready for direct algorithm execution.
     """
     surface_config = params.get("surface_config")
+    policy = get_system_policy(system_type)
+    if system_type == "gas_cluster" and surface_config is not None:
+        raise SCGOValidationError(
+            "system_type='gas_cluster' does not allow surface_config. "
+            "Use surface_cluster or surface_cluster_adsorbate."
+        )
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=surface_config,
+    )
+    if chosen_go == "simple" and (policy.uses_surface or policy.has_adsorbate):
+        raise SCGOValidationError(
+            f"simple optimizer only supports system_type='gas_cluster', got {system_type!r}."
+        )
+
     slab_config = (
         surface_config if isinstance(surface_config, SurfaceSystemConfig) else None
     )
@@ -625,21 +710,6 @@ def prepare_algorithm_kwargs(
         surface_config=slab_config,
         adsorbate_definition=extract_adsorbate_definition_from_params(params),
     )
-    if system_type == "gas_cluster" and surface_config is not None:
-        raise SCGOValidationError(
-            "system_type='gas_cluster' does not allow surface_config. "
-            "Use surface_cluster or surface_cluster_adsorbate."
-        )
-    validate_system_type_settings(
-        system_type=system_type,
-        surface_config=surface_config,
-    )
-    if chosen_go == "simple":
-        policy = get_system_policy(system_type)
-        if policy.uses_surface or policy.has_adsorbate:
-            raise SCGOValidationError(
-                f"simple optimizer only supports system_type='gas_cluster', got {system_type!r}."
-            )
 
     base_kwargs = {
         k: v for k, v in algo_params.items() if k not in {"niter", "population_size"}
@@ -659,7 +729,6 @@ def prepare_algorithm_kwargs(
         base_kwargs["n_jobs_offspring"] = inherit_n_jobs(
             algo_params.get("n_jobs_offspring"), top_n_jobs
         )
-    policy = get_system_policy(system_type)
     if chosen_go == "ga" and policy.uses_surface:
         nlr = int(base_kwargs["niter_local_relaxation"])
         base_kwargs["niter_local_relaxation"] = max(
@@ -675,6 +744,12 @@ def prepare_algorithm_kwargs(
         diversity_params = resolve_diversity_params(algo_params, params, chosen_go)
         base_kwargs.update(diversity_params)
 
+    _per_algo_override_keys = frozenset(
+        {
+            "enforce_adsorbate_subgraph_integrity",
+            "freeze_adsorbate_internal_geometry",
+        }
+    )
     for key in (
         "adsorbate_definition",
         "adsorbate_fragment_template",
@@ -688,31 +763,27 @@ def prepare_algorithm_kwargs(
         "symmetry_tol",
         "symmetry_rmsd_max",
     ):
+        if key in _per_algo_override_keys and algo_params.get(key) is not None:
+            continue
         v = params.get(key)
         if v is not None:
             base_kwargs[key] = v
 
-    if get_system_policy(system_type).has_adsorbate:
+    if policy.has_adsorbate:
         base_kwargs["cluster_adsorbate_config"] = resolve_cluster_adsorbate_config(
             base_kwargs.get("cluster_adsorbate_config")
         )
 
     if chosen_go == "simple":
-        # simple_go accepts only its declared params.
+        # simple_go only runs for gas_cluster and accepts only its declared params.
         _simple_keys = {
             "fmax",
             "niter_local_relaxation",
             "optimizer",
             "verbosity",
             "system_type",
-            "surface_config",
-            "adsorbate_definition",
-            "n_slab",
             "connectivity_factor",
-            "cluster_adsorbate_config",
             "allow_cluster_fragmentation",
-            "allow_adsorbate_surface_detachment",
-            "enforce_adsorbate_subgraph_integrity",
             "target_point_group",
             "symmetry_tol",
             "symmetry_rmsd_max",
@@ -789,7 +860,7 @@ def log_configuration(
         source_label="get_default_params()",
         user_params=user_params,
         merged=params,
-        base=params_base if params_base is not None else get_default_params(),
+        base=params_base if params_base is not None else dict(get_default_params()),
         verbosity=verbosity,
     )
 

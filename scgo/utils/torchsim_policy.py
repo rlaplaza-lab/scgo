@@ -29,11 +29,12 @@ def _normalized_name_supports_torchsim_batched_neb(normalized_name: str) -> bool
     return normalized_name in ("MACE", "UMA", "UPET")
 
 
-def calculator_name_supports_torchsim_batched_neb(calculator_name: str) -> bool:
-    """True if calculator family can run TorchSim NEB when its stack is installed."""
-    return _normalized_name_supports_torchsim_batched_neb(
-        normalize_calculator_name(calculator_name)
-    )
+def _find_spec_safe(name: str) -> object | None:
+    """Safely probe module availability without crashing on namespace errors."""
+    try:
+        return importlib.util.find_spec(name)
+    except (ImportError, ValueError):
+        return None
 
 
 def _require_torchsim() -> None:
@@ -42,7 +43,7 @@ def _require_torchsim() -> None:
     Raises :class:`~scgo.exceptions.SCGOConfigurationError`, matching the
     missing-backend convention in ``scgo.calculators`` helper modules.
     """
-    if importlib.util.find_spec("torch_sim") is None:
+    if _find_spec_safe("torch_sim") is None:
         raise SCGOConfigurationError(
             "TorchSim was requested but torch_sim is not installed. "
             "Install the appropriate extra (e.g., pip install 'scgo[uma]', "
@@ -50,10 +51,20 @@ def _require_torchsim() -> None:
         )
 
 
+def _require_torchsim_mace() -> None:
+    _require_torchsim()
+    if _find_spec_safe("mace") is None:
+        raise SCGOConfigurationError(
+            "TorchSim MACE support was requested but mace is not installed. "
+            "Install with: pip install 'scgo[mace]'."
+        )
+
+
 def _require_torchsim_fairchem() -> None:
     _require_torchsim()
-    # torch_sim.models.fairchem requires fairchem-core; validate importability.
-    if importlib.util.find_spec("fairchem") is None:
+    # torch_sim.models.fairchem requires fairchem-core; probe fairchem.core
+    # rather than the bare fairchem namespace package.
+    if _find_spec_safe("fairchem.core") is None:
         raise SCGOConfigurationError(
             "TorchSim FairChem/UMA support was requested but fairchem-core is not installed. "
             "Install with: pip install 'scgo[uma]'."
@@ -62,12 +73,12 @@ def _require_torchsim_fairchem() -> None:
 
 def _require_torchsim_upet() -> None:
     _require_torchsim()
-    if importlib.util.find_spec("upet") is None:
+    if _find_spec_safe("upet") is None:
         raise SCGOConfigurationError(
             "TorchSim UPET support was requested but upet is not installed. "
             "Install with: pip install 'scgo[upet]'."
         )
-    if importlib.util.find_spec("metatomic_torchsim") is None:
+    if _find_spec_safe("metatomic_torchsim") is None:
         raise SCGOConfigurationError(
             "TorchSim UPET support was requested but metatomic-torchsim is not installed. "
             "Install with: pip install 'scgo[upet]'."
@@ -127,6 +138,8 @@ def resolve_ts_torchsim_flags(
         _require_torchsim_fairchem()
     elif name == "UPET":
         _require_torchsim_upet()
+    elif name == "MACE":
+        _require_torchsim_mace()
     else:
         _require_torchsim()
 

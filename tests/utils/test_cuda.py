@@ -249,3 +249,31 @@ def test_cleanup_torch_cuda_delegates_to_release_gpu_memory(monkeypatch):
     sentinel = object()
     cleanup_torch_cuda(logger=sentinel)
     assert seen == [sentinel]
+
+
+def test_release_gpu_memory_runs_gc_before_pool_and_torch_release(monkeypatch):
+    import scgo.utils.cuda as cuda_mod
+
+    order: list[str] = []
+    monkeypatch.setattr(cuda_mod.gc, "collect", lambda: order.append("gc") or 0)
+    monkeypatch.setattr(cuda_mod, "_release_warp_mempool", lambda: order.append("warp"))
+    monkeypatch.setattr(
+        cuda_mod, "_release_torch_cache", lambda _logger: order.append("torch")
+    )
+
+    release_gpu_memory()
+    assert order == ["gc", "warp", "torch"]
+
+
+def test_release_gpu_memory_handles_missing_torch_and_warp_attribute_error(
+    monkeypatch,
+):
+    class _BrokenWarp:
+        def get_device(self):
+            raise AttributeError("old warp API")
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setitem(sys.modules, "warp", _BrokenWarp())
+
+    report = release_gpu_memory()
+    assert report == "cuda memory stats unavailable -> cuda memory stats unavailable"

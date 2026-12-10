@@ -123,30 +123,24 @@ class UnifiedCache:
         cache_key = (namespace, key)
 
         while True:
-            # Fast-path: try to read existing value
             with self._lock:
                 if cache_key in self._cache:
                     self._cache.move_to_end(cache_key)
                     return self._cache[cache_key]
 
                 inflight_ev = self._inflight.get(cache_key)
+                if inflight_ev is None:
+                    ev = threading.Event()
+                    self._inflight[cache_key] = ev
+                else:
+                    ev = None
 
             if inflight_ev is not None:
                 inflight_ev.wait()
                 # Loop to re-check cache after waiter is signaled
                 continue
 
-            # Try to become the computing thread
-            with self._lock:
-                if cache_key in self._cache:
-                    self._cache.move_to_end(cache_key)
-                    return self._cache[cache_key]
-                if cache_key in self._inflight:
-                    # Someone else raced in; loop and wait
-                    continue
-                ev = threading.Event()
-                self._inflight[cache_key] = ev
-
+            assert ev is not None
             # We are responsible for computing
             try:
                 value = compute_func()
@@ -156,12 +150,10 @@ class UnifiedCache:
                     if len(self._cache) > self._max_size:
                         self._cache.popitem(last=False)
             finally:
-                # Signal waiters and clean up
-                ev.set()
                 with self._lock:
-                    # Remove the inflight marker if still present
-                    if cache_key in self._inflight:
+                    if self._inflight.get(cache_key) is ev:
                         del self._inflight[cache_key]
+                ev.set()
 
             return value
 
@@ -173,6 +165,19 @@ class UnifiedCache:
         """
         with self._lock:
             keys_to_remove = [key for key in self._cache if key[0] == namespace]
+            for key in keys_to_remove:
+                del self._cache[key]
+
+    def clear_prefix(self, namespace: str, prefix: str) -> None:
+        """Clear all entries in *namespace* whose string key starts with *prefix*."""
+        with self._lock:
+            keys_to_remove = [
+                key
+                for key in self._cache
+                if key[0] == namespace
+                and isinstance(key[1], str)
+                and key[1].startswith(prefix)
+            ]
             for key in keys_to_remove:
                 del self._cache[key]
 

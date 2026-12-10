@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.cluster.hierarchy import fclusterdata
 
 from scgo.exceptions import SCGOValidationError
-from scgo.utils.logging import get_logger
-
-logger = get_logger(__name__)
+from scgo.utils.validation import validate_surface_normal_axis
 
 _LAYER_CLUSTER_THRESHOLD_ANG = 0.4
 
@@ -26,6 +23,7 @@ def resolve_slab_mobile_or_fixed_indices(
     Prefer ``n_relax_top_slab_layers`` when set; otherwise fix the bottom
     ``n_fix_bottom_slab_layers`` and treat the remainder as mobile.
     """
+    validate_surface_normal_axis(axis)
     n_slab = len(positions)
     if n_relax_top_slab_layers is not None:
         mobile = _layer_indices_by_clustering(
@@ -58,47 +56,23 @@ def _layer_indices_by_clustering(
     from_top: bool,
     threshold: float = _LAYER_CLUSTER_THRESHOLD_ANG,
 ) -> set[int]:
-    """Return atom indices in ``n_layers`` distinct coordinate layers along ``axis``."""
-    if n_layers < 1 or len(positions) == 0:
+    """Return atom indices in ``n_layers`` distinct coordinate layers along ``axis``.
+
+    Uses exact O(N log N) 1D single-linkage clustering (sorting along ``axis`` and
+    splitting wherever adjacent coordinates differ by more than ``threshold``).
+    """
+    validate_surface_normal_axis(axis)
+    n = len(positions)
+    if n_layers < 1 or n == 0:
         return set()
 
-    coord = positions[:, axis].reshape(-1, 1)
-    try:
-        clusters = fclusterdata(
-            coord,
-            threshold,
-            criterion="distance",
-            method="single",
-        )
-        unique_clusters = np.unique(clusters)
-        cluster_means = np.array([coord[clusters == c].mean() for c in unique_clusters])
-        sorted_cluster_ids = unique_clusters[np.argsort(cluster_means)]
+    coord = np.asarray(positions, dtype=float)[:, axis]
+    order = np.argsort(coord, kind="mergesort")
+    sorted_coord = coord[order]
+    split_points = np.flatnonzero(np.diff(sorted_coord) > threshold) + 1
+    layers = np.split(order, split_points)
 
-        if from_top:
-            if len(sorted_cluster_ids) <= n_layers:
-                return set(range(len(positions)))
-            selected = sorted_cluster_ids[-n_layers:]
-        else:
-            if len(sorted_cluster_ids) <= n_layers:
-                return set(range(len(positions)))
-            selected = sorted_cluster_ids[:n_layers]
-
-        return {i for i in range(len(positions)) if clusters[i] in selected}
-    except (ValueError, TypeError, np.linalg.LinAlgError):
-        logger.debug(
-            "Layer selection via fclusterdata failed; using coordinate rounding "
-            "fallback",
-            exc_info=True,
-        )
-        coord_flat = positions[:, axis]
-        rounded = np.round(coord_flat, decimals=6)
-        unique_vals = np.sort(np.unique(rounded))
-        if from_top:
-            if len(unique_vals) <= n_layers:
-                return set(range(len(positions)))
-            top_vals = set(unique_vals[-n_layers:].tolist())
-            return {i for i in range(len(positions)) if rounded[i] in top_vals}
-        if len(unique_vals) <= n_layers:
-            return set(range(len(positions)))
-        cutoff = unique_vals[n_layers - 1]
-        return {i for i in range(len(positions)) if rounded[i] <= cutoff + 1e-9}
+    if len(layers) <= n_layers:
+        return set(range(n))
+    selected = layers[-n_layers:] if from_top else layers[:n_layers]
+    return {int(idx) for layer in selected for idx in layer}

@@ -73,6 +73,17 @@ def test_negative_weight_rejected_at_comparator() -> None:
         )
 
 
+@pytest.mark.parametrize("bad_cross", [-0.1, float("nan"), float("inf")])
+def test_invalid_cross_weight_rejected(bad_cross: float) -> None:
+    from scgo.utils.comparators import uniqueness_settings_from_mapping
+
+    blocks = ComparatorBlocks.from_ranges([("deposit", 0, 2)])
+    with pytest.raises(SCGOValidationError, match="non-negative finite"):
+        PureInteratomicDistanceComparator(blocks=blocks, cross_weight=bad_cross)
+    with pytest.raises(SCGOValidationError, match="non-negative finite"):
+        uniqueness_settings_from_mapping({"comparator_cross_weight": bad_cross})
+
+
 def test_block_indices_out_of_range_rejected_at_compare_time() -> None:
     blocks = ComparatorBlocks.from_ranges([("deposit", 0, 5)])
     comparator = PureInteratomicDistanceComparator(blocks=blocks)

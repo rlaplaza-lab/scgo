@@ -4,17 +4,16 @@ from __future__ import annotations
 
 
 import numpy as np
-from ase import Atoms
-from ase_ga.utilities import get_rotation_matrix
 
 from scgo.ase_ga_patches.mutations._common import (
-    _mutation_steric_score,
     MutationOperator,
     _accept_connected_candidate,
     _accept_connected_kwargs,
-    _reanchor_mobile_to_slab,
+    _mutation_steric_score,
+    split_slab_and_mobile,
 )
 from scgo.system_types import SystemType
+from scgo.utils.geometry_math import rotation_matrix_axis_angle
 
 __all__ = ["InPlaneRotateMutation"]
 
@@ -60,9 +59,11 @@ class InPlaneRotateMutation(MutationOperator):
         return angles[:max_angles]
 
     def mutate(self, atoms):
-        n_top = int(self.n_top)
-        slab = atoms[: len(atoms) - n_top]
-        mutant = atoms[-n_top:].copy()
+        slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
+        if n_mobile == 0 or not self.blmin:
+            return None
+        mutant = top.copy()
+        mutant.set_constraint()
         pos = mutant.get_positions()
         numbers = mutant.get_atomic_numbers()
         center = np.mean(pos, axis=0)
@@ -75,8 +76,8 @@ class InPlaneRotateMutation(MutationOperator):
 
         ranked: list[tuple[float, np.ndarray]] = []
         for angle in self._candidate_angles():
-            rotation = get_rotation_matrix(axis, angle)
-            newpos = np.dot(rotation, (pos - center).T).T + center
+            rotation = rotation_matrix_axis_angle(axis, angle)
+            newpos = (pos - center) @ rotation.T + center
             score = _mutation_steric_score(newpos, numbers, slab, self.blmin)
             ranked.append((score, newpos))
         ranked.sort(key=lambda item: item[0])
@@ -84,28 +85,13 @@ class InPlaneRotateMutation(MutationOperator):
         self.last_attempt_count = 0
         for _score, newpos in ranked:
             self.last_attempt_count += 1
-            if self._policy.uses_surface:
-                newpos = _reanchor_mobile_to_slab(
-                    mutant,
-                    Atoms(
-                        numbers=numbers,
-                        positions=newpos,
-                        cell=mutant.get_cell(),
-                        pbc=mutant.get_pbc(),
-                        tags=mutant.get_tags(),
-                    ),
-                    slab,
-                    self.surface_normal_axis,
-                ).get_positions()
-            mutant.set_positions(newpos)
+            mutant.set_positions(newpos, apply_constraint=False)
 
-            accepted = _accept_connected_candidate(
-                atoms[-n_top:], mutant, **accept_kwargs
-            )
+            accepted = _accept_connected_candidate(top, mutant, **accept_kwargs)
             if accepted is not None:
                 return slab + accepted
 
-            if self._policy.uses_surface:
+            if self._policy.uses_surface and rescue_offset > 0.0:
                 for dx in (0.0, rescue_offset, -rescue_offset):
                     for dy in (0.0, rescue_offset, -rescue_offset):
                         if dx == 0.0 and dy == 0.0:
@@ -113,9 +99,9 @@ class InPlaneRotateMutation(MutationOperator):
                         rescue = newpos.copy()
                         rescue[:, in_plane[0]] += dx
                         rescue[:, in_plane[1]] += dy
-                        mutant.set_positions(rescue)
+                        mutant.set_positions(rescue, apply_constraint=False)
                         accepted = _accept_connected_candidate(
-                            atoms[-n_top:], mutant, **accept_kwargs
+                            top, mutant, **accept_kwargs
                         )
                         if accepted is not None:
                             return slab + accepted

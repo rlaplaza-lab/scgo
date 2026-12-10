@@ -129,7 +129,8 @@ def test_relax_metal_cluster_with_adsorbate_oh_placement_emt() -> None:
     assert np.isfinite(info["final_energy"])
     assert info["structure_ok_initial"] is True
     assert info["structure_ok_final"] is True
-    assert_pt_o_distance_reasonable(relaxed, pt_idx=0, o_idx=3)
+    nearest_pt = min(range(len(core)), key=lambda idx: relaxed.get_distance(idx, 3))
+    assert_pt_o_distance_reasonable(relaxed, pt_idx=nearest_pt, o_idx=3)
 
 
 def _periodic_pt_dimer() -> Atoms:
@@ -206,3 +207,57 @@ def test_preplaced_wrong_length_raises() -> None:
         relax_metal_cluster_with_adsorbate(
             core, EMT(), _oh_template(), preplaced=bad, anchor_index=0, bond_axis=(0, 1)
         )
+
+
+@pytest.mark.parametrize("bad_pair", [(-1, 0), (0, -1), (0, 2)])
+def test_relax_rejects_out_of_range_fragment_bond_pairs(
+    bad_pair: tuple[int, int],
+) -> None:
+    core = _pt_linear_dimer()
+    pre = Atoms(
+        "OH",
+        positions=[[1.15, 0.0, 1.55], [1.15, 0.0, 1.55 + _OH_BOND]],
+        cell=core.get_cell(),
+        pbc=False,
+    )
+    with pytest.raises(SCGOValidationError, match="Invalid fragment-local bond pair"):
+        relax_metal_cluster_with_adsorbate(
+            core,
+            EMT(),
+            _oh_template(),
+            preplaced=pre,
+            bond_pairs=(bad_pair,),
+            steps=0,
+        )
+
+
+def test_relax_periodic_mic_validation_and_bond_lengths() -> None:
+    """Periodic core+adsorbate straddling cell boundary validates and reports MIC bond."""
+    core = Atoms(
+        "Pt2",
+        positions=[[0.1, 6.0, 6.0], [11.8 - 2.0, 6.0, 6.0]],
+        cell=[12.0, 12.0, 12.0],
+        pbc=True,
+    )
+    # Place Pt1 at x=9.8 (2.3 A from Pt0 across x=0/12 PBC), O at x=0.1, z=7.9
+    # and H wrapped across x=0/12 to x=11.14 (MIC O-H = 0.96 A).
+    pre = Atoms(
+        "OH",
+        positions=[[0.1, 6.0, 7.9], [11.14, 6.0, 7.9]],
+        cell=core.get_cell(),
+        pbc=True,
+    )
+    relaxed, info = relax_metal_cluster_with_adsorbate(
+        core,
+        EMT(),
+        _oh_template(),
+        preplaced=pre,
+        bond_pairs=((0, 1),),
+        fix_core=True,
+        steps=0,
+    )
+    assert len(relaxed) == 4
+    assert info["structure_ok_initial"] is True
+    assert info["structure_ok_final"] is True
+    assert info["oh_distance"] == pytest.approx(_OH_BOND, abs=1e-6)
+    assert info["bond_lengths"][(0, 1)] == pytest.approx(_OH_BOND, abs=1e-6)

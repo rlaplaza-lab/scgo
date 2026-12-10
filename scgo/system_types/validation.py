@@ -8,12 +8,9 @@ from ase import Atoms
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import (
     _find_connected_components,
-    validate_cluster_structure,
+    get_structure_diagnostics,
 )
-from scgo.initialization.initialization_config import (
-    BLMIN_RATIO_DEFAULT,
-    CONNECTIVITY_FACTOR,
-)
+from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.connectivity_factor import (
@@ -104,6 +101,8 @@ def _validate_gas_connectivity_policy(
     use_mic: bool,
 ) -> tuple[bool, str]:
     """Non-surface path: the whole structure must be one connected component."""
+    if len(atoms) == 0:
+        return False, "Structure is empty"
     components = _find_connected_components(atoms, connectivity_factor, use_mic)
     if len(components) != 1:
         return False, _not_connected_message(len(components))
@@ -133,6 +132,12 @@ def _validate_surface_connectivity_policy(
         _check_mobile_touches_slab,
         _classify_mobile_component,
     )
+
+    n = len(atoms)
+    if n_slab < 0 or n_slab > n:
+        return False, f"Invalid n_slab={n_slab} for len(atoms)={n}"
+    if n_slab == n:
+        return False, "No mobile atoms in combined structure"
 
     mobile = atoms[n_slab:]
     n_ads = len(mobile)
@@ -182,6 +187,7 @@ def _validate_surface_connectivity_policy(
     elif (
         allow_adsorbate_surface_detachment
         and not allow_cluster_fragmentation
+        and n_core_mobile > 0
         and len(core_like) != 1
     ):
         return (
@@ -284,6 +290,9 @@ def validate_structure_for_system_type(
         validate_surface_config_slab_prefix,
     )
 
+    if len(atoms) == 0:
+        raise SCGOValidationError("Structure is empty")
+
     flags = validation if validation is not None else StructureValidationPolicy()
     connectivity_factor = flags.connectivity_factor
     cluster_adsorbate_config = flags.cluster_adsorbate_config
@@ -360,7 +369,7 @@ def validate_structure_for_system_type(
                 connectivity_factor=cf,
                 n_core_mobile=n_core_for_deposit,
                 adsorbate_fragment_lengths=(
-                    list(adsorbate_definition.adsorbate_fragment_lengths)
+                    list(adsorbate_definition.effective_fragment_lengths)
                     if adsorbate_definition is not None
                     else None
                 ),
@@ -370,36 +379,31 @@ def validate_structure_for_system_type(
             if not ok:
                 raise SCGOValidationError(msg)
     else:
-        # Non-surface (gas_cluster_adsorbate or bare gas_cluster). The clash check
-        # is a sibling that preserves today's rejection of clashing minima; the
-        # unified connectivity policy then requires a single connected component
-        # across the whole region (core + adsorbate must be bonded).
-        ok, msg = validate_cluster_structure(
+        # Non-surface (gas_cluster_adsorbate or bare gas_cluster). Compute the
+        # distance matrix and connected components once for both clashes and
+        # whole-region connectivity.
+        diagnostics = get_structure_diagnostics(
             atoms,
             BLMIN_RATIO_DEFAULT,
             cf,
-            check_clashes=True,
-            check_connectivity=False,
             use_mic=False,
         )
-        if not ok:
-            raise SCGOValidationError(msg)
-        ok, msg = validate_connectivity_policy(
-            atoms,
-            uses_surface=False,
-            n_slab=0,
-            n_core_mobile=len(atoms),
-            connectivity_factor=cf,
-            use_mic=False,
-            allow_cluster_fragmentation=False,
-            allow_adsorbate_surface_detachment=False,
-        )
-        if not ok:
-            raise SCGOValidationError(msg)
+        if diagnostics.has_clashes:
+            composition = atoms.get_chemical_formula()
+            raise SCGOValidationError(
+                f"Validation failed for {composition} cluster ({len(atoms)} atoms):\n"
+                f"Atomic clashes detected with min_distance_factor={BLMIN_RATIO_DEFAULT}:\n"
+                f"  " + "\n  ".join(diagnostics.clash_details[:5])
+            )
+        if diagnostics.n_components != 1:
+            raise SCGOValidationError(_not_connected_message(diagnostics.n_components))
 
     if policy.has_adsorbate and adsorbate_definition is not None:
         if policy.uses_surface:
-            assert surface_config is not None
+            if surface_config is None:
+                raise SCGOValidationError(
+                    "surface_config is required for surface system validation."
+                )
             n_mobile_slab = _n_slab_for_mobile(
                 system_type=system_type,
                 n_slab=n_slab,
@@ -443,6 +447,11 @@ def _validate_adsorbate_tag_partition(
     so the check is robust to whatever slab/adsorbate tag convention the
     upstream builder used.
     """
+    if n_slab < 0 or n_slab > len(atoms):
+        raise SCGOValidationError(
+            f"Invalid n_slab={n_slab} for len(atoms)={len(atoms)} "
+            "in adsorbate tag partition validation."
+        )
     n_core = adsorbate_definition.n_core
     frag_lengths = list(adsorbate_definition.effective_fragment_lengths)
     n_expected = n_slab + n_core + sum(frag_lengths)
@@ -532,7 +541,7 @@ def _validate_input_adsorbate_fragments_connected(
 ) -> None:
     """Ensure each provided input adsorbate fragment is internally connected."""
     prefix = validation_context_prefix(context)
-    factor = CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
+    factor = normalize_connectivity_factor(connectivity_factor)
     for idx, frag in enumerate(adsorbates):
         if len(frag) <= 1:
             continue
@@ -544,6 +553,6 @@ def _validate_input_adsorbate_fragments_connected(
         if len(components) > 1:
             raise SCGOValidationError(
                 f"{prefix}adsorbates[{idx}] is disconnected under "
-                f"connectivity_factor={format_connectivity_factor(normalize_connectivity_factor(factor))}. Provide a connected "
+                f"connectivity_factor={format_connectivity_factor(factor)}. Provide a connected "
                 "initial adsorbate geometry."
             )

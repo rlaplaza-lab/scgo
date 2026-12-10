@@ -353,3 +353,14 @@ def test_ho2ru9w2_formula_resolves_with_matching_adsorbate_definition() -> None:
     )
     parsed = parse_composition_arg("HO2Ru9W2")
     assert resolve_mobile_composition(parsed, ads_def)[0] == core + ["O", "H"]
+
+
+def test_parse_positive_fragment_lengths_strict_validation() -> None:
+    from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
+
+    assert parse_positive_fragment_lengths([2, 1]) == [2, 1]
+    assert parse_positive_fragment_lengths((np.int64(3), 2)) == [3, 2]
+
+    for bad in ("21", b"21", [], [True], [2, False], [2, 0], [2, -1], [2, 1.5], ["2"]):
+        with pytest.raises(SCGOValidationError):
+            parse_positive_fragment_lengths(bad)

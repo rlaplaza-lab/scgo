@@ -48,7 +48,7 @@ def _mask_constraint_indices(idx: torch.Tensor, mask: torch.Tensor) -> torch.Ten
 def _as_tensor(
     value: torch.Tensor | Sequence | np.ndarray,
     *,
-    dtype: torch.dtype,
+    dtype: torch.dtype | None = None,
     device: torch.device | None = None,
 ) -> torch.Tensor:
     """Convert lists/arrays/tensors to ``dtype`` without forcing a host numpy copy.
@@ -58,7 +58,9 @@ def _as_tensor(
     constructors must accept already-on-device tensors.
     """
     if isinstance(value, torch.Tensor):
-        out = value.detach().to(dtype=dtype)
+        out = value.detach()
+        if dtype is not None:
+            out = out.to(dtype=dtype)
     else:
         out = torch.as_tensor(value, dtype=dtype)
     if device is not None:
@@ -130,12 +132,19 @@ def _minimum_image_displacement(
     ASE does ``pbc = cell.any(axis=1) & pbc`` then ``complete_cell`` then wrap.
     Cartesian dummy axes (e.g. ``e_z``) are not equivalent for skewed slabs.
     """
+    if isinstance(pbc, bool) and not pbc:
+        return dr
     pbc_mask = _pbc_mask(pbc, device=dr.device)
+    if not bool(pbc_mask.any()):
+        return dr
     present = torch.linalg.norm(cell, dim=0) > _LATTICE_ZERO
+    effective_pbc = pbc_mask & present
+    if not bool(effective_pbc.any()):
+        return dr
     return minimum_image_displacement(
         dr=dr,
         cell=_complete_cell(cell),
-        pbc=pbc_mask & present,
+        pbc=effective_pbc,
     )
 
 
@@ -144,12 +153,11 @@ class TorchSimFixBondLengths(Constraint):
 
     Unlike :class:`torch_sim.constraints.FixAtoms`, which pins fixed atoms to
     their current positions, this constraint restores each listed bond to its
-    target length after every proposed position update. Both atoms of a bond are
-    displaced by half the required correction along the bond axis, which keeps
-    the center of mass of the diatomic pair stationary (no spurious translation
-    is introduced). The corresponding force component along the bond axis is
-    removed from both atoms so the optimizer does not keep fighting the
-    constraint.
+    target length after every proposed position update using iterative SHAKE
+    (Newton-PCG Lagrange multipliers) and projects forces via RATTLE. Any atoms
+    listed in ``fixed_atom_indices`` are treated as infinitely massive
+    (``inv_mass = 0``), so they receive zero displacement and zero constraint
+    force while mobile endpoints absorb the full correction.
     """
 
     def __init__(
@@ -158,6 +166,9 @@ class TorchSimFixBondLengths(Constraint):
         bond_lengths: torch.Tensor | list[float],
         system_idx: torch.Tensor | list[int] | None = None,
         *,
+        fixed_atom_indices: torch.Tensor | Sequence[int] | None = None,
+        tolerance: float = 1e-10,
+        maxiter: int = 50,
         device: torch.device | None = None,
     ) -> None:
         pairs_t = _as_tensor(pairs, dtype=torch.long, device=device)
@@ -166,8 +177,17 @@ class TorchSimFixBondLengths(Constraint):
                 "FixBondLengths pairs must have shape (n_bonds, 2), "
                 f"got {tuple(pairs_t.shape)}"
             )
+        target_device = device if device is not None else pairs_t.device
         self.pairs = pairs_t
-        self.bond_lengths = _as_tensor(bond_lengths, dtype=torch.float64, device=device)
+        lengths_dtype = (
+            bond_lengths.dtype
+            if isinstance(bond_lengths, torch.Tensor)
+            and bond_lengths.is_floating_point()
+            else torch.float64
+        )
+        self.bond_lengths = _as_tensor(
+            bond_lengths, dtype=lengths_dtype, device=target_device
+        )
         if self.bond_lengths.shape[0] != self.pairs.shape[0]:
             raise SCGOValidationError(
                 "FixBondLengths bond_lengths must have one entry per pair "
@@ -175,10 +195,22 @@ class TorchSimFixBondLengths(Constraint):
             )
         if system_idx is None:
             self.system_idx = torch.zeros(
-                self.pairs.shape[0], dtype=torch.long, device=self.pairs.device
+                self.pairs.shape[0], dtype=torch.long, device=target_device
             )
         else:
-            self.system_idx = _as_tensor(system_idx, dtype=torch.long, device=device)
+            self.system_idx = _as_tensor(
+                system_idx, dtype=torch.long, device=target_device
+            )
+        if fixed_atom_indices is None:
+            self.fixed_atom_indices = torch.empty(
+                0, dtype=torch.long, device=target_device
+            )
+        else:
+            self.fixed_atom_indices = _as_tensor(
+                fixed_atom_indices, dtype=torch.long, device=target_device
+            ).reshape(-1)
+        self.tolerance = float(tolerance)
+        self.maxiter = int(maxiter)
 
     def get_removed_dof(self, state: Any) -> torch.Tensor:
         """One degree of freedom removed per constrained bond, per system."""
@@ -193,19 +225,37 @@ class TorchSimFixBondLengths(Constraint):
         )
         return counts
 
+    def _inv_mass_weights(
+        self, n_atoms: int, *, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor:
+        """Return ``(n_atoms, 1)`` inverse-mass weights (0 for fixed atoms, 1 for mobile)."""
+        inv_mass = torch.ones((n_atoms, 1), dtype=dtype, device=device)
+        if self.fixed_atom_indices.numel() > 0:
+            fixed = self.fixed_atom_indices.to(device=device)
+            valid_fixed = fixed[(fixed >= 0) & (fixed < n_atoms)]
+            if valid_fixed.numel() > 0:
+                inv_mass[valid_fixed] = 0.0
+        return inv_mass
+
     def _bond_deltas(self, positions: torch.Tensor, state: Any) -> torch.Tensor:
         """MIC displacements from atom i to j for every constrained bond."""
         i = self.pairs[:, 0]
         j = self.pairs[:, 1]
         dr = positions[j] - positions[i]
+        pbc = state.pbc
+        if isinstance(pbc, bool) and not pbc:
+            return dr
+        pbc_mask = _pbc_mask(pbc, device=dr.device)
+        if not bool(pbc_mask.any()):
+            return dr
         deltas = torch.empty_like(dr)
         # Bonds in the same system share a cell; group to avoid per-bond sync.
-        for sys_id in torch.unique(self.system_idx):
+        for sys_id in torch.unique(self.system_idx).tolist():
             mask = self.system_idx == sys_id
             deltas[mask] = _minimum_image_displacement(
                 dr=dr[mask],
-                cell=state.cell[int(sys_id.item())],
-                pbc=state.pbc,
+                cell=state.cell[int(sys_id)],
+                pbc=pbc_mask,
             )
         return deltas
 
@@ -221,8 +271,72 @@ class TorchSimFixBondLengths(Constraint):
             direction[valid] = deltas[valid] / dist[valid].unsqueeze(1)
         return dist, valid, direction
 
+    def _apply_gram(
+        self,
+        vec: torch.Tensor,
+        direction: torch.Tensor,
+        inv_mass: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute ``(J W J^T) @ vec`` without materializing the Gram matrix."""
+        i = self.pairs[:, 0]
+        j = self.pairs[:, 1]
+        weighted_dir = vec.unsqueeze(1) * direction
+        atom_buf = torch.zeros(
+            (inv_mass.shape[0], 3),
+            dtype=direction.dtype,
+            device=direction.device,
+        )
+        atom_buf.index_add_(0, j, weighted_dir)
+        atom_buf.index_add_(0, i, -weighted_dir)
+        atom_buf.mul_(inv_mass)
+        return ((atom_buf[j] - atom_buf[i]) * direction).sum(dim=1)
+
+    def _solve_lagrange_multipliers(
+        self,
+        rhs: torch.Tensor,
+        direction: torch.Tensor,
+        inv_mass: torch.Tensor,
+        active: torch.Tensor,
+        *,
+        tol: float,
+        maxiter: int,
+    ) -> torch.Tensor:
+        """Solve ``(J W J^T) lambda = rhs`` with Jacobi-preconditioned CG."""
+        i = self.pairs[:, 0]
+        j = self.pairs[:, 1]
+        diag = inv_mass[i, 0] + inv_mass[j, 0]
+        inv_diag = torch.where(
+            active, 1.0 / diag.clamp_min(1e-30), torch.zeros_like(diag)
+        )
+        lam = torch.zeros_like(rhs)
+        r = torch.where(active, rhs, torch.zeros_like(rhs))
+        if float(r.abs().max().item()) <= tol:
+            return lam
+        z = inv_diag * r
+        p = z.clone()
+        rz_old = float(torch.dot(r, z).item())
+        if rz_old <= 1e-30:
+            return lam
+        for _ in range(maxiter):
+            ap = self._apply_gram(p, direction, inv_mass)
+            p_ap = float(torch.dot(p, ap).item())
+            if p_ap <= 1e-30:
+                break
+            alpha = rz_old / p_ap
+            lam.add_(p, alpha=alpha)
+            r.sub_(ap, alpha=alpha)
+            if float(r.abs().max().item()) <= tol:
+                break
+            z = inv_diag * r
+            rz_new = float(torch.dot(r, z).item())
+            if rz_new <= 1e-30:
+                break
+            p.mul_(rz_new / rz_old).add_(z)
+            rz_old = rz_new
+        return lam
+
     def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
-        """Pull constrained bonds back to target lengths (Jacobi sweeps)."""
+        """Restore constrained bond lengths via iterative SHAKE (Newton-PCG)."""
         if self.pairs.shape[0] == 0:
             return
         i = self.pairs[:, 0]
@@ -230,32 +344,78 @@ class TorchSimFixBondLengths(Constraint):
         targets = self.bond_lengths.to(
             dtype=new_positions.dtype, device=new_positions.device
         )
-        for _ in range(4):
+        inv_mass = self._inv_mass_weights(
+            new_positions.shape[0],
+            dtype=new_positions.dtype,
+            device=new_positions.device,
+        )
+        eps = float(torch.finfo(new_positions.dtype).eps)
+        eff_tol = max(self.tolerance, eps * 16.0)
+        cg_maxiter = max(self.maxiter, 50)
+        for _ in range(self.maxiter):
             dist, valid, direction = self._bond_directions(new_positions, state)
-            if not bool(valid.any()):
+            movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
+            active = valid & movable
+            if not bool(active.any()):
                 break
-            correction = torch.zeros_like(direction)
-            correction[valid] = (
-                0.5 * (dist[valid] - targets[valid]).unsqueeze(1) * direction[valid]
+            err = torch.where(active, dist - targets, torch.zeros_like(dist))
+            if float(err.abs().max().item()) <= eff_tol:
+                break
+            active_dir = torch.where(
+                active.unsqueeze(1), direction, torch.zeros_like(direction)
             )
+            lam = self._solve_lagrange_multipliers(
+                err,
+                active_dir,
+                inv_mass,
+                active,
+                tol=eff_tol * 0.1,
+                maxiter=cg_maxiter,
+            )
+            step = lam.unsqueeze(1) * active_dir
             disp = torch.zeros_like(new_positions)
-            disp.index_add_(0, i, correction)
-            disp.index_add_(0, j, -correction)
+            disp.index_add_(0, i, step)
+            disp.index_add_(0, j, -step)
+            disp.mul_(inv_mass)
             new_positions.add_(disp)
 
     def adjust_forces(self, state: Any, forces: torch.Tensor) -> None:
-        """Remove the bond-stretching component of the relative force."""
+        """Project out bond-stretching force components via RATTLE (PCG)."""
         if self.pairs.shape[0] == 0:
             return
         i = self.pairs[:, 0]
         j = self.pairs[:, 1]
+        inv_mass = self._inv_mass_weights(
+            forces.shape[0],
+            dtype=forces.dtype,
+            device=forces.device,
+        )
         _dist, valid, direction = self._bond_directions(state.positions, state)
-        if not bool(valid.any()):
+        movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
+        active = valid & movable
+        if not bool(active.any()):
             return
-        rel = forces[j] - forces[i]
-        half = 0.5 * (rel * direction).sum(dim=1, keepdim=True) * direction
-        forces.index_add_(0, i, half)
-        forces.index_add_(0, j, -half)
+        active_dir = torch.where(
+            active.unsqueeze(1), direction, torch.zeros_like(direction)
+        )
+        rel = forces[j] * inv_mass[j] - forces[i] * inv_mass[i]
+        rhs = (rel * active_dir).sum(dim=1)
+        eps = float(torch.finfo(forces.dtype).eps)
+        eff_tol = max(self.tolerance, eps * 16.0)
+        lam = self._solve_lagrange_multipliers(
+            rhs,
+            active_dir,
+            inv_mass,
+            active,
+            tol=eff_tol,
+            maxiter=max(self.maxiter, 50),
+        )
+        corr = lam.unsqueeze(1) * active_dir
+        delta_f = torch.zeros_like(forces)
+        delta_f.index_add_(0, i, corr)
+        delta_f.index_add_(0, j, -corr)
+        delta_f.mul_(inv_mass)
+        forces.add_(delta_f)
 
     def select_constraint(
         self,
@@ -276,10 +436,18 @@ class TorchSimFixBondLengths(Constraint):
             self.pairs[keep].reshape(-1), atom_mask
         ).reshape(-1, 2)
         packed_systems = _mask_constraint_indices(self.system_idx[keep], system_mask)
+        packed_fixed = (
+            _mask_constraint_indices(self.fixed_atom_indices, atom_mask)
+            if self.fixed_atom_indices.numel() > 0
+            else self.fixed_atom_indices
+        )
         return type(self)(
             packed_pairs,
             self.bond_lengths[keep],
             packed_systems,
+            fixed_atom_indices=packed_fixed,
+            tolerance=self.tolerance,
+            maxiter=self.maxiter,
             device=self.pairs.device,
         )
 
@@ -305,10 +473,25 @@ class TorchSimFixBondLengths(Constraint):
             dtype=torch.long,
             device=self.pairs.device,
         )
+        if self.fixed_atom_indices.numel() > 0:
+            fixed_present = torch.isin(self.fixed_atom_indices, atom_idx)
+            local_fixed = torch.tensor(
+                [
+                    local_index[int(a)]
+                    for a in self.fixed_atom_indices[fixed_present].tolist()
+                ],
+                dtype=torch.long,
+                device=self.pairs.device,
+            )
+        else:
+            local_fixed = torch.empty(0, dtype=torch.long, device=self.pairs.device)
         return type(self)(
             local_pairs,
             self.bond_lengths[sys_mask][present],
-            torch.zeros(pairs.shape[0], dtype=torch.long),
+            torch.zeros(pairs.shape[0], dtype=torch.long, device=self.pairs.device),
+            fixed_atom_indices=local_fixed,
+            tolerance=self.tolerance,
+            maxiter=self.maxiter,
             device=self.pairs.device,
         )
 
@@ -318,6 +501,9 @@ class TorchSimFixBondLengths(Constraint):
             self.pairs + atom_offset,
             self.bond_lengths,
             self.system_idx + system_offset,
+            fixed_atom_indices=self.fixed_atom_indices + atom_offset,
+            tolerance=self.tolerance,
+            maxiter=self.maxiter,
             device=self.pairs.device,
         )
 
@@ -329,11 +515,21 @@ class TorchSimFixBondLengths(Constraint):
             raise SCGOValidationError(
                 f"{cls.__name__}.merge requires at least one {cls.__name__}."
             )
-        device = bond_constraints[0].pairs.device
+        first = bond_constraints[0]
+        device = first.pairs.device
         pairs = torch.cat([c.pairs for c in bond_constraints])
         lengths = torch.cat([c.bond_lengths for c in bond_constraints])
         systems = torch.cat([c.system_idx for c in bond_constraints])
-        return cls(pairs, lengths, systems, device=device)
+        fixed = torch.cat([c.fixed_atom_indices for c in bond_constraints])
+        return cls(
+            pairs,
+            lengths,
+            systems,
+            fixed_atom_indices=fixed,
+            tolerance=first.tolerance,
+            maxiter=first.maxiter,
+            device=device,
+        )
 
     def to(
         self,
@@ -345,6 +541,9 @@ class TorchSimFixBondLengths(Constraint):
             self.pairs.to(device=device),
             self.bond_lengths.to(device=device, dtype=dtype),
             self.system_idx.to(device=device),
+            fixed_atom_indices=self.fixed_atom_indices.to(device=device),
+            tolerance=self.tolerance,
+            maxiter=self.maxiter,
             device=device,
         )
 
@@ -364,6 +563,7 @@ class TorchSimPointGroupProjection(Constraint):
         *,
         tol: float = 1e-3,
         system_offsets: Sequence[int] | None = None,
+        system_idx: Sequence[int] | None = None,
         device: torch.device | None = None,
     ) -> None:
         from scgo.symmetry.policy import normalize_point_group
@@ -377,63 +577,93 @@ class TorchSimPointGroupProjection(Constraint):
         self.tol = float(tol)
         self.atomic_numbers = [list(zs) for zs in atomic_numbers]
         if system_offsets is None:
-            offsets = [0]
-            for zs in self.atomic_numbers[:-1]:
-                offsets.append(offsets[-1] + len(zs))
-            self.system_offsets = offsets
+            if self.atomic_numbers:
+                offsets = [0]
+                for zs in self.atomic_numbers[:-1]:
+                    offsets.append(offsets[-1] + len(zs))
+                self.system_offsets = offsets
+            else:
+                self.system_offsets = []
         else:
             self.system_offsets = [int(o) for o in system_offsets]
+        if system_idx is None:
+            self.system_idx = list(range(len(self.atomic_numbers)))
+        else:
+            self.system_idx = [int(s) for s in system_idx]
+        if len(self.system_offsets) != len(self.atomic_numbers):
+            raise SCGOValidationError(
+                "TorchSimPointGroupProjection system_offsets length must match "
+                "atomic_numbers."
+            )
+        if len(self.system_idx) != len(self.atomic_numbers):
+            raise SCGOValidationError(
+                "TorchSimPointGroupProjection system_idx length must match "
+                "atomic_numbers."
+            )
         self._device = device
 
     def get_removed_dof(self, state: Any) -> torch.Tensor:
         return torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
 
-    def _project_system(
-        self,
-        positions: torch.Tensor,
-        zs: Sequence[int],
-        forces: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
+        if not self.atomic_numbers:
+            return
         from scgo.symmetry.constraints import _project_core_positions_and_forces
 
-        pos_np = positions.detach().cpu().numpy().astype(np.float64, copy=False)
-        forces_np = None
-        if forces is not None:
-            forces_np = forces.detach().cpu().numpy().astype(np.float64, copy=False)
-        projected = _project_core_positions_and_forces(
-            list(zs), pos_np, self.point_group, tol=self.tol, forces=forces_np
-        )
-        if projected is None:
-            return None, None
-        xyz_t = torch.as_tensor(
-            projected[0], dtype=positions.dtype, device=positions.device
-        )
-        forces_t = None
-        if projected[1] is not None and forces is not None:
-            forces_t = torch.as_tensor(
-                projected[1], dtype=forces.dtype, device=forces.device
-            )
-        return xyz_t, forces_t
-
-    def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
-        for sys_id, zs in enumerate(self.atomic_numbers):
-            start = self.system_offsets[sys_id]
+        pos_np = new_positions.detach().cpu().numpy().astype(np.float64, copy=True)
+        prev_np: np.ndarray | None = None
+        for entry_idx, zs in enumerate(self.atomic_numbers):
+            if not zs:
+                continue
+            start = self.system_offsets[entry_idx]
             end = start + len(zs)
-            projected, _ = self._project_system(new_positions[start:end], zs)
+            projected = _project_core_positions_and_forces(
+                zs, pos_np[start:end], self.point_group, tol=self.tol
+            )
             if projected is None:
-                new_positions[start:end] = state.positions[start:end]
+                if prev_np is None:
+                    prev_np = (
+                        state.positions.detach()
+                        .cpu()
+                        .numpy()
+                        .astype(np.float64, copy=False)
+                    )
+                pos_np[start:end] = prev_np[start:end]
             else:
-                new_positions[start:end] = projected
+                pos_np[start:end] = projected[0]
+        new_positions.copy_(
+            torch.as_tensor(
+                pos_np, dtype=new_positions.dtype, device=new_positions.device
+            )
+        )
 
     def adjust_forces(self, state: Any, forces: torch.Tensor) -> None:
-        for sys_id, zs in enumerate(self.atomic_numbers):
-            start = self.system_offsets[sys_id]
+        if not self.atomic_numbers:
+            return
+        from scgo.symmetry.constraints import _project_core_positions_and_forces
+
+        pos_np = state.positions.detach().cpu().numpy().astype(np.float64, copy=False)
+        forces_np = forces.detach().cpu().numpy().astype(np.float64, copy=True)
+        modified = False
+        for entry_idx, zs in enumerate(self.atomic_numbers):
+            if not zs:
+                continue
+            start = self.system_offsets[entry_idx]
             end = start + len(zs)
-            _xyz, projected_f = self._project_system(
-                state.positions[start:end], zs, forces=forces[start:end]
+            projected = _project_core_positions_and_forces(
+                zs,
+                pos_np[start:end],
+                self.point_group,
+                tol=self.tol,
+                forces=forces_np[start:end],
             )
-            if projected_f is not None:
-                forces[start:end] = projected_f
+            if projected is not None and projected[1] is not None:
+                forces_np[start:end] = projected[1]
+                modified = True
+        if modified:
+            forces.copy_(
+                torch.as_tensor(forces_np, dtype=forces.dtype, device=forces.device)
+            )
 
     def select_constraint(
         self,
@@ -447,19 +677,25 @@ class TorchSimPointGroupProjection(Constraint):
         """
         mask = atom_mask.detach().to(dtype=torch.bool).cpu()
         sys_mask = system_mask.detach().to(dtype=torch.bool).cpu()
-        dropped_before = torch.cumsum(~mask, dim=0)
+        dropped_atoms_before = torch.cumsum(~mask, dim=0)
+        dropped_systems_before = torch.cumsum(~sys_mask, dim=0)
         kept_zs: list[list[int]] = []
         kept_offsets: list[int] = []
-        for sys_id, zs in enumerate(self.atomic_numbers):
-            if not bool(sys_mask[sys_id]):
+        kept_sys_idx: list[int] = []
+        n_sys = int(sys_mask.numel())
+        for entry_idx, zs in enumerate(self.atomic_numbers):
+            sys_id = self.system_idx[entry_idx]
+            if sys_id < 0 or sys_id >= n_sys or not bool(sys_mask[sys_id]):
                 continue
-            start = self.system_offsets[sys_id]
+            start = self.system_offsets[entry_idx]
             end = start + len(zs)
-            if not bool(mask[start:end].all()):
+            if len(zs) == 0 or not bool(mask[start:end].all()):
                 continue
-            new_start = int(start - int(dropped_before[start].item()))
+            new_start = int(start - int(dropped_atoms_before[start].item()))
+            new_sys_id = int(sys_id - int(dropped_systems_before[sys_id].item()))
             kept_zs.append(list(zs))
             kept_offsets.append(new_start)
+            kept_sys_idx.append(new_sys_id)
         if not kept_zs:
             return None
         return type(self)(
@@ -467,22 +703,25 @@ class TorchSimPointGroupProjection(Constraint):
             self.point_group,
             tol=self.tol,
             system_offsets=kept_offsets,
+            system_idx=kept_sys_idx,
             device=self._device,
         )
 
     def select_sub_constraint(
         self, atom_idx: torch.Tensor, sys_idx: int
     ) -> Constraint | None:
-        if sys_idx < 0 or sys_idx >= len(self.atomic_numbers):
+        try:
+            entry_idx = self.system_idx.index(sys_idx)
+        except ValueError:
             return None
-        zs = self.atomic_numbers[sys_idx]
+        zs = self.atomic_numbers[entry_idx]
         if len(zs) == 0:
             return None
         idx = atom_idx.detach().cpu().long()
         if idx.numel() == 0:
             return None
         sys_atom_start = int(idx.min().item())
-        core_global = self.system_offsets[sys_idx]
+        core_global = self.system_offsets[entry_idx]
         local_start = core_global - sys_atom_start
         if local_start < 0 or local_start + len(zs) > int(idx.numel()):
             return None
@@ -491,6 +730,7 @@ class TorchSimPointGroupProjection(Constraint):
             self.point_group,
             tol=self.tol,
             system_offsets=[local_start],
+            system_idx=[0],
             device=self._device,
         )
 
@@ -502,6 +742,7 @@ class TorchSimPointGroupProjection(Constraint):
             self.point_group,
             tol=self.tol,
             system_offsets=[o + atom_offset for o in self.system_offsets],
+            system_idx=[s + system_offset for s in self.system_idx],
             device=self._device,
         )
 
@@ -515,14 +756,17 @@ class TorchSimPointGroupProjection(Constraint):
         first = pg_constraints[0]
         zs_all: list[list[int]] = []
         offsets: list[int] = []
+        sys_ids: list[int] = []
         for c in pg_constraints:
             zs_all.extend(c.atomic_numbers)
             offsets.extend(c.system_offsets)
+            sys_ids.extend(c.system_idx)
         return cls(
             zs_all,
             first.point_group,
             tol=first.tol,
             system_offsets=offsets,
+            system_idx=sys_ids,
             device=first._device,
         )
 
@@ -536,6 +780,7 @@ class TorchSimPointGroupProjection(Constraint):
             self.point_group,
             tol=self.tol,
             system_offsets=self.system_offsets,
+            system_idx=self.system_idx,
             device=device,
         )
 
@@ -572,13 +817,18 @@ def build_torchsim_point_group_from_ase_batch(
         offsets.append(batch_offset + start)
         batch_offset += len(atoms)
     return TorchSimPointGroupProjection(
-        zs_all, pg, tol=tol, system_offsets=offsets, device=device
+        zs_all,
+        pg,
+        tol=tol,
+        system_offsets=offsets,
+        system_idx=list(range(len(zs_all))),
+        device=device,
     )
 
 
 def collect_ase_fixbondlengths(
     atoms: Atoms, offset: int = 0
-) -> list[tuple[torch.Tensor, torch.Tensor, int]]:
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
     """Extract ASE ``FixBondLengths`` pairs/lengths with global atom indices.
 
     Args:
@@ -586,30 +836,37 @@ def collect_ase_fixbondlengths(
         offset: Atom-index offset for batching into a global index space.
 
     Returns:
-        A list of ``(pairs, lengths, system_index)`` tuples, one per
+        A list of ``(pairs, lengths)`` tuples, one per non-empty
         ``FixBondLengths`` constraint found on ``atoms``. ``pairs`` is a
-        ``(n_bonds, 2)`` long tensor of global atom indices and ``lengths`` is a
-        ``(n_bonds,)`` float64 tensor of target bond lengths (taken from the
-        constraint's cached ``bondlengths`` when present, else measured from the
-        current geometry).
+        ``(n_bonds, 2)`` long tensor of global atom indices (with negative local
+        indices normalized modulo ``len(atoms)`` before adding ``offset``) and
+        ``lengths`` is a ``(n_bonds,)`` float64 tensor of target bond lengths
+        (taken from the constraint's cached ``bondlengths`` when present, else
+        measured from the current geometry).
     """
-    out: list[tuple[torch.Tensor, torch.Tensor, int]] = []
-    for sys_id, constraint in enumerate(atoms.constraints):
+    n_atoms = len(atoms)
+    if n_atoms == 0:
+        return []
+    out: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for constraint in atoms.constraints:
         if not isinstance(constraint, ASEFixBondLengths):
             continue
-        pairs = np.asarray(constraint.pairs, dtype=np.int64) + offset
+        raw_pairs = np.asarray(constraint.pairs, dtype=np.int64)
+        if raw_pairs.size == 0:
+            continue
+        local_pairs = raw_pairs.reshape(-1, 2) % n_atoms
         if getattr(constraint, "bondlengths", None) is not None:
-            lengths = np.asarray(constraint.bondlengths, dtype=np.float64)
+            lengths = np.asarray(constraint.bondlengths, dtype=np.float64).reshape(-1)
         else:
             lengths = np.array(
-                [atoms.get_distance(a, b, mic=True) for a, b in pairs - offset],
+                [atoms.get_distance(int(a), int(b), mic=True) for a, b in local_pairs],
                 dtype=np.float64,
             )
+        global_pairs = local_pairs + offset
         out.append(
             (
-                torch.as_tensor(pairs),
-                torch.as_tensor(lengths),
-                sys_id,
+                torch.as_tensor(global_pairs, dtype=torch.long),
+                torch.as_tensor(lengths, dtype=torch.float64),
             )
         )
     return out
@@ -618,6 +875,8 @@ def collect_ase_fixbondlengths(
 def build_torchsim_fixbondlengths_from_ase_batch(
     atoms_list: Sequence[Atoms],
     device: object,
+    *,
+    fixed_atom_indices: torch.Tensor | Sequence[int] | None = None,
 ) -> TorchSimFixBondLengths | None:
     """Map per-structure ASE ``FixBondLengths`` to one global TorchSim constraint.
 
@@ -628,6 +887,9 @@ def build_torchsim_fixbondlengths_from_ase_batch(
     Args:
         atoms_list: One or more ASE systems in batch order.
         device: ``torch.device`` for the index/length tensors.
+        fixed_atom_indices: Optional global indices of atoms pinned by
+            ``FixAtoms``; these atoms are treated as infinitely massive so bond
+            projections never move them or inject forces onto them.
 
     Returns:
         A :class:`TorchSimFixBondLengths` instance, or ``None`` if no
@@ -638,7 +900,7 @@ def build_torchsim_fixbondlengths_from_ase_batch(
     systems_all: list[torch.Tensor] = []
     offset = 0
     for batch_idx, atoms in enumerate(atoms_list):
-        for pairs, lengths, _sys_id in collect_ase_fixbondlengths(atoms, offset=offset):
+        for pairs, lengths in collect_ase_fixbondlengths(atoms, offset=offset):
             pairs_all.append(pairs)
             lengths_all.append(lengths)
             systems_all.append(
@@ -651,5 +913,6 @@ def build_torchsim_fixbondlengths_from_ase_batch(
         torch.cat(pairs_all),
         torch.cat(lengths_all),
         torch.cat(systems_all),
+        fixed_atom_indices=fixed_atom_indices,
         device=torch.device(device) if device is not None else None,
     )

@@ -15,9 +15,10 @@ from scgo.ase_ga_patches.mutations._common import (
     _IDENTITY_ATOL,
     _accept_connected_candidate,
     _accept_connected_kwargs,
-    _filter_unique_tags,
     _preserves_mobile_connectivity,
     _resolve_op_connectivity_factor,
+    _select_target_group_tags,
+    split_slab_and_mobile,
 )
 from scgo.system_types import SystemType
 
@@ -63,30 +64,37 @@ class ShellSwapMutation(MutationOperator):
         self.max_pair_trials = max_pair_trials
 
     def mutate(self, atoms):
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[: len(atoms) - N]
-        top = atoms[len(atoms) - N :].copy()
+        slab, top_slice, N = split_slab_and_mobile(atoms, self.n_top)
+        if N == 0:
+            return None
+        top = top_slice.copy()
+        top.set_constraint()
         if self.use_tags:
             gather_atoms_by_tag(
                 top,
                 skip_tag=periodic_sheet_tag_to_skip(self.system_type),
             )
 
-        tags = top.get_tags() if self.use_tags else np.arange(N)
+        orig_tags = top.get_tags()
+        group_tags, unique_tags = _select_target_group_tags(
+            orig_tags,
+            use_tags=self.use_tags,
+            target_tags=self.target_tags,
+        )
+        if unique_tags is None:
+            return None
+
         positions = top.get_positions().copy()
         numbers = top.get_atomic_numbers()
         symbols = top.get_chemical_symbols()
         cell = top.get_cell()
         pbc = top.get_pbc()
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
-        if unique_tags is None:
-            return None
 
         group_indices = []
         group_symbols = []
         group_centers = []
         for tag in unique_tags:
-            indices = np.where(tags == tag)[0]
+            indices = np.where(group_tags == tag)[0]
             group_indices.append(indices)
             group_symbols.append("".join(symbols[idx] for idx in indices))
             group_centers.append(np.mean(positions[indices], axis=0))
@@ -134,7 +142,9 @@ class ShellSwapMutation(MutationOperator):
             return None
 
         candidate_pairs.sort(key=lambda item: item[0], reverse=True)
-        n_trials = min(self.max_pair_trials, len(candidate_pairs))
+        n_trials = min(int(self.max_pair_trials), len(candidate_pairs))
+        if n_trials <= 0:
+            return None
         pair_order = self.rng.permutation(n_trials) if n_trials > 1 else np.array([0])
 
         for pair_idx in pair_order:
@@ -155,7 +165,7 @@ class ShellSwapMutation(MutationOperator):
                 positions=new_positions,
                 cell=cell,
                 pbc=pbc,
-                tags=tags,
+                tags=orig_tags,
             )
             if self.blmin is None:
                 if not _preserves_mobile_connectivity(

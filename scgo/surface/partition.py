@@ -18,7 +18,10 @@ from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
+from scgo.surface.layers import (
+    _LAYER_CLUSTER_THRESHOLD_ANG,
+    resolve_slab_mobile_or_fixed_indices,
+)
 
 __all__ = [
     "SlabSearchPartition",
@@ -60,6 +63,8 @@ class SlabSearchPartition:
 
 def resolve_slab_search_partition(
     config: SurfaceSystemConfig,
+    *,
+    layer_cluster_threshold_ang: float = _LAYER_CLUSTER_THRESHOLD_ANG,
 ) -> SlabSearchPartition:
     """Resolve fixed bottom vs mobile top-layer indices for ``config.slab``."""
     validate_slab_search_config(config)
@@ -74,6 +79,7 @@ def resolve_slab_search_partition(
         axis,
         n_relax_top_slab_layers=config.n_relax_top_slab_layers,
         n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
+        threshold=layer_cluster_threshold_ang,
     )
 
     if not mobile:
@@ -111,25 +117,28 @@ def reorder_slab_fixed_then_mobile(
             f"partition.n_slab={partition.n_slab}"
         )
     order = list(partition.fixed_indices) + list(partition.mobile_slab_indices)
-    out = slab[order]
-    out.set_cell(slab.get_cell())
-    out.set_pbc(slab.get_pbc())
-    return out
+    return slab[order]
 
 
 def prepare_slab_search_surface_config(
     config: SurfaceSystemConfig,
+    *,
+    layer_cluster_threshold_ang: float = _LAYER_CLUSTER_THRESHOLD_ANG,
 ) -> tuple[SurfaceSystemConfig, SlabSearchPartition]:
     """Return a config whose slab is ordered ``[fixed...][mobile...]`` plus partition.
 
     Call once at GO/TS setup for ``slab_is_search_target`` system types so GA/BH
     trailing-``n_top`` operators and FixAtoms share the same layout.
     """
-    partition = resolve_slab_search_partition(config)
+    partition = resolve_slab_search_partition(
+        config, layer_cluster_threshold_ang=layer_cluster_threshold_ang
+    )
     reordered = reorder_slab_fixed_then_mobile(config.slab, partition)
     # Rebuild partition on the reordered slab (fixed are a contiguous prefix).
     new_config = replace(config, slab=reordered)
-    new_partition = resolve_slab_search_partition(new_config)
+    new_partition = resolve_slab_search_partition(
+        new_config, layer_cluster_threshold_ang=layer_cluster_threshold_ang
+    )
     # After reorder, fixed indices must be 0..n_fixed-1.
     if list(new_partition.fixed_indices) != list(range(new_partition.n_fixed)):
         raise SCGOValidationError(

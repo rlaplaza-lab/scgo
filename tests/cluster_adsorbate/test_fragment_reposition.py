@@ -83,8 +83,8 @@ def test_fragment_reposition_changes_relative_pose(monkeypatch) -> None:
         rng=default_rng(11),
     )
     out = op.mutate(combined)
-    if out is not None:
-        assert not np.allclose(out.positions[3:5], combined.positions[3:5])
+    assert out is not None
+    assert not np.allclose(out.positions[3:5], combined.positions[3:5])
 
     # Failed mutate uses at most two place_fragment calls with a capped budget.
     calls: list[int] = []
@@ -156,3 +156,69 @@ def test_fragment_reposition_does_not_move_core_on_surface() -> None:
         )
         return
     raise AssertionError("fragment_reposition did not succeed within 40 seeds")
+
+
+def test_fragment_reposition_invalid_n_top_returns_none() -> None:
+    combined, oh_template = _pt3_oh_system()
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    blmin = build_blmin_from_zs(combined.numbers, ratio=0.7)
+    for bad_n_top in (0, -1, len(combined) + 1):
+        op = FragmentRepositionMutation(
+            blmin,
+            bad_n_top,
+            system_type="gas_cluster_adsorbate",
+            adsorbate_definition=ads_def,
+            fragment_templates=[oh_template],
+            rng=default_rng(0),
+        )
+        assert op.mutate(combined) is None
+
+
+def test_fragment_reposition_rejects_cross_fragment_bonding(monkeypatch) -> None:
+    core = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.165, 0.0]],
+        pbc=False,
+    )
+    oh = Atoms("OH", positions=[[1.25, 0.7, 1.9], [1.25, 0.7, 2.86]], pbc=False)
+    h_atom = Atoms("H", positions=[[0.0, 0.0, -1.7]], pbc=False)
+    combined = core + oh + h_atom
+    combined.set_cell([20, 20, 20])
+    combined.set_pbc(False)
+    apply_mobile_core_ads_tags(
+        combined, n_slab=0, n_core=3, ads_fragment_lengths=[2, 1]
+    )
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H", "H"],
+        adsorbate_fragment_lengths=[2, 1],
+    )
+    blmin = build_blmin_from_zs(combined.numbers, ratio=0.7)
+    op = FragmentRepositionMutation(
+        blmin,
+        len(combined),
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        fragment_templates=[oh, h_atom],
+        rng=default_rng(0),
+    )
+
+    # Always move whichever fragment is chosen directly adjacent to the other fragment
+    # (within O-H bonding distance, outside hard clash) so fragment integrity must fail.
+    def _fake_place(_core, frag_tmpl, _rng, _cfg, **_kwargs):
+        placed = frag_tmpl.copy()
+        if len(placed) == 1:
+            # Put H at 0.96 A from O of the OH fragment -> cross-fragment bond.
+            placed.set_positions([[2.21, 0.7, 1.9]])
+        else:
+            # Put OH with O at 0.96 A from the separate H fragment -> cross-fragment bond.
+            placed.set_positions([[0.96, 0.0, -1.7], [0.96, 0.0, -2.66]])
+        return placed
+
+    monkeypatch.setattr(reposition_mod, "place_fragment_on_cluster", _fake_place)
+    assert op.mutate(combined) is None

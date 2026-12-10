@@ -11,8 +11,12 @@ from scgo.ase_ga_patches._tag_gather import (
 )
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
-    _filter_unique_tags,
-    _mobile_clashes,
+    _accept_connected_candidate,
+    _accept_connected_kwargs,
+    _preserves_mobile_connectivity,
+    _resolve_op_connectivity_factor,
+    _select_target_group_tags,
+    split_slab_and_mobile,
     swap_tag_group_centroids,
 )
 from scgo.system_types import SystemType
@@ -84,31 +88,37 @@ class PermutationMutation(MutationOperator):
         than triggering a full redraw of the swap set. The mutation fails
         only when no pair can be applied without a clash.
         """
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[: len(atoms) - N]
-        atoms = atoms[len(atoms) - N :]
+        slab, mobile, N = split_slab_and_mobile(atoms, self.n_top)
+        if N == 0:
+            return None
+        mobile_work = mobile.copy()
+        mobile_work.set_constraint()
         if self.use_tags:
             gather_atoms_by_tag(
-                atoms,
+                mobile_work,
                 skip_tag=periodic_sheet_tag_to_skip(self.system_type),
             )
-        tags = atoms.get_tags() if self.use_tags else np.arange(N)
-        pos_ref = atoms.get_positions()
-        num = atoms.get_atomic_numbers()
-        cell = atoms.get_cell()
-        pbc = atoms.get_pbc()
-        symbols = atoms.get_chemical_symbols()
-
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
+        orig_tags = mobile_work.get_tags()
+        group_tags, unique_tags = _select_target_group_tags(
+            orig_tags,
+            use_tags=self.use_tags,
+            target_tags=self.target_tags,
+        )
         if unique_tags is None:
             return None
+
+        pos_ref = mobile_work.get_positions()
+        num = mobile_work.get_atomic_numbers()
+        cell = mobile_work.get_cell()
+        pbc = mobile_work.get_pbc()
+        symbols = mobile_work.get_chemical_symbols()
 
         n = len(unique_tags)
         swaps = int(np.ceil(n * self.probability / 2.0))
 
         sym = []
         for tag in unique_tags:
-            indices = np.where(tags == tag)[0]
+            indices = np.where(group_tags == tag)[0]
             s = "".join([symbols[j] for j in indices])
             sym.append(s)
 
@@ -125,39 +135,55 @@ class PermutationMutation(MutationOperator):
         ]
 
         pos = pos_ref.copy()
+        use_mic = bool(self._policy.uses_surface)
+        conn_factor = _resolve_op_connectivity_factor(self)
 
         if self.blmin is None:
             # No steric model to validate against; apply the target number of
-            # swaps unconditionally.
+            # swaps while preserving mobile connectivity.
             n_swaps = min(swaps, len(valid_pairs))
             if n_swaps < 1:
                 return None
             pair_indices = self.rng.choice(
                 len(valid_pairs), size=n_swaps, replace=False
             )
+            applied = 0
             for pi_idx in np.atleast_1d(pair_indices):
                 i, j = valid_pairs[int(pi_idx)]
-                swap_tag_group_centroids(pos, tags, unique_tags, i, j)
+                ind1, ind2, shift1, shift2 = swap_tag_group_centroids(
+                    pos, group_tags, unique_tags, i, j
+                )
+                top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
+                if not _preserves_mobile_connectivity(
+                    mobile_work,
+                    top,
+                    use_mic=use_mic,
+                    connectivity_factor=conn_factor,
+                ):
+                    pos[ind1] -= shift1
+                    pos[ind2] -= shift2
+                    continue
+                applied += 1
+            if applied < 1:
+                return None
         else:
             # Incremental application over a single shuffled pass of the
-            # candidate pairs; clashing swaps are reverted and skipped.
+            # candidate pairs; clashing or disconnecting swaps are reverted.
             n_swaps = min(swaps, len(valid_pairs))
+            accept_kwargs = _accept_connected_kwargs(self, slab)
             applied = 0
             for pi_idx in self.rng.permutation(len(valid_pairs)):
                 if applied >= n_swaps:
                     break
                 i, j = valid_pairs[int(pi_idx)]
                 ind1, ind2, shift1, shift2 = swap_tag_group_centroids(
-                    pos, tags, unique_tags, i, j
+                    pos, group_tags, unique_tags, i, j
                 )
 
-                top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=tags)
-                if _mobile_clashes(
-                    top,
-                    blmin=self.blmin,
-                    slab=slab,
-                    test_dist_to_slab=self.test_dist_to_slab,
-                    use_tags=self.use_tags,
+                top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
+                if (
+                    _accept_connected_candidate(mobile_work, top, **accept_kwargs)
+                    is None
                 ):
                     pos[ind1] -= shift1
                     pos[ind2] -= shift2
@@ -167,7 +193,7 @@ class PermutationMutation(MutationOperator):
             if applied < 1:
                 return None
 
-        mutant = slab + Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=tags)
+        mutant = slab + Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
         # Apply centering only for gas-phase systems
         if not self._policy.uses_surface:
             mutant.center()
@@ -186,6 +212,7 @@ class CustomPermutationMutation(PermutationMutation):
         probability=0.4,
         test_dist_to_slab=False,
         use_tags=False,
+        target_tags=None,
         blmin=None,
         rng=None,
         verbose=False,
@@ -195,6 +222,7 @@ class CustomPermutationMutation(PermutationMutation):
             probability=probability,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            target_tags=target_tags,
             blmin=blmin,
             system_type=system_type,
             rng=rng,

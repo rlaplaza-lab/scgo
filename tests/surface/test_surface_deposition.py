@@ -11,7 +11,7 @@ from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 from numpy.random import default_rng
 
 from scgo.algorithms.ga_common import create_ga_pairing
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
@@ -22,6 +22,7 @@ from scgo.surface import deposition as deposition_module
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import attach_slab_constraints
 from scgo.surface.deposition import (
+    _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE,
     _near_surface_rotation_matrix,
     _place_cluster_above_slab,
     create_deposited_cluster,
@@ -29,6 +30,7 @@ from scgo.surface.deposition import (
     slab_surface_extreme,
 )
 from scgo.surface.objectives import adsorption_energy
+from scgo.surface.presets import make_graphene_surface_config
 from scgo.system_types import AdsorbateDefinition
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
 from tests.helpers import build_pt111_slab
@@ -248,63 +250,45 @@ def test_create_deposited_cluster_batch_threaded_is_seed_deterministic(
     assert marks1 == marks2
 
 
-def test_create_deposited_cluster_preserves_adsorbate_symbol_order_with_two_oh(
+def _two_oh_setup(
     pt_slab: Atoms,
-) -> None:
+) -> tuple[list[str], dict, SurfaceSystemConfig, AdsorbateDefinition, list[Atoms]]:
     composition = ["Pt", "Pt", "Pt", "Pt", "Pt", "O", "H", "O", "H"]
-    n_slab = len(pt_slab)
-    dummy = np.vstack([pt_slab.get_positions(), np.zeros((len(composition), 3))])
-    tmpl = Atoms(
-        symbols=list(pt_slab.get_chemical_symbols()) + composition,
-        positions=dummy,
-        cell=pt_slab.cell,
-        pbc=pt_slab.pbc,
-    )
-    idx_top = range(n_slab, n_slab + len(composition))
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, idx_top),
-        ratio_of_covalent_radii=0.7,
-    )
-    cfg = SurfaceSystemConfig(
-        slab=pt_slab,
-        adsorption_height_min=1.0,
-        adsorption_height_max=2.5,
-        max_placement_attempts=500,
-    )
-    rng = default_rng(2026)
-
-    # Use adsorbate definition to preserve order via hierarchical initialization
+    blmin = _build_surface_blmin(pt_slab, composition)
+    cfg = _surface_config(pt_slab, max_placement_attempts=500)
     adsorbate_definition = AdsorbateDefinition(
         core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt"],
         adsorbate_symbols=["O", "H", "O", "H"],
         adsorbate_fragment_lengths=[2, 2],
     )
-
-    # Create a simple fragment template for the adsorbate
-    from ase import Atoms as AtomsClass
-
-    oh1 = AtomsClass(
+    oh1 = Atoms(
         symbols=["O", "H"],
         positions=[[0, 0, 0], [1.0, 0, 0]],
         cell=[10, 10, 10],
         pbc=False,
     )
-    oh2 = AtomsClass(
+    oh2 = Atoms(
         symbols=["O", "H"],
         positions=[[0, 1.0, 0], [1.0, 1.0, 0]],
         cell=[10, 10, 10],
         pbc=False,
     )
-    adsorbate_fragment_template = [oh1, oh2]
+    return composition, blmin, cfg, adsorbate_definition, [oh1, oh2]
 
+
+def test_create_deposited_cluster_preserves_adsorbate_symbol_order_with_two_oh(
+    pt_slab: Atoms,
+) -> None:
+    n_slab = len(pt_slab)
+    composition, blmin, cfg, ads_def, templates = _two_oh_setup(pt_slab)
     ads_sys = create_deposited_cluster(
         composition,
         pt_slab,
         blmin,
-        rng,
+        default_rng(2026),
         cfg,
-        adsorbate_definition=adsorbate_definition,
-        adsorbate_fragment_template=adsorbate_fragment_template,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=templates,
     )
     assert ads_sys is not None
     assert ads_sys.get_chemical_symbols()[n_slab:] == composition
@@ -313,51 +297,8 @@ def test_create_deposited_cluster_preserves_adsorbate_symbol_order_with_two_oh(
 def test_create_deposited_cluster_batch_preserves_adsorbate_symbol_order_with_two_oh(
     pt_slab: Atoms,
 ) -> None:
-    composition = ["Pt", "Pt", "Pt", "Pt", "Pt", "O", "H", "O", "H"]
     n_slab = len(pt_slab)
-    dummy = np.vstack([pt_slab.get_positions(), np.zeros((len(composition), 3))])
-    tmpl = Atoms(
-        symbols=list(pt_slab.get_chemical_symbols()) + composition,
-        positions=dummy,
-        cell=pt_slab.cell,
-        pbc=pt_slab.pbc,
-    )
-    idx_top = range(n_slab, n_slab + len(composition))
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, idx_top),
-        ratio_of_covalent_radii=0.7,
-    )
-    cfg = SurfaceSystemConfig(
-        slab=pt_slab,
-        adsorption_height_min=1.0,
-        adsorption_height_max=2.5,
-        max_placement_attempts=500,
-    )
-
-    # Use adsorbate definition to preserve order via hierarchical initialization
-    adsorbate_definition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt"],
-        adsorbate_symbols=["O", "H", "O", "H"],
-        adsorbate_fragment_lengths=[2, 2],
-    )
-
-    # Create a simple fragment template for the adsorbate
-    from ase import Atoms as AtomsClass
-
-    oh1 = AtomsClass(
-        symbols=["O", "H"],
-        positions=[[0, 0, 0], [1.0, 0, 0]],
-        cell=[10, 10, 10],
-        pbc=False,
-    )
-    oh2 = AtomsClass(
-        symbols=["O", "H"],
-        positions=[[0, 1.0, 0], [1.0, 1.0, 0]],
-        cell=[10, 10, 10],
-        pbc=False,
-    )
-    adsorbate_fragment_template = [oh1, oh2]
-
+    composition, blmin, cfg, ads_def, templates = _two_oh_setup(pt_slab)
     batch = create_deposited_cluster_batch(
         composition,
         pt_slab,
@@ -366,25 +307,29 @@ def test_create_deposited_cluster_batch_preserves_adsorbate_symbol_order_with_tw
         rng=default_rng(2026),
         config=cfg,
         n_jobs=2,
-        adsorbate_definition=adsorbate_definition,
-        adsorbate_fragment_template=adsorbate_fragment_template,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=templates,
     )
     assert len(batch) == 5
     for atoms in batch:
         assert atoms.get_chemical_symbols()[n_slab:] == composition
 
 
-def test_parallel_batch_updates_shared_site_counts(monkeypatch, pt_slab):
-    """Parallel batch init must pass and update batch_site_counts like sequential."""
+def test_parallel_batch_updates_shared_site_counts(
+    monkeypatch: pytest.MonkeyPatch, pt_slab: Atoms
+) -> None:
+    """Parallel workers receive a read-only snapshot; main thread updates counts."""
     composition = ["Pt"]
     blmin = _build_surface_blmin(pt_slab, composition)
     cfg = _surface_config(pt_slab, max_placement_attempts=20)
     site_counts = {"vertex": 0, "edge": 0, "facet": 0}
     call_count = {"n": 0}
 
-    def _fake_create_deposited_cluster(*_args, **kwargs):
+    def _fake_create_deposited_cluster(*_args: Any, **kwargs: Any) -> Atoms:
         call_count["n"] += 1
-        assert kwargs.get("batch_site_counts") is site_counts
+        passed = kwargs.get("batch_site_counts")
+        assert passed == {"vertex": 0, "edge": 0, "facet": 0}
+        assert passed is not site_counts
         mobile = Atoms("Pt", positions=[[0, 0, 3.0]])
         combined = pt_slab + mobile
         set_tags(combined, adsorbate_site_type="vertex")
@@ -405,5 +350,103 @@ def test_parallel_batch_updates_shared_site_counts(monkeypatch, pt_slab):
         batch_site_counts=site_counts,
     )
     assert len(batch) == 3
-    assert call_count["n"] >= 3
+    assert call_count["n"] == 3
     assert site_counts["vertex"] == 3
+
+
+@pytest.mark.parametrize("n_jobs", [1, 2])
+def test_create_deposited_cluster_batch_bounds_outer_retries(
+    monkeypatch: pytest.MonkeyPatch, pt_slab: Atoms, n_jobs: int
+) -> None:
+    """Outer retries must stay bounded (no max_placement_attempts**2 blowup)."""
+    composition = ["Pt"]
+    blmin = _build_surface_blmin(pt_slab, composition)
+    cfg = _surface_config(pt_slab, max_placement_attempts=500)
+    calls = {"n": 0}
+
+    def _always_fail(*_args: Any, **_kwargs: Any) -> None:
+        calls["n"] += 1
+        return None
+
+    monkeypatch.setattr(deposition_module, "create_deposited_cluster", _always_fail)
+
+    n_structures = 2
+    with pytest.raises(SCGORuntimeError):
+        create_deposited_cluster_batch(
+            composition,
+            pt_slab,
+            blmin,
+            n_structures=n_structures,
+            rng=default_rng(0),
+            config=cfg,
+            n_jobs=n_jobs,
+        )
+    assert calls["n"] == n_structures * _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE
+
+
+def test_connectivity_factor_propagates_to_ca_when_ca_omitted(
+    monkeypatch: pytest.MonkeyPatch, pt_slab: Atoms
+) -> None:
+    """When cluster_adsorbate_config is omitted, surface connectivity_factor propagates."""
+    custom_cf = 1.45
+    cfg = SurfaceSystemConfig(
+        slab=pt_slab,
+        max_placement_attempts=1,
+        structure_connectivity_factor=custom_cf,
+    )
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]])
+    seen_cf: list[float] = []
+
+    def _spy_build(
+        _ads_def: Any,
+        _rng: Any,
+        _glob: Any,
+        _tmpl: Any,
+        ca_cfg: Any,
+        **_kwargs: Any,
+    ) -> None:
+        seen_cf.append(float(ca_cfg.structure_connectivity_factor.global_factor))
+        return None
+
+    monkeypatch.setattr(
+        deposition_module, "build_hierarchical_core_fragment_cluster", _spy_build
+    )
+    blmin = _build_surface_blmin(pt_slab, ["Pt", "Pt", "O", "H"])
+    assert (
+        create_deposited_cluster(
+            ["Pt", "Pt", "O", "H"],
+            pt_slab,
+            blmin,
+            default_rng(0),
+            cfg,
+            adsorbate_definition=ads_def,
+            adsorbate_fragment_template=[oh],
+        )
+        is None
+    )
+    assert seen_cf == [pytest.approx(custom_cf)]
+
+
+def test_single_atom_defect_bias_has_positive_lateral_jitter() -> None:
+    cfg = make_graphene_surface_config(
+        nx=3, ny=3, monovacancy=True, defect_bias_probability=1.0
+    )
+    slab = cfg.slab
+    vac = np.asarray(slab.info["vacancy_cartesian_angstrom"], dtype=float)
+    slab_top = slab_surface_extreme(slab, 2, upper=True)
+    placed = _place_cluster_above_slab(
+        cluster_positions=np.zeros((1, 3), dtype=float),
+        slab=slab,
+        slab_top=slab_top,
+        axis=2,
+        rng=default_rng(11),
+        config=cfg,
+        cluster_atomic_numbers=np.array([78], dtype=int),
+    )
+    lateral_offset = float(np.linalg.norm(placed[0, :2] - vac[:2]))
+    assert lateral_offset == pytest.approx(0.2, abs=1e-9)

@@ -7,7 +7,10 @@ import pytest
 from ase import Atoms
 from numpy.random import default_rng
 
-from scgo.cluster_adsorbate.feasibility import validate_adsorbate_placement_feasibility
+from scgo.cluster_adsorbate.feasibility import (
+    estimate_fragment_footprint_radius,
+    validate_adsorbate_placement_feasibility,
+)
 from scgo.cluster_adsorbate.hierarchical import (
     build_hierarchical_core_fragment_cluster,
     build_hierarchical_core_fragment_cluster_batch,
@@ -139,9 +142,44 @@ def test_feasibility_rejects_too_many_fragments_on_tiny_core() -> None:
     with pytest.raises(SCGOValidationError, match="heuristic site capacity"):
         validate_adsorbate_placement_feasibility(
             ["Pt"],
-            [1, 1, 1],
+            [2, 2, 2],
             [_oh_template(), _oh_template(), _oh_template()],
         )
+
+
+def test_feasibility_capacity_is_monotonic_and_supports_anchor_index() -> None:
+    """Heuristic core capacity never decreases as core size grows."""
+    # n_core=4 must allow at least as many fragments as n_core=3 (2 fragments).
+    validate_adsorbate_placement_feasibility(["Pt"] * 3, [2, 2])
+    validate_adsorbate_placement_feasibility(["Pt"] * 4, [2, 2])
+    oh = _oh_template()
+    r0 = estimate_fragment_footprint_radius(oh, anchor_index=0)
+    r1 = estimate_fragment_footprint_radius(oh, anchor_index=1)
+    assert r0 > 0.0 and r1 == pytest.approx(r0)
+
+
+def test_adsorbate_only_single_call_forwards_counts_and_metadata() -> None:
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H", "O", "H"],
+        adsorbate_fragment_lengths=[2, 2],
+    )
+    counts = {"vertex": 0, "edge": 0, "facet": 0, "directional_fallback": 0}
+    metadata: dict[str, str] = {}
+    out = build_hierarchical_core_fragment_cluster(
+        ads_def,
+        default_rng(3),
+        "**/*.db",
+        [_oh_template(), _oh_template(2.2)],
+        None,
+        max_placement_attempts=200,
+        batch_site_counts=counts,
+        placement_metadata=metadata,
+    )
+    assert out is not None
+    assert sum(counts.values()) == 1
+    assert "site_type" in metadata
+    assert "site_types" in metadata
 
 
 def test_build_adsorbate_definition_runs_feasibility() -> None:

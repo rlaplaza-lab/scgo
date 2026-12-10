@@ -218,7 +218,7 @@ def test_symmetrize_cluster_core_rms() -> None:
 
 def test_dinfh_contains_c2v_without_rewrite() -> None:
     """A linear Dinfh molecule already contains C2v; validation must not move atoms."""
-    atoms = Atoms("CO2", positions=[[0, 0, -1.16], [0, 0, 0], [0, 0, 1.16]])
+    atoms = Atoms("CO2", positions=[[0, 0, 0], [0, 0, -1.16], [0, 0, 1.16]])
     before = atoms.get_positions().copy()
     out = apply_point_group_validation(
         atoms,
@@ -230,7 +230,7 @@ def test_dinfh_contains_c2v_without_rewrite() -> None:
         ),
     )
     assert (out.get_positions() == before).all()
-    assert get_tag(out, TAG_POINT_GROUP) in {"Dinfh", "Cinfv", "C2v"}
+    assert get_tag(out, TAG_POINT_GROUP) == "Dinfh"
 
 
 def test_apply_symmetry_tags_clears_target() -> None:

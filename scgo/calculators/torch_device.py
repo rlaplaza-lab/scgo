@@ -2,24 +2,36 @@
 
 from __future__ import annotations
 
-try:
-    import torch
-except ImportError:
-    torch = None  # PyTorch unavailable; module still importable.
+from typing import Any
 
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
+
+torch: Any
+try:
+    import torch as _torch
+
+    torch = _torch
+except ImportError:
+    torch = None  # PyTorch unavailable; module still importable.
 
 
 def _normalize_device_str(device: str | object) -> str:
     return str(device).strip().lower()
 
 
+def _has_valid_index(device_str: str, prefix: str) -> bool:
+    if not device_str.startswith(f"{prefix}:"):
+        return False
+    suffix = device_str[len(prefix) + 1 :]
+    return suffix.isdigit()
+
+
 def _is_supported(device_str: str, *, allow_mps: bool) -> bool:
     if device_str == "cpu":
         return True
-    if device_str == "mps":
+    if device_str in ("mps", "mps:0"):
         return allow_mps
-    return device_str == "cuda" or device_str.startswith("cuda:")
+    return device_str == "cuda" or _has_valid_index(device_str, "cuda")
 
 
 def resolve_torch_device(

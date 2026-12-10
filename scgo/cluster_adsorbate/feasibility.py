@@ -12,12 +12,17 @@ from scgo.initialization.atomic_radii import get_covalent_radius, get_vdw_radius
 from scgo.utils.messages import validation_context_prefix
 
 
-def estimate_fragment_footprint_radius(fragment: Atoms) -> float:
+def estimate_fragment_footprint_radius(fragment: Atoms, anchor_index: int = 0) -> float:
     """Estimate minimum separation radius (Å) for placing a rigid fragment."""
     if len(fragment) == 0:
         return 0.0
+    if not (0 <= anchor_index < len(fragment)):
+        raise SCGOValidationError(
+            f"anchor_index={anchor_index} invalid for fragment with "
+            f"{len(fragment)} atoms"
+        )
     pos = fragment.get_positions()
-    anchor = pos[0]
+    anchor = pos[int(anchor_index)]
     max_extent = float(np.max(np.linalg.norm(pos - anchor, axis=1)))
     symbols = fragment.get_chemical_symbols()
     vdw_pad = max(get_vdw_radius(s) for s in symbols)
@@ -66,7 +71,7 @@ def validate_adsorbate_placement_feasibility(
                 )
         return
 
-    max_by_size = max(1, n_core) if n_core < 4 else max(1, (n_core + 1) // 2)
+    max_by_size = max(min(n_core, 2), (n_core + 1) // 2)
 
     if n_frags > max_by_size:
         raise SCGOValidationError(

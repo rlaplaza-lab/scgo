@@ -88,6 +88,8 @@ def parse_composition_arg(comp_str: str) -> list[str]:
 
     if "," in comp_str:
         parts = [p.strip() for p in comp_str.split(",") if p.strip()]
+        if not parts:
+            raise _compact_formula_error(comp_str, "Empty composition string.")
         normalized = [p[0].upper() + p[1:].lower() for p in parts]
         unknown = [p for p in normalized if p not in atomic_numbers]
         if unknown:
@@ -96,7 +98,7 @@ def parse_composition_arg(comp_str: str) -> list[str]:
             )
         return normalized
 
-    if re.search(r"([A-Za-z]{1,2})0(?![0-9])", comp_str):
+    if re.search(r"([A-Za-z]{1,2})0+(?![0-9])", comp_str):
         raise _compact_formula_error(comp_str, "Zero atom count is not allowed.")
 
     if comp_str == comp_str.lower():
@@ -128,8 +130,13 @@ def _as_composition(
     composition: CompositionInput, *, allow_empty: bool = False
 ) -> list[str]:
     if isinstance(composition, Atoms):
-        return list(composition.get_chemical_symbols())
+        symbols = list(composition.get_chemical_symbols())
+        if not symbols and not allow_empty:
+            raise SCGOValidationError("composition Atoms must not be empty")
+        return symbols
     if isinstance(composition, str):
+        if allow_empty and not composition.strip():
+            return []
         return parse_composition_arg(composition)
     if isinstance(composition, list):
         if not composition and not allow_empty:

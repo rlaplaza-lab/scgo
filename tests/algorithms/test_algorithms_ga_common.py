@@ -290,3 +290,113 @@ def test_layer_stacking_cutoff_follows_template_physics() -> None:
         use_mic=True,
     )
     assert pt_cut is None
+
+
+def test_mutation_draw_probabilities_zero_weight_stays_zero() -> None:
+    """Uniform exploration floor applies only to positive-weight operators."""
+    from ase_ga.offspring_creator import OperationSelector
+
+    from scgo.algorithms.ga_common import (
+        _mutation_draw_probabilities,
+        draw_successful_mutation,
+    )
+
+    probs = _mutation_draw_probabilities(np.array([0.75, 0.25, 0.0, 0.0]))
+    assert probs[0] == pytest.approx(0.8 * 0.75 + 0.2 / 2)
+    assert probs[1] == pytest.approx(0.8 * 0.25 + 0.2 / 2)
+    assert probs[2] == 0.0
+    assert probs[3] == 0.0
+    assert float(np.sum(probs)) == pytest.approx(1.0)
+
+    # Zero-weight operators must never be drawn even if all active operators fail.
+    class _FailOp:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def mutate(self, atoms: Atoms) -> Atoms | None:
+            self.calls += 1
+            return None
+
+    active_op, zero_op = _FailOp(), _FailOp()
+    selector = OperationSelector(
+        [1.0, 0.0], [active_op, zero_op], rng=np.random.default_rng(0)
+    )
+    parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    mutant, tried = draw_successful_mutation(
+        selector, parent, {0: "rattle", 1: "in_plane_rotate"}, max_tries=3
+    )
+    assert mutant is None
+    assert tried == ["rattle"]
+    assert active_op.calls == 1
+    assert zero_op.calls == 0
+
+
+def test_apply_adaptive_operator_params_preserves_adsorbate_move_scale() -> None:
+    """Adaptive parameter updates keep policy.adsorbate_move_scale on non-partitioned ads ops."""
+    from scgo.algorithms.ga_common import (
+        apply_adaptive_operator_params,
+        create_mutation_operators,
+    )
+    from scgo.system_types import get_system_policy
+
+    # Non-partitioned surface_adsorbate (adsorbate_definition=None) applies
+    # policy.adsorbate_move_scale < 1.0 to rattle / anisotropic_rattle.
+    policy = get_system_policy("surface_adsorbate")
+    assert policy.constrain_adsorbate_moves
+    assert policy.adsorbate_move_scale < 1.0
+
+    # Use a cluster system type with constrain_adsorbate_moves (or surface_cluster_adsorbate
+    # without adsorbate_definition) where anisotropic_rattle is also registered.
+    cluster_policy = get_system_policy("surface_cluster_adsorbate")
+    assert cluster_policy.constrain_adsorbate_moves
+    scale = cluster_policy.adsorbate_move_scale
+    assert scale < 1.0
+
+    ops, name_map = create_mutation_operators(
+        composition=["O", "H"],
+        n_to_optimize=2,
+        blmin={(1, 1): 0.5, (1, 8): 0.7, (8, 8): 0.9},
+        rng=np.random.default_rng(0),
+        use_adaptive=True,
+        system_type="surface_cluster_adsorbate",
+        n_slab=4,
+        adsorbate_definition=None,
+    )
+    assert "rattle" in name_map
+    assert "anisotropic_rattle" in name_map
+
+    apply_adaptive_operator_params(
+        ops,
+        name_map,
+        {
+            "rattle_strength": 0.9,
+            "rattle_prop": 0.5,
+            "anisotropic_in_plane_strength": 1.2,
+            "anisotropic_normal_strength": 0.3,
+            "anisotropic_rattle_prop": 0.6,
+        },
+    )
+    rattle_op = ops[name_map["rattle"]]
+    aniso_op = ops[name_map["anisotropic_rattle"]]
+    assert rattle_op.rattle_strength == pytest.approx(0.9 * scale)
+    assert rattle_op.rattle_prop == pytest.approx(0.5 * scale)
+    assert aniso_op.in_plane_strength == pytest.approx(1.2 * scale)
+    assert aniso_op.normal_strength == pytest.approx(0.3 * scale)
+    assert aniso_op.rattle_prop == pytest.approx(0.6 * scale)
+
+
+def test_extract_constraint_index_lists_empty_and_deduplicates_bonds() -> None:
+    """Empty Atoms does not ZeroDivisionError; duplicate FixBondLengths pairs deduplicate."""
+    from ase.constraints import FixBondLengths
+
+    from scgo.algorithms.ga_common import extract_constraint_index_lists
+
+    assert extract_constraint_index_lists(Atoms()) == {
+        "fix_atoms_indices": [],
+        "fix_bond_lengths_pairs": [],
+    }
+
+    dimer = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    dimer.set_constraint([FixBondLengths([(0, 1), (1, 0), (0, -1)])])
+    extracted = extract_constraint_index_lists(dimer)
+    assert extracted["fix_bond_lengths_pairs"] == [[0, 1]]

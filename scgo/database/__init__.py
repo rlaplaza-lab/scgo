@@ -16,7 +16,6 @@ from scgo.database.connection import (
 )
 from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.database.discovery import (
-    clear_discovery_cache,
     discover_db_files,
     list_discovered_db_paths_with_run,
 )
@@ -48,7 +47,6 @@ __all__ = [
     "load_reference_structures",
     "discover_db_files",
     "list_discovered_db_paths_with_run",
-    "clear_discovery_cache",
     "SCGODatabaseManager",
     "database_transaction",
     "HPC_DATABASE_EXCEPTIONS",

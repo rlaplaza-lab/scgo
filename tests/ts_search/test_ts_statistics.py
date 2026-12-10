@@ -19,3 +19,32 @@ def test_compute_ts_statistics_requires_explicit_success_status() -> None:
     assert stats["min_barrier"] == 0.2
     assert stats["max_barrier"] == 0.2
     assert stats["avg_barrier"] == 0.2
+
+
+def test_compute_ts_statistics_filters_non_finite_barriers() -> None:
+    """Non-finite (NaN / Inf) barriers must not corrupt min/max/avg stats."""
+    stats = compute_ts_statistics(
+        [
+            {
+                "status": "success",
+                "barrier_height": float("nan"),
+                "neb_converged": True,
+            },
+            {
+                "status": "success",
+                "barrier_height": float("inf"),
+                "neb_converged": True,
+            },
+            {
+                "status": "success",
+                "barrier_height": float("-inf"),
+                "neb_converged": True,
+            },
+            {"status": "success", "barrier_height": 0.4, "neb_converged": True},
+            {"status": "success", "barrier_height": 0.6, "neb_converged": True},
+        ]
+    )
+    assert stats["successful_ts"] == 5
+    assert stats["min_barrier"] == 0.4
+    assert stats["max_barrier"] == 0.6
+    assert stats["avg_barrier"] == 0.5

@@ -360,3 +360,34 @@ def test_operator_credit_snapshot_is_independent_of_later_decay() -> None:
     frozen = snapshot_operator_credit(stats)
     stats["rattle"]["trials"] = 99
     assert frozen["rattle"]["trials"] == 4
+
+
+def test_scale_weights_by_operator_credit_missing_trials_key() -> None:
+    scaled = scale_weights_by_operator_credit(
+        [0.5, 0.5],
+        ["partial", "missing"],
+        {"partial": {"unique": 2}},
+    )
+    assert scaled == pytest.approx([0.5, 0.5])
+
+
+def test_get_adaptive_mutation_config_returns_native_python_floats() -> None:
+    for stagnant in (0, 8):
+        config = get_adaptive_mutation_config(
+            ["Pt"] * 6,
+            current_generation=2,
+            total_generations=10,
+            generations_without_improvement=stagnant,
+        )
+        for key in (
+            "mutation_probability",
+            "rattle_strength",
+            "rattle_prop",
+            "anisotropic_in_plane_strength",
+            "anisotropic_normal_strength",
+            "anisotropic_rattle_prop",
+            "exploratory_crossover_probability",
+            "unary_offspring_fraction",
+            "permutation_probability",
+        ):
+            assert type(config[key]) is float, f"{key} was {type(config[key])}"

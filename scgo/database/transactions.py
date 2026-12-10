@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 
@@ -27,10 +29,11 @@ def database_transaction(
     """Context manager for a transaction.
 
     When the underlying connection already has a transaction open (ASE keeps one
-    pending after its own writes), the context manager *joins* it: no ``BEGIN``
-    is issued and commit/rollback are left to the owner of the outer
-    transaction. Only a transaction started here is committed or rolled back
-    here.
+    pending after its own writes), the context manager wraps the nested work in
+    a unique SQLite ``SAVEPOINT``: normal exit releases the savepoint into the
+    outer transaction (leaving commit to the outer owner), while any exception
+    rolls back to and releases the savepoint so retries never duplicate partial
+    writes.
 
     Args:
         db: ASE ``DataConnection`` whose backend (``db.c``) exposes
@@ -40,41 +43,63 @@ def database_transaction(
 
     Yields:
         sqlite3.Connection: Raw connection. Commits on success and rolls back on
-        error, unless an outer transaction was already open.
+        error (or releases / rolls back the nested savepoint).
 
     Raises:
         SCGOValidationError: If ``db`` has no usable connection, or if
-            ``isolation_level`` is not a valid SQLite isolation level.
+            ``isolation_level`` is not a valid SQLite isolation level string.
     """
     if not hasattr(db, "c") or db.c is None:
         raise SCGOValidationError("Invalid database connection")
 
-    if isolation_level.upper() not in _VALID_ISOLATION_LEVELS:
+    if (
+        not isinstance(isolation_level, str)
+        or isolation_level.upper() not in _VALID_ISOLATION_LEVELS
+    ):
         raise SCGOValidationError(
             f"Invalid isolation level: {isolation_level!r}. "
             f"Must be one of {sorted(_VALID_ISOLATION_LEVELS)}"
         )
 
+    level = isolation_level.upper()
+
     # Use managed_connection() to get actual SQLite connection
     with db.c.managed_connection() as conn:
-        started = not conn.in_transaction
+        started = False
+        savepoint: str | None = None
+        savepoint_active = False
         try:
-            if started:
-                conn.execute(f"BEGIN {isolation_level.upper()}")
-                logger.debug("Started %s transaction", isolation_level)
+            if not conn.in_transaction:
+                conn.execute(f"BEGIN {level}")
+                started = True
+                logger.debug("Started %s transaction", level)
             else:
+                savepoint = f"scgo_sp_{uuid.uuid4().hex}"
+                conn.execute(f"SAVEPOINT {savepoint}")
+                savepoint_active = True
                 logger.debug(
-                    "Joining transaction already open on the connection; "
-                    "commit/rollback is left to its owner"
+                    "Started savepoint %s inside an existing transaction",
+                    savepoint,
                 )
 
-            yield conn  # Yield connection instead of db
+            yield conn
 
             if started:
                 conn.commit()
                 logger.debug("Transaction committed")
-        except Exception:  # broad by design: rollback then re-raise the original error
+            elif savepoint_active and savepoint is not None:
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                logger.debug("Released savepoint %s", savepoint)
+        except (
+            BaseException
+        ):  # broad by design: rollback then re-raise the original error
             if started:
-                conn.rollback()
+                with contextlib.suppress(sqlite3.Error):
+                    conn.rollback()
                 logger.debug("Transaction rolled back")
+            elif savepoint_active and savepoint is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+                logger.debug("Rolled back savepoint %s", savepoint)
             raise

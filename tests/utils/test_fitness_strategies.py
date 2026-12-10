@@ -202,3 +202,21 @@ def test_fitness_storage_persistence():
     atoms_copy = atoms.copy()
     assert get_fitness_from_atoms(atoms_copy) == pytest.approx(10.5)
     assert atoms_copy.info["fitness_strategy"] == "high_energy"
+
+
+def test_get_fitness_from_atoms_handles_none_in_info():
+    """Explicit None in atoms.info['fitness'] falls back to tags or default."""
+    atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
+    atoms.info["fitness"] = None
+    assert get_fitness_from_atoms(atoms, default=-5.0) == pytest.approx(-5.0)
+
+    set_tags(atoms, fitness=3.25)
+    assert get_fitness_from_atoms(atoms, default=-5.0) == pytest.approx(3.25)
+
+
+@pytest.mark.parametrize("bad_strategy", [None, 123, 3.14])
+def test_calculate_fitness_rejects_non_string_strategy(bad_strategy):
+    """Non-string invalid strategies raise SCGOValidationError, not AssertionError."""
+    atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    with pytest.raises(SCGOValidationError, match="must be one of"):
+        calculate_fitness(-1.0, atoms, bad_strategy)

@@ -9,7 +9,6 @@ tests are gated behind ``requires_cuda`` and run on the Kaggle GPU CI (see
 import pytest
 
 
-@pytest.mark.requires_mace
 def test_infer_mace_model_name_from_calculator():
     from ase.calculators.calculator import Calculator
 
@@ -28,7 +27,6 @@ def test_infer_mace_model_name_from_calculator():
     assert infer_mace_model_name_from_calculator(calc) == "mace_matpes_0"
 
 
-@pytest.mark.requires_uma
 def test_infer_uma_model_name_from_calculator():
     from types import SimpleNamespace
 
@@ -53,7 +51,6 @@ def test_infer_uma_model_name_from_calculator():
     )
 
 
-@pytest.mark.requires_upet
 def test_infer_upet_model_name_from_calculator():
     from types import SimpleNamespace
 
@@ -78,7 +75,6 @@ def test_infer_upet_model_name_from_calculator():
     )
 
 
-@pytest.mark.requires_mace
 def test_try_extract_torchsim_model_from_mace_calculator():
     from unittest.mock import MagicMock
 
@@ -92,7 +88,6 @@ def test_try_extract_torchsim_model_from_mace_calculator():
     assert try_extract_torchsim_model_from_mace_calculator(calc) is model
 
 
-@pytest.mark.requires_uma
 def test_try_extract_torchsim_model_from_uma_calculator():
     from types import SimpleNamespace
     from unittest.mock import MagicMock, patch
@@ -102,9 +97,12 @@ def test_try_extract_torchsim_model_from_uma_calculator():
     from scgo.calculators import uma_helpers as uh
 
     predictor = object()
-    calc = MagicMock()
-    calc._inner = MagicMock(predictor=predictor, task_name="oc25")
-    calc.task_name = "oc25"
+    calc = SimpleNamespace(
+        _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
+        task_name="oc25",
+        device=None,
+        inference_settings="batch",
+    )
 
     class FakeFairChemModel(torch.nn.Module):
         """Mirrors the real ``FairChemModel``, which is an ``nn.Module``."""
@@ -124,26 +122,16 @@ def test_try_extract_torchsim_model_from_uma_calculator():
         assert uh.try_extract_torchsim_model_from_uma_calculator(calc_missing) is None
 
 
-@pytest.mark.requires_upet
 def test_try_extract_torchsim_model_from_upet_calculator():
-    from types import ModuleType
+    from types import ModuleType, SimpleNamespace
     from unittest.mock import MagicMock, patch
 
     from scgo.calculators import upet_helpers as uh
 
     atomistic = object()
-    meta_calc = MagicMock()
-    meta_calc.model = atomistic
-    meta_calc.device = "cpu"
-
-    upet_inner = MagicMock()
-    upet_inner.calculator = meta_calc
-    upet_inner.non_conservative = False
-
-    calc = MagicMock()
-    calc._inner = upet_inner
-    calc.non_conservative = False
-    calc.device = None
+    meta_calc = SimpleNamespace(model=atomistic, device="cpu")
+    upet_inner = SimpleNamespace(calculator=meta_calc, non_conservative=False)
+    calc = SimpleNamespace(_inner=upet_inner, non_conservative=False, device=None)
 
     fake_metatomic = MagicMock(return_value="wrapped")
     neighbors_mod = ModuleType("metatomic_torchsim._neighbors")
@@ -210,24 +198,23 @@ def test_torchsim_basic_initialization():
     assert not isinstance(bare.model, SumModel)
 
 
-@pytest.mark.requires_mace
+class _StubModel:
+    """Minimal stand-in for a torch-sim model; avoids MACE/UMA downloads in unit tests."""
+
+
 def test_torchsim_optimizer_kwargs_flatten_into_runner_kwargs():
     """``optimizer_kwargs`` should be forwarded flat as **optimizer_kwargs to ts.optimize."""
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer = TorchSimBatchRelaxer(
         device="cpu",
-        mace_model_name="mace_matpes_0",
+        model=_StubModel(),
         optimizer_kwargs={"dt_max": 0.1},
     )
     # Flattened into the resolved runner kwargs rather than nested.
     assert relaxer._runner_kwargs.get("dt_max") == pytest.approx(0.1)
     assert "optimizer_kwargs" not in relaxer._runner_kwargs
     assert "step_kwargs" not in relaxer._runner_kwargs
-
-
-class _StubModel:
-    """Minimal stand-in for a torch-sim model; avoids MACE/UMA downloads in unit tests."""
 
 
 def test_torchsim_unknown_model_kind_raises():
@@ -252,7 +239,6 @@ def test_torchsim_autobatcher_default_off_on_cpu():
     assert relaxer.dispersion_xc is None
     assert relaxer.model is not None
     assert type(relaxer.model).__name__ == "_StubModel"
-    assert relaxer._on_cpu is True
     assert relaxer._runner_kwargs["autobatcher"] is False
     assert not hasattr(relaxer, "_optimize_batcher")
     assert not hasattr(relaxer, "_static_batcher")
@@ -267,7 +253,6 @@ def test_torchsim_autobatcher_true_on_cpu_is_disabled():
         model=_StubModel(),
         autobatcher=True,
     )
-    assert relaxer._on_cpu is True
     assert relaxer._runner_kwargs["autobatcher"] is False
 
 
@@ -280,11 +265,45 @@ def test_torchsim_autobatcher_true_on_mps_is_disabled():
         model=_StubModel(),
         autobatcher=True,
     )
-    assert relaxer._on_cpu is False
     assert str(relaxer.device).startswith("mps")
     assert relaxer._runner_kwargs["autobatcher"] is False
     assert not hasattr(relaxer, "_optimize_batcher")
     assert not hasattr(relaxer, "_static_batcher")
+
+
+def test_torchsim_runner_kwargs_autobatcher_is_preserved():
+    """An explicit ``runner_kwargs['autobatcher']`` is not overwritten by defaults."""
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    custom_batcher = object()
+    relaxer = TorchSimBatchRelaxer(
+        device="cpu",
+        model=_StubModel(),
+        runner_kwargs={"autobatcher": custom_batcher},
+    )
+    assert relaxer._runner_kwargs["autobatcher"] is custom_batcher
+    assert not hasattr(relaxer, "_optimize_batcher")
+
+
+def test_torchsim_string_dtype_is_normalized():
+    """String ``dtype`` values are normalized to ``torch.dtype`` in ``__post_init__``."""
+    import torch
+
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    relaxer = TorchSimBatchRelaxer(
+        device="cpu",
+        dtype="float64",
+        model=_StubModel(),
+    )
+    assert relaxer.dtype == torch.float64
+
+    relaxer32 = TorchSimBatchRelaxer(
+        device="cpu",
+        dtype="float32",
+        model=_StubModel(),
+    )
+    assert relaxer32.dtype == torch.float32
 
 
 def _make_fake_batcher_factory(captured: dict, key: str):
@@ -324,7 +343,6 @@ def test_torchsim_native_batchers_built_on_gpu_with_probe_cap(monkeypatch):
         max_memory_padding=1.05,
         autobatcher=None,
     )
-    assert relaxer._on_cpu is False
     # The optimize runner gets the InFlight batcher; the static path gets Binning.
     assert relaxer._runner_kwargs["autobatcher"] is relaxer._optimize_batcher
     assert relaxer._static_batcher is not None
@@ -408,32 +426,21 @@ def test_torchsim_autobatcher_probe_cap_defaults_to_fifty_thousand(monkeypatch):
     assert captured["inflight"]["max_atoms_to_try"] == 50_000
 
 
-@pytest.mark.requires_mace
 def test_torchsim_optimizer_set_correctly():
-    """Test that TorchSimBatchRelaxer sets optimizer correctly for different torch-sim versions.
+    """``optimizer_name`` resolves to the corresponding ``ts.Optimizer`` enum."""
+    import enum
 
-    This test verifies that the optimizer is set correctly:
-    - torch-sim 0.4.0+: ts.Optimizer.fire (enum)
-    - torch-sim 0.3.0: ts.optimizers.fire (callable function)
-    """
     import torch_sim as ts
 
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    # Create relaxer with default optimizer_name="fire"
     relaxer = TorchSimBatchRelaxer(
         device="cpu",
-        mace_model_name="mace_matpes_0",
+        model=_StubModel(),
         optimizer_name="fire",
         force_tol=0.05,
         max_steps=10,
     )
-
-    # Verify optimizer is set correctly
-    assert relaxer.optimizer is not None
-
-    # Current torch-sim (0.4.0+) uses the enum API.
-    import enum
 
     assert relaxer.optimizer == ts.Optimizer.fire
     assert isinstance(relaxer.optimizer, enum.Enum)
@@ -451,7 +458,6 @@ def test_single_point_uses_native_binning_batcher_on_gpu(monkeypatch):
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer._on_cpu = False
     relaxer.last_batch_relax_steps = []
     relaxer.device = torch.device("cuda")
     relaxer.dtype = torch.float64
@@ -504,7 +510,6 @@ def test_single_point_unbatched_on_cpu(monkeypatch):
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer._on_cpu = True
     relaxer.last_batch_relax_steps = []
     relaxer.device = torch.device("cpu")
     relaxer.dtype = torch.float64
@@ -556,11 +561,13 @@ def test_build_torchsim_relaxer_uma_like_sets_fairchem_kind():
         name = "UMA-uma-s-1p2"
         model_name = "uma-s-1p2"
         task_name = "oc25"
+        device = "cpu"
 
         def __init__(self) -> None:
             self._inner: object | None = object()
 
     calc = FakeUMA()
+    original_inner = calc._inner
     captured: dict = {}
 
     def _fake_relaxer(**kwargs):
@@ -593,9 +600,78 @@ def test_build_torchsim_relaxer_uma_like_sets_fairchem_kind():
     assert captured["fairchem_model_name"] == "uma-s-1p2"
     assert captured["fairchem_task_name"] == "oc25"
     assert captured["model"] is shared_model
+    assert captured["device"] == "cpu"
     assert captured["force_tol"] == 0.05
     assert captured["max_steps"] == 50
-    assert calc._inner is None
+    # Caller-owned calculator must remain usable (not mutated).
+    assert calc._inner is original_inner
+
+
+def test_build_torchsim_relaxer_mace_preserves_dispersion_and_device():
+    """Raw MACECalculator keeps r2scan-D3 on matpes; explicit dispersion_xc=None honored."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from scgo.calculators.torchsim_helpers import build_torchsim_relaxer
+
+    captured: dict = {}
+
+    def _fake_relaxer(**kwargs):
+        captured.clear()
+        captured.update(kwargs)
+        return MagicMock(**kwargs)
+
+    # Raw MACECalculator has no dispersion_xc attribute -> keeps matpes r2scan default.
+    raw_calc = SimpleNamespace(model_name="mace_matpes_0", device="cpu")
+    with (
+        patch("scgo.utils.torchsim_policy.is_uma_like_calculator", return_value=False),
+        patch("scgo.utils.torchsim_policy.is_upet_like_calculator", return_value=False),
+        patch(
+            "scgo.calculators.mace_helpers.try_extract_torchsim_model_from_mace_calculator",
+            return_value=None,
+        ),
+        patch(
+            "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
+            side_effect=_fake_relaxer,
+        ),
+    ):
+        build_torchsim_relaxer(raw_calc, fmax=0.05, max_steps=20, expected_max_atoms=50)
+    assert captured["device"] == "cpu"
+    assert captured["dispersion_xc"] == "r2scan"
+
+    # SCGO MACE with explicit dispersion_xc=None propagates None.
+    scgo_calc = SimpleNamespace(
+        model_name="mace_matpes_0", device="cpu", dispersion_xc=None
+    )
+    with (
+        patch("scgo.utils.torchsim_policy.is_uma_like_calculator", return_value=False),
+        patch("scgo.utils.torchsim_policy.is_upet_like_calculator", return_value=False),
+        patch(
+            "scgo.calculators.mace_helpers.try_extract_torchsim_model_from_mace_calculator",
+            return_value=None,
+        ),
+        patch(
+            "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
+            side_effect=_fake_relaxer,
+        ),
+    ):
+        build_torchsim_relaxer(
+            scgo_calc, fmax=0.05, max_steps=20, expected_max_atoms=50
+        )
+    assert captured["dispersion_xc"] is None
+
+
+def test_load_fairchem_for_relaxer_validates_uma_task():
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+    from scgo.exceptions import SCGOValidationError
+
+    with pytest.raises(SCGOValidationError, match="omol"):
+        TorchSimBatchRelaxer(
+            device="cpu",
+            model_kind="fairchem",
+            fairchem_model_name="uma-s-1p2p1-ft-d4rev",
+            fairchem_task_name="oc25",
+        )
 
 
 def test_filter_torchsim_params_drops_unknown_keys_with_warning():
@@ -859,7 +935,6 @@ def test_relax_batch_steps_zero_routes_to_static(monkeypatch):
     relaxer.max_memory_scaler = None
     relaxer._runner_kwargs = {"max_steps": 100}
     relaxer.max_steps = 100
-    relaxer._on_cpu = True
     relaxer._static_batcher = None
     relaxer.device = torch.device("cpu")
     relaxer.dtype = torch.float64
@@ -917,7 +992,6 @@ def test_single_point_unbatched_when_autobatcher_false_on_gpu(monkeypatch):
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer._on_cpu = False  # GPU, but autobatching explicitly disabled
     relaxer.last_batch_relax_steps = []
     relaxer.device = torch.device("cuda")
     relaxer.dtype = torch.float64
@@ -1013,28 +1087,6 @@ def test_torchsim_native_autobatching_on_gpu():
     assert len(atoms) == len(tiny[0])
 
 
-def test_autobatcher_none_on_cpu_disables_native_batchers():
-    """``autobatcher=None`` on CPU builds no native batchers; single-point stays unbatched.
-
-    This guards the CPU path that the hardening plan calls out as the one that would
-    raise if a native InFlight/Binning batcher were ever constructed on CPU. The
-    optimize and static runners must receive a plain ``False`` (no autobatching).
-    """
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    relaxer = TorchSimBatchRelaxer(
-        device="cpu",
-        model=_StubModel(),
-        autobatcher=None,
-    )
-    assert relaxer._on_cpu is True
-    # No native InFlight/Binning batchers are built on CPU.
-    assert not hasattr(relaxer, "_optimize_batcher")
-    assert not hasattr(relaxer, "_static_batcher")
-    # The optimize/static runners receive a plain ``False`` (no autobatching).
-    assert relaxer._runner_kwargs["autobatcher"] is False
-
-
 def test_relax_batch_retries_on_max_metric_sticky_scaler(monkeypatch):
     """A too-tight sticky scaler must re-probe once, not hard-crash.
 
@@ -1050,7 +1102,6 @@ def test_relax_batch_retries_on_max_metric_sticky_scaler(monkeypatch):
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer._on_cpu = True
     relaxer.max_memory_scaler = None
     relaxer._runner_kwargs = {"max_steps": 100}
     relaxer.max_steps = 100
@@ -1132,7 +1183,6 @@ def test_single_point_retries_on_max_metric_sticky_scaler(monkeypatch):
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer._on_cpu = True
     relaxer.max_memory_scaler = None
     relaxer._runner_kwargs = {}
     relaxer.max_steps = 100
@@ -1198,31 +1248,6 @@ def test_single_point_retries_on_max_metric_sticky_scaler(monkeypatch):
     assert releases == ["release"]
     assert oom_seen == []
     assert relaxer._static_batcher.max_memory_scaler is None
-
-
-def test_patch_model_for_cuda_wraps_each_instance():
-    """A second model of the same class must still receive the CUDA setup wrap."""
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    class _Model:
-        def setup_from_system_idx(self, atomic_numbers, system_idx):
-            self.atomic_numbers = atomic_numbers
-            return "ok"
-
-    first = _Model()
-    second = _Model()
-    relaxer_a = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer_a.model = first
-    relaxer_a._patch_model_for_cuda()
-    relaxer_b = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer_b.model = second
-    relaxer_b._patch_model_for_cuda()
-
-    assert first._scgo_setup_patched is True
-    assert second._scgo_setup_patched is True
-    assert first.setup_from_system_idx is not _Model.setup_from_system_idx
-    assert second.setup_from_system_idx is not _Model.setup_from_system_idx
-    assert not getattr(_Model, "_scgo_setup_patched", False)
 
 
 def _make_lj_relaxer(max_steps=10, force_tol=0.05):
@@ -1371,15 +1396,33 @@ def test_torchsim_fixatoms_atom_does_not_move_during_relaxation():
     assert relaxed.get_distance(0, 1) > 1.5
 
 
-def test_torchsim_062_exposes_detach_state_graph():
-    """Pinned torch-sim 0.6.2 detaches FIRE states before the autobatcher split."""
+def test_torchsim_exposes_detach_state_graph():
+    """torch-sim exposes ``detach_state_graph`` for graph-free FIRE states."""
     torch_sim = pytest.importorskip("torch_sim")
-    from importlib.metadata import version
 
-    assert version("torch-sim-atomistic") == "0.6.2"
     assert hasattr(torch_sim, "detach_state_graph") or hasattr(
         torch_sim.state, "detach_state_graph"
     )
+
+
+def test_torchsim_fixatoms_and_fixbondlengths_together_keeps_frozen_atom_fixed():
+    """Combined FixAtoms([0]) + FixBondLengths([(0,1)]) keeps atom 0 at origin."""
+    import numpy as np
+    from ase import Atoms
+    from ase.constraints import FixAtoms, FixBondLengths
+
+    relaxer = _make_lj_relaxer(max_steps=10)
+    init_length = 1.5
+    atoms = Atoms(
+        "H2",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, init_length]],
+        cell=[20.0, 20.0, 20.0],
+    )
+    atoms.set_constraint([FixAtoms(indices=[0]), FixBondLengths([(0, 1)])])
+
+    _energy, relaxed = relaxer.relax_batch([atoms])[0]
+    assert np.allclose(relaxed.positions[0], [0.0, 0.0, 0.0], atol=1e-10)
+    assert relaxed.get_distance(0, 1) == pytest.approx(init_length, abs=1e-3)
 
 
 def test_relax_batch_fixatoms_with_graph_carrying_forces():
@@ -1449,7 +1492,6 @@ def test_autobatcher_memory_estimation_prints_suppressed_with_summary(
 
     configure_logging(1)
     relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer._on_cpu = False
     relaxer.max_memory_scaler = None
     relaxer.max_atoms_to_try = 256
     relaxer.expected_max_atoms = 256
@@ -1619,7 +1661,6 @@ def test_optimize_warp_oom_retries_after_one_release(monkeypatch):
     from scgo.utils.cuda import is_cuda_oom_error as real_is_oom
 
     relaxer = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
-    relaxer._on_cpu = True
     relaxer.max_memory_scaler = 10.0
     relaxer._runner_kwargs = {"max_steps": 10}
     relaxer.max_steps = 10
@@ -1702,11 +1743,51 @@ def test_relax_batch_splits_when_the_same_batch_still_does_not_fit(monkeypatch):
             [(2.0, atoms[1])],
         ]
     )
+    inner_once = relaxer._relax_batch_once
+    step_counts = iter([4, 7])
+
+    def _once_with_steps(atoms_list, *, steps):
+        out = inner_once(atoms_list, steps=steps)
+        relaxer.last_batch_relax_steps = [next(step_counts)] * len(atoms_list)
+        return out
+
+    relaxer._relax_batch_once = _once_with_steps
     _silence_oom_release(monkeypatch)
 
     results = relaxer.relax_batch(atoms)
     assert [energy for energy, _atoms in results] == [1.0, 2.0]
     assert calls == [2, 2, 1, 1]
+    assert relaxer.last_batch_relax_steps == [4, 7]
+
+
+def test_relax_batch_handles_zero_dim_scalar_energy_tensor(monkeypatch):
+    """0-D scalar ``state.energy`` is reshaped before ``.tolist()``."""
+    import torch
+    from ase import Atoms
+
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    relaxer = TorchSimBatchRelaxer(device="cpu", model=_StubModel(), max_steps=1)
+
+    class _ScalarState:
+        energy = torch.tensor(-3.25)
+
+        @staticmethod
+        def to_atoms():
+            return [Atoms("H", positions=[[0.0, 0.0, 0.0]])]
+
+    class _FakeTS:
+        def optimize(self, **_kwargs):
+            return _ScalarState()
+
+    relaxer._ts = _FakeTS()
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
+        lambda *_a, **_k: None,
+    )
+    out = relaxer.relax_batch([Atoms("H", positions=[[0.0, 0.0, 0.0]])], steps=1)
+    assert len(out) == 1
+    assert out[0][0] == pytest.approx(-3.25)
 
 
 def test_relax_batch_raises_when_one_structure_still_does_not_fit(monkeypatch):

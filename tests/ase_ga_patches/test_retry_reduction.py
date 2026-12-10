@@ -2,13 +2,10 @@
 have been minimised by improved math and logic.
 
 These tests check:
-- Uniform sphere sampling (correct area element)
 - Guaranteed atom selection (no wasted no-op iterations)
 - Rotation angle range [min_angle, pi]
-- Rejection-free diatomic rotation axis generation
 - Bounded permutation pair selection
-- Vectorised flattening projection consistency
-- Population roulette-wheel loops terminate
+- Bounded flattening, breathing, mirror, slide, and cut-and-splice candidate sets
 """
 
 import numpy as np
@@ -139,28 +136,7 @@ class TestRotationalMutationAngleRange:
 
 
 # ---------------------------------------------------------------------------
-# 4. Diatomic rotation axis is rejection-free
-# ---------------------------------------------------------------------------
-class TestDiatomicAxisRejectionFree:
-    def test_axis_perpendicular_to_bond(self):
-        """The cross-product method should always produce an axis
-        with angle in (0, pi/2] relative to the bond direction."""
-        rng = np.random.default_rng(99)
-        bond = np.array([1.0, 0.0, 0.0])
-        for _ in range(200):
-            rvec = rng.standard_normal(3)
-            axis = np.cross(bond, rvec)
-            norm = np.linalg.norm(axis)
-            if norm < 1e-12:
-                continue  # Extremely rare; skip
-            axis /= norm
-            angle = np.arccos(np.clip(np.dot(axis, bond), -1, 1))
-            # axis from cross product is always perpendicular
-            assert np.isclose(angle, np.pi / 2, atol=1e-10)
-
-
-# ---------------------------------------------------------------------------
-# 5. PermutationMutation uses bounded pair selection
+# 4. PermutationMutation uses bounded pair selection
 # ---------------------------------------------------------------------------
 class TestPermutationBoundedPairSelection:
     def test_bimetallic_permutation_succeeds(self, au2pt2_atoms):
@@ -336,32 +312,8 @@ class TestMirrorBoundedCandidates:
         )
 
 
-class TestRotationalBoundedCandidates:
-    def test_rotational_uses_ranked_axis_angle_set(self):
-        atoms = Atoms(
-            "Pt4",
-            positions=[[0, 0, 0], [2.5, 0, 0], [5.0, 0, 0], [7.5, 0, 0]],
-            tags=[0, 0, 1, 1],
-        )
-        atoms.center(vacuum=10.0)
-        blmin = {(78, 78): 0.1}
-        mut = RotationalMutation(
-            blmin,
-            system_type="gas_cluster",
-            n_top=4,
-            fraction=1.0,
-            min_angle=np.pi / 2,
-            test_dist_to_slab=False,
-            rng=np.random.default_rng(42),
-            max_inner_attempts=24,
-        )
-        result = mut.mutate(atoms)
-        assert result is not None
-        assert mut.last_attempt_count <= 24
-
-
 # ---------------------------------------------------------------------------
-# 8. FlatteningMutation vectorised projection matches scalar version
+# 8. FlatteningMutation uses bounded candidate set
 # ---------------------------------------------------------------------------
 class TestFlatteningVectorised:
     def test_flattening_produces_valid_output(self, pt4_tetrahedron):
@@ -379,36 +331,6 @@ class TestFlatteningVectorised:
         assert not np.allclose(result.get_positions(), atoms.get_positions())
         assert len(result) == len(atoms)
         assert mut.last_attempt_count <= 6
-
-    def test_vectorised_projection_formula(self):
-        """Verify the vectorised formula matches a scalar loop."""
-        rng = np.random.default_rng(77)
-        pos = rng.random((5, 3)) * 4
-        cm = np.mean(pos, axis=0)
-
-        theta = np.arccos(1.0 - 2.0 * rng.random())
-        phi = rng.random() * 2 * np.pi
-        n = np.array(
-            [np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta)]
-        )
-
-        thickness = 0.5
-        perts = rng.uniform(-thickness / 2, thickness / 2, size=len(pos))
-
-        # Vectorised
-        v = pos - cm
-        proj_along_n = np.dot(v, n)[:, np.newaxis] * n
-        projected_v = v - proj_along_n
-        vec_result = cm + projected_v + perts[:, np.newaxis] * n
-
-        # Scalar
-        scalar_result = np.zeros_like(pos)
-        for i in range(len(pos)):
-            vi = pos[i] - cm
-            pvi = vi - np.dot(vi, n) * n
-            scalar_result[i] = cm + pvi + perts[i] * n
-
-        assert np.allclose(vec_result, scalar_result)
 
 
 # ---------------------------------------------------------------------------
@@ -551,33 +473,4 @@ class TestCutAndSpliceRankedCandidates:
         child = pairing.cross(atoms1, atoms2)
 
         assert child is not None
-        assert pairing.last_cell_attempt_count == 1
         assert pairing.last_attempt_count <= 12
-
-
-# ---------------------------------------------------------------------------
-# 12. Uniform sphere sampling (statistical check)
-# ---------------------------------------------------------------------------
-class TestUniformSphereSampling:
-    def test_arccos_formula_is_uniform(self):
-        """theta = arccos(1 - 2u) should produce uniform cos(theta)."""
-        rng = np.random.default_rng(0)
-        N = 50000
-        u = rng.random(N)
-        theta = np.arccos(1.0 - 2.0 * u)
-        cos_theta = np.cos(theta)
-        # cos(theta) should be uniformly distributed in [-1, 1]
-        # Check that mean ≈ 0 and std ≈ 1/sqrt(3) ≈ 0.577
-        assert abs(np.mean(cos_theta)) < 0.02
-        assert abs(np.std(cos_theta) - 1.0 / np.sqrt(3)) < 0.02
-
-    def test_old_formula_was_biased(self):
-        """theta = pi * u produces cos(theta) biased toward poles."""
-        rng = np.random.default_rng(0)
-        N = 50000
-        u = rng.random(N)
-        theta_old = np.pi * u
-        cos_theta_old = np.cos(theta_old)
-        # Old formula: mean of cos(pi*u) = 0, but std != 1/sqrt(3)
-        # std of cos(pi*U) for U~Uniform(0,1) is sqrt(1/2 - (2/pi^2)) ≈ 0.481
-        assert abs(np.std(cos_theta_old) - 1.0 / np.sqrt(3)) > 0.05

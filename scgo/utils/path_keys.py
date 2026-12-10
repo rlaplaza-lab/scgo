@@ -7,8 +7,9 @@ a path key.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast, get_args
 
+from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
     AdsorbateDefinition,
@@ -44,6 +45,18 @@ def resolve_run_path_key(
     params: dict[str, Any] | None = None,
 ) -> str:
     """Resolve component-aware path key for searches / TS / campaign dirs."""
+    resolved_system_type: SystemType | None = system_type
+    if resolved_system_type is None and params is not None:
+        raw_st = params.get("system_type")
+        if raw_st is not None:
+            valid_system_types = get_args(SystemType)
+            if raw_st not in valid_system_types:
+                raise SCGOValidationError(
+                    f"Unsupported system_type={raw_st!r}; "
+                    f"expected one of {valid_system_types!r}."
+                )
+            resolved_system_type = cast(SystemType, raw_st)
+
     ads_def = adsorbate_definition
     if ads_def is None and params is not None:
         ads_def = extract_adsorbate_definition_from_params(params)
@@ -52,8 +65,13 @@ def resolve_run_path_key(
         raw_sc = params.get("surface_config")
         if isinstance(raw_sc, SurfaceSystemConfig):
             sc = raw_sc
+    if sc is not None and resolved_system_type is None:
+        raise SCGOValidationError(
+            "surface_config was provided without system_type; pass system_type "
+            "explicitly or include it in params."
+        )
     return get_system_path_key(
         composition,
         adsorbate_definition=ads_def,
-        surface_name=_surface_name_for_path(system_type, sc),
+        surface_name=_surface_name_for_path(resolved_system_type, sc),
     )

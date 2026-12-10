@@ -201,8 +201,10 @@ def test_mirror_rescue_reanchors_to_slab(monkeypatch, rng) -> None:
     )
     probe = MirrorMutation(**mut_kwargs)
     assert probe.mutate(full.copy()) is None
-    main_limit = probe.last_attempt_count
+    # Both main and rescue phases are capped to max_tries and counted.
+    assert probe.last_attempt_count <= 2 * mut_kwargs["max_tries"]
 
+    main_limit = mut_kwargs["max_tries"]
     attempt = {"n": 0}
 
     def _preserves_in_rescue(parent, mutant, **kwargs):
@@ -215,8 +217,10 @@ def test_mirror_rescue_reanchors_to_slab(monkeypatch, rng) -> None:
         _preserves_in_rescue,
     )
 
-    out = MirrorMutation(**mut_kwargs).mutate(full.copy())
+    mut = MirrorMutation(**mut_kwargs)
+    out = mut.mutate(full.copy())
     assert out is not None
+    assert mut.last_attempt_count > main_limit
     out_low = float(np.min(out[n_slab:].get_positions()[:, 2]))
     assert abs(out_low - parent_low) < 1e-6
 

@@ -6,6 +6,8 @@ using vectorized NumPy operations, avoiding O(N²) pairwise comparisons.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from ase import Atoms
 
@@ -21,6 +23,8 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
+DescriptorLayout = tuple[tuple[Any, int], ...]
+
 
 class DiversityScorer:
     """Efficient scorer for diversity-based fitness calculation.
@@ -32,7 +36,8 @@ class DiversityScorer:
     Attributes:
         comparator: Comparator used for descriptor extraction.
         reference_structures: List of reference Atoms objects.
-        _ref_descriptors: Cached descriptor matrix (N_refs, descriptor_length).
+        _ref_descriptors: Lazily materialized descriptor matrix
+            ``(N_refs, descriptor_length)``, or ``None`` when empty/ragged.
     """
 
     def __init__(
@@ -48,8 +53,62 @@ class DiversityScorer:
         """
         self.comparator = comparator
         self.reference_structures = list(reference_structures)
-        self._ref_descriptors = self._compute_descriptors(reference_structures)
-        self._weight_vector_cache: dict[int, np.ndarray] = {}
+        self._ragged: bool = False
+        self._ref_layout: DescriptorLayout | None = None
+        self._ref_matrix: np.ndarray | None = None
+        self._pending_rows: list[np.ndarray] = []
+        self._weight_vector_cache: dict[DescriptorLayout, np.ndarray] = {}
+        self._init_descriptors(self.reference_structures)
+
+    def _init_descriptors(self, structures: list[Atoms]) -> None:
+        """Populate initial descriptor cache and layout state."""
+        matrix, layout, ragged = self._compute_descriptors_with_layout(structures)
+        self._ref_matrix = matrix
+        self._ref_layout = layout
+        self._ragged = ragged
+        self._pending_rows.clear()
+
+    @property
+    def _ref_descriptors(self) -> np.ndarray | None:
+        """Lazily materialized 2D descriptor matrix, or ``None`` if empty/ragged."""
+        if self._ragged:
+            return None
+        if self._pending_rows:
+            if self._ref_matrix is None:
+                self._ref_matrix = np.asarray(self._pending_rows, dtype=float)
+            else:
+                self._ref_matrix = np.vstack([self._ref_matrix, *self._pending_rows])
+            self._pending_rows.clear()
+        return self._ref_matrix
+
+    def _compute_descriptors_with_layout(
+        self,
+        structures: list[Atoms],
+    ) -> tuple[np.ndarray | None, DescriptorLayout | None, bool]:
+        """Convert structures to ``(matrix, layout, ragged)``."""
+        if not structures:
+            return None, None, False
+
+        extracted = [self._atoms_to_descriptor_with_layout(s) for s in structures]
+        first_desc, first_layout = extracted[0]
+        first_len = len(first_desc)
+
+        if any(
+            layout != first_layout or len(desc) != first_len
+            for desc, layout in extracted[1:]
+        ):
+            logger.warning(
+                "Inconsistent descriptor layouts/lengths across references. "
+                "May indicate different compositions; skipping vectorized "
+                "descriptor matrix and falling back to pairwise scoring"
+            )
+            return None, None, True
+
+        return (
+            np.asarray([desc for desc, _ in extracted], dtype=float),
+            first_layout,
+            False,
+        )
 
     def _compute_descriptors(
         self,
@@ -62,25 +121,38 @@ class DiversityScorer:
 
         Returns:
             (N_refs, descriptor_length) array, or None if the input is empty or
-            the descriptors are ragged (inhomogeneous lengths). Ragged input is
-            never handed to ``np.array``, which would raise ``ValueError``.
+            the descriptors have mismatched layouts/lengths.
         """
-        if not structures:
-            return None
+        matrix, _, _ = self._compute_descriptors_with_layout(structures)
+        return matrix
 
-        descriptors = [self._atoms_to_descriptor(s) for s in structures]
-
-        lengths = [len(d) for d in descriptors]
-        if len(set(lengths)) > 1:
-            logger.warning(
-                "Inconsistent descriptor lengths: %s. May indicate different "
-                "compositions; skipping vectorized descriptor matrix and falling "
-                "back to pairwise scoring",
-                sorted(set(lengths)),
+    def _atoms_to_descriptor_with_layout(
+        self, atoms: Atoms
+    ) -> tuple[np.ndarray, DescriptorLayout]:
+        """Convert Atoms to ``(flat_descriptor, canonical_layout)``."""
+        if self.comparator.blocks is not None:
+            units = get_block_distance_units(
+                atoms,
+                mic=self.comparator.mic,
+                blocks=self.comparator.blocks,
             )
-            return None
+            ordered = iter_ordered_units(units)
+            parts = [np.asarray(u, dtype=float) for _, u in ordered]
+            layout: DescriptorLayout = tuple((key, len(u)) for key, u in ordered)
+        else:
+            dist_dict = get_sorted_dist_list(
+                atoms,
+                mic=self.comparator.mic,
+                n_top=self.comparator.n_top,
+                index_start=self.comparator.index_start,
+                index_stop=self.comparator.index_stop,
+            )
+            keys = sorted(dist_dict.keys())
+            parts = [np.asarray(dist_dict[k], dtype=float) for k in keys]
+            layout = tuple((int(k), len(dist_dict[k])) for k in keys)
 
-        return np.array(descriptors)
+        descriptor = np.concatenate(parts) if parts else np.array([], dtype=float)
+        return descriptor, layout
 
     def _atoms_to_descriptor(self, atoms: Atoms) -> np.ndarray:
         """Convert Atoms to flat descriptor vector.
@@ -95,50 +167,30 @@ class DiversityScorer:
         Returns:
             1D numpy array of sorted interatomic distances.
         """
-        if self.comparator.blocks is not None:
-            units = get_block_distance_units(
-                atoms,
-                mic=self.comparator.mic,
-                blocks=self.comparator.blocks,
-            )
-            parts = [np.asarray(u, dtype=float) for _, u in iter_ordered_units(units)]
-        else:
-            dist_dict = get_sorted_dist_list(
-                atoms, mic=self.comparator.mic, n_top=self.comparator.n_top
-            )
-            parts = [dist_dict[atomic_num] for atomic_num in sorted(dist_dict.keys())]
+        descriptor, _ = self._atoms_to_descriptor_with_layout(atoms)
+        return descriptor
 
-        return np.concatenate(parts) if parts else np.array([])
-
-    def _slice_weight_vector(self, descriptor_length: int) -> np.ndarray:
-        """Per-element weights aligned with one block-aware descriptor row.
+    def _slice_weight_vector(
+        self, layout: DescriptorLayout, descriptor_length: int
+    ) -> np.ndarray:
+        """Per-element weights aligned with one descriptor row.
 
         Intra-block slices carry their role weight; cross-block slices carry
         ``cross_weight * sqrt(w_i * w_j)`` of their endpoint role weights
         (mirroring :meth:`PureInteratomicDistanceComparator.
-        __compare_block_structure__`). Legacy descriptors get all ones. The
-        vector is derived from the first reference structure's fingerprint
-        layout and cached per descriptor length.
+        __compare_block_structure__`). Legacy descriptors get all ones.
         """
         comparator = self.comparator
         if comparator.blocks is None:
             return np.ones(descriptor_length, dtype=float)
 
-        cached = self._weight_vector_cache.get(descriptor_length)
+        cached = self._weight_vector_cache.get(layout)
         if cached is not None:
             return cached
 
-        if not self.reference_structures:
-            return np.ones(descriptor_length, dtype=float)
-        units = get_block_distance_units(
-            self.reference_structures[0],
-            mic=comparator.mic,
-            blocks=comparator.blocks,
-        )
         weights = np.empty(descriptor_length, dtype=float)
         offset = 0
-        for key, unit in iter_ordered_units(units):
-            length = len(unit)
+        for key, length in layout:
             weights[offset : offset + length] = _block_unit_weight(
                 key,
                 comparator.blocks,
@@ -153,7 +205,7 @@ class DiversityScorer:
                 descriptor_length,
             )
             weights = np.ones(descriptor_length, dtype=float)
-        self._weight_vector_cache[descriptor_length] = weights
+        self._weight_vector_cache[layout] = weights
         return weights
 
     def score(self, atoms: Atoms) -> float:
@@ -168,28 +220,39 @@ class DiversityScorer:
         Returns:
             Average dissimilarity (higher = more diverse). Returns 0.0 if no references.
         """
-        if self._ref_descriptors is None or len(self._ref_descriptors) == 0:
+        ref_descriptors = self._ref_descriptors
+        if ref_descriptors is None or len(ref_descriptors) == 0:
             if self.reference_structures:
                 # No usable descriptor matrix (e.g. ragged references): score
                 # pairwise instead of failing.
                 return self._score_pairwise(atoms)
             return 0.0
 
-        candidate_desc = self._atoms_to_descriptor(atoms)
+        candidate_desc, candidate_layout = self._atoms_to_descriptor_with_layout(atoms)
 
-        if len(candidate_desc) != self._ref_descriptors.shape[1]:
+        if (
+            candidate_layout != self._ref_layout
+            or len(candidate_desc) != ref_descriptors.shape[1]
+        ):
             logger.warning(
-                "Descriptor length mismatch: candidate %d vs references %d. "
+                "Descriptor layout/length mismatch: candidate %d vs references %d. "
                 "May indicate different compositions",
                 len(candidate_desc),
-                self._ref_descriptors.shape[1],
+                ref_descriptors.shape[1],
             )
             return self._score_pairwise(atoms)
 
-        differences = np.abs(candidate_desc - self._ref_descriptors)
-        slice_weights = self._slice_weight_vector(len(candidate_desc))
+        if len(candidate_desc) == 0:
+            return 0.0
+
+        differences = np.abs(candidate_desc - ref_descriptors)
+        slice_weights = self._slice_weight_vector(candidate_layout, len(candidate_desc))
         cum_diffs = (slice_weights * differences).sum(axis=1)
-        max_diffs = np.max(differences, axis=1)
+        active = slice_weights > 0.0
+        if np.any(active):
+            max_diffs = np.max(differences[:, active], axis=1)
+        else:
+            max_diffs = np.zeros(len(differences), dtype=float)
         combined_dissimilarities = cum_diffs + 0.5 * max_diffs
         avg_dissimilarity = np.mean(combined_dissimilarities)
 
@@ -229,27 +292,35 @@ class DiversityScorer:
     def add_reference(self, atoms: Atoms) -> None:
         """Add an Atoms object to the reference set and update descriptors."""
         self.reference_structures.append(atoms)
-        new_desc = self._atoms_to_descriptor(atoms)
+        if self._ragged:
+            return
 
-        if self._ref_descriptors is None:
-            # Either the reference set was empty or its descriptors were ragged;
-            # recompute (which returns None again if still ragged).
-            self._ref_descriptors = self._compute_descriptors(self.reference_structures)
-        else:
-            # Verify length matches
-            if len(new_desc) != self._ref_descriptors.shape[1]:
-                logger.warning(
-                    "New reference descriptor length %d doesn't match existing "
-                    "%d. Recomputing all descriptors",
-                    len(new_desc),
-                    self._ref_descriptors.shape[1],
-                )
-                # Recompute all descriptors
-                self._ref_descriptors = self._compute_descriptors(
-                    self.reference_structures
-                )
-            else:
-                self._ref_descriptors = np.vstack([self._ref_descriptors, new_desc])
+        new_desc, new_layout = self._atoms_to_descriptor_with_layout(atoms)
+
+        if self._ref_layout is None:
+            self._ref_layout = new_layout
+            self._pending_rows.append(new_desc)
+            return
+
+        expected_len = (
+            self._ref_matrix.shape[1]
+            if self._ref_matrix is not None
+            else len(self._pending_rows[0])
+        )
+        if new_layout != self._ref_layout or len(new_desc) != expected_len:
+            logger.warning(
+                "New reference descriptor layout/length (%d) doesn't match "
+                "existing (%d). Switching to pairwise scoring",
+                len(new_desc),
+                expected_len,
+            )
+            self._ragged = True
+            self._ref_matrix = None
+            self._ref_layout = None
+            self._pending_rows.clear()
+            return
+
+        self._pending_rows.append(new_desc)
 
     def __len__(self) -> int:
         """Return number of reference structures.

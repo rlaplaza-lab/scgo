@@ -39,9 +39,15 @@ def build_torchsim_params(
     ck = calculator_kwargs or {}
     kind = canonical_model_kind(calc_name)
     if kind == "fairchem":
+        model_name = _as_optional_str(ck.get("model_name"))
+        if model_name is None:
+            raise SCGOValidationError(
+                "TorchSim fairchem/UMA configuration requires "
+                "calculator_kwargs['model_name']."
+            )
         return {
             "model_kind": "fairchem",
-            "fairchem_model_name": str(ck["model_name"]),
+            "fairchem_model_name": model_name,
             "fairchem_task_name": _as_optional_str(ck.get("task_name")),
         }
     if kind == "upet":

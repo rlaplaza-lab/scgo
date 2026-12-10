@@ -7,15 +7,16 @@ import numpy as np
 from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._common import (
-    _mutation_steric_score,
     MutationOperator,
     _IDENTITY_ATOL,
     _accept_connected_candidate,
     _accept_connected_kwargs,
     _append_unique_unit_vector,
     _geometry_candidate_directions,
+    _mutation_steric_score,
     _random_unit_vector,
-    _reanchor_mobile_to_slab,
+    _reanchor_positions_to_slab,
+    split_slab_and_mobile,
 )
 from scgo.system_types import SystemType
 
@@ -98,56 +99,43 @@ class MirrorMutation(MutationOperator):
 
         return candidates[:max_candidates]
 
-    def _build_mirror_top(
-        self, num, pos, center_of_mass, plane, reflect, plane_origin=None
-    ):
+    def _build_mirror_positions(
+        self, pos, center_of_mass, plane, reflect, plane_origin=None
+    ) -> np.ndarray:
         if plane_origin is None:
             plane_origin = center_of_mass
 
-        # Reflect the *entire* mobile region across the cutting plane (through
-        # ``plane_origin``). Reflection is an isometry: it preserves every pairwise
-        # distance, so a blmin-valid, connectivity-valid parent maps to a
-        # blmin-valid, connectivity-valid mutant. This is robust even on highly
-        # symmetric compact clusters (e.g. an icosahedral 55-atom Pt cluster whose
-        # central atom lies exactly on the plane -- it is simply left in place
-        # rather than duplicated, as the old "keep half / mirror half" scheme did,
-        # which collapsed the cluster below the bond-length minimum and created
-        # coincident atoms). ``reflect`` additionally applies the improper
-        # inversion used by the original operator.
-        new_pos = pos.copy()
-        for index in range(len(pos)):
-            point = pos[index]
-            distance = float(np.dot(point - plane_origin, plane))
-            mirrored_point = point - 2.0 * distance * plane
-            if reflect:
-                mirrored_point = (
-                    -mirrored_point
-                    + 2.0 * center_of_mass
-                    + 2.0 * plane * np.dot(mirrored_point - center_of_mass, plane)
-                )
-            new_pos[index] = mirrored_point
-
-        return Atoms(num, new_pos)
+        # Reflect the entire target region across the cutting plane through
+        # ``plane_origin``. Reflection is an isometry of the target set, so
+        # internal target distances are preserved. ``reflect`` additionally
+        # applies the improper inversion used by the original operator.
+        distances = (pos - plane_origin) @ plane
+        mirrored = pos - 2.0 * distances[:, None] * plane
+        if reflect:
+            proj = (mirrored - center_of_mass) @ plane
+            mirrored = -mirrored + 2.0 * center_of_mass + 2.0 * proj[:, None] * plane
+        return mirrored
 
     def mutate(self, atoms):
         """Do the mutation of the atoms input."""
-        slab = atoms[0 : len(atoms) - self.n_top]
-        top = atoms[len(atoms) - self.n_top : len(atoms)]
+        slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
+        if n_mobile == 0:
+            return None
         num = top.numbers
         pos = top.get_positions().copy()
         tags = top.get_tags()
+        cell = top.get_cell()
+        pbc = top.get_pbc()
 
         if self.target_tags is not None:
             target_mask = np.isin(tags, list(self.target_tags))
             if not np.any(target_mask):
                 return None
             target_pos = pos[target_mask]
-            target_num = num[target_mask]
             center_of_mass = np.average(target_pos, axis=0)
         else:
             target_mask = np.ones(len(top), dtype=bool)
             target_pos = pos
-            target_num = num
             center_of_mass = np.average(pos, axis=0)
 
         # Full-cluster reflection in gas is an isometry of the mobile region
@@ -156,24 +144,27 @@ class MirrorMutation(MutationOperator):
         if len(slab) == 0 and bool(np.all(target_mask)):
             return None
 
-        reflect_options = [self.reflect]
-        if not self.reflect:
-            reflect_options.append(True)
-        else:
-            reflect_options.append(False)
-
+        reflect_options = [self.reflect, not self.reflect]
         radii = float(np.max(np.linalg.norm(pos - center_of_mass, axis=1))) or 1.0
-        ranked_candidates = []
-        # Center-plane reflection of a compact, roughly spherical cluster overlaps
-        # itself, so also sweep off-center plane origins along the normal. This
-        # keeps the operator robust on symmetric deposited/compact clusters.
+        # Off-center plane origins displace the reflected target along the plane
+        # normal to clear clashes with the slab or stationary non-target atoms.
         offsets = [0.0, 0.35 * radii, -0.35 * radii, 0.7 * radii, -0.7 * radii]
-        for plane in self._candidate_planes(target_pos, center_of_mass, slab):
+        planes = self._candidate_planes(target_pos, center_of_mass, slab)
+
+        ranked_candidates: list[tuple[tuple[float, float], np.ndarray]] = []
+        emitted_center_inversion = False
+        for plane in planes:
             for reflect in reflect_options:
                 for offset in offsets:
+                    # For reflect=True and offset=0, the combined operation
+                    # reduces to point inversion (2 * center_of_mass - pos),
+                    # independent of ``plane``; evaluate it only once.
+                    if reflect and offset == 0.0:
+                        if emitted_center_inversion:
+                            continue
+                        emitted_center_inversion = True
                     plane_origin = center_of_mass + offset * plane
-                    mirrored_top = self._build_mirror_top(
-                        target_num,
+                    mirrored = self._build_mirror_positions(
                         target_pos,
                         center_of_mass,
                         plane,
@@ -181,57 +172,62 @@ class MirrorMutation(MutationOperator):
                         plane_origin=plane_origin,
                     )
                     new_pos = pos.copy()
-                    new_pos[target_mask] = mirrored_top.get_positions()
-                    mutant = Atoms(num, new_pos)
-                    mutant.set_cell(slab.get_cell())
-                    mutant.set_pbc(slab.get_pbc())
-                    mutant.set_tags(tags)
-                    score = _mutation_steric_score(
-                        mutant.get_positions(), num, slab, self.blmin
-                    )
-                    ranked_candidates.append((score, mutant))
+                    new_pos[target_mask] = mirrored
+                    score = _mutation_steric_score(new_pos, num, slab, self.blmin)
+                    ranked_candidates.append(((score, abs(offset)), new_pos))
 
         ranked_candidates.sort(key=lambda item: item[0])
-        # Steric ranking prefers core-adsorbate-separated mirrors; keep those
-        # candidates and skip them in the validity loop instead of truncating.
+        max_main = max(1, int(self.max_tries))
+        main_candidates = ranked_candidates[:max_main]
 
         self.last_attempt_count = 0
         accept_kwargs = _accept_connected_kwargs(self, slab)
-        for _score, mutant in ranked_candidates:
+        for _rank, cand_pos in main_candidates:
             self.last_attempt_count += 1
+            trial_pos = cand_pos
             if self._policy.uses_surface:
-                mutant = _reanchor_mobile_to_slab(
-                    top, mutant, slab, self.surface_normal_axis
+                trial_pos = _reanchor_positions_to_slab(
+                    pos, trial_pos, slab, self.surface_normal_axis
                 )
-            if np.allclose(mutant.get_positions(), pos, rtol=0.0, atol=_IDENTITY_ATOL):
+            if np.allclose(trial_pos, pos, rtol=0.0, atol=_IDENTITY_ATOL):
                 continue
+            mutant = Atoms(num, positions=trial_pos, cell=cell, pbc=pbc, tags=tags)
             accepted = _accept_connected_candidate(top, mutant, **accept_kwargs)
             if accepted is None:
                 continue
             return slab + accepted
 
-        # Rescue: a compact/symmetric cluster can overlap after a center-plane
-        # reflection. Slide the mirrored (negative-side) atoms along the plane
-        # normal away from the cluster until the clash clears; this keeps the
-        # mutation valid without giving up.
-        if ranked_candidates:
-            best = min(ranked_candidates, key=lambda item: item[0])[1]
-            for plane in self._candidate_planes(target_pos, center_of_mass, slab):
-                rescue = best.copy()
-                for step in range(1, 12):
-                    shift = step * 0.5 * min(self.blmin.values()) * plane
-                    rescue.positions = best.get_positions() + shift
-                    if self._policy.uses_surface:
-                        rescue = _reanchor_mobile_to_slab(
-                            top,
-                            rescue,
-                            slab,
-                            self.surface_normal_axis,
+        # Rescue: if every mirrored candidate clashed with the slab or
+        # non-target atoms, shift only the targeted atoms along candidate plane
+        # normals until the clash clears, capped by ``max_tries``.
+        if ranked_candidates and self.blmin:
+            step_size = 0.5 * min(self.blmin.values())
+            if step_size > 0.0:
+                best_pos = ranked_candidates[0][1]
+                rescue_budget = max(1, int(self.max_tries))
+                rescue_tries = 0
+                for plane in planes:
+                    for step in range(1, 12):
+                        if rescue_tries >= rescue_budget:
+                            return None
+                        rescue_tries += 1
+                        self.last_attempt_count += 1
+                        shift = step * step_size * plane
+                        rescue_pos = best_pos.copy()
+                        rescue_pos[target_mask] = best_pos[target_mask] + shift
+                        if self._policy.uses_surface:
+                            rescue_pos = _reanchor_positions_to_slab(
+                                pos, rescue_pos, slab, self.surface_normal_axis
+                            )
+                        if np.allclose(rescue_pos, pos, rtol=0.0, atol=_IDENTITY_ATOL):
+                            continue
+                        rescue = Atoms(
+                            num, positions=rescue_pos, cell=cell, pbc=pbc, tags=tags
                         )
-                    accepted = _accept_connected_candidate(top, rescue, **accept_kwargs)
-                    if accepted is None:
-                        continue
-                    self.last_attempt_count += 1
-                    return slab + accepted
+                        accepted = _accept_connected_candidate(
+                            top, rescue, **accept_kwargs
+                        )
+                        if accepted is not None:
+                            return slab + accepted
 
         return None

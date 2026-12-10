@@ -40,14 +40,10 @@ EMT_H2_BARRIER_EV = _tc.EMT_H2_BARRIER_EV
 NN_DISTANCE_BAND = _tc.NN_DISTANCE_BAND
 TS_FMAX_CONVERGED = _tc.TS_FMAX_CONVERGED
 ADSORPTION_HEIGHT_TOLERANCE_ANG = _tc.ADSORPTION_HEIGHT_TOLERANCE_ANG
-DEFAULT_TEST_SEED = _tc.DEFAULT_TEST_SEED
 TEST_VACUUM_GAS = _tc.TEST_VACUUM_GAS
 TEST_VACUUM_SLAB = _tc.TEST_VACUUM_SLAB
-TEST_VACUUM_GA = _tc.TEST_VACUUM_GA
-TEST_CELL_SIZE = _tc.TEST_CELL_SIZE
 PT2_DIMER_POSITIONS = _tc.PT2_DIMER_POSITIONS
 PT3_TRIANGLE_POSITIONS = _tc.PT3_TRIANGLE_POSITIONS
-EMT_CALCULATOR_PARAMS = _tc.EMT_CALCULATOR_PARAMS
 
 
 def oh_template() -> Atoms:
@@ -116,14 +112,6 @@ def emt_ts_search_kwargs(
         "use_torchsim": torchsim,
     }
     return kwargs
-
-
-def set_atoms_kvp(atoms: Atoms, **kwargs) -> Atoms:
-    """Set ``info["key_value_pairs"]`` entries on ``atoms`` (creates dicts)."""
-    atoms.info.setdefault("key_value_pairs", {})
-    atoms.info["key_value_pairs"].update(kwargs)
-    atoms.info.setdefault("data", {})
-    return atoms
 
 
 def adsorbates_oh(*, n: int = 1) -> list[Atoms]:
@@ -1009,6 +997,11 @@ def ts_band_is_barrierless_endpoint(result: dict[str, Any]) -> bool:
     """
     if result.get("status") != "failed":
         return False
+    final_fmax = result.get("final_fmax")
+    if final_fmax is None or not (
+        np.isfinite(float(final_fmax)) and float(final_fmax) < TS_FMAX_CONVERGED
+    ):
+        return False
     ts_idx = result.get("ts_image_index")
     n_images = result.get("n_images")
     if ts_idx is None or n_images is None:
@@ -1267,7 +1260,7 @@ def run_batch_connectivity_test(
         composition: Target chemical composition
         mode: Initialization mode name (for error messages)
         n_atoms: Expected number of atoms
-        rng: Random number generator (used to generate seeds, not mutated)
+        rng: Random number generator used to draw per-sample seeds
         create_atoms_func: Function that creates atoms: (comp, mode, rng) -> Atoms
         n_samples: Number of samples to generate (default: BATCH_TEST_SAMPLES)
         uniqueness_threshold: Minimum uniqueness ratio (default: UNIQUENESS_THRESHOLD)
@@ -1287,9 +1280,7 @@ def run_batch_connectivity_test(
     if connectivity_factor is None:
         connectivity_factor = CONNECTIVITY_FACTOR
 
-    # Pre-generate seeds to avoid mutating parent RNG state
-    seed_rng = np.random.default_rng(42)  # Fixed seed for reproducible test seeds
-    seeds = [seed_rng.integers(*RNG_SEED_RANGE) for _ in range(n_samples)]
+    seeds = [int(rng.integers(*RNG_SEED_RANGE)) for _ in range(n_samples)]
 
     failures = []
     signatures = []

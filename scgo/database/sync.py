@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import functools
+import random
 import sqlite3
 import time
 from collections.abc import Callable
@@ -16,6 +18,27 @@ logger = get_logger(__name__)
 
 HPC_DATABASE_EXCEPTIONS = (sqlite3.OperationalError, OSError)
 F = Callable[..., Any]
+
+_TRANSIENT_OS_ERRNOS = frozenset(
+    code
+    for name in ("EAGAIN", "EBUSY", "EIO", "ESTALE", "EINTR", "ETIMEDOUT")
+    if (code := getattr(errno, name, None)) is not None
+)
+
+_NON_RETRYABLE_OS_ERRORS = (
+    FileNotFoundError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+    FileExistsError,
+)
+
+
+def _is_retryable_os_error(error: OSError) -> bool:
+    """Return True for transient filesystem OSErrors (not permanent path/perm errors)."""
+    if isinstance(error, _NON_RETRYABLE_OS_ERRORS):
+        return False
+    return error.errno is None or error.errno in _TRANSIENT_OS_ERRNOS
 
 
 @dataclass(frozen=True)
@@ -34,8 +57,8 @@ class RetryConfig:
         object.__setattr__(self, "backoff_factor", max(1.0, self.backoff_factor))
 
     def get_delay(self, attempt: int) -> float:
-        delay = self.initial_delay * (self.backoff_factor**attempt)
-        return min(delay, self.max_delay)
+        delay = min(self.initial_delay * (self.backoff_factor**attempt), self.max_delay)
+        return delay * random.uniform(0.5, 1.0)
 
 
 PRESET_AGGRESSIVE = RetryConfig(max_retries=5, initial_delay=0.1, backoff_factor=2.0)
@@ -63,7 +86,10 @@ def database_retry(
 
     When ``exception_types`` is ``None`` (default), only
     :exc:`~sqlite3.OperationalError` messages classified by
-    ``is_retryable_error`` and any :exc:`OSError` are retried.
+    ``is_retryable_error`` and transient :exc:`OSError` errors (e.g.
+    ``EAGAIN``, ``EBUSY``, ``EIO``, ``ESTALE``, ``EINTR``, ``ETIMEDOUT``) are
+    retried; permanent errors such as :exc:`FileNotFoundError` and
+    :exc:`PermissionError` fail immediately.
 
     When ``exception_types`` is set (e.g. ``HPC_DATABASE_EXCEPTIONS``), those
     exception types are retried without the SQLite message filter — matching the
@@ -87,7 +113,10 @@ def database_retry(
                 if isinstance(e, sqlite3.OperationalError):
                     if not is_retryable_error(e):
                         raise
-                elif not isinstance(e, OSError):
+                elif isinstance(e, OSError):
+                    if not _is_retryable_os_error(e):
+                        raise
+                else:
                     raise
             elif not isinstance(e, exception_types):
                 raise
@@ -129,7 +158,7 @@ def is_retryable_error(error: Exception) -> bool:
         return False
 
     msg = str(error).lower()
-    if "locked" in msg or "readonly" in msg:
+    if "locked" in msg or "busy" in msg or "readonly" in msg:
         return True
 
     return any(

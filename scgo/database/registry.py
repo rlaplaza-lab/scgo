@@ -31,7 +31,8 @@ class DatabaseRegistry:
             base_dir: Base directory (e.g., "output")
         """
         self.base_dir = Path(base_dir).resolve()
-        self._data: dict[str, Any] = {"version": "1.0", "databases": {}}
+        self._lock = threading.Lock()
+        self._databases: dict[str, dict[str, Any]] = {}
 
     def register_database(
         self,
@@ -67,12 +68,12 @@ class DatabaseRegistry:
 
         entry = {
             "path": db_key,
-            "composition": composition or [],
             "composition_str": self._make_composition_key(composition or []),
             "run_id": run_id,
         }
 
-        self._data["databases"][db_key] = entry
+        with self._lock:
+            self._databases[db_key] = entry
         logger.debug("Registered database: %s", db_key)
 
     def find_databases(
@@ -90,10 +91,13 @@ class DatabaseRegistry:
             List of matching database paths, skipping entries whose file no
             longer exists on disk
         """
-        matches = []
+        matches: list[Path] = []
         comp_key = self._make_composition_key(composition) if composition else None
 
-        for entry in self._data["databases"].values():
+        with self._lock:
+            entries = list(self._databases.values())
+
+        for entry in entries:
             if comp_key and entry["composition_str"] != comp_key:
                 continue
 
@@ -101,14 +105,15 @@ class DatabaseRegistry:
                 continue
 
             db_path = self.base_dir / entry["path"]
-            if db_path.exists():
+            if db_path.is_file():
                 matches.append(db_path)
 
         return matches
 
     def clear(self) -> None:
         """Clear all registry entries."""
-        self._data["databases"] = {}
+        with self._lock:
+            self._databases.clear()
         logger.info("Cleared registry")
 
     @staticmethod

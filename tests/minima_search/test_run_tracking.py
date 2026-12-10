@@ -424,9 +424,22 @@ def test_clean_mode(tmp_path, rng):
         clean=True,  # Clean mode - ignore previous
     )
 
-    # Should not load previous results when clean=True
-    # Results should be from current run only
-    assert isinstance(results2, list)
+    # Should not load previous results when clean=True:
+    # results, exported XYZ files, and summary must reference only the clean run.
+    from scgo.metadata.atoms import get_tag
+
+    assert results2, "Expected clean run to produce at least one minimum"
+    for _energy, atoms in results2:
+        assert get_tag(atoms, "run_id") == "run_20250125_091500"
+
+    final_dir = Path(output_dir) / "final_unique_minima"
+    xyz_files = list(final_dir.glob("*.xyz"))
+    assert xyz_files, "Expected exported XYZ files for clean run"
+    assert all("run_20250125_091500" in f.name for f in xyz_files)
+    assert all("run_20250124_143022" not in f.name for f in xyz_files)
+
+    summary = json.loads((Path(output_dir) / "results_summary.json").read_text())
+    assert set(summary["minima_by_run"].keys()) == {"run_20250125_091500"}
 
 
 def test_composition_isolation(tmp_path, rng):
@@ -551,43 +564,46 @@ def test_no_duplicates_across_runs(tmp_path):
     # Load all structures and check for duplicates
     from ase.io import read
 
-    structures = []
-    for xyz_file in xyz_files:
-        atoms = read(str(xyz_file))
-        structures.append(atoms)
+    from scgo.metadata.atoms import get_tag
+    from scgo.utils.comparators import PureInteratomicDistanceComparator
 
-        # Check that no two structures are identical
-        # Use PureInteratomicDistanceComparator (doesn't require calculator)
-        # since atoms from XYZ files don't have calculators attached
-        from scgo.utils.comparators import PureInteratomicDistanceComparator
+    assert xyz_files, "Expected at least one exported XYZ file"
+    structures = [read(str(xyz_file)) for xyz_file in xyz_files]
 
-        structural_comparator = PureInteratomicDistanceComparator(
-            n_top=2,
-            tol=DEFAULT_COMPARATOR_TOL,
-            pair_cor_max=DEFAULT_PAIR_COR_MAX,
-            dE=DEFAULT_ENERGY_TOLERANCE,
-            mic=False,
+    # Check that no two structures are identical
+    # Use PureInteratomicDistanceComparator (doesn't require calculator)
+    # since atoms from XYZ files don't have calculators attached
+    structural_comparator = PureInteratomicDistanceComparator(
+        n_top=2,
+        tol=DEFAULT_COMPARATOR_TOL,
+        pair_cor_max=DEFAULT_PAIR_COR_MAX,
+        dE=DEFAULT_ENERGY_TOLERANCE,
+        mic=False,
+    )
+
+    def _exported_energy(atoms_obj) -> float | None:
+        energy = atoms_obj.info.get("energy")
+        if energy is None:
+            energy = get_tag(atoms_obj, "raw_score")
+        return None if energy is None else float(energy)
+
+    for i, atoms1 in enumerate(structures):
+        energy1 = _exported_energy(atoms1)
+        assert energy1 is not None, (
+            f"Missing energy metadata in exported XYZ: {xyz_files[i].name}"
         )
-        for i, atoms1 in enumerate(structures):
-            for j, atoms2 in enumerate(structures[i + 1 :], start=i + 1):
-                # Get energy from info (should be present in XYZ files from run_trials)
-                energy1 = atoms1.info.get("energy") or atoms1.info.get(
-                    "key_value_pairs", {}
-                ).get("raw_score")
-                energy2 = atoms2.info.get("energy") or atoms2.info.get(
-                    "key_value_pairs", {}
-                ).get("raw_score")
-
-                if energy1 is None or energy2 is None:
-                    continue  # Skip if energy not available
-
-                # Check for duplicates (structural similarity + energy similarity)
-                assert not (
-                    structural_comparator.looks_like(atoms1, atoms2)
-                    and abs(float(energy1) - float(energy2)) < DEFAULT_ENERGY_TOLERANCE
-                ), (
-                    f"Found duplicate structures: {xyz_files[i].name} and {xyz_files[j].name}"
-                )
+        for j, atoms2 in enumerate(structures[i + 1 :], start=i + 1):
+            energy2 = _exported_energy(atoms2)
+            assert energy2 is not None, (
+                f"Missing energy metadata in exported XYZ: {xyz_files[j].name}"
+            )
+            # Check for duplicates (structural similarity + energy similarity)
+            assert not (
+                structural_comparator.looks_like(atoms1, atoms2)
+                and abs(energy1 - energy2) < DEFAULT_ENERGY_TOLERANCE
+            ), (
+                f"Found duplicate structures: {xyz_files[i].name} and {xyz_files[j].name}"
+            )
 
 
 def test_campaign_run_id_consistency(tmp_path):
@@ -617,14 +633,16 @@ def test_campaign_run_id_consistency(tmp_path):
         output_dir=str(campaign_dir),
     )
 
-    # Check that all compositions used the same run_id (output under campaign_dir)
-    base_dir = (
-        campaign_dir / "Pt2_searches"
-        if (campaign_dir / "Pt2_searches").exists()
-        else campaign_dir / "Pt3_searches"
-    )
-    assert base_dir.exists(), "Expected campaign search directory to exist"
-    run_dirs = get_run_directories(str(base_dir))
-    # All compositions in campaign should share same run_id
-    # (only one run directory per composition, but same run_id pattern)
-    assert run_dirs
+    # Check that BOTH compositions exist and share the exact same run_id
+    pt2_dir = campaign_dir / "Pt2_searches"
+    pt3_dir = campaign_dir / "Pt3_searches"
+    assert pt2_dir.exists(), "Expected Pt2_searches directory to exist"
+    assert pt3_dir.exists(), "Expected Pt3_searches directory to exist"
+    pt2_run_dirs = get_run_directories(str(pt2_dir))
+    pt3_run_dirs = get_run_directories(str(pt3_dir))
+    assert len(pt2_run_dirs) == 1
+    assert len(pt3_run_dirs) == 1
+    pt2_run_id = get_run_id_from_dir(pt2_run_dirs[0])
+    pt3_run_id = get_run_id_from_dir(pt3_run_dirs[0])
+    assert pt2_run_id is not None
+    assert pt2_run_id == pt3_run_id

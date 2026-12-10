@@ -117,10 +117,44 @@ def test_random_spherical_metal_oh(rng) -> None:
         symmetry_tol=SYMMETRY_TEST_TOL,
         max_connectivity_retries=40,
     )
+    assert atoms.info.get("scgo_validation_complete") is True
     sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
     assert contains_required_point_group(
         sym.point_group, "Oh", detected_subgroups=sym.subgroups
     )
+
+
+def test_random_spherical_target_point_group_enforces_blmin_ratio(rng) -> None:
+    """target_point_group path must enforce blmin_ratio / steric_floor."""
+    from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+
+    composition = ["Pt"] * 6
+    atoms = random_spherical(
+        composition,
+        cell_side=cell_side_for_composition(composition),
+        rng=rng,
+        min_distance_factor=0.3,
+        blmin_ratio=0.7,
+        connectivity_factor=1.3,
+        target_point_group="Oh",
+        symmetry_tol=SYMMETRY_TEST_TOL,
+    )
+    assert atoms.info.get("scgo_validation_complete") is True
+    assert cluster_passes_ga_blmin(atoms, 0.7)
+
+    # An extreme blmin_ratio that contradicts the assembled Pt-Pt spacing must be rejected
+    # even when min_distance_factor is lenient (0.3).
+    with pytest.raises(SCGOValidationError):
+        random_spherical(
+            composition,
+            cell_side=cell_side_for_composition(composition),
+            rng=rng,
+            min_distance_factor=0.3,
+            blmin_ratio=5.0,
+            connectivity_factor=6.0,
+            target_point_group="Oh",
+            symmetry_tol=SYMMETRY_TEST_TOL,
+        )
 
 
 @pytest.mark.parametrize(

@@ -14,9 +14,9 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
 )
 from scgo.utils.geometry_math import (
+    random_rotation_matrix,
     random_unit_vector,
     rotate_positions_about_point,
-    rotation_matrix_axis_angle,
 )
 from scgo.utils.logging import get_logger
 
@@ -52,9 +52,7 @@ def _apply_random_rotation(atoms: Atoms, rng: np.random.Generator) -> Atoms:
     rotated_atoms = atoms.copy()
     rotated_atoms.center()
     center = rotated_atoms.get_center_of_mass()
-    axis = random_unit_vector(rng)
-    angle = rng.uniform(0, 2 * np.pi)
-    R = rotation_matrix_axis_angle(axis, angle)
+    R = random_rotation_matrix(rng)
     rotated_atoms.set_positions(
         rotate_positions_about_point(rotated_atoms.get_positions(), center, R)
     )
@@ -121,15 +119,16 @@ def combine_seeds(
     Raises:
         SCGOValidationError: If the combined cluster fails final validation.
     """
-    if not seeds:
+    non_empty_seeds = [seed for seed in seeds if len(seed) > 0]
+    if not non_empty_seeds:
         return Atoms(cell=[cell_side, cell_side, cell_side])
 
     # Apply random rotation to first seed for diversity (reproducible with same seed)
-    combined_atoms = _apply_random_rotation(seeds[0], rng)
+    combined_atoms = _apply_random_rotation(non_empty_seeds[0], rng)
 
-    for i in range(1, len(seeds)):
+    for i in range(1, len(non_empty_seeds)):
         # Apply random rotation to seed before placement for diversity
-        base_seed_to_add = _apply_random_rotation(seeds[i], rng)
+        base_seed_to_add = _apply_random_rotation(non_empty_seeds[i], rng)
 
         seed_symbols = base_seed_to_add.get_chemical_symbols()
         existing_symbols = combined_atoms.get_chemical_symbols()
@@ -239,6 +238,20 @@ def combine_and_grow(
         Grown :class:`ase.Atoms` with the target composition, or ``None`` if
         the seed combination, the feasibility check, or the growth step failed.
     """
+    base_composition = [sym for seed in seeds for sym in seed.get_chemical_symbols()]
+    is_feasible, error_message = _check_composition_feasibility(
+        base_composition, target_composition, operation="grow"
+    )
+    if not is_feasible:
+        logger.warning(
+            "Composition growth not feasible for seeds: %s. "
+            "Combined seeds: %s, Target: %s",
+            error_message,
+            base_composition,
+            target_composition,
+        )
+        return None
+
     combined_seed = combine_seeds(
         seeds=seeds,
         cell_side=cell_side,
@@ -257,21 +270,6 @@ def combine_and_grow(
             ),
             vdw_scaling,
             min_distance_factor,
-        )
-        return None
-
-    # Check composition feasibility before attempting growth
-    base_composition = combined_seed.get_chemical_symbols()
-    is_feasible, error_message = _check_composition_feasibility(
-        base_composition, target_composition, operation="grow"
-    )
-    if not is_feasible:
-        logger.warning(
-            "Composition growth not feasible after seed combination: %s. "
-            "Combined seed: %s, Target: %s",
-            error_message,
-            base_composition,
-            target_composition,
         )
         return None
 

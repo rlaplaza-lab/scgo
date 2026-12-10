@@ -9,7 +9,7 @@ from ase.calculators.calculator import Calculator
 from scgo.calculators.inner_calculator import InnerDelegatingCalculator
 from scgo.calculators.torch_device import resolve_torch_device
 from scgo.constants import DEFAULT_UPET_MODEL, DEFAULT_UPET_VERSION
-from scgo.exceptions import SCGOConfigurationError
+from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
@@ -85,6 +85,12 @@ def disable_metatomic_nvalchemiops() -> None:
         import metatomic_torchsim._neighbors as _mt_neighbors  # type: ignore
     except ImportError:
         return
+    if not hasattr(_mt_neighbors, "HAS_NVALCHEMIOPS"):
+        logger.warning(
+            "metatomic_torchsim._neighbors does not expose HAS_NVALCHEMIOPS; "
+            "skipping nvalchemiops disable workaround"
+        )
+        return
     _mt_neighbors.HAS_NVALCHEMIOPS = False
 
 
@@ -134,11 +140,7 @@ def try_extract_torchsim_model_from_upet_calculator(
     if inner is None:
         return None
 
-    ase_calc = getattr(inner, "calculator", None)
-    if ase_calc is None:
-        ase_calc = inner
-
-    meta_calc = _unwrap_metatomic_ase_calculator(ase_calc)
+    meta_calc = _unwrap_metatomic_ase_calculator(inner)
     if meta_calc is None:
         return None
 
@@ -150,16 +152,24 @@ def try_extract_torchsim_model_from_upet_calculator(
     if not non_conservative:
         non_conservative = bool(getattr(inner, "non_conservative", False))
 
-    device_raw = getattr(calculator, "device", None)
-    if device_raw is None:
-        device_raw = getattr(meta_calc, "device", None)
-    device = torch.device(
-        resolve_torch_device(device_raw, allow_mps=False, backend_name="UPET")
-    )
+    try:
+        device_raw = getattr(calculator, "device", None)
+        if device_raw is None:
+            device_raw = getattr(meta_calc, "device", None)
+        device = torch.device(
+            resolve_torch_device(device_raw, allow_mps=False, backend_name="UPET")
+        )
 
-    return MetatomicModel(
-        atomistic,
-        device=device,
-        non_conservative=non_conservative,
-        compute_stress=False,
-    )
+        return MetatomicModel(
+            atomistic,
+            device=device,
+            non_conservative=non_conservative,
+            compute_stress=False,
+        )
+    except (AttributeError, TypeError, RuntimeError, SCGOValidationError) as exc:
+        logger.debug(
+            "Could not build a TorchSim MetatomicModel from the live UPET "
+            "calculator (%s); TorchSim will reload the checkpoint",
+            exc,
+        )
+        return None

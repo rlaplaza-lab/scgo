@@ -22,8 +22,12 @@ from scgo.initialization.geometry_helpers import (
     _bonded_pairs,
     _union_find_components,
 )
+from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.metadata.atoms import get_tag
-from scgo.system_types.connectivity_factor import ConnectivityFactorInput
+from scgo.system_types.connectivity_factor import (
+    ConnectivityFactorInput,
+    NormalizedConnectivityFactor,
+)
 from scgo.utils.logging import get_logger
 
 # Symmetry-aligned product single-point may not match the GO minimum.
@@ -110,11 +114,14 @@ def unwrap_breaks_mic(
 
 def _bond_edge_set(
     atoms: Atoms,
-    connectivity_factor: ConnectivityFactorInput | None,
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor | None,
     *,
     use_mic: bool,
 ) -> set[tuple[int, int]]:
-    i_idx, j_idx = _bonded_pairs(atoms, connectivity_factor, use_mic=use_mic)
+    cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
+        CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
+    )
+    i_idx, j_idx = _bonded_pairs(atoms, cf, use_mic=use_mic)
     return {
         (int(i), int(j)) for i, j in zip(i_idx.tolist(), j_idx.tolist(), strict=True)
     }
@@ -185,7 +192,9 @@ def consistent_product_positions(
     product_positions: np.ndarray,
     *,
     n_slab: int = 0,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     max_lattice_shift: int = 1,
     react_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
 ) -> np.ndarray:
@@ -213,6 +222,10 @@ def consistent_product_positions(
     fixed = _fixed_atom_indices(reactant)
     anchor = set(range(n_slab_i)) | fixed
     pin = fixed if fixed else set(range(n_slab_i))
+    ref_pos = reactant.get_positions()
+    out = prod.copy()
+    for idx in pin:
+        out[idx] = ref_pos[idx]
     if react_edges is None:
         react_edges = _bond_edge_set(reactant, connectivity_factor, use_mic=True)
     prod_edges = _bond_edge_set(product, connectivity_factor, use_mic=True)
@@ -222,7 +235,7 @@ def consistent_product_positions(
         if e[0] not in anchor and e[1] not in anchor
     }
     if not intact:
-        return prod
+        return out
 
     i_list = np.array([e[0] for e in intact], dtype=int)
     j_list = np.array([e[1] for e in intact], dtype=int)
@@ -244,11 +257,6 @@ def consistent_product_positions(
     for i, j in intact:
         adjacency[i].append(j)
         adjacency[j].append(i)
-
-    ref_pos = reactant.get_positions()
-    out = prod.copy()
-    for idx in pin:
-        out[idx] = ref_pos[idx]
 
     for members in components.values():
         mobile_members = [m for m in members if m not in anchor]
@@ -295,7 +303,9 @@ def _mobile_intact_components(
     product_positions: np.ndarray,
     *,
     mobile_mask: np.ndarray,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     react_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     prod_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
 ) -> list[list[int]]:
@@ -343,7 +353,9 @@ def _compact_bonded_positions(
     atoms: Atoms,
     *,
     pbc: np.ndarray | list[bool],
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> np.ndarray:
     """Return positions with each multi-atom fragment made Cartesian-contiguous.
 
@@ -403,14 +415,31 @@ def _slab_maps_to_itself(
     cell: np.ndarray,
     pbc: np.ndarray,
     *,
+    slab_numbers: np.ndarray | None = None,
     tol: float = 0.1,
 ) -> bool:
-    """True when rotating slab about ``center`` maps every atom onto a slab atom."""
+    """True when rotating slab about ``center`` maps every atom onto a same-species slab atom."""
     if len(slab_pos) == 0:
         return False
+    nums = np.asarray(slab_numbers, dtype=int) if slab_numbers is not None else None
+    if nums is not None and len(nums) != len(slab_pos):
+        raise SCGOValidationError(
+            f"slab_numbers length ({len(nums)}) must match slab_pos ({len(slab_pos)})"
+        )
     rotated = (slab_pos - center) @ rot.T + center
-    for atom in rotated:
-        disp, _ = find_mic(slab_pos - atom, cell=cell, pbc=pbc)
+    if nums is None:
+        for atom in rotated:
+            disp, _ = find_mic(slab_pos - atom, cell=cell, pbc=pbc)
+            if float(np.linalg.norm(disp, axis=1).min()) > tol:
+                return False
+        return True
+
+    by_species: dict[int, np.ndarray] = {
+        int(z): slab_pos[nums == z] for z in np.unique(nums)
+    }
+    for atom, z in zip(rotated, nums, strict=True):
+        same_species = by_species[int(z)]
+        disp, _ = find_mic(same_species - atom, cell=cell, pbc=pbc)
         if float(np.linalg.norm(disp, axis=1).min()) > tol:
             return False
     return True
@@ -424,8 +453,8 @@ def inplane_symmetry_matrices(
     """Discrete proper in-plane rotations validated on this slab.
 
     Identity is always first. Non-identity ops are kept only when they map every
-    slab atom onto another slab atom under MIC within 0.1 Å. Orthogonal cells
-    with unequal edges still propose 180° when the slab maps.
+    slab atom onto another slab atom of the same species under MIC within 0.1 Å.
+    Orthogonal cells with unequal edges still propose 180° when the slab maps.
     """
     identity = np.eye(3, dtype=float)
     n_slab_i = max(0, int(n_slab))
@@ -463,15 +492,24 @@ def inplane_symmetry_matrices(
 
     ref_pos = reactant.get_positions()
     slab_pos = ref_pos[:n_slab_i]
-    mobile = ref_pos[n_slab_i:]
-    com = mobile.mean(axis=0) if len(mobile) > 0 else slab_pos.mean(axis=0)
-    disp, _ = find_mic(slab_pos - com, cell=cell, pbc=pbc_mic)
-    anchor_idx = int(np.argmin(np.linalg.norm(disp, axis=1)))
-    center = slab_pos[anchor_idx]
+    slab_numbers = np.asarray(reactant.numbers[:n_slab_i], dtype=int)
+    center = symmetry_anchor_center(
+        reactant, n_slab=n_slab_i, fallback_to_slab_com=True
+    )
+    if center is None:
+        return [identity]
 
     kept = [identity]
     for rot in candidates[1:]:
-        if _slab_maps_to_itself(slab_pos, rot, center, cell, pbc_mic, tol=0.1):
+        if _slab_maps_to_itself(
+            slab_pos,
+            rot,
+            center,
+            cell,
+            pbc_mic,
+            slab_numbers=slab_numbers,
+            tol=0.1,
+        ):
             kept.append(rot)
     return kept
 
@@ -496,19 +534,25 @@ def symmetry_anchor_center(
     reactant: Atoms,
     *,
     n_slab: int,
+    fallback_to_slab_com: bool = False,
 ) -> np.ndarray | None:
     """Slab atom nearest (MIC) to the reactant mobile COM, or None."""
     n_slab_i = max(0, int(n_slab))
     if n_slab_i <= 0:
         return None
     ref_pos = reactant.get_positions()
+    slab_pos = ref_pos[:n_slab_i]
+    if len(slab_pos) == 0:
+        return None
     mobile = ref_pos[n_slab_i:]
     if len(mobile) == 0:
-        return None
+        if not fallback_to_slab_com:
+            return None
+        com = slab_pos.mean(axis=0)
+    else:
+        com = mobile.mean(axis=0)
     cell = _cell_array(reactant.cell)
     pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
-    slab_pos = ref_pos[:n_slab_i]
-    com = mobile.mean(axis=0)
     disp, _ = find_mic(slab_pos - com, cell=cell, pbc=pbc_mic)
     anchor_idx = int(np.argmin(np.linalg.norm(disp, axis=1)))
     return slab_pos[anchor_idx].copy()
@@ -546,10 +590,14 @@ def ensure_symmetry_copy_energy(
     Raises:
         SCGOValidationError: If the drift check fails.
     """
-    if not symmetry_product_rejected(
-        product_energy,
-        reference_product_energy,
-        used_symmetry_copy=used_symmetry_copy,
+    if (
+        product_energy is None
+        or reference_product_energy is None
+        or not symmetry_product_rejected(
+            product_energy,
+            reference_product_energy,
+            used_symmetry_copy=used_symmetry_copy,
+        )
     ):
         return
     drift = abs(float(product_energy) - float(reference_product_energy))
@@ -618,7 +666,9 @@ def bond_set(
     atoms: Atoms,
     *,
     n_slab: int = 0,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> frozenset[tuple[int, int]]:
     """Mobile–mobile covalent pairs (MIC), indices at or above ``n_slab``."""
     n_slab_i = max(0, int(n_slab))
@@ -631,7 +681,9 @@ def classify_band(
     energies: Sequence[float] | np.ndarray,
     *,
     n_slab: int = 0,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> tuple[bool | None, bool | None]:
     """Return ``(fidelity_single_step, fidelity_energy_at_bond_change)``.
 
@@ -674,14 +726,14 @@ def classify_band(
     if not transition_idx:
         return False, False
 
-    a, b = transition_idx[0], transition_idx[-1]
-    contiguous = transition_idx == list(range(a, b + 1))
+    start_idx, end_idx = transition_idx[0], transition_idx[-1]
+    contiguous = transition_idx == list(range(start_idx, end_idx + 1))
     max_idx = int(np.argmax(e))
-    energy_in_transition = a <= max_idx <= b
+    energy_in_transition = start_idx <= max_idx <= end_idx
 
     unimodal = True
-    if b - a >= 2:
-        for i in range(a + 1, b):
+    if end_idx - start_idx >= 2:
+        for i in range(start_idx + 1, end_idx):
             if e[i] < e[i - 1] and e[i] < e[i + 1]:
                 unimodal = False
                 break
@@ -734,10 +786,22 @@ def mass_weighted_hessian_omega2(
     hessian: np.ndarray,
     masses: np.ndarray,
 ) -> np.ndarray:
-    """Return eigenvalues of ``M^{-1/2} H M^{-1/2}`` (ASE convention)."""
-    masses = np.asarray(masses, dtype=float)
-    im = np.repeat(masses**-0.5, 3)
-    mw = im[:, None] * np.asarray(hessian, dtype=float) * im
+    """Return eigenvalues of symmetrized ``M^{-1/2} H M^{-1/2}`` (ASE convention)."""
+    masses_arr = np.asarray(masses, dtype=float)
+    if (
+        masses_arr.size == 0
+        or not np.all(np.isfinite(masses_arr))
+        or np.any(masses_arr <= 0.0)
+    ):
+        raise SCGOValidationError(
+            "Atomic masses for Hessian mass-weighting must be finite and positive."
+        )
+    h_arr = np.asarray(hessian, dtype=float)
+    if not np.all(np.isfinite(h_arr)):
+        raise SCGOValidationError("Hessian contains non-finite values.")
+    im = np.repeat(masses_arr**-0.5, 3)
+    mw = im[:, None] * h_arr * im
+    mw = 0.5 * (mw + mw.T)
     omega2, _ = np.linalg.eigh(mw)
     return omega2
 
@@ -749,7 +813,7 @@ def finite_difference_hessian(
     n_slab: int = 0,
     delta: float = FD_DELTA_A,
 ) -> np.ndarray:
-    """Cartesian Hessian on mobile atoms from central differences of forces.
+    """Symmetrized Cartesian Hessian on mobile atoms from central differences of forces.
 
     ``H[:, j] = (F(x - d e_j) - F(x + d e_j)) / (2d)`` so a restoring force
     ``F = -k x`` yields positive curvature.
@@ -776,7 +840,7 @@ def finite_difference_hessian(
             fp = f_plus[mobile].ravel()
             fm = f_minus[mobile].ravel()
             h[:, col] = (fm - fp) / (2.0 * float(delta))
-    return h
+    return 0.5 * (h + h.T)
 
 
 def count_imaginary_modes_from_forces(

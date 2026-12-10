@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from scgo.utils.logging import TRACE
@@ -133,7 +133,7 @@ def compact_ga_ineligible_reason(message: str) -> str:
 
 def log_neb_search_summaries(
     logger: Logger,
-    ts_results: list[Mapping[str, Any]],
+    ts_results: Sequence[Mapping[str, Any]],
     *,
     verbosity: int,
     run_dir: str,
@@ -196,12 +196,15 @@ def log_neb_search_summaries(
         return
 
     for result in ts_results:
-        if str(result.get("status") or "") == "success":
+        status = str(result.get("status") or "")
+        if status == "success":
             continue
+        verb = "Skipping" if status == "skipped" else "Failed"
         logger.debug(
-            "Skipping pair %s: %s",
+            "%s pair %s: %s",
+            verb,
             result.get("pair_id", "?"),
-            result.get("error") or result.get("status"),
+            result.get("error") or status,
         )
 
 
@@ -251,33 +254,28 @@ class InitDiagnosticsCollector:
         if verbosity < 1:
             return
 
-        template_to_random = sum(
-            1
-            for used, fb in fallbacks
-            if used == "random_spherical" and fb == "template"
-        )
-        seed_to_random = sum(
-            1
-            for used, fb in fallbacks
-            if used == "random_spherical" and fb == "seed+growth"
-        )
+        fallback_counts: dict[tuple[str, str], int] = {}
+        for used, fb in fallbacks:
+            fallback_counts[(fb, used)] = fallback_counts.get((fb, used), 0) + 1
 
         extras: list[str] = []
-        if template_to_random:
-            extras.append(
-                f"{format_counted(template_to_random, 'template')} fell back to random"
-            )
-        if seed_to_random:
-            extras.append(
-                f"{format_counted(seed_to_random, 'seed')} fell back to random"
-            )
+        for (fb, used), count in sorted(fallback_counts.items()):
+            if used == "random_spherical" and fb == "template":
+                extras.append(
+                    f"{format_counted(count, 'template')} fell back to random"
+                )
+            elif used == "random_spherical" and fb == "seed+growth":
+                extras.append(f"{format_counted(count, 'seed')} fell back to random")
+            else:
+                target = "random" if used == "random_spherical" else used
+                extras.append(f"{count} {fb} fell back to {target}")
         if placement_failures:
             extras.append(format_counted(len(placement_failures), "placement failure"))
         if extra:
             extras.append(extra)
 
         summary = with_detail(
-            f"built {format_count_of(n_structures, n_structures, after='candidates')}",
+            f"built {format_counted(n_structures, 'candidate')}",
             ", ".join(extras),
         )
         logger.info("%s: %s", prefix, summary)
@@ -297,7 +295,7 @@ def log_generation_offspring_summaries(
     logger: Logger,
     *,
     verbosity: int,
-    job_results: list[Mapping[str, Any]],
+    job_results: Sequence[Mapping[str, Any]],
     total_jobs: int,
     created: int,
     n_offspring: int,
@@ -454,7 +452,7 @@ def log_mutation_structure_yield(
     active = [
         (name, int(record.get("unique", 0)), int(record.get("trials", 0)))
         for name, record in sorted(stats.items())
-        if int(record.get("trials", 0))
+        if int(record.get("trials", 0)) > 0
     ]
     if not active:
         return
@@ -497,7 +495,8 @@ def format_offspring_outcome_line(
         err = (validation_error or "validation failed").splitlines()[0]
         return f"Offspring {index}: validation failed ({err})"
     if desc and str(desc).startswith("mutation:"):
-        op = str(desc).split("mutation:", 1)[1].strip().split()[0]
+        tokens = str(desc).split("mutation:", 1)[1].strip().split()
+        op = tokens[0] if tokens else "unknown"
         return f"Offspring {index}: unary mutation {op}, eligible"
     mutation = "mutation applied" if mutation_applied else "no mutation"
     return f"Offspring {index}: crossover succeeded, {mutation}, eligible"

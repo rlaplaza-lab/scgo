@@ -22,6 +22,7 @@ number of tasks so small batches never spawn idle workers.
 
 from __future__ import annotations
 
+import numbers
 import os
 
 from scgo.exceptions import (
@@ -40,13 +41,36 @@ own worker count.
 """
 
 
+def _available_cpu_count() -> int:
+    """Return usable CPU count respecting process affinity and cgroup limits."""
+    process_cpu_count = getattr(os, "process_cpu_count", None)
+    if callable(process_cpu_count):
+        count = process_cpu_count()
+        if isinstance(count, int) and count >= 1:
+            return count
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if callable(sched_getaffinity):
+        try:
+            affinity = sched_getaffinity(0)
+            if affinity:
+                return len(affinity)
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
 def validate_n_jobs(n_jobs: int, name: str = "n_jobs") -> None:
-    """Reject ``n_jobs`` values outside ``-1``, ``-2``, or ``>= 1``.
+    """Reject ``n_jobs`` values outside non-bool integers ``-1``, ``-2``, or ``>= 1``.
 
     Raises:
         SCGOValidationError: If ``n_jobs`` is not a supported value.
     """
-    if n_jobs not in (-1, -2) and n_jobs < 1:
+    if isinstance(n_jobs, bool) or not isinstance(n_jobs, numbers.Integral):
+        raise SCGOValidationError(
+            f"{name} must be an integer (-1, -2, or >= 1), got {n_jobs!r}"
+        )
+    value = int(n_jobs)
+    if value not in (-1, -2) and value < 1:
         raise SCGOValidationError(f"{name} must be -1, -2, or >= 1, got {n_jobs}")
 
 
@@ -54,7 +78,7 @@ def resolve_n_jobs(n_jobs: int | None, name: str = "n_jobs") -> int:
     """Resolve an optional ``n_jobs`` to a concrete, validated setting.
 
     ``None`` means "use the project default" (``DEFAULT_N_JOBS``); any
-    other value is validated and returned unchanged.
+    other value is validated and returned as a Python ``int``.
 
     Raises:
         SCGOValidationError: If ``n_jobs`` is not ``None``, ``-1``, ``-2``, or
@@ -63,7 +87,7 @@ def resolve_n_jobs(n_jobs: int | None, name: str = "n_jobs") -> int:
     if n_jobs is None:
         return DEFAULT_N_JOBS
     validate_n_jobs(n_jobs, name)
-    return n_jobs
+    return int(n_jobs)
 
 
 def resolve_n_jobs_to_workers(n_jobs: int | None) -> int:
@@ -74,15 +98,15 @@ def resolve_n_jobs_to_workers(n_jobs: int | None) -> int:
     - ``None``: the project default (``DEFAULT_N_JOBS``).
     - ``1``: sequential (callers using ``max_workers == 1`` stay single-threaded).
     - ``> 1``: use that many workers.
-    - ``-1``: all logical CPUs.
-    - ``-2``: all logical CPUs except one.
+    - ``-1``: all available CPUs (respecting CPU affinity / cgroup limits).
+    - ``-2``: all available CPUs except one.
 
     Raises:
         SCGOValidationError: If ``n_jobs`` is not ``None``, ``-1``, ``-2``, or
             ``>= 1``.
     """
     resolved = resolve_n_jobs(n_jobs)
-    cpu = os.cpu_count() or 1
+    cpu = _available_cpu_count()
     if resolved == -1:
         return cpu
     if resolved == -2:

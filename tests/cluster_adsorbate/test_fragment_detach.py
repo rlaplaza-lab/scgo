@@ -269,3 +269,47 @@ def test_stagnation_boosts_fragment_detach() -> None:
     base = {"rattle": 0.5, "fragment_detach": 0.5}
     boosted = _apply_stagnation_boost(base, level=1.0, burst_multiplier=1.8)
     assert boosted["fragment_detach"] > base["fragment_detach"]
+
+
+def test_filter_spillover_sites_handles_pbc_wrapped_core_and_large_fragment() -> None:
+    """PBC-straddling core unwraps cleanly and large fragments retain an annulus."""
+    from scgo.cluster_adsorbate.sites import count_site_candidates
+    from scgo.surface.deposition import (
+        _outward_slab_site_candidates,
+        _slab_surface_layer,
+    )
+
+    slab = fcc111("Pt", size=(8, 8, 2), vacuum=8.0, orthogonal=True)
+    z_top = float(np.max(slab.positions[:, 2]))
+    cell = slab.cell.array
+    # Build a 3-atom core straddling the x=0/Lx periodic boundary.
+    lx = float(cell[0, 0])
+    core = Atoms(
+        "Pt3",
+        positions=[
+            [0.3, 4.0, z_top + 2.2],
+            [lx - 2.3, 4.0, z_top + 2.2],
+            [0.3, 6.6, z_top + 2.2],
+        ],
+        cell=slab.get_cell(),
+        pbc=slab.get_pbc(),
+    )
+    # Fragment whose extent > 2 * bond_threshold (Pt-C ~ 2.54 A -> 3 * length ~ 7.63 A,
+    # minimum ~ 8.1 A > 7.63 A), which previously yielded 0 sites unconditionally.
+    large_frag = Atoms(
+        "C5",
+        positions=[[k * 1.4, 0.0, 0.0] for k in range(5)],
+        pbc=False,
+    )
+    site_layer = _slab_surface_layer(slab, 2)
+    raw_sites = _outward_slab_site_candidates(site_layer, 2)
+    kept = detach_mod._filter_spillover_sites(
+        raw_sites,
+        core=core,
+        slab=slab,
+        fragment=large_frag,
+        anchor_index=0,
+        axis=2,
+        connectivity_factor=1.2,
+    )
+    assert count_site_candidates(kept) > 0

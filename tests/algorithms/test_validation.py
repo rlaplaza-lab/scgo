@@ -298,58 +298,15 @@ class TestValidateCompositionInvalid:
 # Section 2: Integration Tests - Parameter Validation (Consolidated)
 # ============================================================================
 
-# Parametrized test cases for composition validation
-COMPOSITION_INVALID_TYPES = [
-    ("Pt2", "string"),
-    ([1, 2, 3], "non-string"),
-    (None, "None"),
-]
-
-
-@pytest.mark.parametrize("comp,desc", COMPOSITION_INVALID_TYPES)
-class TestCompositionValidationIntegration:
-    """Tests for composition parameter validation - consolidated."""
-
-    def test_invalid_composition_raises(self, comp, desc, rng):
-        """Test handling of invalid composition types."""
-        with pytest.raises(SCGOValidationError, match="composition"):
-            create_initial_cluster(comp, rng=rng)
-
-    def test_empty_composition_validation(self, comp, desc, rng):
-        """Test that empty composition is handled correctly."""
-        result = create_initial_cluster([], rng=rng)
-        assert len(result) == 0
-        assert isinstance(result, Atoms)
-
-
-# Parametrized test cases for numeric parameters
-NUMERIC_PARAM_CASES = [
-    ("placement_radius_scaling", [-1.0, 0.0]),
-    ("min_distance_factor", [-0.1, -1.0]),
-    ("vacuum", [-1.0, -0.5]),
-]
-
-
-@pytest.mark.parametrize("param_name,invalid_values", NUMERIC_PARAM_CASES)
-class TestNumericParameterValidationIntegration:
-    """Tests for numeric parameter validation - consolidated."""
-
-    def test_negative_parameters_raise(self, param_name, invalid_values):
-        """Test that negative parameters raise appropriate errors."""
-        for invalid_val in invalid_values:
-            with pytest.raises(SCGOValidationError, match=param_name):
-                create_initial_cluster(
-                    ["Pt", "Pt"], rng=None, **{param_name: invalid_val}
-                )
-
-
 BH_GO_PARAM_CASES = [
     ("niter", -1, "niter must be positive"),
     ("niter", 0, "niter must be positive"),
     ("niter", "invalid", "must be an integer"),
+    ("niter_local_relaxation", 0, "niter_local_relaxation must be positive"),
+    ("niter_local_relaxation", "invalid", "must be an integer"),
     ("dr", -1.0, "dr must be positive"),
     ("dr", 0.0, "dr must be positive"),
-    ("dr", "invalid", r"not supported between instances"),
+    ("dr", "invalid", "must be a real number"),
 ]
 
 
@@ -357,10 +314,10 @@ BH_GO_PARAM_CASES = [
 def test_bh_go_parameter_validation(
     param_name, invalid_value, error_match, tmp_path, rng
 ):
-    """Test bh_go raises on invalid parameter values."""
+    """Test bh_go raises SCGOValidationError on invalid parameter values."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
     atoms.calc = EMT()
-    with pytest.raises((SCGOValidationError, TypeError), match=error_match):
+    with pytest.raises(SCGOValidationError, match=error_match):
         bh_go(
             atoms,
             output_dir=str(tmp_path),
@@ -373,6 +330,10 @@ GA_GO_PARAM_CASES = [
     ("population_size", -1, "population_size must be positive"),
     ("population_size", 0, "population_size must be positive"),
     ("population_size", "invalid", "must be an integer"),
+    ("niter_local_relaxation", 0, "niter_local_relaxation must be positive"),
+    ("niter_local_relaxation", "invalid", "must be an integer"),
+    ("batch_size", 0, "batch_size must be positive"),
+    ("batch_size", "invalid", "must be an integer"),
     ("mutation_probability", 1.5, "mutation_probability must be between"),
 ]
 
@@ -390,6 +351,19 @@ def test_ga_go_parameter_validation(
             rng=rng,
             niter=1,
             **{param_name: invalid_value},
+        )
+
+
+def test_ga_go_invalid_composition(tmp_path, rng):
+    """Test ga_go raises on invalid composition."""
+    with pytest.raises(SCGOValidationError, match="composition"):
+        ga_go(
+            composition="invalid",
+            calculator=EMT(),
+            output_dir=str(tmp_path),
+            rng=rng,
+            niter=1,
+            population_size=20,
         )
 
 
@@ -469,19 +443,6 @@ def test_ga_offspring_fraction_validation(tmp_path, rng):
     )
 
 
-class TestCalculatorValidationIntegration:
-    """Tests for calculator parameter validation - consolidated."""
-
-    def test_none_calculator_raises(self, pt2_atoms):
-        """Test validate_calculator_attached raises for None calculator."""
-        atoms = pt2_atoms.copy()
-        atoms.calc = None
-        with pytest.raises(
-            SCGOValidationError, match="must have a calculator attached"
-        ):
-            validate_calculator_attached(atoms, "test algorithm")
-
-
 class TestHelperFunctionValidationIntegration:
     """Tests for helper function parameter validation - consolidated."""
 
@@ -511,62 +472,6 @@ class TestHelperFunctionValidationIntegration:
         with pytest.raises(AttributeError, match="get_forces"):
             perform_local_relaxation(
                 atoms, calculator="invalid", optimizer=LBFGS, fmax=0.01, steps=100
-            )
-
-
-class TestGlobalOptimizerValidationIntegration:
-    """Tests for global optimizer parameter validation - consolidated."""
-
-    @pytest.mark.parametrize("niter", [-1, 0, "invalid"])
-    def test_bh_go_invalid_niter(self, niter, tmp_path, rng):
-        """Test bh_go raises on invalid niter."""
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        atoms.calc = EMT()
-        with pytest.raises((SCGOValidationError, TypeError), match="niter"):
-            bh_go(
-                atoms,
-                output_dir=str(tmp_path),
-                rng=rng,
-                niter=niter,
-            )
-
-    def test_ga_go_invalid_composition(self, tmp_path, rng):
-        """Test ga_go raises on invalid composition."""
-        with pytest.raises(SCGOValidationError, match="composition"):
-            ga_go(
-                composition="invalid",
-                calculator=EMT(),
-                output_dir=str(tmp_path),
-                rng=rng,
-                niter=1,
-                population_size=20,
-            )
-
-    @pytest.mark.parametrize("pop_size", [-1, 0, "invalid"])
-    def test_ga_go_invalid_population_size(self, pop_size, tmp_path, rng):
-        """Test ga_go raises on invalid population_size."""
-        with pytest.raises(SCGOValidationError, match="population_size"):
-            ga_go(
-                composition=["Pt", "Pt"],
-                calculator=EMT(),
-                output_dir=str(tmp_path),
-                rng=rng,
-                niter=1,
-                population_size=pop_size,
-            )
-
-    @pytest.mark.parametrize("mut_prob", [1.5])
-    def test_ga_go_invalid_mutation_probability(self, mut_prob, tmp_path, rng):
-        """Test ga_go raises on invalid mutation_probability."""
-        with pytest.raises(SCGOValidationError, match="mutation_probability"):
-            ga_go(
-                composition=["Pt", "Pt"],
-                calculator=EMT(),
-                output_dir=str(tmp_path),
-                rng=rng,
-                niter=1,
-                population_size=20,
-                mutation_probability=mut_prob,
             )
 
 
@@ -698,6 +603,12 @@ class TestInitializationParameterValidationIntegration:
 
 class TestInitializationCompositionValidation:
     """Tests for initialization composition validation - consolidated."""
+
+    def test_empty_composition_returns_empty_atoms(self, rng):
+        """Test that empty composition returns an empty Atoms object."""
+        result = create_initial_cluster([], rng=rng)
+        assert len(result) == 0
+        assert isinstance(result, Atoms)
 
     def test_composition_none_raises(self, rng):
         """Test composition = None."""
@@ -874,34 +785,36 @@ class TestValidationIntegrationFinal:
     TEST_CONNECTIVITY_FACTOR = 1.5
 
     def test_create_initial_cluster_validation(self, rng):
-        """Test that create_initial_cluster calls validation when enabled."""
-        try:
-            atoms = create_initial_cluster(
-                composition=["Pt", "Pt"],
-                rng=rng,
-                mode="random_spherical",
-                min_distance_factor=0.5,
-                connectivity_factor=self.TEST_CONNECTIVITY_FACTOR,
-            )
-            assert len(atoms) == 2
-            assert atoms.get_chemical_formula() == "Pt2"
-        except SCGOValidationError as e:
-            assert "Final validation failed" in str(e)
+        """Test that create_initial_cluster returns a structurally valid cluster."""
+        atoms = create_initial_cluster(
+            composition=["Pt", "Pt"],
+            rng=rng,
+            mode="random_spherical",
+            min_distance_factor=0.5,
+            connectivity_factor=self.TEST_CONNECTIVITY_FACTOR,
+        )
+        assert len(atoms) == 2
+        assert atoms.get_chemical_formula() == "Pt2"
+        is_valid, msg = validate_cluster_structure(
+            atoms, 0.5, self.TEST_CONNECTIVITY_FACTOR
+        )
+        assert is_valid is True, msg
 
     def test_random_spherical_validation(self, rng):
-        """Test that random_spherical calls validation."""
-        try:
-            atoms = random_spherical(
-                composition=["Pt", "Pt"],
-                cell_side=10.0,
-                rng=rng,
-                min_distance_factor=0.5,
-                connectivity_factor=self.TEST_CONNECTIVITY_FACTOR,
-            )
-            assert len(atoms) == 2
-            assert atoms.get_chemical_formula() == "Pt2"
-        except SCGOValidationError as e:
-            assert "Final validation failed in random_spherical" in str(e)
+        """Test that random_spherical returns a structurally valid cluster."""
+        atoms = random_spherical(
+            composition=["Pt", "Pt"],
+            cell_side=10.0,
+            rng=rng,
+            min_distance_factor=0.5,
+            connectivity_factor=self.TEST_CONNECTIVITY_FACTOR,
+        )
+        assert len(atoms) == 2
+        assert atoms.get_chemical_formula() == "Pt2"
+        is_valid, msg = validate_cluster_structure(
+            atoms, 0.5, self.TEST_CONNECTIVITY_FACTOR
+        )
+        assert is_valid is True, msg
 
     def test_validation_catches_invalid_structures(self):
         """Test that final validation catches invalid structures."""

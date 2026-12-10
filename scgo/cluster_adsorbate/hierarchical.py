@@ -104,6 +104,7 @@ def build_adsorbate_only_cluster(
     adsorbate_definition: AdsorbateDefinition | None = None,
     max_placement_attempts: int = 200,
     batch_site_counts: dict[str, int] | None = None,
+    placement_metadata: dict[str, str] | None = None,
 ) -> Atoms | None:
     """Place one or more molecular fragments without a metal core.
 
@@ -144,7 +145,7 @@ def build_adsorbate_only_cluster(
                 rng,
                 ca,
                 anchor_index=anchor,
-                bond_axis=bond_axis,
+                bond_axis=None if len(frag_tmpl) == 1 else bond_axis,
                 site_core=site_core,
                 clash_atoms=combined,
                 within_structure_site_counts=within_structure_site_counts,
@@ -161,6 +162,9 @@ def build_adsorbate_only_cluster(
             _stamp_site_metadata(combined, site_types)
             if site_types:
                 record_site_type(batch_site_counts, site_types[-1])
+                if placement_metadata is not None:
+                    placement_metadata["site_types"] = ",".join(site_types)
+                    placement_metadata["site_type"] = site_types[-1]
             return combined
     logger.debug(
         "Reached max_placement_attempts=%s in build_adsorbate_only_cluster",
@@ -220,6 +224,8 @@ def build_hierarchical_core_fragment_cluster(
             cluster_adsorbate_config,
             adsorbate_definition=adsorbate_definition,
             max_placement_attempts=max_placement_attempts,
+            batch_site_counts=batch_site_counts,
+            placement_metadata=placement_metadata,
         )
 
     ca = resolve_cluster_adsorbate_config(cluster_adsorbate_config)
@@ -411,7 +417,7 @@ def build_hierarchical_core_fragment_cluster_batch(
 
     if len(results) < n_structures:
         raise SCGORuntimeError(
-            "build_hierarchical_core_fragment_cluster_batch: could not place "
+            "build_hierarchical_core_fragment_cluster_batch: could only place "
             f"{len(results)} of {n_structures} structures after retries; increase "
             "max_placement_attempts or relax ClusterAdsorbateConfig."
         )

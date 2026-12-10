@@ -184,7 +184,7 @@ def _gas_pt55_template_parent() -> tuple[Atoms, list[str], dict]:
     )
     parent = _plain_atoms(raw)
     blmin = closest_distances_generator(
-        get_all_atom_types(parent, range(55)),
+        get_all_atom_types(parent, list({int(z) for z in parent.get_atomic_numbers()})),
         ratio_of_covalent_radii=0.7,
     )
     return parent, composition, blmin
@@ -200,7 +200,7 @@ def _gas_pt55_random_spherical_parent(seed: int) -> tuple[Atoms, list[str], dict
     )
     parent = _plain_atoms(raw)
     blmin = closest_distances_generator(
-        get_all_atom_types(parent, range(55)),
+        get_all_atom_types(parent, list({int(z) for z in parent.get_atomic_numbers()})),
         ratio_of_covalent_radii=0.7,
     )
     return parent, composition, blmin
@@ -224,8 +224,9 @@ def _surface_pt20_system(
         pbc=slab.pbc,
     )
     idx_top = range(n_slab, n_slab + n_top)
+    top_z = list({int(tmpl[i].number) for i in idx_top})
     blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, idx_top),
+        get_all_atom_types(tmpl, top_z),
         ratio_of_covalent_radii=0.7,
     )
 
@@ -525,7 +526,7 @@ def _gas_au4pt9_alloy_parent() -> tuple[Atoms, list[str], dict]:
     )
     parent = _plain_atoms(raw)
     blmin = closest_distances_generator(
-        get_all_atom_types(parent, range(len(_AU4PT9))),
+        get_all_atom_types(parent, list({int(z) for z in parent.get_atomic_numbers()})),
         ratio_of_covalent_radii=0.7,
     )
     return parent, list(_AU4PT9), blmin
@@ -544,8 +545,11 @@ def _surface_au4pt9_parent(
         cell=slab.cell,
         pbc=slab.pbc,
     )
+    top_z = list(
+        {int(tmpl[i].number) for i in range(n_slab, n_slab + len(composition))}
+    )
     blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, range(n_slab, n_slab + len(composition))),
+        get_all_atom_types(tmpl, top_z),
         ratio_of_covalent_radii=0.7,
     )
     cfg = SurfaceSystemConfig(

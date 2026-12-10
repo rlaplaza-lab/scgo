@@ -110,3 +110,123 @@ def test_bh_invalid_initial_seed_does_not_poison_later_trials(
     assert all(
         bool(get_tag(atoms, "ga_eligible", default=False)) for _, atoms in minima
     )
+
+
+def test_bh_go_clean_false_reuses_existing_db(tmp_path, rng) -> None:
+    """Second bh_go call with clean=False succeeds when no unrelaxed rows remain."""
+    out_dir = str(tmp_path / "bh_reuse")
+    first = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=out_dir,
+        niter=1,
+        dr=0.2,
+        niter_local_relaxation=2,
+        verbosity=0,
+        clean=True,
+        rng=rng,
+    )
+    assert len(first) >= 1
+
+    second = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=out_dir,
+        niter=1,
+        dr=0.2,
+        niter_local_relaxation=2,
+        verbosity=0,
+        clean=False,
+        rng=rng,
+    )
+    assert len(second) >= 1
+
+
+def test_bh_go_preserve_trial_none_counts_rejected_invalid(
+    tmp_path, monkeypatch, rng
+) -> None:
+    """If preserve_mutant_symmetry returns None, bh_go skips the trial and counts it."""
+    timings: list[dict] = []
+    monkeypatch.setattr(
+        basinhopping_go,
+        "preserve_mutant_symmetry",
+        lambda *_args, **_kwargs: None,
+    )
+    minima = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=str(tmp_path / "bh_preserve_none"),
+        niter=3,
+        dr=0.2,
+        niter_local_relaxation=2,
+        verbosity=0,
+        timing_collector=timings,
+        rng=rng,
+    )
+    assert len(minima) == 1
+    assert timings[-1]["counters"]["rejected_invalid"] == 3
+
+
+def test_bh_go_deduplicate_false_sorts_by_fitness(tmp_path, rng) -> None:
+    """deduplicate=False still sorts minima by fitness (e.g. high_energy descending)."""
+    minima = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=str(tmp_path / "bh_nodup_sort"),
+        niter=3,
+        dr=0.3,
+        temperature=1e6,
+        niter_local_relaxation=2,
+        fitness_strategy="high_energy",
+        deduplicate=False,
+        verbosity=0,
+        rng=rng,
+    )
+    assert len(minima) >= 2
+    energies = [float(e) for e, _ in minima]
+    assert energies == sorted(energies, reverse=True)
+
+
+def test_move_atoms_tag_groups_supports_force_strategies() -> None:
+    """_move_atoms with move_by_tag_groups=True ranks groups by force magnitude."""
+    import numpy as np
+
+    atoms = Atoms(
+        "Pt4",
+        positions=[[0, 0, 0], [2.5, 0, 0], [0, 5.0, 0], [2.5, 5.0, 0]],
+        cell=[15, 15, 15],
+        pbc=False,
+    )
+    atoms.set_tags([0, 0, 1, 1])
+    forces = np.array(
+        [
+            [0.01, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+        ]
+    )
+
+    moved_high, desc_high = basinhopping_go._move_atoms(
+        atoms,
+        dr=0.2,
+        move_fraction=0.5,
+        move_strategy="highest_force",
+        rng=np.random.default_rng(0),
+        move_by_tag_groups=True,
+        recenter_com=False,
+        forces=forces,
+    )
+    assert desc_high == "Moved_atoms: [3,4]"
+    assert np.allclose(moved_high.positions[:2], atoms.positions[:2])
+    assert not np.allclose(moved_high.positions[2:], atoms.positions[2:])
+
+    moved_low, desc_low = basinhopping_go._move_atoms(
+        atoms,
+        dr=0.2,
+        move_fraction=0.5,
+        move_strategy="lowest_force",
+        rng=np.random.default_rng(0),
+        move_by_tag_groups=True,
+        recenter_com=False,
+        forces=forces,
+    )
+    assert desc_low == "Moved_atoms: [1,2]"
+    assert not np.allclose(moved_low.positions[:2], atoms.positions[:2])
+    assert np.allclose(moved_low.positions[2:], atoms.positions[2:])

@@ -11,7 +11,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _accept_connected_candidate,
     _accept_connected_kwargs,
     _prepare_mobile_target,
-    _reanchor_mobile_to_slab,
+    _reanchor_positions_to_slab,
 )
 from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
@@ -94,6 +94,8 @@ class BreathingMutation(MutationOperator):
 
     def _candidate_scales(self, positions, atomic_numbers, slab):
         feasible_lower = self._minimum_feasible_scale(positions, atomic_numbers)
+        if not np.isfinite(feasible_lower):
+            return []
         tol = 1e-9
         # Dense parents (e.g. tight random-spherical init) can require s > scale_max to
         # clear blmin. Apply the minimum relieving uniform expansion instead of giving up.
@@ -103,7 +105,7 @@ class BreathingMutation(MutationOperator):
         feasible_lower = max(self.scale_min, feasible_lower)
         interval_width = max(0.0, self.scale_max - feasible_lower)
         max_candidates = max(1, min(int(self.max_inner_attempts), 8))
-        candidates = []
+        candidates: list[float] = []
         allow_unit_scale = interval_width <= tol
 
         def append_candidate(scale, force=False):
@@ -170,11 +172,11 @@ class BreathingMutation(MutationOperator):
             s = scale
             new_pos = pos.copy()
             new_pos[mask] = cm + s * (pos[mask] - cm)
-            cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
             if self._policy.uses_surface:
-                cand = _reanchor_mobile_to_slab(
-                    top, cand, slab, self.surface_normal_axis
+                new_pos = _reanchor_positions_to_slab(
+                    pos, new_pos, slab, self.surface_normal_axis
                 )
+            cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
             accepted = _accept_connected_candidate(
                 top, cand, **_accept_connected_kwargs(self, slab)
             )

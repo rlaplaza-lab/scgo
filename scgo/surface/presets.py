@@ -1,11 +1,11 @@
 """Reusable slab and surface presets for runners and benchmarks.
 
-Note on the adsorption-height window: presets still pass a narrow
-``adsorption_height_min/max`` band. Deposition intersects that band with the
-covalent window from the steric floor to the bond cutoff, so a requested height
-inside the floor is raised to the floor and one past the cutoff is pulled back.
-Accepted placements are also gated by ``atoms_too_close_two_sets`` at the same
-0.7 floor (Pt–C stays at least 1.48 Å).
+Note on the adsorption-height window: presets leave ``adsorption_height_min``
+and ``adsorption_height_max`` as ``None`` so deposition derives the full
+covalent window from the steric floor (``0.7 * (r_i + r_j)``) to the bond
+cutoff (``connectivity_factor * (r_i + r_j)``). Accepted placements are also
+gated by ``atoms_too_close_two_sets`` at the same 0.7 floor (Pt–C stays at
+least 1.48 Å).
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 from ase.build import graphene
+from ase.geometry import find_mic
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
@@ -65,36 +66,42 @@ def build_graphite_slab(
     """
     if layers < 1:
         raise SCGOValidationError(f"layers must be >= 1, got {layers}")
+    if repeat_xy < 1:
+        raise SCGOValidationError(f"repeat_xy must be >= 1, got {repeat_xy}")
+    if vacuum <= 0:
+        raise SCGOValidationError(f"vacuum must be > 0, got {vacuum}")
 
-    single_layer = graphene(formula="C2", vacuum=0.0)
-    single_layer = single_layer.repeat((repeat_xy, repeat_xy, 1))
+    prim = graphene(formula="C2", vacuum=0.0)
+    prim_positions = prim.get_positions()
+    prim_positions[:, 2] = 0.0
+    prim.set_positions(prim_positions)
+    prim_cell = np.asarray(prim.get_cell(), dtype=float)
+    # Bernal AB: shift odd layers by (2*a1 + a2) / 3 on the primitive cell
+    # (one C-C bond vector, so half of layer 1 sits atop layer 0 and half sits
+    # over hexagon centers).
+    ab_shift = (2.0 * prim_cell[0] + prim_cell[1]) / 3.0
 
-    all_positions = single_layer.get_positions().copy()
-    all_symbols = single_layer.get_chemical_symbols()
+    single_layer = prim.repeat((repeat_xy, repeat_xy, 1))
+    base_positions = single_layer.get_positions()
+    base_symbols = single_layer.get_chemical_symbols()
 
-    cell = single_layer.get_cell()
-    # Bernal AB: shift odd layers by (a1 + a2) / 3 in the graphene plane.
-    ab_shift = (cell[0] + cell[1]) / 3.0
+    all_positions = base_positions.copy()
+    all_symbols = list(base_symbols)
 
     for layer_idx in range(1, layers):
-        layer_positions = single_layer.get_positions().copy()
+        layer_positions = base_positions.copy()
         layer_positions[:, 2] += layer_idx * GRAPHITE_INTERLAYER_DISTANCE
         if layer_idx % 2 == 1:
             layer_positions[:, 0] += ab_shift[0]
             layer_positions[:, 1] += ab_shift[1]
         all_positions = np.vstack([all_positions, layer_positions])
-        all_symbols.extend(single_layer.get_chemical_symbols())
+        all_symbols.extend(base_symbols)
 
-    slab = Atoms(symbols=all_symbols, positions=all_positions)
-    slab.set_cell(single_layer.get_cell())
-    cell = slab.get_cell()
+    cell = single_layer.get_cell().copy()
     cell[2, 2] = (layers - 1) * GRAPHITE_INTERLAYER_DISTANCE + vacuum
-    slab.set_cell(cell)
+    all_positions[:, 2] += vacuum / 2.0
 
-    positions = slab.get_positions()
-    positions[:, 2] += vacuum / 2
-    slab.set_positions(positions)
-
+    slab = Atoms(symbols=all_symbols, positions=all_positions, cell=cell)
     normalize_slab_pbc(slab)
     slab.wrap()
     return slab
@@ -104,8 +111,8 @@ def _default_surface_system_config(
     slab: Atoms,
     name: str,
     *,
-    adsorption_height_min: float = 0.5,
-    adsorption_height_max: float,
+    adsorption_height_min: float | None = None,
+    adsorption_height_max: float | None = None,
     structure_connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor,
     defect_bias_probability: float = 0.0,
@@ -199,11 +206,11 @@ def build_monovacancy_graphene_slab(
 
     if reconstruct:
         pos = defective.get_positions()
-        dists = np.linalg.norm(pos - vacancy_position, axis=1)
+        deltas, dists = find_mic(pos - vacancy_position, defective.cell, defective.pbc)
         neighbors = np.argsort(dists)[:3]
         for k, idx in enumerate(neighbors[:2]):
-            direction = pos[idx] - vacancy_position
-            norm = np.linalg.norm(direction)
+            direction = deltas[idx]
+            norm = float(dists[idx])
             if norm > 1e-12:
                 direction = direction / norm
                 sign = 1.0 if k % 2 == 0 else -1.0
@@ -251,7 +258,6 @@ def make_graphene_surface_config(
     return _default_surface_system_config(
         slab,
         name,
-        adsorption_height_max=1.5,
         structure_connectivity_factor=structure_connectivity_factor,
         defect_bias_probability=defect_bias_probability,
     )
@@ -288,13 +294,12 @@ def build_defected_graphite_slab(
     remove = sorted(rng.choice(top_idx, size=n_vacancies, replace=False).tolist())
     remove_set = set(remove)
     keep = [i for i in range(len(slab)) if i not in remove_set]
-    vacancy_position = slab.get_positions()[remove[0]].copy()
+    positions = slab.get_positions()
+    vacancy_positions = [positions[i].tolist() for i in remove]
     out = slab[keep]
-    out.set_cell(slab.get_cell())
-    out.set_pbc(slab.get_pbc())
     out.info["vacancy_removed_original_index_zero_based"] = int(remove[0])
-    out.info["vacancy_cartesian_angstrom"] = vacancy_position.tolist()
-    normalize_slab_pbc(out)
+    out.info["vacancy_cartesian_angstrom"] = vacancy_positions[0]
+    out.info["vacancies_cartesian_angstrom"] = vacancy_positions
     return out
 
 
@@ -340,7 +345,6 @@ def make_graphite_surface_config(
     return _default_surface_system_config(
         slab,
         "graphite",
-        adsorption_height_max=1.0,
         structure_connectivity_factor=structure_connectivity_factor,
     )
 
@@ -370,7 +374,6 @@ def make_defected_graphite_surface_config(
     return _default_surface_system_config(
         slab,
         "defected_graphite",
-        adsorption_height_max=1.0,
         structure_connectivity_factor=structure_connectivity_factor,
         defect_bias_probability=defect_bias_probability,
     )
@@ -468,7 +471,6 @@ def make_n_doped_graphite_surface_config(
     return _default_surface_system_config(
         slab,
         "n_doped_graphite",
-        adsorption_height_max=1.5,
         structure_connectivity_factor=structure_connectivity_factor,
     )
 

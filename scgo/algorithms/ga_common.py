@@ -291,7 +291,10 @@ def extract_constraint_index_lists(atoms: Atoms) -> dict[str, typing.Any]:
     Empty lists are returned when ``atoms`` carries no matching constraints.
     """
     n = len(atoms)
+    if n == 0:
+        return {"fix_atoms_indices": [], "fix_bond_lengths_pairs": []}
     fix_atoms: set[int] = set()
+    seen_pairs: set[tuple[int, int]] = set()
     bond_pairs: list[list[int]] = []
     for c in atoms.constraints:
         if isinstance(c, ASEFixAtoms):
@@ -300,7 +303,10 @@ def extract_constraint_index_lists(atoms: Atoms) -> dict[str, typing.Any]:
         elif isinstance(c, ASEFixBondLengths):
             for a, b in c.pairs:
                 aa, bb = int(a) % n, int(b) % n
-                bond_pairs.append([min(aa, bb), max(aa, bb)])
+                pair = (min(aa, bb), max(aa, bb))
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    bond_pairs.append([pair[0], pair[1]])
     return {
         "fix_atoms_indices": sorted(fix_atoms),
         "fix_bond_lengths_pairs": bond_pairs,
@@ -983,22 +989,32 @@ def create_ga_pairing(
     """
     pg = normalize_point_group(target_point_group)
     if pg is not None and enforce_exact_symmetry(system_type):
-        sym_kw = {
-            "system_type": system_type,
-            "target_point_group": pg,
-            "symmetry_tol": symmetry_tol,
-            "symmetry_rmsd_max": symmetry_rmsd_max,
-            "n_slab": 0,
-            "n_core": (
-                int(adsorbate_definition.n_core)
-                if adsorbate_definition is not None
-                else None
-            ),
-            "adsorbate_definition": adsorbate_definition,
-        }
+        n_core_exact = (
+            int(adsorbate_definition.n_core)
+            if adsorbate_definition is not None
+            else None
+        )
         return DualSymmetricPairing(
-            SymmetryFragmentPairing(**sym_kw, rng=get_child_rng_or_none(rng)),
-            SymmetricCorePairing(**sym_kw, rng=get_child_rng_or_none(rng)),
+            SymmetryFragmentPairing(
+                system_type=system_type,
+                target_point_group=pg,
+                symmetry_tol=symmetry_tol,
+                symmetry_rmsd_max=symmetry_rmsd_max,
+                n_slab=0,
+                n_core=n_core_exact,
+                adsorbate_definition=adsorbate_definition,
+                rng=get_child_rng_or_none(rng),
+            ),
+            SymmetricCorePairing(
+                system_type=system_type,
+                target_point_group=pg,
+                symmetry_tol=symmetry_tol,
+                symmetry_rmsd_max=symmetry_rmsd_max,
+                n_slab=0,
+                n_core=n_core_exact,
+                adsorbate_definition=adsorbate_definition,
+                rng=get_child_rng_or_none(rng),
+            ),
             primary_probability=0.5,
             rng=get_child_rng_or_none(rng),
         )
@@ -1159,6 +1175,9 @@ OPERATOR_PARTITION_SPECS: dict[str, tuple[str, float]] = {
 }
 
 
+_UNSCOPED_PARTITION_FRACTION = 0.70
+
+
 def _effective_operator_weight(
     name: str | None,
     operator_weights: dict[str, float],
@@ -1168,19 +1187,21 @@ def _effective_operator_weight(
     if not name:
         return 0.0
 
-    slide_peers = [n for n in name_map if n.startswith("in_plane_slide_")]
-    slide_root = "in_plane_slide"
-    if name == slide_root and name in operator_weights and slide_peers:
-        allocated = float(operator_weights[slide_root])
-        unscoped_fraction = 0.70
-        peer_fraction = 0.15
-        active_fraction = unscoped_fraction + peer_fraction * len(slide_peers)
-        return allocated * (unscoped_fraction / active_fraction)
-
-    if name in operator_weights:
-        return float(operator_weights[name])
-
     partition_specs = OPERATOR_PARTITION_SPECS
+    if name in operator_weights:
+        allocated = float(operator_weights[name])
+        peer_names = [
+            n
+            for n in name_map
+            if n in partition_specs and partition_specs[n][0] == name
+        ]
+        if not peer_names:
+            return allocated
+        active_fraction = _UNSCOPED_PARTITION_FRACTION + sum(
+            partition_specs[n][1] for n in peer_names
+        )
+        return allocated * (_UNSCOPED_PARTITION_FRACTION / active_fraction)
+
     if name not in partition_specs:
         return 0.0
 
@@ -1188,19 +1209,15 @@ def _effective_operator_weight(
     if root not in operator_weights:
         return 0.0
 
-    peer_names = [n for n in name_map if n.startswith(f"{root}_")]
-    if not peer_names or name not in peer_names:
+    peer_names = [
+        n for n in name_map if n in partition_specs and partition_specs[n][0] == root
+    ]
+    if name not in peer_names:
         return 0.0
 
     allocated = float(operator_weights[root])
-    if root in name_map:
-        unscoped_fraction = 0.70
-        peer_fraction = 0.15
-        active_fraction = unscoped_fraction + peer_fraction * len(peer_names)
-        return allocated * (peer_fraction / active_fraction)
-
-    active_fraction = sum(
-        partition_specs[n][1] for n in peer_names if n in partition_specs
+    active_fraction = sum(partition_specs[n][1] for n in peer_names) + (
+        _UNSCOPED_PARTITION_FRACTION if root in name_map else 0.0
     )
     if active_fraction <= 0.0:
         return allocated / len(peer_names)
@@ -1438,6 +1455,7 @@ def create_mutation_operators(
         surface_normal_axis=surface_normal_axis,
         rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
     )
+    rattle._move_scale = shared_move_scale
     operators.append(rattle)
     name_map["rattle"] = 0
 
@@ -1541,6 +1559,7 @@ def create_mutation_operators(
             surface_normal_axis=surface_normal_axis,
             rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
         )
+        anisotropic._move_scale = shared_move_scale
         operators.append(anisotropic)
         name_map["anisotropic_rattle"] = len(operators) - 1
 
@@ -1589,25 +1608,14 @@ def create_mutation_operators(
             )
             return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
 
+        operators.append(InPlaneSlideMutation(**_slide_kwargs("plain")))
+        name_map["in_plane_slide"] = len(operators) - 1
         if use_partition_tags:
-            operators.append(InPlaneSlideMutation(**_slide_kwargs("plain")))
-            name_map["in_plane_slide"] = len(operators) - 1
             operators.append(InPlaneSlideMutation(**_slide_kwargs("core")))
             name_map["in_plane_slide_core"] = len(operators) - 1
             if ads_tags:
                 operators.append(InPlaneSlideMutation(**_slide_kwargs("ads")))
                 name_map["in_plane_slide_ads"] = len(operators) - 1
-        else:
-            _append_partitioned_mutation(
-                operators,
-                name_map,
-                base_name="in_plane_slide",
-                mutation_cls=InPlaneSlideMutation,
-                use_partition_tags=False,
-                ads_tags=ads_tags,
-                include_ads_variant=True,
-                kwargs_for=_slide_kwargs,
-            )
 
         # Bare slab-target searches keep in-plane rotation registered with
         # zero table weight (pinned by tests): unavailable moves stay
@@ -1622,11 +1630,7 @@ def create_mutation_operators(
         operators.append(in_plane_rotate)
         name_map["in_plane_rotate"] = len(operators) - 1
 
-    if (
-        use_partition_tags
-        and adsorbate_definition is not None
-        and (include_cluster_shape_ops or policy.slab_is_search_target)
-    ):
+    if use_partition_tags and adsorbate_definition is not None:
         reposition = FragmentRepositionMutation(
             blmin,
             n_to_optimize,
@@ -1719,25 +1723,30 @@ def apply_adaptive_operator_params(
     """Mutate rattle/permutation operator params from ``adaptive_config``."""
     if "rattle" in name_map:
         rattle_op = operators_list[name_map["rattle"]]
+        scale = float(getattr(rattle_op, "_move_scale", 1.0))
+        raw_strength = float(adaptive_config["rattle_strength"])
+        raw_prop = float(adaptive_config["rattle_prop"])
         if isinstance(rattle_op, SymmetricCoreMutation):
-            rattle_op.move_strength = float(adaptive_config["rattle_strength"])
-            rattle_op.move_frac = float(adaptive_config["rattle_prop"])
+            rattle_op.move_strength = raw_strength * scale
+            rattle_op.move_frac = min(raw_prop, raw_prop * scale)
         else:
-            rattle_op.rattle_strength = adaptive_config["rattle_strength"]
-            rattle_op.rattle_prop = adaptive_config["rattle_prop"]
+            rattle_op.rattle_strength = raw_strength * scale
+            rattle_op.rattle_prop = min(raw_prop, raw_prop * scale)
 
     if "anisotropic_rattle" in name_map:
         anisotropic_op = operators_list[name_map["anisotropic_rattle"]]
+        scale = float(getattr(anisotropic_op, "_move_scale", 1.0))
         if "anisotropic_in_plane_strength" in adaptive_config:
-            anisotropic_op.in_plane_strength = adaptive_config[
-                "anisotropic_in_plane_strength"
-            ]
+            anisotropic_op.in_plane_strength = (
+                float(adaptive_config["anisotropic_in_plane_strength"]) * scale
+            )
         if "anisotropic_normal_strength" in adaptive_config:
-            anisotropic_op.normal_strength = adaptive_config[
-                "anisotropic_normal_strength"
-            ]
+            anisotropic_op.normal_strength = (
+                float(adaptive_config["anisotropic_normal_strength"]) * scale
+            )
         if "anisotropic_rattle_prop" in adaptive_config:
-            anisotropic_op.rattle_prop = adaptive_config["anisotropic_rattle_prop"]
+            raw_aniso_prop = float(adaptive_config["anisotropic_rattle_prop"])
+            anisotropic_op.rattle_prop = min(raw_aniso_prop, raw_aniso_prop * scale)
 
     if "permutation" in name_map and "permutation_probability" in adaptive_config:
         operators_list[name_map["permutation"]].probability = float(
@@ -1818,16 +1827,19 @@ def _selector_weights(selector: OperationSelector) -> np.ndarray:
 
 
 def _mutation_draw_probabilities(weights: np.ndarray) -> np.ndarray:
-    """``0.8 * weight + 0.2 / n``, renormalized. A zero weight keeps ``0.2 / n``."""
+    """``0.8 * weight + 0.2 / n_active`` on positive-weight ops; zero-weight ops stay 0."""
     values = np.asarray(weights, dtype=float)
     n_ops = len(values)
     if n_ops == 0:
         return values
-    total = float(np.sum(values))
-    if total <= 0.0:
+    active = values > 0.0
+    n_active = int(np.sum(active))
+    if n_active == 0:
         return np.full(n_ops, 1.0 / n_ops)
-    normalized = values / total
-    return 0.8 * normalized + 0.2 / n_ops
+    probs = np.zeros(n_ops, dtype=float)
+    active_vals = values[active]
+    probs[active] = 0.8 * (active_vals / float(np.sum(active_vals))) + 0.2 / n_active
+    return probs
 
 
 def _moved_past_identity(parent: Atoms, mutant: Atoms) -> bool:
@@ -1873,12 +1885,13 @@ def draw_successful_mutation(
     if n_ops == 0 or len(weights) == 0 or float(np.sum(weights)) <= 0.0:
         return None, tried_names
     probabilities = _mutation_draw_probabilities(weights)
-    remaining = list(range(n_ops))
+    remaining = [i for i in range(n_ops) if probabilities[i] > 0.0]
     while remaining and len(tried_names) < max_tries:
         draw_weights = probabilities[remaining]
-        picked = int(
-            selector.rng.choice(len(remaining), p=draw_weights / np.sum(draw_weights))
-        )
+        total_rem = float(np.sum(draw_weights))
+        if total_rem <= 0.0:
+            break
+        picked = int(selector.rng.choice(len(remaining), p=draw_weights / total_rem))
         chosen = remaining.pop(picked)
         name = index_to_name[chosen]
         operator = selector.oplist[chosen]
@@ -1945,11 +1958,12 @@ def update_early_stopping_state_unified(
         if len(population.pop) == 0:
             return best_value, generations_without_improvement, False
 
+        def _atom_fitness(atoms_obj: Atoms) -> float:
+            val = get_fitness_from_atoms(atoms_obj, default=-float("inf"))
+            return float(val) if val is not None else -float("inf")
+
         current_best_fitness: float = max(
-            (
-                get_fitness_from_atoms(atoms_obj, default=-float("inf"))
-                for atoms_obj in population.pop
-            ),
+            (_atom_fitness(atoms_obj) for atoms_obj in population.pop),
             default=-float("inf"),
         )
 
@@ -2127,8 +2141,13 @@ def sort_minima_by_fitness(
     fitness_strategy = _as_fitness_strategy(fitness_strategy)
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
+
+        def _fitness_key(item: tuple[float, Atoms]) -> float:
+            val = get_fitness_from_atoms(item[1], default=-float("inf"))
+            return float(val) if val is not None else -float("inf")
+
         all_minima.sort(
-            key=lambda x: get_fitness_from_atoms(x[1], default=-float("inf")),
+            key=_fitness_key,
             reverse=True,  # Higher fitness first
         )
         log_info_v(

@@ -69,12 +69,23 @@ def attach_adsorbate_internal_geometry_constraints(
     """
     if adsorbate_definition is None:
         return
+    n_slab_int = int(n_slab)
+    if n_slab_int < 0:
+        raise SCGOValidationError(f"n_slab must be non-negative, got {n_slab_int}")
     core_symbols = adsorbate_definition.core_symbols
     fragment_lengths = parse_positive_fragment_lengths(
         adsorbate_definition.adsorbate_fragment_lengths
     )
 
-    ads_start = int(n_slab) + len(core_symbols)
+    ads_start = n_slab_int + len(core_symbols)
+    expected_atoms = ads_start + sum(fragment_lengths)
+    if expected_atoms != len(atoms):
+        raise SCGOValidationError(
+            f"Expected {expected_atoms} atoms "
+            f"(n_slab={n_slab_int}, n_core={len(core_symbols)}, "
+            f"fragments={fragment_lengths}), got {len(atoms)}"
+        )
+
     bond_pairs: list[tuple[int, int]] = []
     cursor = ads_start
     for frag_len in fragment_lengths:
@@ -83,8 +94,7 @@ def attach_adsorbate_internal_geometry_constraints(
                 bond_pairs.append((i, j))
         cursor += frag_len
 
-    if bond_pairs:
-        attach_fix_bond_lengths(atoms, bond_pairs)
+    attach_fix_bond_lengths(atoms, bond_pairs)
 
 
 def prepare_atoms_for_local_relax(

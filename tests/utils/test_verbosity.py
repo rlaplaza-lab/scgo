@@ -1,6 +1,7 @@
 """Tests for verbosity management system."""
 
 import logging
+import warnings
 
 import pytest
 
@@ -16,6 +17,37 @@ from scgo.utils.logging import (
     should_show_progress,
     suppress_matching_stdout,
 )
+from scgo.utils.runtime_warnings import apply_scgo_runtime_warning_filters
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_and_warnings_state():
+    """Restore global logging and warnings state after every test."""
+    root_logger = logging.getLogger()
+    orig_root_level = root_logger.level
+    orig_root_handlers = list(root_logger.handlers)
+    orig_showwarning = warnings.showwarning
+
+    tracked_loggers = ("numpy", "filelock", "py.warnings")
+    orig_levels = {name: logging.getLogger(name).level for name in tracked_loggers}
+    orig_filters = {
+        name: list(logging.getLogger(name).filters) for name in tracked_loggers
+    }
+    orig_propagate = {
+        name: logging.getLogger(name).propagate for name in tracked_loggers
+    }
+
+    try:
+        yield
+    finally:
+        root_logger.setLevel(orig_root_level)
+        root_logger.handlers[:] = orig_root_handlers
+        for name in tracked_loggers:
+            lg = logging.getLogger(name)
+            lg.setLevel(orig_levels[name])
+            lg.filters[:] = orig_filters[name]
+            lg.propagate = orig_propagate[name]
+        warnings.showwarning = orig_showwarning
 
 
 class TestVerbosityLevels:
@@ -46,7 +78,7 @@ class TestVerbosityLevels:
         assert logging.getLogger("numpy").level == logging.WARNING
 
     def test_configure_logging_invalid_level(self):
-        """Test that invalid verbosity levels raise ValueError."""
+        """Test that invalid verbosity levels raise SCGOValidationError."""
         with pytest.raises(SCGOValidationError, match="Invalid verbosity level"):
             configure_logging(4)
 
@@ -103,13 +135,6 @@ class TestProgressBarControl:
         assert should_show_progress(1)  # normal
         assert should_show_progress(2)  # debug
         assert should_show_progress(3)  # trace
-
-    def test_tqdm_disable_logic(self):
-        """Test tqdm disable parameter logic (using not should_show_progress)."""
-        assert (not should_show_progress(0)) is True  # quiet - disable progress bars
-        assert (not should_show_progress(1)) is False  # normal - show progress bars
-        assert (not should_show_progress(2)) is False  # debug - show progress bars
-        assert (not should_show_progress(3)) is False  # trace - show progress bars
 
 
 class TestLoggingOutput:
@@ -264,22 +289,6 @@ class TestVerbosityGatedHelpers:
         captured = capfd.readouterr()
         assert "Warning message" in captured.out
 
-    def test_lazy_evaluation_with_logger_level(self, capfd):
-        """Test that logger respects level filtering (lazy evaluation)."""
-        configure_logging(0)  # WARNING level only
-        logger = get_logger("test")
-
-        # At WARNING level, INFO and DEBUG are filtered by the logger
-        # The logging system itself does lazy evaluation
-        logger.info("This should not appear")
-        logger.debug("This should not appear either")
-        logger.warning("This should appear")
-
-        captured = capfd.readouterr()
-        assert "This should not appear" not in captured.out
-        assert "This should not appear either" not in captured.out
-        assert "This should appear" in captured.out
-
     def test_format_string_with_args(self, capfd):
         """Test that format strings with args work correctly."""
         configure_logging(1)
@@ -391,17 +400,12 @@ def test_trace_always_available():
     assert hasattr(logging.Logger, "trace")
 
 
-def test_trace_method_works(capfd):
-    # Configure logging and ensure trace method is installed and works
-    configure_logging(3)
-    assert hasattr(logging.Logger, "trace")
+def test_runtime_warning_filters_reapply_after_capture_reset(caplog):
+    """apply_scgo_runtime_warning_filters must re-install after captureWarnings(False)."""
+    apply_scgo_runtime_warning_filters()
+    logging.captureWarnings(False)
+    apply_scgo_runtime_warning_filters()
 
-    logger = logging.getLogger("test_trace")
-    logger.trace("Trace message")
-    logger.debug("Debug message")
-
-    captured = capfd.readouterr()
-    output = captured.out
-
-    assert "Trace message" in output
-    assert "Debug message" in output
+    with caplog.at_level(logging.WARNING, logger="py.warnings"):
+        warnings.warn("reapplied warning test", UserWarning, stacklevel=1)
+    assert "reapplied warning test" in caplog.text

@@ -12,6 +12,7 @@ from __future__ import annotations
 import queue
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Any
@@ -23,7 +24,7 @@ except ImportError:  # PyTorch ships with an MLIP extra; EMT runs do not need it
 from ase import Atoms
 
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-from scgo.exceptions import SCGORuntimeError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 
 TORCHSIM_BATCH_SIZE_MISMATCH = "TorchSim relaxer returned mismatched batch size"
 
@@ -63,10 +64,20 @@ class GpuRelaxWorker:
     """Thread that owns ``relaxer.relax_batch`` calls for one GA run."""
 
     _STOP = object()
+    _POLL_TIMEOUT_S = 0.5
 
-    def __init__(self, relaxer: Any) -> None:
+    def __init__(self, relaxer: Any, max_pending: int = 2) -> None:
+        if (
+            isinstance(max_pending, bool)
+            or not isinstance(max_pending, int)
+            or max_pending < 1
+        ):
+            raise SCGOValidationError(
+                f"max_pending must be a positive integer, got {max_pending!r}"
+            )
         self._relaxer = relaxer
-        self._jobs: queue.Queue[Any] = queue.Queue()
+        self._max_pending = max_pending
+        self._jobs: queue.Queue[Any] = queue.Queue(maxsize=self._max_pending)
         self._results: queue.Queue[GpuRelaxResult] = queue.Queue()
         self._thread: threading.Thread | None = None
 
@@ -81,17 +92,44 @@ class GpuRelaxWorker:
     def submit(self, job: GpuRelaxJob) -> None:
         if self._thread is None:
             raise SCGORuntimeError("GpuRelaxWorker.submit called before start()")
-        self._jobs.put(job)
+        while True:
+            if not self._thread.is_alive():
+                raise SCGORuntimeError(
+                    "GpuRelaxWorker thread exited unexpectedly before accepting job"
+                )
+            try:
+                self._jobs.put(job, timeout=self._POLL_TIMEOUT_S)
+                return
+            except queue.Full:
+                continue
 
     def wait_result(self) -> GpuRelaxResult:
-        return self._results.get()
+        while True:
+            try:
+                return self._results.get(timeout=self._POLL_TIMEOUT_S)
+            except queue.Empty:
+                if self._thread is None or not self._thread.is_alive():
+                    try:
+                        return self._results.get_nowait()
+                    except queue.Empty as exc:
+                        raise SCGORuntimeError(
+                            "GpuRelaxWorker thread exited unexpectedly without "
+                            "producing a result"
+                        ) from exc
 
     def shutdown(self) -> None:
         if self._thread is None:
             return
-        self._jobs.put(self._STOP)
+        while self._thread.is_alive():
+            try:
+                self._jobs.put(self._STOP, timeout=self._POLL_TIMEOUT_S)
+                break
+            except queue.Full:
+                continue
         self._thread.join()
         self._thread = None
+        self._jobs = queue.Queue(maxsize=self._max_pending)
+        self._results = queue.Queue()
 
     def _run(self) -> None:
         while True:
@@ -116,7 +154,7 @@ class GpuRelaxWorker:
                         relax_s=perf_counter() - t0,
                     )
                 )
-            except Exception as exc:
+            except BaseException as exc:
                 self._results.put(
                     GpuRelaxResult(
                         originals=originals,
@@ -125,6 +163,8 @@ class GpuRelaxWorker:
                         relax_s=perf_counter() - t0,
                     )
                 )
+                if not isinstance(exc, Exception):
+                    break
 
 
 def run_double_buffered_with_worker(
@@ -169,10 +209,17 @@ def run_double_buffered_with_worker(
                 prepared=prepare_batch(originals),
             )
         )
-        t0 = perf_counter()
-        nxt = produce_wave()
-        produce_s = perf_counter() - t0
-        timings["produce_s"] += produce_s
+        try:
+            t0 = perf_counter()
+            nxt = produce_wave()
+            produce_s = perf_counter() - t0
+            timings["produce_s"] += produce_s
+        except BaseException:
+            # Drain the in-flight GPU job so the worker queue stays aligned
+            # before propagating the production failure.
+            with suppress(Exception):
+                worker.wait_result()
+            raise
 
         result = worker.wait_result()
         timings["relax_s"] += result.relax_s

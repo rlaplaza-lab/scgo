@@ -14,13 +14,19 @@ from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.analyze import (
     ClusterSymmetry,
     _atomic_numbers_from_atoms,
+    _prepare_molsymm_positions,
+    _validate_tol,
     analyze_cluster_symmetry,
     molsymm_analysis_for_core,
     resolve_core_bounds,
 )
 from scgo.symmetry.child_geometry import child_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
-from scgo.symmetry.policy import normalize_point_group
+from scgo.symmetry.policy import (
+    _INFINITE_POINT_GROUPS,
+    contains_required_point_group,
+    normalize_point_group,
+)
 from scgo.system_types.composition import AdsorbateDefinition
 
 
@@ -41,9 +47,9 @@ def _select_point_group_on_analysis(analysis: Any, point_group: str | None) -> N
     analysis.select_subgroup(req)
 
 
-_INFINITE_POINT_GROUPS = frozenset({"Cinfv", "Dinfh", "Kh"})
 # Mid blend first, then parent-leaning extremes (no random resampling).
 _BLEND_WEIGHTS = (0.5, 0.35, 0.65)
+_LOOSENED_TOL_CAP = 0.5
 
 
 def _principal_axis(positions: np.ndarray) -> np.ndarray | None:
@@ -52,12 +58,37 @@ def _principal_axis(positions: np.ndarray) -> np.ndarray | None:
     if pos.shape[0] < 2:
         return None
     centered = pos - pos.mean(axis=0)
-    _u, _s, vt = np.linalg.svd(centered, full_matrices=False)
+    _u, s, vt = np.linalg.svd(centered, full_matrices=False)
+    if s.size == 0 or float(s[0]) < 1e-12:
+        return None
     axis = np.asarray(vt[0], dtype=np.float64)
     nrm = float(np.linalg.norm(axis))
     if nrm < 1e-12:
         return None
     return axis / nrm
+
+
+def _representative_multiplicities(analysis: Any, frag: Any) -> list[int]:
+    """Return orbit multiplicity (number of core atoms) per AU representative."""
+    reps = [int(i) for i in frag.representatives]
+    if not reps:
+        return []
+    fxyz = np.asarray(analysis.frame_xyz, dtype=np.float64)
+    ops = np.asarray(analysis.operations, dtype=np.float64)
+    zs = np.asarray(analysis.atomic_numbers, dtype=np.int64)
+    if fxyz.ndim != 2 or ops.ndim != 3 or len(ops) == 0 or len(zs) != len(fxyz):
+        return [1] * len(reps)
+    mults: list[int] = []
+    for rep in reps:
+        same_z = np.flatnonzero(zs == zs[rep])
+        if same_z.size == 0:
+            mults.append(1)
+            continue
+        imgs = ops @ fxyz[rep]
+        dists = np.linalg.norm(fxyz[same_z][None, :, :] - imgs[:, None, :], axis=2)
+        hit = np.unique(np.argmin(dists, axis=1))
+        mults.append(int(hit.size))
+    return mults
 
 
 def _dinfh_inversion_pairs(
@@ -82,11 +113,12 @@ def _dinfh_inversion_pairs(
     used: set[int] = set()
     pairs: list[tuple[int, int]] = []
     pair_tol = max(float(tol), 1e-3)
+    center_tol = 0.5 * pair_tol
     for i in range(n):
         if i in used:
             continue
         ri = pos[i] - com
-        if float(np.linalg.norm(ri)) < 1e-8:
+        if float(np.linalg.norm(ri)) < center_tol:
             used.add(i)
             continue
         target = 2.0 * com - pos[i]
@@ -417,38 +449,58 @@ def _match_reps_by_element_and_shell(
     pos_b: np.ndarray,
     zs_b: Sequence[int],
     reps_b: Sequence[int],
+    *,
+    mults_a: Sequence[int] | None = None,
+    mults_b: Sequence[int] | None = None,
+    radii_a: Sequence[float] | None = None,
+    radii_b: Sequence[float] | None = None,
 ) -> list[int] | None:
-    """Permute ``reps_b`` to match ``reps_a`` by Z then distance-to-COM.
+    """Permute ``reps_b`` to match ``reps_a`` by ``(Z, orbit multiplicity, radius)``.
 
-    Returns the reordered ``reps_b`` indices, or ``None`` when the multisets
-    of (Z, shell radius) cannot be paired one-to-one.
+    Returns the reordered ``reps_b`` indices, or ``None`` when the multisets of
+    ``(Z, multiplicity)`` cannot be paired one-to-one.
     """
-    if len(reps_a) != len(reps_b) or len(reps_a) == 0:
+    n_reps = len(reps_a)
+    if n_reps != len(reps_b) or n_reps == 0:
         return None
-    com_a = pos_a.mean(axis=0)
-    com_b = pos_b.mean(axis=0)
-    shells_a = [
-        (int(zs_a[i]), float(np.linalg.norm(pos_a[i] - com_a)), int(i)) for i in reps_a
-    ]
-    shells_b = [
-        (int(zs_b[i]), float(np.linalg.norm(pos_b[i] - com_b)), int(i)) for i in reps_b
-    ]
-    used = [False] * len(shells_b)
-    matched: list[int] = []
-    for za, ra, _ia in shells_a:
-        best_k: int | None = None
-        best_d = float("inf")
-        for k, (zb, rb, _ib) in enumerate(shells_b):
-            if used[k] or zb != za:
-                continue
-            d = abs(rb - ra)
-            if d < best_d:
-                best_d = d
-                best_k = k
-        if best_k is None:
+    if mults_a is not None and len(mults_a) != n_reps:
+        return None
+    if mults_b is not None and len(mults_b) != n_reps:
+        return None
+    ma = [int(m) for m in mults_a] if mults_a is not None else [1] * n_reps
+    mb = [int(m) for m in mults_b] if mults_b is not None else [1] * n_reps
+
+    if radii_a is not None and len(radii_a) == n_reps:
+        ra_list = [float(r) for r in radii_a]
+    else:
+        com_a = pos_a.mean(axis=0)
+        ra_list = [float(np.linalg.norm(pos_a[int(i)] - com_a)) for i in reps_a]
+    if radii_b is not None and len(radii_b) == n_reps:
+        rb_list = [float(r) for r in radii_b]
+    else:
+        com_b = pos_b.mean(axis=0)
+        rb_list = [float(np.linalg.norm(pos_b[int(i)] - com_b)) for i in reps_b]
+
+    buckets_a: dict[tuple[int, int], list[tuple[float, int]]] = {}
+    buckets_b: dict[tuple[int, int], list[tuple[float, int]]] = {}
+    for k in range(n_reps):
+        key_a = (int(zs_a[int(reps_a[k])]), ma[k])
+        buckets_a.setdefault(key_a, []).append((ra_list[k], k))
+        key_b = (int(zs_b[int(reps_b[k])]), mb[k])
+        buckets_b.setdefault(key_b, []).append((rb_list[k], int(reps_b[k])))
+
+    if buckets_a.keys() != buckets_b.keys():
+        return None
+
+    matched = [0] * n_reps
+    for key, items_a in buckets_a.items():
+        items_b = buckets_b[key]
+        if len(items_a) != len(items_b):
             return None
-        used[best_k] = True
-        matched.append(shells_b[best_k][2])
+        items_a.sort(key=lambda t: t[0])
+        items_b.sort(key=lambda t: t[0])
+        for (_ra, idx_a), (_rb, rep_b) in zip(items_a, items_b, strict=True):
+            matched[idx_a] = rep_b
     return matched
 
 
@@ -471,28 +523,49 @@ def _first_geometry_ok_blend(
     return None, tried
 
 
-def _cinfv_axial_orders(
+def _cinfv_axial_alignment(
     pos_a: np.ndarray,
     zs_a: Sequence[int],
     pos_b: np.ndarray,
     zs_b: Sequence[int],
     *,
-    axis: np.ndarray,
+    axis_a: np.ndarray,
+    axis_b: np.ndarray,
     com_a: np.ndarray,
     com_b: np.ndarray,
-) -> tuple[list[int], list[int]] | None:
-    """Element + |axial| sort orders for Cinfv, or ``None`` if Z sequences differ."""
+) -> tuple[list[int], list[int], float] | None:
+    """Signed axial ordering for ``Cinfv`` picking the lower-RMSD global sign."""
+    proj_a = (pos_a - com_a) @ axis_a
+    proj_b = (pos_b - com_b) @ axis_b
     order_a = sorted(
         range(len(pos_a)),
-        key=lambda i: (zs_a[i], abs(float(np.dot(pos_a[i] - com_a, axis)))),
+        key=lambda i: (int(zs_a[i]), float(proj_a[i])),
     )
-    order_b = sorted(
-        range(len(pos_b)),
-        key=lambda i: (zs_b[i], abs(float(np.dot(pos_b[i] - com_b, axis)))),
-    )
-    if [zs_a[i] for i in order_a] != [zs_b[i] for i in order_b]:
+    zs_a_ord = [int(zs_a[i]) for i in order_a]
+
+    best_order_b: list[int] | None = None
+    best_sign = 1.0
+    best_ssd = float("inf")
+    for sign in (1.0, -1.0):
+        signed_pb = sign * proj_b
+        order_b = sorted(
+            range(len(pos_b)),
+            key=lambda i: (int(zs_b[i]), float(signed_pb[i])),
+        )
+        if [int(zs_b[i]) for i in order_b] != zs_a_ord:
+            return None
+        ssd = sum(
+            (float(proj_a[ia]) - float(signed_pb[ib])) ** 2
+            for ia, ib in zip(order_a, order_b, strict=True)
+        )
+        if ssd < best_ssd:
+            best_ssd = ssd
+            best_order_b = order_b
+            best_sign = sign
+
+    if best_order_b is None:
         return None
-    return order_a, order_b
+    return order_a, best_order_b, best_sign
 
 
 def _dinfh_shell_matches(
@@ -501,50 +574,65 @@ def _dinfh_shell_matches(
     pos_b: np.ndarray,
     zs_b: Sequence[int],
     *,
-    axis: np.ndarray,
+    axis_a: np.ndarray,
+    axis_b: np.ndarray,
     com_a: np.ndarray,
     com_b: np.ndarray,
     tol: float,
-) -> list[tuple[int, int, float, int, int | None, float]] | None:
-    """Dinfh shell matches: ``(i_a, j_a, pa, k_b, partner_b, pb)``."""
-    pairs = _dinfh_inversion_pairs(pos_a, zs_a, tol=tol)
-    if pairs is None:
+) -> tuple[list[tuple[int, int, float, int, int, float]], list[tuple[int, int]]] | None:
+    """Dinfh pair and center matches along each core's own principal axis.
+
+    Returns ``(pair_matches, center_matches)`` where each pair entry is
+    ``(i_a, j_a, pa, k_b, l_b, pb)`` with ``i_a`` / ``k_b`` on the positive
+    side of their respective principal axis, and each center entry is
+    ``(center_a, center_b)``.
+    """
+    pairs_a = _dinfh_inversion_pairs(pos_a, zs_a, tol=tol)
+    pairs_b = _dinfh_inversion_pairs(pos_b, zs_b, tol=tol)
+    if pairs_a is None or pairs_b is None or len(pairs_a) != len(pairs_b):
         return None
+
+    paired_a = {idx for pair in pairs_a for idx in pair}
+    paired_b = {idx for pair in pairs_b for idx in pair}
+    centers_a = sorted(
+        (i for i in range(len(pos_a)) if i not in paired_a),
+        key=lambda i: int(zs_a[i]),
+    )
+    centers_b = sorted(
+        (i for i in range(len(pos_b)) if i not in paired_b),
+        key=lambda i: int(zs_b[i]),
+    )
+    if [int(zs_a[i]) for i in centers_a] != [int(zs_b[i]) for i in centers_b]:
+        return None
+    center_matches = list(zip(centers_a, centers_b, strict=True))
+
+    proj_a = (pos_a - com_a) @ axis_a
+    proj_b = (pos_b - com_b) @ axis_b
+
     shell_a: list[tuple[int, float, int, int]] = []
-    for i, j in pairs:
-        zi = int(zs_a[i])
-        pa = abs(float(np.dot(pos_a[i] - com_a, axis)))
-        shell_a.append((zi, pa, i, j))
+    for i, j in pairs_a:
+        if float(proj_a[i]) < float(proj_a[j]):
+            i, j = j, i
+        pa = 0.5 * (abs(float(proj_a[i])) + abs(float(proj_a[j])))
+        shell_a.append((int(zs_a[i]), pa, i, j))
     shell_a.sort(key=lambda t: (t[0], t[1]))
-    used_b: set[int] = set()
-    matched: list[tuple[int, int, float, int, int | None, float]] = []
-    for zi, pa, i, j in shell_a:
-        best_k: int | None = None
-        best_pb = 0.0
-        best_d = float("inf")
-        for k in range(len(pos_b)):
-            if k in used_b or int(zs_b[k]) != zi:
-                continue
-            pb_k = abs(float(np.dot(pos_b[k] - com_b, axis)))
-            d = abs(pb_k - pa)
-            if d < best_d:
-                best_d = d
-                best_pb = pb_k
-                best_k = k
-        if best_k is None:
-            return None
-        used_b.add(best_k)
-        partner_b: int | None = None
-        for k2 in range(len(pos_b)):
-            if k2 == best_k or k2 in used_b or int(zs_b[k2]) != zi:
-                continue
-            pb2 = abs(float(np.dot(pos_b[k2] - com_b, axis)))
-            if abs(pb2 - best_pb) < max(tol, 1e-8):
-                used_b.add(k2)
-                partner_b = k2
-                break
-        matched.append((i, j, pa, best_k, partner_b, best_pb))
-    return matched
+
+    shell_b: list[tuple[int, float, int, int]] = []
+    for k, m in pairs_b:
+        if float(proj_b[k]) < float(proj_b[m]):
+            k, m = m, k
+        pb = 0.5 * (abs(float(proj_b[k])) + abs(float(proj_b[m])))
+        shell_b.append((int(zs_b[k]), pb, k, m))
+    shell_b.sort(key=lambda t: (t[0], t[1]))
+
+    if [t[0] for t in shell_a] != [t[0] for t in shell_b]:
+        return None
+
+    matched = [
+        (i, j, pa, k, m, pb)
+        for (_za, pa, i, j), (_zb, pb, k, m) in zip(shell_a, shell_b, strict=True)
+    ]
+    return matched, center_matches
 
 
 def _match_infinite_group_cores(
@@ -560,45 +648,61 @@ def _match_infinite_group_cores(
     pg = normalize_point_group(point_group)
     if pg not in {"Cinfv", "Dinfh"}:
         return None
-    if len(pos_a) != len(pos_b) or len(pos_a) == 0 or list(zs_a) != list(zs_b):
+    if (
+        len(pos_a) != len(pos_b)
+        or len(pos_a) == 0
+        or sorted(int(z) for z in zs_a) != sorted(int(z) for z in zs_b)
+    ):
         return None
-    axis = _principal_axis(pos_a)
-    if axis is None:
+    axis_a = _principal_axis(pos_a)
+    axis_b = _principal_axis(pos_b)
+    if axis_a is None or axis_b is None:
         return None
     com_a = pos_a.mean(axis=0)
     com_b = pos_b.mean(axis=0)
 
     if pg == "Cinfv":
-        orders = _cinfv_axial_orders(
-            pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b
+        aligned = _cinfv_axial_alignment(
+            pos_a,
+            zs_a,
+            pos_b,
+            zs_b,
+            axis_a=axis_a,
+            axis_b=axis_b,
+            com_a=com_a,
+            com_b=com_b,
         )
-        if orders is None:
+        if aligned is None:
             return None
-        order_a, order_b = orders
-        coords_a = pos_a[order_a].copy()
-        coords_b = pos_b[order_b].copy()
-        for k, (ia, ib) in enumerate(zip(order_a, order_b, strict=True)):
-            pa = float(np.dot(pos_a[ia] - com_a, axis))
-            pb = float(np.dot(pos_b[ib] - com_b, axis))
-            if abs(pa) > 1e-12 and abs(pb) > 1e-12 and pa * pb < 0:
-                coords_b[k] = com_b - (pos_b[ib] - com_b)
-        return coords_a, coords_b
+        order_a, order_b, _sign = aligned
+        return pos_a[order_a].copy(), pos_b[order_b].copy()
 
-    matched = _dinfh_shell_matches(
-        pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b, tol=tol
+    dinfh = _dinfh_shell_matches(
+        pos_a,
+        zs_a,
+        pos_b,
+        zs_b,
+        axis_a=axis_a,
+        axis_b=axis_b,
+        com_a=com_a,
+        com_b=com_b,
+        tol=tol,
     )
+    if dinfh is None:
+        return None
+    matched, center_matches = dinfh
     if not matched:
         return None
     coords_a_rows: list[np.ndarray] = []
     coords_b_rows: list[np.ndarray] = []
-    for i, j, _pa, best_k, partner_b, _pb in matched:
+    for i, j, _pa, k, m, _pb in matched:
         coords_a_rows.append(pos_a[i].copy())
         coords_a_rows.append(pos_a[j].copy())
-        coords_b_rows.append(pos_b[best_k].copy())
-        if partner_b is None:
-            coords_b_rows.append(com_b - (pos_b[best_k] - com_b))
-        else:
-            coords_b_rows.append(pos_b[partner_b].copy())
+        coords_b_rows.append(pos_b[k].copy())
+        coords_b_rows.append(pos_b[m].copy())
+    for ca, cb in center_matches:
+        coords_a_rows.append(pos_a[ca].copy())
+        coords_b_rows.append(pos_b[cb].copy())
     return np.asarray(coords_a_rows, dtype=np.float64), np.asarray(
         coords_b_rows, dtype=np.float64
     )
@@ -630,29 +734,40 @@ def _blend_infinite_group_cores(
     zs_b = _atomic_numbers_from_atoms(core_b)
     pos_a = np.asarray(core_a.get_positions(), dtype=np.float64)
     pos_b = np.asarray(core_b.get_positions(), dtype=np.float64)
-    axis = _principal_axis(pos_a)
-    if axis is None or list(zs_a) != list(zs_b) or len(pos_a) != len(pos_b):
+    axis_a = _principal_axis(pos_a)
+    axis_b = _principal_axis(pos_b)
+    if (
+        axis_a is None
+        or axis_b is None
+        or len(pos_a) != len(pos_b)
+        or sorted(zs_a) != sorted(zs_b)
+    ):
         return None, 0
     com_a = pos_a.mean(axis=0)
     com_b = pos_b.mean(axis=0)
 
     if pg == "Cinfv":
-        orders = _cinfv_axial_orders(
-            pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b
+        aligned = _cinfv_axial_alignment(
+            pos_a,
+            zs_a,
+            pos_b,
+            zs_b,
+            axis_a=axis_a,
+            axis_b=axis_b,
+            com_a=com_a,
+            com_b=com_b,
         )
-        if orders is None:
+        if aligned is None:
             return None, 0
-        order_a, order_b = orders
+        order_a, order_b, sign = aligned
+        proj_a = (pos_a - com_a) @ axis_a
+        proj_b = sign * ((pos_b - com_b) @ axis_b)
 
         def _build_cinfv(weight: float) -> Atoms | None:
             out = pos_a.copy()
             for ia, ib in zip(order_a, order_b, strict=True):
-                pa = float(np.dot(pos_a[ia] - com_a, axis))
-                pb = float(np.dot(pos_b[ib] - com_b, axis))
-                if abs(pa) > 1e-12 and abs(pb) > 1e-12 and pa * pb < 0:
-                    pb = -pb
-                p = (1.0 - weight) * pa + weight * pb
-                out[ia] = com_a + p * axis
+                p = (1.0 - weight) * float(proj_a[ia]) + weight * float(proj_b[ib])
+                out[ia] = com_a + p * axis_a
             return _symmetrize_blended_child(
                 _write_core_positions(parent_a, start_a, end_a, out),
                 point_group=pg,
@@ -665,24 +780,31 @@ def _blend_infinite_group_cores(
 
         return _first_geometry_ok_blend(rng, _build_cinfv, start=start_a, end=end_a)
 
-    matched = _dinfh_shell_matches(
-        pos_a, zs_a, pos_b, zs_b, axis=axis, com_a=com_a, com_b=com_b, tol=tol
+    dinfh = _dinfh_shell_matches(
+        pos_a,
+        zs_a,
+        pos_b,
+        zs_b,
+        axis_a=axis_a,
+        axis_b=axis_b,
+        com_a=com_a,
+        com_b=com_b,
+        tol=tol,
     )
+    if dinfh is None:
+        return None, 0
+    matched, center_matches = dinfh
     if not matched:
         return None, 0
 
     def _build_dinfh(weight: float) -> Atoms | None:
         out = pos_a.copy()
-        for i, j, pa, _k, _partner, pb in matched:
+        for i, j, pa, _k, _m, pb in matched:
             p = (1.0 - weight) * pa + weight * pb
-            si = float(np.sign(np.dot(pos_a[i] - com_a, axis)))
-            sj = float(np.sign(np.dot(pos_a[j] - com_a, axis)))
-            if abs(si) < 1e-12:
-                si = 1.0
-            if abs(sj) < 1e-12:
-                sj = -1.0
-            out[i] = com_a + si * p * axis
-            out[j] = com_a + sj * p * axis
+            out[i] = com_a + p * axis_a
+            out[j] = com_a - p * axis_a
+        for ca, _cb in center_matches:
+            out[ca] = com_a
         return _symmetrize_blended_child(
             _write_core_positions(parent_a, start_a, end_a, out),
             point_group=pg,
@@ -780,16 +902,25 @@ def blend_core_representatives(
     pos_b = np.asarray(parent_b.get_positions()[start_b:end_b], dtype=np.float64)
     zs_a = _atomic_numbers_from_atoms(parent_a[start_a:end_a])
     zs_b = _atomic_numbers_from_atoms(parent_b[start_b:end_b])
+    mults_a = _representative_multiplicities(analysis_a, frag_a)
+    mults_b = _representative_multiplicities(analysis_b, frag_b)
     matched_b = _match_reps_by_element_and_shell(
-        pos_a, zs_a, reps_a, pos_b, zs_b, reps_b
+        pos_a,
+        zs_a,
+        reps_a,
+        pos_b,
+        zs_b,
+        reps_b,
+        mults_a=mults_a,
+        mults_b=mults_b,
     )
     if matched_b is None:
         return None, 0
 
-    pos_b_aligned = _kabsch_align(pos_b, pos_a)
+    aligned_b_reps = _align_matched_reps(pos_b, matched_b, pos_a, reps_a)
 
     def _build_finite(weight: float) -> Atoms | None:
-        blended = (1.0 - weight) * pos_a[reps_a] + weight * pos_b_aligned[matched_b]
+        blended = (1.0 - weight) * pos_a[reps_a] + weight * aligned_b_reps
         try:
             full = np.asarray(frag_a.reconstruct(blended), dtype=np.float64)
         except RuntimeError:
@@ -807,23 +938,107 @@ def blend_core_representatives(
     return _first_geometry_ok_blend(rng, _build_finite, start=start_a, end=end_a)
 
 
-def _kabsch_align(mobile: np.ndarray, target: np.ndarray) -> np.ndarray:
-    """Rigidly align ``mobile`` onto ``target`` (centroids + rotation)."""
-    a = np.asarray(mobile, dtype=np.float64)
-    b = np.asarray(target, dtype=np.float64)
-    if a.shape != b.shape or len(a) == 0:
-        return a
-    ca = a.mean(axis=0)
-    cb = b.mean(axis=0)
-    a0 = a - ca
-    b0 = b - cb
+def _kabsch_align_about_origin(
+    mobile_centered: np.ndarray, target_centered: np.ndarray
+) -> np.ndarray:
+    """Properly rotate ``mobile_centered`` about the origin onto ``target_centered``."""
+    a0 = np.asarray(mobile_centered, dtype=np.float64)
+    b0 = np.asarray(target_centered, dtype=np.float64)
+    if a0.shape != b0.shape or len(a0) == 0:
+        return a0
+    if len(a0) == 1:
+        na = float(np.linalg.norm(a0[0]))
+        nb = float(np.linalg.norm(b0[0]))
+        if na < 1e-12 or nb < 1e-12:
+            return a0.copy()
+        return ((na / nb) * b0[0]).reshape(1, 3)
     corr = a0.T @ b0
     u, _s, vt = np.linalg.svd(corr)
     rot = vt.T @ u.T
-    if np.linalg.det(rot) < 0:
-        vt[-1, :] *= -1
+    if np.linalg.det(rot) < 0.0:
+        vt = vt.copy()
+        vt[-1, :] *= -1.0
         rot = vt.T @ u.T
-    return (a0 @ rot.T) + cb
+    return a0 @ rot.T
+
+
+def _align_matched_reps(
+    pos_b: np.ndarray,
+    matched_b: Sequence[int],
+    pos_a: np.ndarray,
+    reps_a: Sequence[int],
+) -> np.ndarray:
+    """Align ``pos_b[matched_b]`` onto ``pos_a[reps_a]`` around each core's COM."""
+    com_a = pos_a.mean(axis=0)
+    com_b = pos_b.mean(axis=0)
+    a0 = pos_a[list(reps_a)] - com_a
+    b0 = pos_b[list(matched_b)] - com_b
+    return _kabsch_align_about_origin(b0, a0) + com_a
+
+
+def _loosened_tolerances(tol: float, rmsd_max: float) -> list[float]:
+    """Ascending loosened primary tolerances up to ``min(1.5 * rmsd_max, 0.5)``."""
+    cap = min(max(tol, rmsd_max * 1.5), _LOOSENED_TOL_CAP)
+    if cap <= tol:
+        return []
+    cands: list[float] = []
+    cur = tol * 2.0
+    while cur < cap:
+        cands.append(cur)
+        cur *= 2.0
+    for mult in (1.0, 1.5):
+        val = min(rmsd_max * mult, cap)
+        if val > tol:
+            cands.append(val)
+    out: list[float] = []
+    for val in sorted(cands):
+        if not out or val > out[-1] * 1.15:
+            out.append(val)
+    return out
+
+
+def _analyze_for_symmetrize(
+    zs: list[int],
+    f_pos: np.ndarray,
+    *,
+    pg: str | None,
+    tol: float,
+    rmsd_max: float | None,
+) -> Any:
+    """Analyze ``f_pos`` and select ``pg``, escalating ``primary`` if within ``rmsd_max``."""
+    first_err: Exception | None = None
+    try:
+        analysis = molsymm.analyze(zs, f_pos, primary=tol)
+        _select_point_group_on_analysis(analysis, pg)
+        return analysis
+    except (RuntimeError, SCGOValidationError) as exc:
+        first_err = exc
+
+    if (
+        pg is None
+        or rmsd_max is None
+        or not np.isfinite(float(rmsd_max))
+        or float(rmsd_max) <= 0.0
+    ):
+        if isinstance(first_err, SCGOValidationError):
+            raise first_err
+        raise SCGOValidationError(
+            f"Point-group analysis failed during symmetrize: {first_err}"
+        ) from first_err
+
+    for cand_tol in _loosened_tolerances(tol, float(rmsd_max)):
+        try:
+            analysis = molsymm.analyze(zs, f_pos, primary=cand_tol)
+            _select_point_group_on_analysis(analysis, pg)
+            return analysis
+        except (RuntimeError, SCGOValidationError):
+            continue
+
+    if isinstance(first_err, SCGOValidationError):
+        raise first_err
+    raise SCGOValidationError(
+        f"Point-group analysis failed during symmetrize: {first_err}"
+    ) from first_err
 
 
 def symmetrize_cluster_core(
@@ -840,9 +1055,15 @@ def symmetrize_cluster_core(
 ) -> tuple[Atoms, float, ClusterSymmetry]:
     """Project the core onto ``point_group`` (or detected group) and return RMS.
 
+    When ``point_group`` is not detected at strict ``tol`` and ``rmsd_max`` is
+    provided, retries ``molsymm.analyze`` with escalating loosened tolerances
+    before projecting, then verifies both ``rms <= rmsd_max`` and post-projection
+    containment at strict ``tol``.
+
     Raises:
         SCGOValidationError: If symmetrize fails or RMS exceeds ``rmsd_max``.
     """
+    tol_f = _validate_tol(tol)
     start, end = resolve_core_bounds(
         atoms,
         n_slab=n_slab,
@@ -856,20 +1077,20 @@ def symmetrize_cluster_core(
             n_slab=n_slab,
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
-            tol=tol,
+            tol=tol_f,
         )
         return atoms.copy(), 0.0, sym
 
     zs = _atomic_numbers_from_atoms(core)
-    pos = np.asarray(core.get_positions(), dtype=np.float64)
+    f_pos = _prepare_molsymm_positions(core.get_positions(), len(zs))
     pg = normalize_point_group(point_group)
-    try:
-        analysis = molsymm.analyze(zs, pos, primary=float(tol))
-    except RuntimeError as exc:
-        raise SCGOValidationError(
-            f"Point-group analysis failed during symmetrize: {exc}"
-        ) from exc
-    _select_point_group_on_analysis(analysis, pg)
+    analysis = _analyze_for_symmetrize(
+        zs,
+        f_pos,
+        pg=pg,
+        tol=tol_f,
+        rmsd_max=rmsd_max,
+    )
     try:
         rms, xyz = analysis.symmetrize()
     except RuntimeError as exc:
@@ -888,8 +1109,15 @@ def symmetrize_cluster_core(
         n_slab=n_slab,
         n_core=n_core if n_core is not None else (end - start),
         adsorbate_definition=adsorbate_definition,
-        tol=tol,
+        tol=tol_f,
     )
+    if pg is not None and not contains_required_point_group(
+        sym.point_group, pg, detected_subgroups=sym.subgroups
+    ):
+        raise SCGOValidationError(
+            f"Cluster point group {sym.point_group!r} does not contain "
+            f"required {pg!r} at tol={tol_f} after symmetrize."
+        )
     if update_tags:
         apply_symmetry_tags(
             result,

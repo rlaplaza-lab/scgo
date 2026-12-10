@@ -44,22 +44,35 @@ class TestGetOptimizerClass:
         assert optimizer1 == optimizer2
 
     def test_none_input_raises_error(self):
-        """Test that None input raises ValueError."""
+        """Test that None input raises SCGOValidationError."""
         with pytest.raises(SCGOValidationError, match="optimizer_name cannot be None"):
             get_optimizer_class(None)
 
+    def test_non_string_input_raises_error(self):
+        """Test that non-string inputs raise SCGOValidationError."""
+        for bad in (123, 1.5, ["FIRE"]):
+            with pytest.raises(SCGOValidationError, match="must be a string"):
+                get_optimizer_class(bad)  # type: ignore[arg-type]
+
+    def test_whitespace_padded_name_accepted(self):
+        """Test that leading/trailing whitespace around valid names is stripped."""
+        assert get_optimizer_class("  fire  ").__name__ == "FIRE"
+        assert get_optimizer_class("\tLBFGS\n").__name__ == "LBFGS"
+
     def test_unknown_optimizer_raises_error(self):
-        """Test that unknown optimizer raises ValueError."""
+        """Test that unknown optimizer raises SCGOValidationError."""
         with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
             get_optimizer_class("UNKNOWN_OPTIMIZER")
 
     def test_empty_string_raises_error(self):
-        """Test that empty string raises ValueError."""
+        """Test that empty or whitespace-only string raises SCGOValidationError."""
         with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
             get_optimizer_class("")
+        with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
+            get_optimizer_class("   ")
 
     def test_numeric_string_raises_error(self):
-        """Test that numeric string raises ValueError."""
+        """Test that numeric string raises SCGOValidationError."""
         with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
             get_optimizer_class("123")
 

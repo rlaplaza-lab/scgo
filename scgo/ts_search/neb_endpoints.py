@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from ase import Atoms
 
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
@@ -82,12 +84,16 @@ def apply_endpoint_constraints_to_band(
     react_ep: Atoms,
     prod_ep: Atoms,
 ) -> None:
-    """Copy endpoint constraints onto a prebuilt band (interiors follow the reactant)."""
+    """Copy endpoint constraints onto a prebuilt band (interiors follow the reactant).
+
+    Each image receives independent deep copies of the constraints so mutable
+    constraints (such as ``FixBondLengths``) are never shared across images.
+    """
     react_constraints = list(react_ep.constraints)
     prod_constraints = list(prod_ep.constraints)
     if react_constraints:
-        images[0].set_constraint(react_constraints)
+        images[0].set_constraint([deepcopy(c) for c in react_constraints])
         for img in images[1:-1]:
-            img.set_constraint(list(react_constraints))
+            img.set_constraint([deepcopy(c) for c in react_constraints])
     if prod_constraints:
-        images[-1].set_constraint(prod_constraints)
+        images[-1].set_constraint([deepcopy(c) for c in prod_constraints])

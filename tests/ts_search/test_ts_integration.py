@@ -499,20 +499,22 @@ def test_find_transition_state_reports_final_fmax_and_neb_converged(tmp_path):
         assert res["neb_converged"] is False
 
 
-def test_run_transition_state_search_tags_non_ga_db_files(tmp_path):
-    """Tag TSs back into minima DBs named 'bh' or 'simple'."""
+def test_run_transition_state_search_tags_non_ga_db_files(tmp_path, monkeypatch):
+    """Tag converged TSs back into minima DBs named 'bh_go.db' or 'simple_go.db'."""
     from ase import Atoms
+    from ase.calculators.emt import EMT
+    from ase_ga.data import DataConnection
 
-    # Helper to create a run dir with a DB named <db_name>
-    def _make_db(db_name: str):
-        run_dir = tmp_path / "Pt2_searches" / "run_20260101_120000"
+    from scgo.database import get_connection
+    from scgo.metadata.atoms import get_tag
+
+    def _make_db(sub_root, db_name: str) -> str:
+        run_dir = sub_root / "Pt2_searches" / "run_20260101_120000"
         run_dir.mkdir(parents=True, exist_ok=True)
         db_path = run_dir / db_name
 
-        # Use PrepareDB to create compatible DB
         db = create_preparedb(Atoms("Pt2"), db_path, population_size=10)
 
-        # Add two minima so TS search has something to pair
         a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         a1.center(vacuum=5.0)
         a1.info.setdefault("key_value_pairs", {})["raw_score"] = -1.0
@@ -523,152 +525,73 @@ def test_run_transition_state_search_tags_non_ga_db_files(tmp_path):
         a2.info.setdefault("key_value_pairs", {})["raw_score"] = -1.1
         db.add_unrelaxed_candidate(a2, description="pt2_b")
 
-        # Mark relaxed (use DataConnection so add_relaxed_step sets relaxed=1 correctly)
-        from ase.calculators.emt import EMT
-        from ase_ga.data import DataConnection
-
         da = DataConnection(str(db_path))
         while da.get_number_of_unrelaxed_candidates() > 0:
             a = da.get_an_unrelaxed_candidate()
-            if "key_value_pairs" not in a.info:
-                a.info["key_value_pairs"] = {}
+            a.info.setdefault("key_value_pairs", {})
             a.calc = EMT()
             a.info["key_value_pairs"]["raw_score"] = -a.get_potential_energy()
             da.add_relaxed_step(a)
 
         mark_test_minima_as_final(db_path)
-
         return str(db_path)
 
-    # Create BH-style DB and run TS search that should tag back into it
-    bh_db = _make_db("bh_go.db")
+    def _fake_find_ts(react, prod, _calc, *, output_dir, pair_id, **_kwargs):
+        ts_atoms = react.copy()
+        pos = ts_atoms.get_positions()
+        pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.2, 0.0]
+        ts_atoms.set_positions(pos)
+        ts_atoms.calc = None
+        return {
+            "pair_id": pair_id,
+            "status": "success",
+            "neb_converged": True,
+            "n_images": 3,
+            "spring_constant": 0.1,
+            "reactant_energy": -1.0,
+            "product_energy": -0.9,
+            "ts_energy": -0.5,
+            "barrier_height": 0.5,
+            "barrier_forward": 0.5,
+            "barrier_reverse": 0.4,
+            "error": None,
+            "transition_state": ts_atoms,
+        }
 
-    results = run_transition_state_search(
-        composition=["Pt", "Pt"],
-        system_type="gas_cluster",
-        output_dir=str(tmp_path),
-        params={"calculator": "EMT"},
-        seed=1,
-        verbosity=0,
-        max_pairs=1,
-        neb_n_images=3,
-        neb_steps=50,
-        # Override similarity tolerance to ensure the two Pt2 geometries are paired
-        similarity_tolerance=1e-4,
-        # EMT single-point Pt2 energies differ by ~38 meV; keep both under the
-        # default 0.05 eV uniqueness energy gate so this test can exercise tagging.
-        minima_energy_tolerance=0.01,
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.find_transition_state",
+        _fake_find_ts,
     )
 
-    # Results must be reported for each requested pair.
-    assert isinstance(results, list)
-    assert len(results) == 1
+    for db_name in ("bh_go.db", "simple_go.db"):
+        sub_root = tmp_path / db_name.replace(".db", "")
+        db_file = _make_db(sub_root, db_name)
 
-    successful = [
-        r
-        for r in results
-        if r.get("status") == "success" and r.get("transition_state") is not None
-    ]
-
-    if not successful:
-        # No successful TS — accept either endpoint-detection or generic non-convergence,
-        # but require that failures are reported (error string present).
-        assert any(r.get("error") for r in results), (
-            "No successful TS runs and no failure diagnostics — unexpected"
-        )
-    else:
-        # Explicitly test tagging into the BH-style DB by calling add_ts_to_database
-        # with the first successful TS result (deterministic and avoids flaky DB
-        # discovery heuristics in CI environments).
-        from scgo.ts_search.ts_network import add_ts_to_database
-
-        success_added = 0
-        from scgo.utils.helpers import validate_pair_id
-
-        for r in successful:
-            pair = r.get("pair_id")
-            assert pair is not None, "pair_id missing in TS result"
-            i_idx, j_idx = validate_pair_id(pair)
-
-            ok = add_ts_to_database(
-                ts_structure=r["transition_state"],
-                ts_energy=float(r.get("ts_energy", 0.0)),
-                minima_idx_1=i_idx,
-                minima_idx_2=j_idx,
-                db_file=bh_db,
-                pair_id=pair,
-                barrier_height=float(r.get("barrier_height", 0.0)),
-            )
-            if ok:
-                success_added += 1
-                break
-
-        assert success_added > 0, (
-            "Failed to add TS to BH-style DB via add_ts_to_database"
+        results = run_transition_state_search(
+            composition=["Pt", "Pt"],
+            system_type="gas_cluster",
+            output_dir=str(sub_root),
+            params={"calculator": "EMT"},
+            seed=1,
+            verbosity=0,
+            max_pairs=1,
+            neb_n_images=3,
+            neb_steps=50,
+            similarity_tolerance=1e-4,
+            minima_energy_tolerance=0.01,
+            tag_ts_in_db=True,
         )
 
-    # Repeat for 'simple' optimizer filename
-    simple_db = _make_db("simple_go.db")
-
-    results2 = run_transition_state_search(
-        composition=["Pt", "Pt"],
-        system_type="gas_cluster",
-        output_dir=str(tmp_path),
-        params={"calculator": "EMT"},
-        seed=2,
-        verbosity=0,
-        max_pairs=1,
-        neb_n_images=3,
-        neb_steps=50,
-        similarity_tolerance=1e-4,
-        minima_energy_tolerance=0.01,
-    )
-
-    assert isinstance(results2, list)
-    assert len(results2) == 1
-
-    successful2 = [
-        r
-        for r in results2
-        if r.get("status") == "success" and r.get("transition_state") is not None
-    ]
-
-    if not successful2:
-        # No successful TS — ensure a failure diagnostic exists (endpoint or
-        # non-convergence). Do not force a particular failure mode.
-        assert any(r.get("error") for r in results2), (
-            "No successful TS runs and no failure diagnostics — unexpected"
-        )
-    else:
-        # Explicitly add first successful TS to the simple-style DB and verify
-        from scgo.ts_search.ts_network import add_ts_to_database
-
-        added_simple = 0
-        from scgo.utils.helpers import validate_pair_id
-
-        for r in results2:
-            if r.get("status") != "success" or r.get("transition_state") is None:
-                continue
-            pair = r.get("pair_id")
-            assert pair is not None, "pair_id missing in TS result"
-            i_idx, j_idx = validate_pair_id(pair)
-
-            ok = add_ts_to_database(
-                ts_structure=r["transition_state"],
-                ts_energy=float(r.get("ts_energy", 0.0)),
-                minima_idx_1=i_idx,
-                minima_idx_2=j_idx,
-                db_file=simple_db,
-                pair_id=pair,
-                barrier_height=float(r.get("barrier_height", 0.0)),
-            )
-            if ok:
-                added_simple += 1
-                break
-
-        assert added_simple > 0, (
-            "Failed to add TS to simple-style DB via add_ts_to_database"
-        )
+        assert len(results) == 1
+        assert results[0]["status"] == "success"
+        with get_connection(db_file) as da:
+            ts_rows = [
+                r
+                for r in da.get_all_relaxed_candidates()
+                if get_tag(r, "is_transition_state") and get_tag(r, "final_unique_ts")
+            ]
+        assert len(ts_rows) == 1, f"Expected 1 tagged TS row in {db_name}"
+        assert get_tag(ts_rows[0], "ts_pair_id") == "0_1"
 
 
 @pytest.mark.slow
@@ -705,56 +628,67 @@ def test_run_transition_state_search_torchsim(mock_database_dir):
             assert "force_calls" in result
 
 
-@pytest.mark.slow
-def test_run_transition_state_search_auto_tags_mixed_db_formats(tmp_path):
-    """End-to-end: ensure `run_transition_state_search(..., tag_ts_in_db=True)`
-    discovers mixed DB formats under run_* and persists at least one TS entry.
-
-    This verifies the automatic `db_candidate` resolution + `add_ts_to_database`
-    path for both BH- and simple-style database filenames.
-    """
+def test_run_transition_state_search_auto_tags_mixed_db_formats(tmp_path, monkeypatch):
+    """End-to-end: ``tag_ts_in_db=True`` discovers mixed DB formats and tags a TS."""
     from ase import Atoms
+    from ase.calculators.emt import EMT
 
     from scgo.database import get_connection
+    from scgo.metadata.atoms import get_tag
 
-    # Helper to create a run dir containing a DB with two relaxed minima
-    def _make_db(db_name: str):
+    def _make_db(db_name: str, dist: float) -> str:
         run_dir = tmp_path / "Pt2_searches" / "run_20260102_120000"
         run_dir.mkdir(parents=True, exist_ok=True)
         db_path = run_dir / db_name
 
         db = create_preparedb(Atoms("Pt2"), db_path, population_size=10)
 
-        a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        a1 = Atoms("Pt2", positions=[[0, 0, 0], [dist, 0, 0]])
         a1.center(vacuum=5.0)
         a1.info.setdefault("key_value_pairs", {})["raw_score"] = -1.0
-        db.add_unrelaxed_candidate(a1, description="pt2_a")
-
-        a2 = Atoms("Pt2", positions=[[0, 0, 0], [1.2, 2.2, 0]])
-        a2.center(vacuum=5.0)
-        a2.info.setdefault("key_value_pairs", {})["raw_score"] = -1.1
-        db.add_unrelaxed_candidate(a2, description="pt2_b")
-
-        # Mark relaxed
-        from ase.calculators.emt import EMT
+        db.add_unrelaxed_candidate(a1, description=f"pt2_{db_name}_a")
 
         with get_connection(str(db_path)) as da:
             while da.get_number_of_unrelaxed_candidates() > 0:
                 a = da.get_an_unrelaxed_candidate()
-                if "key_value_pairs" not in a.info:
-                    a.info["key_value_pairs"] = {}
+                a.info.setdefault("key_value_pairs", {})
                 a.calc = EMT()
                 a.info["key_value_pairs"]["raw_score"] = -a.get_potential_energy()
                 da.add_relaxed_step(a)
 
         mark_test_minima_as_final(db_path)
-
         return str(db_path)
 
-    bh_db = _make_db("bh_go.db")
-    simple_db = _make_db("simple_go.db")
+    bh_db = _make_db("bh_go.db", 2.5)
+    simple_db = _make_db("simple_go.db", 2.7)
 
-    # Run TS search with tagging enabled (should discover both DBs)
+    def _fake_find_ts(react, prod, _calc, *, output_dir, pair_id, **_kwargs):
+        ts_atoms = react.copy()
+        pos = ts_atoms.get_positions()
+        pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.25, 0.0]
+        ts_atoms.set_positions(pos)
+        ts_atoms.calc = None
+        return {
+            "pair_id": pair_id,
+            "status": "success",
+            "neb_converged": True,
+            "n_images": 3,
+            "spring_constant": 0.1,
+            "reactant_energy": -1.0,
+            "product_energy": -0.9,
+            "ts_energy": -0.4,
+            "barrier_height": 0.6,
+            "barrier_forward": 0.6,
+            "barrier_reverse": 0.5,
+            "error": None,
+            "transition_state": ts_atoms,
+        }
+
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.find_transition_state",
+        _fake_find_ts,
+    )
+
     results = run_transition_state_search(
         composition=["Pt", "Pt"],
         system_type="gas_cluster",
@@ -765,32 +699,25 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(tmp_path):
         max_pairs=2,
         neb_n_images=3,
         neb_steps=50,
+        energy_gap_threshold=10.0,
         similarity_tolerance=1e-4,
+        minima_energy_tolerance=0.01,
         tag_ts_in_db=True,
     )
 
-    # Require at least one successful TS (or a retry-recovered TS) for EMT test environment
-    successful = [
-        r
-        for r in results
-        if r.get("status") == "success" and r.get("transition_state") is not None
-    ]
+    assert len(results) >= 1
+    assert all(r["status"] == "success" for r in results)
 
-    # Verify at least one of the DBs contains a persisted TS entry if a TS was found
-    def _has_ts_marker(dbfile: str) -> bool:
+    def _count_ts_markers(dbfile: str) -> int:
         with get_connection(dbfile) as da:
             rows = da.get_all_relaxed_candidates()
-        return any(
-            r.info.get("key_value_pairs", {}).get("is_transition_state") for r in rows
+        return sum(
+            1
+            for r in rows
+            if get_tag(r, "is_transition_state") and get_tag(r, "final_unique_ts")
         )
 
-    if successful:
-        assert _has_ts_marker(bh_db) or _has_ts_marker(simple_db), (
-            "Expected at least one persisted TS entry in discovered DBs (bh_go.db or simple_go.db)"
-        )
-    else:
-        # No TS found — ensure tagging did not erroneously add markers
-        assert not _has_ts_marker(bh_db) and not _has_ts_marker(simple_db)
+    assert (_count_ts_markers(bh_db) + _count_ts_markers(simple_db)) == 1
 
 
 def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(monkeypatch):

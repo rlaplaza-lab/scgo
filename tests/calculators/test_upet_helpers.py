@@ -139,10 +139,9 @@ def test_upet_calculator_stores_resolved_device(monkeypatch):
     assert calc._inner.kwargs["device"] == "cpu"
 
 
-@pytest.mark.requires_upet
 def test_upet_extractor_uses_the_calculator_device(monkeypatch):
     """K6: the TorchSim extractor must honour the calculator's stored device."""
-    from types import ModuleType
+    from types import ModuleType, SimpleNamespace
     from unittest.mock import MagicMock, patch
 
     import torch
@@ -150,20 +149,9 @@ def test_upet_extractor_uses_the_calculator_device(monkeypatch):
     from scgo.calculators import upet_helpers as uh
 
     atomistic = object()
-    meta_calc = MagicMock()
-    meta_calc.model = atomistic
-    # No device on the inner calculator: only ``calculator.device`` can rescue
-    # an explicit CPU request on a CUDA-capable box.
-    meta_calc.device = None
-
-    inner = MagicMock()
-    inner.calculator = meta_calc
-    inner.non_conservative = False
-
-    calc = MagicMock()
-    calc._inner = inner
-    calc.non_conservative = False
-    calc.device = "cpu"
+    meta_calc = SimpleNamespace(model=atomistic, device=None)
+    inner = SimpleNamespace(calculator=meta_calc, non_conservative=False)
+    calc = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
 
     fake_metatomic = MagicMock(return_value="wrapped")
     neighbors_mod = ModuleType("metatomic_torchsim._neighbors")
@@ -182,3 +170,57 @@ def test_upet_extractor_uses_the_calculator_device(monkeypatch):
         assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
 
     assert fake_metatomic.call_args.kwargs["device"] == torch.device("cpu")
+
+
+def test_upet_extractor_returns_none_on_invalid_device():
+    from types import ModuleType, SimpleNamespace
+    from unittest.mock import MagicMock, patch
+
+    from scgo.calculators import upet_helpers as uh
+
+    meta_calc = SimpleNamespace(model=object(), device="cuda:bogus")
+    calc = SimpleNamespace(
+        _inner=SimpleNamespace(calculator=meta_calc, non_conservative=False),
+        non_conservative=False,
+        device=None,
+    )
+    neighbors_mod = ModuleType("metatomic_torchsim._neighbors")
+    neighbors_mod.HAS_NVALCHEMIOPS = True
+    root_mod = ModuleType("metatomic_torchsim")
+    root_mod.MetatomicModel = MagicMock()
+    root_mod._neighbors = neighbors_mod
+
+    with patch.dict(
+        "sys.modules",
+        {
+            "metatomic_torchsim": root_mod,
+            "metatomic_torchsim._neighbors": neighbors_mod,
+        },
+    ):
+        assert uh.try_extract_torchsim_model_from_upet_calculator(calc) is None
+
+
+def test_disable_metatomic_nvalchemiops_warns_when_flag_missing(caplog):
+    import logging
+    from types import ModuleType
+    from unittest.mock import patch
+
+    from scgo.calculators.upet_helpers import disable_metatomic_nvalchemiops
+
+    neighbors_mod = ModuleType("metatomic_torchsim._neighbors")
+    root_mod = ModuleType("metatomic_torchsim")
+    root_mod._neighbors = neighbors_mod
+
+    with (
+        patch.dict(
+            "sys.modules",
+            {
+                "metatomic_torchsim": root_mod,
+                "metatomic_torchsim._neighbors": neighbors_mod,
+            },
+        ),
+        caplog.at_level(logging.WARNING, logger="scgo.calculators.upet_helpers"),
+    ):
+        disable_metatomic_nvalchemiops()
+
+    assert "HAS_NVALCHEMIOPS" in caplog.text

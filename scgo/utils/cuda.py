@@ -7,11 +7,6 @@ import gc
 import sys
 from typing import Any
 
-try:
-    import torch
-except ImportError:  # Torch is optional; the OOM classifier does not need it.
-    torch = None  # type: ignore[assignment]
-
 
 def is_cuda_oom_error(exc: BaseException) -> bool:
     """True if ``exc`` is a CUDA OOM (message); no torch import.
@@ -67,6 +62,7 @@ def _cuda_memory_snapshot() -> str:
 
 
 def _torch_memory_line() -> str | None:
+    torch = sys.modules.get("torch")
     if torch is None:
         return None
     try:
@@ -115,22 +111,23 @@ def _release_warp_mempool() -> None:
         if not device.is_cuda or not warp.is_mempool_enabled(device):
             return
         previous = warp.get_mempool_release_threshold(device)
-    except (RuntimeError, ValueError):
+    except (AttributeError, RuntimeError, ValueError):
         return
     try:
         if previous != 0:
             warp.set_mempool_release_threshold(device, 0)
         warp.synchronize()
-    except (RuntimeError, ValueError):
+    except (AttributeError, RuntimeError, ValueError):
         return
     finally:
         if previous != 0:
-            with contextlib.suppress(RuntimeError, ValueError):
+            with contextlib.suppress(AttributeError, RuntimeError, ValueError):
                 warp.set_mempool_release_threshold(device, previous)
 
 
 def _release_torch_cache(logger: Any | None) -> None:
-    """Drop PyTorch's caching allocator, then collect Python garbage."""
+    """Drop PyTorch's caching allocator."""
+    torch = sys.modules.get("torch")
     if torch is not None and torch.cuda.is_available():
         with contextlib.suppress(RuntimeError):
             torch.cuda.synchronize()
@@ -150,16 +147,16 @@ def _release_torch_cache(logger: Any | None) -> None:
                         "CUDA fragmentation detected: reserved-allocated=%s bytes",
                         reserved - allocated,
                     )
-    gc.collect()
 
 
 def release_gpu_memory(logger: Any | None = None) -> str:
-    """Release the Warp pool and the PyTorch cache. Return ``before -> after``.
+    """Collect Python garbage, then release the Warp pool and PyTorch cache.
 
-    The snapshot cannot abort this call. Warp's release threshold is restored
-    even when the pool sync fails.
+    Returns ``before -> after``. The snapshot cannot abort this call. Warp's
+    release threshold is restored even when the pool sync fails.
     """
     before = _cuda_memory_snapshot()
+    gc.collect()
     _release_warp_mempool()
     _release_torch_cache(logger)
     after = _cuda_memory_snapshot()

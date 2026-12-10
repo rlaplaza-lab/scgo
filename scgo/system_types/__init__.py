@@ -23,6 +23,10 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     normalize_connectivity_factor,
 )
+from scgo.system_types.dedup_geometry import (
+    ResolvedUniquenessGeometry,
+    resolve_uniqueness_geometry,
+)
 from scgo.system_types.params import (
     CalculatorKwargs,
     GLOptimizerParams,
@@ -59,6 +63,7 @@ __all__ = [
     "GLOptimizerParams",
     "NormalizedConnectivityFactor",
     "OptimizerSlotParams",
+    "ResolvedUniquenessGeometry",
     "SYSTEM_TYPE_POLICIES",
     "SystemPolicy",
     "StructureValidationPolicy",
@@ -78,6 +83,7 @@ __all__ = [
     "resolve_neb_mic",
     "resolve_search_mobile_composition",
     "resolve_structure_mic",
+    "resolve_uniqueness_geometry",
     "select_scgo_minima_algorithm",
     "slab_is_search_target",
     "uses_surface",

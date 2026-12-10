@@ -43,6 +43,7 @@ from scgo.utils.logging import get_logger
 logger = get_logger(__name__)
 
 _RANKED_CANDIDATES_PER_ATTEMPT = 12
+_SITE_TYPES: tuple[SiteType, ...] = ("vertex", "edge", "facet")
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,22 @@ class _PlacementTrial:
     n_dir: np.ndarray
     anchor_surf: np.ndarray
     height: float
+
+
+def _intersect_height_window(
+    floor: float,
+    ceiling: float,
+    cfg_min: float | None,
+    cfg_max: float | None,
+) -> tuple[float, float]:
+    """Intersect optional user bounds with ``[floor, ceiling]``."""
+    height_min = floor if cfg_min is None else min(ceiling, max(floor, float(cfg_min)))
+    height_max = (
+        ceiling if cfg_max is None else max(floor, min(ceiling, float(cfg_max)))
+    )
+    if height_max < height_min:
+        height_max = height_min
+    return height_min, height_max
 
 
 def radii_derived_height_bounds(
@@ -70,6 +87,13 @@ def radii_derived_height_bounds(
     pair's bond threshold. When ``site_index`` is omitted the core atom farthest
     from the center of mass is used.
     """
+    if len(fragment_template) == 0:
+        raise SCGOValidationError("fragment_template must contain at least one atom")
+    if not (0 <= anchor_index < len(fragment_template)):
+        raise SCGOValidationError(
+            f"anchor_index={anchor_index} invalid for fragment with "
+            f"{len(fragment_template)} atoms"
+        )
     if len(core) == 0:
         raise SCGOValidationError("core must contain at least one atom")
     anchor_sym = fragment_template.get_chemical_symbols()[anchor_index]
@@ -77,8 +101,14 @@ def radii_derived_height_bounds(
     if site_index is None:
         positions = core.get_positions()
         com = np.mean(positions, axis=0)
-        site_index = int(np.argmax(np.linalg.norm(positions - com, axis=1)))
-    site_sym = core.get_chemical_symbols()[int(site_index)]
+        resolved_site_index = int(np.argmax(np.linalg.norm(positions - com, axis=1)))
+    else:
+        resolved_site_index = int(site_index)
+        if not (0 <= resolved_site_index < len(core)):
+            raise SCGOValidationError(
+                f"site_index={site_index} invalid for core with {len(core)} atoms"
+            )
+    site_sym = core.get_chemical_symbols()[resolved_site_index]
     r_site = get_covalent_radius(site_sym)
     spec = normalize_connectivity_factor(connectivity_factor)
     ceiling = pair_bond_threshold(r_anchor, r_site, anchor_sym, site_sym, spec)
@@ -153,69 +183,74 @@ def _known_site_index(
     return int(idx)
 
 
+def _precompute_atom_height_bounds(
+    anchor_sym: str,
+    r_anchor: float,
+    site_symbols: Sequence[str],
+    spec: NormalizedConnectivityFactor,
+    cfg_min: float | None,
+    cfg_max: float | None,
+) -> list[tuple[float, float]]:
+    """Precompute ``(height_min, height_max)`` for each site atom."""
+    by_symbol: dict[str, tuple[float, float]] = {}
+    out: list[tuple[float, float]] = []
+    for site_sym in site_symbols:
+        bounds = by_symbol.get(site_sym)
+        if bounds is None:
+            r_site = get_covalent_radius(site_sym)
+            ceiling = pair_bond_threshold(r_anchor, r_site, anchor_sym, site_sym, spec)
+            floor = (r_anchor + r_site) * BLMIN_RATIO_DEFAULT
+            if ceiling < floor:
+                ceiling = floor
+            bounds = _intersect_height_window(
+                float(floor), float(ceiling), cfg_min, cfg_max
+            )
+            by_symbol[site_sym] = bounds
+        out.append(bounds)
+    return out
+
+
 def _generate_placement_trials(
     rng: Generator,
-    site_candidates: dict[SiteType, list[SurfaceSiteCandidate]],
-    flat_candidates: list[SurfaceSiteCandidate],
-    site_atoms: Atoms,
+    available_types: list[SiteType],
+    prepared_candidates: dict[
+        SiteType, list[tuple[SurfaceSiteCandidate, tuple[float, float]]]
+    ],
     site_pos: np.ndarray,
     relative_site_pos: np.ndarray,
-    fragment_template: Atoms,
-    anchor_index: int,
-    config: ClusterAdsorbateConfig,
+    atom_height_bounds: Sequence[tuple[float, float]],
     within_structure_site_counts: dict[str, int] | None,
     batch_site_counts: dict[str, int] | None,
     n_trials: int,
 ) -> list[_PlacementTrial]:
     trials: list[_PlacementTrial] = []
     for _ in range(n_trials):
-        if flat_candidates:
-            available_types: list[SiteType] = [
-                st for st in ("vertex", "edge", "facet") if site_candidates[st]
-            ]
-            selected_type = _select_site_type(
+        site_type: str
+        selected_type: SiteType | None
+        if available_types:
+            picked = _select_site_type(
                 available_types=available_types,
                 rng=rng,
                 within_structure_site_counts=within_structure_site_counts,
                 batch_site_counts=batch_site_counts,
             )
-            chosen = site_candidates[selected_type][
-                int(rng.integers(0, len(site_candidates[selected_type])))
+            selected_type = picked
+            entries = prepared_candidates[picked]
+            chosen, (height_min, height_max) = entries[
+                int(rng.integers(0, len(entries)))
             ]
             n_dir = chosen.normal
             anchor_surf = chosen.anchor
-            site_type = selected_type
-            known_site_index = _known_site_index(chosen, site_pos)
+            site_type = picked
         else:
             selected_type = None
             site_type = "directional_fallback"
-            known_site_index = None
             n_dir = random_unit_vector(rng)
             anchor_surf = outermost_point_along_normal(
                 site_pos, relative_site_pos, n_dir
             )
-        site_index = (
-            known_site_index
-            if known_site_index is not None
-            else int(np.argmin(np.linalg.norm(site_pos - anchor_surf, axis=1)))
-        )
-        floor, ceiling = radii_derived_height_bounds(
-            fragment_template,
-            site_atoms,
-            anchor_index,
-            site_index=site_index,
-            connectivity_factor=config.structure_connectivity_factor,
-        )
-        height_min = (
-            floor if config.height_min is None else max(floor, float(config.height_min))
-        )
-        height_max = (
-            ceiling
-            if config.height_max is None
-            else min(ceiling, float(config.height_max))
-        )
-        if height_max < height_min:
-            height_max = height_min
+            site_index = int(np.argmin(np.linalg.norm(site_pos - anchor_surf, axis=1)))
+            height_min, height_max = atom_height_bounds[site_index]
         height = (
             float(rng.uniform(height_min, height_max))
             if height_max > height_min
@@ -245,6 +280,11 @@ def infer_fragment_bond_axis(
     OH, CO, and the O-O bond of OOH qualify. Water and other multi-coordinate
     anchors return ``None``.
     """
+    if not (0 <= anchor_index < len(fragment)):
+        raise SCGOValidationError(
+            f"anchor_index={anchor_index} invalid for fragment with "
+            f"{len(fragment)} atoms"
+        )
     if len(fragment) < 2:
         return None
     spec = normalize_connectivity_factor(connectivity_factor)
@@ -341,9 +381,33 @@ def place_fragment_on_cluster(
     symbols = fragment_template.get_chemical_symbols()
     if site_candidates is None:
         site_candidates = get_or_compute_surface_site_candidates(site_atoms)
-    flat_candidates = [
-        candidate for entries in site_candidates.values() for candidate in entries
-    ]
+
+    cf = normalize_connectivity_factor(config.structure_connectivity_factor)
+    anchor_sym = symbols[anchor_index]
+    r_anchor = get_covalent_radius(anchor_sym)
+    atom_height_bounds = _precompute_atom_height_bounds(
+        anchor_sym,
+        r_anchor,
+        site_atoms.get_chemical_symbols(),
+        cf,
+        config.height_min,
+        config.height_max,
+    )
+    available_types: list[SiteType] = [st for st in _SITE_TYPES if site_candidates[st]]
+    prepared_candidates: dict[
+        SiteType, list[tuple[SurfaceSiteCandidate, tuple[float, float]]]
+    ] = {}
+    for st in available_types:
+        entries: list[tuple[SurfaceSiteCandidate, tuple[float, float]]] = []
+        for cand in site_candidates[st]:
+            known = _known_site_index(cand, site_pos)
+            sidx = (
+                known
+                if known is not None
+                else int(np.argmin(np.linalg.norm(site_pos - cand.anchor, axis=1)))
+            )
+            entries.append((cand, atom_height_bounds[sidx]))
+        prepared_candidates[st] = entries
 
     base_frag_pos = fragment_template.get_positions().astype(float).copy()
     base_frag_pos -= base_frag_pos[anchor_index]
@@ -361,21 +425,24 @@ def place_fragment_on_cluster(
         blmin = blmin_base
     else:
         blmin = {pair: dist * blmin_ratio for pair, dist in blmin_base.items()}
+    blmin_validate = (
+        {pair: dist * min_dist_factor for pair, dist in blmin_base.items()}
+        if min_dist_factor > blmin_ratio
+        else None
+    )
 
     cell = core.get_cell()
     pbc = core.get_pbc()
+    use_mic = bool(uses_surface or np.any(pbc))
 
     for _attempt in range(config.max_placement_attempts):
         trials = _generate_placement_trials(
             rng,
-            site_candidates,
-            flat_candidates,
-            site_atoms,
+            available_types,
+            prepared_candidates,
             site_pos,
             relative_site_pos,
-            fragment_template,
-            anchor_index,
-            config,
+            atom_height_bounds,
             within_structure_site_counts,
             batch_site_counts,
             _RANKED_CANDIDATES_PER_ATTEMPT,
@@ -395,7 +462,7 @@ def place_fragment_on_cluster(
             )
             if pos is None:
                 continue
-            score, is_hard_clash = steric_deficit_two_sets(
+            _, is_hard_clash = steric_deficit_two_sets(
                 pos,
                 frag_numbers,
                 clash_positions,
@@ -406,43 +473,70 @@ def place_fragment_on_cluster(
             )
             if is_hard_clash:
                 continue
+            if blmin is blmin_base:
+                score = 0.0
+            else:
+                score, _ = steric_deficit_two_sets(
+                    pos,
+                    frag_numbers,
+                    clash_positions,
+                    clash_numbers,
+                    blmin_base,
+                    cell=cell,
+                    pbc=pbc,
+                )
             ranked.append((score, trial, pos))
 
         ranked.sort(key=lambda item: item[0])
-        if not ranked:
-            continue
-
-        _score, trial, pos = ranked[0]
-        frag = Atoms(
-            symbols=symbols,
-            positions=pos,
-            cell=cell,
-            pbc=pbc,
-        )
-        if config.validate_combined_structure:
-            trial_combined = combine_core_adsorbate(clash_target, frag)
-            ok, _msg = validate_combined_cluster_structure(
-                trial_combined,
-                min_distance_factor=min_dist_factor,
-                connectivity_factor=config.structure_connectivity_factor,
-                check_clashes=config.structure_check_clashes,
-                check_connectivity=(
-                    config.structure_check_connectivity
-                    and _should_check_connectivity(
-                        trial_combined, uses_surface=uses_surface
+        for _score, trial, pos in ranked:
+            frag = Atoms(
+                symbols=symbols,
+                positions=pos,
+                cell=cell,
+                pbc=pbc,
+            )
+            if config.validate_combined_structure:
+                if uses_surface:
+                    if config.structure_check_clashes and blmin_validate is not None:
+                        _, is_val_clash = steric_deficit_two_sets(
+                            pos,
+                            frag_numbers,
+                            clash_positions,
+                            clash_numbers,
+                            blmin_validate,
+                            cell=cell,
+                            pbc=pbc,
+                        )
+                        if is_val_clash:
+                            continue
+                else:
+                    trial_combined = combine_core_adsorbate(clash_target, frag)
+                    ok, _msg = validate_combined_cluster_structure(
+                        trial_combined,
+                        min_distance_factor=min_dist_factor,
+                        connectivity_factor=cf,
+                        check_clashes=config.structure_check_clashes,
+                        check_connectivity=(
+                            config.structure_check_connectivity
+                            and _should_check_connectivity(
+                                trial_combined, uses_surface=False
+                            )
+                        ),
+                        use_mic=use_mic,
                     )
-                ),
-            )
-            if not ok:
-                continue
+                    if not ok:
+                        continue
 
-        if trial.selected_type is not None and within_structure_site_counts is not None:
-            within_structure_site_counts[trial.selected_type] = (
-                int(within_structure_site_counts.get(trial.selected_type, 0)) + 1
-            )
-        if placement_metadata is not None:
-            placement_metadata["site_type"] = trial.site_type
-        return frag
+            if (
+                trial.selected_type is not None
+                and within_structure_site_counts is not None
+            ):
+                within_structure_site_counts[trial.selected_type] = (
+                    int(within_structure_site_counts.get(trial.selected_type, 0)) + 1
+                )
+            if placement_metadata is not None:
+                placement_metadata["site_type"] = trial.site_type
+            return frag
 
     logger.debug(
         "Reached max_placement_attempts=%s in place_fragment_on_cluster (bond_axis=%s)",
@@ -482,7 +576,7 @@ def place_fragments_on_core(
             rng,
             config,
             anchor_index=anchor_index,
-            bond_axis=bond_axis,
+            bond_axis=None if len(frag_tmpl) == 1 else bond_axis,
             within_structure_site_counts=counts,
             batch_site_counts=batch_site_counts,
             placement_metadata=frag_metadata,

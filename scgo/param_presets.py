@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from functools import cache
-from typing import Any
+from typing import Any, cast
 
 from scgo.calculators.dispersion import (
     MATPES_R2SCAN_MODEL,
@@ -35,7 +36,9 @@ from scgo.initialization.initialization_config import (
 from scgo.pair_selection_defaults import pair_selection_param_defaults
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
+    CalculatorKwargs,
     GLOptimizerParams,
+    OptimizerSlotParams,
     SystemType,
     get_system_policy,
 )
@@ -481,7 +484,7 @@ def get_minimal_ga_params(
     if model_name is not None:
         params["calculator_kwargs"]["model_name"] = model_name
         drop_mace_dispersion_unless_matpes(
-            params["calculator_kwargs"],
+            cast(dict[str, Any], params["calculator_kwargs"]),
             model_name,
             explicit=False,
         )
@@ -550,8 +553,8 @@ def _get_base_ga_benchmark_params(seed: int) -> GLOptimizerParams:
 
 
 def _attach_torchsim_relaxer(
-    ga: dict[str, Any],
-    calculator_kwargs: dict[str, Any],
+    ga: OptimizerSlotParams | dict[str, Any],
+    calculator_kwargs: Mapping[str, Any],
     *,
     relaxer_kind: str,
     seed: int | None = None,
@@ -608,8 +611,8 @@ def _build_ga_calculator_params(
     preset. ``effort="benchmark"`` starts from ``_get_base_ga_benchmark_params``
     (fixed 200-step local relaxation, ``n_jobs=-2``, float32 default dtype);
     ``effort="default"`` starts from :func:`get_default_params` (``"auto"`` local
-    relaxation). The relaxer is attached via the matching ``_attach_*_torchsim_relaxer``
-    helper with ``max_steps=None``; the GA assigns ``relaxer.max_steps`` from
+    relaxation). The relaxer is attached via :func:`_attach_torchsim_relaxer`
+    with ``max_steps=None``; the GA assigns ``relaxer.max_steps`` from
     ``niter_local_relaxation`` at run time.
     """
     import torch
@@ -624,12 +627,12 @@ def _build_ga_calculator_params(
 
     params["calculator"] = calculator
     if calculator_kwargs is not None:
-        params["calculator_kwargs"] = dict(calculator_kwargs)
+        params["calculator_kwargs"] = cast(CalculatorKwargs, dict(calculator_kwargs))
     if model_name is not None:
         params["calculator_kwargs"]["model_name"] = model_name
         if relaxer_kind == "mace":
             drop_mace_dispersion_unless_matpes(
-                params["calculator_kwargs"],
+                cast(dict[str, Any], params["calculator_kwargs"]),
                 model_name,
                 explicit=(
                     calculator_kwargs is not None
@@ -748,6 +751,29 @@ def get_default_upet_params() -> GLOptimizerParams:
     )
 
 
+def _validate_preset_surface_config(
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None,
+    *,
+    target_label: str,
+) -> SurfaceSystemConfig | None:
+    """Validate ``surface_config`` against ``system_type`` for param presets."""
+    policy = get_system_policy(system_type)
+    if policy.uses_surface:
+        if not isinstance(surface_config, SurfaceSystemConfig):
+            raise SCGOValidationError(
+                f"system_type={system_type!r} requires surface_config to be provided "
+                f"as a SurfaceSystemConfig when building {target_label}."
+            )
+        return surface_config
+    if surface_config is not None:
+        raise SCGOValidationError(
+            f"system_type={system_type!r} does not allow surface_config when "
+            f"building {target_label}."
+        )
+    return None
+
+
 def get_torchsim_ga_params(
     *,
     system_type: SystemType,
@@ -764,12 +790,11 @@ def get_torchsim_ga_params(
     :class:`~scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer` uses the
     same MACE model name as the ASE calculator.
     """
-    policy = get_system_policy(system_type)
-    if policy.uses_surface and not isinstance(surface_config, SurfaceSystemConfig):
-        raise SCGOValidationError(
-            f"system_type={system_type!r} requires surface_config to be provided "
-            "as a SurfaceSystemConfig when building go_params."
-        )
+    validated_surface = _validate_preset_surface_config(
+        system_type,
+        surface_config,
+        target_label="go_params",
+    )
 
     params = _build_ga_calculator_params(
         "MACE",
@@ -786,8 +811,8 @@ def get_torchsim_ga_params(
     params["optimizer_params"]["ga"]["niter"] = "auto"
     params["optimizer_params"]["ga"]["population_size"] = "auto"
 
-    if policy.uses_surface:
-        params["surface_config"] = surface_config
+    if validated_surface is not None:
+        params["surface_config"] = validated_surface
 
     return params
 
@@ -876,11 +901,11 @@ def get_ts_search_params(
     system type.
     """
     policy = get_system_policy(system_type)
-    if policy.uses_surface and not isinstance(surface_config, SurfaceSystemConfig):
-        raise SCGOValidationError(
-            f"system_type={system_type!r} requires surface_config to be provided "
-            "as a SurfaceSystemConfig when building ts_params."
-        )
+    validated_surface = _validate_preset_surface_config(
+        system_type,
+        surface_config,
+        target_label="ts_params",
+    )
 
     if not calculator_kwargs:
         calculator_kwargs = default_calculator_kwargs(calculator)
@@ -917,8 +942,8 @@ def get_ts_search_params(
     )
     params.update(get_ts_defaults(system_type))
 
-    if policy.uses_surface:
-        params["surface_config"] = surface_config
+    if validated_surface is not None:
+        params["surface_config"] = validated_surface
 
     if seed is not None:
         params["seed"] = int(seed)
@@ -945,7 +970,8 @@ def _finish_low_effort_mlip_ga_params(
 def _apply_low_effort_ga_budget(params: GLOptimizerParams) -> GLOptimizerParams:
     """Shrink GA search budget for demos/CI; leave calculator/relaxer untouched."""
     params["n_jobs"] = 1
-    params["optimizer_params"]["ga"].update(
+    ga_slot = cast(dict[str, Any], params["optimizer_params"]["ga"])
+    ga_slot.update(
         {
             "niter": _LOW_EFFORT_GA_NITER,
             "population_size": _LOW_EFFORT_GA_POPULATION_SIZE,
@@ -968,14 +994,13 @@ def _stamp_surface_config_on_params(
     surface_config: SurfaceSystemConfig | None,
 ) -> None:
     """Require and stamp top-level ``surface_config`` for surface system types."""
-    policy = get_system_policy(system_type)
-    if policy.uses_surface and not isinstance(surface_config, SurfaceSystemConfig):
-        raise SCGOValidationError(
-            f"system_type={system_type!r} requires surface_config to be provided "
-            "as a SurfaceSystemConfig when building go_params."
-        )
-    if policy.uses_surface:
-        params["surface_config"] = surface_config
+    validated_surface = _validate_preset_surface_config(
+        system_type,
+        surface_config,
+        target_label="go_params",
+    )
+    if validated_surface is not None:
+        params["surface_config"] = validated_surface
 
 
 def get_low_effort_torchsim_ga_params(

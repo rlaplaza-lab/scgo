@@ -144,7 +144,7 @@ class TestConnectivityValidation:
             is False
         )
 
-        # Test with factor=2.5 (default), should be connected
+        # Test with factor=2.5, should be connected
         assert is_cluster_connected(atoms, connectivity_factor=2.5) is True
 
     def test_very_small_connectivity_factor(self):
@@ -203,22 +203,14 @@ class TestConnectivityValidation:
         )
         assert is_cluster_connected(ring_atoms) is True
 
-    def test_performance_large_cluster(self):
-        """Test performance with a reasonably large cluster."""
-        # Create a 5x5x5 cluster (125 atoms)
-        positions = [
-            [i * 2.5, j * 2.5, k * 2.5]
-            for i in range(5)
-            for j in range(5)
-            for k in range(5)
-        ]
-
-        atoms = Atoms("Pt125", positions=positions)
-
-        # This should complete quickly even with O(n²) algorithm
-        result = is_cluster_connected(atoms)
-
-        assert result is True
+    def test_dict_connectivity_factor_per_pair(self):
+        """Per-pair connectivity_factor dict controls specific element pairs."""
+        # Pt-Au at 3.8 Å: beyond default 1.2*(1.36+1.36)=3.26 Å, inside 1.5*2.72=4.08 Å
+        atoms = Atoms("PtAu", positions=[[0.0, 0.0, 0.0], [3.8, 0.0, 0.0]])
+        assert is_cluster_connected(atoms, connectivity_factor=1.2) is False
+        assert (
+            is_cluster_connected(atoms, connectivity_factor={("Pt", "Au"): 1.5}) is True
+        )
 
 
 class TestConnectivityOptimization:

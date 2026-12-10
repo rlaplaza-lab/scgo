@@ -23,8 +23,10 @@ SYMMETRY_INIT_MEAN_RMSD_MIN = 0.2
 SYMMETRY_INIT_PAIR_FRACTION_MIN = 0.5
 # AU mutation with move_strength=0.25: every accepted child must move at a
 # geometry scale (free-axis steps use ≥50% of strength), not a 0.01 Å jitter.
-SYMMETRY_MUTATION_PARENT_RMSD_MIN = 0.15
-SYMMETRY_MUTATION_PARENT_RMSD_EACH_MIN = 0.10
+# Planar 3-atom Cs triangles lose 3/6 in-plane DOFs to rigid alignment, so true
+# Kabsch RMSD sits around ~0.08–0.15 Å.
+SYMMETRY_MUTATION_PARENT_RMSD_MIN = 0.14
+SYMMETRY_MUTATION_PARENT_RMSD_EACH_MIN = 0.075
 SYMMETRY_MUTATION_CHILD_PAIR_RMSD_MIN = 0.10
 # Breathing is deterministic (first feasible scale); only parent distance matters.
 SYMMETRY_BREATHING_PARENT_RMSD_MIN = 0.05
@@ -206,7 +208,7 @@ def kabsch_rmsd(positions_a: np.ndarray, positions_b: np.ndarray) -> float:
         vt = vt.copy()
         vt[-1, :] *= -1.0
         rot = vt.T @ u.T
-    diff = a0 @ rot - b0
+    diff = a0 @ rot.T - b0
     return float(np.sqrt(float(np.sum(diff * diff)) / float(len(a))))
 
 

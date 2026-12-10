@@ -26,7 +26,7 @@ def test_get_default_uma_params():
 
     try:
         p = get_default_uma_params()
-    except Exception as e:
+    except ImportError as e:
         pytest.skip(f"FairChem/TorchSim relaxer could not be built in this env: {e}")
     assert p["calculator"] == "UMA"
     assert p["calculator_kwargs"]["model_name"] == "uma-s-1p2p1"
@@ -47,12 +47,32 @@ def test_get_ts_search_params_uma_default_torchsim_flags():
     assert ts["use_parallel_neb"] is True
 
 
-@pytest.mark.requires_uma
-def test_uma_calculator_stores_resolved_device(monkeypatch):
-    """K6: an explicit ``device="cpu"`` must be readable from the calculator."""
+def test_uma_task_rejects_wrong_fine_tune_task():
+    from scgo.calculators.uma_helpers import validate_uma_task
+    from scgo.exceptions import SCGOValidationError
+
+    with pytest.raises(SCGOValidationError, match="omol"):
+        validate_uma_task("uma-s-1p2p1-ft-d4rev", "oc25")
+    with pytest.raises(SCGOValidationError, match="omat"):
+        validate_uma_task("uma-s-1p2p1-ft-r2scan", "omol")
+    validate_uma_task("uma-s-1p2p1", "oc25")
+
+
+def test_r2scan_fine_tune_warns_about_missing_d3(caplog):
+    import logging
+
+    from scgo.calculators.uma_helpers import validate_uma_task
+
+    with caplog.at_level(logging.WARNING):
+        validate_uma_task("uma-s-1p2p1-ft-r2scan", "omat")
+    assert "does not attach DFT-D3" in caplog.text
+
+
+def test_uma_calculator_stores_resolved_device_and_inference_settings(monkeypatch):
+    """K6: explicit ``device="cpu"`` and ``inference_settings`` must be forwarded."""
     fairchem_core = pytest.importorskip("fairchem.core")
 
-    from scgo.calculators.uma_helpers import UMA
+    from scgo.calculators import uma_helpers as uh
 
     class _FakeInner:
         implemented_properties = ["energy", "forces"]
@@ -62,16 +82,73 @@ def test_uma_calculator_stores_resolved_device(monkeypatch):
 
     class _FakeFairChemCalculator:
         @staticmethod
-        def from_model_checkpoint(model_name, *, task_name=None, device=None):
-            return _FakeInner(model_name=model_name, task_name=task_name, device=device)
+        def from_model_checkpoint(
+            model_name,
+            *,
+            task_name=None,
+            inference_settings="default",
+            device=None,
+        ):
+            return _FakeInner(
+                model_name=model_name,
+                task_name=task_name,
+                inference_settings=inference_settings,
+                device=device,
+            )
 
+    monkeypatch.setattr(uh, "ensure_mace_uma_not_both_installed", lambda: None)
     monkeypatch.setattr(
         fairchem_core, "FAIRChemCalculator", _FakeFairChemCalculator, raising=False
     )
 
-    calc = UMA(model_name="uma-s-1p2", task_name="oc25", device="cpu")
+    calc = uh.UMA(
+        model_name="uma-s-1p2",
+        task_name="oc25",
+        device="cpu",
+        inference_settings="batch",
+    )
     assert calc.device == "cpu"
+    assert calc.inference_settings == "batch"
+    assert calc._inner is not None
     assert calc._inner.kwargs["device"] == "cpu"
+    assert calc._inner.kwargs["inference_settings"] == "batch"
+
+
+def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
+    """Extractor checks ``calculator.device`` first and skips single-system Nitro."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import torch
+
+    from scgo.calculators import uma_helpers as uh
+
+    class FakeFairChemModel(torch.nn.Module):
+        pass
+
+    fairchem_mod = SimpleNamespace(FairChemModel=FakeFairChemModel)
+    predictor = SimpleNamespace(device="cuda:0")
+
+    calc_batch = SimpleNamespace(
+        _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
+        task_name="oc25",
+        device="cpu",
+        inference_settings="batch",
+    )
+    with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
+        model = uh.try_extract_torchsim_model_from_uma_calculator(calc_batch)
+
+    assert isinstance(model, FakeFairChemModel)
+    assert model._device == torch.device("cpu")
+
+    calc_default = SimpleNamespace(
+        _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
+        task_name="oc25",
+        device="cpu",
+        inference_settings="default",
+    )
+    with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
+        assert uh.try_extract_torchsim_model_from_uma_calculator(calc_default) is None
 
 
 @pytest.mark.requires_uma

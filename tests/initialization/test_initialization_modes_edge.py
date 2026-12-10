@@ -282,13 +282,12 @@ class TestDefaultInitializationStrictness:
             (["Cu", "Pt", "Au", "Cu", "Pt"], {"Cu": 2, "Pt": 2, "Au": 1}),
         ]
 
-        for comp, _expected_counts_dict in test_cases:
+        for comp, expected_counts_dict in test_cases:
             atoms = create_initial_cluster(comp, rng=rng)
             actual_counts = get_composition_counts(atoms.get_chemical_symbols())
-            expected_counts = get_composition_counts(comp)
-            assert actual_counts == expected_counts, (
+            assert dict(actual_counts) == expected_counts_dict, (
                 f"Composition mismatch for {comp}: "
-                f"expected {expected_counts}, got {actual_counts}"
+                f"expected {expected_counts_dict}, got {actual_counts}"
             )
             # Also verify total count
             assert len(atoms) == len(comp), (
@@ -611,17 +610,7 @@ class TestRetryDiversity:
             )
             structures.append(atoms)
 
-        # Check diversity
-        def get_signature(atoms):
-            pos = atoms.get_positions()
-            dists = [
-                np.linalg.norm(pos[i] - pos[j])
-                for i in range(len(pos))
-                for j in range(i + 1, len(pos))
-            ]
-            return tuple(np.round(np.sort(dists), 4))
-
-        signatures = [get_signature(s) for s in structures]
+        signatures = [get_structure_signature(s, precision=4) for s in structures]
         unique = set(signatures)
         # Should have diversity
         assert len(unique) >= 3, "Retry logic should maintain diversity"
@@ -641,17 +630,7 @@ class TestRetryDiversity:
             )
             structures.append(atoms)
 
-        # Check diversity
-        def get_signature(atoms):
-            pos = atoms.get_positions()
-            dists = [
-                np.linalg.norm(pos[i] - pos[j])
-                for i in range(len(pos))
-                for j in range(i + 1, len(pos))
-            ]
-            return tuple(np.round(np.sort(dists), 4))
-
-        signatures = [get_signature(s) for s in structures]
+        signatures = [get_structure_signature(s, precision=4) for s in structures]
         unique = set(signatures)
         # Should have diversity
         assert len(unique) >= 2, "Connectivity retries should maintain diversity"
@@ -1723,6 +1702,110 @@ def test_sample_suitable_seed_uses_stable_sha256_position_digest(rng):
     )
     assert seed is not None and reason is None
     assert tried == {_get_positions_hash(atoms.get_positions())}
+
+
+def test_sample_suitable_seed_prefers_diversity_but_falls_back_to_same_geometry(rng):
+    """Same-geometry 3D seeds succeed via fallback instead of hard-rejecting."""
+    tet_3d = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.12],
+        ],
+    )
+    planar_pt4 = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [2.6, 2.6, 0.0],
+            [0.0, 2.6, 0.0],
+        ],
+    )
+
+    # 1. When a planar candidate exists alongside a 3D one and existing is ["3d"],
+    #    prefer the planar candidate and leave the skipped 3D candidate untried.
+    tried_mixed: set[str] = set()
+    chosen, reason = _sample_suitable_seed(
+        [(-10.0, tet_3d), (-5.0, planar_pt4)],
+        strategy=1,  # starts with lowest energy (3D)
+        tried_positions=tried_mixed,
+        existing_geometries=["3d"],
+        rng=rng,
+    )
+    assert chosen is not None and reason is None
+    assert _get_positions_hash(chosen.get_positions()) == _get_positions_hash(
+        planar_pt4.get_positions()
+    )
+    assert _get_positions_hash(tet_3d.get_positions()) not in tried_mixed
+
+    # 2. When ALL candidates are 3D and existing is ["3d"], fall back to the 3D seed.
+    tried_only_3d: set[str] = set()
+    fallback, reason = _sample_suitable_seed(
+        [(-10.0, tet_3d)],
+        strategy=1,
+        tried_positions=tried_only_3d,
+        existing_geometries=["3d"],
+        rng=rng,
+    )
+    assert fallback is not None and reason is None
+    assert _get_positions_hash(tet_3d.get_positions()) in tried_only_3d
+
+
+def test_try_seed_growth_succeeds_with_multi_seed_3d_db_combinations(
+    rng, tmp_path, monkeypatch
+):
+    """Multi-seed 3D DB combinations (Pt4 + Pt5) combine via DB seeds, not fallback."""
+    from scgo.initialization import initializers as init_mod
+
+    pt4_3d = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.12],
+        ],
+    )
+    pt5_3d = Atoms(
+        "Pt5",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.12],
+            [1.3, 0.75, -2.12],
+        ],
+    )
+    candidates_by_formula = {"Pt4": [(-10.0, pt4_3d)], "Pt5": [(-15.0, pt5_3d)]}
+    valid_combinations = [("Pt4", "Pt5")]
+
+    fallback_called = False
+
+    def _forbid_random_seed_fallback(**_kwargs):
+        nonlocal fallback_called
+        fallback_called = True
+        raise AssertionError("Should combine 3D DB seeds instead of falling back")
+
+    monkeypatch.setattr(
+        init_mod, "_grow_from_random_seed", _forbid_random_seed_fallback
+    )
+
+    out = init_mod._try_seed_growth(
+        composition=["Pt"] * 9,
+        cell_side=compute_cell_side(["Pt"] * 9),
+        rng=rng,
+        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+        connectivity_factor=CONNECTIVITY_FACTOR,
+        candidates_by_formula=candidates_by_formula,
+        valid_combinations=valid_combinations,
+    )
+    assert not fallback_called
+    assert out is not None
+    assert_cluster_valid(out, ["Pt"] * 9)
 
 
 def test_batch_seed_failures_are_grouped_not_repeated(

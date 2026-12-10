@@ -34,9 +34,13 @@ def get_optimizer_class(optimizer_name: str) -> type:
     """
     if optimizer_name is None:
         raise SCGOValidationError("optimizer_name cannot be None")
+    if not isinstance(optimizer_name, str):
+        raise SCGOValidationError(
+            f"optimizer_name must be a string, got {type(optimizer_name).__name__}"
+        )
 
     # Map optimizer names to classes
-    optimizer_upper = optimizer_name.upper()
+    optimizer_upper = optimizer_name.strip().upper()
     if optimizer_upper not in OPTIMIZERS:
         supported = ", ".join(OPTIMIZERS.keys())
         raise SCGOValidationError(

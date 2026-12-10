@@ -107,7 +107,7 @@ class TestRemoveAtomsFromVertices:
         assert result is None
 
     def test_remove_too_many_raises(self, rng):
-        """Removing >= len(cluster) raises ValueError."""
+        """Removing >= len(cluster) raises SCGOValidationError."""
         base = Icosahedron("Pt", 2)
         base.center()
         with pytest.raises(SCGOValidationError, match="Cannot remove"):
@@ -117,6 +117,36 @@ class TestRemoveAtomsFromVertices:
                 connectivity_factor=CONNECTIVITY_FACTOR,
                 rng=rng,
             )
+
+    def test_remove_checks_all_eligible_vertices_before_slicing(self, rng):
+        """If the first-ranked eligible vertex is an articulation point, another safe vertex is chosen."""
+        # Core Pt4 tetrahedron + a 2-atom Au-Pt tail attached to atom 0:
+        # Atom 4 (Au) is a bridge (coord 2) between atom 0 and tip atom 5 (Pt, coord 1).
+        # Removing Au (atom 4) would disconnect tip atom 5, whereas atom 6 (Au, coord 2,
+        # attached to two core atoms 1 and 2) is safe to remove!
+        base = Atoms(
+            "Pt4AuPtAu",
+            positions=[
+                [0.0, 0.0, 0.0],  # 0: core Pt
+                [2.7, 0.0, 0.0],  # 1: core Pt
+                [1.35, 2.34, 0.0],  # 2: core Pt
+                [1.35, 0.78, 2.2],  # 3: core Pt
+                [-2.7, 0.0, 0.0],  # 4: bridge Au (articulation point, far from COM)
+                [-5.4, 0.0, 0.0],  # 5: tip Pt (leaf)
+                [2.7, 2.34, 0.0],  # 6: safe Au bonded to atoms 1 & 2
+            ],
+        )
+        target = ["Pt"] * 5 + ["Au"]  # must remove 1 Au
+        result = remove_atoms_from_vertices(
+            base,
+            1,
+            target_composition=target,
+            connectivity_factor=CONNECTIVITY_FACTOR,
+            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
+            rng=rng,
+        )
+        assert result is not None
+        assert_cluster_valid(result, target)
 
 
 class TestGrowTemplateViaFacets:
@@ -155,8 +185,8 @@ class TestGrowTemplateViaFacets:
             min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
         )
-        if result is not None:
-            assert len(result) == 30
+        assert result is not None
+        assert_cluster_valid(result, comp)
 
     def test_grow_fallback_under_four_atoms(self, rng):
         """Seed with <4 atoms falls back to grow_from_seed."""
@@ -172,8 +202,8 @@ class TestGrowTemplateViaFacets:
             min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
             connectivity_factor=CONNECTIVITY_FACTOR,
         )
-        if result is not None:
-            assert len(result) == 6
+        assert result is not None
+        assert_cluster_valid(result, comp)
 
     def test_grow_nothing_to_add_returns_base(self, rng):
         """When target equals seed composition, return updated base."""

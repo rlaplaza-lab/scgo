@@ -32,7 +32,7 @@ class MockFailingOptimizer:
         raise RuntimeError("Mock optimizer failure")
 
 
-def test_single_atom_optimization(tmp_path):
+def test_single_atom_optimization():
     """Test optimization of single atom (should succeed trivially)."""
     atoms = Atoms("Pt", positions=[[0, 0, 0]])
     atoms.calc = EMT()
@@ -45,7 +45,7 @@ def test_single_atom_optimization(tmp_path):
     assert get_tag(atoms, "raw_score", default=None) is not None
 
 
-def test_linear_cluster_geometry(tmp_path):
+def test_linear_cluster_geometry():
     """Test optimization of linear cluster (degenerate geometry)."""
     # Create a linear Pt3 cluster
     atoms = Atoms("Pt3", positions=[[0, 0, 0], [0, 0, 2.5], [0, 0, 5.0]])
@@ -60,7 +60,7 @@ def test_linear_cluster_geometry(tmp_path):
     assert not np.allclose(final_positions, [[0, 0, 0], [0, 0, 2.5], [0, 0, 5.0]])
 
 
-def test_planar_cluster_geometry(tmp_path, pt3_atoms):
+def test_planar_cluster_geometry(pt3_atoms):
     """Test optimization of planar cluster (degenerate geometry)."""
     # Use fixture Pt3 cluster (already has correct positions)
     atoms = pt3_atoms.copy()
@@ -72,7 +72,7 @@ def test_planar_cluster_geometry(tmp_path, pt3_atoms):
     assert np.isfinite(energy)
 
 
-def test_convergence_failure_handling(tmp_path):
+def test_convergence_failure_handling():
     """Test handling of convergence failures in local relaxation."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 1.0]])
     atoms.calc = EMT()
@@ -236,7 +236,7 @@ def test_ga_minimum_population_size(tmp_path, rng):
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
 
 
-def test_very_close_atoms(tmp_path):
+def test_very_close_atoms():
     """Test optimization with atoms initially very close together."""
     # Create atoms that are too close (should cause high forces)
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 0.1]])  # Very close

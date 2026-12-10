@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 from ase import Atoms
-from ase.build import fcc111
 from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 from numpy.random import default_rng
 
@@ -12,16 +11,13 @@ from scgo.metadata.atoms import get_tag
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import create_deposited_cluster_batch
 from scgo.system_types import AdsorbateDefinition
+from tests.helpers import build_pt111_slab
 
 _SITE_COUNTER_KEYS = ("vertex", "edge", "facet", "directional_fallback")
 
 
 def _oh_template() -> Atoms:
     return Atoms(symbols=["O", "H"], positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]])
-
-
-def _pt111_slab() -> Atoms:
-    return fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
 
 
 def _blmin_for(slab: Atoms, composition: list[str]) -> dict:
@@ -40,12 +36,12 @@ def _blmin_for(slab: Atoms, composition: list[str]) -> dict:
 
 def _deposit_batch_with_counters(
     composition: list[str],
-    adsorbate_definition: dict,
+    adsorbate_definition: AdsorbateDefinition,
     *,
     n_structures: int,
     seed: int,
 ) -> tuple[list[Atoms], dict[str, int]]:
-    slab = _pt111_slab()
+    slab = build_pt111_slab()
     cfg = SurfaceSystemConfig(
         slab=slab,
         adsorption_height_min=1.0,

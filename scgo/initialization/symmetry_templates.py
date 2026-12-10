@@ -69,7 +69,6 @@ _LARGE_N_GROUPS: tuple[str, ...] = (
     "C6v",
     "C5v",
 )
-_CACHE_MISS = object()
 
 
 def symmetry_template_type(point_group: str) -> str:
@@ -136,50 +135,49 @@ def generate_symmetry_template_for_group(
         side,
         clash_scale,
     )
-    cached = get_global_cache().get(_CACHE_NS, key, _CACHE_MISS)
-    if cached is not _CACHE_MISS:
-        return None if cached is None else cached.copy()
 
-    atoms = build_wyckoff_cluster(
-        composition,
-        pg,
-        np.random.default_rng(_stable_rng_seed(pg, composition)),
-        cell_side=side,
-        max_attempts=_MAX_ATTEMPTS,
-        plan_budget_cap=_PLAN_BUDGET,
-        apply_tags=False,
-        enable_pack_search=len(set(composition)) > 1,
-    )
-    if atoms is None or len(atoms) != len(composition):
-        get_global_cache().set(_CACHE_NS, key, None)
-        return None
-
-    validated, is_valid, error_message = validate_cluster(
-        atoms,
-        composition=None,
-        min_distance_factor=min_distance_factor,
-        connectivity_factor=connectivity_factor,
-        check_clashes=True,
-        check_connectivity=None,
-        sort_atoms=False,
-        raise_on_failure=False,
-        source="",
-    )
-    if not is_valid:
-        logger.debug(
-            "Symmetry template validation failed for %s (n=%d): %s",
-            pg,
-            len(composition),
-            error_message or "unknown validation error",
+    def _validate_candidate(candidate: Atoms) -> bool:
+        _, is_valid, error_message = validate_cluster(
+            candidate,
+            composition=None,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
+            check_clashes=True,
+            check_connectivity=None,
+            sort_atoms=False,
+            raise_on_failure=False,
+            source="",
         )
-        get_global_cache().set(_CACHE_NS, key, None)
-        return None
+        if not is_valid:
+            logger.debug(
+                "Symmetry template validation failed for %s (n=%d): %s",
+                pg,
+                len(composition),
+                error_message or "unknown validation error",
+            )
+        return is_valid
 
-    validated = reorder_cluster_to_composition(validated, composition)
-    validated.info["template_type"] = symmetry_template_type(pg)
-    validated.info["scgo_validation_complete"] = True
-    get_global_cache().set(_CACHE_NS, key, validated.copy())
-    return validated
+    def _compute() -> Atoms | None:
+        atoms = build_wyckoff_cluster(
+            composition,
+            pg,
+            np.random.default_rng(_stable_rng_seed(pg, composition)),
+            cell_side=side,
+            max_attempts=_MAX_ATTEMPTS,
+            validate_fn=_validate_candidate,
+            plan_budget_cap=_PLAN_BUDGET,
+            apply_tags=False,
+            enable_pack_search=len(set(composition)) > 1,
+        )
+        if atoms is None or len(atoms) != len(composition):
+            return None
+        validated = reorder_cluster_to_composition(atoms, composition)
+        validated.info["template_type"] = symmetry_template_type(pg)
+        validated.info["scgo_validation_complete"] = True
+        return validated
+
+    cached: Atoms | None = get_global_cache().get_or_compute(_CACHE_NS, key, _compute)
+    return None if cached is None else cached.copy()
 
 
 def generate_symmetry_template_matches(

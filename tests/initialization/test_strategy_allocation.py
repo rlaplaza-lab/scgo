@@ -178,3 +178,64 @@ class TestAllocateInitializationStrategies:
         usage = Counter(idx for _, idx in template_allocations)
         assert set(usage) == set(range(n_templates))
         assert sum(1 for s, _ in allocations if s == "random_spherical") >= 1
+
+    def test_exact_slot_not_wiped_out_by_seed_combinations(self, rng):
+        """Exact slot stolen by _apply_guarantees survives _generate_allocations_list."""
+        allocations = _allocate_initialization_strategies(
+            n_structures=5,
+            templates=[],
+            n_seed_formulas=3,
+            n_seed_combinations=5,
+            rng=rng,
+            n_atoms=6,
+            n_exact=1,
+        )
+        counts = Counter(s for s, _ in allocations)
+        assert len(allocations) == 5
+        assert counts["exact"] >= 1
+        assert counts["seed+growth"] == 4
+
+    def test_single_structure_allocates_templates_and_scales_monotonically(self):
+        """n_structures == 1 samples templates when available and is monotonic in seeds."""
+        import numpy as np
+
+        templates = _make_templates(5)
+        n_trials = 400
+        rng_t = np.random.default_rng(123)
+        template_hits = sum(
+            1
+            for _ in range(n_trials)
+            if _allocate_initialization_strategies(
+                n_structures=1,
+                templates=templates,
+                n_seed_formulas=0,
+                n_seed_combinations=0,
+                rng=rng_t,
+                n_atoms=6,
+            )[0][0]
+            == "template"
+        )
+        assert template_hits > 0
+        assert template_hits < n_trials
+
+        # Monotonicity: more seed combinations must not drop seed selection to zero.
+        seed_rates = []
+        for n_combos in (1, 2, 10):
+            rng_s = np.random.default_rng(456)
+            hits = sum(
+                1
+                for _ in range(n_trials)
+                if _allocate_initialization_strategies(
+                    n_structures=1,
+                    templates=[],
+                    n_seed_formulas=2,
+                    n_seed_combinations=n_combos,
+                    rng=rng_s,
+                    n_atoms=6,
+                )[0][0]
+                == "seed+growth"
+            )
+            seed_rates.append(hits / n_trials)
+        assert seed_rates[0] > 0.0
+        assert seed_rates[1] > 0.0
+        assert seed_rates[2] >= seed_rates[0]

@@ -87,7 +87,9 @@ def test_copy_params_isolates_optimizer_slots() -> None:
 def test_as_int_seed_and_workflow_seed() -> None:
     assert _as_int_seed("seed", 7) == 7
     assert _as_int_seed("seed", "7") == 7
-    assert _as_int_seed("seed", 1.5) == 1
+    assert _as_int_seed("seed", 1.0) == 1
+    with pytest.raises(SCGOValidationError, match="must be int-like"):
+        _as_int_seed("seed", 1.5)
     with pytest.raises(SCGOValidationError, match="must be int-like"):
         _as_int_seed("seed", "not_a_seed")
     with pytest.raises(SCGOValidationError, match="must be int-like"):
@@ -268,3 +270,33 @@ def test_prepare_run_go_ts_and_ts_search_context(tmp_path: Path) -> None:
     assert ts.seed == 3
     assert ts.adsorbate_definition is None
     assert ts.output_dir == tmp_path.resolve()
+
+
+def test_composition_parsing_edge_cases() -> None:
+    """Reject comma-only/multi-zero strings; enforce allow_empty across types."""
+    from ase import Atoms
+
+    from scgo.runner_composition import _as_composition, parse_composition_arg
+
+    for bad in (",", " , , ", "Pt00Au", "Au00"):
+        with pytest.raises(SCGOValidationError):
+            parse_composition_arg(bad)
+
+    assert _as_composition("", allow_empty=True) == []
+    assert _as_composition("   ", allow_empty=True) == []
+    with pytest.raises(SCGOValidationError):
+        _as_composition("", allow_empty=False)
+
+    assert _as_composition(Atoms(), allow_empty=True) == []
+    with pytest.raises(SCGOValidationError):
+        _as_composition(Atoms(), allow_empty=False)
+
+
+def test_resolve_surface_config_rejects_invalid_type() -> None:
+    """Non-SurfaceSystemConfig params['surface_config'] must raise SCGOValidationError."""
+    from scgo.runner_params import _resolve_surface_config
+
+    with pytest.raises(SCGOValidationError, match="SurfaceSystemConfig"):
+        _resolve_surface_config(None, {"surface_config": "not_a_config"})
+    with pytest.raises(SCGOValidationError, match="SurfaceSystemConfig"):
+        _resolve_surface_config(_pt111(), {"surface_config": 123})

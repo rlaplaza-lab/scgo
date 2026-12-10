@@ -17,9 +17,6 @@ NO_OUTPUT_DIR_CAMPAIGN_ROOT = "No output_dir provided; using default campaign ro
 SKIPPING_DATABASE_NO_RUN_ID = (
     "Skipping database %s: could not resolve run_id from path layout"
 )
-COULD_NOT_RESOLVE_RUN_ID_UNSET = (
-    "Could not resolve run_id from path %s; leaving run_id unset"
-)
 COULD_NOT_RESOLVE_RUN_ID_FOR_DATABASE = (
     "Could not resolve run_id for database %s under %s"
 )

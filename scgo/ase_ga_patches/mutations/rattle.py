@@ -6,15 +6,16 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
+from scgo.ase_ga_patches.mutations import _common as _mutation_common
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _accept_connected_candidate,
     _accept_connected_kwargs,
     _disconnection_gap,
-    _filter_unique_tags,
-    _mobile_clashes,
-    _reanchor_mobile_to_slab,
+    _random_unit_vector,
+    _reanchor_positions_to_slab,
     _reconnect_mobile_components,
+    _select_target_group_tags,
     split_slab_and_mobile,
 )
 from scgo.system_types import SystemType
@@ -74,17 +75,22 @@ def _consider_local_candidate(operator, parent, candidate, slab, best):
     attempt loop, so a disconnected sample does not pay for a pull.
     """
     kwargs = _accept_connected_kwargs(operator, slab)
-    accepted = _accept_connected_candidate(parent, candidate, **kwargs)
-    if accepted is not None:
-        return accepted, best
-    if _mobile_clashes(
+    if _mutation_common._mobile_clashes(
         candidate,
         blmin=kwargs["blmin"],
         slab=slab,
         test_dist_to_slab=kwargs["test_dist_to_slab"],
         use_tags=kwargs["use_tags"],
+        system_type=kwargs["system_type"],
     ):
         return None, best
+    if _mutation_common._preserves_mobile_connectivity(
+        parent,
+        candidate,
+        use_mic=kwargs["use_mic"],
+        connectivity_factor=kwargs["connectivity_factor"],
+    ):
+        return candidate, best
     gap = _disconnection_gap(
         candidate,
         use_mic=kwargs["use_mic"],
@@ -99,10 +105,16 @@ def _repair_best(operator, parent, slab, best):
     if best is None:
         return None
     kwargs = _accept_connected_kwargs(operator, slab)
+    movable_mask = (
+        None
+        if operator.target_tags is None
+        else np.isin(best[1].get_tags(), list(operator.target_tags))
+    )
     repaired = _reconnect_mobile_components(
         best[1],
         use_mic=kwargs["use_mic"],
         connectivity_factor=kwargs["connectivity_factor"],
+        movable_mask=movable_mask,
     )
     return _accept_connected_candidate(parent, repaired, **kwargs)
 
@@ -196,19 +208,23 @@ class RattleMutation(MutationOperator):
 
         """
         slab, atoms, N = split_slab_and_mobile(atoms, self.n_top)
-        tags = atoms.get_tags() if self.use_tags else np.arange(N)
-        pos_ref = atoms.get_positions()
-        num = atoms.get_atomic_numbers()
-        cell = atoms.get_cell()
-        pbc = atoms.get_pbc()
-
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
+        orig_tags = atoms.get_tags()
+        group_tags, unique_tags = _select_target_group_tags(
+            orig_tags,
+            use_tags=self.use_tags,
+            target_tags=self.target_tags,
+        )
         if unique_tags is None:
             return None
         # Centering undoes the only move a one-atom gas cluster can make.
         if not self._policy.uses_surface and N < 2:
             self.last_attempt_count = 0
             return None
+
+        pos_ref = atoms.get_positions()
+        num = atoms.get_atomic_numbers()
+        cell = atoms.get_cell()
+        pbc = atoms.get_pbc()
 
         parent_mobile = atoms
         self.last_attempt_count = 0
@@ -231,17 +247,17 @@ class RattleMutation(MutationOperator):
                 _apply_group_step(
                     self.rng,
                     pos,
-                    np.flatnonzero(tags == tag),
+                    np.flatnonzero(group_tags == tag),
                     delta,
                     break_rigid=break_rigid,
                 )
 
             self.last_attempt_count += 1
-            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=tags)
             if self._policy.uses_surface:
-                top = _reanchor_mobile_to_slab(
-                    atoms, top, slab, self.surface_normal_axis
+                pos = _reanchor_positions_to_slab(
+                    pos_ref, pos, slab, self.surface_normal_axis
                 )
+            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
             accepted, best = _consider_local_candidate(
                 self, parent_mobile, top, slab, best
             )
@@ -264,8 +280,12 @@ class RattleMutation(MutationOperator):
     ):
         """Kick one to a few atoms or tag groups by a large Gaussian step."""
         slab, mobile, n_mobile = split_slab_and_mobile(atoms, self.n_top)
-        tags = mobile.get_tags() if self.use_tags else np.arange(n_mobile)
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
+        orig_tags = mobile.get_tags()
+        group_tags, unique_tags = _select_target_group_tags(
+            orig_tags,
+            use_tags=self.use_tags,
+            target_tags=self.target_tags,
+        )
         if unique_tags is None:
             return None
         if not self._policy.uses_surface and n_mobile < 2:
@@ -290,17 +310,17 @@ class RattleMutation(MutationOperator):
                 _apply_group_step(
                     self.rng,
                     pos,
-                    np.flatnonzero(tags == unique_tags[int(index)]),
+                    np.flatnonzero(group_tags == unique_tags[int(index)]),
                     step,
                     break_rigid=break_rigid,
                 )
             if not long_enough:
                 continue
-            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=tags)
             if self._policy.uses_surface:
-                top = _reanchor_mobile_to_slab(
-                    mobile, top, slab, self.surface_normal_axis
+                pos = _reanchor_positions_to_slab(
+                    pos_ref, pos, slab, self.surface_normal_axis
                 )
+            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
             accepted, best = _consider_local_candidate(self, mobile, top, slab, best)
             if accepted is not None:
                 return _as_offspring(self, slab, accepted)
@@ -352,18 +372,22 @@ class AnisotropicRattleMutation(MutationOperator):
 
     def mutate(self, atoms):
         slab, atoms, N = split_slab_and_mobile(atoms, self.n_top)
-        tags = atoms.get_tags() if self.use_tags else np.arange(N)
-        pos_ref = atoms.get_positions()
-        num = atoms.get_atomic_numbers()
-        cell = atoms.get_cell()
-        pbc = atoms.get_pbc()
-
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
+        orig_tags = atoms.get_tags()
+        group_tags, unique_tags = _select_target_group_tags(
+            orig_tags,
+            use_tags=self.use_tags,
+            target_tags=self.target_tags,
+        )
         if unique_tags is None:
             return None
         if not self._policy.uses_surface and N < 2:
             self.last_attempt_count = 0
             return None
+
+        pos_ref = atoms.get_positions()
+        num = atoms.get_atomic_numbers()
+        cell = atoms.get_cell()
+        pbc = atoms.get_pbc()
 
         parent_mobile = atoms
         self.last_attempt_count = 0
@@ -378,30 +402,16 @@ class AnisotropicRattleMutation(MutationOperator):
                 normal = np.zeros(3)
                 normal[int(self.surface_normal_axis)] = 1.0
             else:
-                normal = self.rng.normal(0.0, 1.0, 3)
-                normal_norm = np.linalg.norm(normal)
-                if normal_norm <= 1e-12:
-                    normal = np.array([0.0, 0.0, 1.0])
-                else:
-                    normal = normal / normal_norm
+                normal = _random_unit_vector(self.rng)
 
-            # Pick a helper vector not parallel to normal.
+            # Pick a helper vector not parallel to normal and build an
+            # orthonormal in-plane basis.
             helper = np.array([1.0, 0.0, 0.0])
-            if abs(np.dot(helper, normal)) > 0.9:
+            if abs(float(np.dot(helper, normal))) > 0.9:
                 helper = np.array([0.0, 1.0, 0.0])
-
-            # Build orthonormal in-plane basis. A degenerate sample falls back
-            # to a fixed axis instead of spinning the attempt loop.
             u = np.cross(normal, helper)
-            u_norm = np.linalg.norm(u)
-            if u_norm <= 1e-12:
-                helper = np.array([0.0, 0.0, 1.0])
-                u = np.cross(normal, helper)
-                u_norm = np.linalg.norm(u)
-            u = np.array([1.0, 0.0, 0.0]) if u_norm <= 1e-12 else u / u_norm
+            u = u / np.linalg.norm(u)
             v = np.cross(normal, u)
-            v_norm = np.linalg.norm(v)
-            v = np.array([0.0, 1.0, 0.0]) if v_norm <= 1e-12 else v / v_norm
 
             single_group = scale < 1.0
             for tag in _tags_to_move(
@@ -418,16 +428,16 @@ class AnisotropicRattleMutation(MutationOperator):
                 _apply_group_step(
                     self.rng,
                     pos,
-                    np.flatnonzero(tags == tag),
+                    np.flatnonzero(group_tags == tag),
                     delta,
                     break_rigid=break_rigid,
                 )
 
-            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=tags)
             if self._policy.uses_surface:
-                top = _reanchor_mobile_to_slab(
-                    atoms, top, slab, self.surface_normal_axis
+                pos = _reanchor_positions_to_slab(
+                    pos_ref, pos, slab, self.surface_normal_axis
                 )
+            top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
             self.last_attempt_count += 1
             accepted, best = _consider_local_candidate(
                 self, parent_mobile, top, slab, best

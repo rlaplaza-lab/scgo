@@ -18,11 +18,12 @@ from scgo.system_types import AdsorbateDefinition
 from scgo.ts_search import transition_state as ts_mod
 from scgo.ts_search.neb_surface import consistent_product_positions
 from scgo.ts_search.transition_state import (
-    _align_endpoints_blockwise,
     _align_product_for_neb,
     _align_product_kabsch_to_reactant,
     _align_product_surface_pbc,
     _lattice_translation_candidates,
+    _match_adsorbate_block,
+    _mobile_pair_distances,
     _requires_surface_pbc_alignment,
     _validate_lattice_compatible_rotation,
     idpp_band_optimization_priority,
@@ -640,8 +641,34 @@ def test_surface_alignment_split_periodic_images_multi_atom():
     aligned, _ = _align_product_surface_pbc(
         a, b.get_positions(), n_slab=n_slab, enable_lattice_rotation=False
     )
-    rms = float(np.sqrt(np.mean((aligned[n_slab:] - a.get_positions()[n_slab:]) ** 2)))
+    unwrapped = consistent_product_positions(a, aligned, n_slab=n_slab)
+    rms = float(
+        np.sqrt(np.mean((unwrapped[n_slab:] - a.get_positions()[n_slab:]) ** 2))
+    )
     assert rms < 0.2
+
+    images = interpolate_path(
+        a,
+        b,
+        n_images=2,
+        method="linear",
+        mic=True,
+        align_endpoints=True,
+        n_slab=n_slab,
+        neb_surface_lattice_rotation=False,
+    )
+    rms_interp = float(
+        np.sqrt(
+            np.mean(
+                (
+                    images[-1].get_positions()[n_slab:]
+                    - images[0].get_positions()[n_slab:]
+                )
+                ** 2
+            )
+        )
+    )
+    assert rms_interp < 0.2
 
 
 def test_surface_alignment_remap_only_shortens_x_wrap():
@@ -807,7 +834,7 @@ def test_blockwise_reorders_adsorbate_block_to_reactant() -> None:
         positions=np.vstack([pos[:2], pos[3:4], pos[2:3]]),
         pbc=False,
     )
-    _align_endpoints_blockwise(react, prod, n_slab=1, n_core=1, n_ads=2)
+    _match_adsorbate_block(react, prod, n_slab=1, n_core=1, n_ads=2)
     np.testing.assert_array_almost_equal(
         prod.get_positions()[2:4], react.get_positions()[2:4]
     )
@@ -890,17 +917,22 @@ def test_fragment_wise_matching_swaps_crossed_oh() -> None:
         positions=np.vstack([core, oh2[[1, 0]], oh1[[1, 0]]]),
         pbc=False,
     )
-    _align_endpoints_blockwise(
+    images = interpolate_path(
         react,
         prod,
+        n_images=1,
+        method="linear",
+        mic=False,
+        align_endpoints=True,
         n_slab=0,
-        n_core=3,
-        n_ads=4,
+        n_core_mobile=3,
+        n_adsorbate_mobile=4,
         adsorbate_fragment_lengths=[2, 2],
     )
-    np.testing.assert_allclose(prod.get_positions()[3:5], oh1, atol=1e-8)
-    np.testing.assert_allclose(prod.get_positions()[5:7], oh2, atol=1e-8)
-    assert list(prod.numbers[3:7]) == list(react.numbers[3:7])
+    aligned = images[-1]
+    np.testing.assert_allclose(aligned.get_positions()[3:5], oh1, atol=1e-8)
+    np.testing.assert_allclose(aligned.get_positions()[5:7], oh2, atol=1e-8)
+    assert list(aligned.numbers[3:7]) == list(react.numbers[3:7])
 
 
 def test_requires_surface_pbc_alignment_ignores_gas_vacuum_pbc() -> None:
@@ -1285,11 +1317,9 @@ def test_bare_slab_identical_minima_align_without_label_scramble() -> None:
     assert float(disp.max()) < 0.2
 
     # No interior image may contain atoms crossing through each other.
-    from scgo.ts_search.transition_state import _mobile_min_pairwise_distance
-
     for img in images[1:-1]:
-        min_d = _mobile_min_pairwise_distance(img, n_slab=n_slab, mic=True)
-        assert min_d > 1.5
+        dists, _ri, _rj = _mobile_pair_distances(img, n_slab=n_slab, mic=True)
+        assert float(np.min(dists)) > 1.5
 
 
 def test_bare_slab_shifted_product_recovers_lattice_frame() -> None:
@@ -1321,3 +1351,97 @@ def test_bare_slab_shifted_product_recovers_lattice_frame() -> None:
         axis=1,
     )
     assert float(disp.max()) < 0.25
+
+
+def test_surface_blockwise_zero_core_swapped_oh_alignment() -> None:
+    """When n_core_mobile == 0 on a slab, swapped OH fragments align before surface PBC."""
+    slab = fcc111("Pt", size=(3, 4, 1), vacuum=8.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.get_positions()[:, 2].max()) + 1.8
+
+    oh1 = np.array([[1.0, 1.0, z0], [1.0, 1.0, z0 + 0.98]])
+    oh2 = np.array([[4.0, 3.0, z0], [4.0, 3.0, z0 + 0.98]])
+    react = slab.copy() + Atoms("OHOH", positions=np.vstack([oh1, oh2]))
+    # Swap fragment order AND swap O/H inside each fragment, plus small hop on oh2.
+    oh2_hop = oh2 + np.array([0.3, 0.0, 0.0])
+    prod = slab.copy() + Atoms(
+        "HOHO",
+        positions=np.vstack([oh2_hop[[1, 0]], oh1[[1, 0]]]),
+    )
+
+    images = interpolate_path(
+        react,
+        prod,
+        n_images=3,
+        method="linear",
+        mic=True,
+        align_endpoints=True,
+        system_type="surface_adsorbate",
+        n_slab=n_slab,
+        n_core_mobile=0,
+        n_adsorbate_mobile=4,
+        adsorbate_fragment_lengths=[2, 2],
+        allow_symmetry_copies=False,
+        neb_surface_lattice_rotation=False,
+    )
+    assert list(images[-1].numbers) == list(images[0].numbers)
+    disp = np.linalg.norm(
+        images[-1].get_positions()[n_slab:] - images[0].get_positions()[n_slab:],
+        axis=1,
+    )
+    assert float(disp.max()) < 0.4
+
+
+def test_perturb_sigma_preserves_fixed_and_slab_atoms() -> None:
+    """perturb_sigma > 0 must never displace FixAtoms or slab prefix atoms."""
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.get_positions()[:, 2].max()) + 1.8
+    react = slab.copy() + Atoms("OH", positions=[[1.0, 1.0, z0], [1.0, 1.0, z0 + 0.98]])
+    prod = slab.copy() + Atoms("OH", positions=[[2.0, 1.0, z0], [2.0, 1.0, z0 + 0.98]])
+    react.set_constraint(FixAtoms(indices=list(range(n_slab))))
+    prod.set_constraint(FixAtoms(indices=list(range(n_slab))))
+
+    images = interpolate_path(
+        react,
+        prod,
+        n_images=3,
+        method="linear",
+        mic=True,
+        align_endpoints=True,
+        perturb_sigma=0.15,
+        rng=np.random.default_rng(42),
+        n_slab=n_slab,
+    )
+    slab_ref = react.get_positions()[:n_slab]
+    for img in images[1:-1]:
+        np.testing.assert_allclose(img.get_positions()[:n_slab], slab_ref, atol=1e-12)
+    # Mobile atoms should actually have been perturbed relative to linear midpoint.
+    linear_mid = 0.5 * (
+        images[0].get_positions()[n_slab:] + images[-1].get_positions()[n_slab:]
+    )
+    assert not np.allclose(images[2].get_positions()[n_slab:], linear_mid, atol=1e-4)
+
+
+def test_apply_endpoint_constraints_deepcopies_fixbondlengths() -> None:
+    """apply_endpoint_constraints_to_band must not share FixBondLengths across images."""
+    from ase.constraints import FixBondLengths
+
+    from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
+
+    a = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.98]])
+    b = Atoms("OH", positions=[[1.0, 0.0, 0.0], [1.0, 0.0, 0.98]])
+    a.set_constraint(FixBondLengths([(0, 1)]))
+    b.set_constraint(FixBondLengths([(0, 1)]))
+    images = [a.copy(), a.copy(), a.copy(), b.copy()]
+    for img in images:
+        img.set_constraint([])
+
+    apply_endpoint_constraints_to_band(images, a, b)
+    c0, c1, c2, c3 = (img.constraints[0] for img in images)
+    assert c0 is not c1
+    assert c1 is not c2
+    assert c0 is not a.constraints[0]
+    assert c3 is not b.constraints[0]

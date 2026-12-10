@@ -20,10 +20,7 @@ def test_message_constants() -> None:
         messages.SKIPPING_DATABASE_NO_RUN_ID
         == "Skipping database %s: could not resolve run_id from path layout"
     )
-    assert (
-        messages.COULD_NOT_RESOLVE_RUN_ID_UNSET
-        == "Could not resolve run_id from path %s; leaving run_id unset"
-    )
+    assert not hasattr(messages, "COULD_NOT_RESOLVE_RUN_ID_UNSET")
     assert (
         messages.COULD_NOT_RESOLVE_RUN_ID_FOR_DATABASE
         == "Could not resolve run_id for database %s under %s"

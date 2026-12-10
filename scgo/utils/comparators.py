@@ -56,6 +56,15 @@ def _validate_block_role(role: str) -> str:
     return role_s
 
 
+def _validate_non_negative_weight(name: str, weight: Any) -> float:
+    weight_f = float(weight)
+    if not np.isfinite(weight_f) or weight_f < 0.0:
+        raise SCGOValidationError(
+            f"{name} must be a non-negative finite float, got {weight!r}."
+        )
+    return weight_f
+
+
 @dataclass(frozen=True)
 class ComparatorBlock:
     """A named group of atom indices for block-aware comparison."""
@@ -669,18 +678,15 @@ class PureInteratomicDistanceComparator:
         self.index_start = index_start
         self.index_stop = index_stop
         self.blocks = blocks
-        self.cross_weight = float(cross_weight)
+        self.cross_weight = _validate_non_negative_weight("cross_weight", cross_weight)
         self.component_weights: dict[str, float] = {}
         if self.blocks is not None:
             present_roles = {block.role for block in self.blocks.blocks}
             for role, weight in (component_weights or {}).items():
                 _validate_block_role(role)
-                weight_f = float(weight)
-                if not np.isfinite(weight_f) or weight_f < 0.0:
-                    raise SCGOValidationError(
-                        f"Comparator weight for role {role!r} must be a "
-                        f"non-negative finite float, got {weight!r}."
-                    )
+                weight_f = _validate_non_negative_weight(
+                    f"Comparator weight for role {role!r}", weight
+                )
                 if role not in present_roles:
                     raise SCGOValidationError(
                         f"Comparator weight given for role {role!r} which is "
@@ -760,20 +766,25 @@ class PureInteratomicDistanceComparator:
         Structures whose per-block element counts differ are reported as a
         maximal non-match ``(inf, inf)``.
         """
+        blocks = self.blocks
+        if blocks is None:
+            raise SCGOValidationError(
+                "Block comparison requires comparator blocks to be configured."
+            )
         n = len(a1)
-        for block in self.blocks.blocks:
+        for block in blocks.blocks:
             if block.indices[-1] >= n:
                 raise SCGOValidationError(
                     f"ComparatorBlock {block.role!r} index {block.indices[-1]} "
                     f"out of range for structures of length {n}."
                 )
-        idx_arrays = [np.asarray(b.indices) for b in self.blocks.blocks]
+        idx_arrays = [np.asarray(b.indices) for b in blocks.blocks]
         for i_arr in idx_arrays:
             if Counter(a1.numbers[i_arr]) != Counter(a2.numbers[i_arr]):
                 return (float("inf"), float("inf"))
 
-        units1 = get_block_distance_units(a1, mic=self.mic, blocks=self.blocks)
-        units2 = get_block_distance_units(a2, mic=self.mic, blocks=self.blocks)
+        units1 = get_block_distance_units(a1, mic=self.mic, blocks=blocks)
+        units2 = get_block_distance_units(a2, mic=self.mic, blocks=blocks)
 
         total_cum_diff = 0.0
         max_diff = 0.0
@@ -785,7 +796,7 @@ class PureInteratomicDistanceComparator:
                 )
             weight = _block_unit_weight(
                 key,
-                self.blocks,
+                blocks,
                 role_weight=self._role_weight,
                 cross_weight=self.cross_weight,
             )
@@ -900,17 +911,18 @@ def uniqueness_settings_from_mapping(
     weights_raw = params.get("comparator_component_weights")
     weights: dict[str, float] | None = None
     if weights_raw is not None:
-        weights = {str(role): float(w) for role, w in dict(weights_raw).items()}
-        for role, weight in weights.items():
-            _validate_block_role(role)
-            weight_f = weights[role]
-            if not np.isfinite(weight_f) or weight_f < 0.0:
-                raise SCGOValidationError(
-                    f"comparator_component_weights[{role!r}] must be a "
-                    f"non-negative finite float, got {weight!r}."
-                )
+        weights = {}
+        for role_raw, weight in dict(weights_raw).items():
+            role = _validate_block_role(str(role_raw))
+            weights[role] = _validate_non_negative_weight(
+                f"comparator_component_weights[{role!r}]", weight
+            )
     cross_raw = params.get("comparator_cross_weight")
-    cross_weight = DEFAULT_CROSS_WEIGHT if cross_raw is None else float(cross_raw)
+    cross_weight = (
+        DEFAULT_CROSS_WEIGHT
+        if cross_raw is None
+        else _validate_non_negative_weight("comparator_cross_weight", cross_raw)
+    )
     return UniquenessSettings(
         comparator_tol=DEFAULT_COMPARATOR_TOL if tol is None else float(tol),
         comparator_pair_cor_max=DEFAULT_PAIR_COR_MAX

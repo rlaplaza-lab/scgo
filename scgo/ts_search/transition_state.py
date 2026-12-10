@@ -24,9 +24,6 @@ from ase.optimize.optimize import Optimizer
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.transform import Rotation, Slerp
 
-from scgo.ase_ga_patches._vector_utils import (
-    kabsch_rotation_in_plane as _kabsch_rotation_in_plane,
-)
 from scgo.calculators import torchsim_helpers as _tsh
 from scgo.calculators.inner_calculator import InnerDelegatingCalculator
 from scgo.constants import (
@@ -42,7 +39,12 @@ from scgo.initialization.geometry_helpers import union_find_components_from_edge
 from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.provenance import output_json_provenance
-from scgo.system_types import ConnectivityFactorInput, SystemType, get_system_policy
+from scgo.system_types import (
+    ConnectivityFactorInput,
+    NormalizedConnectivityFactor,
+    SystemType,
+    get_system_policy,
+)
 from scgo.ts_search.force_batch import forces_from_torchsim_batch
 from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
 from scgo.ts_search.neb_surface import (
@@ -72,7 +74,12 @@ from scgo.utils.comparators import (
     get_shared_mobile_atom_indices,
 )
 from scgo.utils.cuda import is_cuda_oom_error
-from scgo.utils.geometry_math import kabsch_rotation as _kabsch_rotation
+from scgo.utils.geometry_math import (
+    kabsch_rotation as _kabsch_rotation,
+)
+from scgo.utils.geometry_math import (
+    kabsch_rotation_in_plane as _kabsch_rotation_in_plane,
+)
 from scgo.utils.helpers import (
     copy_atoms,
     extract_energy_from_atoms,
@@ -83,6 +90,7 @@ from scgo.utils.logging import (
     log_debug_v,
     log_warning_v,
 )
+from scgo.utils.output_paths import _validate_path_segment
 from scgo.utils.phase_logging import format_count_of
 from scgo.utils.run_helpers import cleanup_torch_cuda
 from scgo.utils.timing_report import (
@@ -129,6 +137,25 @@ def _detach_calc(atoms: Atoms | None) -> None:
     """Remove calculator from structure when present."""
     if atoms is None:
         return
+    atoms.calc = None
+
+
+def _validate_safe_id(value: str, label: str) -> str:
+    """Require ``value`` to be a safe single path segment containing no ``..``."""
+    safe = _validate_path_segment(value, label)
+    if ".." in safe:
+        raise SCGOValidationError(f"{label} must not contain '..': {value!r}")
+    return safe
+
+
+def _clear_cached_energy_tags(atoms: Atoms) -> None:
+    """Clear stale energy metadata tags after transforming atomic coordinates."""
+    tags = atoms.info.get("key_value_pairs")
+    if isinstance(tags, dict):
+        tags.pop("raw_score", None)
+        tags.pop("potential_energy", None)
+    atoms.info.pop("raw_score", None)
+    atoms.info.pop("potential_energy", None)
     atoms.calc = None
 
 
@@ -241,12 +268,22 @@ def calculate_structure_similarity(
         cum_diff, max_diff = comp.get_differences(left, right)
         return cum_diff, max_diff, cum_diff < comp.tol and max_diff < comp.pair_cor_max
 
+    def _base_settings_match(comp: PureInteratomicDistanceComparator) -> bool:
+        return (
+            comp.tol == tolerance
+            and comp.pair_cor_max == pair_cor_max
+            and bool(comp.mic) == bool(use_mic)
+        )
+
     if blocks is not None:
         block_comparator = comparator
+        expected_weights = dict(component_weights or {})
         if (
             block_comparator is None
-            or block_comparator.blocks is None
+            or not _base_settings_match(block_comparator)
             or block_comparator.blocks != blocks
+            or block_comparator.component_weights != expected_weights
+            or block_comparator.cross_weight != cross_weight
         ):
             block_comparator = PureInteratomicDistanceComparator(
                 n_top=len(atoms1),
@@ -259,17 +296,39 @@ def calculate_structure_similarity(
             )
         return _scored(block_comparator, atoms1, atoms2)
 
+    def _window_comparator(
+        start: int, stop: int, n_total: int
+    ) -> PureInteratomicDistanceComparator:
+        if (
+            comparator is not None
+            and comparator.blocks is None
+            and _base_settings_match(comparator)
+        ):
+            if comparator.index_start == start and comparator.index_stop == stop:
+                return comparator
+            if (
+                comparator.index_start is None
+                and comparator.index_stop is None
+                and stop == n_total
+                and (
+                    comparator.n_top == stop - start
+                    or (start == 0 and comparator.n_top == 0)
+                )
+            ):
+                return comparator
+        return PureInteratomicDistanceComparator(
+            n_top=0,
+            tol=tolerance,
+            pair_cor_max=pair_cor_max,
+            mic=use_mic,
+            index_start=start,
+            index_stop=stop,
+        )
+
     if index_window is not None:
         start, stop = int(index_window[0]), int(index_window[1])
         return _scored(
-            PureInteratomicDistanceComparator(
-                n_top=0,
-                tol=tolerance,
-                pair_cor_max=pair_cor_max,
-                mic=use_mic,
-                index_start=start,
-                index_stop=stop,
-            ),
+            _window_comparator(start, stop, len(atoms1)),
             atoms1,
             atoms2,
         )
@@ -282,18 +341,33 @@ def calculate_structure_similarity(
         )
     else:
         comparison_indices = np.arange(len(atoms1), dtype=int)
+
+    is_contiguous = (
+        comparison_indices.size > 0
+        and int(comparison_indices[-1]) - int(comparison_indices[0]) + 1
+        == int(comparison_indices.size)
+        and bool(np.all(np.diff(comparison_indices) == 1))
+    )
+    if is_contiguous:
+        start = int(comparison_indices[0])
+        stop = int(comparison_indices[-1]) + 1
+        return _scored(
+            _window_comparator(start, stop, len(atoms1)),
+            atoms1,
+            atoms2,
+        )
+
     atoms1_cmp = atoms1[comparison_indices]
     atoms2_cmp = atoms2[comparison_indices]
 
-    if comparator is None:
-        comparator = PureInteratomicDistanceComparator(
-            n_top=len(atoms1_cmp),
-            tol=tolerance,
-            pair_cor_max=pair_cor_max,
-            mic=use_mic,
-        )
-    elif comparator.n_top != len(atoms1_cmp):
-        # Mobile count changed; fall back to a matching comparator.
+    if (
+        comparator is None
+        or comparator.blocks is not None
+        or comparator.index_start is not None
+        or comparator.index_stop is not None
+        or not _base_settings_match(comparator)
+        or comparator.n_top != len(atoms1_cmp)
+    ):
         comparator = PureInteratomicDistanceComparator(
             n_top=len(atoms1_cmp),
             tol=tolerance,
@@ -450,11 +524,6 @@ def _match_atoms_by_fingerprint(
             mapping[idx1[ri]] = idx2[ci]
 
     return mapping
-
-
-def _core_block_match_method(n_slab: int) -> str:
-    """Fingerprint gas cores (rotation-robust); spatial match slab cores (lab frame)."""
-    return "spatial" if int(n_slab) > 0 else "fingerprint"
 
 
 def _hungarian_species_order(
@@ -615,8 +684,8 @@ def _match_adsorbate_fragments_by_com(
             a1_ads, a2_ads, mic_cell=mic_cell, mic_pbc=mic_pbc
         )
 
-    # Build equal-length fragment groups only when all fragments share a length
-    # (e.g. 2×OH). Mixed lengths are matched greedily by composition.
+    # Match fragments globally via Hungarian assignment over COM distances,
+    # allowing assignments only between fragments with identical length and composition.
     r_pos = a1_ads.get_positions()
     p_pos = a2_ads.get_positions()
     r_num = a1_ads.numbers
@@ -685,31 +754,6 @@ def _assign_atom_block(
     atoms.numbers = nums
 
 
-def _match_core_block(
-    a1: Atoms,
-    a2: Atoms,
-    n_slab: int,
-    n_core: int,
-    *,
-    mic_cell: np.ndarray | None = None,
-    mic_pbc: np.ndarray | list[bool] | None = None,
-    max_lattice_shift: int = 1,
-) -> None:
-    """Permute product core atoms onto the reactant core (in-place)."""
-    if n_core <= 0:
-        return
-    s1, s2 = int(n_slab), int(n_slab) + int(n_core)
-    p_blk, n_blk = _permute_atoms_block_to_match(
-        a1[s1:s2],
-        a2[s1:s2],
-        mic_cell=mic_cell,
-        mic_pbc=mic_pbc,
-        method=_core_block_match_method(n_slab),
-        max_lattice_shift=max_lattice_shift,
-    )
-    _assign_atom_block(a2, s1, s2, p_blk, n_blk)
-
-
 def _match_adsorbate_block(
     a1: Atoms,
     a2: Atoms,
@@ -739,54 +783,6 @@ def _match_adsorbate_block(
             a1[t1:t2], a2[t1:t2], mic_cell=mic_cell, mic_pbc=mic_pbc
         )
     _assign_atom_block(a2, t1, t2, p_blk, n_blk)
-
-
-def _align_endpoints_blockwise(
-    a1: Atoms,
-    a2: Atoms,
-    n_slab: int,
-    n_core: int,
-    n_ads: int,
-    *,
-    mic_cell: np.ndarray | None = None,
-    mic_pbc: np.ndarray | list[bool] | None = None,
-    adsorbate_fragment_lengths: list[int] | None = None,
-    match_adsorbate: bool = True,
-    max_lattice_shift: int = 1,
-) -> None:
-    """Match product to reactant per block (slab indices unchanged).
-
-    Gas cores use fingerprints; slab cores use spatial matching. Adsorbate
-    matching can be deferred (``match_adsorbate=False``) until after rigid
-    overlay so fragment COMs are assigned in the aligned frame.
-    """
-    n = len(a1)
-    if len(a2) != n:
-        raise SCGOValidationError("align blockwise: endpoint length mismatch")
-    if n_slab + n_core + n_ads != n:
-        raise SCGOValidationError(
-            f"align blockwise: n_slab+n_core+n_ads={n_slab + n_core + n_ads} != len={n}"
-        )
-    _match_core_block(
-        a1,
-        a2,
-        n_slab,
-        n_core,
-        mic_cell=mic_cell,
-        mic_pbc=mic_pbc,
-        max_lattice_shift=max_lattice_shift,
-    )
-    if match_adsorbate:
-        _match_adsorbate_block(
-            a1,
-            a2,
-            n_slab,
-            n_core,
-            n_ads,
-            mic_cell=mic_cell,
-            mic_pbc=mic_pbc,
-            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-        )
 
 
 def _fixed_atom_mask(atoms: Atoms) -> np.ndarray:
@@ -1095,9 +1091,12 @@ def _align_product_surface_pbc(
     max_lattice_shift: int = 1,
     n_core_mobile: int | None = None,
     allow_symmetry_copies: bool = True,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     react_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     prod_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
+    core_only_components: bool = False,
 ) -> tuple[np.ndarray, bool]:
     """Align product to reactant using lattice images and in-plane transforms.
 
@@ -1114,7 +1113,10 @@ def _align_product_surface_pbc(
       (scored alongside discrete ops).
 
     When ``n_core_mobile`` is set, lattice-image / rotation scoring uses the core
-    block while transforms still apply to all mobile atoms.
+    block while transforms still apply to all mobile atoms. When
+    ``core_only_components`` is True (deferred adsorbate matching), intact
+    components are computed only over the matched core atoms and unmatched
+    adsorbate atoms ride along with the core's net lattice shift.
     Optional ``react_edges`` / ``prod_edges`` are precomputed MIC bonds (computed
     when ``None``); pass ``prod_edges`` only if the product bond set is unchanged.
 
@@ -1139,20 +1141,28 @@ def _align_product_surface_pbc(
         n_atoms=len(reactant),
         mobile_mask=mobile_mask,
     )
+    defer_adsorbate = (
+        bool(core_only_components)
+        and n_core_mobile is not None
+        and int(n_core_mobile) > 0
+        and np.any(mobile_mask & ~score_mask)
+    )
+    comp_mask = score_mask if defer_adsorbate else mobile_mask
+    ads_rider_mask = (mobile_mask & ~score_mask) if defer_adsorbate else None
 
     prod = np.asarray(product_positions, dtype=float).copy()
     prod = _remove_anchor_origin_shift(ref_pos, prod, cell, pbc_mic, anchor_mask)
     components = _mobile_intact_components(
         reactant,
         prod,
-        mobile_mask=mobile_mask,
+        mobile_mask=comp_mask,
         connectivity_factor=connectivity_factor,
         react_edges=react_edges,
         prod_edges=prod_edges,
     )
 
     def _place(pos: np.ndarray) -> np.ndarray:
-        return _collective_mobile_lattice_snap(
+        out = _collective_mobile_lattice_snap(
             ref_pos,
             pos,
             cell,
@@ -1165,6 +1175,10 @@ def _align_product_surface_pbc(
             score_mask=score_mask,
             anchor_mask=anchor_mask,
         )
+        if ads_rider_mask is not None and np.any(score_mask):
+            core_shift = out[score_mask].mean(axis=0) - pos[score_mask].mean(axis=0)
+            out[ads_rider_mask] = pos[ads_rider_mask] + core_shift
+        return out
 
     prod = _place(prod)
     best_pos = prod.copy()
@@ -1214,15 +1228,6 @@ def _align_product_surface_pbc(
             best_pos = prod_rot
             best_used_symmetry = False
 
-    if enable_cell_remap:
-        best_pos = consistent_product_positions(
-            reactant,
-            best_pos,
-            n_slab=n_slab,
-            connectivity_factor=connectivity_factor,
-            max_lattice_shift=max_lattice_shift,
-            react_edges=react_edges,
-        )
     return best_pos, best_used_symmetry
 
 
@@ -1236,9 +1241,12 @@ def _align_product_for_neb(
     surface_max_lattice_shift: int = 1,
     n_core_mobile: int | None = None,
     allow_symmetry_copies: bool = True,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     react_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
     prod_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
+    core_only_components: bool = False,
 ) -> tuple[np.ndarray, bool]:
     """Single NEB endpoint rigid-alignment entry point (gas Kabsch or surface PBC).
 
@@ -1258,13 +1266,13 @@ def _align_product_for_neb(
             connectivity_factor=connectivity_factor,
             react_edges=react_edges,
             prod_edges=prod_edges,
+            core_only_components=core_only_components,
         )
     return (
         _align_product_kabsch_to_reactant(
             reactant,
             product_positions,
             n_slab=n_slab,
-            in_plane_only=False,
             n_core_mobile=n_core_mobile,
         ),
         False,
@@ -1276,7 +1284,6 @@ def _align_product_kabsch_to_reactant(
     product_positions: np.ndarray,
     *,
     n_slab: int = 0,
-    in_plane_only: bool = False,
     n_core_mobile: int | None = None,
 ) -> np.ndarray:
     """Rigidly align product to reactant (gas-phase clusters without periodic endpoints).
@@ -1310,16 +1317,7 @@ def _align_product_kabsch_to_reactant(
         center_prod = product_positions[fit_mask].mean(axis=0)
         p_ref_c = p_ref - center_ref
         p_prod_c = product_positions[fit_mask] - center_prod
-        if in_plane_only:
-            rot = _kabsch_rotation_in_plane(
-                p_ref_c,
-                p_prod_c,
-                surface_normal_axis=_infer_surface_normal_axis(reactant.pbc),
-            )
-        elif p_ref.shape[0] >= 2:
-            rot = _kabsch_rotation(p_ref_c, p_prod_c)
-        else:
-            rot = np.eye(3)
+        rot = _kabsch_rotation(p_ref_c, p_prod_c) if p_ref.shape[0] >= 2 else np.eye(3)
         # Apply the core-derived transform to all mobile atoms.
         out[mobile_mask] = (
             product_positions[mobile_mask] - center_prod
@@ -1334,14 +1332,7 @@ def _align_product_kabsch_to_reactant(
     center_prod = p_prod.mean(axis=0)
     p_ref_c = p_ref - center_ref
     p_prod_c = p_prod - center_prod
-    if in_plane_only:
-        rot = _kabsch_rotation_in_plane(
-            p_ref_c,
-            p_prod_c,
-            surface_normal_axis=_infer_surface_normal_axis(reactant.pbc),
-        )
-    else:
-        rot = _kabsch_rotation(p_ref_c, p_prod_c)
+    rot = _kabsch_rotation(p_ref_c, p_prod_c)
     return (p_prod_c @ rot.T) + center_ref
 
 
@@ -1460,43 +1451,15 @@ def _reorder_product_to_match_reactant(
     product: Atoms,
     *,
     n_slab: int,
-    n_core_mobile: int | None,
-    n_adsorbate_mobile: int | None,
-    adsorbate_fragment_lengths: list[int] | None = None,
-    match_adsorbate: bool = True,
     max_lattice_shift: int = 1,
 ) -> np.ndarray:
-    """Reorder product atoms (positions and species) to match reactant ordering.
-
-    When block dimensions are provided, the core is matched first. Adsorbate
-    matching is skipped when ``match_adsorbate`` is False so callers can
-    rigid-align on the core and then match adsorbate in the overlaid frame.
-    """
+    """Reorder non-blockwise product atoms (positions and species) to match reactant."""
     n_atom = len(reactant)
     mic_cell, mic_pbc = _mic_matching_context(reactant, n_slab=n_slab)
-    use_blocks = (
-        n_core_mobile is not None
-        and n_adsorbate_mobile is not None
-        and n_slab + int(n_core_mobile) + int(n_adsorbate_mobile) == n_atom
-    )
-    if use_blocks:
-        _align_endpoints_blockwise(
-            reactant,
-            product,
-            n_slab,
-            int(n_core_mobile),
-            int(n_adsorbate_mobile),
-            mic_cell=mic_cell,
-            mic_pbc=mic_pbc,
-            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-            match_adsorbate=match_adsorbate,
-            max_lattice_shift=max_lattice_shift,
-        )
-        return product.get_positions()
     if 0 < n_slab < n_atom:
-        # Lab-frame spatial matching (same rule as _core_block_match_method):
-        # rotation-invariant fingerprints scramble atom identities across
-        # equivalent slab sites and rigid/PBC alignment cannot undo it.
+        # Lab-frame spatial matching: rotation-invariant fingerprints scramble
+        # atom identities across equivalent slab sites and rigid/PBC alignment
+        # cannot undo it.
         p_m, n_m = _permute_atoms_block_to_match(
             reactant[n_slab:],
             product[n_slab:],
@@ -1965,7 +1928,9 @@ def interpolate_path(
     neb_surface_lattice_rotation: bool = True,
     neb_surface_max_lattice_shift: int = 1,
     neb_interpolation_bond_tolerance_a: float | None = None,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     allow_symmetry_copies: bool = True,
     verbosity: int = 1,
 ) -> list[Atoms]:
@@ -2011,6 +1976,9 @@ def interpolate_path(
 
     a1_copy = copy_atoms(atoms1)
     a2_copy = copy_atoms(atoms2)
+    orig_a2_pos = a2_copy.get_positions().copy()
+    orig_a2_nums = a2_copy.numbers.copy()
+    orig_a2_cell = _cell_array(a2_copy.cell).copy()
 
     surface_cell_remap = neb_surface_cell_remap
     surface_lattice_rotation = neb_surface_lattice_rotation
@@ -2035,49 +2003,104 @@ def interpolate_path(
         surface_pbc = _requires_surface_pbc_alignment(a1_copy, n_slab=n_slab_i)
         mic_cell, mic_pbc = _mic_matching_context(a1_copy, n_slab=n_slab_i)
         if use_blocks:
-            pos_j, nums_j = _overlay_product_core(
-                a1_copy,
-                a2_copy.get_positions(),
-                np.asarray(a2_copy.numbers, dtype=int),
-                n_slab=n_slab_i,
-                n_core=int(n_core_mobile),
-                mic_cell=mic_cell,
-                mic_pbc=mic_pbc,
-                max_lattice_shift=neb_surface_max_lattice_shift,
-            )
-            if surface_pbc:
-                pos_j, used_symmetry_copy = _align_product_for_neb(
+            assert n_core_mobile is not None and n_adsorbate_mobile is not None
+            n_core_b = int(n_core_mobile)
+            n_ads_b = int(n_adsorbate_mobile)
+            if n_core_b == 0:
+                _match_adsorbate_block(
                     a1_copy,
-                    pos_j,
-                    n_slab=n_slab_i,
-                    surface_cell_remap=surface_cell_remap,
-                    surface_lattice_rotation=surface_lattice_rotation,
-                    surface_max_lattice_shift=neb_surface_max_lattice_shift,
-                    n_core_mobile=n_core_mobile,
-                    allow_symmetry_copies=allow_symmetry_copies,
-                    connectivity_factor=connectivity_factor,
+                    a2_copy,
+                    n_slab_i,
+                    0,
+                    n_ads_b,
+                    mic_cell=mic_cell,
+                    mic_pbc=mic_pbc,
+                    adsorbate_fragment_lengths=adsorbate_fragment_lengths,
                 )
-            a2_copy.set_positions(pos_j, apply_constraint=False)
-            a2_copy.numbers = nums_j
-            _match_adsorbate_block(
-                a1_copy,
-                a2_copy,
-                n_slab_i,
-                int(n_core_mobile),
-                int(n_adsorbate_mobile),
-                mic_cell=mic_cell,
-                mic_pbc=mic_pbc,
-                adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-            )
+                if surface_pbc:
+                    pos_j, used_symmetry_copy = _align_product_for_neb(
+                        a1_copy,
+                        a2_copy.get_positions(),
+                        n_slab=n_slab_i,
+                        surface_cell_remap=surface_cell_remap,
+                        surface_lattice_rotation=surface_lattice_rotation,
+                        surface_max_lattice_shift=neb_surface_max_lattice_shift,
+                        n_core_mobile=0,
+                        allow_symmetry_copies=allow_symmetry_copies,
+                        connectivity_factor=connectivity_factor,
+                    )
+                    a2_copy.set_positions(pos_j, apply_constraint=False)
+            else:
+                pos_j, nums_j = _overlay_product_core(
+                    a1_copy,
+                    a2_copy.get_positions(),
+                    np.asarray(a2_copy.numbers, dtype=int),
+                    n_slab=n_slab_i,
+                    n_core=n_core_b,
+                    mic_cell=mic_cell,
+                    mic_pbc=mic_pbc,
+                    max_lattice_shift=neb_surface_max_lattice_shift,
+                )
+                if surface_pbc:
+                    pos_j, used_symmetry_copy = _align_product_for_neb(
+                        a1_copy,
+                        pos_j,
+                        n_slab=n_slab_i,
+                        surface_cell_remap=surface_cell_remap,
+                        surface_lattice_rotation=surface_lattice_rotation,
+                        surface_max_lattice_shift=neb_surface_max_lattice_shift,
+                        n_core_mobile=n_core_b,
+                        allow_symmetry_copies=allow_symmetry_copies,
+                        connectivity_factor=connectivity_factor,
+                        core_only_components=True,
+                    )
+                a2_copy.set_positions(pos_j, apply_constraint=False)
+                a2_copy.numbers = nums_j
+                _match_adsorbate_block(
+                    a1_copy,
+                    a2_copy,
+                    n_slab_i,
+                    n_core_b,
+                    n_ads_b,
+                    mic_cell=mic_cell,
+                    mic_pbc=mic_pbc,
+                    adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+                )
+                if surface_pbc and n_ads_b > 0:
+                    ads_mask = np.zeros(n_atom, dtype=bool)
+                    ads_mask[n_slab_i + n_core_b : n_slab_i + n_core_b + n_ads_b] = True
+                    anchor_mask = _anchor_mask(
+                        a1_copy,
+                        n_slab=n_slab_i,
+                        fixed_mask=_fixed_atom_mask(a1_copy),
+                    )
+                    pbc_mic_arr = _pbc_for_mic_alignment(a1_copy.pbc)
+                    axis_a, axis_b = _inplane_periodic_axes(pbc_mic_arr)
+                    ads_components = _mobile_intact_components(
+                        a1_copy,
+                        a2_copy.get_positions(),
+                        mobile_mask=ads_mask,
+                        connectivity_factor=connectivity_factor,
+                    )
+                    snapped_pos = _collective_mobile_lattice_snap(
+                        a1_copy.get_positions(),
+                        a2_copy.get_positions(),
+                        _cell_array(a1_copy.cell),
+                        pbc_mic_arr,
+                        ads_components,
+                        axis_a=axis_a,
+                        axis_b=axis_b,
+                        max_shift=neb_surface_max_lattice_shift,
+                        enable_cell_remap=surface_cell_remap,
+                        score_mask=ads_mask,
+                        anchor_mask=anchor_mask,
+                    )
+                    a2_copy.set_positions(snapped_pos, apply_constraint=False)
         else:
             pos_j = _reorder_product_to_match_reactant(
                 a1_copy,
                 a2_copy,
                 n_slab=n_slab_i,
-                n_core_mobile=n_core_mobile,
-                n_adsorbate_mobile=n_adsorbate_mobile,
-                adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-                match_adsorbate=True,
                 max_lattice_shift=neb_surface_max_lattice_shift,
             )
             pos_j, used_symmetry_copy = _align_product_for_neb(
@@ -2105,8 +2128,12 @@ def interpolate_path(
                 )
                 a2_copy.numbers = nums_j
             a2_copy.set_positions(pos_j, apply_constraint=False)
-        # Keep species order consistent with reactant for downstream NEB.
-        a2_copy.numbers = a1_copy.numbers.copy()
+        # Validate species ordering matches reactant for downstream NEB.
+        if not np.array_equal(a2_copy.numbers, a1_copy.numbers):
+            raise SCGOValidationError(
+                "Aligned product species do not match reactant species: "
+                f"{a2_copy.get_chemical_symbols()} vs {a1_copy.get_chemical_symbols()}"
+            )
         if surface_pbc:
             a2_copy.set_cell(a1_copy.cell)
             a2_copy.pbc = a1_copy.pbc
@@ -2138,6 +2165,16 @@ def interpolate_path(
                 a2_copy.info["scgo_moiety_breaks_mic"] = True
         if used_symmetry_copy:
             a2_copy.info["scgo_symmetry_copy"] = True
+
+        a2_transformed = (
+            used_symmetry_copy
+            or moiety_unwrapped
+            or not np.array_equal(a2_copy.numbers, orig_a2_nums)
+            or not np.allclose(a2_copy.get_positions(), orig_a2_pos, atol=1e-12)
+            or not np.allclose(_cell_array(a2_copy.cell), orig_a2_cell, atol=1e-12)
+        )
+        if a2_transformed:
+            _clear_cached_energy_tags(a2_copy)
     else:
         moiety_unwrapped = False
         moiety_breaks_mic = False
@@ -2156,7 +2193,8 @@ def interpolate_path(
     n_ads_i = int(n_adsorbate_mobile) if n_adsorbate_mobile is not None else 0
     use_rigid_pose = (
         neb_interpolation_bond_tolerance_a is not None
-        and adsorbate_fragment_lengths
+        and adsorbate_fragment_lengths is not None
+        and len(adsorbate_fragment_lengths) > 0
         and n_core_mobile is not None
         and n_adsorbate_mobile is not None
         and n_slab_i + n_core_i + n_ads_i == len(a1_copy)
@@ -2165,6 +2203,7 @@ def interpolate_path(
     )
     posed_atoms: set[int] = set()
     if use_rigid_pose:
+        assert adsorbate_fragment_lengths is not None
         posed_atoms = _apply_rigid_adsorbate_pose_interpolation(
             images,
             method=method,
@@ -2212,6 +2251,11 @@ def interpolate_path(
             disp = rng.normal(
                 scale=float(perturb_sigma), size=img.get_positions().shape
             )
+            fixed_mask = _fixed_atom_mask(img)
+            if n_slab_i > 0:
+                fixed_mask[: min(n_slab_i, len(img))] = True
+            if np.any(fixed_mask):
+                disp[fixed_mask] = 0.0
             img.set_positions(img.get_positions() + disp, apply_constraint=False)
 
     return images
@@ -2242,19 +2286,6 @@ def _mobile_pair_distances(
     else:
         dists = np.linalg.norm(pos[j_idx] - pos[i_idx], axis=1)
     return dists, radii[i_idx], radii[j_idx]
-
-
-def _mobile_min_pairwise_distance(
-    atoms: Atoms,
-    *,
-    n_slab: int = 0,
-    mic: bool = False,
-) -> float:
-    """Minimum pairwise distance among mobile atoms (slab prefix excluded)."""
-    dists, _ri, _rj = _mobile_pair_distances(atoms, n_slab=n_slab, mic=mic)
-    if dists.size == 0:
-        return float("inf")
-    return float(np.min(dists))
 
 
 def _endpoint_mobile_max_displacement(
@@ -2624,15 +2655,17 @@ def _finalize_neb_result(
     logger: Any | None = None,
     max_spurious_barrier: float = MAX_SPURIOUS_NEB_BARRIER_EV,
     n_slab: int = 0,
-    connectivity_factor: ConnectivityFactorInput | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None = None,
 ) -> None:
     """Populate ``result`` with TS / endpoint geometry, energies, and barriers.
 
-    Mutates ``result`` in place. Assumes ``reactant_energy`` and
-    ``product_energy`` are already set. Bands whose highest-energy image is an
-    endpoint, and barriers above :data:`MAX_SPURIOUS_NEB_BARRIER_EV`, are marked
-    failed.
+    Mutates ``result`` in place. Computes barriers consistently from the band
+    endpoint energies ``band_energies[0]`` and ``band_energies[-1]`` when finite.
+    Bands with non-finite energies, endpoint maxima, or barriers above
+    :data:`MAX_SPURIOUS_NEB_BARRIER_EV` are marked failed.
 
     Always writes ``fidelity_single_step`` and ``fidelity_energy_at_bond_change``
     (diagnostic; never used for ``status``). Optionally writes
@@ -2652,30 +2685,54 @@ def _finalize_neb_result(
     result["reactant_structure"] = react
     result["product_structure"] = prod
 
-    max_energy_idx = 0
-    max_energy = -np.inf
-    ts_atoms: Atoms | None = None
-    band_energies: list[float] = []
-    for idx, atoms in enumerate(images):
-        energy = _image_potential_energy(atoms)
-        band_energies.append(float(energy))
-        if energy > max_energy:
-            max_energy = energy
-            max_energy_idx = idx
-            ts_atoms = atoms
+    band_energies: list[float] = [
+        float(_image_potential_energy(atoms)) for atoms in images
+    ]
+    if not band_energies:
+        raise SCGORuntimeError(f"No TS energy found after NEB for pair {pair_id}")
+
+    if not all(np.isfinite(band_energies)):
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        result["error"] = (
+            f"Non-finite band energy encountered after NEB for pair {pair_id}"
+        )
+        result["fidelity_single_step"] = None
+        result["fidelity_energy_at_bond_change"] = None
+        result["n_imaginary_modes"] = None
+        return
 
     if result.get("reactant_energy") is None or result.get("product_energy") is None:
         raise SCGORuntimeError(
             f"Missing endpoint energies after NEB for pair {pair_id}: "
             f"reactant={result.get('reactant_energy')}, product={result.get('product_energy')}"
         )
-    if ts_atoms is None:
-        raise SCGORuntimeError(f"No TS energy found after NEB for pair {pair_id}")
 
-    reactant_energy = float(result["reactant_energy"])
-    product_energy = float(result["product_energy"])
-    ts_energy = float(max_energy)
+    # Use band endpoint energies consistently so TS and endpoint energies come
+    # from the same calculator/precision (avoiding float64-GO vs float32-NEB drift).
+    reactant_energy = float(band_energies[0])
+    product_energy = float(band_energies[-1])
+    result["reactant_energy"] = reactant_energy
+    result["product_energy"] = product_energy
+
+    max_energy_idx = int(np.argmax(band_energies))
+    ts_energy = float(band_energies[max_energy_idx])
+    ts_atoms = images[max_energy_idx]
     barrier_height = ts_energy - min(reactant_energy, product_energy)
+
+    if (
+        not np.isfinite(reactant_energy)
+        or not np.isfinite(product_energy)
+        or not np.isfinite(ts_energy)
+        or not np.isfinite(barrier_height)
+    ):
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        result["error"] = f"Non-finite barrier encountered after NEB for pair {pair_id}"
+        result["fidelity_single_step"] = None
+        result["fidelity_energy_at_bond_change"] = None
+        result["n_imaginary_modes"] = None
+        return
 
     ts_copy = deepcopy(ts_atoms)
     _detach_calc(ts_copy)
@@ -2744,6 +2801,8 @@ def _finalize_neb_result(
                 n_slab=n_slab,
             )
         except Exception as exc:  # noqa: BLE001 — optional Hessian; debug-only
+            if is_cuda_oom_error(exc):
+                cleanup_torch_cuda(logger=logger)
             if logger is not None:
                 logger.debug(
                     "Imaginary-mode count failed for pair %s: %s",
@@ -2763,7 +2822,7 @@ def find_transition_state(
     spring_constant: float = 0.1,
     optimizer: type[Optimizer] = FIRE,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    neb_steps: int = 500,
+    neb_steps: int | str = 500,
     trajectory: str | None = None,
     verbosity: int = 1,
     use_torchsim: bool = False,
@@ -2851,6 +2910,7 @@ def find_transition_state(
     else:
         connectivity_factor = None
 
+    pair_id = _validate_safe_id(pair_id, "pair_id")
     validate_atoms(atoms1)
     validate_atoms(atoms2)
 
@@ -2977,39 +3037,53 @@ def find_transition_state(
             clash_distance=neb_prescreen_clash_distance,
         )
 
-        if np.allclose(
-            images[0].get_positions(), images[-1].get_positions(), atol=1e-8
-        ):
-            raise SCGOValidationError(
-                f"Endpoints are identical for pair {pair_id}; no interior TS"
-            )
-
         neb: NEB
         if use_torchsim:
             ts_relaxer = relaxer
             if ts_relaxer is None:
                 ts_relaxer = _tsh.TorchSimBatchRelaxer(**(torchsim_params or {}))
 
+            used_sym_copy = bool(images[-1].info.get("scgo_symmetry_copy"))
             react_e = extract_energy_from_atoms(images[0])
             prod_e = extract_energy_from_atoms(images[-1])
-            if react_e is not None and prod_e is not None:
+            need_react = react_e is None or not _image_has_cached_forces(images[0])
+            need_prod = (
+                used_sym_copy
+                or prod_e is None
+                or not _image_has_cached_forces(images[-1])
+            )
+            if not need_react and not need_prod:
+                assert react_e is not None and prod_e is not None
                 result["reactant_energy"] = float(react_e)
                 result["product_energy"] = float(prod_e)
             else:
-                ep_results = ts_relaxer.relax_batch([images[0], images[-1]], steps=0)
-                for atoms, (energy, relaxed_atoms) in zip(
-                    [images[0], images[-1]], ep_results, strict=True
+                ep_images: list[Atoms] = []
+                if need_react:
+                    ep_images.append(images[0])
+                if need_prod:
+                    ep_images.append(images[-1])
+                ep_results = ts_relaxer.relax_batch(ep_images, steps=0)
+                for ep_img, (energy, relaxed_atoms) in zip(
+                    ep_images, ep_results, strict=True
                 ):
                     attach_singlepoint_from_relax_output(
-                        atoms, energy, relaxed_atoms, require_forces=True
+                        ep_img, energy, relaxed_atoms, require_forces=True
                     )
-                result["reactant_energy"] = float(ep_results[0][0])
-                result["product_energy"] = float(ep_results[1][0])
+                result["reactant_energy"] = (
+                    float(_image_potential_energy(images[0]))
+                    if need_react
+                    else float(react_e)  # type: ignore[arg-type]
+                )
+                result["product_energy"] = (
+                    float(_image_potential_energy(images[-1]))
+                    if need_prod
+                    else float(prod_e)  # type: ignore[arg-type]
+                )
 
             ensure_symmetry_copy_energy(
                 result.get("product_energy"),
                 product_energy,
-                used_symmetry_copy=bool(images[-1].info.get("scgo_symmetry_copy")),
+                used_symmetry_copy=used_sym_copy,
             )
 
             # Full-band SP only when the energy-profile gate is enabled (mirrors
@@ -3122,16 +3196,20 @@ def find_transition_state(
         )
 
         t_neb0 = perf_counter()
-        dyn: Optimizer = optimizer(neb, trajectory=trajectory, logfile=opt_logfile)  # type: ignore[arg-type]
 
         def _refresh_springs() -> None:
             refresh_surface_neb_springs(neb, k_min=float(spring_constant))
 
-        dyn.attach(_refresh_springs, interval=K_UPDATE_EVERY)
-        # A restarted trajectory skips the step-0 observer.
-        _refresh_springs()
-        dyn.run(fmax=fmax, steps=stage1_cap)
-        steps_taken = int(dyn.nsteps)
+        dyn: Optimizer = optimizer(neb, trajectory=trajectory, logfile=opt_logfile)  # type: ignore[arg-type]
+        try:
+            dyn.attach(_refresh_springs, interval=K_UPDATE_EVERY)
+            # A restarted trajectory skips the step-0 observer.
+            _refresh_springs()
+            dyn.run(fmax=fmax, steps=stage1_cap)
+            steps_taken = int(dyn.nsteps)
+        finally:
+            if hasattr(dyn, "close"):
+                dyn.close()
         if use_two_stage:
             neb.climb = True
             stage2_steps = neb_stage2_step_budget(steps_budget, steps_taken)
@@ -3141,11 +3219,21 @@ def find_transition_state(
                 stage2_steps,
                 verbosity=verbosity,
             )
-            dyn = optimizer(neb, trajectory=trajectory, logfile=opt_logfile)  # type: ignore[arg-type]
-            dyn.attach(_refresh_springs, interval=K_UPDATE_EVERY)
-            _refresh_springs()
-            dyn.run(fmax=fmax, steps=stage2_steps)
-            steps_taken += int(dyn.nsteps)
+            stage2_kwargs: dict[str, Any] = {
+                "trajectory": trajectory,
+                "logfile": opt_logfile,
+            }
+            if trajectory is not None:
+                stage2_kwargs["append_trajectory"] = True
+            dyn2: Optimizer = optimizer(neb, **stage2_kwargs)  # type: ignore[arg-type]
+            try:
+                dyn2.attach(_refresh_springs, interval=K_UPDATE_EVERY)
+                _refresh_springs()
+                dyn2.run(fmax=fmax, steps=stage2_steps)
+                steps_taken += int(dyn2.nsteps)
+            finally:
+                if hasattr(dyn2, "close"):
+                    dyn2.close()
         neb_opt = perf_counter() - t_neb0
 
         try:
@@ -3155,56 +3243,71 @@ def find_transition_state(
             final_fmax = None
             result["error"] = f"Failed to evaluate final NEB forces: {exc}"
 
+        fmax_is_finite = final_fmax is not None and bool(np.isfinite(final_fmax))
         result["final_fmax"] = final_fmax
-        result["neb_converged"] = final_fmax is not None and final_fmax < fmax
+        result["neb_converged"] = fmax_is_finite and float(final_fmax) < fmax  # type: ignore[arg-type]
         result["steps_taken"] = steps_taken
 
-        if not result["neb_converged"] and result.get("error") is None:
-            result["error"] = (
-                f"NEB did not converge (final_fmax={final_fmax}, fmax={fmax})"
-            )
-
-        fmax_str = f"{final_fmax:.6f}" if final_fmax is not None else "unknown"
-        if result["neb_converged"]:
-            log_debug_v(
-                logger,
-                "NEB converged in %d steps (final_fmax=%s < %.6f)",
-                result["steps_taken"],
-                fmax_str,
-                fmax,
-                verbosity=verbosity,
+        if not fmax_is_finite:
+            result["status"] = "failed"
+            result["neb_converged"] = False
+            if result.get("error") is None:
+                result["error"] = (
+                    f"NEB forces are non-finite (final_fmax={final_fmax!r})"
+                )
+            logger.warning(
+                "Skipping NEB finalization for pair %s: %s",
+                pair_id,
+                result["error"],
             )
         else:
-            logger.warning(
-                "NEB not converged after %d steps (final_fmax=%s, target_fmax=%.6f)",
-                result["steps_taken"],
-                fmax_str,
-                fmax,
+            if not result["neb_converged"] and result.get("error") is None:
+                result["error"] = (
+                    f"NEB did not converge (final_fmax={final_fmax}, fmax={fmax})"
+                )
+
+            fmax_str = f"{final_fmax:.6f}"
+            if result["neb_converged"]:
+                log_debug_v(
+                    logger,
+                    "NEB converged in %d steps (final_fmax=%s < %.6f)",
+                    result["steps_taken"],
+                    fmax_str,
+                    fmax,
+                    verbosity=verbosity,
+                )
+            else:
+                logger.warning(
+                    "NEB not converged after %d steps (final_fmax=%s, target_fmax=%.6f)",
+                    result["steps_taken"],
+                    fmax_str,
+                    fmax,
+                )
+
+            hessian_budget = (
+                neb_cfg.parallel_neb_max_batch_atoms if neb_cfg is not None else None
             )
 
-        # Last optimizer step can invalidate SinglePoint caches; refresh PES at
-        # the final geometries before barrier finalize (TorchSim path only).
-        if use_torchsim:
-            neb.get_forces()
+            def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
+                if use_torchsim:
+                    return forces_from_torchsim_batch(
+                        ts_relaxer, displaced, max_batch_atoms=hessian_budget
+                    )
+                out: list[np.ndarray] = []
+                for img in displaced:
+                    img.calc = calculator
+                    out.append(np.asarray(img.get_forces(), dtype=float))
+                return out
 
-        def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
-            if use_torchsim:
-                return forces_from_torchsim_batch(ts_relaxer, displaced)
-            out: list[np.ndarray] = []
-            for img in displaced:
-                img.calc = calculator
-                out.append(np.asarray(img.get_forces(), dtype=float))
-            return out
-
-        _finalize_neb_result(
-            result,
-            neb.images,
-            logger=logger,
-            max_spurious_barrier=neb_max_spurious_barrier,
-            n_slab=n_slab,
-            connectivity_factor=connectivity_factor,
-            force_fn=_force_fn,
-        )
+            _finalize_neb_result(
+                result,
+                neb.images,
+                logger=logger,
+                max_spurious_barrier=neb_max_spurious_barrier,
+                n_slab=n_slab,
+                connectivity_factor=connectivity_factor,
+                force_fn=_force_fn,
+            )
 
         if use_torchsim and result["status"] == "success":
             result["force_calls"] = neb.get_force_calls()
@@ -3261,7 +3364,7 @@ def find_transition_state(
 
     if t_wall0 is not None:
         total_s = perf_counter() - t_wall0
-        ts_timings: dict[str, float] = {
+        ts_timings: dict[str, Any] = {
             "kind": "neb",
             "total_wall_s": total_s,
             "neb_optimization_s": neb_opt,
@@ -3310,6 +3413,7 @@ def load_completed_neb_result(
     treated as not converged), and a readable ``ts_{pair_id}.xyz``. Corrupt or
     incomplete artifacts return ``None`` so the pair is re-run.
     """
+    pair_id = _validate_safe_id(pair_id, "pair_id")
     metadata_path = os.path.join(str(output_dir), f"neb_{pair_id}_metadata.json")
     if not os.path.isfile(metadata_path):
         return None
@@ -3359,6 +3463,27 @@ def load_completed_neb_result(
     result["ts_energy"] = metadata.get("ts_energy")
     result["ts_image_index"] = metadata.get("ts_image_index")
     result["barrier_height"] = metadata.get("barrier_height")
+    barrier_forward = metadata.get("barrier_forward")
+    if (
+        barrier_forward is None
+        and result["ts_energy"] is not None
+        and result["reactant_energy"] is not None
+    ):
+        barrier_forward = float(result["ts_energy"]) - float(result["reactant_energy"])
+    barrier_reverse = metadata.get("barrier_reverse")
+    if (
+        barrier_reverse is None
+        and result["ts_energy"] is not None
+        and result["product_energy"] is not None
+    ):
+        barrier_reverse = float(result["ts_energy"]) - float(result["product_energy"])
+    result["barrier_forward"] = barrier_forward
+    result["barrier_reverse"] = barrier_reverse
+    result["fidelity_single_step"] = metadata.get("fidelity_single_step")
+    result["fidelity_energy_at_bond_change"] = metadata.get(
+        "fidelity_energy_at_bond_change"
+    )
+    result["n_imaginary_modes"] = metadata.get("n_imaginary_modes")
     result["final_fmax"] = metadata.get("final_fmax")
     result["steps_taken"] = metadata.get("steps_taken")
     result["force_calls"] = metadata.get("force_calls")
@@ -3398,6 +3523,7 @@ def save_neb_result(
 
     Metadata uses temp + ``os.replace``. Per-file paths log at verbosity >= 2.
     """
+    pair_id = _validate_safe_id(pair_id, "pair_id")
     os.makedirs(output_dir, exist_ok=True)
 
     if result["status"] == "success" and result["transition_state"] is not None:
@@ -3444,6 +3570,8 @@ def save_neb_result(
             "product_energy": result["product_energy"],
             "ts_energy": result["ts_energy"],
             "barrier_height": result["barrier_height"],
+            "barrier_forward": result.get("barrier_forward"),
+            "barrier_reverse": result.get("barrier_reverse"),
             "fidelity_single_step": result.get("fidelity_single_step"),
             "fidelity_energy_at_bond_change": result.get(
                 "fidelity_energy_at_bond_change"

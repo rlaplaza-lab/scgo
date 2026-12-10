@@ -29,7 +29,10 @@ def _molsymm_importable() -> bool:
 
 def pytest_runtest_setup(item):
     if item.get_closest_marker("requires_cuda"):
-        import torch
+        try:
+            import torch
+        except ImportError:
+            pytest.skip("PyTorch not installed")
 
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
@@ -331,12 +334,3 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
     get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
     get_global_cache().clear_namespace(_COMPOSITION_CACHE_NS)
     geometry_helpers.clear_convex_hull_cache()
-
-
-@pytest.fixture
-def patch_runner_emt_calculator(monkeypatch):
-    """Force runner calculator lookup to EMT for smoke tests."""
-    monkeypatch.setattr(
-        "scgo.utils.run_helpers.get_calculator_class",
-        lambda _name: EMT,
-    )

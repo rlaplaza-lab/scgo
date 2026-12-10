@@ -17,7 +17,6 @@ from scgo.initialization.geometry_helpers import (
     _classify_seed_geometry,
     _generate_batch_positions_on_convex_hull,
     clear_convex_hull_cache,
-    get_convex_hull_vertex_indices,
     resolve_cluster_extent,
     try_convex_hull,
 )
@@ -70,13 +69,15 @@ def _clear_hull_caches():
 def test_linear_and_planar_extent():
     linear = _linear_co4()
     planar = _planar_co4_square()
-    assert resolve_cluster_extent(linear.get_positions()).kind == "linear"
+    linear_extent = resolve_cluster_extent(linear.get_positions())
+    assert linear_extent.kind == "linear"
     assert _classify_seed_geometry(linear) == "linear"
-    assert set(get_convex_hull_vertex_indices(linear)) == {0, 3}
+    assert set(linear_extent.vertices) == {0, 3}
 
-    assert resolve_cluster_extent(planar.get_positions()).kind == "planar"
+    planar_extent = resolve_cluster_extent(planar.get_positions())
+    assert planar_extent.kind == "planar"
     assert _classify_seed_geometry(planar) == "planar"
-    assert set(get_convex_hull_vertex_indices(planar)) == {0, 1, 2, 3}
+    assert set(planar_extent.vertices) == {0, 1, 2, 3}
 
 
 def test_no_qhull_dump_in_logs(caplog):
@@ -95,9 +96,13 @@ def test_sites_from_degenerate_cores():
 
     planar_sites = compute_surface_site_candidates(_planar_co4_square())
     assert count_site_candidates(planar_sites) > 0
-    assert len(planar_sites["facet"]) == 1
-    normal = planar_sites["facet"][0].normal
-    assert abs(float(np.dot(normal, [1.0, 0.0, 0.0]))) == pytest.approx(1.0, abs=1e-6)
+    assert len(planar_sites["facet"]) == 2
+    normals = [site.normal for site in planar_sites["facet"]]
+    for normal in normals:
+        assert abs(float(np.dot(normal, [1.0, 0.0, 0.0]))) == pytest.approx(
+            1.0, abs=1e-6
+        )
+    assert np.allclose(normals[0], -normals[1], atol=1e-6)
 
 
 def test_growth_places_off_linear_axis(rng):

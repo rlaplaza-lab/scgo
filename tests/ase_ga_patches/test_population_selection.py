@@ -303,9 +303,10 @@ def test_fitness_strategy_population_diversity_update_with_new_cand(rng):
     dc = FakeDC([c1])
 
     comparator = PureInteratomicDistanceComparator(n_top=2)
-    # Seed with one reference so the scorer is truthy (DiversityScorer with
-    # empty reference_structures evaluates to False).
-    scorer = DiversityScorer(reference_structures=[c1], comparator=comparator)
+    # Empty DiversityScorer evaluates to False via __len__, so Population.update
+    # must check ``is not None`` rather than truthiness.
+    scorer = DiversityScorer(reference_structures=[], comparator=comparator)
+    assert not scorer
     pop = FitnessStrategyPopulation(
         data_connection=dc,
         population_size=5,
@@ -322,6 +323,7 @@ def test_fitness_strategy_population_diversity_update_with_new_cand(rng):
     pop.update(new_cand=[c2])
 
     assert pop._generation_count == 1
+    assert len(scorer.reference_structures) == 1
 
 
 def test_relax_unrelaxed_candidates_ineligible_not_in_pop(tmp_path, rng):
@@ -459,3 +461,124 @@ def test_init_pop_looks_like_counts_duplicates_in_remaining(rng):
     assert len(pop.pop) == 1
     # Two duplicates were seen (c2 and c3 look like c1)
     assert pop.pop[0].info["looks_like"] == 2
+
+
+@pytest.mark.parametrize("strategy", ["high_energy", "diversity"])
+def test_fitness_strategy_get_two_candidates_two_member_and_tied_pools(strategy, rng):
+    """get_two_candidates must not fail on 2-member or tied-min fitness pools."""
+    c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
+    c1.set_positions([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    c2 = _make_candidate(["Au", "Pt"], raw_score=-10.0, confid=2, relax_id=2)
+    c2.set_positions([[0.0, 0.0, 0.0], [2.8, 0.0, 0.0]])
+    c3 = _make_candidate(["Pd", "Pt"], raw_score=-10.0, confid=3, relax_id=3)
+    c3.set_positions([[0.0, 0.0, 0.0], [2.8, 0.0, 0.0]])
+
+    scorer = (
+        DiversityScorer(
+            reference_structures=[c2],
+            comparator=PureInteratomicDistanceComparator(n_top=2),
+        )
+        if strategy == "diversity"
+        else None
+    )
+
+    # 2-candidate pool with distinct scores (previously normalized to [1.0, 0.0])
+    pop2 = FitnessStrategyPopulation(
+        data_connection=FakeDC([c1, c2]),
+        population_size=2,
+        fitness_strategy=strategy,
+        diversity_scorer=scorer,
+        rng=rng,
+    )
+    pair2 = pop2.get_two_candidates()
+    assert pair2 is not None
+    assert pair2[0].info["confid"] != pair2[1].info["confid"]
+
+    # 3-candidate pool with tied minimum fitness (previously [1.0, 0.0, 0.0])
+    pop3 = FitnessStrategyPopulation(
+        data_connection=FakeDC([c1, c2, c3]),
+        population_size=3,
+        fitness_strategy=strategy,
+        diversity_scorer=scorer,
+        rng=rng,
+    )
+    pair3 = pop3.get_two_candidates()
+    assert pair3 is not None
+    assert pair3[0].info["confid"] != pair3[1].info["confid"]
+
+    # All-tied negative scores under high_energy
+    c4 = _make_candidate(["Ag", "Pt"], raw_score=-5.0, confid=4, relax_id=4)
+    c4.set_positions([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pop_tied = FitnessStrategyPopulation(
+        data_connection=FakeDC([c1, c4]),
+        population_size=2,
+        fitness_strategy=strategy,
+        diversity_scorer=scorer,
+        rng=rng,
+    )
+    pair_tied = pop_tied.get_two_candidates()
+    assert pair_tied is not None
+    assert pair_tied[0].info["confid"] != pair_tied[1].info["confid"]
+
+
+@pytest.mark.parametrize("bad_interval", [0, -1, False])
+def test_fitness_strategy_rejects_invalid_diversity_update_interval(bad_interval, rng):
+    with pytest.raises(SCGOValidationError, match="diversity_update_interval"):
+        FitnessStrategyPopulation(
+            data_connection=FakeDC([]),
+            population_size=3,
+            fitness_strategy="diversity",
+            diversity_update_interval=bad_interval,
+            rng=rng,
+        )
+
+
+def test_add_candidate_does_not_evict_better_tied_incumbent(rng):
+    """Equal raw_score newcomer with worse relax_id must not evict incumbent."""
+    pop = Population(
+        FakeDC([]),
+        population_size=2,
+        comparator=SymbolsComparator(),
+        rng=rng,
+    )
+    first = _make_candidate(["Au", "Au"], raw_score=-5.0, confid="first", relax_id=1)
+    second = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="second", relax_id=3)
+    worse_tie = _make_candidate(
+        ["Pd", "Pd"], raw_score=-5.0, confid="worse", relax_id=9
+    )
+    pop.__add_candidate__(first)
+    pop.__add_candidate__(second)
+    pop.__add_candidate__(worse_tie)
+
+    assert [a.info["confid"] for a in pop.pop] == ["first", "second"]
+
+
+def test_add_candidate_matches_init_looks_like_for_worse_duplicates(rng):
+    """Worse duplicates arriving after pop is full still increment looks_like."""
+    comp = SymbolsComparator()
+    c1 = _make_candidate(["Au", "Pt"], raw_score=-1.0, confid=1, relax_id=1)
+    c2 = _make_candidate(["Au", "Pt"], raw_score=-2.0, confid=2, relax_id=2)
+    c3 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid=3, relax_id=3)
+
+    pop_init = Population(
+        FakeDC([c1, c2, c3]), population_size=1, comparator=comp, rng=rng
+    )
+    pop_inc = Population(
+        FakeDC([c1.copy()]), population_size=1, comparator=comp, rng=rng
+    )
+    pop_inc.update(new_cand=[c2.copy(), c3.copy()])
+
+    assert pop_inc.pop[0].info["looks_like"] == pop_init.pop[0].info["looks_like"] == 2
+
+
+def test_get_two_candidates_and_write_log_handle_missing_ids(tmp_path, rng):
+    """Missing confid and relax_id must not raise TypeError or KeyError."""
+    c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=None, relax_id=1)
+    c2 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid=2, relax_id=2)
+    c1.info.pop("relax_id")
+    logfile = tmp_path / "pop.log"
+    pop = Population(FakeDC([c1, c2]), population_size=2, logfile=str(logfile), rng=rng)
+    pop._write_log()
+    assert logfile.exists()
+    pair = pop.get_two_candidates()
+    assert pair is not None

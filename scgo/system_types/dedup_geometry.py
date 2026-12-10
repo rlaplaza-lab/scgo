@@ -25,6 +25,7 @@ generic default.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -38,7 +39,7 @@ from scgo.constants import (
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
-from scgo.surface.partition import prepare_slab_search_surface_config
+from scgo.surface.partition import resolve_slab_search_partition
 from scgo.system_types.composition import as_adsorbate_definition
 from scgo.system_types.policy import SystemType, get_system_policy
 from scgo.utils.comparators import (
@@ -113,12 +114,17 @@ def _mobile_support_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
 
 def _merge_component_weights(
     defaults: dict[str, float],
-    overrides: dict[str, float] | None,
+    overrides: Mapping[str, float] | None,
     present_roles: set[str],
 ) -> dict[str, float]:
     merged = {role: w for role, w in defaults.items() if role in present_roles}
     for role, weight in (overrides or {}).items():
         _validate_block_role(role)
+        if isinstance(weight, bool):
+            raise SCGOValidationError(
+                f"comparator_component_weights[{role!r}] must be a non-negative "
+                f"finite float, got {weight!r}."
+            )
         weight_f = float(weight)
         if not np.isfinite(weight_f) or weight_f < 0.0:
             raise SCGOValidationError(
@@ -132,6 +138,36 @@ def _merge_component_weights(
             )
         merged[role] = weight_f
     return merged
+
+
+def _validate_counts(
+    system_type: SystemType,
+    counts: tuple[int, int],
+) -> tuple[int, int]:
+    if len(counts) != 2:
+        raise SCGOValidationError(
+            f"counts must be a 2-tuple (n_deposit, n_adsorbate), got {counts!r}."
+        )
+    raw_dep, raw_ads = counts
+    if (
+        isinstance(raw_dep, bool)
+        or isinstance(raw_ads, bool)
+        or not isinstance(raw_dep, int)
+        or not isinstance(raw_ads, int)
+    ):
+        raise SCGOValidationError(
+            f"counts must contain non-negative ints, got {counts!r}."
+        )
+    if raw_dep < 0 or raw_ads < 0:
+        raise SCGOValidationError(
+            f"counts entries must be non-negative, got {counts!r}."
+        )
+    if not get_system_policy(system_type).has_adsorbate and raw_ads != 0:
+        raise SCGOValidationError(
+            f"system_type={system_type!r} does not have adsorbates; "
+            f"expected counts[1] == 0, got {counts!r}."
+        )
+    return raw_dep, raw_ads
 
 
 def resolve_uniqueness_geometry(
@@ -167,13 +203,16 @@ def resolve_uniqueness_geometry(
     """
     policy = get_system_policy(system_type)
     user_settings = settings or UniquenessSettings()
+    validated_counts = (
+        _validate_counts(system_type, counts) if counts is not None else None
+    )
 
     if policy.slab_is_search_target:
         ranges = _slab_target_ranges(
             system_type=system_type,
             surface_config=surface_config,
             adsorbate_definition=adsorbate_definition,
-            counts=counts,
+            counts=validated_counts,
             n_atoms=n_atoms,
         )
         defaults: dict[str, float] = {"mobile_slab": 1.0, "adsorbate": 1.0}
@@ -183,7 +222,7 @@ def resolve_uniqueness_geometry(
             system_type=system_type,
             surface_config=surface_config,
             adsorbate_definition=adsorbate_definition,
-            counts=counts,
+            counts=validated_counts,
             n_atoms=n_atoms,
         )
         tighten = system_type in _SUPPORTED_CLUSTER_TYPES
@@ -191,7 +230,7 @@ def resolve_uniqueness_geometry(
         ranges = _gas_ranges(
             system_type=system_type,
             adsorbate_definition=adsorbate_definition,
-            counts=counts,
+            counts=validated_counts,
             n_atoms=n_atoms,
         )
         defaults = {"deposit": 1.0, "adsorbate": 1.0}
@@ -223,13 +262,23 @@ def resolve_uniqueness_geometry(
     weights = _merge_component_weights(
         defaults, user_settings.component_weights, present_roles
     )
+    if isinstance(user_settings.cross_weight, bool):
+        raise SCGOValidationError(
+            "comparator_cross_weight must be a non-negative finite float, "
+            f"got {user_settings.cross_weight!r}."
+        )
     cross_weight = float(user_settings.cross_weight)
+    if not np.isfinite(cross_weight) or cross_weight < 0.0:
+        raise SCGOValidationError(
+            "comparator_cross_weight must be a non-negative finite float, "
+            f"got {user_settings.cross_weight!r}."
+        )
 
     return ResolvedUniquenessGeometry(
         settings=UniquenessSettings(
             comparator_tol=resolved_tol,
             comparator_pair_cor_max=resolved_pair_cor,
-            component_weights=user_settings.component_weights,
+            component_weights=weights if blocks is not None else None,
             cross_weight=cross_weight,
         ),
         blocks=blocks,
@@ -250,21 +299,24 @@ def _slab_target_ranges(
         raise SCGOValidationError(
             f"system_type={system_type!r} requires surface_config."
         )
-    # Idempotent: identity when the slab is already [fixed|mobile] ordered.
-    _, partition = prepare_slab_search_surface_config(surface_config)
+    partition = resolve_slab_search_partition(surface_config)
     n_slab = len(surface_config.slab)
-    n_fixed = int(partition.n_fixed)
     n_ads = _adsorbate_count(system_type, adsorbate_definition, counts)
+    if counts is not None and counts[0] != 0:
+        raise SCGOValidationError(
+            f"system_type={system_type!r} has no separate deposit block; "
+            f"expected counts[0] == 0, got {counts!r}."
+        )
+    if n_slab + n_ads != n_atoms:
+        raise SCGOValidationError(
+            f"system_type={system_type!r}: expected [slab][adsorbates] "
+            f"layout (n_slab={n_slab}, n_ads={n_ads}, n_atoms={n_atoms})."
+        )
 
     ranges: list[tuple[str, tuple[int, ...]]] = []
-    if n_fixed < n_slab:
-        ranges.append(("mobile_slab", tuple(range(n_fixed, n_slab))))
+    if partition.mobile_slab_indices:
+        ranges.append(("mobile_slab", partition.mobile_slab_indices))
     if n_ads > 0:
-        if n_slab + n_ads != n_atoms:
-            raise SCGOValidationError(
-                f"system_type={system_type!r}: expected [slab][adsorbates] "
-                f"layout (n_slab={n_slab}, n_ads={n_ads}, n_atoms={n_atoms})."
-            )
         ranges.append(("adsorbate", tuple(range(n_slab, n_atoms))))
     if not ranges:
         raise SCGOValidationError(
@@ -288,6 +340,11 @@ def _supported_ranges(
     n_slab = len(surface_config.slab)
     n_ads = _adsorbate_count(system_type, adsorbate_definition, counts)
     n_deposit = n_atoms - n_slab - n_ads
+    if counts is not None and counts[0] != n_deposit:
+        raise SCGOValidationError(
+            f"system_type={system_type!r}: counts={counts!r} is inconsistent with "
+            f"n_atoms={n_atoms} and n_slab={n_slab} (expected n_deposit={n_deposit})."
+        )
     if n_deposit < 0 or (n_deposit == 0 and n_ads == 0):
         raise SCGOValidationError(
             f"system_type={system_type!r}: no mobile atoms after the slab "
@@ -307,7 +364,7 @@ def _supported_ranges(
     else:
         # Intra-slab pairs add nothing; slab–deposit distances are the registry.
         support = tuple(range(n_slab))
-    if not support and n_deposit > 0 and n_slab > 0:
+    if not support and n_slab > 0:
         support = tuple(range(n_slab))
     if support:
         ranges.insert(0, ("mobile_slab", support))
@@ -324,6 +381,11 @@ def _gas_ranges(
 ) -> list[tuple[str, tuple[int, ...]]]:
     n_ads = _adsorbate_count(system_type, adsorbate_definition, counts)
     n_deposit = n_atoms - n_ads
+    if counts is not None and counts[0] != n_deposit:
+        raise SCGOValidationError(
+            f"system_type={system_type!r}: counts={counts!r} is inconsistent with "
+            f"n_atoms={n_atoms} (expected n_deposit={n_deposit})."
+        )
     if n_deposit < 0 or (n_deposit == 0 and n_ads == 0):
         raise SCGOValidationError(
             f"No mobile atoms in gas-phase structure (n_atoms={n_atoms}, "

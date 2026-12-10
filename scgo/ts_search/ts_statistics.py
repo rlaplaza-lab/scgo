@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -12,11 +13,14 @@ def compute_ts_statistics(
     successful_results = [
         result for result in ts_results if result.get("status") == "success"
     ]
-    barriers = [
-        float(result["barrier_height"])
-        for result in successful_results
-        if result.get("barrier_height") is not None
-    ]
+    barriers: list[float] = []
+    for result in successful_results:
+        raw = result.get("barrier_height")
+        if raw is None:
+            continue
+        val = float(raw)
+        if math.isfinite(val):
+            barriers.append(val)
     successful_count = len(successful_results)
     converged_count = sum(
         1 for result in successful_results if result.get("neb_converged")

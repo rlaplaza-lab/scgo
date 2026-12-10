@@ -19,8 +19,6 @@ import logging
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _pkg_version
 from typing import Any
 
 import numpy as np
@@ -28,14 +26,11 @@ from ase import Atoms
 from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.constraints import FixBondLengths as ASEFixBondLengths
 
-try:
-    import torch
-except ImportError:
-    torch = None  # TorchSim stack unavailable; module still importable.
-
 from scgo.calculators.dispersion import (
     DISPERSION_UNSET,
     MATPES_R2SCAN_MODEL,
+    DispersionXC,
+    _torch_dtype,
     resolve_relaxer_dispersion_xc,
     wrap_model_with_r2scan_d3,
 )
@@ -57,6 +52,14 @@ from scgo.utils.logging import (
     get_logger,
     suppress_matching_stdout,
 )
+
+torch: Any
+try:
+    import torch as _torch
+
+    torch = _torch
+except ImportError:
+    torch = None  # TorchSim stack unavailable; module still importable.
 
 logger = get_logger(__name__)
 
@@ -120,89 +123,7 @@ def collect_ase_fixatoms_indices(atoms: Atoms) -> list[int]:
     return sorted(set(out))
 
 
-# This monkey-patch applies to the TorchSim class object in the current process
-# only; subprocesses must call it independently if needed.
-_TORCHSIM_WORKAROUND_WARNED: set[str] = set()
-_TORCHSIM_WORKAROUND_CHECKED: set[str] = set()  # version check ran (warn or not)
-_TORCHSIM_KNOWN_BROKEN_MAX: tuple[int, int] = (0, 6)
-
-
-@functools.lru_cache(maxsize=1)
-def _torchsim_package_version() -> str | None:
-    """Installed ``torch-sim-atomistic`` version, or None (process-lifetime cache)."""
-    try:
-        return _pkg_version("torch-sim-atomistic")
-    except (PackageNotFoundError, OSError):
-        return None
-
-
-@functools.lru_cache(maxsize=4)
-def _torchsim_version_tuple(version: str | None) -> tuple[int, int] | None:
-    """Parse major.minor from a package version string."""
-    if version is None:
-        return None
-    try:
-        major, minor, *_ = version.split(".")
-        return (int(major), int(minor))
-    except ValueError:
-        return None
-
-
-def _warn_if_torchsim_newer_than_known_broken(name: str) -> None:
-    """Warn once per workaround when TorchSim is newer than the last re-tested release.
-
-    Patches are still applied: auto-skipping after 0.6 without a 0.7 re-test
-    could regress GPU CI. Remove each workaround once upstream is verified fixed.
-    """
-    if name in _TORCHSIM_WORKAROUND_CHECKED:
-        return
-    _TORCHSIM_WORKAROUND_CHECKED.add(name)
-    version = _torchsim_package_version()
-    numeric = _torchsim_version_tuple(version)
-    if numeric is None or numeric <= _TORCHSIM_KNOWN_BROKEN_MAX:
-        return
-    _TORCHSIM_WORKAROUND_WARNED.add(name)
-    logger.warning(
-        "TorchSim %s is newer than the known-broken %s.%s; "
-        "re-test without TorchSim workaround %r",
-        version,
-        _TORCHSIM_KNOWN_BROKEN_MAX[0],
-        _TORCHSIM_KNOWN_BROKEN_MAX[1],
-        name,
-    )
-
-
-def _patch_torchsim_constraint_device_mismatch() -> None:
-    """Monkey-patch TorchSim ``AtomConstraint.select_sub_constraint``.
-
-    Upstream ``torch_sim.state._split_state`` builds a CPU ``atom_idx`` tensor
-    while a GPU-backed ``FixAtoms`` keeps its indices on CUDA, triggering a
-    ``RuntimeError`` inside ``torch.isin`` (device mismatch). The fix aligns
-    ``atom_idx`` with ``self.atom_idx`` before the ``isin`` call.
-
-    Remove once TorchSim fixes CPU/CUDA ``atom_idx`` handling in constraints
-    (see CHANGELOG maintainer notes for related upstream workarounds).
-    """
-    from torch_sim.constraints import AtomConstraint  # type: ignore
-
-    if getattr(AtomConstraint, "_scgo_device_patch", False):
-        return
-
-    def select_sub_constraint(self, atom_idx, _sys_idx):
-        if hasattr(atom_idx, "device") and atom_idx.device != self.atom_idx.device:
-            atom_idx = atom_idx.to(self.atom_idx.device)
-        mask = torch.isin(self.atom_idx, atom_idx)
-        masked_indices = self.atom_idx[mask]
-        new_atom_idx = masked_indices - atom_idx.min()
-        if len(new_atom_idx) == 0:
-            return None
-        return type(self)(new_atom_idx)
-
-    AtomConstraint.select_sub_constraint = select_sub_constraint
-    AtomConstraint._scgo_device_patch = True
-
-
-def _patch_torchsim_model_detach_outputs(model: object) -> None:
+def _patch_torchsim_model_detach_outputs(model: Any) -> None:
     """Detach ``forward`` outputs unless ``retain_graph`` is set (ModelInterface).
 
     TorchSim 0.6.2 detaches states in ``_chunked_apply`` before the autobatcher
@@ -219,7 +140,7 @@ def _patch_torchsim_model_detach_outputs(model: object) -> None:
         return
 
     @functools.wraps(orig_forward)
-    def forward(state, **kwargs):
+    def forward(state: Any, **kwargs: Any) -> Any:
         out = orig_forward(state, **kwargs)
         if getattr(model, "retain_graph", False):
             return out
@@ -230,7 +151,7 @@ def _patch_torchsim_model_detach_outputs(model: object) -> None:
             for key, value in out.items()
         }
 
-    model.forward = forward  # type: ignore[method-assign]
+    model.forward = forward
     model._scgo_detach_outputs_patch = True
 
 
@@ -251,17 +172,10 @@ def _register_torchsim_warning_filters() -> None:
     _TORCHSIM_WARNINGS_REGISTERED = True
 
 
-def _apply_torchsim_workarounds(model: object | None = None) -> None:
-    """Apply process-global TorchSim workarounds (idempotent).
-
-    Warning filters are always registered. Version-gated patches still apply on
-    newer TorchSim releases (with a once-per-name warning) until re-tested.
-    """
+def _apply_torchsim_workarounds(model: Any | None = None) -> None:
+    """Apply process-global TorchSim warning filters and model output detach."""
     _register_torchsim_warning_filters()
-    _warn_if_torchsim_newer_than_known_broken("constraint_device_mismatch")
-    _patch_torchsim_constraint_device_mismatch()
     if model is not None:
-        _warn_if_torchsim_newer_than_known_broken("model_detach_outputs")
         _patch_torchsim_model_detach_outputs(model)
 
 
@@ -313,15 +227,21 @@ def _load_default_mace_model(
         MaceUrls,
         torch_load_weights_only_false,
     )
-    from scgo.utils.mlip_extras import clear_torch_force_no_weights_only_load_env
+    from scgo.utils.mlip_extras import suppress_torch_force_no_weights_only_load_env
 
-    clear_torch_force_no_weights_only_load_env()
-    # Lazy imports: only required for the MACE TorchSim path.
-    from mace.calculators.foundations_models import mace_mp  # type: ignore
-    from torch_sim.models.mace import MaceModel  # type: ignore
+    model_selector = (
+        MaceUrls[mace_model_name]
+        if mace_model_name in MaceUrls.__members__
+        else mace_model_name
+    )
+    with (
+        suppress_torch_force_no_weights_only_load_env(),
+        torch_load_weights_only_false(),
+    ):
+        # Lazy imports: only required for the MACE TorchSim path.
+        from mace.calculators.foundations_models import mace_mp  # type: ignore
+        from torch_sim.models.mace import MaceModel  # type: ignore
 
-    model_selector = getattr(MaceUrls, mace_model_name, mace_model_name)
-    with torch_load_weights_only_false():
         raw_model = mace_mp(
             model=model_selector,
             return_raw_model=True,
@@ -558,6 +478,9 @@ def _load_fairchem_for_relaxer(relaxer: TorchSimBatchRelaxer) -> object:
         raise SCGOValidationError(
             "TorchSimBatchRelaxer(model_kind='fairchem') requires fairchem_model_name"
         )
+    from scgo.calculators.uma_helpers import validate_uma_task
+
+    validate_uma_task(str(relaxer.fairchem_model_name), relaxer.fairchem_task_name)
     return _load_default_fairchem_model(
         device=relaxer.device,
         dtype=relaxer.dtype,
@@ -638,7 +561,7 @@ def _relaxer_fields_from_live_calculator(
     missing_name_msg: str,
     warn_reload_msg: str,
     allow_missing_name: bool = False,
-    clear_inner: bool = True,
+    clear_inner: bool = False,
 ) -> dict[str, Any]:
     """Shared UMA/UPET TorchSim field assembly from a live ASE calculator."""
     if not model_name and not allow_missing_name:
@@ -664,12 +587,11 @@ def build_torchsim_relaxer(
     """Build a TorchSim relaxer from a live MLIP ASE calculator.
 
     Cascades UMA/FairChem → UPET → MACE: classify the calculator, extract a
-    shared TorchSim model when possible (on the UMA/UPET paths this also clears
-    ``calculator._inner`` so the ASE wrapper does not hold a duplicate), then
-    construct :class:`TorchSimBatchRelaxer`. Optional ``torchsim_params``
-    override any constructed kwargs. Preset builders that already know
-    ``model_kind`` / model names construct :class:`TorchSimBatchRelaxer`
-    directly.
+    shared TorchSim model when possible (leaving ``calculator._inner`` intact
+    so caller-owned calculators remain usable), then construct
+    :class:`TorchSimBatchRelaxer`. Optional ``torchsim_params`` override any
+    constructed kwargs. Preset builders that already know ``model_kind`` / model
+    names construct :class:`TorchSimBatchRelaxer` directly.
 
     Args:
         dtype: Optional torch dtype (e.g. ``torch.float64``). Pass ``None`` to
@@ -687,6 +609,9 @@ def build_torchsim_relaxer(
         "expected_max_atoms": expected_max_atoms,
         "max_atoms_to_try": expected_max_atoms,
     }
+    calc_device = getattr(calculator, "device", None)
+    if calc_device is not None:
+        base["device"] = calc_device
     if dtype is not None:
         # Override the relaxer default (float32). ``None`` leaves float32.
         base["dtype"] = dtype
@@ -763,7 +688,8 @@ def build_torchsim_relaxer(
         shared_model = try_extract_torchsim_model_from_mace_calculator(calculator)
         fields = build_torchsim_params("MACE", {"model_name": mace_model_name})
         fields["model"] = shared_model
-        fields["dispersion_xc"] = getattr(calculator, "dispersion_xc", None)
+        if hasattr(calculator, "dispersion_xc"):
+            fields["dispersion_xc"] = calculator.dispersion_xc
         base.update(fields)
 
     if torchsim_params:
@@ -911,7 +837,7 @@ class TorchSimBatchRelaxer:
     optimizer_kwargs: dict | None = None  # forwarded as **optimizer_kwargs to step-fn
     runner_kwargs: dict | None = None
     seed: int | None = None
-    dispersion_xc: str | None = DISPERSION_UNSET
+    dispersion_xc: DispersionXC = DISPERSION_UNSET
     target_point_group: str | None = None
     symmetry_tol: float = 1e-3
 
@@ -927,6 +853,8 @@ class TorchSimBatchRelaxer:
             # Match production presets / TS path: FP32 is enough for geometry
             # optimization to fmax=0.05 eV/Å and is much faster on GPU.
             self.dtype = torch.float32
+        else:
+            self.dtype = _torch_dtype(self.dtype)
 
         # Optional seeding: mutates the global torch RNG (see ``seed`` docstring).
         # Deterministic algorithms are not forced, to avoid CuBLAS constraints.
@@ -959,35 +887,34 @@ class TorchSimBatchRelaxer:
                 self.model, self.device, self.dtype
             )
         self._sync_device_dtype_from_model()
-        self._patch_model_for_cuda()
         _apply_torchsim_workarounds(self.model)
         if self.dispersion_xc is not None:
             self.model = wrap_model_with_r2scan_d3(self.model)
             _apply_torchsim_workarounds(self.model)
 
         device_type = torch.device(self.device).type
-        self._on_cpu = device_type == "cpu"
         self.last_batch_relax_steps: list[int] = []
         self._runner_kwargs = dict(self.runner_kwargs or {})
 
-        # Native batchers probe CUDA memory; CPU raises and MPS is not CUDA.
-        use_in_flight = device_type == "cuda" and self.autobatcher is not False
-        if use_in_flight:
-            cap = self._autobatcher_probe_cap()
-            kw: dict[str, Any] = {
-                "model": self.model,
-                "memory_scales_with": self.memory_scales_with,
-                "max_memory_scaler": self.max_memory_scaler,  # None -> estimate on first use
-                "max_atoms_to_try": cap,
-                "max_memory_padding": self.max_memory_padding,
-            }
-            if self.memory_scales_with == "n_edges":
-                kw["cutoff"] = self.cutoff
-            self._optimize_batcher: Any = self._ts.InFlightAutoBatcher(**kw)  # type: ignore[call-arg]
-            self._static_batcher: Any = self._ts.BinningAutoBatcher(**kw)  # type: ignore[call-arg]
-            self._runner_kwargs["autobatcher"] = self._optimize_batcher
-        else:
-            self._runner_kwargs["autobatcher"] = False
+        if "autobatcher" not in self._runner_kwargs:
+            # Native batchers probe CUDA memory; CPU raises and MPS is not CUDA.
+            use_in_flight = device_type == "cuda" and self.autobatcher is not False
+            if use_in_flight:
+                cap = self._autobatcher_probe_cap()
+                kw: dict[str, Any] = {
+                    "model": self.model,
+                    "memory_scales_with": self.memory_scales_with,
+                    "max_memory_scaler": self.max_memory_scaler,  # None -> estimate on first use
+                    "max_atoms_to_try": cap,
+                    "max_memory_padding": self.max_memory_padding,
+                }
+                if self.memory_scales_with == "n_edges":
+                    kw["cutoff"] = self.cutoff
+                self._optimize_batcher: Any = self._ts.InFlightAutoBatcher(**kw)  # type: ignore[call-arg]
+                self._static_batcher: Any = self._ts.BinningAutoBatcher(**kw)  # type: ignore[call-arg]
+                self._runner_kwargs["autobatcher"] = self._optimize_batcher
+            else:
+                self._runner_kwargs["autobatcher"] = False
 
         self._announced_autobatcher_kinds: set[str] = set()
 
@@ -1082,9 +1009,12 @@ class TorchSimBatchRelaxer:
             left = self._relax_batch_recovering(
                 atoms_list[:mid], steps=steps, same_batch_retry=True
             )
+            left_steps = list(getattr(self, "last_batch_relax_steps", []))
             right = self._relax_batch_recovering(
                 atoms_list[mid:], steps=steps, same_batch_retry=True
             )
+            right_steps = list(getattr(self, "last_batch_relax_steps", []))
+            self.last_batch_relax_steps = left_steps + right_steps
             return left + right
 
     def _prepare_batch_atoms(
@@ -1111,7 +1041,14 @@ class TorchSimBatchRelaxer:
         )
 
         ts_fix = build_torchsim_fixatoms_from_ase_batch(atoms_seq, self.device)
-        ts_bond = build_torchsim_fixbondlengths_from_ase_batch(atoms_seq, self.device)
+        fixed_indices = (
+            getattr(ts_fix, "atom_idx", None) if ts_fix is not None else None
+        )
+        ts_bond = build_torchsim_fixbondlengths_from_ase_batch(
+            atoms_seq,
+            self.device,
+            fixed_atom_indices=fixed_indices,
+        )
         ts_pg = build_torchsim_point_group_from_ase_batch(
             atoms_seq,
             self.target_point_group,
@@ -1349,7 +1286,9 @@ class TorchSimBatchRelaxer:
                 "TorchSim optimize did not return energy information"
             )
 
-        energies = [float(val) for val in energies_tensor.detach().cpu().tolist()]
+        energies = [
+            float(val) for val in energies_tensor.detach().cpu().reshape(-1).tolist()
+        ]
 
         forces_tensor = getattr(state, "forces", None)
         forces_list = None
@@ -1437,25 +1376,3 @@ class TorchSimBatchRelaxer:
         """
         memo[id(self)] = self
         return self
-
-    def _patch_model_for_cuda(self) -> None:
-        """Ensure TorchSim models handle CUDA atomic numbers safely."""
-        setup_fn = getattr(self.model, "setup_from_system_idx", None)
-        if setup_fn is None or getattr(self.model, "_scgo_setup_patched", False):
-            return
-
-        @functools.wraps(setup_fn)
-        def patched_setup(atomic_numbers, system_idx):
-            original_device = None
-            if hasattr(atomic_numbers, "is_cuda") and atomic_numbers.is_cuda:
-                original_device = atomic_numbers.device
-                atomic_numbers = atomic_numbers.cpu()
-            result = setup_fn(atomic_numbers, system_idx)
-            if original_device is not None and hasattr(self.model, "atomic_numbers"):
-                self.model.atomic_numbers = self.model.atomic_numbers.to(
-                    original_device,
-                )
-            return result
-
-        self.model.setup_from_system_idx = patched_setup  # type: ignore[assignment]
-        self.model._scgo_setup_patched = True

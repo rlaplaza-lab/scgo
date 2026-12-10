@@ -204,7 +204,8 @@ def test_create_mutation_operators_two_block_tags_omit_distort() -> None:
     )
     tmpl = Atoms(symbols=comp, positions=np.zeros((4, 3)), pbc=False)
     blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, [0, 1, 2, 3]), ratio_of_covalent_radii=0.7
+        get_all_atom_types(tmpl, list({int(z) for z in tmpl.get_atomic_numbers()})),
+        ratio_of_covalent_radii=0.7,
     )
     ops, name_map = create_mutation_operators(
         composition=comp,
@@ -230,7 +231,8 @@ def test_create_mutation_operators_freeze_omits_ads_distort_ops() -> None:
     )
     tmpl = Atoms(symbols=comp, positions=np.zeros((6, 3)), pbc=False)
     blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, [0, 1, 2, 3, 4, 5]), ratio_of_covalent_radii=0.7
+        get_all_atom_types(tmpl, list({int(z) for z in tmpl.get_atomic_numbers()})),
+        ratio_of_covalent_radii=0.7,
     )
     _ops, name_map = create_mutation_operators(
         composition=comp,

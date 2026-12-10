@@ -45,6 +45,7 @@ class UMA(InnerDelegatingCalculator):
         model_name: str = DEFAULT_UMA_MODEL,
         task_name: str | None = DEFAULT_UMA_TASK,
         device: str | None = None,
+        inference_settings: Any = "default",
         **kwargs: Any,
     ) -> None:
         ensure_mace_uma_not_both_installed()
@@ -64,6 +65,7 @@ class UMA(InnerDelegatingCalculator):
 
         self.model_name = model_name
         self.task_name = task_name
+        self.inference_settings = inference_settings
         # Store the resolved device so downstream helpers (e.g. TorchSim model
         # extraction) can honour an explicit device="cpu" instead of guessing.
         self.device = dev
@@ -71,6 +73,7 @@ class UMA(InnerDelegatingCalculator):
             FAIRChemCalculator.from_model_checkpoint(
                 model_name,
                 task_name=task_name,
+                inference_settings=inference_settings,
                 device=dev,
             )
         )
@@ -118,6 +121,13 @@ def try_extract_torchsim_model_from_uma_calculator(
     except ImportError:
         return None
 
+    if getattr(calculator, "inference_settings", None) == "default":
+        logger.debug(
+            "Skipping FairChem predictor reuse for inference_settings='default' "
+            "(single-system Nitro preset); TorchSim will load a batched predictor"
+        )
+        return None
+
     inner = getattr(calculator, "_inner", None)
     if inner is None:
         return None
@@ -131,9 +141,11 @@ def try_extract_torchsim_model_from_uma_calculator(
         task_name = getattr(inner, "task_name", None)
 
     try:
-        device = getattr(predictor, "device", None)
+        device_raw = getattr(calculator, "device", None)
+        if device_raw is None:
+            device_raw = getattr(predictor, "device", None)
         device = torch.device(
-            resolve_torch_device(device, allow_mps=False, backend_name="UMA")
+            resolve_torch_device(device_raw, allow_mps=False, backend_name="UMA")
         )
 
         model = FairChemModel.__new__(FairChemModel)

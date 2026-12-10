@@ -20,7 +20,7 @@ from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import DEFAULT_FMAX_THRESHOLD
 from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.symmetry.constraints import (
@@ -45,6 +45,7 @@ from scgo.utils.rng_helpers import create_child_rng, ensure_rng_or_create
 from scgo.utils.validation import (
     validate_atoms,
     validate_calculator_attached,
+    validate_integer,
     validate_positive,
 )
 
@@ -154,6 +155,8 @@ def simple_go(
     validate_atoms(atoms)
     calculator = validate_calculator_attached(atoms, "simple optimization")
     validate_positive("fmax", fmax, strict=True)
+    validate_integer("niter_local_relaxation", niter_local_relaxation)
+    validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     rng = ensure_rng_or_create(rng)
 
     n_atoms = len(atoms)
@@ -186,11 +189,35 @@ def simple_go(
     )
 
     try:
-        a_optimized = database_retry(
-            da.get_an_unrelaxed_candidate,
-            config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
-        )
+        try:
+            a_optimized = database_retry(
+                da.get_an_unrelaxed_candidate,
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+        except ValueError:
+            a_optimized = None
+        if a_optimized is None:
+            seed = atoms.copy()
+            seed.calc = None
+            seed.info.setdefault("key_value_pairs", {})
+            seed.info.setdefault("data", {})
+            if run_id is not None:
+                set_tags(seed, run_id=run_id)
+            database_retry(
+                lambda: da.add_unrelaxed_candidate(seed, description="initial: seed"),
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+            a_optimized = database_retry(
+                da.get_an_unrelaxed_candidate,
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+        if a_optimized is None:
+            raise SCGORuntimeError(
+                "simple_go could not obtain an unrelaxed candidate from database"
+            )
         if _break_coincident_atoms(a_optimized, create_child_rng(rng)):
             logger.warning(
                 "Coincident atoms in starting geometry: applied a random "
@@ -203,7 +230,7 @@ def simple_go(
                     a_optimized,
                     point_group=exact_pg,
                     tol=symmetry_tol,
-                    n_slab=0,
+                    n_slab=n_slab if n_slab is not None else 0,
                     adsorbate_definition=adsorbate_definition,
                 )
             except SCGOValidationError as exc:
@@ -232,25 +259,7 @@ def simple_go(
             verbosity=verbosity,
         )
 
-        if run_id is not None and a_optimized is not None:
-            set_tags(a_optimized, run_id=run_id)
-
-        database_retry(
-            lambda: da.add_relaxed_step(a_optimized),
-            config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
-        )
-
-        all_minima = collect_run_minima(
-            da,
-            run_id=run_id,
-            ga_eligible_default=True,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
-        )
-
-        if not all_minima:
-            return []
-
+        is_valid = True
         try:
             validate_minimum_structure(
                 a_optimized,
@@ -271,9 +280,23 @@ def simple_go(
                 ),
             )
         except SCGOValidationError as exc:
+            is_valid = False
             logger.warning("simple_go rejecting invalid relaxed structure (%s)", exc)
-            return []
 
+        if is_valid:
+            set_tags(a_optimized, ga_eligible=True, run_id=run_id)
+            database_retry(
+                lambda: da.add_relaxed_step(a_optimized),
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+
+        all_minima = collect_run_minima(
+            da,
+            run_id=run_id,
+            ga_eligible_default=True,
+            exception_types=HPC_DATABASE_EXCEPTIONS,
+        )
         return all_minima
 
     finally:

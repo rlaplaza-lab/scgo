@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 from ase import Atoms
+from ase.geometry import find_mic
 
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
@@ -14,6 +15,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _pca_sorted_eigenvectors,
     _prepare_mobile_target,
 )
+from scgo.exceptions import SCGOValidationError
 from scgo.system_types import SystemType
 
 __all__ = ["InPlaneSlideMutation"]
@@ -51,12 +53,20 @@ class InPlaneSlideMutation(MutationOperator):
         system_type: SystemType,
         surface_normal_axis=2,
         max_displacement=2.0,
-        min_displacement=1.0,
+        min_displacement=None,
         target_tags=None,
         rng=None,
         verbose=False,
         max_inner_attempts=1000,
     ):
+        max_disp = float(max_displacement)
+        min_disp = (
+            min(1.0, max_disp) if min_displacement is None else float(min_displacement)
+        )
+        if max_disp < min_disp:
+            raise SCGOValidationError(
+                f"max_displacement ({max_disp}) must be >= min_displacement ({min_disp})"
+            )
         self._init_operator(
             verbose,
             rng,
@@ -66,24 +76,32 @@ class InPlaneSlideMutation(MutationOperator):
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
-        self.max_displacement = max_displacement
-        self.min_displacement = min_displacement
+        self.max_displacement = max_disp
+        self.min_displacement = min_disp
         self.max_inner_attempts = max_inner_attempts
         self.last_attempt_count = 0
 
     def _candidate_shift_vectors(self, slab, positions, in_plane):
-        if self.max_displacement <= 1e-12:
+        if (
+            self.max_displacement <= 1e-12
+            or self.max_displacement < self.min_displacement
+        ):
             return []
 
         max_candidates = max(1, min(int(self.max_inner_attempts), 12))
         positions_2d = positions[:, in_plane]
         center_2d = np.mean(positions_2d, axis=0)
-        directions = []
+        directions: list[np.ndarray] = []
         primary_direction = None
 
         if len(slab) > 0:
-            slab_2d = slab.get_positions()[:, in_plane]
-            delta = center_2d - slab_2d
+            center_3d = np.mean(positions, axis=0)
+            raw_delta = center_3d - slab.get_positions()
+            if bool(np.any(slab.get_pbc())):
+                mic_delta, _ = find_mic(raw_delta, slab.get_cell(), slab.get_pbc())
+                delta = np.asarray(mic_delta, dtype=float)[:, in_plane]
+            else:
+                delta = raw_delta[:, in_plane]
             distance_sq = np.sum(delta * delta, axis=1)
             nearest = np.argsort(distance_sq)[: min(8, len(distance_sq))]
             if len(nearest) > 0:
@@ -123,7 +141,7 @@ class InPlaneSlideMutation(MutationOperator):
             0.5 * self.max_displacement,
             self.min_displacement,
         )
-        magnitudes = []
+        magnitudes: list[float] = []
         for value in raw_magnitudes:
             if value < self.min_displacement - 1e-9:
                 continue
@@ -132,7 +150,7 @@ class InPlaneSlideMutation(MutationOperator):
             if any(abs(value - existing) <= 1e-8 for existing in magnitudes):
                 continue
             magnitudes.append(float(value))
-        candidate_shifts = []
+        candidate_shifts: list[np.ndarray] = []
         for magnitude in magnitudes:
             for direction in ordered_directions:
                 if magnitude <= 1e-12:

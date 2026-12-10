@@ -4,24 +4,24 @@ from __future__ import annotations
 
 
 import numpy as np
-from ase import Atoms
 
 from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
     periodic_sheet_tag_to_skip,
 )
 from scgo.ase_ga_patches.mutations._common import (
-    _mutation_steric_score,
     MutationOperator,
     _accept_connected_candidate,
     _accept_connected_kwargs,
     _append_unique_unit_vector,
-    _fails_only_slab_clash,
+    _classify_connected_candidate,
     _filter_unique_tags,
     _geometry_candidate_directions,
+    _mutation_steric_score,
     _pca_sorted_eigenvectors,
     _random_unit_vector,
-    _reanchor_mobile_to_slab,
+    _reanchor_positions_to_slab,
+    split_slab_and_mobile,
 )
 from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
@@ -120,19 +120,21 @@ class RotationalMutation(MutationOperator):
         self.last_attempt_count = 0
 
     def _candidate_rotation_axes(self, positions):
-        candidates = []
+        candidates: list[np.ndarray] = []
         if len(positions) == 2:
             bond = positions[1] - positions[0]
-            bond /= np.linalg.norm(bond)
-            for alt in (
-                np.array([1.0, 0.0, 0.0]),
-                np.array([0.0, 1.0, 0.0]),
-                np.array([0.0, 0.0, 1.0]),
-            ):
-                axis = np.cross(bond, alt)
-                norm = np.linalg.norm(axis)
-                if norm > 1e-12:
-                    _append_unique_unit_vector(candidates, axis / norm)
+            bond_norm = float(np.linalg.norm(bond))
+            if bond_norm > 1e-12:
+                bond = bond / bond_norm
+                for alt in (
+                    np.array([1.0, 0.0, 0.0]),
+                    np.array([0.0, 1.0, 0.0]),
+                    np.array([0.0, 0.0, 1.0]),
+                ):
+                    axis = np.cross(bond, alt)
+                    norm = float(np.linalg.norm(axis))
+                    if norm > 1e-12:
+                        _append_unique_unit_vector(candidates, axis / norm)
         else:
             centered = positions - np.mean(positions, axis=0)
             if len(centered) > 1:
@@ -202,11 +204,17 @@ class RotationalMutation(MutationOperator):
 
     def _place_trial(self, mobile, positions, slab):
         trial = mobile.copy()
-        trial.set_positions(positions)
+        trial.set_constraint()
         if self._policy.uses_surface:
-            return _reanchor_mobile_to_slab(
-                mobile, trial, slab, self.surface_normal_axis
+            positions = _reanchor_positions_to_slab(
+                mobile.get_positions(),
+                positions,
+                slab,
+                self.surface_normal_axis,
             )
+            trial.set_positions(positions, apply_constraint=False)
+            return trial
+        trial.set_positions(positions, apply_constraint=False)
         trial.center()
         return trial
 
@@ -245,40 +253,68 @@ class RotationalMutation(MutationOperator):
         diff = rotated[:, None, :] - positions[stationary][None, :, :]
         axial = diff @ axis
         plane = np.linalg.norm(diff - axial[..., None] * axis, axis=2)
-        height = (positions[cap][:, None, :] - positions[stationary][None, :, :]) @ axis
         required = _blmin_matrix(numbers[cap], self.blmin, numbers[stationary])
         missing = np.sqrt(np.maximum(required * required - plane * plane, 0.0))
-        need = np.where(plane < required, np.maximum(0.0, missing - height), 0.0)
+        need = np.where(plane < required, np.maximum(0.0, missing - axial), 0.0)
         newpos[cap] = rotated + float(need.max()) * axis
         return newpos
 
     def _twist_mobile(self, slab, mobile):
-        """Rotate a few outer atoms about the nearest core atom. Large angles first."""
-        positions = mobile.get_positions()
-        numbers = mobile.get_atomic_numbers()
-        if len(positions) < 3:
+        """Rotate a few outer atoms or tag groups about the nearest core atom."""
+        if len(mobile) < 3:
             return None
-        center = np.mean(positions, axis=0)
+        work = mobile.copy()
+        work.set_constraint()
+        if self.use_tags:
+            gather_atoms_by_tag(
+                work,
+                skip_tag=periodic_sheet_tag_to_skip(self.system_type),
+            )
+        positions = work.get_positions()
+        numbers = work.get_atomic_numbers()
+        orig_tags = work.get_tags()
+
+        unique_tags = _filter_unique_tags(np.unique(orig_tags), self.target_tags)
+        if unique_tags is None:
+            return None
+        eligible_mask = np.isin(orig_tags, unique_tags)
+        eligible_indices = np.flatnonzero(eligible_mask)
+        if len(eligible_indices) < 3:
+            return None
+
+        if self.use_tags:
+            units = [np.flatnonzero(orig_tags == tag) for tag in unique_tags]
+            if len(units) < 2:
+                return None
+            n_cap_units = min(max(1, len(units) // 2), 4, len(units) - 1)
+        else:
+            units = [np.array([int(idx)], dtype=int) for idx in eligible_indices]
+            n_cap_units = min(4, len(units) - 2)
+            if n_cap_units < 2:
+                n_cap_units = min(2, len(units) - 1)
+
+        unit_centers = np.asarray(
+            [np.mean(positions[unit], axis=0) for unit in units], dtype=float
+        )
+        center = np.mean(positions[eligible_indices], axis=0)
         angles = self._twist_angles()
         n_normals = max(1, min(4, int(self.max_inner_attempts) // len(angles)))
         normals = _geometry_candidate_directions(
-            positions, center, slab, self.rng, n_normals
+            unit_centers, center, slab, self.rng, n_normals
         )
         accept_kwargs = _accept_connected_kwargs(self, slab)
         self.last_attempt_count = 0
         best_slab: tuple[float, np.ndarray] | None = None
-        # At least two atoms stay in the core, so this is not a rigid turn
-        # about a single vertex.
-        n_cap = min(4, len(positions) - 2)
-        if n_cap < 2:
-            n_cap = min(2, len(positions) - 1)
+        all_indices = np.arange(len(positions), dtype=int)
         for normal in normals:
-            signed = np.dot(positions - center, normal)
+            signed = np.dot(unit_centers - center, normal)
             if float(np.ptp(signed)) <= 1e-6:
                 continue
             order = np.argsort(signed)
-            cap = order[-n_cap:]
-            core = order[:-n_cap]
+            cap = np.concatenate([units[int(u)] for u in order[-n_cap_units:]])
+            core = np.setdiff1d(all_indices, cap, assume_unique=False)
+            if core.size == 0:
+                continue
             delta = positions[core][:, None, :] - positions[cap][None, :, :]
             distances = np.linalg.norm(delta, axis=2)
             core_index, _cap_index = np.unravel_index(
@@ -290,13 +326,11 @@ class RotationalMutation(MutationOperator):
                     positions, numbers, normal, cap, pivot, angle=angle
                 )
                 self.last_attempt_count += 1
-                trial = self._place_trial(mobile, newpos, slab)
-                accepted = _accept_connected_candidate(mobile, trial, **accept_kwargs)
-                if accepted is not None:
-                    return slab + accepted
-                if not self._policy.uses_surface:
-                    continue
-                if not _fails_only_slab_clash(mobile, trial, **accept_kwargs):
+                trial = self._place_trial(work, newpos, slab)
+                status = _classify_connected_candidate(work, trial, **accept_kwargs)
+                if status == "accepted":
+                    return slab + trial
+                if status != "slab_clash" or not self._policy.uses_surface:
                     continue
                 score = _mutation_steric_score(
                     trial.get_positions(), numbers, slab, self.blmin
@@ -310,27 +344,29 @@ class RotationalMutation(MutationOperator):
         if shifted is None:
             return None
         self.last_attempt_count += 1
-        trial = mobile.copy()
-        trial.set_positions(shifted)
-        accepted = _accept_connected_candidate(mobile, trial, **accept_kwargs)
+        trial = work.copy()
+        trial.set_constraint()
+        trial.set_positions(shifted, apply_constraint=False)
+        accepted = _accept_connected_candidate(work, trial, **accept_kwargs)
         if accepted is not None:
             return slab + accepted
         return None
 
     def mutate_twist(self, atoms):
         """Twist the mobile cluster even when multi-atom tags are present."""
-        count = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[: len(atoms) - count]
-        mobile = atoms[len(atoms) - count :]
+        slab, mobile, count = split_slab_and_mobile(atoms, self.n_top)
+        if count == 0:
+            return None
         return self._twist_mobile(slab, mobile)
 
     def mutate(self, atoms):
         """Does the actual mutation."""
-        N = len(atoms) if self.n_top is None else self.n_top
-        slab = atoms[: len(atoms) - N]
-        atoms = atoms[len(atoms) - N :]
+        slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
+        if n_mobile == 0:
+            return None
 
-        mutant = atoms.copy()
+        mutant = top.copy()
+        mutant.set_constraint()
         gather_atoms_by_tag(
             mutant,
             skip_tag=periodic_sheet_tag_to_skip(self.system_type),
@@ -357,13 +393,14 @@ class RotationalMutation(MutationOperator):
             # Without a slab, rotating a group that spans the whole mobile region
             # is a rigid-body move of the entire (re-centred) cluster. Untagged
             # clusters have one such group, so twist a subset instead.
-            n_mobile = len(mutant)
             indices = {
                 tag: hits for tag, hits in indices.items() if len(hits) < n_mobile
             }
 
         if not indices:
-            return self._twist_mobile(slab, atoms)
+            if self.target_tags is not None or self.tags is not None:
+                return None
+            return self._twist_mobile(slab, top)
 
         n_rot = int(np.ceil(len(indices) * self.fraction))
         if n_rot > 0 and len(indices) > 0:
@@ -392,29 +429,21 @@ class RotationalMutation(MutationOperator):
         for score, newpos in ranked:
             self.last_attempt_count += 1
             if self._policy.uses_surface:
-                newpos = _reanchor_mobile_to_slab(
-                    mutant,
-                    Atoms(
-                        numbers=numbers,
-                        positions=newpos,
-                        cell=mutant.get_cell(),
-                        pbc=mutant.get_pbc(),
-                        tags=mutant.get_tags(),
-                    ),
-                    slab,
-                    self.surface_normal_axis,
-                ).get_positions()
-            mutant.set_positions(newpos)
+                newpos = _reanchor_positions_to_slab(
+                    pos, newpos, slab, self.surface_normal_axis
+                )
+            mutant.set_positions(newpos, apply_constraint=False)
             if not self._policy.uses_surface:
                 mutant.center()
 
-            accepted = _accept_connected_candidate(atoms, mutant, **accept_kwargs)
-            if accepted is not None:
-                return slab + accepted
-            slab_only = self._policy.uses_surface and _fails_only_slab_clash(
-                atoms, mutant, **accept_kwargs
-            )
-            if slab_only and (best_slab is None or score < best_slab[0]):
+            status = _classify_connected_candidate(top, mutant, **accept_kwargs)
+            if status == "accepted":
+                return slab + mutant
+            if (
+                status == "slab_clash"
+                and self._policy.uses_surface
+                and (best_slab is None or score < best_slab[0])
+            ):
                 best_slab = (score, mutant.get_positions().copy())
 
         if best_slab is None:
@@ -423,8 +452,8 @@ class RotationalMutation(MutationOperator):
         if shifted is None:
             return None
         self.last_attempt_count += 1
-        mutant.set_positions(shifted)
-        accepted = _accept_connected_candidate(atoms, mutant, **accept_kwargs)
+        mutant.set_positions(shifted, apply_constraint=False)
+        accepted = _accept_connected_candidate(top, mutant, **accept_kwargs)
         if accepted is not None:
             return slab + accepted
         return None

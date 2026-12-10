@@ -26,6 +26,7 @@ from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.constants import DEFAULT_FMAX_THRESHOLD
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.provenance import output_json_provenance
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
@@ -33,12 +34,16 @@ from scgo.utils.rng_helpers import ensure_rng_or_create
 def _validate_combined(
     combined: Atoms, config: ClusterAdsorbateConfig
 ) -> tuple[bool, str]:
+    min_dist_factor = max(
+        float(config.structure_min_distance_factor), BLMIN_RATIO_DEFAULT
+    )
     return validate_combined_cluster_structure(
         combined,
-        min_distance_factor=config.structure_min_distance_factor,
+        min_distance_factor=min_dist_factor,
         connectivity_factor=config.structure_connectivity_factor,
         check_clashes=config.structure_check_clashes,
         check_connectivity=config.structure_check_connectivity,
+        use_mic=bool(any(combined.pbc)),
     )
 
 
@@ -70,6 +75,13 @@ def relax_metal_cluster_with_adsorbate(
     n_frag = len(fragment_template)
     if n_frag == 0:
         raise SCGOValidationError("fragment_template must be non-empty")
+
+    for i, j in bond_pairs:
+        if not (0 <= i < n_frag and 0 <= j < n_frag):
+            raise SCGOValidationError(
+                f"Invalid fragment-local bond pair ({i}, {j}) "
+                f"for fragment with {n_frag} atoms"
+            )
 
     ref_syms = fragment_template.get_chemical_symbols()
 
@@ -143,11 +155,12 @@ def relax_metal_cluster_with_adsorbate(
                 "Combined structure failed validation after relax: " + err1
             )
 
+    use_mic = bool(any(combined.pbc))
     bond_lengths: dict[tuple[int, int], float] = {}
     for i, j in bond_pairs:
         gi, gj = n_core + i, n_core + j
         key = (min(i, j), max(i, j))
-        bond_lengths[key] = float(combined.get_distance(gi, gj))
+        bond_lengths[key] = float(combined.get_distance(gi, gj, mic=use_mic))
 
     info: dict[str, Any] = {
         "initial_energy": e0,
@@ -193,5 +206,7 @@ def relax_metal_cluster_with_adsorbate(
         and sym[n_core] == "O"
         and sym[n_core + 1] == "H"
     ):
-        info["oh_distance"] = float(combined.get_distance(n_core, n_core + 1))
+        info["oh_distance"] = float(
+            combined.get_distance(n_core, n_core + 1, mic=use_mic)
+        )
     return combined, info

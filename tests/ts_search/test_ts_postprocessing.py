@@ -520,7 +520,7 @@ def test_run_transition_state_search_records_minima_provenance(monkeypatch, tmp_
     assert get_tag(ts_atoms, "ts_connects_minima") == "0_1"
 
 
-def test_run_transition_state_search_resolves_neb_steps_auto(monkeypatch):
+def test_run_transition_state_search_resolves_neb_steps_auto(monkeypatch, tmp_path):
     """When neb_steps is 'auto' the runner resolves it using the helper."""
     from ase import Atoms
 
@@ -530,11 +530,23 @@ def test_run_transition_state_search_resolves_neb_steps_auto(monkeypatch):
     comp = ["Pt", "Pt", "Pt"]
     expected = auto_niter_ts(comp)
 
-    # Fake minima loader and pair selection
+    pt3_a = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]],
+        cell=[15.0, 15.0, 15.0],
+        pbc=False,
+    )
+    pt3_b = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [5.4, 0.0, 0.0]],
+        cell=[15.0, 15.0, 15.0],
+        pbc=False,
+    )
+
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.load_minima_by_composition",
         lambda _ts_output_dir, _composition, **_kwargs: {
-            "Pt3": [(0.0, Atoms("Pt3")), (0.1, Atoms("Pt3"))]
+            "Pt3": [(0.0, pt3_a.copy()), (0.1, pt3_b.copy())]
         },
     )
     monkeypatch.setattr(
@@ -542,10 +554,13 @@ def test_run_transition_state_search_resolves_neb_steps_auto(monkeypatch):
         lambda minima, **kwargs: [(0, 1)],
     )
 
+    called: list[dict] = []
+
     def fake_find_transition_state(*args, **kwargs):
-        # Ensure neb_steps has been resolved to an int
-        assert isinstance(kwargs.get("neb_steps"), int)
-        assert kwargs.get("neb_steps") == expected
+        called.append(kwargs)
+        neb_cfg = kwargs["neb_cfg"]
+        assert isinstance(neb_cfg.neb_steps, int)
+        assert neb_cfg.neb_steps == expected
         return {"pair_id": "0_1", "status": "failed", "neb_converged": False}
 
     monkeypatch.setattr(
@@ -565,13 +580,17 @@ def test_run_transition_state_search_resolves_neb_steps_auto(monkeypatch):
     run_transition_state_search(
         comp,
         system_type="gas_cluster",
+        output_dir=str(tmp_path),
         params={"calculator": "EMT", "calculator_kwargs": {}},
         verbosity=0,
         dedupe_minima=False,
     )
+    assert len(called) == 1
 
 
-def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(monkeypatch):
+def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(
+    monkeypatch, tmp_path
+):
     """Ensure torchsim_params['max_steps']='auto' is resolved before NEB/TorchSim use."""
     from ase import Atoms
 
@@ -580,6 +599,29 @@ def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(monkeypatch
 
     comp = ["Pt", "Pt", "Pt", "Pt"]
     expected = auto_niter_ts(comp)
+
+    pt4_a = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.7, 0.0, 0.0],
+            [1.35, 2.34, 0.0],
+            [1.35, 0.78, 2.20],
+        ],
+        cell=[15.0, 15.0, 15.0],
+        pbc=False,
+    )
+    pt4_b = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.7, 0.0, 0.0],
+            [1.35, 2.34, 0.0],
+            [4.05, 2.34, 0.0],
+        ],
+        cell=[15.0, 15.0, 15.0],
+        pbc=False,
+    )
 
     class FakeRelaxer:
         def __init__(self, **kwargs):
@@ -594,7 +636,7 @@ def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(monkeypatch
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.load_minima_by_composition",
         lambda _ts_output_dir, _composition, **_kwargs: {
-            "Pt4": [(0.0, Atoms("Pt4")), (0.1, Atoms("Pt4"))]
+            "Pt4": [(0.0, pt4_a.copy()), (0.1, pt4_b.copy())]
         },
     )
     monkeypatch.setattr(
@@ -602,8 +644,12 @@ def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(monkeypatch
         lambda minima, **kwargs: [(0, 1)],
     )
 
+    called: list[dict] = []
+
     def fake_find_transition_state(*args, **kwargs):
-        ts_params = kwargs.get("torchsim_params") or {}
+        called.append(kwargs)
+        neb_cfg = kwargs["neb_cfg"]
+        ts_params = neb_cfg.torchsim_params or {}
         assert isinstance(ts_params.get("max_steps"), int)
         assert ts_params.get("max_steps") == expected
         return {"pair_id": "0_1", "status": "failed", "neb_converged": False}
@@ -630,12 +676,14 @@ def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(monkeypatch
     run_transition_state_search(
         ["Pt", "Pt", "Pt", "Pt"],
         system_type="gas_cluster",
+        output_dir=str(tmp_path),
         params={"calculator": "EMT", "calculator_kwargs": {}},
         use_torchsim=True,
         torchsim_params={"max_steps": "auto", "force_tol": 0.05},
         verbosity=0,
         dedupe_minima=False,
     )
+    assert len(called) == 1
 
 
 def test_run_transition_state_search_rejects_buried_surface_ts(monkeypatch, tmp_path):

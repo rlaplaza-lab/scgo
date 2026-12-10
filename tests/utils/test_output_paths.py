@@ -2,6 +2,11 @@
 
 from pathlib import Path
 
+import pytest
+from ase.build import fcc111
+
+from scgo.exceptions import SCGOValidationError
+from scgo.surface.config import SurfaceSystemConfig
 from scgo.utils.output_paths import (
     calculator_slug_from_go_params,
     formula_searches_dir,
@@ -12,6 +17,7 @@ from scgo.utils.output_paths import (
     resolve_go_ts_pipeline_paths,
     resolve_ts_campaign_paths,
 )
+from scgo.utils.path_keys import resolve_run_path_key
 
 
 def test_formula_dirs():
@@ -222,3 +228,76 @@ def test_campaign_root_equivalence(tmp_path):
 
     assert ts_search_minima == expected_searches
     assert ts_search_results == expected_ts
+
+
+@pytest.mark.parametrize(
+    "bad_segment",
+    ["", "   ", ".", "..", "../escape", "a/b", r"a\b", "Pt5\x00evil"],
+)
+def test_path_traversal_rejected_in_output_paths(tmp_path, bad_segment):
+    with pytest.raises(SCGOValidationError):
+        formula_searches_dir(tmp_path, bad_segment)
+    with pytest.raises(SCGOValidationError):
+        formula_ts_results_dir(tmp_path, bad_segment)
+    with pytest.raises(SCGOValidationError):
+        resolve_campaign_root_from_args(
+            None, output_root=tmp_path, path_key=bad_segment
+        )
+    with pytest.raises(SCGOValidationError):
+        resolve_campaign_root_from_args(
+            None, output_root=tmp_path, output_stem=bad_segment, path_key="Pt5"
+        )
+    with pytest.raises(SCGOValidationError):
+        resolve_campaign_root_from_args(
+            None, output_root=tmp_path, path_key="Pt5", calc_slug=bad_segment
+        )
+
+
+def test_resolve_ts_campaign_paths_honors_output_dir_with_explicit_searches(tmp_path):
+    """Explicit searches_dir and explicit output_dir must not discard output_dir."""
+    source_searches = tmp_path / "source_campaign" / "Pt5_searches"
+    source_searches.mkdir(parents=True)
+    target_root = tmp_path / "target_campaign"
+    target_root.mkdir(parents=True)
+
+    campaign, minima, ts = resolve_ts_campaign_paths(
+        target_root,
+        "Pt5",
+        searches_dir=source_searches,
+    )
+    assert campaign == target_root.resolve()
+    assert minima == source_searches.resolve()
+    assert ts == (target_root / "Pt5_ts_results").resolve()
+
+
+def test_resolve_go_campaign_and_pipeline_normalize_relative_paths(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    got = resolve_go_campaign_searches_dir("rel_parent", "Pt5")
+    assert got == (tmp_path / "rel_parent" / "Pt5_searches").resolve()
+    assert got.is_absolute()
+
+    searches, ts = resolve_go_ts_pipeline_paths("rel_campaign", "Pt5")
+    assert searches == (tmp_path / "rel_campaign" / "Pt5_searches").resolve()
+    assert ts == (tmp_path / "rel_campaign" / "Pt5_ts_results").resolve()
+
+
+def test_resolve_run_path_key_infers_system_type_from_params_and_validates():
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
+    sc = SurfaceSystemConfig(slab=slab, name="pt111")
+
+    key = resolve_run_path_key(
+        ["Au", "Au"],
+        params={"system_type": "surface_cluster", "surface_config": sc},
+    )
+    assert key == "Au2_pt111"
+
+    with pytest.raises(SCGOValidationError, match="without system_type"):
+        resolve_run_path_key(["Au", "Au"], surface_config=sc)
+
+    with pytest.raises(SCGOValidationError, match="Unsupported system_type"):
+        resolve_run_path_key(
+            ["Au", "Au"],
+            params={"system_type": "not_a_type", "surface_config": sc},
+        )

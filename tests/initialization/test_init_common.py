@@ -11,12 +11,17 @@ This module contains tests for:
 - Mode switching and fallbacks
 """
 
+import logging
+import os
 import sqlite3
+import time
 from pathlib import Path
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.constraints import FixAtoms
 from ase.db import connect
 
 from scgo.database import get_global_cache
@@ -50,6 +55,8 @@ from scgo.initialization.geometry_helpers import (
 )
 from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
+    KDTREE_THRESHOLD,
+    MAX_REASONABLE_CELL_SIDE,
     MIN_DISTANCE_FACTOR_DEFAULT,
 )
 from scgo.initialization.initializers import (
@@ -181,16 +188,19 @@ class TestCellSideComputation:
         # This is a sanity check - exact value depends on implementation
         assert side_with_efficiency > 0
 
-    def test_large_cell_side_warning(self):
-        """Test that warning is issued for very large cell sides."""
-        # Use very large composition that will definitely exceed threshold
-        # With packing efficiency, 10000 atoms should produce ~200-300 Å cell side
-        # So we need even more or larger vacuum to trigger warning
-        comp = ["Pt"] * 50000  # Very large composition
-        side = compute_cell_side(comp, vacuum=500.0)  # Large vacuum to ensure warning
-        # Just verify it computes (warning may or may not trigger
-        # depending on exact calculation)
-        assert side > 0
+    def test_large_cell_side_warning(self, caplog):
+        """Test that a WARNING is issued when cell_side exceeds MAX_REASONABLE_CELL_SIDE."""
+        comp = ["Pt"] * 50000
+        with caplog.at_level(
+            logging.WARNING, logger="scgo.initialization.initializers"
+        ):
+            side = compute_cell_side(comp, vacuum=900.0)
+        assert side > MAX_REASONABLE_CELL_SIDE
+        assert any(
+            "exceeds reasonable threshold" in r.getMessage()
+            and r.levelno == logging.WARNING
+            for r in caplog.records
+        )
 
     def test_compute_cell_side_nan_vdw_fallback(self):
         """Test cell side for elements with NaN vdw_radii in ASE (e.g., Co, Fe, Ru).
@@ -295,20 +305,54 @@ class TestCacheBehavior:
         # Should have same results
         assert len(facets1) == len(facets2)
 
-    def test_database_cache_mtime_based(self, tmp_path, pt2_atoms):
-        """Test database cache uses mtime for invalidation."""
+    def test_database_cache_mtime_based(self, tmp_path, monkeypatch, pt2_atoms):
+        """Database cache hits on unchanged file and invalidates on file modification."""
+        from scgo.initialization import candidate_discovery as cd_mod
+
         db_path = tmp_path / "test.db"
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+            db.write(
+                pt2,
+                relaxed=True,
+                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
+                gaid=1,
+            )
         _stamp_init_test_db(db_path)
 
-        # First call
-        _, entries1 = _load_db_candidates(str(db_path))
+        load_calls = 0
+        real_load = cd_mod._load_candidates_from_file
 
-        # Second call immediately should use cache
+        def _counting_load(*args, **kwargs):
+            nonlocal load_calls
+            load_calls += 1
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr(cd_mod, "_load_candidates_from_file", _counting_load)
+        get_global_cache().clear_namespace("db_candidates")
+
+        _, entries1 = _load_db_candidates(str(db_path))
         _, entries2 = _load_db_candidates(str(db_path))
-        assert len(entries1) == len(entries2)
+        assert len(entries1) == 1
+        assert len(entries2) == 1
+        assert load_calls == 1
+
+        # Modify DB file (add a second final candidate + advance mtime)
+        with connect(str(db_path)) as db:
+            pt2_b = pt2_atoms.copy()
+            pt2_b.positions[1, 0] += 0.3
+            db.write(
+                pt2_b,
+                relaxed=True,
+                key_value_pairs={"raw_score": -11.0, "final_unique_minimum": True},
+                gaid=2,
+            )
+        future = time.time() + 2.0
+        os.utime(db_path, (future, future))
+
+        _, entries3 = _load_db_candidates(str(db_path))
+        assert len(entries3) == 2
+        assert load_calls == 2
 
     def test_load_candidates_from_file_primary_failure_propagates(
         self, tmp_path, monkeypatch, pt2_atoms
@@ -385,10 +429,18 @@ class TestCacheBehavior:
             )
         _stamp_init_test_db(db_path)
 
+        # Default require_final=True matches extract_minima_from_database_file default
+        extracted_final = extract_minima_from_database_file(
+            str(db_path), run_id="runx", require_final=True
+        )
+        discovered_final = _load_candidates_from_file(str(db_path))
+        assert len(discovered_final) == len(extracted_final) == 1
+
+        # Explicit require_final=False matches extract_minima_from_database_file(..., require_final=False)
         extracted = extract_minima_from_database_file(
             str(db_path), run_id="runx", require_final=False
         )
-        discovered = _load_candidates_from_file(str(db_path))
+        discovered = _load_candidates_from_file(str(db_path), require_final=False)
 
         assert len(discovered) == len(extracted)
         discovered_sorted = sorted(discovered, key=lambda item: item[1])
@@ -399,20 +451,73 @@ class TestCacheBehavior:
             assert energy == exp_energy
             assert atoms.get_chemical_symbols() == exp_atoms.get_chemical_symbols()
 
-    def test_composition_cache_behavior(self, tmp_path, pt2_atoms):
-        """Test composition cache behavior."""
+    def test_composition_cache_behavior(self, tmp_path, monkeypatch, pt2_atoms):
+        """Composition cache reuses results on repeat query and isolates cached atoms."""
+        from scgo.initialization import candidate_discovery as cd_mod
+
         db_path = _discovery_db_path(tmp_path, "Pt2")
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+            db.write(
+                pt2,
+                relaxed=True,
+                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
+                gaid=1,
+            )
         _stamp_init_test_db(db_path)
+
+        db_loads = 0
+        real_load_db = cd_mod._load_db_candidates
+
+        def _counting_load_db(*args, **kwargs):
+            nonlocal db_loads
+            db_loads += 1
+            return real_load_db(*args, **kwargs)
+
+        monkeypatch.setattr(cd_mod, "_load_db_candidates", _counting_load_db)
+        get_global_cache().clear_namespace("composition")
 
         target1 = ["Pt", "Pt", "Pt"]
         candidates1 = _find_smaller_candidates(target1, str(db_path))
+        assert "Pt2" in candidates1 and len(candidates1["Pt2"]) == 1
+        assert db_loads == 1
 
-        # Same target should use cache
+        # Mutate returned atoms' nested key_value_pairs to prove cache isolation
+        candidates1["Pt2"][0][1].info["key_value_pairs"]["final_unique_minimum"] = False
+        candidates1["Pt2"][0][1].info["key_value_pairs"]["corrupted"] = "yes"
+
+        # Second call hits composition cache (no extra DB load) and returns clean tags
         candidates2 = _find_smaller_candidates(target1, str(db_path))
-        assert candidates1 == candidates2 or len(candidates1) == len(candidates2)
+        assert db_loads == 1
+        assert "Pt2" in candidates2 and len(candidates2["Pt2"]) == 1
+        kvp = candidates2["Pt2"][0][1].info["key_value_pairs"]
+        assert kvp.get("final_unique_minimum") is True
+        assert "corrupted" not in kvp
+
+    def test_load_db_candidates_isolates_nested_key_value_pairs(
+        self, tmp_path, pt2_atoms
+    ):
+        """Mutating atoms.info['key_value_pairs'] from _load_db_candidates does not pollute cache."""
+        db_path = tmp_path / "iso.db"
+        with connect(str(db_path)) as db:
+            db.write(
+                pt2_atoms.copy(),
+                relaxed=True,
+                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
+                gaid=1,
+            )
+        _stamp_init_test_db(db_path)
+
+        _, entries1 = _load_db_candidates(str(db_path))
+        assert len(entries1) == 1
+        entries1[0][2].info["key_value_pairs"]["final_unique_minimum"] = False
+        entries1[0][2].info["key_value_pairs"]["mutated"] = True
+
+        _, entries2 = _load_db_candidates(str(db_path))
+        assert len(entries2) == 1
+        kvp = entries2[0][2].info["key_value_pairs"]
+        assert kvp.get("final_unique_minimum") is True
+        assert "mutated" not in kvp
 
     def test_hash_collision_detection(self, rng):
         """Test that hash collisions are detected and handled correctly."""
@@ -454,7 +559,12 @@ class TestCacheBehavior:
         db_path = tmp_path / "test.db"
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+            db.write(
+                pt2,
+                relaxed=True,
+                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
+                gaid=1,
+            )
         _stamp_init_test_db(db_path)
 
         results = []
@@ -468,9 +578,9 @@ class TestCacheBehavior:
                 mtime, entries = f.result()
                 results.append((mtime, len(entries)))
 
-        # All should succeed and return identical results
+        # All should succeed and return identical non-empty results
         assert len(results) == 10, "All threads should complete"
-        assert all(r == results[0] for r in results), (
+        assert all(r == results[0] and r[1] == 1 for r in results), (
             "All threads should get same cached result"
         )
 
@@ -506,29 +616,27 @@ class TestPerformanceOptimizations:
 
     @pytest.mark.slow
     def test_clash_checking_uses_kdtree_for_large_clusters(self, rng):
-        """Test that clash checking uses KDTree for large clusters."""
-        # Create a large cluster (30 atoms, triggers KDTree path at 50+)
-        # More lenient connectivity factor for large clusters (30+ atoms)
+        """Clash checking runs the KDTree path (>= KDTREE_THRESHOLD atoms) and validates."""
         large_factor = 2.0
+        n_atoms = KDTREE_THRESHOLD
         atoms = create_initial_cluster(
-            ["Pt"] * 30,
+            ["Pt"] * n_atoms,
             rng=rng,
+            mode="random_spherical",
             placement_radius_scaling=1.5,
             min_distance_factor=0.4,
             connectivity_factor=large_factor,
         )
+        assert len(atoms) >= KDTREE_THRESHOLD
 
-        # Should use KDTree optimization and complete without errors
-        # Verify validation works correctly (may use different factor for validation)
         is_valid, msg = validate_cluster_structure(
             atoms,
             min_distance_factor=0.4,
-            connectivity_factor=CONNECTIVITY_FACTOR,
+            connectivity_factor=large_factor,
             check_clashes=True,
             check_connectivity=True,
         )
-        assert isinstance(is_valid, bool)
-        assert isinstance(msg, str)
+        assert is_valid is True, f"Large cluster validation failed: {msg}"
 
     def test_sort_atoms_by_element_early_exit(self, rng):
         """Test that _sort_atoms_by_element exits early if already sorted."""
@@ -803,6 +911,28 @@ class TestBoltzmannSample:
         result = _boltzmann_sample(candidates, rng)
         assert result is not None
 
+    def test_filters_non_finite_energies(self, rng):
+        """Non-finite energies (NaN, inf) are ignored rather than corrupting weights."""
+        a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        a2 = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
+        a3 = Atoms("Pt2", positions=[[0, 0, 0], [2.7, 0, 0]])
+        candidates = [(float("nan"), a1), (float("inf"), a2), (-10.0, a3)]
+        result = _boltzmann_sample(candidates, rng)
+        assert result is not None
+        energy, _atoms = result
+        assert energy == pytest.approx(-10.0)
+
+        # All non-finite energies -> returns None cleanly
+        all_bad = [(float("nan"), a1), (float("-inf"), a2)]
+        assert _boltzmann_sample(all_bad, rng) is None
+
+    @pytest.mark.parametrize("bad_temp", [0.0, -1.0, float("nan"), float("inf")])
+    def test_invalid_temperature_raises(self, rng, bad_temp):
+        """Non-positive or non-finite explicit temperatures raise SCGOValidationError."""
+        atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        with pytest.raises(SCGOValidationError, match="finite and positive"):
+            _boltzmann_sample([(-10.0, atoms)], rng, temperature=bad_temp)
+
 
 class TestReorderClusterToComposition:
     """Tests for composition-canonical atom ordering."""
@@ -908,15 +1038,25 @@ class TestLoadDbCandidates:
         db_path = tmp_path / "test.db"
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+            db.write(
+                pt2,
+                relaxed=True,
+                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
+                gaid=1,
+            )
 
             pt3 = pt3_atoms.copy()
-            db.write(pt3, relaxed=True, key_value_pairs={"raw_score": -15.0}, gaid=2)
+            db.write(
+                pt3,
+                relaxed=True,
+                key_value_pairs={"raw_score": -15.0, "final_unique_minimum": True},
+                gaid=2,
+            )
         _stamp_init_test_db(db_path)
 
         mtime, entries = _load_db_candidates(str(db_path))
         assert mtime > 0
-        assert len(entries) > 0
+        assert len(entries) == 2
         for symbols, energy, atoms in entries:
             assert isinstance(symbols, tuple)
             assert isinstance(energy, float)
@@ -927,7 +1067,12 @@ class TestLoadDbCandidates:
         db_path = tmp_path / "test.db"
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+            db.write(
+                pt2,
+                relaxed=True,
+                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
+                gaid=1,
+            )
         _stamp_init_test_db(db_path)
 
         # First call
@@ -939,7 +1084,7 @@ class TestLoadDbCandidates:
         assert abs(mtime1 - mtime2) < 0.01, (
             f"mtime should be approximately equal: {mtime1} vs {mtime2}"
         )
-        assert len(entries1) == len(entries2)
+        assert len(entries1) == len(entries2) == 1
 
     def test_invalid_entry_handling(self, tmp_path):
         """Test handling of database entries with missing keys."""
@@ -1041,87 +1186,64 @@ class TestFindSmallerCandidates:
                 )
 
     def test_cache_invalidation(self, tmp_path, pt2_atoms):
-        """Test cache invalidation on file changes."""
+        """Test cache invalidation automatically detects new final rows in the same DB."""
         db_path = _discovery_db_path(tmp_path, "Pt2")
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
             # not final - should not be considered by seed finder
             db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+        _stamp_init_test_db(db_path)
 
-            # First call
-            target = ["Pt", "Pt", "Pt"]
-            _find_smaller_candidates(target, str(db_path))
+        target = ["Pt", "Pt", "Pt"]
+        candidates1 = _find_smaller_candidates(target, str(db_path))
+        assert candidates1 == {}
 
-            # Modify database: add a final-tagged candidate
+        # Modify database: add a final-tagged candidate
+        with connect(str(db_path)) as db:
             pt_new = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
-            pt_new.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
             db.write(
                 pt_new,
                 relaxed=True,
                 key_value_pairs={"raw_score": -11.0, "final_unique_minimum": True},
                 gaid=3,
             )
-        _stamp_init_test_db(db_path)
 
-        # Ensure filesystem mtime changes so the cache sees the update
-        import os
+        future = time.time() + 2.0
+        os.utime(str(db_path), (future, future))
 
-        os.utime(str(db_path), None)
-
-        # Second call should see new (final) entry; filesystem caching may
-        # prevent immediate detection on some filesystems, so only assert
-        # correct return type here to avoid flaky behavior.
         candidates2 = _find_smaller_candidates(target, str(db_path))
-        assert isinstance(candidates2, dict)
+        assert "Pt2" in candidates2
+        assert len(candidates2["Pt2"]) == 1
+        assert candidates2["Pt2"][0][0] == pytest.approx(11.0)
 
     def test_finds_smaller_candidates_requires_final_flag(self, tmp_path, pt2_atoms):
-        """Ensure non-final relaxed candidates are ignored by seed finder."""
+        """Ensure non-final relaxed candidates are ignored and final ones are found."""
         db_path = _discovery_db_path(tmp_path, "Pt2", "test2.db")
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
             db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+        _stamp_init_test_db(db_path)
 
-            target = ["Pt", "Pt", "Pt", "Pt"]  # Pt4
-            candidates = _find_smaller_candidates(target, str(db_path))
-            # No final-tagged entries -> should be empty
-            assert candidates == {}
+        target = ["Pt", "Pt", "Pt", "Pt"]  # Pt4
+        candidates = _find_smaller_candidates(target, str(db_path))
+        assert candidates == {}
 
-            # Now add a final-tagged candidate and verify it is found
+        # Now add a final-tagged candidate to the same DB and verify automatic refresh
+        with connect(str(db_path)) as db:
             pt2_final = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
-            pt2_final.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = (
-                True
-            )
             db.write(
                 pt2_final,
                 relaxed=True,
                 key_value_pairs={"raw_score": -9.0, "final_unique_minimum": True},
                 gaid=2,
             )
-        _stamp_init_test_db(db_path)
+        future = time.time() + 2.0
+        os.utime(str(db_path), (future, future))
 
-        # Note: cache canonical mtime may prevent immediate detection of the
-        # newly added candidate in the same file. We only assert the function
-        # returns a dict to avoid flaky behaviour across file systems.
-        # (A fresh database file would demonstrate detection reliably.)
-        candidates = _find_smaller_candidates(target, str(db_path))
-        assert isinstance(candidates, dict)
-
-        # Create a fresh database file with a final-tagged candidate to verify
-        # that final candidates are discoverable (avoids cache timing issues).
-        db3_path = _discovery_db_path(tmp_path, "Pt2", "test2b.db")
-        with connect(str(db3_path)) as db3:
-            rf = Atoms("Pt2", positions=[[0, 0, 0], [3.0, 0, 0]])
-            rf.info.setdefault("key_value_pairs", {})["final_unique_minimum"] = True
-            db3.write(
-                rf,
-                relaxed=True,
-                key_value_pairs={"raw_score": -8.0, "final_unique_minimum": True},
-                gaid=4,
-            )
-        _stamp_init_test_db(db3_path)
-
-        candidates_fresh = _find_smaller_candidates(target, str(db3_path))
-        assert sum(len(lst) for lst in candidates_fresh.values()) >= 1
+        candidates_after = _find_smaller_candidates(target, str(db_path))
+        assert "Pt2" in candidates_after
+        assert len(candidates_after["Pt2"]) == 1
+        assert candidates_after["Pt2"][0][0] == pytest.approx(9.0)
 
 
 class TestClassifySeedGeometry:
@@ -1235,34 +1357,31 @@ class TestAddAtomsToClusterIteratively:
         assert len(result) == 2
 
     def test_placement_failure_returns_none(self, rng):
-        """Test that placement failure returns None."""
+        """Test that impossible placement constraints return None."""
         base = Atoms("Pt", positions=[[0, 0, 0]])
-        # Try to place many atoms in very small space
-        # May return None if placement fails
-        # (This test is probabilistic, may sometimes succeed)
-        _add_atoms_to_cluster_iteratively(
+        result = _add_atoms_to_cluster_iteratively(
             base,
             ["Pt"] * 50,
             min_distance_factor=1.0,
             placement_radius_scaling=0.01,
             rng=rng,
         )
+        assert result is None
 
     def test_connectivity_failure_returns_none(self, rng):
-        """Test that connectivity failure returns None."""
+        """Test that impossible connectivity constraints return None."""
         base = Atoms("Pt", positions=[[0, 0, 0]])
-        # Use very strict connectivity factor
-        # May return None if connectivity check fails
-        # (This test is probabilistic)
-        VERY_STRICT_FACTOR = 0.1  # Very strict for testing failure cases
-        _add_atoms_to_cluster_iteratively(
+        # Bond cutoff (0.1) is strictly below clash floor (0.5), so no placement
+        # can be simultaneously clash-free and connected.
+        result = _add_atoms_to_cluster_iteratively(
             base,
             ["Pt", "Pt"],
             min_distance_factor=0.5,
             placement_radius_scaling=1.2,
             rng=rng,
-            connectivity_factor=VERY_STRICT_FACTOR,
+            connectivity_factor=0.1,
         )
+        assert result is None
 
     def test_batch_mode_used_for_large_clusters(self, rng):
         """Test that batch mode is used for clusters with ≥4 atoms."""
@@ -1780,14 +1899,158 @@ class TestExactMatchReuse:
         glob = self._build_db(tmp_path, rng)
         _sub, exact = _discover_all_candidates(["Pt"] * 5, glob)
         rng2 = np.random.default_rng(0)
-        atoms = _try_exact_match(["Pt"] * 5, exact, rng2)
+        cell_side = compute_cell_side(["Pt"] * 5)
+        atoms = _try_exact_match(["Pt"] * 5, exact, rng2, cell_side=cell_side)
         assert atoms is not None
         assert len(atoms) == 5
         assert get_tag(atoms, "final_unique_minimum") is None
         assert get_tag(atoms, "scgo_reused_from_previous_search") is True
+        assert atoms.info.get("scgo_validation_complete") is True
+        assert np.allclose(np.diag(atoms.get_cell()), [cell_side] * 3)
 
         # Wrong composition yields no exact candidate.
-        assert _try_exact_match(["Au"] * 2, exact, rng2) is None
+        assert _try_exact_match(["Au"] * 2, exact, rng2, cell_side=15.0) is None
+
+    def test_try_exact_match_clean_cell_and_strips_stale_state(self, rng):
+        """_try_exact_match clears stale calc/constraints/PBC/run tags and centers in cubic cell."""
+        pt5 = create_initial_cluster(["Pt"] * 5, mode="random_spherical", rng=rng)
+        dirty = pt5.copy()
+        dirty.set_cell([9.0, 11.0, 13.0])
+        dirty.set_pbc([True, True, True])
+        dirty.set_constraint(FixAtoms(indices=[0, 1]))
+        dirty.calc = SinglePointCalculator(dirty, energy=-42.0)
+        dirty.info["gaid"] = 99
+        dirty.info["confid"] = 88
+        dirty.info["relaxed"] = True
+        set_tags(
+            dirty,
+            final_unique_minimum=True,
+            final_id=7,
+            potential_energy=-42.0,
+            raw_score=42.0,
+            relaxed=True,
+            gaid=99,
+            confid=88,
+            systems_row_id=123,
+            run_id="old_run",
+            source_db="/old/path.db",
+            scgo_source_db="/orig/run.db",
+            scgo_source_run_id="run_001",
+        )
+
+        target_cell_side = 22.5
+        reused = _try_exact_match(
+            ["Pt"] * 5,
+            {"Pt5": [(-42.0, dirty)]},
+            np.random.default_rng(0),
+            cell_side=target_cell_side,
+        )
+        assert reused is not None
+        assert reused.calc is None
+        assert reused.constraints == []
+        assert not np.any(reused.get_pbc())
+        assert np.allclose(reused.get_cell(), np.eye(3) * target_cell_side)
+        assert np.allclose(
+            reused.get_center_of_mass(), [target_cell_side / 2.0] * 3, atol=0.5
+        )
+        assert reused.info.get("scgo_validation_complete") is True
+
+        # Only provenance tags remain; all stale run tags are stripped
+        kvp = reused.info.get("key_value_pairs", {})
+        assert set(kvp.keys()) == {
+            "scgo_reused_from_previous_search",
+            "scgo_source_db",
+            "scgo_source_run_id",
+        }
+        assert kvp["scgo_reused_from_previous_search"] is True
+        assert kvp["scgo_source_db"] == "/orig/run.db"
+        assert kvp["scgo_source_run_id"] == "run_001"
+        for stale_key in ("gaid", "confid", "relaxed", "final_id", "systems_row_id"):
+            assert stale_key not in reused.info
+
+    def test_plan_short_circuits_and_validates_allocations(self, rng, monkeypatch):
+        """Verify n_atoms<=2 / target_point_group short-circuits, template batch caching, and guards."""
+        from scgo.initialization import initializers as init_mod
+        from scgo.utils.phase_logging import InitDiagnosticsCollector
+
+        # 1. n_atoms <= 2 skips DB and template discovery
+        def _forbid_discovery(*_args, **_kwargs):
+            raise AssertionError("Discovery should be skipped")
+
+        monkeypatch.setattr(init_mod, "_discover_all_candidates", _forbid_discovery)
+        monkeypatch.setattr(init_mod, "_prepare_template_candidates", _forbid_discovery)
+
+        plan_dimer = plan_batch_initialization(["Pt", "Pt"], 3, rng, mode="smart")
+        assert plan_dimer.allocations == [("random_spherical", None)] * 3
+        assert plan_dimer.discovery_templates is None
+
+        # 2. target_point_group short-circuits before DB/template discovery even for n_atoms > 2
+        plan_pg = plan_batch_initialization(
+            ["Pt"] * 6, 4, rng, mode="smart", target_point_group="Oh"
+        )
+        assert plan_pg.allocations == [("random_spherical", None)] * 4
+        assert plan_pg.discovery_templates is None
+
+        # 3. Empty BatchInitPlan.allocation_for raises SCGOValidationError
+        empty_plan = BatchInitPlan(
+            allocations=[],
+            discovery_templates=None,
+            precomputed_candidates_by_formula={},
+            valid_seed_combinations=[],
+        )
+        with pytest.raises(SCGOValidationError, match="no allocations"):
+            empty_plan.allocation_for(0)
+
+        # 4. Invalid allocation strategy raises SCGOValidationError
+        with pytest.raises(SCGOValidationError, match="Unsupported strategy"):
+            create_initial_cluster_batch(
+                ["Pt"] * 4,
+                n_structures=1,
+                rng=rng,
+                allocation=("bogus_strategy", None),
+            )
+
+        # 5. n_structures == 1 with emit_diagnostics=True clears InitDiagnosticsCollector
+        #    even when a fallback was recorded during the single-structure call.
+        InitDiagnosticsCollector.reset()
+        exact_fallback_plan = BatchInitPlan(
+            allocations=[("exact", None)],
+            discovery_templates=None,
+            precomputed_candidates_by_formula={},
+            valid_seed_combinations=[],
+        )
+        create_initial_cluster(
+            ["Pt"] * 4,
+            rng=rng,
+            mode="smart",
+            plan=exact_fallback_plan,
+            emit_diagnostics=True,
+        )
+        assert InitDiagnosticsCollector._fallback_records == []
+        assert InitDiagnosticsCollector._placement_failures == []
+
+    def test_template_batch_prepares_templates_once(self, rng, monkeypatch):
+        """mode='template' batch prepares template candidates once, not n_structures times."""
+        from scgo.initialization import initializers as init_mod
+
+        calls = 0
+        real_prepare = init_mod._prepare_template_candidates
+
+        def _counting_prepare(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(init_mod, "_prepare_template_candidates", _counting_prepare)
+        batch = create_initial_cluster_batch(
+            ["Pt"] * 6,
+            n_structures=5,
+            rng=rng,
+            mode="template",
+            n_jobs=1,
+        )
+        assert len(batch) == 5
+        assert calls == 1
 
     def test_gas_phase_exact_allocation_and_fallback(self, tmp_path, rng):
         """Explicit 'exact' allocation reuses a prior minimum; falls back if none."""

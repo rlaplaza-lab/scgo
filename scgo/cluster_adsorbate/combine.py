@@ -22,6 +22,6 @@ def expand_cubic_cell_to_fit(atoms: Atoms, margin: float) -> None:
     if len(pos) == 0:
         return
     span = float(np.max(pos.max(axis=0) - pos.min(axis=0)))
-    side = max(span + margin, margin)
+    side = span + margin
     atoms.set_cell([side, side, side])
     atoms.center()

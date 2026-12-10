@@ -7,51 +7,20 @@ seamless integration with global optimization workflows.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
 from typing import Any
 
 import numpy as np
-import torch
-
-from scgo.utils.mlip_extras import (
-    ensure_mace_uma_not_both_installed,
-    infer_model_name_from_calculator,
-)
-
-
-@contextmanager
-def torch_load_weights_only_false() -> Iterator[None]:
-    """Temporarily force ``torch.load(..., weights_only=False)``.
-
-    MACE checkpoints and e3nn ``constants.pt`` pickle full graphs / custom
-    globals; PyTorch 2.6+ defaults ``weights_only=True`` and rejects them.
-    The patch is restored on exit so the rest of the process keeps the
-    safer default. SCGO only loads foundation checkpoints from trusted
-    sources (same policy as upstream MACE).
-    """
-    orig_load = torch.load
-
-    def _load(*args: Any, **kwargs: Any) -> Any:
-        kwargs["weights_only"] = False
-        return orig_load(*args, **kwargs)
-
-    torch.load = _load  # type: ignore[method-assign]
-    try:
-        yield
-    finally:
-        torch.load = orig_load  # type: ignore[method-assign]
-
-
-# e3nn/o3/_wigner.py unpickles constants.pt via torch.load at import time.
-# Patch only for the duration of the mace import.
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
 from scgo.calculators.dispersion import (
     DISPERSION_UNSET,
     MATPES_R2SCAN_MODEL,
+    DispersionXC,
     make_r2scan_d3_model,
     r2scan_d3_energy_forces,
     resolve_mace_dispersion_xc,
@@ -60,8 +29,74 @@ from scgo.calculators.inner_calculator import InnerDelegatingCalculator
 from scgo.calculators.torch_device import resolve_torch_device
 from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.logging import get_logger
+from scgo.utils.mlip_extras import (
+    ensure_mace_uma_not_both_installed,
+    infer_model_name_from_calculator,
+)
+
+torch: Any
+try:
+    import torch as _torch
+
+    torch = _torch
+except ImportError:
+    torch = None  # PyTorch unavailable; module still importable.
 
 logger = get_logger(__name__)
+
+_TORCH_LOAD_LOCK = threading.RLock()
+_TORCH_LOAD_ACTIVE_DEPTH: dict[int, int] = {}
+_TORCH_LOAD_ORIG: Any | None = None
+
+
+def _scoped_torch_load(*args: Any, **kwargs: Any) -> Any:
+    tid = threading.get_ident()
+    with _TORCH_LOAD_LOCK:
+        orig = _TORCH_LOAD_ORIG
+        active = _TORCH_LOAD_ACTIVE_DEPTH.get(tid, 0) > 0
+    if active:
+        kwargs.setdefault("weights_only", False)
+    if orig is None:  # pragma: no cover - defensive fallback
+        return torch.load(*args, **kwargs)
+    return orig(*args, **kwargs)
+
+
+@contextmanager
+def torch_load_weights_only_false() -> Iterator[None]:
+    """Temporarily default ``torch.load(..., weights_only=False)`` on this thread.
+
+    MACE checkpoints and e3nn ``constants.pt`` pickle full graphs / custom
+    globals; PyTorch 2.6+ defaults ``weights_only=True`` and rejects them.
+    Thread-safe and reentrant: only threads currently inside this context get
+    ``weights_only=False`` defaulted, other threads see the unmodified
+    ``torch.load`` behavior, and the original function is restored once the last
+    active thread exits. SCGO only loads foundation checkpoints from trusted
+    sources (same policy as upstream MACE).
+    """
+    global _TORCH_LOAD_ORIG
+    if torch is None:
+        yield
+        return
+
+    tid = threading.get_ident()
+    with _TORCH_LOAD_LOCK:
+        if not _TORCH_LOAD_ACTIVE_DEPTH:
+            _TORCH_LOAD_ORIG = torch.load
+            torch.load = _scoped_torch_load
+        _TORCH_LOAD_ACTIVE_DEPTH[tid] = _TORCH_LOAD_ACTIVE_DEPTH.get(tid, 0) + 1
+    try:
+        yield
+    finally:
+        with _TORCH_LOAD_LOCK:
+            remaining = _TORCH_LOAD_ACTIVE_DEPTH.get(tid, 1) - 1
+            if remaining <= 0:
+                _TORCH_LOAD_ACTIVE_DEPTH.pop(tid, None)
+            else:
+                _TORCH_LOAD_ACTIVE_DEPTH[tid] = remaining
+            if not _TORCH_LOAD_ACTIVE_DEPTH and _TORCH_LOAD_ORIG is not None:
+                torch.load = _TORCH_LOAD_ORIG
+                _TORCH_LOAD_ORIG = None
+
 
 _MISSING_MACE_MSG = (
     "mace-torch is not installed. Install with: pip install 'scgo[mace]' "
@@ -106,7 +141,7 @@ class MACE(InnerDelegatingCalculator):
         model_name: str = MATPES_R2SCAN_MODEL,
         device: str | None = None,
         default_dtype: str = "float64",
-        dispersion_xc: str | None = DISPERSION_UNSET,
+        dispersion_xc: DispersionXC = DISPERSION_UNSET,
         **kwargs,
     ):
         """Initializes the MACE calculator.
@@ -138,8 +173,8 @@ class MACE(InnerDelegatingCalculator):
         )
 
         # Resolve model name to URL if it's a MaceUrls enum member
-        if hasattr(MaceUrls, model_name):
-            model_selector = getattr(MaceUrls, model_name)
+        if model_name in MaceUrls.__members__:
+            model_selector: str = MaceUrls[model_name]
         else:
             model_selector = model_name
 
@@ -169,11 +204,11 @@ class MACE(InnerDelegatingCalculator):
         self.implemented_properties = list(type(self).implemented_properties)
 
     @property
-    def _mace_calc(self) -> Calculator:
+    def _mace_calc(self) -> Calculator | None:
         return self._inner
 
     @_mace_calc.setter
-    def _mace_calc(self, value: Calculator) -> None:
+    def _mace_calc(self, value: Calculator | None) -> None:
         self._inner = value
 
     def calculate(
@@ -183,18 +218,27 @@ class MACE(InnerDelegatingCalculator):
         system_changes: list[str] = all_changes,
     ) -> None:
         """Run MACE via the inner calculator, then add r²SCAN D3 if enabled."""
+        if properties is None:
+            properties = list(self.implemented_properties)
         super().calculate(atoms, properties, system_changes)
         atoms = self.atoms
         if self.dispersion_xc is None or atoms is None:
             return
+        want_forces = "forces" in properties and self.results.get("forces") is not None
+        want_energy = "energy" in properties and (
+            self.results.get("energy") is not None
+            or self.results.get("free_energy") is not None
+        )
+        if not want_energy and not want_forces:
+            return
 
         d3_energy, d3_forces = self._dispersion_energy_forces(atoms)
         results = dict(self.results)
-        if results.get("energy") is not None:
+        if want_energy and results.get("energy") is not None:
             results["energy"] = float(results["energy"]) + d3_energy
-        if results.get("free_energy") is not None:
+        if want_energy and results.get("free_energy") is not None:
             results["free_energy"] = float(results["free_energy"]) + d3_energy
-        if results.get("forces") is not None:
+        if want_forces:
             forces = np.array(results["forces"], dtype=np.float64, copy=True)
             forces += d3_forces
             results["forces"] = forces

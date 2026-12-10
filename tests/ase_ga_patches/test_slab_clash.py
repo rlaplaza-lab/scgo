@@ -18,6 +18,7 @@ import pytest
 from ase import Atoms
 from ase.build import fcc111, graphene
 from ase.calculators.emt import EMT
+from ase.constraints import FixBondLengths
 from ase_ga.utilities import (
     atoms_too_close,
     atoms_too_close_two_sets,
@@ -38,7 +39,9 @@ from scgo.algorithms.geneticalgorithm_go_torchsim import (
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
     mobile_too_close_no_copy,
+    mobile_too_close_tagged,
 )
+from scgo.ase_ga_patches._vector_utils import append_unique_unit_vector
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
 from scgo.system_types import StructureValidationPolicy
 from scgo.utils.mutation_weights import get_adaptive_mutation_config
@@ -651,3 +654,85 @@ def test_unary_failure_falls_back_to_crossover(monkeypatch):
     _OFFSPRING_WORKER_STATE.clear()
     assert children
     assert all(child["mutation_applied"] is False for child in children)
+
+
+class TestMobileTooCloseTagged:
+    def test_ignores_same_tag_even_with_large_blmin(self):
+        """Same-tag entries are masked with np.inf (not +1e2)."""
+        atoms = Atoms(
+            "OH",
+            positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]],
+            cell=[20.0, 20.0, 20.0],
+            pbc=False,
+            tags=[1, 1],
+        )
+        # Threshold > 100 would falsely trigger under an old +1e2 mask.
+        blmin = {(8, 8): 150.0, (8, 1): 150.0, (1, 1): 150.0}
+        assert not mobile_too_close_tagged(atoms, blmin, system_type="gas_cluster")
+
+    def test_detects_inter_tag_clash(self):
+        atoms = Atoms(
+            "OHOH",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [0.96, 0.0, 0.0],
+                [0.5, 0.0, 0.0],
+                [1.46, 0.0, 0.0],
+            ],
+            cell=[20.0, 20.0, 20.0],
+            pbc=False,
+            tags=[1, 1, 2, 2],
+        )
+        blmin = {(8, 8): 1.2, (8, 1): 1.1, (1, 1): 1.0}
+        assert mobile_too_close_tagged(atoms, blmin, system_type="gas_cluster")
+
+    def test_detects_periodic_image_clash_for_same_tag_across_cell(self):
+        atoms = Atoms(
+            "Pt2",
+            positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+            tags=[1, 2],
+        )
+        assert mobile_too_close_tagged(
+            atoms, {(78, 78): 2.0}, system_type="surface_cluster"
+        )
+
+    def test_fix_bond_lengths_does_not_raise_or_mutate_input(self):
+        atoms = Atoms(
+            "OH",
+            positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+            tags=[1, 1],
+        )
+        atoms.set_constraint(FixBondLengths([(0, 1)]))
+        before = atoms.get_positions().copy()
+        blmin = {(8, 8): 1.5, (8, 1): 1.5, (1, 1): 1.5}
+        assert not mobile_too_close_tagged(
+            atoms, blmin, system_type="surface_adsorbate"
+        )
+        assert np.allclose(atoms.get_positions(), before)
+
+    def test_surface_adsorbate_skips_periodic_sheet_tag_zero(self):
+        """Tag 0 on surface_adsorbate is a periodic sheet and must not be folded."""
+        atoms = Atoms(
+            "C2",
+            positions=[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
+            cell=[8.0, 8.0, 15.0],
+            pbc=[True, True, False],
+            tags=[0, 0],
+        )
+        assert not mobile_too_close_tagged(
+            atoms, {(6, 6): 1.2}, system_type="surface_adsorbate"
+        )
+
+
+def test_append_unique_unit_vector_does_not_mutate_caller_array():
+    vec = np.array([3.0, 4.0, 0.0])
+    original = vec.copy()
+    candidates: list[np.ndarray] = []
+    append_unique_unit_vector(candidates, vec)
+    assert np.array_equal(vec, original)
+    assert len(candidates) == 1
+    assert np.allclose(candidates[0], [0.6, 0.8, 0.0])

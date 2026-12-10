@@ -209,7 +209,7 @@ def test_cluster_start_generator_allocation():
         sig2 = get_structure_signature(a2)
         assert sig1 == sig2, (
             f"Structure {i}: not reproducible. "
-            f"This indicates Metropolis allocation is working correctly."
+            f"This indicates Metropolis allocation is not deterministic."
         )
 
     # Check diversity
@@ -395,8 +395,6 @@ def test_large_batch_validity(rng):
         except AssertionError as e:
             invalid_count += 1
             failures.append((i, str(e)))
-            if len(failures) <= 5:  # Keep first 5 failures for reporting
-                pass
 
     # Allow very small failure rate (< 1%) for edge cases
     failure_rate = invalid_count / n_structures

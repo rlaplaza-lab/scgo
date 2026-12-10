@@ -6,6 +6,8 @@ across different optimization algorithm implementations.
 
 from __future__ import annotations
 
+import math
+import numbers
 from typing import Any
 
 from ase import Atoms
@@ -63,12 +65,18 @@ def validate_positive(name: str, value: float, strict: bool = False) -> None:
         strict: If True, value must be > 0. If False, value must be >= 0.
 
     Raises:
-        SCGOValidationError: If value is not positive (or negative when
-            ``strict`` is False).
+        SCGOValidationError: If value is not a finite real number or is not
+            positive (or negative when ``strict`` is False).
     """
-    if strict and value <= 0:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise SCGOValidationError(
+            f"{name} must be a real number, got {type(value).__name__}"
+        )
+    if not isinstance(value, int) and not math.isfinite(float(value)):
+        raise SCGOValidationError(f"{name} must be finite, got {value}")
+    if strict and not (value > 0):
         raise SCGOValidationError(f"{name} must be positive, got {value}")
-    if not strict and value < 0:
+    if not strict and not (value >= 0):
         raise SCGOValidationError(f"{name} must be non-negative, got {value}")
 
 
@@ -89,6 +97,10 @@ def validate_in_range(
     Raises:
         SCGOValidationError: If value is outside the range.
     """
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise SCGOValidationError(
+            f"{name} must be a real number, got {type(value).__name__}"
+        )
     if not (min_val <= value <= max_val):
         raise SCGOValidationError(
             f"{name} must be between {min_val} and {max_val}, got {value}",
@@ -101,33 +113,55 @@ def validate_integer(name: str, value: Any, strict: bool = True) -> None:
     Args:
         name: Name of parameter for error message.
         value: Value to validate.
-        strict: If True, must be exactly int. If False, allows int-like
-            (float with .0).
+        strict: If True, must be an integral type (non-bool). If False, allows
+            finite int-like floats (e.g., 5.0).
 
     Raises:
         SCGOValidationError: If value is not an integer.
     """
-    if isinstance(value, int):
+    if isinstance(value, bool):
+        raise SCGOValidationError(
+            f"Input '{name}' must be an integer, got {type(value).__name__}"
+        )
+    if isinstance(value, numbers.Integral):
         return
     if strict:
         raise SCGOValidationError(
             f"Input '{name}' must be an integer, got {type(value).__name__}"
         )
-    if not (isinstance(value, float) and value.is_integer()):
+    if not (
+        isinstance(value, numbers.Real)
+        and math.isfinite(float(value))
+        and float(value).is_integer()
+    ):
         raise SCGOValidationError(
             f"Input '{name}' must be an integer, got {type(value).__name__}"
         )
 
 
 def validate_surface_normal_axis(axis: int) -> int:
-    """Require ``surface_normal_axis`` to be 0, 1, or 2."""
-    if axis not in (0, 1, 2):
+    """Require ``surface_normal_axis`` to be an integer 0, 1, or 2."""
+    if isinstance(axis, bool) or not isinstance(axis, numbers.Integral):
+        raise SCGOValidationError(
+            f"surface_normal_axis must be an integer 0, 1, or 2, got {axis!r}"
+        )
+    axis_int = int(axis)
+    if axis_int not in (0, 1, 2):
         raise SCGOValidationError(f"surface_normal_axis must be 0, 1, or 2, got {axis}")
-    return axis
+    return axis_int
 
 
 def as_int_like(label: str, value: Any) -> int:
     """Coerce ``value`` to ``int`` or raise :class:`SCGOValidationError`."""
+    if isinstance(value, bool):
+        raise SCGOValidationError(f"{label} must be int-like, got {value!r}")
+    if isinstance(value, numbers.Integral):
+        return int(value)
+    if isinstance(value, numbers.Real):
+        as_float = float(value)
+        if not math.isfinite(as_float) or not as_float.is_integer():
+            raise SCGOValidationError(f"{label} must be int-like, got {value!r}")
+        return int(as_float)
     try:
         return int(value)
     except (TypeError, ValueError) as e:
@@ -190,7 +224,14 @@ def validate_composition(
             "Provide a list of atomic symbols, e.g., ['Pt', 'Pt', 'Pt'] for Pt₃.",
         )
 
-    if not all(isinstance(s, str) for s in composition):
-        raise SCGOValidationError(
-            "composition must contain only string element symbols"
-        )
+    for symbol in composition:
+        if not isinstance(symbol, str):
+            raise SCGOValidationError(
+                "composition must contain only string element symbols"
+            )
+        if not symbol.strip():
+            raise SCGOValidationError(
+                "composition must not contain empty or whitespace-only symbols"
+            )
+        if "/" in symbol or "\\" in symbol or ".." in symbol or "\x00" in symbol:
+            raise SCGOValidationError(f"composition contains unsafe symbol {symbol!r}")

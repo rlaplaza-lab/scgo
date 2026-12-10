@@ -244,7 +244,7 @@ class ParallelNEBBatch:
 
         # Per-NEB optimizer instances (created lazily). Uses ASE optimizers
         # (default: FIRE) so stepping respects NEB forces / spring terms.
-        self._optimizers: dict[int, object] = {}
+        self._optimizers: dict[int, Any] = {}
 
     def _step_optimizer(self, neb_idx: int) -> None:
         """Advance one band's optimizer using the just-computed batched forces.
@@ -304,7 +304,7 @@ class ParallelNEBBatch:
             logger.error("No NEB instances provided to run_optimization")
             return []
 
-        results = [
+        results: list[dict[str, Any]] = [
             {
                 "converged": False,
                 "steps_taken": 0,
@@ -317,11 +317,15 @@ class ParallelNEBBatch:
         ]
 
         step_cap = min(self.max_total_steps, int(max_steps))
-        band_caps = (
-            None
-            if max_steps_per_band is None
-            else [int(cap) for cap in max_steps_per_band]
-        )
+        band_caps: list[int] | None = None
+        if max_steps_per_band is not None:
+            band_caps = [int(cap) for cap in max_steps_per_band]
+            if len(band_caps) != len(self.neb_instances):
+                raise SCGOValidationError(
+                    f"max_steps_per_band length ({len(band_caps)}) must match "
+                    f"number of NEB instances ({len(self.neb_instances)})"
+                )
+            self.active_nebs = [i for i in self.active_nebs if band_caps[i] > 0]
         while self.active_nebs and self.step_count < step_cap:
             unique_images: list[Atoms] = []
             unique_index: dict[tuple, int] = {}
@@ -486,15 +490,17 @@ class ParallelNEBBatch:
         return results
 
     def _refresh_pes_after_optimization(self, results: list[dict[str, Any]]) -> None:
-        """Re-evaluate non-failed NEB images; refresh errors mark bands failed."""
+        """Re-evaluate stale non-failed NEB images; propagate OOM and mark other errors failed."""
         unique_images: list[Atoms] = []
         unique_index: dict[tuple, int] = {}
         neb_image_map: list[tuple[int, int, int]] = []
 
         for neb_idx, neb in enumerate(self.neb_instances):
-            if neb_idx in self.failed_nebs:
+            if neb_idx in self.failed_nebs or neb_idx in self.converged_nebs:
                 continue
             for img_idx, atoms in enumerate(neb.images):
+                if _image_has_cached_forces(atoms):
+                    continue
                 key = _neb_image_dedup_key(atoms)
                 if key not in unique_index:
                     unique_index[key] = len(unique_images)
@@ -507,10 +513,12 @@ class ParallelNEBBatch:
         try:
             unique_results = self.relaxer.relax_batch(unique_images, steps=0)
         except (RuntimeError, ValueError) as e:
+            if is_cuda_oom_error(e):
+                raise
             msg = f"Final NEB PES refresh failed: {e}"
             logger.warning("%s; marking remaining bands as failed", msg)
             for neb_idx in range(len(self.neb_instances)):
-                if neb_idx in self.failed_nebs:
+                if neb_idx in self.failed_nebs or neb_idx in self.converged_nebs:
                     continue
                 self.failed_nebs[neb_idx] = msg
                 results[neb_idx]["failed"] = True
@@ -763,18 +771,31 @@ def run_parallel_neb_search(
     for setup_i, (_ord, _pid, _i, _j, _re, _pe, imgs) in enumerate(setup_pairs):
         if not imgs[-1].info.get("scgo_symmetry_copy"):
             continue
-        if band_energy_lists:
-            product_sp_by_setup[setup_i] = float(band_energy_lists[setup_i][-1])
+        if band_energy_lists and band_energy_lists[setup_i] is not None:
+            band_e = band_energy_lists[setup_i]
+            assert band_e is not None
+            product_sp_by_setup[setup_i] = float(band_e[-1])
         elif _image_has_cached_forces(imgs[-1]):
             product_sp_by_setup[setup_i] = float(_image_potential_energy(imgs[-1]))
         else:
             sym_need_product.append(setup_i)
     if sym_need_product:
-        ep_results = relaxer.relax_batch(
-            [setup_pairs[i][6][-1] for i in sym_need_product], steps=0
+        ep_costs = [len(setup_pairs[i][6][-1]) for i in range(len(setup_pairs))]
+        sym_chunks = chunk_band_indices_by_atom_budget(
+            sym_need_product,
+            ep_costs,
+            neb_cfg.parallel_neb_max_batch_atoms,
         )
-        for local_i, setup_i in enumerate(sym_need_product):
-            product_sp_by_setup[setup_i] = float(ep_results[local_i][0])
+        for sym_chunk in sym_chunks:
+            ep_atoms = [setup_pairs[i][6][-1] for i in sym_chunk]
+            ep_results = relaxer.relax_batch(ep_atoms, steps=0)
+            for setup_i, ep_img, (ep_energy, ep_relaxed) in zip(
+                sym_chunk, ep_atoms, ep_results, strict=True
+            ):
+                attach_singlepoint_from_relax_output(
+                    ep_img, ep_energy, ep_relaxed, require_forces=False
+                )
+                product_sp_by_setup[setup_i] = float(ep_energy)
 
     for setup_i, (pair_ord, pair_id, i, j, react_e, prod_e, images) in enumerate(
         setup_pairs
@@ -843,25 +864,35 @@ def run_parallel_neb_search(
             and (result.get("force_calls") or 0) == 0
             and not result.get("steps_taken")
         )
-        # Non-finite NEB forces (nan/inf fmax) mean the band's geometry and
-        # energies are meaningless even though steps were taken, so finalize must
-        # not turn them into a reported saddle either.
+        # Non-finite NEB forces (nan/inf fmax) or hard optimization failures
+        # mean the band's geometry and energies are meaningless even though
+        # steps were taken, so finalize must not turn them into a reported saddle.
         forces_non_finite = "non-finite" in error_text.lower()
-        band_unusable = batch_never_ran or forces_non_finite
+        hard_failed = bool(summary.get("failed", False))
+        band_unusable = batch_never_ran or forces_non_finite or hard_failed
         if band_unusable:
             result["status"] = "failed"
             result["neb_converged"] = False
+            reason = (
+                "non-finite forces"
+                if forces_non_finite
+                else ("no steps taken" if batch_never_ran else "hard failure")
+            )
             logger.warning(
                 "Parallel NEB band unusable for pair %s (%s): %s",
                 result.get("pair_id"),
-                "non-finite forces" if forces_non_finite else "no steps taken",
+                reason,
                 error_text,
             )
         else:
             try:
 
                 def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
-                    return forces_from_torchsim_batch(relaxer, displaced)
+                    return forces_from_torchsim_batch(
+                        relaxer,
+                        displaced,
+                        max_batch_atoms=neb_cfg.parallel_neb_max_batch_atoms,
+                    )
 
                 _finalize_neb_result(
                     result,
@@ -1085,7 +1116,7 @@ def run_parallel_neb_search(
                         "converged": bool(s2.get("converged", False)),
                         "final_fmax": s2.get("final_fmax", s1.get("final_fmax")),
                         "steps_taken": steps1 + steps2,
-                        "error": s2.get("error") or s1.get("error"),
+                        "error": s2.get("error"),
                         "failed": bool(s2.get("failed", False)),
                     }
             for local_i, neb_i in enumerate(chunk):
@@ -1104,10 +1135,10 @@ def run_parallel_neb_search(
 
     # Timings are averages; pair metadata was already written per chunk.
     for pair_ord, _i, _j in neb_meta:
-        result = pair_results[pair_ord]
-        if result is None:
+        pair_res = pair_results[pair_ord]
+        if pair_res is None:
             raise SCGOValidationError(_MISSING_PAIR_RESULT)
-        result["timings_s"] = {
+        pair_res["timings_s"] = {
             "kind": "neb",
             "total_wall_avg_s": wall_each,
             "neb_optimization_avg_s": neb_each,

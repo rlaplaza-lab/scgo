@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from scgo.database.constants import SYSTEMS_JSON_COLUMN
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGODatabaseError, SCGOFileError, SCGOValidationError
 from scgo.metadata.atoms import get_tag
 from scgo.utils.logging import get_logger
 
@@ -202,9 +202,14 @@ def mark_final_minima_in_db(
                     total_rows_updated += rows_updated_this_db
                     dbs_touched.add(db_key)
                     details[db_key] = details.get(db_key, 0) + rows_updated_this_db
-        except (sqlite3.DatabaseError, OSError, json.JSONDecodeError) as e:
-            logger.warning("Failed marking final minima for %s: %s", db_path, e)
-            continue
+        except sqlite3.DatabaseError as e:
+            raise SCGODatabaseError(
+                f"Failed marking final minima for {db_path}: {e}"
+            ) from e
+        except OSError as e:
+            raise SCGOFileError(
+                f"Failed marking final minima for {db_path}: {e}"
+            ) from e
 
     return {
         "dbs_touched": len(dbs_touched),

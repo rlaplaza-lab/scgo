@@ -479,3 +479,48 @@ def test_is_true_minimum_no_moments_of_inertia_for_periodic(tmp_path, monkeypatc
     )
     assert is_min is True
     assert moi_calls["n"] == 0
+
+
+def test_is_true_minimum_rejects_empty_atoms():
+    assert is_true_minimum(Atoms(), calculator=EMT(), check_hessian=False) is False
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
+def test_is_true_minimum_rejects_non_finite_forces(bad_val):
+    class _BadForceCalc:
+        def get_forces(self, atoms=None):
+            return np.array([[bad_val, 0.0, 0.0]])
+
+    atoms = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    assert (
+        is_true_minimum(atoms, calculator=_BadForceCalc(), check_hessian=False) is False
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_freqs",
+    [
+        np.array([float("nan"), 10.0, 20.0]),
+        np.array([float("inf"), 10.0, 20.0]),
+        np.array([complex(float("nan"), 0.0), 10.0 + 0j]),
+    ],
+)
+def test_is_true_minimum_rejects_non_finite_frequencies(monkeypatch, bad_freqs):
+    class _BadFreqVib:
+        def __init__(self, atoms, name=None, indices=None):
+            pass
+
+        def run(self):
+            pass
+
+        def get_frequencies(self):
+            return bad_freqs
+
+        def clean(self):
+            pass
+
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]])
+    perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.01, steps=20)
+    monkeypatch.setattr("scgo.utils.helpers.Vibrations", _BadFreqVib)
+
+    assert is_true_minimum(atoms, calculator=EMT(), check_hessian=True) is False

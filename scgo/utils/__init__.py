@@ -5,7 +5,6 @@ This package contains various utility modules:
 - helpers: Core utility functions for optimization and validation
 - comparators: Structure comparison tools for duplicate detection
 - mutation_weights: Adaptive mutation probability configuration
-- atoms_helpers: ASE Atoms object manipulation utilities
 - logging: Logging configuration and utilities
 - rng_helpers: Random number generator utilities for reproducibility
 - validation: Input validation utilities
@@ -16,8 +15,6 @@ from __future__ import annotations
 from scgo.utils.lazy_exports import lazy_submodule_dir, lazy_submodule_getattr
 
 __all__ = [
-    # atoms_helpers
-    "parse_energy_from_xyz_comment",
     # comparators
     "PureInteratomicDistanceComparator",
     # helpers
@@ -51,10 +48,6 @@ __all__ = [
 ]
 
 _LAZY_ATTRS: dict[str, tuple[str, str]] = {
-    "parse_energy_from_xyz_comment": (
-        "scgo.utils.atoms_helpers",
-        "parse_energy_from_xyz_comment",
-    ),
     "PureInteratomicDistanceComparator": (
         "scgo.utils.comparators",
         "PureInteratomicDistanceComparator",

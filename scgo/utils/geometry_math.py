@@ -6,7 +6,10 @@ from typing import Any
 
 import numpy as np
 from ase.geometry import find_mic, get_distances
+from numpy.random import Generator
 from scipy.spatial.distance import cdist
+
+from scgo.utils.validation import validate_surface_normal_axis
 
 ROTATION_AXIS_TOLERANCE: float = 1e-10
 
@@ -89,6 +92,90 @@ def kabsch_rotation(reference: np.ndarray, moving: np.ndarray) -> np.ndarray:
     signs = np.ones(dim, dtype=float)
     signs[-1] = float(np.sign(np.linalg.det(left @ right)) or 1.0)
     return left @ np.diag(signs) @ right
+
+
+def kabsch_rotation_in_plane(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    surface_normal_axis: int = 2,
+) -> np.ndarray:
+    """3x3 rotation that aligns ``moving`` to ``reference`` in the surface plane."""
+    validate_surface_normal_axis(surface_normal_axis)
+    plane_axes = [i for i in range(3) if i != surface_normal_axis]
+    planar = kabsch_rotation(reference[:, plane_axes], moving[:, plane_axes])
+    rotation = np.eye(3)
+    for row, row_axis in enumerate(plane_axes):
+        for col, col_axis in enumerate(plane_axes):
+            rotation[row_axis, col_axis] = planar[row, col]
+    return rotation
+
+
+def rotation_matrix_a_to_b(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Return rotation ``R`` with ``R @ a_hat == b_hat`` (3x3, unit vectors)."""
+    a = np.asarray(a, dtype=float).reshape(3)
+    b = np.asarray(b, dtype=float).reshape(3)
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na < 1e-14 or nb < 1e-14:
+        return np.eye(3)
+    a = a / na
+    b = b / nb
+    v = np.cross(a, b)
+    s = float(np.linalg.norm(v))
+    c = float(np.dot(a, b))
+    if s < ROTATION_AXIS_TOLERANCE:
+        if c > 0.0:
+            return np.eye(3)
+        # 180°: rotate around any axis perpendicular to a
+        ortho = np.array([1.0, 0.0, 0.0], dtype=float)
+        if abs(float(np.dot(ortho, a))) > 0.9:
+            ortho = np.array([0.0, 1.0, 0.0], dtype=float)
+        ortho = ortho - np.dot(ortho, a) * a
+        ortho = ortho / np.linalg.norm(ortho)
+        kx = np.array(
+            [
+                [0.0, -ortho[2], ortho[1]],
+                [ortho[2], 0.0, -ortho[0]],
+                [-ortho[1], ortho[0], 0.0],
+            ]
+        )
+        return np.eye(3) + 2.0 * (kx @ kx)
+    vx = np.array(
+        [
+            [0.0, -v[2], v[1]],
+            [v[2], 0.0, -v[0]],
+            [-v[1], v[0], 0.0],
+        ]
+    )
+    return np.eye(3) + vx + vx @ vx * ((1.0 - c) / (s * s))
+
+
+def random_rotation_matrix(rng: Generator) -> np.ndarray:
+    """Uniform random rotation (Haar on SO(3)) via random quaternion."""
+    u1, u2, u3 = rng.random(3)
+    q1 = np.sqrt(1.0 - u1) * np.sin(2.0 * np.pi * u2)
+    q2 = np.sqrt(1.0 - u1) * np.cos(2.0 * np.pi * u2)
+    q3 = np.sqrt(u1) * np.sin(2.0 * np.pi * u3)
+    q4 = np.sqrt(u1) * np.cos(2.0 * np.pi * u3)
+    return np.array(
+        [
+            [
+                1.0 - 2.0 * (q3 * q3 + q4 * q4),
+                2.0 * (q2 * q3 - q1 * q4),
+                2.0 * (q2 * q4 + q1 * q3),
+            ],
+            [
+                2.0 * (q2 * q3 + q1 * q4),
+                1.0 - 2.0 * (q2 * q2 + q4 * q4),
+                2.0 * (q3 * q4 - q1 * q2),
+            ],
+            [
+                2.0 * (q2 * q4 - q1 * q3),
+                2.0 * (q3 * q4 + q1 * q2),
+                1.0 - 2.0 * (q2 * q2 + q3 * q3),
+            ],
+        ]
+    )
 
 
 def rotate_positions_about_point(

@@ -6,6 +6,7 @@ everything into memory at once.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 from collections.abc import Generator
 from pathlib import Path
@@ -17,7 +18,7 @@ from scgo.database.constants import SYSTEMS_JSON_COLUMN
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.metadata.db_stamp import is_scgo_db
-from scgo.utils.helpers import copy_atoms, extract_energy_from_atoms
+from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import TRACE, get_logger
 
 logger = get_logger(__name__)
@@ -27,96 +28,61 @@ _ASE_SYSTEMS_COLUMN_COUNT = 26
 _ASE_ROW_VALUE_COUNT = _ASE_SYSTEMS_COLUMN_COUNT + 1
 
 
-def _load_atoms_chunk_via_get_atoms(row_ids: list[int], da) -> list[tuple[int, Atoms]]:
-    """Decode one id at a time when bulk sqlite projection is unavailable."""
-    out: dict[int, Atoms] = {}
-    for row_id in row_ids:
-        try:
-            atoms = da.get_atoms(row_id)
-        except (
-            KeyError,
-            IndexError,
-            sqlite3.DatabaseError,
-            ValueError,
-            TypeError,
-        ) as row_exc:
-            logger.warning(
-                "Failed to fetch atoms id=%s from chunked stream: %s",
-                row_id,
-                row_exc,
-            )
-            continue
-        if atoms is not None:
-            out[int(row_id)] = atoms
-    return [(row_id, out[row_id]) for row_id in row_ids if row_id in out]
-
-
-def _load_atoms_chunk(row_ids: list[int], da) -> list[tuple[int, Atoms]]:
-    """Load atom rows for a chunk of ids through ASE's row decoder.
-
-    ASE's public ``select`` accepts only a single id, so we fetch the chunk with
-    one ``WHERE id IN (...)`` using ASE's column projection, then
-    ``_convert_tuple_to_row`` + ``toatoms(add_additional_information=True)``.
-    """
-    if not row_ids:
-        return []
-
-    convert = getattr(da.c, "_convert_tuple_to_row", None)
-    colnames = getattr(da.c, "columnnames", None)
-    if convert is None or colnames is None or len(colnames) < _ASE_ROW_VALUE_COUNT:
-        return _load_atoms_chunk_via_get_atoms(row_ids, da)
-
-    columnindex = list(range(_ASE_SYSTEMS_COLUMN_COUNT)) + [_ASE_SYSTEMS_COLUMN_COUNT]
-    what = ", ".join("systems." + colnames[i] for i in columnindex)
-    placeholders = ",".join("?" * len(row_ids))
+def _yield_candidate(
+    row_id: int, candidate: Atoms
+) -> Generator[tuple[float, Atoms], None, None]:
+    """Attach ``systems_row_id`` and yield ``(energy, candidate)`` if energy exists."""
+    energy = extract_energy_from_atoms(candidate)
+    if energy is None:
+        logger.log(TRACE, "Skipping candidate id=%s: no energy", row_id)
+        return
     try:
-        with da.c.managed_connection() as conn:
-            cur = conn.execute(
-                f"SELECT {what} FROM systems WHERE id IN ({placeholders})",
-                tuple(int(i) for i in row_ids),
-            )
-            value_rows = cur.fetchall()
-    except (
-        sqlite3.DatabaseError,
-        OSError,
-        ValueError,
-        TypeError,
-        AttributeError,
-    ) as exc:
-        logger.warning(
-            "Failed to select atoms chunk ids=%s (%s); falling back to per-id get_atoms",
-            row_ids,
-            exc,
-        )
-        return _load_atoms_chunk_via_get_atoms(row_ids, da)
+        set_tags(candidate, systems_row_id=row_id)
+    except (TypeError, ValueError) as e:
+        logger.debug("Failed to attach systems_row_id tag: %s", e)
+    yield (energy, candidate)
 
-    loaded: dict[int, Atoms] = {}
-    for shortvalues in value_rows:
-        try:
-            values: list[object | None] = [None] * _ASE_ROW_VALUE_COUNT
-            for idx, col_i in enumerate(columnindex):
-                values[col_i] = shortvalues[idx]
-            row = convert(tuple(values))
-            atoms = row.toatoms(add_additional_information=True)
-        except (
-            KeyError,
-            IndexError,
-            sqlite3.DatabaseError,
-            ValueError,
-            TypeError,
-            AttributeError,
-        ) as exc:
-            row_id = shortvalues[0] if shortvalues else None
-            logger.warning(
-                "Failed to decode atoms id=%s from chunked stream: %s",
-                row_id,
-                exc,
-            )
-            continue
-        if atoms is not None:
-            loaded[int(row.id)] = atoms
 
-    return [(row_id, loaded[row_id]) for row_id in row_ids if row_id in loaded]
+def _iter_via_get_atoms(
+    conn: sqlite3.Connection,
+    da,
+    where_sql: str,
+    json_col: str,
+    chunk_size: int,
+) -> Generator[tuple[float, Atoms], None, None]:
+    """Fallback streaming path decoding one row id at a time via ``da.get_atoms``."""
+    cursor = conn.execute(
+        f"SELECT id FROM systems WHERE {where_sql} "
+        f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
+    )
+    try:
+        while True:
+            rows = cursor.fetchmany(chunk_size)
+            if not rows:
+                break
+            for (raw_id,) in rows:
+                row_id = int(raw_id)
+                try:
+                    candidate = da.get_atoms(row_id)
+                except (
+                    KeyError,
+                    IndexError,
+                    sqlite3.DatabaseError,
+                    ValueError,
+                    TypeError,
+                ) as row_exc:
+                    logger.warning(
+                        "Failed to fetch atoms id=%s from chunked stream: %s",
+                        row_id,
+                        row_exc,
+                    )
+                    continue
+                if candidate is None:
+                    continue
+                yield from _yield_candidate(row_id, candidate)
+    finally:
+        with contextlib.suppress(sqlite3.Error):
+            cursor.close()
 
 
 def relaxed_rows_where_clause(
@@ -141,15 +107,22 @@ def iter_relaxed_structures(
     *,
     require_final_minimum: bool = False,
     exclude_transition_states: bool = False,
-):
-    """Yield (energy, atoms_copy) for relaxed rows using chunked id queries."""
-    if chunk_size is None or chunk_size <= 0:
+) -> Generator[tuple[float, Atoms], None, None]:
+    """Yield ``(energy, atoms)`` for relaxed rows via a single projected stream."""
+    if (
+        isinstance(chunk_size, bool)
+        or not isinstance(chunk_size, int)
+        or chunk_size <= 0
+    ):
         raise SCGOValidationError("chunk_size must be a positive integer")
 
     where_sql = relaxed_rows_where_clause(
         require_final_minimum=require_final_minimum,
         exclude_transition_states=exclude_transition_states,
     )
+
+    convert = getattr(da.c, "_convert_tuple_to_row", None)
+    colnames = getattr(da.c, "columnnames", None)
 
     with da.c.managed_connection() as conn:
         json_col = SYSTEMS_JSON_COLUMN
@@ -168,28 +141,67 @@ def iter_relaxed_structures(
                 chunk_size,
             )
 
-        cursor = conn.execute(
-            f"SELECT id FROM systems WHERE {where_sql} "
-            f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
-        )
-
-        while True:
-            rows = cursor.fetchmany(chunk_size)
-            if not rows:
-                break
-            row_ids = [int(row_id) for (row_id,) in rows]
-            for row_id, candidate in _load_atoms_chunk(row_ids, da):
-                energy = extract_energy_from_atoms(candidate)
-                if energy is None:
-                    logger.trace("Skipping candidate id=%s: no energy", row_id)
-                    continue
-
-                out = copy_atoms(candidate)
+        if (
+            convert is not None
+            and colnames is not None
+            and len(colnames) >= _ASE_ROW_VALUE_COUNT
+        ):
+            what = ", ".join(
+                f"systems.{col}" for col in colnames[:_ASE_ROW_VALUE_COUNT]
+            )
+            try:
+                cursor = conn.execute(
+                    f"SELECT {what} FROM systems WHERE {where_sql} "
+                    f"ORDER BY CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC"
+                )
+            except (
+                sqlite3.DatabaseError,
+                OSError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                logger.warning(
+                    "Failed projected stream query for %s (%s); "
+                    "falling back to per-id get_atoms",
+                    db_path,
+                    exc,
+                )
+            else:
                 try:
-                    set_tags(out, systems_row_id=int(row_id))
-                except (TypeError, ValueError) as e:
-                    logger.debug("Failed to attach systems_row_id tag: %s", e)
-                yield (energy, out)
+                    while True:
+                        rows = cursor.fetchmany(chunk_size)
+                        if not rows:
+                            break
+                        for values in rows:
+                            try:
+                                row = convert(values)
+                                candidate = row.toatoms(add_additional_information=True)
+                                row_id = int(row.id)
+                            except (
+                                KeyError,
+                                IndexError,
+                                sqlite3.DatabaseError,
+                                ValueError,
+                                TypeError,
+                                AttributeError,
+                            ) as exc:
+                                raw_id = values[0] if values else None
+                                logger.warning(
+                                    "Failed to decode atoms id=%s from chunked stream: %s",
+                                    raw_id,
+                                    exc,
+                                )
+                                continue
+                            if candidate is None:
+                                continue
+                            yield from _yield_candidate(row_id, candidate)
+                finally:
+                    with contextlib.suppress(sqlite3.Error):
+                        cursor.close()
+                return
+
+        yield from _iter_via_get_atoms(conn, da, where_sql, json_col, chunk_size)
 
 
 def iter_database_minima(

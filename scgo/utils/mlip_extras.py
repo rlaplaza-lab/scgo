@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.metadata
 import importlib.util
 import os
+import re
+from collections.abc import Iterator
 
 from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.logging import get_logger
@@ -29,17 +32,32 @@ _MLIP_EXTRA_DISTRIBUTIONS: dict[str, tuple[str, ...]] = {
 }
 
 
-def clear_torch_force_no_weights_only_load_env() -> None:
-    """Remove any torch weights_only env override before loading MACE.
+_TORCH_WEIGHTS_ONLY_ENV_KEYS: tuple[str, ...] = (
+    "TORCH_FORCE_WEIGHTS_ONLY_LOAD",
+    "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",
+)
+_VERSION_SUFFIX_RE = re.compile(r"-v\d.*$")
+
+
+@contextlib.contextmanager
+def suppress_torch_force_no_weights_only_load_env() -> Iterator[None]:
+    """Temporarily clear torch weights_only env overrides and restore on exit.
 
     The real PyTorch variable is ``TORCH_FORCE_WEIGHTS_ONLY_LOAD`` (set ``"0"``
-    to disable the >=2.6 default). We also clear the old, misnamed
-    ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD`` for back-compat. SCGO scopes
-    ``weights_only=False`` via ``torch_load_weights_only_false`` in
-    ``scgo.calculators.mace_helpers``.
+    to disable the >=2.6 default); the misnamed ``TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD``
+    is also cleared for consistency. SCGO scopes ``weights_only=False`` via
+    ``torch_load_weights_only_false`` in ``scgo.calculators.mace_helpers``.
     """
-    os.environ.pop("TORCH_FORCE_WEIGHTS_ONLY_LOAD", None)
-    os.environ.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
+    saved = {
+        key: os.environ.pop(key)
+        for key in _TORCH_WEIGHTS_ONLY_ENV_KEYS
+        if key in os.environ
+    }
+    try:
+        yield
+    finally:
+        for key, value in saved.items():
+            os.environ[key] = value
 
 
 def _import_spec_available(name: str) -> bool:
@@ -107,12 +125,14 @@ def infer_model_name_from_calculator(
     model_name = getattr(calculator, "model_name", None)
     if isinstance(model_name, str) and model_name:
         return model_name
-    name = getattr(calculator, "name", "") or ""
+    name = getattr(calculator, "name", None)
+    if not isinstance(name, str) or not name:
+        return None
     for prefix in prefixes:
         if name.startswith(prefix):
             suffix = name.removeprefix(prefix)
             if strip_version_suffix and suffix:
-                suffix = suffix.split("-v")[0]
+                suffix = _VERSION_SUFFIX_RE.sub("", suffix)
             return suffix or None
     return None
 

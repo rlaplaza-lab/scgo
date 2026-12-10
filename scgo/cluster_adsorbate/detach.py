@@ -11,6 +11,7 @@ from scipy.spatial import ConvexHull, QhullError
 
 from scgo.ase_ga_patches.mutations._common import _resolve_op_connectivity_factor
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
+from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
@@ -137,11 +138,15 @@ def _filter_spillover_sites(
     if length <= 0.0:
         return kept
     minimum = length + _fragment_extent(fragment, anchor_index) + _DETACH_CLEARANCE_A
-    maximum = _NEIGHBORHOOD_LENGTHS * length
-    if minimum >= maximum:
-        return kept
+    maximum = max(_NEIGHBORHOOD_LENGTHS * length, minimum + length)
 
-    core_positions = core.get_positions()
+    core_positions = np.asarray(core.get_positions(), dtype=float).copy()
+    if len(core_positions) > 1 and np.any(slab.pbc):
+        origin = core_positions[0]
+        for k in range(1, len(core_positions)):
+            core_positions[k] = origin + mic_displacement(
+                origin, core_positions[k], slab.cell, slab.pbc
+            )
     core_radius = max(get_covalent_radius(sym) for sym in core.get_chemical_symbols())
     com = np.mean(core_positions, axis=0)
     equations = _hull_equations(_drop_normal(core_positions, axis))
@@ -342,6 +347,8 @@ class FragmentDetachMutation(_FragmentMutation):
 
         ca = resolve_cluster_adsorbate_config(self.cluster_adsorbate_config)
         clash_mobile = mobile[~ads_mask]
+        clash_target = combine_core_adsorbate(slab, clash_mobile)
+        frag_bond_axis = None if len(fragment_tmpl) == 1 else bond_axis
         for relaxed in (False, True):
             cfg = _placement_config(ca, relaxed=relaxed)
             for _ in range(_PLACEMENT_TRIES):
@@ -351,9 +358,9 @@ class FragmentDetachMutation(_FragmentMutation):
                     self.rng,
                     cfg,
                     anchor_index=anchor,
-                    bond_axis=bond_axis,
+                    bond_axis=frag_bond_axis,
                     site_core=site_layer,
-                    clash_atoms=clash_mobile,
+                    clash_atoms=clash_target,
                     site_candidates=sites,
                     uses_surface=True,
                 )
