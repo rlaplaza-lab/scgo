@@ -399,7 +399,11 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
         pt = Atoms("Pt", positions=[[x_offset, x_offset, z_top + 2.4]])
         return slab.copy() + pt
 
-    cases = [
+    from typing import Any
+
+    from scgo.system_types import SystemType
+
+    cases: list[tuple[SystemType, Any, Any, float, float, float]] = [
         ("gas_cluster", None, None, 0.4, 0.10, 8.0),
         (
             "surface_cluster",

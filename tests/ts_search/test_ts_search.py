@@ -987,14 +987,9 @@ def test_select_structure_pairs_physics_ranking_when_capped(monkeypatch):
         a_j: Atoms,
         **_kwargs: object,
     ) -> tuple[float, float, bool]:
-        pair = tuple(
-            sorted(
-                (
-                    int(round(a_i.get_positions()[0, 0])),
-                    int(round(a_j.get_positions()[0, 0])),
-                )
-            )
-        )
+        i0 = int(round(a_i.get_positions()[0, 0]))
+        j0 = int(round(a_j.get_positions()[0, 0]))
+        pair = (min(i0, j0), max(i0, j0))
         table = {
             (0, 1): (0.02, 0.10, False),
             (0, 2): (0.20, 0.20, False),
@@ -1053,7 +1048,7 @@ def test_select_structure_pairs_max_endpoint_mismatch_hard_gate(monkeypatch):
     ) -> tuple[float, float, bool]:
         xi = float(a_i.get_positions()[0, 0])
         xj = float(a_j.get_positions()[0, 0])
-        pair = tuple(sorted((xi, xj)))
+        pair = (min(xi, xj), max(xi, xj))
         table = {
             (0.0, 0.2): (0.05, 0.4, False),
             (0.0, 3.0): (0.20, 2.5, False),
@@ -2987,7 +2982,7 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
             return out
 
     relaxer = _FreshForceRelaxer()
-    neb = TorchSimNEB(images, relaxer, k=0.0, climb=False)
+    neb = TorchSimNEB(images, relaxer, k=0.0, climb=False)  # type: ignore[arg-type]
     neb_forces = neb.get_forces()
     assert relaxer.calls == 1
     assert relaxer.batch_sizes == [4]

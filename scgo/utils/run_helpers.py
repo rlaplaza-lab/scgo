@@ -7,6 +7,7 @@ to eliminate code duplication and improve maintainability.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -230,7 +231,7 @@ def _calculator_kwargs_for_change(
     return merged
 
 
-def initialize_params(params: dict[str, Any] | None) -> dict[str, Any]:
+def initialize_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     """Initialize and merge params with defaults.
 
     When ``calculator`` changes vs defaults, ``calculator_kwargs`` are replaced
@@ -256,11 +257,11 @@ def initialize_params(params: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def initialize_ts_params(
-    ts_params: dict[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
-    go_params: dict[str, Any] | None = None,
+    go_params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Initialize and merge TS params with :func:`~scgo.get_ts_search_params` defaults.
 
@@ -352,8 +353,8 @@ def _values_equal(left: Any, right: Any) -> bool:
 
 
 def diff_param_overrides(
-    base: dict[str, Any],
-    merged: dict[str, Any],
+    base: Mapping[str, Any],
+    merged: Mapping[str, Any],
     *,
     prefix: str = "",
 ) -> dict[str, Any]:
@@ -363,7 +364,7 @@ def diff_param_overrides(
         path = key if not prefix else f"{prefix}.{key}"
         base_val = base.get(key)
         merged_val = merged.get(key)
-        if isinstance(base_val, dict) and isinstance(merged_val, dict):
+        if isinstance(base_val, Mapping) and isinstance(merged_val, Mapping):
             overrides.update(diff_param_overrides(base_val, merged_val, prefix=path))
         elif not _values_equal(base_val, merged_val):
             overrides[path] = merged_val
@@ -374,9 +375,9 @@ def log_params_resolution(
     context: str,
     *,
     source_label: str,
-    user_params: dict[str, Any] | None,
-    merged: dict[str, Any],
-    base: dict[str, Any],
+    user_params: Mapping[str, Any] | None,
+    merged: Mapping[str, Any],
+    base: Mapping[str, Any],
     verbosity: int,
 ) -> None:
     """Log how user params were merged onto preset defaults."""
@@ -794,12 +795,12 @@ def prepare_algorithm_kwargs(
 
 
 def log_ts_configuration(
-    ts_params: dict[str, Any],
-    coerced_kwargs: dict[str, Any],
+    ts_params: Mapping[str, Any],
+    coerced_kwargs: Mapping[str, Any],
     *,
     verbosity: int,
-    user_params: dict[str, Any] | None = None,
-    base: dict[str, Any] | None = None,
+    user_params: Mapping[str, Any] | None = None,
+    base: Mapping[str, Any] | None = None,
 ) -> None:
     """Log resolved transition-state search configuration."""
     if verbosity < 1:

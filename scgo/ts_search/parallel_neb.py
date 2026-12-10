@@ -810,13 +810,14 @@ def run_parallel_neb_search(
                 )
             if band_energy_lists:
                 band_energies = band_energy_lists[setup_i]
-                validate_initial_neb_energy_profile(
-                    band_energies,
-                    reference_reactant_energy=react_e,
-                    reference_product_energy=prod_e,
-                    min_saddle_prominence=neb_cfg.min_saddle_prominence,
-                    max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
-                )
+                if band_energies is not None:
+                    validate_initial_neb_energy_profile(
+                        band_energies,
+                        reference_reactant_energy=react_e,
+                        reference_product_energy=prod_e,
+                        min_saddle_prominence=neb_cfg.min_saddle_prominence,
+                        max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
+                    )
         except SCGOValidationError as e:
             _record_skipped_pair(pair_ord, pair_id, i, j, react_e, prod_e, str(e))
             continue

@@ -8,6 +8,7 @@ local minimizations, with Metropolis acceptance criteria.
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 from pathlib import Path
 from time import perf_counter
@@ -681,8 +682,9 @@ def bh_go(
         if not _attach_exact_pg(a_current):
             seed_confid_rejected = a_current.info.get("confid")
             if seed_confid_rejected is not None:
+                seed_cid = int(seed_confid_rejected)
                 database_retry(
-                    lambda _cid=int(seed_confid_rejected): da.kill_candidate(_cid),
+                    lambda: da.kill_candidate(seed_cid),
                     config=PRESET_HPC,
                     exception_types=HPC_DATABASE_EXCEPTIONS,
                 )
@@ -951,7 +953,7 @@ def bh_go(
                 trial_confid = a_trial.info.get("confid")
                 if trial_confid is not None:
                     database_retry(
-                        lambda _cid=int(trial_confid): da.kill_candidate(_cid),
+                        functools.partial(da.kill_candidate, int(trial_confid)),
                         config=PRESET_HPC,
                         exception_types=HPC_DATABASE_EXCEPTIONS,
                     )

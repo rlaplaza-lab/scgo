@@ -69,7 +69,7 @@ def test_infer_upet_model_name_from_calculator():
     assert infer_upet_model_name_from_calculator(calc) == "pet-mad-s"
     assert (
         infer_upet_model_name_from_calculator(
-            SimpleNamespace(name="UPET-pet-mad-s-v1.5.0")
+            SimpleNamespace(name="UPET-pet-mad-s-v1.6.0")
         )
         == "pet-mad-s"
     )

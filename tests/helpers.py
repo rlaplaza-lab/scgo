@@ -16,6 +16,7 @@ from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import is_scgo_db
 from scgo.metadata.run_dir import get_run_directories, load_run_dir_record
 from scgo.param_presets import get_ts_search_params
+from scgo.system_types import SystemType
 
 # Re-exported for `from tests.helpers import ...` (single source: _tc).
 REPRODUCIBILITY_RTOL = _tc.REPRODUCIBILITY_RTOL
@@ -94,7 +95,7 @@ def gas_fixture_atoms(
 
 
 def emt_ts_search_kwargs(
-    system_type: str,
+    system_type: SystemType,
     *,
     surface_config=None,
     parallel: bool = False,
@@ -500,7 +501,7 @@ def create_preparedb(
     from ase_ga.data import PrepareDB
 
     all_atom_numbers = [int(num) for num in atoms.get_atomic_numbers()]
-    prepare_args = {
+    prepare_args: dict[str, Any] = {
         "db_file_name": str(db_path),
         "simulation_cell": atoms,
         "stoichiometry": all_atom_numbers,
@@ -597,7 +598,9 @@ def create_cu2_ts_searches_dir(
     return root
 
 
-def get_structure_signature(atoms: Atoms, *, precision: int = 6) -> tuple[float, ...]:
+def get_structure_signature(
+    atoms: Atoms, *, precision: int = 6
+) -> tuple[float, ...] | tuple[tuple[str, str, float], ...]:
     """Geometry signature for tests (delegates to production helper)."""
     from scgo.initialization.candidate_discovery import get_structure_signature as _sig
 
@@ -808,24 +811,32 @@ def assert_supported_cluster_binding(
     from scgo.surface.validation import validate_supported_cluster_deposit
     from scgo.system_types import StructureValidationPolicy
 
-    kwargs: dict[str, object] = {
-        "n_core_mobile": n_core_mobile,
-        "adsorbate_fragment_lengths": adsorbate_fragment_lengths,
-        "validation": StructureValidationPolicy(
-            allow_cluster_fragmentation=allow_cluster_fragmentation,
-            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-            enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-        ),
-    }
-    if connectivity_factor is not None:
-        kwargs["connectivity_factor"] = connectivity_factor
-    ok, msg = validate_supported_cluster_deposit(
-        atoms,
-        len(surface_config.slab),
-        surface_normal_axis=surface_config.surface_normal_axis,
-        use_mic=surface_config.comparator_use_mic,
-        **kwargs,
+    validation = StructureValidationPolicy(
+        allow_cluster_fragmentation=allow_cluster_fragmentation,
+        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
     )
+    if connectivity_factor is not None:
+        ok, msg = validate_supported_cluster_deposit(
+            atoms,
+            len(surface_config.slab),
+            surface_normal_axis=surface_config.surface_normal_axis,
+            use_mic=surface_config.comparator_use_mic,
+            n_core_mobile=n_core_mobile,
+            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+            validation=validation,
+            connectivity_factor=connectivity_factor,
+        )
+    else:
+        ok, msg = validate_supported_cluster_deposit(
+            atoms,
+            len(surface_config.slab),
+            surface_normal_axis=surface_config.surface_normal_axis,
+            use_mic=surface_config.comparator_use_mic,
+            n_core_mobile=n_core_mobile,
+            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
+            validation=validation,
+        )
     assert ok, msg
 
 

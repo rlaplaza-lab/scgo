@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from tests.integration.gpu_smoke_common import (
     assert_cuda_autobatcher,
+    assert_fixatoms_and_fixbondlengths_gpu,
     assert_gpu_run_go,
     assert_relax_batch,
     build_cuda_relaxer,
+    ethanol_molecule,
+    pt4_distorted,
 )
 
 _MACE_RELAXER = {
@@ -22,7 +26,7 @@ _MACE_RELAXER = {
 @pytest.mark.gpu_smoke
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
-def test_mace_torchsim_batch_relaxer_uses_cuda_and_autobatcher():
+def test_mace_torchsim_batch_relaxer_uses_cuda_and_autobatcher() -> None:
     """MACE TorchSim relaxer must land on CUDA with InFlight autobatching."""
     relaxer = build_cuda_relaxer(
         **_MACE_RELAXER,
@@ -37,8 +41,8 @@ def test_mace_torchsim_batch_relaxer_uses_cuda_and_autobatcher():
 @pytest.mark.gpu_smoke
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
-def test_mace_torchsim_relax_batch_gpu():
-    """Batched single-point evaluation on GPU for a tiny Pt cluster population."""
+def test_mace_torchsim_relax_batch_gpu() -> None:
+    """Batched GPU relaxation for a tiny Pt4 cluster population."""
     relaxer = build_cuda_relaxer(
         **_MACE_RELAXER,
         force_tol=0.2,
@@ -52,16 +56,16 @@ def test_mace_torchsim_relax_batch_gpu():
 @pytest.mark.gpu_smoke
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
-def test_mace_torchsim_relax_batch_fixatoms_gpu():
-    """Constrained batched MACE GO on GPU (FixAtoms + autobatcher split/pop)."""
+def test_mace_torchsim_relax_batch_fixatoms_gpu() -> None:
+    """Constrained batched MACE GO on GPU (FixAtoms + FixBondLengths + split/pop)."""
     relaxer = build_cuda_relaxer(
         **_MACE_RELAXER,
-        force_tol=0.2,
-        max_steps=10,
-        expected_max_atoms=20,
-        max_atoms_to_try=20,
+        force_tol=0.15,
+        max_steps=12,
+        expected_max_atoms=24,
+        max_atoms_to_try=24,
     )
-    assert_relax_batch(relaxer, steps=10, fix_first=True)
+    assert_fixatoms_and_fixbondlengths_gpu(relaxer)
 
 
 @pytest.mark.gpu_smoke
@@ -69,7 +73,7 @@ def test_mace_torchsim_relax_batch_fixatoms_gpu():
 @pytest.mark.integration
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
-def test_mace_run_go_gpu_smoke(tmp_path: Path):
+def test_mace_run_go_gpu_smoke(tmp_path: Path) -> None:
     """Short MACE GO campaign on GPU (gas Pt4) for Kaggle smoke CI."""
     from scgo.param_presets import get_low_effort_torchsim_ga_params
 
@@ -79,3 +83,79 @@ def test_mace_run_go_gpu_smoke(tmp_path: Path):
         output_dir=tmp_path / "mace_go",
         model_kind="mace",
     )
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_mace
+def test_mace_latest_foundation_models_and_torchsim_parity_gpu() -> None:
+    """Latest MACE foundation checkpoints evaluate on CUDA with ASE <-> TorchSim parity."""
+    import torch
+
+    from scgo.calculators.mace_helpers import MACE
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+    from scgo.utils.run_helpers import cleanup_torch_cuda
+
+    pt4 = pt4_distorted()
+    ethanol = ethanol_molecule()
+
+    cases = (
+        ("mace_matpes_0", "r2scan", pt4),
+        ("mace_matpes_0", None, pt4),
+        ("mace_mpa_medium", None, pt4),
+        ("medium-omat-0", None, pt4),
+        ("mace_mp_small", None, pt4),
+        ("mace_off_small", None, ethanol),
+    )
+    e_matpes_d3: float | None = None
+    e_matpes_raw: float | None = None
+    for model_name, dispersion_xc, sample in cases:
+        calc = MACE(
+            model_name=model_name,
+            device="cuda",
+            default_dtype="float64",
+            dispersion_xc=dispersion_xc,
+        )
+        assert calc.device == "cuda"
+
+        ase_atoms = sample.copy()
+        ase_atoms.calc = calc
+        e_ase = float(ase_atoms.get_potential_energy())
+        f_ase = np.asarray(ase_atoms.get_forces(), dtype=np.float64)
+        assert np.isfinite(e_ase)
+        assert np.all(np.isfinite(f_ase))
+
+        relaxer = TorchSimBatchRelaxer(
+            device="cuda",
+            model_kind="mace",
+            mace_model_name=model_name,
+            dispersion_xc=dispersion_xc,
+            dtype=torch.float64,
+            force_tol=0.05,
+            max_steps=5,
+            expected_max_atoms=32,
+            max_atoms_to_try=32,
+        )
+        assert str(relaxer.device).startswith("cuda")
+        [(e_ts, ts_atoms)] = relaxer.relax_batch([sample.copy()], steps=0)
+        f_ts = np.asarray(ts_atoms.arrays["forces"], dtype=np.float64)
+        assert e_ts == pytest.approx(e_ase, rel=1e-6, abs=1e-5)
+        np.testing.assert_allclose(f_ts, f_ase, rtol=1e-5, atol=1e-4)
+
+        # Short batched relaxation must remain finite on CUDA.
+        [(e_rel, rel_atoms)] = relaxer.relax_batch([sample.copy()], steps=3)
+        assert np.isfinite(e_rel)
+        assert e_rel <= e_ase + 1e-4
+        assert np.all(np.isfinite(rel_atoms.get_positions()))
+
+        if model_name == "mace_matpes_0" and dispersion_xc == "r2scan":
+            e_matpes_d3 = e_ase
+        elif model_name == "mace_matpes_0" and dispersion_xc is None:
+            e_matpes_raw = e_ase
+
+        del relaxer, calc, ase_atoms
+        cleanup_torch_cuda()
+
+    assert e_matpes_d3 is not None and e_matpes_raw is not None
+    # Attractive r2SCAN DFT-D3(BJ) contribution lowers total energy on Pt4.
+    assert e_matpes_d3 < e_matpes_raw - 1e-3

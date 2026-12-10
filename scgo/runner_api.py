@@ -30,9 +30,10 @@ Implementations live in :mod:`scgo.runner_composition`, :mod:`scgo.runner_params
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 from ase import Atoms
 from ase.calculators.calculator import Calculator
@@ -68,7 +69,7 @@ from scgo.system_types import AdsorbatesInput, SystemType
 
 def run_go(
     composition: CompositionInput,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     run_id: str | None = None,
@@ -128,7 +129,7 @@ def run_go(
 
 def run_go_campaign(
     compositions: Iterable[CompositionInput],
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     run_id: str | None = None,

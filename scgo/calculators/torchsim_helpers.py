@@ -183,7 +183,7 @@ def _apply_torchsim_workarounds(model: Any | None = None) -> None:
 def build_torchsim_fixatoms_from_ase_batch(
     atoms_list: Sequence[Atoms],
     device: object,
-) -> object | None:
+) -> Any:
     """Map per-structure ASE ``FixAtoms`` to one TorchSim ``FixAtoms`` (global indices).
 
     :func:`torch_sim.initialize_state` (and the lower-level
@@ -249,7 +249,7 @@ def _load_default_mace_model(
             default_dtype=str(dtype).removeprefix("torch."),
             device=device,
         )
-    return MaceModel(
+    return MaceModel(  # type: ignore[abstract]
         model=raw_model,
         device=device,
         dtype=dtype,
@@ -293,7 +293,7 @@ def _ensure_torchsim_mace_wrapper(
         )
         model_for_wrapper = model
 
-    return MaceModel(
+    return MaceModel(  # type: ignore[abstract]
         model=model_for_wrapper,
         device=device,
         dtype=dtype,
@@ -754,7 +754,7 @@ class TorchSimBatchRelaxer:
             ``"omol"``) paired with ``fairchem_model_name``.
         upet_model_name: UPET model identifier (e.g. ``"pet-mad-s"``) loaded when
             ``model_kind`` is ``"upet"``/``"metatomic"`` and ``model`` is omitted.
-        upet_version: UPET checkpoint release string (default: ``"1.5.0"``).
+        upet_version: UPET checkpoint release string (default: ``"1.6.0"``).
         upet_checkpoint_path: Optional local UPET checkpoint path taking
             precedence over ``upet_model_name``.
         upet_non_conservative: Enable direct non-conservative UPET force
@@ -865,9 +865,10 @@ class TorchSimBatchRelaxer:
             resolve_torch_device(self.device, allow_mps=True, backend_name="TorchSim")
         )
         if self.dtype is None:
-            # Match production presets / TS path: FP32 is enough for geometry
-            # optimization to fmax=0.05 eV/Å and is much faster on GPU.
-            self.dtype = torch.float32
+            # FairChem predictors keep native FP32/AMP network execution while
+            # returning float64 total energies (needed for ~10^6 eV all-electron
+            # omol/r2scan references); MACE/UPET default to float32 on GPU.
+            self.dtype = torch.float64 if self._uses_fairchem_model() else torch.float32
         else:
             self.dtype = _torch_dtype(self.dtype)
 
@@ -1055,29 +1056,40 @@ class TorchSimBatchRelaxer:
             build_torchsim_point_group_from_ase_batch,
         )
 
-        ts_fix = build_torchsim_fixatoms_from_ase_batch(atoms_seq, self.device)
+        dev: Any = self.device
+        dt: Any = self.dtype
+        ts_fix = build_torchsim_fixatoms_from_ase_batch(atoms_seq, dev)
         fixed_indices = (
             getattr(ts_fix, "atom_idx", None) if ts_fix is not None else None
         )
         ts_bond = build_torchsim_fixbondlengths_from_ase_batch(
             atoms_seq,
-            self.device,
+            dev,
             fixed_atom_indices=fixed_indices,
         )
         ts_pg = build_torchsim_point_group_from_ase_batch(
             atoms_seq,
             self.target_point_group,
             tol=float(self.symmetry_tol),
-            device=self.device,
+            device=dev,
         )
-        batch_constraints = [c for c in (ts_fix, ts_bond, ts_pg) if c is not None]
-        if batch_constraints:
+        batch_constraints: list[Any] = [
+            c for c in (ts_fix, ts_bond, ts_pg) if c is not None
+        ]
+        fairchem_extras = self._build_fairchem_charge_spin_extras(atoms_seq)
+        system_in: Any
+        if batch_constraints or fairchem_extras is not None:
             system_in = self._ts.initialize_state(
                 atoms_seq,
-                self.device,
-                self.dtype,
+                dev,
+                dt,
             )
-            system_in.constraints = batch_constraints
+            if batch_constraints:
+                system_in.constraints = batch_constraints
+            if fairchem_extras is not None:
+                charges, spins = fairchem_extras
+                system_in.system_extras["charge"] = charges
+                system_in.system_extras["spin"] = spins
         else:
             system_in = atoms_seq
         return atoms_seq, reference_atoms, system_in
@@ -1203,6 +1215,14 @@ class TorchSimBatchRelaxer:
         drain_inductor_filelock_summary(logger)
         return result
 
+    def _announced_kinds(self) -> set[str]:
+        """Return per-instance set of announced autobatcher kinds (stub-safe)."""
+        try:
+            return self._announced_autobatcher_kinds
+        except AttributeError:
+            self._announced_autobatcher_kinds = set()
+            return self._announced_autobatcher_kinds
+
     def _maybe_announce_autobatcher(self, kind: str, captured: list[str]) -> None:
         """Log a one-line autobatcher summary once per kind/scaler generation."""
         if captured and logger.isEnabledFor(logging.DEBUG):
@@ -1214,7 +1234,7 @@ class TorchSimBatchRelaxer:
         if batcher is None:
             return
         scaler = getattr(batcher, "max_memory_scaler", None)
-        announced = self.__dict__.setdefault("_announced_autobatcher_kinds", set())
+        announced = self._announced_kinds()
         if scaler is None or kind in announced:
             return
         announced.add(kind)
@@ -1241,7 +1261,7 @@ class TorchSimBatchRelaxer:
             batcher = getattr(self, batcher_attr, None)
             if batcher is not None:
                 batcher.max_memory_scaler = None
-        self.__dict__.setdefault("_announced_autobatcher_kinds", set()).clear()
+        self._announced_kinds().clear()
         release_gpu_memory(logger=logger)
 
     def _relax_batch_once(
@@ -1351,6 +1371,40 @@ class TorchSimBatchRelaxer:
 
     def _uses_metatomic_model(self) -> bool:
         return canonical_model_kind(self.model_kind or "mace") == "upet"
+
+    def _uses_fairchem_model(self) -> bool:
+        return canonical_model_kind(self.model_kind or "mace") == "fairchem"
+
+    def _build_fairchem_charge_spin_extras(
+        self, atoms_seq: Sequence[Atoms]
+    ) -> tuple[Any, Any] | None:
+        """Return ``(charge, spin)`` tensors for FairChem ``SimState.system_extras``.
+
+        ``torch_sim.initialize_state`` ignores ``atoms.info['charge']`` /
+        ``atoms.info['spin']``, and ``FairChemModel`` falls back to ``spin=0``
+        even for ``task_name='omol'`` where ``FAIRChemCalculator`` defaults spin
+        multiplicity to ``1`` (singlet). Populate ``system_extras`` whenever
+        ``task_name == 'omol'`` or any input carries ``charge`` / ``spin``.
+        """
+        if not atoms_seq or not self._uses_fairchem_model():
+            return None
+        task_raw = getattr(self.model, "task_name", None) or self.fairchem_task_name
+        task_str = str(getattr(task_raw, "value", task_raw) or "").strip().lower()
+        has_explicit = any("charge" in at.info or "spin" in at.info for at in atoms_seq)
+        if task_str != "omol" and not has_explicit:
+            return None
+        default_spin = 1 if task_str == "omol" else 0
+        charges = torch.tensor(
+            [int(at.info.get("charge", 0)) for at in atoms_seq],
+            dtype=torch.long,
+            device=self.device,
+        )
+        spins = torch.tensor(
+            [int(at.info.get("spin", default_spin)) for at in atoms_seq],
+            dtype=torch.long,
+            device=self.device,
+        )
+        return charges, spins
 
     def _sync_device_dtype_from_model(self) -> None:
         """Align SimState device/dtype with the loaded TorchSim model.

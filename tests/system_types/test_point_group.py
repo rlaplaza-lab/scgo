@@ -270,6 +270,7 @@ def test_symmetry_tags_round_trip_extxyz() -> None:
     write(buf, atoms, format="extxyz")
     buf.seek(0)
     restored = read(buf, format="extxyz")
+    assert isinstance(restored, Atoms)
     after = read_symmetry_tags(restored)
 
     assert after[TAG_POINT_GROUP_SUBGROUPS] == before[TAG_POINT_GROUP_SUBGROUPS]

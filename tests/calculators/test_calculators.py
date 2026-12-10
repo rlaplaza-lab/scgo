@@ -158,15 +158,15 @@ def test_mace_calculator_stores_resolved_device(monkeypatch):
     assert not hasattr(calc, "_mace_calc")
 
 
-def test_mace_calculate_skips_d3_forces_when_forces_not_requested(monkeypatch):
-    """D3 force addition is skipped when ``'forces'`` is not in ``properties``."""
+def test_mace_calculate_augments_only_present_inner_results(monkeypatch):
+    """D3 augments every energy/force entry populated in ``results`` without fabricating missing keys."""
     import numpy as np
     from ase import Atoms
     from ase.calculators.calculator import Calculator
 
     from scgo.calculators import mace_helpers
 
-    class _Inner(Calculator):
+    class _InnerBoth(Calculator):
         implemented_properties = ["energy", "forces"]
 
         def calculate(self, atoms=None, properties=None, system_changes=None):
@@ -176,10 +176,17 @@ def test_mace_calculate_skips_d3_forces_when_forces_not_requested(monkeypatch):
                 "forces": np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]),
             }
 
+    class _InnerEnergyOnly(Calculator):
+        implemented_properties = ["energy"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=None):
+            super().calculate(atoms, properties or ["energy"], system_changes or [])
+            self.results = {"energy": -1.0}
+
     monkeypatch.setattr(
         mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
     )
-    monkeypatch.setattr(mace_helpers, "mace_mp", lambda **_kwargs: _Inner())
+    monkeypatch.setattr(mace_helpers, "mace_mp", lambda **_kwargs: _InnerBoth())
 
     calc = mace_helpers.MACE(model_name="mace_matpes_0", device="cpu")
     monkeypatch.setattr(
@@ -191,8 +198,19 @@ def test_mace_calculate_skips_d3_forces_when_forces_not_requested(monkeypatch):
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
     calc.calculate(atoms, properties=["energy"])
     assert calc.results["energy"] == pytest.approx(-1.25)
-    # Forces were not requested, so D3 force deltas must not be added.
-    assert np.allclose(calc.results["forces"], [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]])
+    # Cached inner forces must also carry D3 so a follow-up get_forces() is consistent.
+    assert np.allclose(calc.results["forces"], [[6.0, 0.0, 0.0], [-6.0, 0.0, 0.0]])
+
+    monkeypatch.setattr(mace_helpers, "mace_mp", lambda **_kwargs: _InnerEnergyOnly())
+    calc_e = mace_helpers.MACE(model_name="mace_matpes_0", device="cpu")
+    monkeypatch.setattr(
+        calc_e,
+        "_dispersion_energy_forces",
+        lambda _atoms: (-0.25, np.array([[5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]])),
+    )
+    calc_e.calculate(atoms, properties=["energy"])
+    assert calc_e.results["energy"] == pytest.approx(-1.25)
+    assert "forces" not in calc_e.results
 
 
 def test_inner_delegating_calculator_guards_none_copies_results_and_resets():

@@ -169,7 +169,7 @@ def test_coerce_ts_params_upet_sets_model_fields(monkeypatch):
     tsp = kw["torchsim_params"]
     assert tsp["model_kind"] == "upet"
     assert tsp["upet_model_name"] == "pet-mad-s"
-    assert tsp["upet_version"] == "1.5.0"
+    assert tsp["upet_version"] == "1.6.0"
 
 
 def test_coerce_ts_params_uma_sets_fairchem_model_fields(monkeypatch):

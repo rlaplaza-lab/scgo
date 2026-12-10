@@ -506,8 +506,8 @@ def _match_reps_by_element_and_shell(
     *,
     mults_a: Sequence[int] | None = None,
     mults_b: Sequence[int] | None = None,
-    radii_a: Sequence[float] | None = None,
-    radii_b: Sequence[float] | None = None,
+    radii_a: Sequence[float] | np.ndarray | None = None,
+    radii_b: Sequence[float] | np.ndarray | None = None,
 ) -> list[int] | None:
     """Permute ``reps_b`` to match ``reps_a`` by ``(Z, orbit multiplicity, radius)``.
 

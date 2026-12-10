@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import warnings
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -283,8 +283,8 @@ def _run_go_ts_pipeline(
 def run_go_ts(
     composition: CompositionInput,
     *,
-    go_params: dict[str, Any] | None = None,
-    ts_params: dict[str, Any] | None = None,
+    go_params: Mapping[str, Any] | None = None,
+    ts_params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     output_dir: str | Path | None = None,
@@ -336,8 +336,8 @@ def run_go_ts(
 def run_go_ts_campaign(
     compositions: Iterable[CompositionInput],
     *,
-    go_params: dict[str, Any] | None = None,
-    ts_params: dict[str, Any] | None = None,
+    go_params: Mapping[str, Any] | None = None,
+    ts_params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     output_dir: str | Path | None = None,
@@ -478,7 +478,7 @@ def run_go_ts_campaign(
 def run_ts_search(
     composition: CompositionInput,
     *,
-    ts_params: dict[str, Any] | None = None,
+    ts_params: Mapping[str, Any] | None = None,
     output_dir: str | Path | None = None,
     searches_dir: str | Path | None = None,
     seed: int | None = None,
@@ -564,7 +564,7 @@ def run_ts_search(
 def run_ts_campaign(
     compositions: Iterable[CompositionInput],
     *,
-    ts_params: dict[str, Any] | None = None,
+    ts_params: Mapping[str, Any] | None = None,
     output_dir: str | Path | None = None,
     seed: int | None = None,
     verbosity: int = 1,

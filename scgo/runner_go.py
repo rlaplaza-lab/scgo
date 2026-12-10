@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -93,7 +93,7 @@ def _validate_optimizer_rng(params: dict[str, Any]) -> None:
             )
 
 
-def _prepare_go_params(params: dict[str, Any] | None) -> dict[str, Any]:
+def _prepare_go_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     """Backfill preset defaults under user overrides, then validate optimizer RNG.
 
     Partial override dicts (e.g. ``{"calculator": "EMT"}``) must not leave
@@ -119,7 +119,7 @@ def _resolve_go_seed(seed: int | None, params: dict[str, Any]) -> int | None:
 def _run_go_trials(
     composition: list[str],
     system_type: SystemType,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     run_id: str | None = None,
@@ -250,7 +250,7 @@ def _run_go_trials(
 def _run_go_campaign_compositions(
     compositions: Iterable[list[str]],
     system_type: SystemType,
-    params: dict | None = None,
+    params: Mapping[str, Any] | None = None,
     seed: int | None = None,
     verbosity: int = 1,
     run_id: str | None = None,

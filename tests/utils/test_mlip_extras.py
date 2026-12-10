@@ -147,10 +147,10 @@ def test_infer_model_name_guards_non_string_name_and_strips_version_regex():
         name = 12345
 
     class _VersionedName:
-        name = "UPET-pet-val-v1.5.0"
+        name = "UPET-pet-val-v1.6.0"
 
     class _StandardVersionedName:
-        name = "UPET-pet-mad-s-v1.5.0"
+        name = "UPET-pet-mad-s-v1.6.0"
 
     assert (
         mlip_extras.infer_model_name_from_calculator(_NonStrName(), prefixes=("UPET-",))

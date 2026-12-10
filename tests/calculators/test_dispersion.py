@@ -200,3 +200,56 @@ def test_explicit_r2scan_wraps_a_caller_supplied_model():
     )
     assert isinstance(wrapped.model, SumModel)
     assert wrapped.dispersion_xc == R2SCAN_DISPERSION_XC
+
+
+def test_mace_calculate_augments_cached_results_for_any_property_call_order():
+    """Calling get_forces() before get_potential_energy() (or vice versa) must include D3 on both."""
+    import numpy as np
+    from ase import Atoms
+    from ase.calculators.calculator import Calculator, all_changes
+
+    from scgo.calculators.mace_helpers import MACE
+
+    class _FakeInnerMACE(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
+
+        def calculate(
+            self,
+            atoms=None,
+            properties=None,
+            system_changes=all_changes,
+        ) -> None:
+            super().calculate(atoms, properties, system_changes)
+            # Like real MACECalculator, forward+backward populates both energy and forces
+            # even when ASE only requested ["forces"] or ["energy"].
+            self.results = {
+                "energy": -10.0,
+                "free_energy": -10.0,
+                "forces": np.ones((len(self.atoms), 3), dtype=np.float64),
+            }
+
+    d3_e = -0.25
+    d3_f = np.full((2, 3), 0.125, dtype=np.float64)
+
+    def _make_stub_mace() -> MACE:
+        calc = MACE.__new__(MACE)
+        Calculator.__init__(calc)
+        calc.dispersion_xc = R2SCAN_DISPERSION_XC
+        calc._d3_model = None
+        calc._install_inner(_FakeInnerMACE())
+        calc.implemented_properties = ["energy", "forces"]
+        calc._dispersion_energy_forces = lambda _atoms: (d3_e, d3_f)  # type: ignore[assignment,method-assign]
+        return calc
+
+    # Order 1: get_forces() first (e.g. ASE NEB), then get_potential_energy() at same geometry.
+    a1 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    a1.calc = _make_stub_mace()
+    np.testing.assert_allclose(a1.get_forces(), 1.0 + d3_f)
+    assert a1.get_potential_energy() == pytest.approx(-10.0 + d3_e)
+    assert a1.calc.results["free_energy"] == pytest.approx(-10.0 + d3_e)
+
+    # Order 2: get_potential_energy() first, then get_forces() at same geometry.
+    a2 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    a2.calc = _make_stub_mace()
+    assert a2.get_potential_energy() == pytest.approx(-10.0 + d3_e)
+    np.testing.assert_allclose(a2.get_forces(), 1.0 + d3_f)

@@ -146,9 +146,9 @@ def test_low_effort_builders_stamp_surface_config_top_level_only(
     kwargs: dict = {"system_type": "surface_cluster", "surface_config": cfg, "seed": 1}
     if builder_name == "get_low_effort_upet_ga_params":
         kwargs["model_name"] = "pet-mad-s"
-        kwargs["version"] = "1.5.0"
+        kwargs["version"] = "1.6.0"
     elif builder_name == "get_low_effort_uma_ga_params":
-        kwargs["model_name"] = "uma-s-1p2"
+        kwargs["model_name"] = "uma-s-1p2p1"
         kwargs["uma_task"] = "oc25"
     params = builder(**kwargs)
     assert params["surface_config"] is cfg
@@ -744,14 +744,12 @@ def test_get_low_effort_upet_ga_params_structure():
     params = get_low_effort_upet_ga_params(
         system_type="gas_cluster",
         seed=42,
-        model_name="pet-mad-s",
-        version="1.5.0",
     )
     assert params["calculator"] == "UPET"
     assert params["n_jobs"] == 1
     assert params["calculator_kwargs"] == {
         "model_name": "pet-mad-s",
-        "version": "1.5.0",
+        "version": "1.6.0",
     }
     ga = params["optimizer_params"]["ga"]
     assert ga["niter"] == 3
@@ -761,7 +759,7 @@ def test_get_low_effort_upet_ga_params_structure():
     assert ga["early_stopping_niter"] == 0
     assert ga["relaxer"] is not None
     assert ga["relaxer"].upet_model_name == "pet-mad-s"
-    assert ga["relaxer"].upet_version == "1.5.0"
+    assert ga["relaxer"].upet_version == "1.6.0"
     assert ga["relaxer"].max_steps is None
 
 
@@ -791,7 +789,7 @@ def test_get_low_effort_upet_ga_params_relaxer_matches_nondefault_model(monkeypa
 @pytest.mark.requires_uma
 @pytest.mark.slow
 def test_get_low_effort_uma_ga_params_structure():
-    """UMA low-effort GO preset: reduced budget + attached relaxer (no CUDA)."""
+    """UMA low-effort GO preset: reduced budget + attached default uma-s-1p2p1 relaxer."""
     pytest.importorskip("fairchem")
     from scgo.param_presets import get_low_effort_uma_ga_params
 
@@ -799,13 +797,11 @@ def test_get_low_effort_uma_ga_params_structure():
         lambda: get_low_effort_uma_ga_params(
             system_type="gas_cluster",
             seed=42,
-            model_name="uma-s-1p2",
-            uma_task="oc25",
         )
     )
     assert params["calculator"] == "UMA"
     assert params["calculator_kwargs"] == {
-        "model_name": "uma-s-1p2",
+        "model_name": "uma-s-1p2p1",
         "task_name": "oc25",
     }
     ga = params["optimizer_params"]["ga"]
@@ -815,6 +811,7 @@ def test_get_low_effort_uma_ga_params_structure():
     assert ga["n_jobs_population_init"] == 1
     assert ga["early_stopping_niter"] == 0
     assert ga["relaxer"] is not None
+    assert ga["relaxer"].fairchem_model_name == "uma-s-1p2p1"
 
 
 def test_low_effort_ts_search_params_upet_floors_neb_steps():
@@ -829,7 +826,7 @@ def test_low_effort_ts_search_params_upet_floors_neb_steps():
     )
     upet = get_low_effort_ts_search_params(
         "UPET",
-        {"model_name": "pet-mad-s", "version": "1.5.0"},
+        {"model_name": "pet-mad-s", "version": "1.6.0"},
         system_type="gas_cluster",
         seed=42,
     )

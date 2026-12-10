@@ -6,6 +6,7 @@ No GO/TS pipeline. Complements ``tests/integration/test_run_api.py``.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ase import Atoms
@@ -25,7 +26,7 @@ from scgo.runner_params import (
     resolve_workflow_seed,
 )
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.system_types import AdsorbateDefinition
+from scgo.system_types import AdsorbateDefinition, SystemType
 from scgo.utils.validation import as_int_like
 
 
@@ -35,7 +36,7 @@ def _pt111() -> SurfaceSystemConfig:
     return SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
 
 
-def _emt_ts_params(*, system_type: str, surface_config=None) -> dict:
+def _emt_ts_params(*, system_type: SystemType, surface_config=None) -> dict:
     return {
         **get_ts_search_params(
             system_type=system_type,
@@ -54,7 +55,7 @@ def test_copy_params_isolates_optimizer_slots() -> None:
             raise RuntimeError("deepcopy should not clone the relaxer")
 
     relaxer = _NonCopyable()
-    src = {
+    src: dict[str, Any] = {
         "calculator": "EMT",
         "optimizer_params": {
             "ga": {"niter": 2, "relaxer": relaxer},

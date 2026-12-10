@@ -59,7 +59,7 @@ def test_heterogeneous_batch_reindex_merge_and_select() -> None:
         system_idx=[0],
     ).reindex(atom_offset=3, system_offset=1)
     assert pg_sys1.system_offsets == [3]
-    assert pg_sys1.system_idx == [1]
+    assert pg_sys1.system_idx.tolist() == [1]
 
     # System 2 is also constrained at atom offset 7.
     pg_sys2 = TorchSimPointGroupProjection(
@@ -71,7 +71,7 @@ def test_heterogeneous_batch_reindex_merge_and_select() -> None:
     ).reindex(atom_offset=7, system_offset=2)
     merged = TorchSimPointGroupProjection.merge([pg_sys1, pg_sys2])
     assert merged.system_offsets == [3, 7]
-    assert merged.system_idx == [1, 2]
+    assert merged.system_idx.tolist() == [1, 2]
     assert merged.atomic_numbers == [zs_b, zs_c]
 
     # select_sub_constraint matches via system_idx (system 0 -> None, system 1 -> local 0).
@@ -81,7 +81,7 @@ def test_heterogeneous_batch_reindex_merge_and_select() -> None:
     assert isinstance(sub1, TorchSimPointGroupProjection)
     assert sub1.atomic_numbers == [zs_b]
     assert sub1.system_offsets == [0]
-    assert sub1.system_idx == [0]
+    assert sub1.system_idx.tolist() == [0]
 
     # Dropping system 0 (unconstrained) and system 2 leaves system 1 packed to system 0, offset 0.
     atom_mask = torch.zeros(13, dtype=torch.bool)
@@ -92,7 +92,7 @@ def test_heterogeneous_batch_reindex_merge_and_select() -> None:
     assert isinstance(selected, TorchSimPointGroupProjection)
     assert selected.atomic_numbers == [zs_b]
     assert selected.system_offsets == [0]
-    assert selected.system_idx == [0]
+    assert selected.system_idx.tolist() == [0]
 
     # Keeping only unconstrained system 0 drops the point-group constraint entirely.
     atom_mask_0 = torch.zeros(13, dtype=torch.bool)
@@ -115,3 +115,35 @@ def test_merge_rejects_heterogeneous_point_group_or_tol() -> None:
         TorchSimPointGroupProjection.merge([c_td, c_oh])
     with pytest.raises(SCGOValidationError, match="matching point_group and tol"):
         TorchSimPointGroupProjection.merge([c_td, c_td_tight])
+
+
+def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> None:
+    """Permuted SimState slicing must remap system_offsets and system_idx together."""
+    torch_sim = pytest.importorskip("torch_sim")
+    from ase import Atoms
+
+    s0 = Atoms(
+        "Pt4",
+        positions=[[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]],
+        cell=[14, 14, 14],
+    )
+    s1 = Atoms(
+        "Pt6",
+        positions=[[2, 0, 0], [-2, 0, 0], [0, 2, 0], [0, -2, 0], [0, 0, 2], [0, 0, -2]],
+        cell=[16, 16, 16],
+    )
+    state = torch_sim.initialize_state([s0, s1], torch.device("cpu"), torch.float64)
+    state.constraints = [
+        TorchSimPointGroupProjection([[78] * 4, [78] * 6], "Td", tol=1e-1)
+    ]
+
+    permuted = state[[1, 0]]
+    sub0, sub1 = permuted.split()
+    c0 = sub0.constraints[0]
+    c1 = sub1.constraints[0]
+    assert isinstance(c0, TorchSimPointGroupProjection)
+    assert isinstance(c1, TorchSimPointGroupProjection)
+    assert c0.atomic_numbers == [[78] * 6]
+    assert c0.system_offsets == [0]
+    assert c1.atomic_numbers == [[78] * 4]
+    assert c1.system_offsets == [0]

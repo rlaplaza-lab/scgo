@@ -161,21 +161,22 @@ def load_run_dir_record(run_dir: str) -> RunDirRecord | None:
     return RunDirRecord.from_dict(data)
 
 
-def get_run_directories(base_output_dir: str) -> list[str]:
+def get_run_directories(base_output_dir: str | Path) -> list[str]:
     """Get sorted paths of canonically named ``run_*`` directories.
 
     Directories whose name does not parse as a run ID (see
     :func:`get_run_id_from_dir`) are ignored.
     """
-    if not os.path.exists(base_output_dir):
+    base_dir = str(base_output_dir)
+    if not os.path.exists(base_dir):
         return []
 
     run_dirs = [
-        os.path.join(base_output_dir, item)
-        for item in os.listdir(base_output_dir)
+        os.path.join(base_dir, item)
+        for item in os.listdir(base_dir)
         if (
             item.startswith("run_")
-            and os.path.isdir(os.path.join(base_output_dir, item))
+            and os.path.isdir(os.path.join(base_dir, item))
             and get_run_id_from_dir(item) is not None
         )
     ]

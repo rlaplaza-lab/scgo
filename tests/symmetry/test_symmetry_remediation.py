@@ -346,7 +346,10 @@ def test_stamp_pairing_symmetry_and_operator_bookkeeping() -> None:
         n_core=None,
         adsorbate_definition=None,
     )
-    for op in (combo, frag, struct):
+    from typing import Any
+
+    ops: tuple[Any, ...] = (combo, frag, struct)
+    for op in ops:
         assert op.target_point_group == "Td"
         assert op.symmetry_system_type == "gas_cluster"
 

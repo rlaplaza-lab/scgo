@@ -7,6 +7,12 @@ repos:
       - id: ruff-format
   - repo: local
     hooks:
+      - id: vulture
+        name: check for dead code with vulture
+        entry: vulture
+        language: system
+        pass_filenames: false
+        always_run: true
       - id: check-orphan-pyc
         name: check orphan test bytecode
         entry: python scripts/check_orphan_pyc.py

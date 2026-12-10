@@ -72,6 +72,14 @@ jobs:
         run: |
           ruff format --check .
 
+      - name: Run vulture dead-code check
+        run: |
+          vulture
+
+      - name: Run mypy type check
+        run: |
+          mypy scgo tests
+
       - name: Check for orphan test bytecode
         run: |
           python scripts/check_orphan_pyc.py

@@ -16,11 +16,13 @@ def _patch_fake_metatomic(
     return_value: object = "wrapped",
 ) -> tuple[MagicMock, ModuleType]:
     """Install fake ``metatomic_torchsim`` modules in ``sys.modules``."""
+    from typing import Any
+
     fake_metatomic = MagicMock(return_value=return_value)
-    neighbors_mod = ModuleType("metatomic_torchsim._neighbors")
+    neighbors_mod: Any = ModuleType("metatomic_torchsim._neighbors")
     if include_flag:
         neighbors_mod.HAS_NVALCHEMIOPS = True
-    root_mod = ModuleType("metatomic_torchsim")
+    root_mod: Any = ModuleType("metatomic_torchsim")
     root_mod.MetatomicModel = fake_metatomic
     root_mod._neighbors = neighbors_mod
     monkeypatch.setitem(sys.modules, "metatomic_torchsim", root_mod)
@@ -53,7 +55,7 @@ def test_get_default_upet_params():
         pytest.skip(f"UPET/TorchSim relaxer could not be built in this env: {exc}")
     assert p["calculator"] == "UPET"
     assert p["calculator_kwargs"]["model_name"] == "pet-mad-s"
-    assert p["calculator_kwargs"]["version"] == "1.5.0"
+    assert p["calculator_kwargs"]["version"] == "1.6.0"
 
 
 def test_get_ts_search_params_upet_default_torchsim_flags():
@@ -62,7 +64,7 @@ def test_get_ts_search_params_upet_default_torchsim_flags():
 
     ts = get_ts_search_params(
         calculator="UPET",
-        calculator_kwargs={"model_name": "pet-mad-s", "version": "1.5.0"},
+        calculator_kwargs={"model_name": "pet-mad-s", "version": "1.6.0"},
         system_type="gas_cluster",
     )
     assert ts["calculator"] == "UPET"
@@ -148,7 +150,7 @@ def test_torchsim_batch_relaxer_upet_requires_model_identity():
 @pytest.mark.requires_upet
 def test_upet_calculator_stores_resolved_device(monkeypatch):
     """K6: an explicit ``device="cpu"`` must be readable from the calculator."""
-    upet_calculator = pytest.importorskip("upet.calculator")
+    upet_ase = pytest.importorskip("upet.ase")
 
     from scgo.calculators.upet_helpers import UPET
 
@@ -158,7 +160,7 @@ def test_upet_calculator_stores_resolved_device(monkeypatch):
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
-    monkeypatch.setattr(upet_calculator, "UPETCalculator", _FakeUPETCalculator)
+    monkeypatch.setattr(upet_ase, "UPETCalculator", _FakeUPETCalculator)
 
     calc = UPET(model_name="pet-mad-s", device="cpu")
     assert calc.device == "cpu"
@@ -181,6 +183,32 @@ def test_upet_extractor_uses_the_calculator_device(monkeypatch):
     fake_metatomic, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
     assert fake_metatomic.call_args.kwargs["device"] == torch.device("cpu")
+
+
+def test_upet_extractor_calls_bound_model_getter_method(monkeypatch):
+    """metatomic_ase MetatomicCalculator exposes ``calc.model()`` as a method."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from scgo.calculators import upet_helpers as uh
+
+    atomistic = object()
+
+    class _FakeMetatomicCalc:
+        device = "cpu"
+
+        def model(self):
+            return atomistic
+
+    inner = SimpleNamespace(calculator=_FakeMetatomicCalc(), non_conservative=True)
+    calc = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
+
+    fake_metatomic, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
+    assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
+    assert fake_metatomic.call_args.args == (atomistic,)
+    assert fake_metatomic.call_args.kwargs["device"] == torch.device("cpu")
+    assert fake_metatomic.call_args.kwargs["non_conservative"] is True
 
 
 def test_upet_extractor_returns_none_on_invalid_device(monkeypatch):

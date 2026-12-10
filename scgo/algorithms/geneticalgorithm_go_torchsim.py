@@ -14,7 +14,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from time import perf_counter
-from typing import Any
+from typing import Any, overload
 
 import numpy as np
 
@@ -178,6 +178,14 @@ from scgo.utils.validation import (
 )
 
 logger = get_logger(__name__)
+
+
+@overload
+def _picklable_atoms_copy(atoms: Atoms) -> Atoms: ...
+
+
+@overload
+def _picklable_atoms_copy(atoms: None) -> None: ...
 
 
 def _picklable_atoms_copy(atoms: Atoms | None) -> Atoms | None:
@@ -528,6 +536,8 @@ def _build_offspring_worker(
                     return _outcome(
                         None, desc, "too_close_prefilter", applied=True, requested=True
                     )
+    if child is None:
+        return _outcome(None, None, "pairing_failed", applied=False, requested=False)
     if ctx.freeze_adsorbate_internal_geometry:
         enforce_frozen_adsorbate_geometry(
             child,

@@ -35,7 +35,12 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import create_deposited_cluster
-from scgo.system_types import StructureValidationPolicy, validate_minimum_structure
+from scgo.system_types import (
+    AdsorbateDefinition,
+    StructureValidationPolicy,
+    SystemType,
+    validate_minimum_structure,
+)
 from tests.algorithms.ga_acceptance_helpers import (
     _gas_pt3_oh_parent,
     _surface_pt3_oh_parent,
@@ -570,7 +575,7 @@ def _assert_alloy_ops_succeed(
     composition: list[str],
     blmin: dict,
     *,
-    system_type: str,
+    system_type: SystemType,
     n_slab: int,
 ) -> None:
     _, name_map = create_mutation_operators(
@@ -763,11 +768,11 @@ def _mutation_ten_of_ten(
     composition: list[str],
     n_opt: int,
     blmin: dict,
-    system_type: str,
+    system_type: SystemType,
     *,
     n_slab: int = 0,
     surface_config: SurfaceSystemConfig | None = None,
-    adsorbate_definition: dict | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
     connectivity_factor: float | None = None,
     allow_cluster_fragmentation: bool = False,
     allow_adsorbate_surface_detachment: bool = False,

@@ -191,8 +191,9 @@ def _get_typical_bond_length(composition: list[str]) -> float:
 def _get_ase_lattice_constant(symbol: str) -> float:
     """Lattice constant for ASE cluster builders (rescaled afterward anyway)."""
     ref = reference_states[atomic_numbers[symbol]]
-    if ref is not None and "a" in ref:
-        return float(ref["a"])
+    a_val = ref.get("a") if ref is not None else None
+    if isinstance(a_val, int | float):
+        return float(a_val)
     return _get_typical_bond_length([symbol]) * np.sqrt(2.0)
 
 

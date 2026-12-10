@@ -216,21 +216,25 @@ class MACE(InnerDelegatingCalculator):
         atoms = self.atoms
         if self.dispersion_xc is None or atoms is None:
             return
-        want_forces = "forces" in properties and self.results.get("forces") is not None
-        want_energy = "energy" in properties and (
+        # Augment every energy/force entry populated in ``self.results`` by the
+        # inner MACE calculator (which computes both even on single-property
+        # ``get_forces()`` / ``get_potential_energy()`` calls) so subsequent
+        # cached reads at the same geometry never see un-dispersed values.
+        has_forces = self.results.get("forces") is not None
+        has_energy = (
             self.results.get("energy") is not None
             or self.results.get("free_energy") is not None
         )
-        if not want_energy and not want_forces:
+        if not has_energy and not has_forces:
             return
 
         d3_energy, d3_forces = self._dispersion_energy_forces(atoms)
         results = dict(self.results)
-        if want_energy and results.get("energy") is not None:
+        if results.get("energy") is not None:
             results["energy"] = float(results["energy"]) + d3_energy
-        if want_energy and results.get("free_energy") is not None:
+        if results.get("free_energy") is not None:
             results["free_energy"] = float(results["free_energy"]) + d3_energy
-        if want_forces:
+        if has_forces:
             forces = np.array(results["forces"], dtype=np.float64, copy=True)
             forces += d3_forces
             results["forces"] = forces

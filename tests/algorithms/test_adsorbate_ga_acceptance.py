@@ -11,7 +11,7 @@ from scgo.algorithms.ga_common import (
     create_ga_pairing,
     create_mutation_operators,
 )
-from scgo.system_types import AdsorbateDefinition
+from scgo.system_types import AdsorbateDefinition, SystemType
 from tests.algorithms.ga_acceptance_helpers import (
     _gas_pt3_oh_parent,
     _oh_template,
@@ -93,7 +93,7 @@ def _mutation_succeeds(
     blmin: dict,
     ads: AdsorbateDefinition,
     *,
-    system_type: str,
+    system_type: SystemType,
     n_slab: int = 0,
 ) -> bool:
     n_opt = len(parent) - n_slab
@@ -145,7 +145,7 @@ def _crossover_child(
     composition: list[str],
     blmin: dict,
     ads: AdsorbateDefinition,
-    system_type: str,
+    system_type: SystemType,
     n_slab: int,
     slab_atoms: Atoms | None,
     template_atoms: Atoms,

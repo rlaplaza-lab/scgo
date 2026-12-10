@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from ase.calculators.calculator import Calculator
@@ -25,11 +26,11 @@ _MISSING_UPET_MSG = (
 
 
 class UPET(InnerDelegatingCalculator):
-    """ASE calculator wrapping UPET checkpoints via ``upet.calculator.UPETCalculator``.
+    """ASE calculator wrapping UPET checkpoints via ``upet.ase.UPETCalculator``.
 
     Parameters mirror common SCGO ``calculator_kwargs`` patterns: ``model_name``
     is a UPET model identifier (e.g. ``"pet-mad-s"``); ``version`` selects the
-    checkpoint release (default ``"1.5.0"``); ``checkpoint_path`` takes
+    checkpoint release (default ``"1.6.0"``); ``checkpoint_path`` takes
     precedence over ``model_name`` when set; and ``non_conservative`` enables
     direct force prediction (default ``False``). Device defaults to CUDA when
     available, else CPU.
@@ -46,9 +47,12 @@ class UPET(InnerDelegatingCalculator):
     ) -> None:
         ensure_mace_uma_not_both_installed()
         try:
-            from upet.calculator import UPETCalculator
-        except ImportError as e:
-            raise SCGOConfigurationError(_MISSING_UPET_MSG) from e
+            from upet.ase import UPETCalculator
+        except ImportError:
+            try:
+                from upet.calculator import UPETCalculator
+            except ImportError as e:
+                raise SCGOConfigurationError(_MISSING_UPET_MSG) from e
 
         dev = resolve_torch_device(device, allow_mps=False, backend_name="UPET")
 
@@ -146,6 +150,11 @@ def try_extract_torchsim_model_from_upet_calculator(
         return None
 
     atomistic = getattr(meta_calc, "model", None)
+    if inspect.ismethod(atomistic):
+        try:
+            atomistic = atomistic()
+        except TypeError:
+            return None
     if atomistic is None:
         return None
 
@@ -167,7 +176,13 @@ def try_extract_torchsim_model_from_upet_calculator(
             non_conservative=non_conservative,
             compute_stress=False,
         )
-    except (AttributeError, TypeError, RuntimeError, SCGOValidationError) as exc:
+    except (
+        AttributeError,
+        TypeError,
+        ValueError,
+        RuntimeError,
+        SCGOValidationError,
+    ) as exc:
         logger.debug(
             "Could not build a TorchSim MetatomicModel from the live UPET "
             "calculator (%s); TorchSim will reload the checkpoint",

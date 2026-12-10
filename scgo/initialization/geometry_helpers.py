@@ -1077,7 +1077,8 @@ def _bonded_pairs(
         if dist is None:
             dist = _distance_matrix(atoms, use_mic=use_mic)
         thresh = bond_threshold_matrix(radii, symbols, cf)
-        return np.nonzero(np.triu(dist <= thresh, k=1))
+        i_idx, j_idx = np.nonzero(np.triu(dist <= thresh, k=1))
+        return i_idx, j_idx
 
     positions = atoms.get_positions()
     tree = KDTree(positions)

@@ -287,6 +287,7 @@ def test_build_adsorbate_definition_allows_shared_oxygen_in_core_and_adsorbate()
         context="test",
     )
 
+    assert ads_def is not None
     assert ads_def.core_symbols == core
     assert ads_def.adsorbate_symbols == ["O", "H"]
     assert full == core + ["O", "H"]

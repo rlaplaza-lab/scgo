@@ -37,7 +37,7 @@ from tests.helpers import (
 def _precompute_seeds(
     composition: list[str],
     previous_search_glob: str = ".__scgo_no_prior_runs__/**/*.db",
-) -> tuple[dict[str, list[tuple[float, object]]], list[tuple[str, ...]]]:
+):
     candidates_by_formula = _find_smaller_candidates(composition, previous_search_glob)
     candidates_by_formula = _filter_candidates_by_geometry(candidates_by_formula)
     if not candidates_by_formula:

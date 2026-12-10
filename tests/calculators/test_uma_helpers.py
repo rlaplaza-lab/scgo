@@ -236,3 +236,56 @@ def test_fairchem_model_shell_returns_none_on_broken_predictor():
     )
 
     assert uh.try_extract_torchsim_model_from_uma_calculator(calc) is None
+
+
+def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin():
+    """FairChem SimState prep must default omol spin=1 and forward atoms.info charge/spin."""
+    pytest.importorskip("torch_sim")
+    import torch
+    from ase import Atoms
+    from torch_sim.models.interface import ModelInterface
+
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    class _DummyFairChem(ModelInterface):
+        def __init__(self, task_name: str) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float32
+            self._compute_stress = False
+            self._compute_forces = True
+            self.task_name = task_name
+
+        def forward(self, state, **kwargs):  # noqa: ANN001
+            del state, kwargs
+            return {}
+
+    omol_relaxer = TorchSimBatchRelaxer(
+        device="cpu",
+        model=_DummyFairChem("omol"),
+        model_kind="fairchem",
+        fairchem_model_name="uma-s-1p2p1-ft-d4rev",
+        fairchem_task_name="omol",
+    )
+    m0 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[10, 10, 10])
+    m1 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[10, 10, 10])
+    m1.info["charge"] = 1
+    m1.info["spin"] = 2
+    _, _, state = omol_relaxer._prepare_batch_atoms([m0, m1])
+    assert state.has_extras("charge")
+    assert state.has_extras("spin")
+    assert state.charge.tolist() == [0, 1]
+    assert state.spin.tolist() == [1, 2]
+
+    oc25_relaxer = TorchSimBatchRelaxer(
+        device="cpu",
+        model=_DummyFairChem("oc25"),
+        model_kind="fairchem",
+        fairchem_model_name="uma-s-1p2p1",
+        fairchem_task_name="oc25",
+    )
+    _, _, plain_in = oc25_relaxer._prepare_batch_atoms([m0])
+    assert isinstance(plain_in, list)
+    _, _, charged_state = oc25_relaxer._prepare_batch_atoms([m0, m1])
+    assert charged_state.charge.tolist() == [0, 1]
+    assert charged_state.spin.tolist() == [0, 2]

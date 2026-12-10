@@ -21,7 +21,7 @@ from scgo.param_presets import (
     low_effort_neb_steps,
 )
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.system_types import SYSTEM_TYPE_POLICIES, get_system_policy
+from scgo.system_types import SYSTEM_TYPE_POLICIES, SystemType, get_system_policy
 from scgo.utils.run_helpers import initialize_ts_params, prepare_algorithm_kwargs
 from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 from tests.constants import TS_FMAX_CONVERGED
@@ -46,7 +46,7 @@ def _surface_config_for_test(*, slab_target: bool = False) -> SurfaceSystemConfi
     return SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
 
 
-def _ts_search_params_for(system_type: str) -> dict:
+def _ts_search_params_for(system_type: SystemType) -> dict:
     policy = get_system_policy(system_type)
     if policy.uses_surface:
         return get_ts_search_params(
@@ -515,7 +515,7 @@ def _fake_torchsim_go(
     surface_config: SurfaceSystemConfig | None = None,
     seed: int | None = None,
     model_name: str | None = None,
-) -> dict:
+):
     from scgo.param_presets import get_default_params
 
     p = get_default_params()
@@ -533,9 +533,9 @@ def _build_mace_go_ts_like_runner(
     niter: int,
     population_size: int,
     max_pairs: int,
-    system_type: str,
+    system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
-) -> tuple[dict, dict]:
+):
     go_params = param_presets_module.get_torchsim_ga_params(
         system_type=system_type, seed=seed, surface_config=surface_config
     )
@@ -736,10 +736,12 @@ def test_low_effort_ga_params_shrink_budget_only(system_type):
     ga = low["optimizer_params"]["ga"]
     assert ga["niter"] == param_presets_module._LOW_EFFORT_GA_NITER
     assert ga["population_size"] == param_presets_module._LOW_EFFORT_GA_POPULATION_SIZE
-    assert (
-        ga["niter_local_relaxation"]
-        == param_presets_module._LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
+    expected_local = (
+        param_presets_module._LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
+        if system_type == "gas_cluster_adsorbate"
+        else param_presets_module._LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
     )
+    assert ga["niter_local_relaxation"] == expected_local
     assert ga["n_jobs_population_init"] == 1
     assert ga["early_stopping_niter"] == 0
     assert ga["write_timing_json"] is False

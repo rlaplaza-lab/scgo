@@ -140,7 +140,7 @@ def _write_ts_candidate(
 
 
 def add_ts_to_database(
-    ts_structure: Atoms,
+    ts_structure: Atoms | None,
     ts_energy: float,
     minima_idx_1: int,
     minima_idx_2: int,

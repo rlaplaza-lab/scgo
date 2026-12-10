@@ -294,7 +294,7 @@ def test_surface_validation_mic_true() -> None:
 # --- Task 9: TS gate matches the GO gate -------------------------------------
 
 
-def _surface_adsorbate_valid() -> tuple[Atoms, object]:
+def _surface_adsorbate_valid():
     slab = _pt_slab()
     z_top = slab_surface_extreme(slab, 2, upper=True)
     mobile = Atoms(

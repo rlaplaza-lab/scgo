@@ -38,6 +38,13 @@ Example MACE fast expression:
 ### Local runs
 
 ```bash
+# Static analysis & lint gates (matches CI lint job)
+ruff check .
+ruff format --check .
+vulture
+mypy scgo tests
+python scripts/check_orphan_pyc.py
+
 # Fast subset (matches the MACE suite's CI marker; see ci.yml for uma/upet)
 pytest tests/ -m "not slow and not integration and not requires_cuda and not requires_upet and not requires_uma"
 
@@ -66,7 +73,7 @@ Parametrized public `run_go` / `run_go_ts` matrix plus tagging and H₂ negative
 - Supported surface deposits: `assert_supported_cluster_binding` (+ fragment lengths)
 - TS: candidate counts when required; `assert_ts_result_valid` / finite barriers on success; explicit zero-TS negative control
 
-**GPU MACE / UPET (all six `system_type`s):** [`tests/integration/test_gpu_examples_integration.py`](integration/test_gpu_examples_integration.py) — same assertion helpers, budgets from the shared low-effort presets that `examples/` also uses. Split into `test_run_go_ts_gpu_example_smoke_mace` / `_upet` so each GPU CI suite (Modal H100 monthly full; Kaggle weekly smoke / manual full) collects only its six cases.
+**GPU MACE / UPET / UMA (all six `system_type`s):** [`tests/integration/test_gpu_examples_integration.py`](integration/test_gpu_examples_integration.py) — same assertion helpers, budgets from the shared low-effort presets that `examples/` also uses. Split into `test_run_go_ts_gpu_example_smoke_mace` / `_upet` / `_uma` so each GPU CI suite (Modal H100 monthly full; Kaggle weekly smoke / manual full) and local UMA GPU runs collect only their six cases.
 
 **API wiring (mocked, fast):** [`tests/integration/test_run_api.py`](integration/test_run_api.py) — validation, coherence errors, 6-type optimizer wiring matrix.
 
@@ -174,11 +181,13 @@ Smoke coverage:
 
 - MACE: [`tests/integration/test_gpu_mace_smoke.py`](integration/test_gpu_mace_smoke.py)
 - UPET: [`tests/integration/test_gpu_upet_smoke.py`](integration/test_gpu_upet_smoke.py)
+- UMA (local GPU with HuggingFace auth): [`tests/integration/test_gpu_uma_smoke.py`](integration/test_gpu_uma_smoke.py)
 
 Full coverage also includes the six-type example matrix
 ([`test_gpu_examples_integration.py`](integration/test_gpu_examples_integration.py))
-and other `requires_cuda` tests pinned to one MLIP suite. Full-mode MACE
-coverage includes an example-mimic matrix: all six `system_type` values built
+and other `requires_cuda` tests pinned to one MLIP suite (`requires_mace`,
+`requires_upet`, or `requires_uma`). Full-mode MACE and local UMA
+coverage include an example-mimic matrix: all six `system_type` values built
 from the same low-effort presets the `examples/` scripts use, with shared e2e
 bars (run-dir `metadata.json`, SCGO-stamped `*.db`, and per-case TS-success /
 barrier-range requirements).
@@ -186,16 +195,18 @@ barrier-range requirements).
 ### Local equivalents
 
 ```bash
-# MACE GPU smoke
+# MACE / UPET / UMA GPU smoke
 pytest tests/ -m "gpu_smoke and requires_mace and not benchmark" -v
-
-# UPET GPU smoke
 pytest tests/ -m "gpu_smoke and requires_upet and not benchmark" -v
+pytest tests/ -m "gpu_smoke and requires_uma and not benchmark" -v
 
-# Full MACE / UPET GPU suites
+# Full MACE / UPET / UMA GPU suites
 pytest tests/ -m "requires_cuda and requires_mace and not benchmark" -v
 pytest tests/ -m "requires_cuda and requires_upet and not benchmark" -v
+pytest tests/ -m "requires_cuda and requires_uma and not benchmark" -v
 
-# Example-mimic GPU integration only (MACE)
+# Example-mimic GPU integration only (MACE, UPET, or UMA)
 pytest tests/integration/test_gpu_examples_integration.py -k mace -v
+pytest tests/integration/test_gpu_examples_integration.py -k upet -v
+pytest tests/integration/test_gpu_examples_integration.py -k uma -v
 ```

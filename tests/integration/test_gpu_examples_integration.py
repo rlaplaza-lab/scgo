@@ -44,11 +44,18 @@ from ase import Atoms
 from scgo import (
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
+    get_low_effort_uma_ga_params,
     get_low_effort_upet_ga_params,
     make_hopg_5x5_defected_graphite_surface_config,
     make_hopg_5x5_graphite_surface_config,
     make_n_doped_graphite_surface_config,
     run_go_ts,
+)
+from scgo.constants import (
+    DEFAULT_UMA_MODEL,
+    DEFAULT_UMA_TASK,
+    DEFAULT_UPET_MODEL,
+    DEFAULT_UPET_VERSION,
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
@@ -143,13 +150,15 @@ GPU_EXAMPLE_CASES = [
         max_pairs=6,
         require_ts_success=False,
     ),
-    # example_pt5_oh_gas.py
+    # example_pt5_oh_gas.py. Raised to max_pairs=4 (matching gas_cluster above;
+    # all 4 7-atom bands fuse into a single ParallelNEBBatch) so at least one
+    # pair reliably converges an interior saddle under the 25% two-stage budget.
     GpuExampleCase(
         system_type="gas_cluster_adsorbate",
         adsorbates=_adsorbates_oh(n=1),
         connectivity_factor=CONNECTIVITY,
         freeze_adsorbate_internal_geometry=True,
-        max_pairs=2,
+        max_pairs=4,
         expected_mobile_atoms=7,
         adsorbate_fragment_lengths=[2],
     ),
@@ -201,18 +210,21 @@ GPU_EXAMPLE_CASES = [
     ),
 ]
 
-# Each base case is expanded over both calculators so the example matrix covers
-# MACE + UPET. The MACE path uses the shared low-effort TorchSim preset (the same
-# one examples/ use); UPET uses its low-effort mirror. UMA is intentionally
-# excluded: HuggingFace auth for fairchem weights is unavailable on Kaggle.
-_CALCULATOR_VARIANTS = (
+# Each base case is expanded over MACE, UPET, and UMA. The MACE path uses the
+# shared low-effort TorchSim preset (the same one examples/ use); UPET and UMA
+# use their low-effort mirrors. Kaggle/Modal GPU CI jobs filter by
+# ``requires_mace`` or ``requires_upet`` (HuggingFace auth is unavailable there),
+# while local GPU runs also exercise the full 6-type UMA matrix via
+# ``requires_cuda and requires_uma``.
+_CALCULATOR_VARIANTS: tuple[tuple[str, dict[str, str]], ...] = (
     ("MACE", {}),
-    ("UPET", {"model_name": "pet-mad-s", "version": "1.5.0"}),
+    ("UPET", {"model_name": DEFAULT_UPET_MODEL, "version": DEFAULT_UPET_VERSION}),
+    ("UMA", {"model_name": DEFAULT_UMA_MODEL, "task_name": DEFAULT_UMA_TASK}),
 )
 
 
 def _all_cases() -> list[GpuExampleCase]:
-    """Expand the 6 base cases over MACE + UPET into the 12-case dual matrix."""
+    """Expand the 6 base cases over MACE + UPET + UMA into the 18-case matrix."""
     out: list[GpuExampleCase] = []
     for base in GPU_EXAMPLE_CASES:
         for calc, kwargs in _CALCULATOR_VARIANTS:
@@ -229,9 +241,10 @@ def _all_cases() -> list[GpuExampleCase]:
 ALL_GPU_EXAMPLE_CASES = _all_cases()
 MACE_GPU_EXAMPLE_CASES = [c for c in ALL_GPU_EXAMPLE_CASES if c.calculator == "MACE"]
 UPET_GPU_EXAMPLE_CASES = [c for c in ALL_GPU_EXAMPLE_CASES if c.calculator == "UPET"]
+UMA_GPU_EXAMPLE_CASES = [c for c in ALL_GPU_EXAMPLE_CASES if c.calculator == "UMA"]
 
 
-def _build_go_params(case: GpuExampleCase) -> dict:
+def _build_go_params(case: GpuExampleCase):
     # Calculator-specific low-effort GO preset (suite installs only one extra).
     if case.calculator == "UPET":
         go_params = get_low_effort_upet_ga_params(
@@ -239,6 +252,14 @@ def _build_go_params(case: GpuExampleCase) -> dict:
             surface_config=case.surface_config,
             seed=SEED,
             **case.calculator_kwargs,
+        )
+    elif case.calculator == "UMA":
+        go_params = get_low_effort_uma_ga_params(
+            system_type=case.system_type,
+            surface_config=case.surface_config,
+            seed=SEED,
+            model_name=case.calculator_kwargs.get("model_name", DEFAULT_UMA_MODEL),
+            uma_task=case.calculator_kwargs.get("task_name", DEFAULT_UMA_TASK),
         )
     else:
         go_params = get_low_effort_torchsim_ga_params(
@@ -272,6 +293,11 @@ def _run_go_ts_gpu_example(tmp_path: Path, case: GpuExampleCase) -> None:
     """Shared GO+TS body for the per-suite GPU example matrices."""
     output_dir = tmp_path / f"gpu_{case.calculator}_{case.system_type}"
     go_params = _build_go_params(case)
+    # Scope prior-search discovery to this isolated tmp_path campaign so local
+    # developer runs never pull stale ./examples/results/**/*.db databases.
+    go_params["optimizer_params"]["ga"]["previous_search_glob"] = str(
+        output_dir / "**" / "*.db"
+    )
     summary = run_go_ts(
         case.composition,
         go_params=go_params,
@@ -332,4 +358,17 @@ def test_run_go_ts_gpu_example_smoke_mace(tmp_path: Path, case: GpuExampleCase) 
 @pytest.mark.timeout(5400)
 def test_run_go_ts_gpu_example_smoke_upet(tmp_path: Path, case: GpuExampleCase) -> None:
     """End-to-end GO+TS for each example system type under UPET (Kaggle upet suite)."""
+    _run_go_ts_gpu_example(tmp_path, case)
+
+
+@pytest.mark.parametrize(
+    "case", UMA_GPU_EXAMPLE_CASES, ids=lambda c: f"{c.calculator}-{c.system_type}"
+)
+@pytest.mark.slow
+@pytest.mark.integration
+@pytest.mark.requires_cuda
+@pytest.mark.requires_uma
+@pytest.mark.timeout(5400)
+def test_run_go_ts_gpu_example_smoke_uma(tmp_path: Path, case: GpuExampleCase) -> None:
+    """End-to-end GO+TS for each example system type under UMA (uma-s-1p2p1)."""
     _run_go_ts_gpu_example(tmp_path, case)

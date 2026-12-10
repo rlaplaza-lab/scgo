@@ -424,17 +424,22 @@ def mutate_core_fragment(
     zs = _atomic_numbers_from_atoms(atoms[start:end])
     free_axes = list(frag.free_axes)
     center = pos.mean(axis=0)
-    accept_kw = {
-        "point_group": pg,
-        "n_slab": n_slab,
-        "n_core": n_core,
-        "adsorbate_definition": adsorbate_definition,
-        "tol": tol,
-        "rmsd_max": rmsd_max,
-        "start": start,
-        "end": end,
-        "ref_pos": pos,
-    }
+
+    def _accept(reps_pos: np.ndarray) -> Atoms | None:
+        return _reconstruct_accepted(
+            atoms,
+            frag,
+            reps_pos,
+            point_group=pg,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+            rmsd_max=rmsd_max,
+            start=start,
+            end=end,
+            ref_pos=pos,
+        )
 
     # 1) Freest sites: mild scale of free radial component, else kick.
     for _n_axes, site in _site_freedom(free_axes, len(reps)):
@@ -451,13 +456,13 @@ def mutate_core_fragment(
                 factor = _scale_factor(rng, free_len)
                 trial_reps = new_reps.copy()
                 trial_reps[site] = center + (delta - free) + factor * free
-                accepted = _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
+                accepted = _accept(trial_reps)
                 if accepted is not None:
                     return accepted
         for strength in (0.18, 0.12, 0.08):
             trial_reps = pos[reps].copy()
             trial_reps[site] = _kick_along_axes(trial_reps[site], axes, rng, strength)
-            accepted = _reconstruct_accepted(atoms, frag, trial_reps, **accept_kw)
+            accepted = _accept(trial_reps)
             if accepted is not None:
                 return accepted
 
@@ -474,7 +479,7 @@ def mutate_core_fragment(
     i, j, _d = max(pairs, key=lambda t: t[2])
     new_reps = pos[reps].copy()
     new_reps[i], new_reps[j] = new_reps[j].copy(), new_reps[i].copy()
-    return _reconstruct_accepted(atoms, frag, new_reps, **accept_kw)
+    return _accept(new_reps)
 
 
 def mutate_core_operators(

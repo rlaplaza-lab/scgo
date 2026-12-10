@@ -273,7 +273,7 @@ def _patch_asarray_reject_tensors(
     )
 
 
-def _run_fixbondlengths_simstate_pop(*, device: object) -> None:
+def _run_fixbondlengths_simstate_pop(*, device) -> None:
     """Shared SimState attach → to(device) → pop → enforce bond length."""
     torch = pytest.importorskip("torch")
     torch_sim = pytest.importorskip("torch_sim")
@@ -633,6 +633,85 @@ def test_fixbondlengths_rejects_mismatched_system_idx() -> None:
         TorchSimFixBondLengths(
             [[0, 1]],
             [1.0],
-            system_idx=[[0]],
+            system_idx=[[0]],  # type: ignore[list-item]
             device=torch.device("cpu"),
         )
+
+
+def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
+    """BinningAutoBatcher slices SimState in permuted system order; pairs and fixed atoms must remap."""
+    torch = pytest.importorskip("torch")
+    torch_sim = pytest.importorskip("torch_sim")
+    from ase.constraints import FixBondLengths
+
+    from scgo.calculators.torchsim_constraints import (
+        TorchSimFixBondLengths,
+        build_torchsim_fixbondlengths_from_ase_batch,
+    )
+    from scgo.calculators.torchsim_helpers import build_torchsim_fixatoms_from_ase_batch
+
+    # Heterogeneous sizes (3, 4, 5 atoms) with distinct target bond lengths and FixAtoms.
+    s0 = Atoms(
+        "PtOH", positions=[[0, 0, 0], [0, 0, 2.0], [0, 0, 2.96]], cell=[14, 14, 14]
+    )
+    s0.set_constraint([ASEFixAtoms(indices=[0]), FixBondLengths([(1, 2)])])
+
+    s1 = Atoms(
+        "Pt2OH",
+        positions=[[0, 0, 0], [2.6, 0, 0], [1.3, 2.0, 0], [1.3, 3.05, 0]],
+        cell=[16, 16, 16],
+    )
+    s1.set_constraint([ASEFixAtoms(indices=[0]), FixBondLengths([(2, 3)])])
+
+    s2 = Atoms(
+        "Pt3OH",
+        positions=[
+            [0, 0, 0],
+            [2.6, 0, 0],
+            [1.3, 2.2, 0],
+            [1.3, 0.7, 2.1],
+            [1.3, 0.7, 3.22],
+        ],
+        cell=[18, 18, 18],
+    )
+    s2.set_constraint([ASEFixAtoms(indices=[0]), FixBondLengths([(3, 4)])])
+
+    dev = torch.device("cpu")
+    batch = [s0, s1, s2]
+    state = torch_sim.initialize_state(batch, dev, torch.float64)
+    ts_fix = build_torchsim_fixatoms_from_ase_batch(batch, device=dev)
+    assert ts_fix is not None
+    ts_bond = build_torchsim_fixbondlengths_from_ase_batch(
+        batch, device=dev, fixed_atom_indices=ts_fix.atom_idx
+    )
+    assert ts_bond is not None
+    state.constraints = [ts_fix, ts_bond]
+
+    # Slice in permuted order [2, 0, 1] (sizes 5, 3, 4 -> offsets 0, 5, 8).
+    permuted = state[[2, 0, 1]]
+    sub_states = permuted.split()
+    expected_local_pairs = [[[3, 4]], [[1, 2]], [[2, 3]]]
+    expected_lengths = [1.12, 0.96, 1.05]
+
+    for sub, exp_pairs, exp_len in zip(
+        sub_states, expected_local_pairs, expected_lengths, strict=True
+    ):
+        bond_cs = [c for c in sub.constraints if isinstance(c, TorchSimFixBondLengths)]
+        assert len(bond_cs) == 1
+        bc = bond_cs[0]
+        assert bc.pairs.tolist() == exp_pairs
+        assert bc.fixed_atom_indices.tolist() == [0]
+        assert bc.bond_lengths.tolist() == pytest.approx([exp_len], abs=1e-6)
+
+        # Perturb the O-H bond and verify SHAKE restores exp_len while keeping atom 0 fixed.
+        p0 = sub.positions[0].clone()
+        stretched = sub.positions.clone()
+        stretched[exp_pairs[0][1], 2] += 0.35
+        sub.set_constrained_positions(stretched)
+        assert torch.allclose(sub.positions[0], p0, atol=1e-12)
+        dist = float(
+            torch.linalg.norm(
+                sub.positions[exp_pairs[0][1]] - sub.positions[exp_pairs[0][0]]
+            ).item()
+        )
+        assert dist == pytest.approx(exp_len, abs=1e-8)

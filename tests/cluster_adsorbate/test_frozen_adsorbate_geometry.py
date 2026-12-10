@@ -216,7 +216,7 @@ def test_rigid_three_atom_fragment_keeps_all_internal_distances() -> None:
         [*combined.constraints, FixAtoms(indices=list(range(len(core))))]
     )
     combined.calc = EMT()
-    LBFGS(combined, logfile=None).run(fmax=0.01, steps=8)
+    LBFGS(combined, logfile=None).run(fmax=0.01, steps=8)  # type: ignore[arg-type]
 
     for pair in frag_pairs:
         assert abs(combined.get_distance(*pair) - reference[pair]) < 1e-6

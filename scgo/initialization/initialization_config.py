@@ -26,7 +26,6 @@ CLASH_HARD_CAP_FACTOR = 0.4  # prefilter and NEB prescreen; never go below
 MIN_DISTANCE_FACTOR_DEFAULT = CLASH_HARD_CAP_FACTOR
 PLACEMENT_RADIUS_SCALING_DEFAULT = BOND_LENGTH_SCALE
 SEED_CLASH_FACTOR = BLMIN_RATIO_DEFAULT
-NONBONDED_GAP_SCALE = 1.5  # unbound fragment gap, in bond-cutoff units
 SURFACE_LAYER_THICKNESS_SCALE = 2.0  # top layer, in radii of the largest slab species
 BOND_REPAIR_INSET = 0.95  # pull a repaired contact inside the bond cutoff
 # Fraction of placements that use mass-biased ordering; remainder uses exploratory strategies.

@@ -285,6 +285,7 @@ def test_counts_override_adsorbate_definition() -> None:
         surface_config=cfg,
         counts=(3, 2),
     )
+    assert geo.blocks is not None
     sizes = {b.role: len(b.indices) for b in geo.blocks.blocks}
     assert sizes["deposit"] == 3
     assert sizes["adsorbate"] == 2
@@ -319,6 +320,7 @@ def test_gas_core_adsorbate_splits_blocks() -> None:
             adsorbate_fragment_lengths=[4],
         ),
     )
+    assert geo.blocks is not None
     assert geo.blocks is not None
     sizes = {b.role: len(b.indices) for b in geo.blocks.blocks}
     assert sizes["deposit"] == 1

@@ -10,7 +10,7 @@ import re
 import shutil
 import tempfile
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,7 @@ from scgo.exceptions import (
 )
 from scgo.metadata.atoms import (
     get_tag,
+    get_tags,
     set_tags,
 )
 from scgo.utils.comparators import (
@@ -359,6 +360,10 @@ def prepare_atoms_for_xyz_export(atoms: Atoms) -> Atoms:
     if "tags" in out.arrays:
         del out.arrays["tags"]
     out.set_constraint([])
+    if isinstance(out.info.get("key_value_pairs"), dict):
+        # Decode ``"j:..."`` SQLite scalar strings into native JSON objects so
+        # ASE ``extxyz`` never writes nested ``\"`` escapes that fail ``ase.io.read``.
+        out.info["key_value_pairs"] = get_tags(out)
     for key, value in list(out.info.items()):
         if not _extxyz_info_value_serializable(value):
             del out.info[key]
@@ -1045,7 +1050,7 @@ def _copy_override_value(value: Any) -> Any:
 
 def deep_merge_dicts(
     base: dict[str, Any],
-    override: dict[str, Any],
+    override: Mapping[str, Any],
     *,
     copy_base: bool = True,
 ) -> dict[str, Any]:
@@ -1072,7 +1077,11 @@ def deep_merge_dicts(
     merged: dict[str, Any] = deepcopy(base) if copy_base else base
 
     for key, value in override.items():
-        if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
+        if (
+            key in merged
+            and isinstance(merged[key], dict)
+            and isinstance(value, Mapping)
+        ):
             merged[key] = deep_merge_dicts(merged[key], value, copy_base=False)
         else:
             merged[key] = _copy_override_value(value)

@@ -202,6 +202,39 @@ def test_prepare_atoms_for_xyz_export_clears_fix_bond_lengths(tmp_path) -> None:
     assert out.is_file() and out.stat().st_size > 0
 
 
+def test_prepare_atoms_for_xyz_export_roundtrips_json_tags_via_ase_read(
+    tmp_path,
+) -> None:
+    """JSON-encoded ``j:...`` list/dict tags must round-trip cleanly through ASE extxyz."""
+    from ase.io import read as ase_read
+
+    from scgo.metadata.atoms import get_tag, set_tags
+
+    atoms = Atoms(
+        symbols=["Pt", "O", "H"],
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.0], [0.0, 0.0, 2.96]],
+    )
+    set_tags(
+        atoms,
+        core_chemical_symbols_json=["Pt"],
+        adsorbate_fragment_chemical_symbols_json=["O", "H"],
+        fix_bond_lengths_pairs_json=[[1, 2]],
+        potential_energy=-12.5,
+    )
+    exported = prepare_atoms_for_xyz_export(atoms)
+    # Original atoms retain ``j:...`` SQLite encoding untouched.
+    assert isinstance(atoms.info["key_value_pairs"]["core_chemical_symbols_json"], str)
+
+    out = tmp_path / "roundtrip.xyz"
+    ase_write(out, exported)
+    reloaded = ase_read(out)
+    assert isinstance(reloaded, Atoms)
+    assert get_tag(reloaded, "core_chemical_symbols_json") == ["Pt"]
+    assert get_tag(reloaded, "adsorbate_fragment_chemical_symbols_json") == ["O", "H"]
+    assert get_tag(reloaded, "fix_bond_lengths_pairs_json") == [[1, 2]]
+    assert abs(float(get_tag(reloaded, "potential_energy")) - (-12.5)) < 1e-9
+
+
 def test_prepare_atoms_for_xyz_export_drops_ase_adsorbate_info(tmp_path) -> None:
     """ASE surface builders stash ndarray site metadata that extxyz cannot encode."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)

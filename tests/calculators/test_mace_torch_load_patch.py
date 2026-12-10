@@ -17,7 +17,7 @@ def test_torch_load_weights_only_false_restores_original() -> None:
         seen.append(kwargs.get("weights_only"))
         return {"ok": True}
 
-    torch.load = _probe  # type: ignore[method-assign]
+    torch.load = _probe  # type: ignore[assignment,method-assign]
     try:
         with torch_load_weights_only_false():
             assert torch.load is not _probe
@@ -44,7 +44,7 @@ def test_torch_load_weights_only_false_is_thread_scoped_and_concurrent_safe() ->
         results[tag] = kwargs.get("weights_only")
         return {"ok": True}
 
-    torch.load = _probe  # type: ignore[method-assign]
+    torch.load = _probe  # type: ignore[assignment,method-assign]
     try:
 
         def _worker_inside():

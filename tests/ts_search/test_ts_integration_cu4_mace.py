@@ -54,16 +54,12 @@ def test_full_workflow_cu4_mace_database_persistence(tmp_path):
     # Initialize database
     db = create_preparedb(Atoms("Cu4"), db_path, population_size=50)
 
-    # Initialize MACE calculator for relaxation
-    # torch>=2.6 defaults torch.load(weights_only=True), which rejects the
-    # pickled MACE checkpoint; use the same scoped patch as production.
-    # Imported lazily so UMA/UPET collection does not require mace.
-    from mace.calculators import mace_mp
+    # Initialize MACE calculator on the same mace_matpes_0 + r2SCAN D3 PES
+    # used by the TorchSim TS search below. Imported lazily so UMA/UPET
+    # collection does not require mace.
+    from scgo.calculators.mace_helpers import MACE
 
-    from scgo.calculators.mace_helpers import torch_load_weights_only_false
-
-    with torch_load_weights_only_false():
-        mace_calc = mace_mp(model="small", default_dtype="float32")
+    mace_calc = MACE(model_name="mace_matpes_0", default_dtype="float32")
 
     # Add 4 diverse Cu4 configurations
     configs = [

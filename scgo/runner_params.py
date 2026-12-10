@@ -8,7 +8,7 @@ dataclasses consumed by :mod:`scgo.runner_api`'s public run functions.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -157,7 +157,7 @@ def _optimizer_write_timing_json_enabled(params: dict[str, Any]) -> bool:
     return False
 
 
-def _copy_params(params: dict[str, Any] | None) -> dict[str, Any]:
+def _copy_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     """Shallow-copy params with isolated per-slot ``optimizer_params`` dicts.
 
     The top-level dict is copied shallowly, and each ``optimizer_params[algo]``
@@ -179,7 +179,7 @@ def _copy_params(params: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def _reject_slot_identity_keys(params: dict[str, Any] | None) -> None:
+def _reject_slot_identity_keys(params: Mapping[str, Any] | None) -> None:
     """Reject run-identity keys inside ``optimizer_params`` slots."""
     if not params:
         return
@@ -199,7 +199,7 @@ def _reject_slot_identity_keys(params: dict[str, Any] | None) -> None:
 
 
 def _with_surface_on_params(
-    go_params: dict[str, Any] | None, *, surface_config: SurfaceSystemConfig | None
+    go_params: Mapping[str, Any] | None, *, surface_config: SurfaceSystemConfig | None
 ) -> dict[str, Any]:
     """Copy ``go_params``; set top-level ``surface_config`` from the run argument."""
     out = _copy_params(go_params)
@@ -226,7 +226,7 @@ def _require_system_type(system_type: SystemType | None, fn_name: str) -> System
 
 def _resolve_surface_config(
     surface_config: SurfaceSystemConfig | None,
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
 ) -> SurfaceSystemConfig | None:
     """Prefer the run argument; else a top-level ``params['surface_config']``."""
     if surface_config is not None and not isinstance(
@@ -249,7 +249,7 @@ def _resolve_surface_config(
 
 
 def _connectivity_for_adsorbate_inputs(
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
     surface_config: SurfaceSystemConfig | None,
 ):
     """Connectivity spec used to accept input adsorbate fragments."""
@@ -269,7 +269,7 @@ def _open_go_system(
     *,
     system_type: SystemType | None,
     surface_config: SurfaceSystemConfig | None,
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
     context: str,
 ) -> tuple[SystemType, SurfaceSystemConfig | None]:
     st = _require_system_type(system_type, context)
@@ -282,7 +282,7 @@ def _open_go_system(
 
 
 def _reject_and_resolve_ts(
-    ts_params: dict[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     surface_config: SurfaceSystemConfig | None,
     *,
     context: str,
@@ -293,8 +293,8 @@ def _reject_and_resolve_ts(
 
 
 def _reject_go_and_ts_system_keys(
-    go_params: dict[str, Any] | None,
-    ts_params: dict[str, Any] | None,
+    go_params: Mapping[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     *,
     context: str,
 ) -> None:
@@ -306,8 +306,8 @@ def _reject_go_and_ts_system_keys(
 
 def _resolve_go_then_ts_surface(
     surface_config: SurfaceSystemConfig | None,
-    go_params: dict[str, Any] | None,
-    ts_params: dict[str, Any] | None,
+    go_params: Mapping[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
 ) -> SurfaceSystemConfig | None:
     resolved = _resolve_surface_config(surface_config, go_params)
     if resolved is None:
@@ -320,7 +320,7 @@ def _prepare_run_context(
     *,
     system_type: SystemType | None,
     surface_config: SurfaceSystemConfig | None,
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
     adsorbates: AdsorbatesInput | None,
     context: str,
 ) -> tuple[
@@ -435,7 +435,7 @@ def _validate_go_ts_param_coherence(
 
 
 def _merge_adsorbate_context_into_params(
-    base: dict[str, Any] | None,
+    base: Mapping[str, Any] | None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Attach adsorbate/surface init context for :func:`_run_go_trials` / GA."""
@@ -461,7 +461,7 @@ def _coerce_ts_for_runner(
 
 
 def _resolve_go_params(
-    go_params: dict[str, Any] | None,
+    go_params: Mapping[str, Any] | None,
     *,
     surface_config: SurfaceSystemConfig | None = None,
 ) -> dict[str, Any]:
@@ -475,11 +475,11 @@ def _resolve_go_params(
 
 
 def _resolve_ts_params(
-    ts_params: dict[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
-    go_params: dict[str, Any] | None = None,
+    go_params: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge TS params with defaults; align calculator with already-merged GO when provided."""
     merged = initialize_ts_params(
@@ -498,8 +498,8 @@ def _resolve_go_ts_params(
     *,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
-    go_params: dict[str, Any] | None,
-    ts_params: dict[str, Any] | None,
+    go_params: Mapping[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Return merged GO and TS param dicts using canonical preset defaults."""
     effective_go = _resolve_go_params(go_params, surface_config=surface_config)
@@ -573,8 +573,8 @@ def format_completion_details(
 def resolve_workflow_seed(
     *,
     seed_kw: int | None = None,
-    go_params: dict[str, Any] | None = None,
-    ts_params: dict[str, Any] | None = None,
+    go_params: Mapping[str, Any] | None = None,
+    ts_params: Mapping[str, Any] | None = None,
 ) -> int | None:
     """Unify run ``seed=...``, ``go_params['seed']``, and ``ts_params['seed']``; all non-null must agree."""
     parts: list[tuple[str, int]] = []
@@ -604,7 +604,7 @@ def resolve_workflow_seed(
 
 
 def _reject_system_keys(
-    params: dict[str, Any], *, context: str, kind: str = "go"
+    params: Mapping[str, Any], *, context: str, kind: str = "go"
 ) -> None:
     """Reject ``system_type`` in go/ts params (use the run-function argument).
 
@@ -627,7 +627,7 @@ def _reject_system_keys(
 def _prepare_run_go_context(
     composition: CompositionInput,
     *,
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
     seed: int | None,
     verbosity: int,
     run_id: str | None,
@@ -685,7 +685,7 @@ def _prepare_run_go_context(
 def _prepare_run_go_campaign_context(
     compositions: Iterable[CompositionInput],
     *,
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
     seed: int | None,
     verbosity: int,
     run_id: str | None,
@@ -759,8 +759,8 @@ def _prepare_go_ts_preamble(
     context: str,
     system_type: SystemType | None,
     surface_config: SurfaceSystemConfig | None,
-    go_params: dict[str, Any] | None,
-    ts_params: dict[str, Any] | None,
+    go_params: Mapping[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     seed: int | None,
 ) -> _GOTSPreamble:
     """Resolve and validate GO+TS params. Callers own adsorbate composition."""
@@ -805,7 +805,7 @@ def _prepare_ts_preamble(
     context: str,
     system_type: SystemType | None,
     surface_config: SurfaceSystemConfig | None,
-    ts_params: dict[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     seed: int | None,
 ) -> _TSPreamble:
     """Resolve and validate TS params. Callers own adsorbate composition."""
@@ -838,8 +838,8 @@ def _prepare_ts_preamble(
 def _prepare_run_go_ts_context(
     composition: CompositionInput,
     *,
-    go_params: dict[str, Any] | None,
-    ts_params: dict[str, Any] | None,
+    go_params: Mapping[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     seed: int | None,
     verbosity: int,
     output_dir: str | Path | None,
@@ -906,7 +906,7 @@ def _prepare_run_go_ts_context(
 def _prepare_run_ts_search_context(
     composition: CompositionInput,
     *,
-    ts_params: dict[str, Any] | None,
+    ts_params: Mapping[str, Any] | None,
     output_dir: str | Path | None,
     searches_dir: str | Path | None,
     seed: int | None,

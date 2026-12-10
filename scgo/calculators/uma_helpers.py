@@ -166,7 +166,11 @@ def try_extract_torchsim_model_from_uma_calculator(
         # dicts are missing and assigning ``predictor`` (an ``nn.Module``)
         # raises "cannot assign module before Module.__init__() call".
         torch.nn.Module.__init__(model)
-        model._dtype = torch.float32
+        # Keep float64 SimState energies/coordinates: FairChem predictors run
+        # their neural network at native FP32/AMP speed regardless, while
+        # all-electron tasks (omol, r2scan) return ~10^6 eV totals that lose
+        # ~0.125 eV resolution if cast down to float32.
+        model._dtype = torch.float64
         model._compute_stress = False
         model._compute_forces = True
         model._memory_scales_with = "n_atoms"

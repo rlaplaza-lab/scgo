@@ -203,7 +203,7 @@ EMT_E2E_CASES = [
 
 
 def _build_go_params(case: EmtE2eCase) -> dict:
-    params = get_testing_params()
+    params: dict = dict(get_testing_params())
     if case.connectivity_factor is not None:
         params["connectivity_factor"] = case.connectivity_factor
     if case.tag_final_minima:

@@ -116,7 +116,7 @@ def _fragment_symbols(adsorbates: Atoms | list[Atoms]) -> tuple[str, ...]:
 def test_example_main_calls_run_go_ts_with_current_api(
     monkeypatch: pytest.MonkeyPatch, script_path: Path, tmp_path: Path
 ) -> None:
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     def _fake_run_go_ts(*args, **kwargs):
         captured["args"] = args

@@ -407,6 +407,8 @@ class TorchSimNEB(NEB):
         )
         self.relaxer = relaxer
         self._force_calls = 0
+        self._scgo_n_slab: int = 0
+        self._scgo_k_min: float = 0.1
         # Set by ``ParallelNEBBatch``: the batch runner counts one force call per
         # batched ``relax_batch`` the band participates in, so ``get_forces`` must
         # not double-count on top of that (see B2). The serial fallback leaves
@@ -500,8 +502,7 @@ def _match_atoms_by_fingerprint(
         raise SCGOValidationError("Atoms objects have different lengths")
 
     mapping = [-1] * len(a1)
-    use_mic = mic_cell is not None and mic_pbc is not None
-    if use_mic:
+    if mic_cell is not None and mic_pbc is not None:
         fp1_all = _local_distance_fingerprints_mic(a1, mic_cell, mic_pbc)
         fp2_all = _local_distance_fingerprints_mic(a2, mic_cell, mic_pbc)
     else:
@@ -623,8 +624,7 @@ def _permute_atoms_block_spatially(
     nums1 = np.asarray(a1_block.numbers)
     nums2 = np.asarray(a2_block.numbers)
     no_shift = np.zeros(3, dtype=float)
-    use_mic = mic_cell is not None and mic_pbc is not None and bool(np.any(mic_pbc))
-    if not use_mic:
+    if mic_cell is None or mic_pbc is None or not bool(np.any(mic_pbc)):
         order, _cost = _hungarian_species_order(pos1, pos2, nums1, nums2, squared=False)
         return pos2[order], nums2[order], no_shift
 
@@ -3105,19 +3105,20 @@ def find_transition_state(
             use_two_stage = neb_uses_two_stage_climb(
                 climb, steps_budget, initial_energies=band_energies
             )
-            neb = TorchSimNEB(
+            ts_neb = TorchSimNEB(
                 images,
                 ts_relaxer,
                 k=spring_constant,
                 climb=bool(climb) and not use_two_stage,
                 method=neb_tangent_method,
             )
-            neb._scgo_n_slab = int(n_slab)
-            neb._scgo_k_min = float(spring_constant)
+            ts_neb._scgo_n_slab = int(n_slab)
+            ts_neb._scgo_k_min = float(spring_constant)
             if band_energies is not None and all(
                 _image_has_cached_forces(img) for img in images
             ):
-                neb._force_calls += 1
+                ts_neb._force_calls += 1
+            neb = ts_neb
         else:
             if calculator is None:
                 raise SCGOValidationError("Calculator required when use_torchsim=False")
@@ -3166,8 +3167,8 @@ def find_transition_state(
                 method=neb_tangent_method,
                 allow_shared_calculator=shared_calc,
             )
-            neb._scgo_n_slab = int(n_slab)
-            neb._scgo_k_min = float(spring_constant)
+            neb._scgo_n_slab = int(n_slab)  # type: ignore[attr-defined]
+            neb._scgo_k_min = float(spring_constant)  # type: ignore[attr-defined]
 
         opt_logfile = None if verbosity <= 1 else sys.stdout
         # Two-stage CI-NEB: relax without climb, then climb (see helper docstring).
@@ -3296,7 +3297,7 @@ def find_transition_state(
                 force_fn=_force_fn,
             )
 
-        if use_torchsim and result["status"] == "success":
+        if isinstance(neb, TorchSimNEB) and result["status"] == "success":
             result["force_calls"] = neb.get_force_calls()
 
         if result["status"] == "success":

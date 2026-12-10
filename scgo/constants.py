@@ -85,5 +85,5 @@ DEFAULT_UMA_TASK: str = "oc25"
 DEFAULT_UPET_MODEL: str = "pet-mad-s"
 """Default UPET model identifier (``calculator_kwargs['model_name']``)."""
 
-DEFAULT_UPET_VERSION: str = "1.5.0"
+DEFAULT_UPET_VERSION: str = "1.6.0"
 """Default UPET checkpoint version."""

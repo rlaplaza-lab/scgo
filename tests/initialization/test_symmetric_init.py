@@ -165,6 +165,13 @@ def test_random_spherical_target_point_group_enforces_blmin_ratio(rng) -> None:
         )
 
 
+def _assembled_validator(composition: list[str]):
+    def _check(atoms: Atoms) -> bool:
+        return _validate_assembled(atoms, composition)
+
+    return _check
+
+
 @pytest.mark.parametrize(
     "case",
     SYMMETRY_CLUSTER_CASES,
@@ -179,7 +186,7 @@ def test_build_symmetric_cluster_matrix(case: SymmetryClusterCase, rng) -> None:
         cell_side=cell_side_for_composition(composition),
         tol=SYMMETRY_TEST_TOL,
         max_attempts=60,
-        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+        validate_fn=_assembled_validator(composition),
     )
     sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
     assert contains_required_point_group(
@@ -278,7 +285,7 @@ def _assembly_success_count(
                     cell_side=cell_side_for_composition(composition),
                     tol=SYMMETRY_TEST_TOL,
                     max_attempts=max_attempts,
-                    validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+                    validate_fn=_assembled_validator(composition),
                 )
             except SCGOValidationError:
                 continue
@@ -322,7 +329,7 @@ def test_symmetric_init_diverse_across_seeds(case: SymmetryClusterCase) -> None:
             cell_side=cell_side_for_composition(composition),
             tol=SYMMETRY_TEST_TOL,
             max_attempts=60,
-            validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+            validate_fn=_assembled_validator(composition),
         )
         sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
         assert contains_required_point_group(
@@ -464,7 +471,7 @@ def test_wyckoff_init_without_scaffold(
         cell_side=cell_side_for_composition(composition),
         tol=SYMMETRY_TEST_TOL,
         max_attempts=60,
-        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+        validate_fn=_assembled_validator(composition),
     )
     sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
     assert contains_required_point_group(
@@ -492,7 +499,7 @@ def test_wyckoff_init_large_oh_without_scaffold(rng, monkeypatch) -> None:
         cell_side=cell_side_for_composition(composition),
         tol=SYMMETRY_TEST_TOL,
         max_attempts=80,
-        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+        validate_fn=_assembled_validator(composition),
     )
     assert len(atoms) == len(composition)
     sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
@@ -518,7 +525,7 @@ def test_scaffold_fallback_when_wyckoff_plans_empty(rng, monkeypatch) -> None:
         cell_side=cell_side_for_composition(composition),
         tol=SYMMETRY_TEST_TOL,
         max_attempts=40,
-        validate_fn=lambda a, c=composition: _validate_assembled(a, c),
+        validate_fn=_assembled_validator(composition),
     )
     sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
     assert contains_required_point_group(

@@ -221,7 +221,7 @@ def test_bh_surface_relax_keeps_slab_frame() -> None:
     perform_local_relaxation(
         atoms,
         EMT(),
-        _NoOpOpt,
+        _NoOpOpt,  # type: ignore[arg-type]
         fmax=1.0,
         steps=1,
         center_after_relax=False,

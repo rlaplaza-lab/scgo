@@ -420,8 +420,10 @@ def test_run_transition_state_search_forwards_alignment_kwargs(monkeypatch, tmp_
     react = slab.copy() + Atoms("Pt", positions=[[0.1, 0.1, z0]])
     prod = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
-    captured: dict[str, object] = {}
-    pair_kwargs: dict[str, object] = {}
+    from typing import Any
+
+    captured: dict[str, Any] = {}
+    pair_kwargs: dict[str, Any] = {}
     max_pairs = 6
 
     def _fake_find_transition_state(reactant, product, calculator, **kwargs):
@@ -502,8 +504,10 @@ def test_run_transition_state_search_empty_core_sets_block_dims(
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    captured: dict[str, object] = {}
-    pair_kwargs: dict[str, object] = {}
+    from typing import Any
+
+    captured: dict[str, Any] = {}
+    pair_kwargs: dict[str, Any] = {}
     max_pairs = 6
 
     def _fake_find_transition_state(reactant, product, calculator, **kwargs):

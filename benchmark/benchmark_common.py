@@ -411,7 +411,7 @@ def get_benchmark_params(
     backend: str = "mace",
     uma_task: str = DEFAULT_UMA_TASK,
     upet_version: str = DEFAULT_UPET_VERSION,
-) -> dict:
+):
     """Build benchmark params for TorchSim GA + MACE, UMA, or UPET."""
     if backend == "uma":
         mn = model_name or DEFAULT_UMA_MODEL

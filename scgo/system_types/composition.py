@@ -259,7 +259,7 @@ def resolve_mobile_composition(
 
 
 def extract_adsorbate_definition_from_params(
-    params: dict[str, Any] | None,
+    params: Mapping[str, Any] | None,
 ) -> AdsorbateDefinition | None:
     if not params:
         return None

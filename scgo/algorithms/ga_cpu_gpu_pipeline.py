@@ -41,9 +41,14 @@ def relaxer_supports_cpu_gpu_pipeline(relaxer: Any) -> bool:
     """True for CUDA :class:`TorchSimBatchRelaxer` (not ASE / CPU)."""
     if not isinstance(relaxer, TorchSimBatchRelaxer):
         return False
-    if relaxer.device is None or torch is None:
+    dev = relaxer.device
+    if dev is None or torch is None:
         return False
-    return torch.device(relaxer.device).type == "cuda"
+    if isinstance(dev, torch.device):
+        return bool(dev.type == "cuda")
+    if isinstance(dev, str | int):
+        return bool(torch.device(dev).type == "cuda")
+    return False
 
 
 @dataclass

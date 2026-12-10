@@ -1566,7 +1566,9 @@ def _create_atoms_for_mode(
     Returns:
         Atoms object
     """
-    kwargs = {"connectivity_factor": connectivity_factor}
+    from typing import Any
+
+    kwargs: dict[str, Any] = {"connectivity_factor": connectivity_factor}
     if placement_radius_scaling is not None:
         kwargs["placement_radius_scaling"] = placement_radius_scaling
     if min_distance_factor is not None:

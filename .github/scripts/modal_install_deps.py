@@ -21,7 +21,7 @@ def main() -> int:
     deps = list(data["project"]["dependencies"])
     deps.extend(data["project"]["optional-dependencies"][mlip_extra])
     deps.extend(data["project"]["optional-dependencies"]["dev"])
-    skip_prefixes = ("ruff", "pre-commit")
+    skip_prefixes = ("ruff", "pre-commit", "mypy", "vulture")
     install_deps = [
         dep
         for dep in deps

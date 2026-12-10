@@ -952,23 +952,26 @@ def _try_seed_growth(
     """
     if len(composition) <= 2:
         return None
-    random_seed_kwargs = {
-        "composition": composition,
-        "cell_side": cell_side,
-        "rng": rng,
-        "placement_radius_scaling": placement_radius_scaling,
-        "min_distance_factor": min_distance_factor,
-        "connectivity_factor": connectivity_factor,
-    }
+
+    def _fallback_random_seed() -> Atoms | None:
+        return _grow_from_random_seed(
+            composition=composition,
+            cell_side=cell_side,
+            rng=rng,
+            placement_radius_scaling=placement_radius_scaling,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
+        )
+
     if not candidates_by_formula:
         logger.info("Seed+growth: no database seeds found; using random seed growth")
-        return _grow_from_random_seed(**random_seed_kwargs)
+        return _fallback_random_seed()
 
     if not valid_combinations:
         logger.info(
             "Seed+growth: no valid DB seed combinations; using random seed growth"
         )
-        return _grow_from_random_seed(**random_seed_kwargs)
+        return _fallback_random_seed()
 
     tried_positions: set[str] = set()
 
@@ -1028,7 +1031,7 @@ def _try_seed_growth(
         "DB combinations exhausted; trying random-seed growth",
         SEED_COMBINATION_STRATEGY_COUNT,
     )
-    return _grow_from_random_seed(**random_seed_kwargs)
+    return _fallback_random_seed()
 
 
 def _discover_available_strategies(

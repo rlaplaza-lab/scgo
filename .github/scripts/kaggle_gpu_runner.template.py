@@ -273,7 +273,7 @@ def _install_scgo_mlip(py: list[str], pip: list[str], *, mlip_extra: str) -> Non
     deps.extend(data["project"]["optional-dependencies"][mlip_extra])
     deps.extend(data["project"]["optional-dependencies"]["dev"])
     # Torch comes from Kaggle's CUDA index; lint tooling is not needed on the kernel.
-    skip_prefixes = ("ruff", "pre-commit")
+    skip_prefixes = ("ruff", "pre-commit", "mypy", "vulture")
     install_deps = [
         dep
         for dep in deps

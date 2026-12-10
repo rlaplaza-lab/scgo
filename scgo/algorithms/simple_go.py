@@ -241,8 +241,9 @@ def simple_go(
             except SCGOValidationError as exc:
                 pg_confid = a_optimized.info.get("confid")
                 if pg_confid is not None:
+                    cid = int(pg_confid)
                     database_retry(
-                        lambda _cid=int(pg_confid): da.kill_candidate(_cid),
+                        lambda: da.kill_candidate(cid),
                         config=PRESET_HPC,
                         exception_types=HPC_DATABASE_EXCEPTIONS,
                     )
@@ -305,8 +306,9 @@ def simple_go(
         else:
             rejected_confid = a_optimized.info.get("confid")
             if rejected_confid is not None:
+                cid = int(rejected_confid)
                 database_retry(
-                    lambda _cid=int(rejected_confid): da.kill_candidate(_cid),
+                    lambda: da.kill_candidate(cid),
                     config=PRESET_HPC,
                     exception_types=HPC_DATABASE_EXCEPTIONS,
                 )

@@ -123,8 +123,11 @@ _LOW_EFFORT_GA_POPULATION_SIZE: int = 13
 # Local relaxation steps per candidate. Surface system types clamp this up to
 # `SURFACE_GA_MIN_LOCAL_RELAX_STEPS` (400) in
 # `scgo.utils.run_helpers.prepare_algorithm_kwargs`, so surface GO stays
-# production-strength; only gas types actually run at this value.
+# production-strength. Bare gas clusters converge stiff metal bonds within 70
+# FIRE steps, whereas gas-phase cluster+adsorbate systems need 200 steps for
+# soft adsorbate rotational/wagging modes to reach stationary minima before NEB.
 _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION: int = 70
+_LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION: int = 200
 
 # NEB step floor for low-effort presets. Bare gas uses ``neb_steps="auto"``
 # (~372 for Pt5); 25% of that does not converge. Floor keeps bands reaching
@@ -647,6 +650,7 @@ def _build_ga_calculator_params(
         autobatcher = None
         expected_max_atoms = None
 
+    relaxer_dtype = torch.float64 if relaxer_kind == "fairchem" else torch.float32
     _attach_torchsim_relaxer(
         ga,
         params["calculator_kwargs"],
@@ -655,7 +659,7 @@ def _build_ga_calculator_params(
         max_steps=None,
         autobatcher=autobatcher,
         expected_max_atoms=expected_max_atoms,
-        dtype=torch.float32,
+        dtype=relaxer_dtype,
     )
 
     return params
@@ -959,23 +963,30 @@ def _finish_low_effort_mlip_ga_params(
     surface_config: SurfaceSystemConfig | None,
 ) -> GLOptimizerParams:
     """Stamp an optional seed and surface config, then apply the low-effort budget."""
-    if seed is not None:
-        params["seed"] = int(seed)
+    params["seed"] = None if seed is None else int(seed)
     _stamp_surface_config_on_params(
         params, system_type=system_type, surface_config=surface_config
     )
-    return _apply_low_effort_ga_budget(params)
+    return _apply_low_effort_ga_budget(params, system_type=system_type)
 
 
-def _apply_low_effort_ga_budget(params: GLOptimizerParams) -> GLOptimizerParams:
+def _apply_low_effort_ga_budget(
+    params: GLOptimizerParams, *, system_type: SystemType
+) -> GLOptimizerParams:
     """Shrink GA search budget for demos/CI; leave calculator/relaxer untouched."""
+    policy = get_system_policy(system_type)
+    niter_local = (
+        _LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
+        if policy.has_adsorbate and not policy.uses_surface
+        else _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
+    )
     params["n_jobs"] = 1
     ga_slot = cast(dict[str, Any], params["optimizer_params"]["ga"])
     ga_slot.update(
         {
             "niter": _LOW_EFFORT_GA_NITER,
             "population_size": _LOW_EFFORT_GA_POPULATION_SIZE,
-            "niter_local_relaxation": _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION,
+            "niter_local_relaxation": niter_local,
             "offspring_fraction": 0.5,
             "n_jobs_population_init": 1,
             "n_jobs_offspring": 1,
@@ -1037,7 +1048,7 @@ def get_low_effort_torchsim_ga_params(
         seed=seed,
         model_name=model_name,
     )
-    return _apply_low_effort_ga_budget(params)
+    return _apply_low_effort_ga_budget(params, system_type=system_type)
 
 
 def get_low_effort_upet_ga_params(
@@ -1057,7 +1068,7 @@ def get_low_effort_upet_ga_params(
     """
     params = _build_ga_calculator_params(
         "UPET",
-        effort="default",
+        effort="benchmark",
         seed=seed,
         model_name=model_name,
         calculator_kwargs={"model_name": model_name, "version": version},
@@ -1087,7 +1098,7 @@ def get_low_effort_uma_ga_params(
     """
     params = _build_ga_calculator_params(
         "UMA",
-        effort="default",
+        effort="benchmark",
         seed=seed,
         model_name=model_name,
         calculator_kwargs={"model_name": model_name, "task_name": uma_task},

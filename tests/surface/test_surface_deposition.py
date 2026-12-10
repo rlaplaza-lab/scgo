@@ -99,6 +99,8 @@ def test_place_cluster_above_slab_samples_the_configured_height_range(
     )
     r_pt = get_covalent_radius("Pt")
     covalent_sum = 2.0 * r_pt
+    assert cfg.adsorption_height_min is not None
+    assert cfg.adsorption_height_max is not None
     low = max(cfg.adsorption_height_min, BLMIN_RATIO_DEFAULT * covalent_sum)
     high = min(cfg.adsorption_height_max, CONNECTIVITY_FACTOR * covalent_sum)
     slab_top = slab_surface_extreme(pt_slab, 2, upper=True)
@@ -136,7 +138,10 @@ def test_near_surface_rotation_uses_independent_tilt_azimuth() -> None:
         def uniform(self, low: float, _high: float) -> float:
             return next(self._it)
 
-    mat = _near_surface_rotation_matrix(_SeqRng([spin, tilt, tilt_az]), axis=2)
+    mat = _near_surface_rotation_matrix(
+        _SeqRng([spin, tilt, tilt_az]),  # type: ignore[arg-type]
+        axis=2,
+    )
     normal = np.array([0.0, 0.0, 1.0])
     tied = rotation_matrix_axis_angle(
         np.array([np.cos(spin), np.sin(spin), 0.0]), tilt

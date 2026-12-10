@@ -176,3 +176,38 @@ def test_mace_helpers_not_imported_at_collection_time() -> None:
         "module-level import of mace machinery "
         "(breaks UMA/UPET collection):\n" + "\n".join(f"  - {o}" for o in offenders)
     )
+
+
+_OPTIONAL_MLIP_ROOTS = ("mace", "fairchem", "upet", "metatomic_torchsim")
+
+
+def _imports_optional_mlip_at_module_level(names: set[str]) -> set[str]:
+    """Return direct module-level imports of optional MLIP third-party stacks."""
+    hits: set[str] = set()
+    for name in names:
+        if any(
+            name == root or name.startswith(root + ".") for root in _OPTIONAL_MLIP_ROOTS
+        ):
+            hits.add(name)
+    return hits
+
+
+def test_optional_mlip_packages_not_imported_at_collection_time() -> None:
+    """Optional MLIP stacks are mutually exclusive across CI suites.
+
+    Test modules must import ``mace``, ``fairchem``, ``upet``, and
+    ``metatomic_torchsim`` lazily inside test bodies (or behind
+    ``pytest.importorskip``), never at module load time.
+    """
+    offenders: list[str] = []
+    for path in sorted(TESTS_ROOT.rglob("test_*.py")):
+        hits = _imports_optional_mlip_at_module_level(
+            _module_level_imported_modules(path)
+        )
+        if hits:
+            offenders.append(f"{path.relative_to(TESTS_ROOT)}: {sorted(hits)}")
+    assert not offenders, (
+        "module-level import of optional MLIP package "
+        "(breaks sibling CI suite collection):\n"
+        + "\n".join(f"  - {o}" for o in offenders)
+    )
