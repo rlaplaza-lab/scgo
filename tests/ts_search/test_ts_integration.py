@@ -232,6 +232,10 @@ def test_run_transition_state_search_parallel_neb_executes(
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.get_calculator_class", lambda _n: object
     )
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.resolve_ts_torchsim_flags",
+        lambda *_a, **_k: (True, True),
+    )
 
     params = {"calculator": "MACE", "calculator_kwargs": {}}
 
@@ -267,6 +271,10 @@ def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
     )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.get_calculator_class", lambda _n: object
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.resolve_ts_torchsim_flags",
+        lambda *_a, **_k: (True, True),
     )
 
     import scgo.ts_search.transition_state as ts_mod

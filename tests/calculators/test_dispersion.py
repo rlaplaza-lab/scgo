@@ -78,10 +78,13 @@ def test_relaxer_default_loads_r2scan_only_for_matpes():
     )
 
 
-def test_ts_runner_copies_default_mace_dispersion():
+def test_ts_runner_copies_default_mace_dispersion(monkeypatch):
     from scgo.param_presets import get_ts_search_params
     from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 
+    monkeypatch.setattr(
+        "scgo.utils.torchsim_policy._require_torchsim_mace", lambda: None
+    )
     ts = get_ts_search_params(system_type="gas_cluster")
     kw = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
     assert kw["torchsim_params"]["dispersion_xc"] == R2SCAN_DISPERSION_XC

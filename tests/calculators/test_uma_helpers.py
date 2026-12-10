@@ -20,17 +20,36 @@ def test_get_calculator_class_uma():
     assert cls.__name__ == "UMA"
 
 
-def test_get_default_uma_params():
+def test_get_default_uma_params(monkeypatch):
     pytest.importorskip("fairchem.core")
+    pytest.importorskip("torch_sim")
+    import torch
+
+    from scgo.calculators import torchsim_helpers as th
     from scgo.param_presets import get_default_uma_params
 
-    try:
-        p = get_default_uma_params()
-    except ImportError as e:
-        pytest.skip(f"FairChem/TorchSim relaxer could not be built in this env: {e}")
+    loaded: dict[str, object] = {}
+
+    def _fake_fairchem_loader(**kwargs):
+        loaded.update(kwargs)
+        return torch.nn.Linear(1, 1)
+
+    monkeypatch.setattr(th, "_load_default_fairchem_model", _fake_fairchem_loader)
+
+    p = get_default_uma_params()
     assert p["calculator"] == "UMA"
-    assert p["calculator_kwargs"]["model_name"] == "uma-s-1p2p1"
-    assert p["calculator_kwargs"]["task_name"] == "oc25"
+    assert p["calculator_kwargs"] == {
+        "model_name": "uma-s-1p2p1",
+        "task_name": "oc25",
+    }
+    assert loaded["fairchem_model_name"] == "uma-s-1p2p1"
+    assert loaded["fairchem_task_name"] == "oc25"
+    relaxer = p["optimizer_params"]["ga"]["relaxer"]
+    assert isinstance(relaxer, th.TorchSimBatchRelaxer)
+    assert relaxer.model_kind == "fairchem"
+    assert relaxer.fairchem_model_name == "uma-s-1p2p1"
+    assert relaxer.fairchem_task_name == "oc25"
+    assert relaxer.max_steps is None
 
 
 def test_get_ts_search_params_uma_default_torchsim_flags():

@@ -27,6 +27,14 @@ from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 from tests.constants import TS_FMAX_CONVERGED
 
 
+@pytest.fixture
+def _stub_mace_torchsim(monkeypatch) -> None:
+    """Allow pure-dict MACE preset coercion checks to run on non-MACE CI suites."""
+    monkeypatch.setattr(
+        "scgo.utils.torchsim_policy._require_torchsim_mace", lambda: None
+    )
+
+
 def _surface_config_for_test(*, slab_target: bool = False) -> SurfaceSystemConfig:
     layers = 2 if slab_target else 1
     slab = fcc111("Pt", size=(2, 2, layers), vacuum=6.0, orthogonal=True)
@@ -145,7 +153,9 @@ def test_ts_search_params_accepts_seed():
     assert ts["seed"] == 99
 
 
-def test_ts_search_params_expose_dedupe_and_tolerance_defaults():
+def test_ts_search_params_expose_dedupe_and_tolerance_defaults(
+    _stub_mace_torchsim,
+):
     ts = get_ts_search_params(system_type="gas_cluster")
 
     assert ts.get("dedupe_minima", None) is True
@@ -167,7 +177,9 @@ def test_ts_search_params_expose_dedupe_and_tolerance_defaults():
     assert kwargs.get("similarity_pair_cor_max") == pytest.approx(0.1)
 
 
-def test_ts_search_params_expose_adsorbate_subgraph_integrity_default():
+def test_ts_search_params_expose_adsorbate_subgraph_integrity_default(
+    _stub_mace_torchsim,
+):
     ts = get_ts_search_params(system_type="gas_cluster_adsorbate")
     assert ts["enforce_adsorbate_subgraph_integrity"] is True
     kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster_adsorbate")
@@ -341,7 +353,7 @@ def test_ts_force_convergence_and_parallel_neb_are_shared(system_type):
     assert ts["use_parallel_neb"] is True
 
 
-def test_ts_search_params_allow_overrides():
+def test_ts_search_params_allow_overrides(_stub_mace_torchsim):
     ts = get_ts_search_params(system_type="gas_cluster")
     ts["dedupe_minima"] = False
     ts["minima_energy_tolerance"] = 0.05
@@ -359,7 +371,9 @@ def test_ts_search_params_allow_overrides():
     assert kwargs["similarity_pair_cor_max"] == pytest.approx(0.05)
 
 
-def test_ts_search_params_embed_surface_config_for_surface_systems():
+def test_ts_search_params_embed_surface_config_for_surface_systems(
+    _stub_mace_torchsim,
+):
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, True]
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
@@ -369,7 +383,7 @@ def test_ts_search_params_embed_surface_config_for_surface_systems():
     assert kwargs.get("surface_config") is cfg
 
 
-def test_coerce_ts_surface_config_defaults_to_none():
+def test_coerce_ts_surface_config_defaults_to_none(_stub_mace_torchsim):
     ts = get_ts_search_params(system_type="gas_cluster")
     kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
     assert kwargs.get("surface_config") is None
@@ -381,7 +395,7 @@ def test_coerce_ts_requires_valid_system_type():
         coerce_ts_params_to_runner_kwargs(ts, system_type="not_a_real_type")
 
 
-def test_ts_search_surface_regime_mic_and_fmax():
+def test_ts_search_surface_regime_mic_and_fmax(_stub_mace_torchsim):
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, True]
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
@@ -419,7 +433,7 @@ def test_ts_search_surface_regime_mic_and_fmax():
     assert kwargs["torchsim_params"]["max_atoms_to_try"] == 4000
 
 
-def test_coerce_ts_gas_relaxer_sized_for_atom_budget():
+def test_coerce_ts_gas_relaxer_sized_for_atom_budget(_stub_mace_torchsim):
     """G3: gas presets size the relaxer from their own (larger) atom budget."""
     ts = get_ts_search_params(system_type="gas_cluster")
     kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
@@ -428,7 +442,7 @@ def test_coerce_ts_gas_relaxer_sized_for_atom_budget():
     assert kwargs["torchsim_params"]["max_atoms_to_try"] == 6000
 
 
-def test_coerce_ts_omits_relaxer_sizing_without_atom_budget():
+def test_coerce_ts_omits_relaxer_sizing_without_atom_budget(_stub_mace_torchsim):
     """No atom budget -> no expected_max_atoms cap (torch-sim defaults apply)."""
     ts = get_ts_search_params(system_type="gas_cluster")
     ts["parallel_neb_max_batch_atoms"] = None
@@ -438,7 +452,7 @@ def test_coerce_ts_omits_relaxer_sizing_without_atom_budget():
     assert "max_atoms_to_try" not in kwargs["torchsim_params"]
 
 
-def test_ts_search_step_defaults_can_be_auto():
+def test_ts_search_step_defaults_can_be_auto(_stub_mace_torchsim):
     ts = get_ts_search_params(system_type="gas_cluster")
 
     assert ts.get("neb_steps") == "auto"
@@ -539,7 +553,7 @@ def _build_mace_go_ts_like_runner(
     return go_params, ts_params
 
 
-def test_production_style_mace_go_ts_gas(monkeypatch):
+def test_production_style_mace_go_ts_gas(monkeypatch, _stub_mace_torchsim):
     monkeypatch.setattr(
         "scgo.param_presets.get_torchsim_ga_params",
         _fake_torchsim_go,
@@ -560,7 +574,9 @@ def test_production_style_mace_go_ts_gas(monkeypatch):
     assert kw["max_pairs"] == 12
 
 
-def test_production_style_mace_go_ts_surface_has_surface_config(monkeypatch):
+def test_production_style_mace_go_ts_surface_has_surface_config(
+    monkeypatch, _stub_mace_torchsim
+):
     monkeypatch.setattr(
         "scgo.param_presets.get_torchsim_ga_params",
         _fake_torchsim_go,
@@ -599,11 +615,9 @@ def test_production_style_mace_go_ts_surface_has_surface_config(monkeypatch):
 
 
 @pytest.mark.slow
+@pytest.mark.requires_mace
 def test_get_torchsim_ga_params_relaxer_uses_calculator_mace_model_name():
     """TorchSim relaxer must use the same MACE name as ``calculator_kwargs``."""
-    pytest.importorskip("torch")
-    pytest.importorskip("mace")
-
     try:
         p = get_torchsim_ga_params(
             system_type="gas_cluster", seed=11, model_name="mace_mp_small"
@@ -618,10 +632,8 @@ def test_get_torchsim_ga_params_relaxer_uses_calculator_mace_model_name():
 
 
 @pytest.mark.slow
+@pytest.mark.requires_mace
 def test_get_torchsim_ga_params_default_relaxer_matches_default_model():
-    pytest.importorskip("torch")
-    pytest.importorskip("mace")
-
     try:
         p = get_torchsim_ga_params(system_type="gas_cluster", seed=3)
     except Exception as exc:  # pragma: no cover - environment-dependent torch/mace load
@@ -702,14 +714,12 @@ def test_low_effort_ts_params_surface_config_required():
 
 
 @pytest.mark.slow
+@pytest.mark.requires_mace
 @pytest.mark.parametrize(
     "system_type", ["gas_cluster", "gas_cluster_adsorbate", "surface_cluster"]
 )
 def test_low_effort_ga_params_shrink_budget_only(system_type):
     """The low-effort GA preset must only shrink the search budget."""
-    pytest.importorskip("torch")
-    pytest.importorskip("mace")
-
     kwargs = {"system_type": system_type, "seed": 7}
     if get_system_policy(system_type).uses_surface:
         kwargs["surface_config"] = _surface_config_for_test()
@@ -743,11 +753,9 @@ def test_low_effort_ga_params_shrink_budget_only(system_type):
 
 
 @pytest.mark.slow
+@pytest.mark.requires_mace
 def test_low_effort_ga_params_surface_local_relaxation_is_clamped_up():
     """Surface GO keeps production-strength local relaxation despite the low budget."""
-    pytest.importorskip("torch")
-    pytest.importorskip("mace")
-
     cfg = _surface_config_for_test()
     try:
         params = get_low_effort_torchsim_ga_params(

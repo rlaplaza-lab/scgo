@@ -3,7 +3,7 @@ Installation
 
 SCGO is on `PyPI <https://pypi.org/project/scgo/>`_. Python 3.12 or newer.
 SQLite needs the JSON1 extension (``pysqlite3-binary`` if your build lacks it).
-The base install includes ``libmolsymm>=3.0`` for point-group search.
+The base install includes ``libmolsymm>=3.1.0`` for point-group search.
 
 The EMT examples in :doc:`/quickstart` need only the base package. A
 machine-learning potential needs exactly one extra. Do not mix ``[mace]``,

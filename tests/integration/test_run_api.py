@@ -778,6 +778,9 @@ def test_run_go_ts_uses_default_go_and_ts_presets_when_missing(monkeypatch):
         return {"ts_results": []}
 
     monkeypatch.setattr("scgo.runner_ts._run_go_ts_pipeline", _fake_pipeline)
+    monkeypatch.setattr(
+        "scgo.utils.torchsim_policy._require_torchsim_mace", lambda: None
+    )
     run_go_ts(
         "Pt2",
         go_params=None,

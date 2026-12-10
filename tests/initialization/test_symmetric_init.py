@@ -410,11 +410,7 @@ def test_packing_regression_builds(case: SymmetryClusterCase, rng) -> None:
 
 @pytest.mark.slow
 def test_packing_regression_success_rate() -> None:
-    """Production init path (incl. one reseat) must be reliable on packing cases.
-
-    Ternary Co/Fe assignments still have a large Wyckoff plan space; require a
-    majority rather than a perfect score there.
-    """
+    """Production init path (incl. one reseat) must be reliable on all packing cases."""
     n_trials = 3
     for case in SYMMETRY_PACKING_CASES:
         composition = composition_list(case)
@@ -441,10 +437,8 @@ def test_packing_regression_success_rate() -> None:
                 detected_subgroups=sym.subgroups,
             ):
                 ok += 1
-        min_ok = 2 if {"Co", "Fe"} <= set(case.composition) else n_trials
-        assert ok >= min_ok, (
-            f"{case.label}: init {ok}/{n_trials} valid {case.point_group} "
-            f"clusters (need ≥{min_ok})"
+        assert ok == n_trials, (
+            f"{case.label}: init {ok}/{n_trials} valid {case.point_group} clusters"
         )
 
 
@@ -611,3 +605,96 @@ def test_mono_metal_ase_seed_scales_to_element_radius() -> None:
     expected = 2.772 * (be_r / pt_r)
     assert nn == pytest.approx(expected, rel=0.05)
     assert nn < 2.0  # clearly not the Pt lattice
+
+
+def test_libmolsymm_minimum_version_requirement() -> None:
+    """Installed libmolsymm and pyproject.toml must both enforce >= 3.1.0."""
+    import importlib.metadata
+    import tomllib
+    from pathlib import Path
+
+    import molsymm
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    min_ver = Version("3.1.0")
+    dist_ver = Version(importlib.metadata.version("libmolsymm"))
+    mod_ver = Version(str(getattr(molsymm, "__version__", "0.0.0")))
+    assert dist_ver >= min_ver
+    assert mod_ver >= min_ver
+
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    deps = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"][
+        "dependencies"
+    ]
+    molsymm_reqs = [Requirement(d) for d in deps if Requirement(d).name == "libmolsymm"]
+    assert len(molsymm_reqs) == 1
+    spec = molsymm_reqs[0].specifier
+    assert not spec.contains(Version("3.0.0"), prereleases=True)
+    assert spec.contains(min_ver)
+
+
+def test_wyckoff_weyl_chamber_sampling_never_collapses_general_orbits() -> None:
+    """Weyl-chamber interior sampling must never collapse general orbits onto walls."""
+    import molsymm
+    from scipy.spatial.distance import pdist
+
+    for pg, mult, label in (("D2d", 8, "8a"), ("Oh", 48, "48a")):
+        sites = {str(s.label): s for s in molsymm.wyckoff_positions(pg)}
+        plan = next(
+            p
+            for p in molsymm.wyckoff_plans(pg, [78] * mult)
+            if len(p.orbits) == 1 and str(p.orbits[0].label) == label
+        )
+        local_rng = np.random.default_rng(123)
+        for _ in range(80):
+            au = assembly_mod._sample_wyckoff_au_position(sites[label], 1.0, local_rng)
+            assembled = plan.assemble(np.asfortranarray(au[None, :], dtype=np.float64))
+            xyz = np.asarray(assembled.frame_xyz, dtype=np.float64)
+            assert xyz.shape == (mult, 3)
+            assert float(pdist(xyz).min()) > 0.03
+
+
+def test_wyckoff_initial_scales_stagger_collinear_spine_and_deterministic_sort() -> (
+    None
+):
+    """Stacked 1-dof rays with an origin atom must stagger, and sort keys must break ties."""
+    import molsymm
+
+    zs = [78] * 15 + [27] * 6 + [26] * 2
+    plans = list(molsymm.wyckoff_plans("D2d", zs))
+    assert len(plans) > 4
+    keys = [assembly_mod._wyckoff_pack_sort_key(p, zs) for p in plans]
+    assert len(set(keys)) == len(plans)
+    reversed_plans = plans[::-1]
+    forward = sorted(plans, key=lambda p: assembly_mod._wyckoff_pack_sort_key(p, zs))
+    backward = sorted(
+        reversed_plans, key=lambda p: assembly_mod._wyckoff_pack_sort_key(p, zs)
+    )
+    assert [
+        tuple((str(o.label), int(o.atomic_number)) for o in p.orbits) for p in forward
+    ] == [
+        tuple((str(o.label), int(o.atomic_number)) for o in p.orbits) for p in backward
+    ]
+
+    sites = {str(s.label): s for s in molsymm.wyckoff_positions("D2d")}
+    top_plan = forward[0]
+    local_rng = np.random.default_rng(7)
+    free_dirs = [
+        assembly_mod._sample_wyckoff_au_position(sites[str(o.label)], 1.0, local_rng)
+        for o in top_plan.orbits
+        if int(o.degrees_of_freedom) > 0
+    ]
+    scales = assembly_mod._initial_free_scales(
+        list(top_plan.orbits), free_dirs, sites, 2.5, local_rng
+    )
+    free_labels = [
+        str(o.label) for o in top_plan.orbits if int(o.degrees_of_freedom) > 0
+    ]
+    z_axis_scales = sorted(
+        float(s) for lbl, s in zip(free_labels, scales, strict=True) if lbl == "2a"
+    )
+    assert len(z_axis_scales) >= 3
+    assert z_axis_scales[0] >= 2.2
+    assert z_axis_scales[1] - z_axis_scales[0] >= 1.5
+    assert z_axis_scales[2] - z_axis_scales[1] >= 1.5
