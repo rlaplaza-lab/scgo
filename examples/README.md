@@ -12,9 +12,7 @@ converge). The Kaggle GPU matrix in
 same two presets, so CI cannot drift from these scripts. For a full-strength
 campaign, swap in the production presets.
 
-The bond cutoff defaults to `1.2` times the covalent sum. Adsorbate examples set `connectivity_factor=1.8` and
-`freeze_adsorbate_internal_geometry=True`; the bare surface example also uses
-`connectivity_factor=1.8` for slab validation. Adsorbate examples often use
+The bond cutoff defaults to `1.2` times the covalent sum (used by bare gas `example_pt5_gas.py`). All surface and adsorbate examples set `connectivity_factor=1.8`, and adsorbate examples also set `freeze_adsorbate_internal_geometry=True`. Adsorbate examples often use
 fewer `max_pairs` because IDPP screening is heavier and their bands run
 two-stage climb over 7 images.
 

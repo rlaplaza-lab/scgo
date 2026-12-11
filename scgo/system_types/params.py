@@ -60,6 +60,12 @@ class OptimizerSlotParams(TypedDict, total=False):
     diversity_reference_db: str | None
     diversity_max_references: int | None
     diversity_update_interval: int | None
+    previous_search_glob: str | None
+    n_slab: int
+    write_timing_json: bool
+    detailed_timing: bool
+    enforce_adsorbate_subgraph_integrity: bool
+    freeze_adsorbate_internal_geometry: bool
 
 
 class GLOptimizerParams(TypedDict, total=False):

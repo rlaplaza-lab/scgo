@@ -981,8 +981,7 @@ def _apply_low_effort_ga_budget(
         else _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
     )
     params["n_jobs"] = 1
-    ga_slot = cast(dict[str, Any], params["optimizer_params"]["ga"])
-    ga_slot.update(
+    params["optimizer_params"]["ga"].update(
         {
             "niter": _LOW_EFFORT_GA_NITER,
             "population_size": _LOW_EFFORT_GA_POPULATION_SIZE,

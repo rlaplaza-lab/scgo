@@ -17,6 +17,7 @@ from benchmark.benchmark_common import (
     MIN_RECOVERY_RATE,
     NUM_GROUND_TRUTH,
     add_common_benchmark_cli,
+    apply_ga_benchmark_overrides,
     evaluate_cluster,
     get_benchmark_params,
     run_benchmark_suite,
@@ -29,6 +30,7 @@ BENCHMARK_BACKEND = os.environ.get("SCGO_BENCHMARK_BACKEND", "mace")
 logger = get_logger(__name__)
 
 
+@pytest.mark.benchmark
 @pytest.mark.slow
 @pytest.mark.requires_cuda
 @pytest.mark.parametrize(
@@ -71,15 +73,18 @@ def main() -> None:
     add_common_benchmark_cli(parser)
     args = parser.parse_args()
 
-    params = get_benchmark_params(
+    base_params = get_benchmark_params(
         args.seed,
         model_name=args.model_name,
         backend=args.backend,
         uma_task=args.uma_task,
         upet_version=args.upet_version,
     )
-    params["optimizer_params"]["ga"]["niter"] = args.niter
-    params["optimizer_params"]["ga"]["population_size"] = args.population_size
+    params = apply_ga_benchmark_overrides(
+        base_params,
+        niter=args.niter,
+        population_size=args.population_size,
+    )
 
     t0 = time.perf_counter()
     run_benchmark_suite(

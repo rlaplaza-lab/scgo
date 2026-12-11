@@ -20,7 +20,7 @@ import shutil
 import time
 from pathlib import Path
 
-from scgo.ts_search.transition_state_run import run_transition_state_search
+from scgo import get_ts_search_params, run_ts_search
 from scgo.utils.logging import get_logger
 from scgo.utils.output_paths import formula_ts_results_dir
 from scgo.utils.timing_report import sum_neb_seconds_from_ts_results
@@ -39,18 +39,25 @@ def _run_variant(
     seed: int,
 ) -> dict:
     campaign_root = searches_dir.parent
-    t0 = time.perf_counter()
-    results = run_transition_state_search(
-        composition=["Pt"] * 5,
+    ts_params = get_ts_search_params(
         system_type="gas_cluster",
-        output_dir=str(campaign_root),
-        searches_dir=str(searches_dir),
         seed=seed,
-        verbosity=1,
+    )
+    ts_params.update(
         max_pairs=max_pairs,
+        use_torchsim=True,
         use_parallel_neb=use_parallel_neb,
         write_timing_json=True,
-        params={"calculator": "MACE"},
+    )
+    t0 = time.perf_counter()
+    results = run_ts_search(
+        ["Pt"] * 5,
+        ts_params=ts_params,
+        output_dir=campaign_root,
+        searches_dir=searches_dir,
+        seed=seed,
+        verbosity=1,
+        system_type="gas_cluster",
     )
     wall_s = time.perf_counter() - t0
     neb_sum = sum_neb_seconds_from_ts_results(results)
@@ -98,7 +105,7 @@ def main() -> None:
         label="parallel",
         use_parallel_neb=True,
         max_pairs=args.max_pairs,
-        seed=args.seed + 1,
+        seed=args.seed,
     )
     summary = {"serial": serial, "parallel": parallel}
     out_path = args.searches_dir.parent / "parallel_neb_benchmark.json"

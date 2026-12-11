@@ -21,11 +21,12 @@ from scgo import (
     parse_composition_arg,
     run_go,
 )
+from scgo.system_types import GLOptimizerParams, SystemType
 
 COMPOSITION = "Pt5"
 SEED = 42
-BARE_SYSTEM_TYPE = "surface_cluster"
-ADSORBATE_SYSTEM_TYPE = "surface_cluster_adsorbate"
+BARE_SYSTEM_TYPE: SystemType = "surface_cluster"
+ADSORBATE_SYSTEM_TYPE: SystemType = "surface_cluster_adsorbate"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "results"
 OUTPUT_STEM = "pt5_orr_defected_graphite"
 
@@ -73,9 +74,9 @@ ORR_ADSORBATES: tuple[Atoms, ...] = (
 def _build_go_params(
     surface_config: SurfaceSystemConfig,
     *,
-    system_type: str,
+    system_type: SystemType,
     freeze_adsorbate: bool = False,
-) -> dict:
+) -> GLOptimizerParams:
     go_params = get_low_effort_torchsim_ga_params(
         system_type=system_type,
         surface_config=surface_config,
@@ -83,8 +84,10 @@ def _build_go_params(
     )
     go_params["connectivity_factor"] = 1.8
     go_params["optimizer_params"]["ga"].update(
-        write_timing_json=True,
-        detailed_timing=True,
+        {
+            "write_timing_json": True,
+            "detailed_timing": True,
+        }
     )
     go_params["n_jobs"] = -2
     if freeze_adsorbate:
@@ -117,7 +120,7 @@ def _searches_dir(
 def main() -> None:
     surface_config = make_hopg_5x5_defected_graphite_surface_config(seed=SEED)
     campaign_root = DEFAULT_OUTPUT_ROOT / f"{_resolve_output_stem()}_mace"
-    cases: list[tuple[str, Atoms | None]] = [(BARE_SYSTEM_TYPE, None)]
+    cases: list[tuple[SystemType, Atoms | None]] = [(BARE_SYSTEM_TYPE, None)]
     cases.extend((ADSORBATE_SYSTEM_TYPE, frag) for frag in ORR_ADSORBATES)
     for system_type, fragment in cases:
         run_go(

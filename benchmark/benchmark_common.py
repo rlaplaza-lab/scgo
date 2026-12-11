@@ -339,15 +339,18 @@ def format_ga_profile_lines(
 
             ordered_keys = [
                 "parent_select_s",
+                "operator_setup_s",
                 "crossover_s",
                 "mutation_s",
                 "db_unrelaxed_insert_s",
-                "relax_s",
-                "db_relaxed_write_s",
+                "offspring_parallel_wall_s",
                 "torchsim_db_read_s",
                 "torchsim_relax_s",
                 "torchsim_db_write_s",
+                "torchsim_relax_call_wall_s",
                 "population_update_s",
+                "offspring_loop_wall_s",
+                "pipeline_overlapped_s",
             ]
             remaining = sorted(k for k in keys if k not in ordered_keys)
             ordered_all = [k for k in ordered_keys if k in keys] + remaining
@@ -415,14 +418,18 @@ def get_benchmark_params(
     """Build benchmark params for TorchSim GA + MACE, UMA, or UPET."""
     if backend == "uma":
         mn = model_name or DEFAULT_UMA_MODEL
-        return get_uma_ga_benchmark_params(seed, model_name=mn, uma_task=uma_task)
-    if backend == "upet":
+        params = get_uma_ga_benchmark_params(seed, model_name=mn, uma_task=uma_task)
+    elif backend == "upet":
         mn = model_name or DEFAULT_UPET_MODEL
-        return get_upet_ga_benchmark_params(seed, model_name=mn, version=upet_version)
-    params = get_torchsim_ga_params(
-        system_type="gas_cluster", seed=seed, model_name=model_name
-    )
-    params["calculator"] = "MACE"
+        params = get_upet_ga_benchmark_params(seed, model_name=mn, version=upet_version)
+    else:
+        params = get_torchsim_ga_params(
+            system_type="gas_cluster", seed=seed, model_name=model_name
+        )
+        params["calculator"] = "MACE"
+    ga_params = params["optimizer_params"]["ga"]
+    ga_params["write_timing_json"] = True
+    ga_params["detailed_timing"] = True
     return params
 
 

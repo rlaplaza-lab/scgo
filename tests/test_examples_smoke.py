@@ -6,10 +6,15 @@ import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from ase import Atoms
 
+from scgo.runner_params import (
+    _prepare_run_go_context,
+    _prepare_run_go_ts_context,
+)
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import get_system_policy
 
@@ -226,3 +231,85 @@ def test_example_uses_low_effort_presets(script_path: Path) -> None:
         assert "run_go(" in source
         return
     assert "get_low_effort_ts_search_params(" in source
+
+
+@pytest.mark.parametrize("script_path", EXAMPLE_SCRIPTS, ids=lambda p: p.name)
+def test_example_real_presets_validate_through_runner_context(
+    monkeypatch: pytest.MonkeyPatch, script_path: Path, tmp_path: Path
+) -> None:
+    """Execute real preset & slab builders and validate via runner context helpers."""
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
+        MagicMock(name="StubTorchSimBatchRelaxer"),
+    )
+    monkeypatch.setattr(
+        "scgo.utils.torchsim_policy._require_torchsim_mace",
+        lambda: None,
+    )
+    module = _load_example_module(script_path, monkeypatch)
+    monkeypatch.setattr(
+        module, "DEFAULT_OUTPUT_ROOT", tmp_path / "results", raising=False
+    )
+
+    if script_path.name in _GO_ONLY_SCRIPTS:
+        contexts = []
+
+        def _validate_run_go(composition, **kwargs):
+            ctx = _prepare_run_go_context(
+                composition,
+                params=kwargs.get("params"),
+                seed=kwargs.get("seed"),
+                verbosity=kwargs.get("verbosity", 1),
+                run_id=kwargs.get("run_id"),
+                clean=kwargs.get("clean", False),
+                output_dir=kwargs.get("output_dir"),
+                calculator_for_global_optimization=kwargs.get(
+                    "calculator_for_global_optimization"
+                ),
+                surface_config=kwargs.get("surface_config"),
+                system_type=kwargs.get("system_type"),
+                adsorbates=kwargs.get("adsorbates"),
+            )
+            contexts.append(ctx)
+            return []
+
+        monkeypatch.setattr(module, "run_go", _validate_run_go)
+        module.main()
+        assert len(contexts) == 4
+        assert [c.system_type for c in contexts] == [
+            "surface_cluster",
+            "surface_cluster_adsorbate",
+            "surface_cluster_adsorbate",
+            "surface_cluster_adsorbate",
+        ]
+        for ctx in contexts:
+            _assert_ga_timing_and_identity(ctx.params)
+        return
+
+    contexts_ts = []
+
+    def _validate_run_go_ts(composition, **kwargs):
+        ctx = _prepare_run_go_ts_context(
+            composition,
+            go_params=kwargs.get("go_params"),
+            ts_params=kwargs.get("ts_params"),
+            seed=kwargs.get("seed"),
+            verbosity=kwargs.get("verbosity", 1),
+            output_dir=kwargs.get("output_dir"),
+            output_root=kwargs.get("output_root"),
+            output_stem=kwargs.get("output_stem"),
+            surface_config=kwargs.get("surface_config"),
+            system_type=kwargs.get("system_type"),
+            adsorbates=kwargs.get("adsorbates"),
+        )
+        contexts_ts.append(ctx)
+        return {"ts_results": []}
+
+    monkeypatch.setattr(module, "run_go_ts", _validate_run_go_ts)
+    module.main()
+    assert len(contexts_ts) == 1
+    ctx_ts = contexts_ts[0]
+    _assert_ga_timing_and_identity(ctx_ts.go_params)
+    assert ctx_ts.ts_kwargs["write_timing_json"] is True
+    assert ctx_ts.ts_kwargs["use_torchsim"] is True
+    assert ctx_ts.ts_kwargs["use_parallel_neb"] is True
