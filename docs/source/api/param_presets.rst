@@ -18,22 +18,22 @@ Preset Functions
      - Canonical MACE production defaults (baseline for GO merge)
    * - ``get_minimal_ga_params(seed, model_name)``
      - Compact GA parameters that run sequentially (``n_jobs_* = 1``; easier to debug)
-   * - ``get_torchsim_ga_params(*, system_type, surface_config, seed, model_name)``
-     - MACE benchmark GA stack + TorchSim relaxer for GPU acceleration. Requires ``scgo[mace]``. For surface types stamps top-level ``surface_config`` only.
+   * - ``get_torchsim_ga_params(*, system_type, surface_config, seed, model_name, effort)``
+     - MACE GA stack + TorchSim relaxer for GPU acceleration (``effort="production" | "benchmark" | "low"``). Requires ``scgo[mace]``. For surface types stamps top-level ``surface_config`` only.
    * - ``get_low_effort_torchsim_ga_params(*, system_type, surface_config, seed, model_name)``
-     - Reduced-budget (~25%) variant of ``get_torchsim_ga_params`` for demos and CI. Same calculator and relaxer; ~25% GA budget; sequential; no early stopping or timing JSON. Surface types clamp local relaxation up to 400 steps at run time.
+     - Reduced-budget (~25%) variant of ``get_torchsim_ga_params`` for demos and CI. Same calculator and relaxer; ~25% GA budget; sequential; no early stopping or timing JSON. ``gas_cluster_adsorbate`` floors local relaxation at 200 steps; surface types clamp local relaxation up to 400 steps at run time.
    * - ``get_low_effort_upet_ga_params(*, system_type, surface_config, seed, model_name, version)``
      - Reduced-budget (~25%) UPET GO. TorchSim relaxer attached after ``model_name`` / ``version`` so the PES matches the ASE calculator; sequential; same surface clamp.
    * - ``get_low_effort_uma_ga_params(*, system_type, surface_config, seed, model_name, uma_task)``
      - Reduced-budget (~25%) UMA GO. FairChem TorchSim relaxer attached after ``model_name`` / ``uma_task``; sequential; same surface clamp. (UMA is omitted from the Kaggle and Modal GPU CI suites.)
    * - ``get_default_uma_params()``
      - Default UMA (fairchem) parameters with auto local-step budget
-   * - ``get_uma_ga_benchmark_params(seed, *, model_name, uma_task)``
-     - UMA + autobatcher for benchmarking campaigns (``expected_max_atoms=600``)
+   * - ``get_uma_ga_benchmark_params(seed, *, model_name, uma_task, effort)``
+     - UMA + autobatcher for benchmarking campaigns (``expected_max_atoms=600``; ``effort="production" | "benchmark" | "low"``)
    * - ``get_default_upet_params()``
      - Default UPET (metatomic) parameters. Requires ``scgo[upet]``.
-   * - ``get_upet_ga_benchmark_params(seed, *, model_name, version)``
-     - UPET + TorchSim benchmark GA parameters
+   * - ``get_upet_ga_benchmark_params(seed, *, model_name, version, effort)``
+     - UPET + TorchSim benchmark GA parameters (``effort="production" | "benchmark" | "low"``)
    * - ``get_diversity_params(reference_db_glob, max_references, update_interval)``
      - Bias exploration toward diverse structures (``fitness_strategy="diversity"``)
    * - ``get_high_energy_params()``
@@ -44,8 +44,8 @@ Preset Functions
 .. list-table:: TS Presets
    :widths: 35 65
 
-   * - ``get_ts_search_params(calculator, calculator_kwargs, *, system_type, surface_config, seed)``
-     - Full flat TS dict for one ``system_type`` (NEB, calculator, pairing). Requires ``system_type``; surfaces also require ``surface_config``. Default calculator ``"MACE"``. Baseline for TS merge.
+   * - ``get_ts_search_params(calculator, calculator_kwargs, *, system_type, surface_config, seed, effort)``
+     - Full flat TS dict for one ``system_type`` (NEB, calculator, pairing; ``effort="production" | "benchmark" | "low"``). Requires ``system_type``; surfaces also require ``surface_config``. Default calculator ``"MACE"``. Baseline for TS merge.
    * - ``get_low_effort_ts_search_params(calculator, calculator_kwargs, *, system_type, surface_config, seed)``
      - Reduced-budget (~25%, floored) variant for demos and CI. Every NEB physics knob is inherited unchanged; only ``neb_steps`` / ``torchsim_max_steps`` shrink (per-type floor 1000). Covers MACE, UMA, and UPET uniformly via its ``calculator`` arguments — there is no separate per-calculator TS wrapper. ``max_pairs`` is left uncapped for the caller.
    * - ``low_effort_neb_steps(system_type)``

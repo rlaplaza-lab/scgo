@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.9.6
+
+### Added
+
+- `effort="benchmark"` preset tier (~55% of production GA and floored NEB budgets)
+  across `get_torchsim_ga_params`, `get_uma_ga_benchmark_params`,
+  `get_upet_ga_benchmark_params`, and `get_ts_search_params`, plus a 200-step
+  local-relaxation floor for low-effort `gas_cluster_adsorbate` runs.
+- Defected-graphite metadata keys `vacancies_removed_original_indices_zero_based`
+  and `vacancies_sublattice` (`"alpha"` atop lower-layer carbon vs `"beta"` over
+  hexagon center for `layers >= 2`), and optional `target_tags` scoping on
+  `InPlaneRotateMutation`.
+- Multi-backend CUDA smoke, parity, and HOPG Bernal-AB / defected-graphite
+  relaxation tests across MACE, UMA (`uma-s-1p2p1`), and UPET (`pet-mad-s`
+  `v1.6.0`), along with `vulture` and `mypy` enforcement in CI.
+
+### Fixed
+
+- Graphite slab construction (`build_graphite_slab` and HOPG/defected/N-doped
+  presets) uses the primitive-cell Bernal AB shift `(2 * a1 + a2) / 3` at exact
+  `3.35` Å interlayer spacing and `vacuum / 2` `z`-centering, with `a=2.46`
+  pinned explicitly. Multi-vacancy defect-biased deposition samples uniformly
+  across `vacancies_cartesian_angstrom` instead of targeting only the first
+  vacancy.
+- Slab-as-target GA (`surface` and `surface_adsorbate`) preserves periodic
+  2D-sheet orientation and Bernal stacking: `surface_adsorbate` scopes
+  `in_plane_slide` and `in_plane_rotate` to the adsorbate tags, fixed-cell
+  `CutAndSplicePairing` leaves periodic slab sheets unrotated,
+  `SurfaceSlabStartGenerator` damps clashing/disconnecting rattle draws, and
+  bare-surface storage validation enforces mobile clash, penetration, and
+  layer-stacking delamination checks when `n_slab_deposit` is provided.
+- UPET (`upet.ase.UPETCalculator`) disables `nvalchemiops` on both
+  `metatomic_torchsim` and `metatomic_ase` so 2D-PBC graphite slabs use `vesin`
+  on CUDA without neighbor-list feasibility errors, and
+  `try_extract_torchsim_model_from_upet_calculator` unwraps bound `model()`
+  methods to share the live `AtomisticModel` without double checkpoint loads.
+- MACE single-property evaluations (`get_forces()` without a prior energy call)
+  include and cache both energy and forces for the r²SCAN DFT-D3(BJ) correction.
+- FairChem / UMA TorchSim evaluations forward `Atoms.info["charge"]` and
+  `Atoms.info["spin"]` via `system_extras` and preserve `float64` all-electron
+  energy sums across ASE and TorchSim paths.
+- `TorchSimFixBondLengths` and `TorchSimPointGroupProjection` remap active/sliced
+  atom indices cleanly when `InFlightAutoBatcher` permutes systems, and
+  `prepare_atoms_for_xyz_export` decodes `"j:..."` JSON-prefixed string tags on
+  in-memory structures before `extxyz` serialization.
+
+### Changed
+
+- Default UPET checkpoint version (`DEFAULT_UPET_VERSION`) is now `"1.6.0"`
+  (`pet-mad-s v1.6.0`).
+- Minimum `libmolsymm` dependency is now `>=3.1.0`, with improved compact
+  Wyckoff orbit-packing heuristics during symmetric gas-cluster initialization.
+- Runner `params`, `go_params`, and `ts_params` type annotations accept
+  read-only `Mapping[str, Any] | None`.
+
 ## 0.9.5
 
 ### Added

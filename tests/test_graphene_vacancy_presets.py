@@ -221,6 +221,32 @@ def test_placement_bias_lands_on_defect() -> None:
     assert landed_half / n_half > 0.2
 
 
+def test_multi_vacancy_graphite_placement_samples_all_vacancies() -> None:
+    cfg = make_defected_graphite_surface_config(
+        slab_layers=3,
+        slab_repeat_xy=5,
+        n_vacancies=2,
+        seed=0,
+        defect_bias_probability=1.0,
+    )
+    slab = cfg.slab
+    vacs = np.asarray(slab.info["vacancies_cartesian_angstrom"], dtype=float)
+    assert len(vacs) == 2
+    blmin = _pt_blmin(slab, ["Pt"])
+    rng = default_rng(123)
+    hit_counts = [0, 0]
+    for _ in range(24):
+        struct = _deposit(["Pt"], slab, blmin, rng, cfg)
+        assert struct is not None
+        deltas, _ = find_mic(vacs - struct[-1].position, slab.cell, slab.pbc)
+        xy_dists = np.linalg.norm(deltas[:, :2], axis=1)
+        nearest = int(np.argmin(xy_dists))
+        assert float(xy_dists[nearest]) < 1.0
+        hit_counts[nearest] += 1
+    assert hit_counts[0] >= 5
+    assert hit_counts[1] >= 5
+
+
 def test_placement_backward_compat() -> None:
     cfg = make_graphene_surface_config(nx=4, ny=4, monovacancy=False)
     slab = cfg.slab

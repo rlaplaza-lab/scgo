@@ -90,19 +90,25 @@ Defective slabs
 ---------------
 
 Defects are recorded on the returned ``Atoms`` so the deposition pipeline can
-see them. Up to three pieces of metadata are written to ``slab.info`` (on top
+see them. Defect builders populate ``slab.info`` (on top
 of the Bernal AB ``(2 * a1 + a2) / 3`` primitive-cell stacking and exact
 ``vacuum / 2`` ``z``-centering used by all graphite builders):
 
 * ``vacancies_cartesian_angstrom``: list of Cartesian positions (3-vectors, Å)
   for every removed top-layer atom on defected graphite slabs
   (:func:`~scgo.surface.presets.build_defected_graphite_slab` and
-  :func:`~scgo.surface.presets.build_hopg_5x5_defected_graphite_slab`).
+  :func:`~scgo.surface.presets.build_hopg_5x5_defected_graphite_slab`). When
+  multiple vacancies are present, defect-biased placement samples uniformly
+  across this list.
 * ``vacancy_cartesian_angstrom``: the Cartesian position (3-vector, Å) of the
   removed atom (the first removed atom in index order for multi-vacancy
-  graphite), consumed by defect-biased placement.
-* ``vacancy_removed_original_index_zero_based``: zero-based index of that
-  removed atom in the pristine slab.
+  graphite), used directly for single-vacancy slabs.
+* ``vacancy_removed_original_index_zero_based`` and
+  ``vacancies_removed_original_indices_zero_based``: zero-based indices of the
+  first and all removed atoms in the pristine slab.
+* ``vacancies_sublattice``: list of ``"alpha"`` (atop a lower-layer carbon) or
+  ``"beta"`` (above a lower-layer hexagon center) Bernal sublattice labels for
+  each removed top-layer atom when ``layers >= 2``.
 
 Graphite with vacancies
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -160,11 +166,12 @@ Defect-biased nanoparticle placement
 By default, non-biased lateral placement centers the deposited cluster on a
 random **top-layer** slab atom (with ``0.1 * cluster_radius`` in-plane jitter,
 or a uniform fractional cell shift for a single atom). When a slab carries
-``vacancy_cartesian_angstrom`` and you set ``defect_bias_probability > 0`` on
-the config, that fraction of placements centers on the vacancy with in-plane
-jitter ``max(0.1 * cluster_radius, 0.2)`` Å (enforcing a ``0.2`` Å minimum
-lateral jitter even for single-atom deposits), while the rest stay random. That
-keeps defect coverage without losing diversity.
+``vacancies_cartesian_angstrom`` or ``vacancy_cartesian_angstrom`` and you set
+``defect_bias_probability > 0`` on the config, that fraction of placements
+centers on a recorded vacancy (sampled uniformly when multiple vacancies exist)
+with in-plane jitter ``max(0.1 * cluster_radius, 0.2)`` Å (enforcing a ``0.2`` Å
+minimum lateral jitter even for single-atom deposits), while the rest stay
+random. That keeps defect coverage without losing diversity.
 
 .. code-block:: python
 

@@ -13,9 +13,10 @@ def _patch_fake_metatomic(
     monkeypatch: pytest.MonkeyPatch,
     *,
     include_flag: bool = True,
+    include_ase: bool = False,
     return_value: object = "wrapped",
-) -> tuple[MagicMock, ModuleType]:
-    """Install fake ``metatomic_torchsim`` modules in ``sys.modules``."""
+) -> tuple[MagicMock, ModuleType, ModuleType | None]:
+    """Install fake ``metatomic_torchsim`` (and optional ``metatomic_ase``) modules."""
     from typing import Any
 
     fake_metatomic = MagicMock(return_value=return_value)
@@ -27,7 +28,16 @@ def _patch_fake_metatomic(
     root_mod._neighbors = neighbors_mod
     monkeypatch.setitem(sys.modules, "metatomic_torchsim", root_mod)
     monkeypatch.setitem(sys.modules, "metatomic_torchsim._neighbors", neighbors_mod)
-    return fake_metatomic, neighbors_mod
+    ase_neighbors: Any = None
+    if include_ase:
+        ase_neighbors = ModuleType("metatomic_ase._neighbors")
+        if include_flag:
+            ase_neighbors.HAS_NVALCHEMIOPS = True
+        ase_root: Any = ModuleType("metatomic_ase")
+        ase_root._neighbors = ase_neighbors
+        monkeypatch.setitem(sys.modules, "metatomic_ase", ase_root)
+        monkeypatch.setitem(sys.modules, "metatomic_ase._neighbors", ase_neighbors)
+    return fake_metatomic, neighbors_mod, ase_neighbors
 
 
 def test_upet_class_is_ase_calculator():
@@ -180,7 +190,7 @@ def test_upet_extractor_uses_the_calculator_device(monkeypatch):
     inner = SimpleNamespace(calculator=meta_calc, non_conservative=False)
     calc = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
 
-    fake_metatomic, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
+    fake_metatomic, _, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
     assert fake_metatomic.call_args.kwargs["device"] == torch.device("cpu")
 
@@ -204,7 +214,7 @@ def test_upet_extractor_calls_bound_model_getter_method(monkeypatch):
     inner = SimpleNamespace(calculator=_FakeMetatomicCalc(), non_conservative=True)
     calc = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
 
-    fake_metatomic, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
+    fake_metatomic, _, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
     assert fake_metatomic.call_args.args == (atomistic,)
     assert fake_metatomic.call_args.kwargs["device"] == torch.device("cpu")
@@ -231,8 +241,22 @@ def test_disable_metatomic_nvalchemiops_warns_when_flag_missing(monkeypatch, cap
 
     from scgo.calculators.upet_helpers import disable_metatomic_nvalchemiops
 
-    _patch_fake_metatomic(monkeypatch, include_flag=False)
+    _patch_fake_metatomic(monkeypatch, include_flag=False, include_ase=True)
     with caplog.at_level(logging.WARNING, logger="scgo.calculators.upet_helpers"):
         disable_metatomic_nvalchemiops()
 
     assert "HAS_NVALCHEMIOPS" in caplog.text
+
+
+def test_disable_metatomic_nvalchemiops_disables_torchsim_and_ase(monkeypatch):
+    from scgo.calculators.upet_helpers import disable_metatomic_nvalchemiops
+
+    _, ts_neighbors, ase_neighbors = _patch_fake_metatomic(
+        monkeypatch, include_flag=True, include_ase=True
+    )
+    assert ase_neighbors is not None
+
+    disable_metatomic_nvalchemiops()
+
+    assert ts_neighbors.HAS_NVALCHEMIOPS is False
+    assert ase_neighbors.HAS_NVALCHEMIOPS is False

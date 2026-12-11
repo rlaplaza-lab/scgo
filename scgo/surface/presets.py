@@ -70,7 +70,7 @@ def build_graphite_slab(
     if vacuum <= 0:
         raise SCGOValidationError(f"vacuum must be > 0, got {vacuum}")
 
-    prim = graphene(formula="C2", vacuum=0.0)
+    prim = graphene(formula="C2", a=2.46, vacuum=0.0)
     prim_positions = prim.get_positions()
     prim_positions[:, 2] = 0.0
     prim.set_positions(prim_positions)
@@ -272,6 +272,24 @@ def _top_layer_atom_indices(slab: Atoms, *, surface_normal_axis: int = 2) -> lis
     return sorted(mobile)
 
 
+def _classify_graphite_top_sublattice(
+    slab: Atoms,
+    top_atom_indices: list[int],
+    *,
+    layers: int,
+) -> list[str]:
+    """Classify top-layer sites as Bernal ``'alpha'`` (atop) or ``'beta'`` (hollow)."""
+    n_per_layer = len(slab) // layers
+    pos = slab.get_positions()
+    lower = pos[(layers - 2) * n_per_layer : (layers - 1) * n_per_layer]
+    raw = (lower[None, :, :] - pos[top_atom_indices, None, :]).reshape(-1, 3)
+    deltas, _ = find_mic(raw, slab.cell, slab.pbc)
+    d_xy = np.linalg.norm(deltas[:, :2], axis=1).reshape(
+        len(top_atom_indices), n_per_layer
+    )
+    return ["alpha" if d < 0.1 else "beta" for d in np.min(d_xy, axis=1)]
+
+
 def build_defected_graphite_slab(
     *,
     layers: int = DEFAULT_GRAPHITE_SLAB_LAYERS,
@@ -297,8 +315,13 @@ def build_defected_graphite_slab(
     vacancy_positions = [positions[i].tolist() for i in remove]
     out = slab[keep]
     out.info["vacancy_removed_original_index_zero_based"] = int(remove[0])
+    out.info["vacancies_removed_original_indices_zero_based"] = [int(i) for i in remove]
     out.info["vacancy_cartesian_angstrom"] = vacancy_positions[0]
     out.info["vacancies_cartesian_angstrom"] = vacancy_positions
+    if layers >= 2:
+        out.info["vacancies_sublattice"] = _classify_graphite_top_sublattice(
+            slab, remove, layers=layers
+        )
     return out
 
 

@@ -130,8 +130,10 @@ When a system has adsorbates, the GA partitions the mobile region with ASE tags
   adsorbate fragments mix.
 - Mutations keep intra-fragment geometry unchanged.
 - Rotational, mirror, flattening, and breathing use core-only or adsorbate-scoped
-  variants where noted; ``in_plane_slide`` and ``in_plane_rotate`` also register
-  whole-mobile variants on surfaces. Untagged gas-phase clusters omit ``mirror``.
+  variants where noted; ``in_plane_slide`` and ``in_plane_rotate`` register
+  whole-mobile variants on ``surface_cluster_adsorbate`` and adsorbate-scoped
+  moves on ``surface_adsorbate`` (keeping the periodic slab sheet stationary).
+  Untagged gas-phase clusters omit ``mirror``.
 - ``fragment_reposition`` re-places one adsorbate on fresh surface sites (including
   ``surface_adsorbate`` slab-search runs).
 - ``fragment_detach`` moves one intact, core-bound adsorbate onto a nearby slab

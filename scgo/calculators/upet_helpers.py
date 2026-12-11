@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 from typing import Any
 
@@ -73,6 +74,7 @@ class UPET(InnerDelegatingCalculator):
         # calculator`` honours an explicit device="cpu" instead of falling back
         # to "CUDA if available".
         self.device = dev
+        disable_metatomic_nvalchemiops()
         self._install_inner(
             UPETCalculator(
                 model=model_name if checkpoint_path is None else None,
@@ -85,18 +87,26 @@ class UPET(InnerDelegatingCalculator):
 
 
 def disable_metatomic_nvalchemiops() -> None:
-    """Disable nvalchemiops CUDA NL (fails on non-cubic gas-phase cells)."""
-    try:
-        import metatomic_torchsim._neighbors as _mt_neighbors  # type: ignore
-    except ImportError:
-        return
-    if not hasattr(_mt_neighbors, "HAS_NVALCHEMIOPS"):
-        logger.warning(
-            "metatomic_torchsim._neighbors does not expose HAS_NVALCHEMIOPS; "
-            "skipping nvalchemiops disable workaround"
-        )
-        return
-    _mt_neighbors.HAS_NVALCHEMIOPS = False
+    """Disable nvalchemiops CUDA NL on metatomic TorchSim and ASE wrappers.
+
+    ``nvalchemiops`` rejects non-cubic gas-phase cells and 2D-PBC slab cells
+    whose in-plane perpendicular width is smaller than ``2 * cutoff`` (such as
+    HOPG 5×5 graphite under ``pet-mad-s``'s 8 Å neighbor cutoff); ``vesin``
+    handles all periodicities cleanly.
+    """
+    for mod_name in ("metatomic_torchsim._neighbors", "metatomic_ase._neighbors"):
+        try:
+            mod: Any = importlib.import_module(mod_name)
+        except ImportError:
+            continue
+        if not hasattr(mod, "HAS_NVALCHEMIOPS"):
+            logger.warning(
+                "%s does not expose HAS_NVALCHEMIOPS; "
+                "skipping nvalchemiops disable workaround",
+                mod_name,
+            )
+            continue
+        mod.HAS_NVALCHEMIOPS = False
 
 
 def infer_upet_model_name_from_calculator(calculator: Calculator) -> str | None:

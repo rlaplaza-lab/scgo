@@ -97,50 +97,163 @@ def test_graphite_preset_is_slab_periodic():
     assert list(slab.pbc) == [True, True, False]
 
 
+def _min_in_plane_mic_distances(
+    query_pos: np.ndarray, ref_pos: np.ndarray, cell: object
+) -> np.ndarray:
+    """Minimum in-plane (xy) MIC distance from each row in ``query_pos`` to ``ref_pos``."""
+    raw = (query_pos[:, None, :] - ref_pos[None, :, :]).reshape(-1, 3)
+    deltas, _ = find_mic(raw, cell, pbc=[True, True, False])
+    d_xy = np.linalg.norm(deltas[:, :2], axis=1).reshape(len(query_pos), len(ref_pos))
+    return np.min(d_xy, axis=1)
+
+
+@pytest.mark.parametrize("layers", [3, 4])
 @pytest.mark.parametrize("repeat_xy", [1, 2, 3, 5])
-def test_graphite_preset_uses_ab_bernal_stacking(repeat_xy: int):
-    """Bernal AB stacking: half of layer 1 sits atop layer 0 (0 Å), half at hollow (1.42 Å)."""
+def test_graphite_preset_uses_ab_bernal_stacking(layers: int, repeat_xy: int):
+    """Bernal AB... stacking: half of each layer sits atop (0 Å), half at hollow (1.42 Å)."""
     vacuum = 12.0
-    slab = build_graphite_slab(layers=3, vacuum=vacuum, repeat_xy=repeat_xy)
+    slab = build_graphite_slab(layers=layers, vacuum=vacuum, repeat_xy=repeat_xy)
     n_per_layer = 2 * repeat_xy * repeat_xy
-    assert len(slab) == 3 * n_per_layer
+    assert len(slab) == layers * n_per_layer
 
     pos = slab.get_positions()
-    layer0 = pos[:n_per_layer]
-    layer1 = pos[n_per_layer : 2 * n_per_layer]
-    layer2 = pos[2 * n_per_layer :]
-    cell = np.asarray(slab.get_cell(), dtype=float)
-    pbc_xy = [True, True, False]
+    layer_slices = [pos[k * n_per_layer : (k + 1) * n_per_layer] for k in range(layers)]
+    for k, layer_pos in enumerate(layer_slices):
+        assert np.allclose(
+            layer_pos[:, 2],
+            vacuum / 2.0 + k * GRAPHITE_INTERLAYER_DISTANCE,
+            atol=1e-9,
+        )
 
-    # Stack is centered along z with exact interlayer spacing.
-    assert np.allclose(layer0[:, 2], vacuum / 2.0, atol=1e-9)
-    assert np.allclose(
-        layer1[:, 2], vacuum / 2.0 + GRAPHITE_INTERLAYER_DISTANCE, atol=1e-9
-    )
-    assert np.allclose(
-        layer2[:, 2], vacuum / 2.0 + 2.0 * GRAPHITE_INTERLAYER_DISTANCE, atol=1e-9
-    )
-
-    # Layer 0 -> Layer 1: exact Bernal AB (half 0.0 Å atop, half 1.4203 Å C-C bond).
     c_c_bond = 2.46 / np.sqrt(3.0)
-    min_xy_01 = sorted(
-        min(
-            float(np.linalg.norm(find_mic(p1 - p0, cell, pbc=pbc_xy)[0][:2]))
-            for p1 in layer1
-        )
-        for p0 in layer0
-    )
     half = n_per_layer // 2
-    assert all(d < 1e-6 for d in min_xy_01[:half])
-    assert all(d == pytest.approx(c_c_bond, abs=1e-3) for d in min_xy_01[half:])
-
-    # Layer 2 (A) overlays Layer 0 (A).
-    for p0 in layer0:
-        min_d = min(
-            float(np.linalg.norm(find_mic(p2 - p0, cell, pbc=pbc_xy)[0][:2]))
-            for p2 in layer2
+    for k in range(layers - 1):
+        min_xy = np.sort(
+            _min_in_plane_mic_distances(layer_slices[k + 1], layer_slices[k], slab.cell)
         )
-        assert min_d < 1e-6
+        assert np.all(min_xy[:half] < 1e-6)
+        assert np.allclose(min_xy[half:], c_c_bond, atol=1e-4)
+
+    for k in range(layers - 2):
+        assert np.all(
+            _min_in_plane_mic_distances(layer_slices[k + 2], layer_slices[k], slab.cell)
+            < 1e-6
+        )
+
+    if layers == 4 and repeat_xy == 3:
+        from ase.lattice.hexagonal import Graphite
+
+        bulk = Graphite(
+            "C",
+            latticeconstant={"a": 2.46, "c": 2.0 * GRAPHITE_INTERLAYER_DISTANCE},
+            size=(3, 3, 2),
+        )
+        assert len(slab) == len(bulk) == 72
+        # Nearest-neighbor 3D bond + interlayer distances match bulk Bernal graphite.
+        slab_d = np.sort(slab.get_all_distances(mic=True), axis=1)[:, 1:5]
+        bulk_d = np.sort(bulk.get_all_distances(mic=True), axis=1)[:, 1:5]
+        np.testing.assert_allclose(slab_d[:, :3], bulk_d[:, :3], atol=1e-4)
+
+
+@pytest.mark.parametrize("layers", [2, 3, 4])
+@pytest.mark.parametrize("n_vacancies", [1, 3])
+def test_defected_graphite_preserves_interlayer_spacing_and_ab_registry(
+    layers: int, n_vacancies: int
+):
+    """Vacancy builder preserves exact 3.35 Å spacing, Bernal AB sites, and sublattice tags."""
+    vacuum = 16.0
+    repeat_xy = 5
+    n_per_layer = 2 * repeat_xy * repeat_xy
+    c_c_bond = 2.46 / np.sqrt(3.0)
+
+    defected = build_defected_graphite_slab(
+        layers=layers,
+        vacuum=vacuum,
+        repeat_xy=repeat_xy,
+        n_vacancies=n_vacancies,
+        seed=7,
+    )
+    assert len(defected) == layers * n_per_layer - n_vacancies
+    pos = defected.get_positions()
+    z_expected = [
+        vacuum / 2.0 + k * GRAPHITE_INTERLAYER_DISTANCE for k in range(layers)
+    ]
+    np.testing.assert_allclose(
+        sorted(np.unique(np.round(pos[:, 2], 6))), z_expected, atol=1e-9
+    )
+
+    lower = pos[np.isclose(pos[:, 2], z_expected[-2], atol=1e-4)]
+    top = pos[np.isclose(pos[:, 2], z_expected[-1], atol=1e-4)]
+    assert len(lower) == n_per_layer
+    assert len(top) == n_per_layer - n_vacancies
+
+    dxy_top = _min_in_plane_mic_distances(top, lower, defected.cell)
+    n_alpha = int(np.sum(dxy_top < 1e-6))
+    n_beta = int(np.sum(np.abs(dxy_top - c_c_bond) < 1e-4))
+    assert n_alpha + n_beta == len(top)
+
+    sublattices = defected.info["vacancies_sublattice"]
+    removed_indices = defected.info["vacancies_removed_original_indices_zero_based"]
+    assert len(sublattices) == len(removed_indices) == n_vacancies
+    assert n_alpha + sublattices.count("alpha") == n_per_layer // 2
+    assert n_beta + sublattices.count("beta") == n_per_layer // 2
+
+
+@pytest.mark.parametrize("layers", [2, 3, 4])
+def test_n_doped_graphite_preserves_interlayer_spacing_and_ab_registry(layers: int):
+    """N-doped builder keeps all atoms on exact 3.35 Å z-planes and Bernal AB sites."""
+    from scgo.surface.presets import build_n_doped_graphite_slab
+
+    vacuum = 16.0
+    repeat_xy = 5
+    n_per_layer = 2 * repeat_xy * repeat_xy
+    c_c_bond = 2.46 / np.sqrt(3.0)
+    z_expected = [
+        vacuum / 2.0 + k * GRAPHITE_INTERLAYER_DISTANCE for k in range(layers)
+    ]
+
+    doped = build_n_doped_graphite_slab(
+        layers=layers, vacuum=vacuum, repeat_xy=repeat_xy, n_dopants=2, seed=7
+    )
+    assert len(doped) == layers * n_per_layer
+    pos = doped.get_positions()
+    np.testing.assert_allclose(
+        sorted(np.unique(np.round(pos[:, 2], 6))), z_expected, atol=1e-9
+    )
+    lower = pos[np.isclose(pos[:, 2], z_expected[-2], atol=1e-4)]
+    top = pos[np.isclose(pos[:, 2], z_expected[-1], atol=1e-4)]
+    dxy = _min_in_plane_mic_distances(top, lower, doped.cell)
+    assert int(np.sum(dxy < 1e-6)) == n_per_layer // 2
+    assert int(np.sum(np.abs(dxy - c_c_bond) < 1e-4)) == n_per_layer // 2
+
+
+def test_defected_graphite_allows_adjacent_multivacancies():
+    """Multi-vacancy sampling allows nearest-neighbor C-C divacancies."""
+    c_c_bond = 2.46 / np.sqrt(3.0)
+    assert any(
+        abs(
+            float(
+                find_mic(
+                    np.diff(
+                        np.asarray(
+                            slab.info["vacancies_cartesian_angstrom"], dtype=float
+                        ),
+                        axis=0,
+                    )[0],
+                    slab.cell,
+                    slab.pbc,
+                )[1]
+            )
+            - c_c_bond
+        )
+        < 1e-3
+        for slab in (
+            build_defected_graphite_slab(
+                layers=2, vacuum=12.0, repeat_xy=5, n_vacancies=2, seed=seed
+            )
+            for seed in range(50)
+        )
+    )
 
 
 def test_graphite_builder_validates_arguments():

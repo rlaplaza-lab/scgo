@@ -203,3 +203,31 @@ def test_uma_run_go_gpu_smoke(tmp_path: Path) -> None:
         model_kind="fairchem",
         require_autobatcher=True,
     )
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_uma
+def test_uma_graphite_stacking_and_defected_relaxation_gpu() -> None:
+    """Bernal AB HOPG energetics and defected-graphite top-layer relaxation under UMA."""
+    from scgo.calculators.uma_helpers import UMA
+    from tests.integration.gpu_smoke_common import (
+        assert_graphite_stacking_and_defected_relaxation_gpu,
+    )
+
+    calc = UMA(
+        model_name=DEFAULT_UMA_MODEL,
+        task_name=DEFAULT_UMA_TASK,
+        device="cuda",
+        inference_settings="batch",
+    )
+    relaxer = build_cuda_relaxer(
+        **_UMA_RELAXER,
+        force_tol=0.05,
+        max_steps=120,
+        expected_max_atoms=160,
+        max_atoms_to_try=160,
+    )
+    assert_graphite_stacking_and_defected_relaxation_gpu(
+        calc, relaxer, backend_label="UMA"
+    )

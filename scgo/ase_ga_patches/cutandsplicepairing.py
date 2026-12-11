@@ -793,22 +793,29 @@ class CutAndSplicePairing(OffspringCreator):
                     if not uses_surface(self.system_type):
                         a_copy.center()
 
+            preserve_periodic_sheet = (
+                periodic_sheet_tag_to_skip(self.system_type) is not None
+            )
             if self.number_of_variable_cell_vectors == 0:
-                # Positions are reset above, so passes 1 and 2 align again.
-                # Pass 2 jitters the pass-1 cuts. Later passes turn once.
+                # Positions are reset above, so passes 1 and 2 align again unless
+                # the mobile slice carries a periodic 2D sheet that must stay
+                # aligned with the fixed cell.
                 if counter == 1:
-                    self._align_moving_to_reference(a1_copy, a2_copy)
+                    if not preserve_periodic_sheet:
+                        self._align_moving_to_reference(a1_copy, a2_copy)
                     cut_configurations = self._candidate_cut_configurations(
                         a1_copy, a2_copy, newcell
                     )
                     cached_cut_configs = cut_configurations
-                elif counter == 2 and cached_cut_configs:
-                    self._align_moving_to_reference(a1_copy, a2_copy)
+                elif (counter == 2 or preserve_periodic_sheet) and cached_cut_configs:
+                    if not preserve_periodic_sheet:
+                        self._align_moving_to_reference(a1_copy, a2_copy)
                     cut_configurations = self._jittered_cut_configurations(
                         cached_cut_configs, a1_copy, a2_copy, newcell
                     )
                 else:
-                    self._random_relative_rotation(a2_copy)
+                    if not preserve_periodic_sheet:
+                        self._random_relative_rotation(a2_copy)
                     cut_configurations = self._candidate_cut_configurations(
                         a1_copy, a2_copy, newcell
                     )

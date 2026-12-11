@@ -20,6 +20,10 @@ from ase_ga.startgenerator import StartGenerator
 from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
+from scgo.ase_ga_patches._slab_clash import (
+    SlabClashChecker,
+    mobile_too_close_no_copy,
+)
 from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
@@ -37,7 +41,11 @@ from scgo.ase_ga_patches.mutations import (
     RotationalMutation,
     ShellSwapMutation,
 )
-from scgo.ase_ga_patches.mutations._common import _IDENTITY_ATOL, _mobile_clashes
+from scgo.ase_ga_patches.mutations._common import (
+    _IDENTITY_ATOL,
+    _mobile_clashes,
+    _mobile_is_connected,
+)
 from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.detach import FragmentDetachMutation
@@ -906,6 +914,31 @@ class SurfaceSlabStartGenerator(StartGenerator):
                 f"SurfaceSlabStartGenerator: n_fixed={self.n_fixed} invalid for "
                 f"len(slab)={len(self.slab)}"
             )
+        self._blmin = build_blmin_from_zs(self.slab.numbers, ratio=BLMIN_RATIO_DEFAULT)
+        self._use_mic = bool(np.any(self.slab.pbc))
+        self._mobile_numbers = self.slab.numbers[self.n_fixed :]
+        mobile_template = self.slab[self.n_fixed :]
+        self._check_mobile_clashes = not self._mobile_self_clashes(
+            mobile_template.positions
+        )
+        self._check_mobile_connectivity = _mobile_is_connected(
+            mobile_template,
+            use_mic=self._use_mic,
+            connectivity_factor=CONNECTIVITY_FACTOR,
+        )
+        self._slab_clash_checker: SlabClashChecker | None = None
+        if self.n_fixed > 0:
+            checker = SlabClashChecker(
+                slab_numbers=self.slab.numbers[: self.n_fixed],
+                slab_positions=self.slab.positions[: self.n_fixed],
+                cell=self.slab.cell,
+                pbc=self.slab.pbc,
+                blmin=self._blmin,
+            )
+            if not checker.is_too_close(
+                self._mobile_numbers, mobile_template.positions
+            ):
+                self._slab_clash_checker = checker
         n_pop = int(population_size) if population_size is not None else 1
         log_phase_header(
             logger,
@@ -915,15 +948,42 @@ class SurfaceSlabStartGenerator(StartGenerator):
         for _ in range(max(n_pop, 1)):
             self._candidate_batch.append(self._make_candidate())
 
-    def _make_candidate(self) -> Atoms:
-        atoms = self.slab.copy()
-        pos = atoms.get_positions()
-        noise = self.rng.normal(
-            0.0, self.rattle_strength, size=pos[self.n_fixed :].shape
+    def _mobile_self_clashes(self, mobile_pos: np.ndarray) -> bool:
+        return mobile_too_close_no_copy(
+            self._mobile_numbers, mobile_pos, self.slab.pbc, self.slab.cell, self._blmin
         )
-        pos[self.n_fixed :] += noise
-        atoms.set_positions(pos)
-        return atoms
+
+    def _mobile_candidate_ok(self, atoms: Atoms, mobile_pos: np.ndarray) -> bool:
+        if self._check_mobile_clashes and self._mobile_self_clashes(mobile_pos):
+            return False
+        if (
+            self._slab_clash_checker is not None
+            and self._slab_clash_checker.is_too_close(self._mobile_numbers, mobile_pos)
+        ):
+            return False
+        return not self._check_mobile_connectivity or _mobile_is_connected(
+            atoms[self.n_fixed :],
+            use_mic=self._use_mic,
+            connectivity_factor=CONNECTIVITY_FACTOR,
+        )
+
+    def _make_candidate(self) -> Atoms:
+        base_pos = self.slab.get_positions()
+        mobile_shape = base_pos[self.n_fixed :].shape
+        scales = [self.rattle_strength * (0.72**k) for k in range(12)]
+        if self.rattle_strength > 0.0:
+            scales.append(min(5e-3, self.rattle_strength))
+        last_atoms: Atoms | None = None
+        for scale in scales:
+            atoms = self.slab.copy()
+            pos = base_pos.copy()
+            pos[self.n_fixed :] += self.rng.normal(0.0, scale, size=mobile_shape)
+            atoms.set_positions(pos)
+            last_atoms = atoms
+            if self._mobile_candidate_ok(atoms, pos[self.n_fixed :]):
+                return atoms
+        assert last_atoms is not None
+        return last_atoms
 
     def get_new_candidate(self) -> Atoms:
         if self._candidate_count < len(self._candidate_batch):
@@ -1608,9 +1668,14 @@ def create_mutation_operators(
             )
             return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
 
-        operators.append(InPlaneSlideMutation(**_slide_kwargs("plain")))
+        slab_target_ads = bool(
+            policy.slab_is_search_target and use_partition_tags and ads_tags
+        )
+        operators.append(
+            InPlaneSlideMutation(**_slide_kwargs("ads" if slab_target_ads else "plain"))
+        )
         name_map["in_plane_slide"] = len(operators) - 1
-        if use_partition_tags:
+        if use_partition_tags and not slab_target_ads:
             operators.append(InPlaneSlideMutation(**_slide_kwargs("core")))
             name_map["in_plane_slide_core"] = len(operators) - 1
             if ads_tags:
@@ -1618,13 +1683,14 @@ def create_mutation_operators(
                 name_map["in_plane_slide_ads"] = len(operators) - 1
 
         # Bare slab-target searches keep in-plane rotation registered with
-        # zero table weight (pinned by tests): unavailable moves stay
-        # reachable to future weight schedules without recreating operators.
+        # zero table weight (pinned by tests); surface_adsorbate scopes it to
+        # the adsorbate tags so the periodic slab sheet is never rotated.
         in_plane_rotate = InPlaneRotateMutation(
             blmin,
             n_to_optimize,
             system_type=system_type,
             surface_normal_axis=surface_normal_axis,
+            target_tags=ads_tags if slab_target_ads else None,
             rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
         )
         operators.append(in_plane_rotate)

@@ -159,3 +159,27 @@ def test_mace_latest_foundation_models_and_torchsim_parity_gpu() -> None:
     assert e_matpes_d3 is not None and e_matpes_raw is not None
     # Attractive r2SCAN DFT-D3(BJ) contribution lowers total energy on Pt4.
     assert e_matpes_d3 < e_matpes_raw - 1e-3
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_mace
+def test_mace_graphite_stacking_and_defected_relaxation_gpu() -> None:
+    """Bernal AB HOPG energetics and defected-graphite top-layer relaxation under MACE+D3."""
+    from scgo.calculators.mace_helpers import MACE
+    from tests.integration.gpu_smoke_common import (
+        assert_graphite_stacking_and_defected_relaxation_gpu,
+    )
+
+    calc = MACE(model_name="mace_matpes_0", device="cuda", default_dtype="float64")
+    relaxer = build_cuda_relaxer(
+        model_kind="mace",
+        mace_model_name="mace_matpes_0",
+        force_tol=0.05,
+        max_steps=120,
+        expected_max_atoms=160,
+        max_atoms_to_try=160,
+    )
+    assert_graphite_stacking_and_defected_relaxation_gpu(
+        calc, relaxer, backend_label="MACE"
+    )

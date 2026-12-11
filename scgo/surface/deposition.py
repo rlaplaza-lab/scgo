@@ -441,12 +441,26 @@ def _place_cluster_above_slab(
             "Cannot estimate deposition height: slab has no atoms"
         )
 
-    defect_pos = slab.info.get("vacancy_cartesian_angstrom")
+    raw_vacancies = slab.info.get("vacancies_cartesian_angstrom")
+    vacancy_pool = (
+        list(raw_vacancies)
+        if isinstance(raw_vacancies, Sequence)
+        and not isinstance(raw_vacancies, (str, bytes))
+        and len(raw_vacancies) > 0
+        else None
+    )
+    defect_pos = (
+        vacancy_pool[0]
+        if vacancy_pool is not None
+        else slab.info.get("vacancy_cartesian_angstrom")
+    )
     if (
         config.defect_bias_probability > 0.0
         and defect_pos is not None
         and rng.random() < config.defect_bias_probability
     ):
+        if vacancy_pool is not None and len(vacancy_pool) > 1:
+            defect_pos = vacancy_pool[int(rng.integers(0, len(vacancy_pool)))]
         # Bias the in-plane center onto the vacancy; the z height is still set
         # below by the shared slab_top + effective_height logic.
         in_plane = [i for i in range(3) if i != axis]

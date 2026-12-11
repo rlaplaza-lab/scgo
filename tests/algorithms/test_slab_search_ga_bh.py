@@ -280,3 +280,160 @@ def test_prefilter_frozen_prefix_enables_bare_surface_clash() -> None:
     assert len(prefilter_mod._BLMIN_THRESH_CACHE) == 1
     prefilter_mod.clear_blmin_threshold_cache()
     assert len(prefilter_mod._BLMIN_THRESH_CACHE) == 0
+
+
+def test_surface_adsorbate_slide_and_rotate_preserve_graphite_ab_sheet() -> None:
+    """On surface_adsorbate, slide and rotate move only the adsorbate, not the periodic sheet."""
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.surface.presets import make_n_doped_graphite_surface_config
+
+    cfg, part = prepare_slab_search_surface_config(
+        make_n_doped_graphite_surface_config(n_dopants=2, seed=42)
+    )
+    n_full = len(cfg.slab)
+    z_top = float(np.max(cfg.slab.positions[:, 2]))
+    top_atom_xy = cfg.slab.positions[part.n_fixed, :2]
+    oh = Atoms(
+        "OH",
+        positions=[
+            [top_atom_xy[0], top_atom_xy[1], z_top + 1.45],
+            [top_atom_xy[0] + 0.65, top_atom_xy[1] + 0.25, z_top + 2.15],
+        ],
+        cell=cfg.slab.cell,
+        pbc=cfg.slab.pbc,
+    )
+    combined = cfg.slab.copy() + oh
+    tags = np.zeros(len(combined), dtype=int)
+    tags[n_full:] = 1
+    combined.set_tags(tags)
+
+    ads = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    blmin = build_blmin_from_zs([1, 6, 7, 8], ratio=0.7)
+    ops, names = create_mutation_operators(
+        composition=list(part.mobile_slab_symbols) + ["O", "H"],
+        n_to_optimize=part.n_mobile_slab + 2,
+        blmin=blmin,
+        rng=np.random.default_rng(7),
+        use_adaptive=True,
+        system_type="surface_adsorbate",
+        n_slab=part.n_fixed,
+        adsorbate_definition=ads,
+        connectivity_factor=1.8,
+    )
+    assert "in_plane_slide_core" not in names
+    assert "in_plane_slide_ads" not in names
+
+    for op_name in ("in_plane_slide", "in_plane_rotate"):
+        mutant = ops[names[op_name]].mutate(combined.copy())
+        assert mutant is not None, f"{op_name} failed to produce an adsorbate move"
+        # Periodic top graphite layer (part.n_fixed : n_full) must stay untouched.
+        np.testing.assert_allclose(
+            mutant.get_positions()[:n_full],
+            combined.get_positions()[:n_full],
+            atol=1e-12,
+        )
+        assert not np.allclose(
+            mutant.get_positions()[n_full:],
+            combined.get_positions()[n_full:],
+            atol=1e-6,
+        )
+
+
+def test_defected_graphite_start_generator_pairing_and_storage_validation() -> None:
+    """Defected-graphite slab search keeps clash-free seeds, unrotated pairing, and delamination gates."""
+    from ase.geometry import find_mic
+
+    from scgo.algorithms.ga_common import validate_structure_for_ga_storage
+    from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.surface.presets import make_defected_graphite_surface_config
+    from scgo.system_types import StructureValidationPolicy
+
+    cfg, part = prepare_slab_search_surface_config(
+        make_defected_graphite_surface_config(n_vacancies=1, seed=42)
+    )
+    n_fixed = int(part.n_fixed)
+    n_full = len(cfg.slab)
+    validation = StructureValidationPolicy(n_slab_deposit=n_fixed)
+
+    gen = SurfaceSlabStartGenerator(
+        cfg.slab,
+        n_fixed=n_fixed,
+        population_size=6,
+        rng=np.random.default_rng(11),
+        verbosity=0,
+    )
+    candidates = [gen.get_new_candidate() for _ in range(6)]
+    for idx, cand in enumerate(candidates):
+        cand.info["confid"] = idx + 1
+        cand.info["data"] = {}
+        err = validate_structure_for_ga_storage(
+            cand.copy(),
+            surface_mode=True,
+            n_slab=n_full,
+            system_type="surface",
+            surface_config=cfg,
+            validation=validation,
+        )
+        assert err is None, f"Seed {idx} failed bare-surface storage validation: {err}"
+
+    # CutAndSplicePairing must preserve Bernal AB periodic-sheet orientation across passes.
+    blmin = build_blmin_from_zs([6], ratio=0.7)
+    pairing = CutAndSplicePairing(
+        cfg.slab[:n_fixed],
+        part.n_mobile_slab,
+        blmin,
+        minfrac=0.3,
+        rng=np.random.default_rng(5),
+        system_type="surface",
+        fixed_cell_max_passes=3,
+    )
+    child, _ = pairing.get_new_individual([candidates[0], candidates[1]])
+    assert child is not None
+    c_c_bond = 2.46 / np.sqrt(3.0)
+    l1 = child.get_positions()[50:100]
+    l2 = child.get_positions()[100:n_full]
+    deltas, _ = find_mic(
+        (l2[:, None, :] - l1[None, :, :]).reshape(-1, 3),
+        child.cell,
+        pbc=[True, True, False],
+    )
+    dxy = np.min(
+        np.linalg.norm(deltas[:, :2], axis=1).reshape(len(l2), len(l1)), axis=1
+    )
+    assert int(np.sum((dxy < 0.35) | (np.abs(dxy - c_c_bond) < 0.35))) >= 45
+
+    # Bare-surface storage validation rejects delaminated (+10 Å) and clashing (0.2 Å) top sheets.
+    desorbed = cfg.slab.copy()
+    desorbed.positions[n_fixed:] += np.array([0.0, 0.0, 10.0])
+    assert (
+        validate_structure_for_ga_storage(
+            desorbed,
+            surface_mode=True,
+            n_slab=n_full,
+            system_type="surface",
+            surface_config=cfg,
+            validation=validation,
+        )
+        is not None
+    )
+
+    clashing = cfg.slab.copy()
+    clashing.positions[n_fixed + 1] = clashing.positions[n_fixed] + np.array(
+        [0.2, 0.0, 0.0]
+    )
+    assert (
+        validate_structure_for_ga_storage(
+            clashing,
+            surface_mode=True,
+            n_slab=n_full,
+            system_type="surface",
+            surface_config=cfg,
+            validation=validation,
+        )
+        is not None
+    )

@@ -330,7 +330,9 @@ def validate_structure_for_system_type(
             )
         if policy.requires_slab_prefix_validation:
             validate_surface_config_slab_prefix(atoms, surface_config)
-        if policy.needs_supported_deposit_validation:
+        if policy.needs_supported_deposit_validation or (
+            policy.slab_is_search_target and n_slab_deposit is not None
+        ):
             # For slab-as-search-target the mobile search region is
             # [n_fixed : total] (mobile top layers + adsorbate), so the deposit
             # boundary must be the fixed prefix, NOT the total slab. The total

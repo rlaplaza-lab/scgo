@@ -14,6 +14,7 @@ from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _accept_connected_candidate,
     _accept_connected_kwargs,
+    _filter_unique_tags,
     _mutation_steric_score,
     split_slab_and_mobile,
 )
@@ -91,6 +92,7 @@ class InPlaneRotateMutation(MutationOperator):
         system_type: SystemType,
         surface_normal_axis: int = 2,
         min_angle: float = 0.25,
+        target_tags=None,
         rng=None,
         verbose: bool = False,
         max_inner_attempts: int = 24,
@@ -101,6 +103,7 @@ class InPlaneRotateMutation(MutationOperator):
             system_type,
             n_top=n_top,
             blmin=blmin,
+            target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
         self.min_angle = min_angle
@@ -135,7 +138,14 @@ class InPlaneRotateMutation(MutationOperator):
                 _unwrap_mobile_cluster_pbc(mutant)
         pos = mutant.get_positions()
         numbers = mutant.get_atomic_numbers()
-        center = np.mean(pos, axis=0)
+        tags = mutant.get_tags()
+        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
+        if unique_tags is None:
+            return None
+        mask = np.isin(tags, unique_tags)
+        if int(np.sum(mask)) <= 1:
+            return None
+        center = np.mean(pos[mask], axis=0)
 
         axis = np.zeros(3, dtype=float)
         axis[self.surface_normal_axis] = 1.0
@@ -146,7 +156,8 @@ class InPlaneRotateMutation(MutationOperator):
         ranked: list[tuple[float, np.ndarray]] = []
         for angle in self._candidate_angles():
             rotation = rotation_matrix_axis_angle(axis, angle)
-            newpos = (pos - center) @ rotation.T + center
+            newpos = pos.copy()
+            newpos[mask] = (pos[mask] - center) @ rotation.T + center
             score = _mutation_steric_score(newpos, numbers, slab, self.blmin)
             ranked.append((score, newpos))
         ranked.sort(key=lambda item: item[0])
@@ -166,8 +177,8 @@ class InPlaneRotateMutation(MutationOperator):
                         if dx == 0.0 and dy == 0.0:
                             continue
                         rescue = newpos.copy()
-                        rescue[:, in_plane[0]] += dx
-                        rescue[:, in_plane[1]] += dy
+                        rescue[mask, in_plane[0]] += dx
+                        rescue[mask, in_plane[1]] += dy
                         mutant.set_positions(rescue, apply_constraint=False)
                         accepted = _accept_connected_candidate(
                             top, mutant, **accept_kwargs

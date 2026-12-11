@@ -274,3 +274,88 @@ def assert_gpu_run_go(
         expected_n_atoms=4,
         output_dir=output_dir,
     )
+
+
+def assert_graphite_stacking_and_defected_relaxation_gpu(
+    calc: Calculator,
+    relaxer: TorchSimBatchRelaxer,
+    *,
+    backend_label: str,
+) -> None:
+    """Assert Bernal AB < AA energy on HOPG 5x5x3 and intact AB registry after defected top-layer relaxation."""
+    from ase.geometry import find_mic
+
+    from scgo.surface.constraints import attach_slab_constraints_from_surface_config
+    from scgo.surface.presets import (
+        GRAPHITE_INTERLAYER_DISTANCE,
+        build_hopg_5x5_graphite_slab,
+        make_hopg_5x5_defected_graphite_surface_config,
+    )
+
+    ab_slab = build_hopg_5x5_graphite_slab()
+    aa_slab = ab_slab.copy()
+    aa_pos = aa_slab.get_positions()
+    aa_pos[50:100, :2] = aa_pos[:50, :2]
+    aa_pos[100:150, :2] = aa_pos[:50, :2]
+    aa_slab.set_positions(aa_pos)
+
+    ab_eval = ab_slab.copy()
+    ab_eval.calc = calc
+    e_ab = float(ab_eval.get_potential_energy())
+    f_ab = np.asarray(ab_eval.get_forces(), dtype=np.float64)
+
+    aa_eval = aa_slab.copy()
+    aa_eval.calc = calc
+    e_aa = float(aa_eval.get_potential_energy())
+
+    assert e_ab < e_aa - 0.25, (
+        f"{backend_label}: Bernal AB ({e_ab:.4f} eV) not >=0.25 eV below AA ({e_aa:.4f} eV)"
+    )
+    max_fxy_ab = float(np.max(np.linalg.norm(f_ab[:, :2], axis=1)))
+    assert max_fxy_ab < 0.02, (
+        f"{backend_label}: unexpected lateral force on Bernal AB HOPG ({max_fxy_ab:.4f} eV/A)"
+    )
+
+    cfg = make_hopg_5x5_defected_graphite_surface_config(n_vacancies=1, seed=42)
+    defected = cfg.slab.copy()
+    attach_slab_constraints_from_surface_config(defected, cfg)
+    [(e_rel, relaxed)] = relaxer.relax_batch([defected], steps=120)
+
+    assert np.isfinite(e_rel)
+    assert float(relaxed.cell[2, 2]) == pytest.approx(
+        float(cfg.slab.cell[2, 2]), abs=1e-6
+    )
+    pos = relaxed.get_positions()
+    np.testing.assert_allclose(pos[:100], cfg.slab.get_positions()[:100], atol=1e-6)
+
+    dz_01 = float(np.mean(pos[50:100, 2]) - np.mean(pos[:50, 2]))
+    assert dz_01 == pytest.approx(GRAPHITE_INTERLAYER_DISTANCE, abs=1e-6)
+
+    l1 = pos[50:100]
+    l2 = pos[100:]
+    dz_12 = float(np.mean(l2[:, 2]) - np.mean(l1[:, 2]))
+    assert 3.25 <= dz_12 <= 3.80, (
+        f"{backend_label}: unphysical relaxed top-layer spacing dz_12={dz_12:.3f} A"
+    )
+    assert float(np.max(l2[:, 2]) - np.min(l2[:, 2])) < 0.25
+
+    pbc_xy = [True, True, False]
+    raw = (l2[:, None, :] - l2[None, :, :]).reshape(-1, 3)
+    _, d_flat = find_mic(raw, relaxed.cell, pbc=pbc_xy)
+    d22 = np.asarray(d_flat, dtype=float).reshape(len(l2), len(l2))
+    np.fill_diagonal(d22, 99.0)
+    coord = np.sum(d22 < 1.75, axis=1)
+    assert bool(np.all((coord == 2) | (coord == 3)))
+    assert int(np.sum(coord == 3)) >= 46
+
+    c_c_bond = 2.46 / np.sqrt(3.0)
+    deltas_12, _ = find_mic(
+        (l2[:, None, :] - l1[None, :, :]).reshape(-1, 3), relaxed.cell, pbc=pbc_xy
+    )
+    dxy = np.min(
+        np.linalg.norm(deltas_12[:, :2], axis=1).reshape(len(l2), len(l1)), axis=1
+    )
+    n_ab = int(np.sum((dxy < 0.20) | (np.abs(dxy - c_c_bond) < 0.20)))
+    assert n_ab >= 46, (
+        f"{backend_label}: relaxed defected top layer lost Bernal AB registry ({n_ab}/49)"
+    )

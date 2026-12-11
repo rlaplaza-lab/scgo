@@ -252,3 +252,30 @@ def test_upet_run_go_gpu_smoke(tmp_path: Path) -> None:
         model_kind="upet",
         require_autobatcher=True,
     )
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_upet
+def test_upet_graphite_stacking_and_defected_relaxation_gpu() -> None:
+    """Bernal AB HOPG energetics (including ASE UPET on CUDA) and defected relaxation."""
+    from scgo.calculators.upet_helpers import UPET
+    from tests.integration.gpu_smoke_common import (
+        assert_graphite_stacking_and_defected_relaxation_gpu,
+    )
+
+    calc = UPET(
+        model_name=DEFAULT_UPET_MODEL,
+        version=DEFAULT_UPET_VERSION,
+        device="cuda",
+    )
+    relaxer = build_cuda_relaxer(
+        **_UPET_RELAXER,
+        force_tol=0.05,
+        max_steps=120,
+        expected_max_atoms=160,
+        max_atoms_to_try=160,
+    )
+    assert_graphite_stacking_and_defected_relaxation_gpu(
+        calc, relaxer, backend_label="UPET"
+    )
