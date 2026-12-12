@@ -126,8 +126,8 @@ def test_pt4_isomerization_barrier_emt(pt4_tetrahedron, tmp_path) -> None:
         output_dir=str(output_dir),
         pair_id="pt4_tet_planar",
         n_images=9,
-        fmax=0.15,
-        neb_steps=250,
+        fmax=0.05,
+        neb_steps=400,
         climb=True,
         verbosity=0,
     )

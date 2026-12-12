@@ -631,18 +631,19 @@ when a finite cap truncates the list.
 
 ``max_pairs`` is the number of NEBs you pay for.
 
-- **Bare** systems use ``max_pairs`` as the select cap. Soft scores pick the
-  top N. Those N bands run NEB. Setting ``max_endpoint_mismatch`` on bare
-  surface presets (3.0 Å) enables pre-NEB path gates only. It does not turn on
-  oversampling.
-- **Adsorbate** systems with ``max_endpoint_mismatch`` set oversample. The
+- **Bare ``gas_cluster``** leaves ``max_endpoint_mismatch=None`` by default and
+  uses ``max_pairs`` directly as the select cap (setting
+  ``max_endpoint_mismatch`` explicitly turns oversampling on there too).
+- **All presets with ``max_endpoint_mismatch`` set** (all five surface and
+  adsorbate system types) oversample when ``max_pairs=N`` is positive. The
   select pool grows to ``min(max_pairs * 10, max(max_pairs, 50))``
-  (:func:`~scgo.ts_search.transition_state_io.adsorbate_pair_select_cap`).
-  Then it is re-ranked by IDPP profile (simplest robust-interior barrier first)
-  and kept to ``max_pairs`` for NEB.
-  Example: ``max_pairs=6`` selects up to 50 ranked pairs, then runs at most
-  6 NEBs. If TorchSim or IDPP screening is not available, the runner still
-  truncates the oversampled list to ``max_pairs`` before NEB.
+  (:func:`~scgo.ts_search.transition_state_io.ts_pair_select_cap`, aliased as
+  :func:`~scgo.ts_search.transition_state_io.adsorbate_pair_select_cap`).
+  With TorchSim enabled, candidates are re-ranked by two-tier interior IDPP
+  profile (clear barriers ``>= 0.35`` eV ordered by ascending prominence first,
+  then shallow barriers ``0.05..0.35`` eV ordered by descending prominence)
+  and truncated to ``max_pairs`` for NEB; without TorchSim, CPU geometry
+  validation backfills up to ``max_pairs`` valid IDPP bands.
 
 Per-system-type defaults (with a caller-set ``max_pairs=N``):
 
@@ -656,28 +657,28 @@ Per-system-type defaults (with a caller-set ``max_pairs=N``):
      - Select cap → NEB count
    * - ``gas_cluster``
      - ``None``
-     - No
+     - No (unless set)
      - ``N`` → ``N``
    * - ``surface_cluster``
      - ``2.5``
-     - No
-     - ``N`` → ``N``
+     - Yes
+     - up to ``ts_pair_select_cap(N)`` → ``N``
    * - ``surface``
      - ``3.0``
-     - No
-     - ``N`` → ``N``
+     - Yes
+     - up to ``ts_pair_select_cap(N)`` → ``N``
    * - ``gas_cluster_adsorbate``
      - ``1.25``
      - Yes
-     - up to ``adsorbate_pair_select_cap(N)`` → ``N``
+     - up to ``ts_pair_select_cap(N)`` → ``N``
    * - ``surface_cluster_adsorbate``
-     - ``1.5``
+     - ``2.2``
      - Yes
-     - up to ``adsorbate_pair_select_cap(N)`` → ``N``
+     - up to ``ts_pair_select_cap(N)`` → ``N``
    * - ``surface_adsorbate``
      - ``3.0``
      - Yes
-     - up to ``adsorbate_pair_select_cap(N)`` → ``N``
+     - up to ``ts_pair_select_cap(N)`` → ``N``
 
 Per-system-type values for these knobs are returned by
 :func:`~scgo.pair_selection_defaults.pair_selection_param_defaults`
@@ -711,53 +712,51 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - ``"auto"`` / ``2000`` (bare surface) / ``4000`` (adsorbate)
      - Maximum optimization steps
    * - ``neb_fmax``
-     - ``0.20``
+     - ``0.05``
      - Force convergence (eV/\ :math:`\AA`); shared across all system types
    * - ``neb_spring_constant``
      - ``0.1`` / ``0.5`` (adsorbate)
      - Spring constant (eV/\ :math:`\AA`\ :sup:`2`)
    * - ``neb_climb``
-     - ``False`` / ``True`` (adsorbate)
-     - Use climbing image
+     - ``True``
+     - Use climbing image (coarse Stage-1 valley pre-relax before climb when appropriate)
    * - ``use_parallel_neb``
      - ``True``
-     - Batch multiple NEB bands in one TorchSim force eval (all system types)
+     - Optimize multiple NEB bands concurrently via TorchSim optimizer groups (``group_idx``) and ``InFlightAutoBatcher`` (all system types)
    * - ``parallel_neb_max_bands``
      - ``None`` / ``4`` (surface)
-     - Cap on concurrent bands per fused parallel NEB force batch. Surface
-       defaults to ``4`` bands per batch for OOM safety on large slab cells.
-       Applies **simultaneously** with ``parallel_neb_max_batch_atoms`` (both
-       bounds hold); setting ``parallel_neb_max_bands=None`` disables only the
-       band-count cap.
+     - Cap on concurrent in-flight bands in a TorchSim NEB batch. Surface
+       defaults to ``4`` bands for OOM safety on large slab cells. Applies
+       **simultaneously** with ``parallel_neb_max_batch_atoms`` (both bounds
+       hold via the native autobatcher probe cap); setting
+       ``parallel_neb_max_bands=None`` disables only the band-count cap.
    * - ``parallel_neb_max_batch_atoms``
      - ``6000`` / ``4000`` (surface)
-     - Atom budget (sum of ``n_images * n_atoms``) per fused parallel NEB force
-       batch. Applies **simultaneously** with ``parallel_neb_max_bands``
-       (setting ``parallel_neb_max_batch_atoms=None`` disables only the atom
-       cap). Also sizes the TorchSim relaxer's ``expected_max_atoms`` /
-       ``max_atoms_to_try``. A chunk that hits CUDA OOM is retried once at half
-       the budget.
+     - Atom budget (sum of ``n_images * n_atoms``) capping TorchSim's native
+       autobatcher memory probe (``expected_max_atoms`` / ``max_atoms_to_try``)
+       for batched NEB optimization and single-point screens. Applies
+       **simultaneously** with ``parallel_neb_max_bands`` (setting
+       ``parallel_neb_max_batch_atoms=None`` disables only the atom cap).
    * - ``max_endpoint_mismatch``
-     - ``None`` (bare gas) / ``1.25`` (gas adsorbate) / ``2.5`` (surface cluster) / ``1.5`` (surface cluster adsorbate) / ``3.0`` (bare surface and surface adsorbate)
+     - ``None`` (bare gas) / ``1.25`` (gas adsorbate) / ``2.5`` (surface cluster) / ``2.2`` (surface cluster adsorbate) / ``3.0`` (bare surface and surface adsorbate)
      - Geometric gate (Å) on comparator difference. When set, it also enables
        the pre-NEB endpoint-displacement check. For adsorbate plus metal core,
        it gates core difference. Identical-core site hops are kept. For
        adsorbate-only slabs, it gates adsorbate travel. The wider 3.0 Å
-       default keeps graphite hollow/bridge hops. On adsorbate types it also
-       enables select oversampling (see **Budget and oversampling**). On bare
-       surface it does not.
+       default keeps graphite hollow/bridge hops.
    * - ``neb_prescreen_clash_distance``
      - ``0.4``
      - Covalent clash scale for interior images, the same for every system type.
        A mobile pair closer than this times the covalent sum is rejected.
    * - ``min_saddle_prominence``
-     - ``0.10`` (bare gas) / ``0.40`` (surface + adsorbate)
+     - ``0.05``
      - Minimum interior-max prominence (eV) above both endpoints for a band to pass the pre-NEB energy profile gate.
    * - ``neb_max_spurious_barrier``
-     - ``8.0`` / ``12.0`` (``surface_cluster``)
+     - ``8.0`` / ``12.0`` (``surface_cluster`` and ``surface``)
      - Maximum allowed IDPP / final barrier (eV) before a band is rejected as
-       discontinuous. ``surface_cluster`` uses ``12.0`` so metal-deposit IDPP
-       false positives (~11 eV) can still reach a converged CI-NEB band.
+       discontinuous. ``surface_cluster`` and ``surface`` use ``12.0`` so
+       metal-deposit and covalent vacancy-hop IDPP barriers can still reach a
+       converged CI-NEB band.
    * - ``neb_align_endpoints``
      - ``True``
      - Align endpoints before interpolation
@@ -769,10 +768,10 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - Remap product mobile fragments across in-plane periodic lattice images
        before NEB interpolation
    * - ``neb_surface_lattice_rotation``
-     - ``False`` / ``True`` (bare ``surface`` only)
-     - Allow in-plane lattice/Kabsch rotation during surface endpoint alignment;
-       ``False`` (and policy AND-gated off) for ``surface_cluster``,
-       ``surface_cluster_adsorbate``, and ``surface_adsorbate``
+     - ``False``
+     - Continuous in-plane Kabsch rotation during surface endpoint alignment
+       (policy AND-gated off across all system types; discrete lattice
+       symmetries remain active)
    * - ``neb_surface_max_lattice_shift``
      - ``1``
      - Maximum integer in-plane lattice shift searched per periodic axis during
@@ -785,7 +784,7 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - Interpolation method
    * - ``neb_tangent_method``
      - ``"improvedtangent"``
-     - ASE NEB tangent method (``improvedtangent`` preferred over ``aseneb``)
+     - NEB tangent method (``improvedtangent`` used natively by TorchSim NEB and preferred on ASE over ``aseneb``)
    * - ``neb_interpolation_bond_tolerance_a``
      - ``0.5``
      - Post-interpolation FixBondLengths stretch diagnostic (Å); warns, never
@@ -802,7 +801,7 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - Mobile-atoms-below-slab-top tolerance (Å) for the post-NEB surface
        geometry gate.
    * - ``torchsim_fmax``
-     - ``0.20``
+     - ``0.05``
      - TorchSim force tolerance (mapped internally). Keep equal to ``neb_fmax`` unless you intentionally diverge them
    * - ``torchsim_max_steps``
      - ``"auto"`` / ``2000`` (bare surface) / ``4000`` (adsorbate)
@@ -816,10 +815,11 @@ leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
 
 - Fragment-wise adsorbate matching and core-anchored alignment
 - Pair selection / oversampling: see **Budget and oversampling** under
-  **Pair selection** above (adsorbate-only; bare surface
-  ``max_endpoint_mismatch`` does not oversample)
-- Climbing NEB: two-stage only when the IDPP path has a clear interior maximum
-  (barrier ``≥ 1.0`` eV); otherwise climb from step 0
+  **Pair selection** above (active whenever ``max_endpoint_mismatch`` and
+  ``max_pairs`` are set)
+- Climbing NEB: coarse Stage-1 valley pre-relax (``fmax=0.30``) runs before
+  climb on bare systems and on adsorbate paths with IDPP interior barrier
+  ``≥ 0.30`` eV; shallower adsorbate hops climb directly from step 0
 - Finalize also rejects barriers above ``neb_max_spurious_barrier``
   (adsorbate presets keep ``8.0`` eV)
 
@@ -827,10 +827,9 @@ leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
 
 - ``neb_interpolation_mic=True`` (forced)
 - ``neb_surface_cell_remap=True``
-- ``neb_surface_lattice_rotation=True`` for bare ``surface``;
-  ``False`` for ``surface_cluster`` (metal islands drift off registry under
-  free Kabsch) and for ``surface_cluster_adsorbate`` /
-  ``surface_adsorbate`` (keeps adsorbate-slab registry).
+- ``neb_surface_lattice_rotation=False`` across all surface system types
+  (continuous Kabsch shifts clusters/adsorbates off registry and tears boundary
+  bonds on periodic covalent slabs; discrete lattice symmetries remain active).
   :class:`~scgo.system_types.policy.SystemPolicy` AND-gates this flag: when
   the policy default is off, an explicit ``True`` override stays off (same
   gate applies to GO slab final-write alignment).
@@ -852,12 +851,13 @@ Surface path prep (always on for slab / 2D-PBC bands):
   ``neb_surface_lattice_rotation`` is on, with continuous Kabsch. A symmetry
   copy whose product single-point drifts more than ``0.1`` eV from the stored
   minimum is skipped.
-- Variable springs: every 40 FIRE steps, surface bands set ``neb.k`` from
-  image energies (``neb_spring_constant`` up to ``4.0`` eV/Å² near the peak).
-  Gas bands keep a scalar spring.
-- Finalize writes diagnostic fidelity fields
+- Finalize writes diagnostic fidelity and vibrational characterization fields
   (``fidelity_single_step``, ``fidelity_energy_at_bond_change``, optional
-  ``n_imaginary_modes``); these do not change ``status``. See
+  ``n_imaginary_modes``, ``ts_imaginary_freq_cm``, and
+  ``ts_mode_tangent_overlap``, evaluated analytically via backpropagation
+  Hessians on MACE + r²SCAN-D3, UMA, and UPET, or unconstrained ``0.002`` Å
+  central finite differences on classical/custom potentials); these do not
+  change ``status``. See
   :doc:`/output_layout` and :mod:`scgo.ts_search.neb_surface`.
 
 Surface Config

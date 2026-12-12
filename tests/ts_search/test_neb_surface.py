@@ -1,4 +1,4 @@
-"""Surface-NEB helpers: moiety unwrap, symmetry copies, variable springs, fidelity."""
+"""Surface-NEB helpers: moiety unwrap, symmetry copies, fidelity."""
 
 from __future__ import annotations
 
@@ -26,13 +26,11 @@ from scgo.ts_search.neb_surface import (
     inplane_symmetry_matrices,
     symmetry_anchor_center,
     symmetry_product_rejected,
-    variable_spring_constants,
 )
-from scgo.ts_search.parallel_neb import ParallelNEBBatch
 from scgo.ts_search.transition_state import (
-    TorchSimNEB,
     _align_product_surface_pbc,
     _finalize_neb_result,
+    _forces_from_relaxer,
     find_transition_state,
     interpolate_path,
 )
@@ -525,187 +523,7 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
     assert "symmetry copy" in str(results[0].get("error", "")).lower()
 
 
-# --- Springs ------------------------------------------------------------------
-
-
-def test_variable_spring_constants_peak_and_flat():
-    k = variable_spring_constants(np.array([0.0, 0.1, 1.0, 0.1, 0.0]), 0.1)
-    assert k.shape == (4,)
-    assert k[1] == pytest.approx(4.0)
-    assert k[0] == pytest.approx(4.0 - 3.9 * 0.9)
-    flat = variable_spring_constants(np.array([1.0, 1.0, 1.0, 1.0]), 0.1)
-    np.testing.assert_allclose(flat, 0.1)
-
-
-def test_variable_spring_constants_clamp_when_k_min_above_k_max():
-    k = variable_spring_constants(np.array([0.0, 0.1, 1.0, 0.1, 0.0]), 5.0)
-    assert k.shape == (4,)
-    assert float(np.min(k)) >= 5.0 - 1e-12
-    assert float(np.max(k)) == pytest.approx(5.0)
-
-
-def test_neb_accepts_variable_spring_array():
-    a = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[10, 10, 10], pbc=False)
-    b = Atoms("Cu2", positions=[[0, 0, 0], [2.7, 0.2, 0]], cell=[10, 10, 10], pbc=False)
-    for atoms in (a, b):
-        atoms.calc = EMT()
-    images = [a.copy(), a.copy(), b.copy()]
-    for img in images:
-        img.calc = EMT()
-    k = variable_spring_constants(np.array([0.0, 1.0, 0.0]), 0.1)
-    neb = NEB(images, k=k.tolist(), method=DEFAULT_NEB_TANGENT_METHOD)
-    forces = neb.get_forces()
-    assert np.all(np.isfinite(forces))
-
-
-def test_parallel_neb_updates_k_on_surface(monkeypatch):
-    pytest.importorskip("torch")
-
-    a = Atoms(
-        "Cu3",
-        positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.1, 0]],
-        cell=[8, 8, 12],
-        pbc=[True, True, False],
-    )
-    b = a.copy()
-    b.positions[2, 0] += 0.3
-    for atoms in (a, b):
-        atoms.calc = EMT()
-
-    class _FakeRelaxer:
-        def relax_batch(self, images, steps=0):
-            out = []
-            for img in images:
-                img = img.copy()
-                img.calc = EMT()
-                e = float(img.get_potential_energy())
-                f = img.get_forces()
-                img.calc = SinglePointCalculator(img, energy=e, forces=f)
-                out.append((e, img))
-            return out
-
-    images1 = [a.copy(), a.copy(), b.copy()]
-    images2 = [a.copy(), a.copy(), b.copy()]
-    for imgs in (images1, images2):
-        for img in imgs:
-            img.calc = EMT()
-            e = img.get_potential_energy()
-            f = img.get_forces()
-            img.calc = SinglePointCalculator(img, energy=e, forces=f)
-
-    relaxer = _FakeRelaxer()
-    monkeypatch.setattr("scgo.ts_search.parallel_neb.K_UPDATE_EVERY", 1)
-    neb1 = TorchSimNEB(images1, relaxer, k=0.1, climb=False)
-    neb1._scgo_n_slab = 0
-    neb1._scgo_k_min = 0.1
-    neb2 = TorchSimNEB(images2, relaxer, k=0.1, climb=False)
-    neb2._scgo_n_slab = 0
-    neb2._scgo_k_min = 0.1
-    batch = ParallelNEBBatch([neb1, neb2], relaxer, max_total_steps=2)
-    batch.run_optimization(fmax=10.0, max_steps=2)
-    assert isinstance(neb1.k, (list, np.ndarray))
-    assert len(np.asarray(neb1.k)) == len(images1) - 1
-
-    monkeypatch.setattr(
-        "scgo.ts_search.parallel_neb.K_UPDATE_EVERY",
-        40,
-    )
-    # Interior clash so the peak sits above both endpoints and springs stiffen.
-    hot = a.copy()
-    hot.positions[1] = hot.positions[0] + [0.4, 0.0, 0.0]
-    band3 = [a.copy(), hot, b.copy()]
-    for img in band3:
-        img.calc = EMT()
-        e = img.get_potential_energy()
-        f = img.get_forces()
-        img.calc = SinglePointCalculator(img, energy=e, forces=f)
-    energies = np.array([float(img.get_potential_energy()) for img in band3])
-    expected_k = variable_spring_constants(energies, 0.1)
-    assert float(np.max(expected_k)) > 0.1
-    neb3 = TorchSimNEB(band3, relaxer, k=0.1, climb=False)
-    neb3._scgo_n_slab = 0
-    neb3._scgo_k_min = 0.1
-    batch2 = ParallelNEBBatch([neb3], relaxer, max_total_steps=1)
-    batch2.run_optimization(fmax=10.0, max_steps=1)
-    # Step 0 is on the update schedule (0 % 40 == 0), before the projection.
-    np.testing.assert_allclose(np.asarray(neb3.k, dtype=float), expected_k)
-
-    # Gas (no 2D PBC): k unchanged even with interval=1.
-    monkeypatch.setattr("scgo.ts_search.parallel_neb.K_UPDATE_EVERY", 1)
-    gas = Atoms(
-        "Cu3",
-        positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.1, 0]],
-        cell=[12, 12, 12],
-        pbc=False,
-    )
-    gas_b = gas.copy()
-    gas_b.positions[2, 0] += 0.2
-    imgs = [gas.copy(), gas.copy(), gas_b.copy()]
-    for img in imgs:
-        img.calc = EMT()
-        e = img.get_potential_energy()
-        f = img.get_forces()
-        img.calc = SinglePointCalculator(img, energy=e, forces=f)
-    neb_g = TorchSimNEB(imgs, relaxer, k=0.1, climb=False)
-    neb_g._scgo_n_slab = 0
-    neb_g._scgo_k_min = 0.1
-    batch_g = ParallelNEBBatch([neb_g], relaxer, max_total_steps=2)
-    batch_g.run_optimization(fmax=10.0, max_steps=2)
-    assert float(np.asarray(neb_g.k).ravel()[0]) == pytest.approx(0.1)
-
-
-def test_serial_neb_weights_springs_before_first_step(tmp_path):
-    """Energy-weighted springs are set before the first optimizer step."""
-    a = Atoms(
-        "Cu3",
-        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.1, 0.0]],
-        cell=[8.0, 8.0, 12.0],
-        pbc=[True, True, False],
-    )
-    b = a.copy()
-    b.positions[2, 0] += 0.6
-    hot = a.copy()
-    # Close, but above the NEB clash gate, so the interior is the energy peak.
-    hot.positions[1] = hot.positions[0] + [1.5, 0.0, 0.0]
-    for atoms in (a, b):
-        atoms.calc = EMT()
-    band = [a.copy(), hot, b.copy()]
-    seen: dict[str, np.ndarray] = {}
-
-    class _Opt:
-        def __init__(self, neb, trajectory=None, logfile=None):
-            self.neb = neb
-            self.nsteps = 0
-
-        def attach(self, fn, interval=1):
-            del fn, interval
-
-        def run(self, fmax=0.05, steps=1):
-            energies = np.array(
-                [float(img.get_potential_energy()) for img in self.neb.images]
-            )
-            seen["k"] = np.asarray(self.neb.k, dtype=float).copy()
-            seen["expected"] = variable_spring_constants(energies, 0.1)
-            self.nsteps = 0
-            return False
-
-    find_transition_state(
-        a,
-        b,
-        calculator=EMT(),
-        output_dir=str(tmp_path),
-        pair_id="spr",
-        n_images=1,
-        neb_steps=4,
-        fmax=1.0e9,
-        verbosity=0,
-        optimizer=_Opt,
-        align_endpoints=False,
-        spring_constant=0.1,
-        prebuilt_images=band,
-    )
-    assert float(np.max(seen["expected"])) > 0.1
-    np.testing.assert_allclose(seen["k"], seen["expected"])
+# --- Fidelity & Hessian -------------------------------------------------------
 
 
 # --- Fidelity -----------------------------------------------------------------
@@ -1008,14 +826,13 @@ def test_consistent_product_positions_pins_slab_when_no_intact_bonds():
     np.testing.assert_allclose(out[:n_slab], react.get_positions()[:n_slab], atol=1e-12)
 
 
-def test_forces_from_torchsim_batch_chunks_by_atom_budget():
-    """forces_from_torchsim_batch respects max_batch_atoms."""
-    from scgo.ts_search.force_batch import forces_from_torchsim_batch
-
+def test_forces_from_relaxer_evaluates_displaced_in_single_batch():
+    """_forces_from_relaxer delegates all displaced frames to relax_batch(..., steps=0)."""
     seen_batch_sizes: list[int] = []
 
-    class _ChunkSpyRelaxer:
+    class _SpyRelaxer:
         def relax_batch(self, batch, steps=0):
+            assert steps == 0
             seen_batch_sizes.append(len(batch))
             out = []
             for a in batch:
@@ -1025,12 +842,9 @@ def test_forces_from_torchsim_batch_chunks_by_atom_budget():
             return out
 
     displaced = [Atoms("Pt4", positions=np.eye(4, 3)) for _ in range(5)]
-    forces = forces_from_torchsim_batch(
-        _ChunkSpyRelaxer(), displaced, max_batch_atoms=8
-    )
+    forces = _forces_from_relaxer(_SpyRelaxer(), displaced)
     assert len(forces) == 5
-    # 4 atoms/structure, budget 8 -> chunks of [2, 2, 1] structures.
-    assert seen_batch_sizes == [2, 2, 1]
+    assert seen_batch_sizes == [5]
 
 
 def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():
@@ -1087,3 +901,99 @@ def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():
         )
         == 0
     )
+
+
+def test_finalize_neb_result_falls_back_to_fd_when_hessian_fn_raises() -> None:
+    """When ``hessian_fn`` raises, ``_finalize_neb_result`` falls back to unconstrained FD."""
+    from typing import Any
+
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.ts_search.neb_surface import FD_DELTA_A
+    from scgo.ts_search.transition_state import _finalize_neb_result
+
+    assert pytest.approx(0.002) == FD_DELTA_A
+
+    bands: list[Atoms] = []
+    for k, (x_val, e_val) in enumerate([(-0.5, 0.0), (0.0, 0.8), (0.5, 0.1)]):
+        img = Atoms("Pt", positions=[[x_val, 0.0, 0.0]])
+        img.calc = SinglePointCalculator(img, energy=e_val, forces=np.zeros((1, 3)))
+        bands.append(img)
+        _ = k
+
+    def _saddle_forces(imgs: list[Atoms]) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
+        for im in imgs:
+            p = im.get_positions()[0]
+            # Unstable along x (+8*x), stable along y, z (-8*y, -8*z)
+            out.append(np.array([[8.0 * p[0], -8.0 * p[1], -8.0 * p[2]]]))
+        return out
+
+    def _broken_hessian(_atoms: Atoms) -> np.ndarray | None:
+        raise RuntimeError("unsupported custom op in analytical hessian")
+
+    res: dict[str, Any] = {
+        "pair_id": "0_1",
+        "neb_converged": True,
+        "reactant_energy": 0.0,
+        "product_energy": 0.1,
+    }
+    _finalize_neb_result(
+        res,
+        bands,
+        n_slab=0,
+        force_fn=_saddle_forces,
+        hessian_fn=_broken_hessian,
+    )
+    assert res["status"] == "success"
+    assert res["n_imaginary_modes"] == 1
+    assert (
+        res["ts_imaginary_freq_cm"] is not None
+        and float(res["ts_imaginary_freq_cm"]) < -15.0
+    )
+    assert res["ts_mode_tangent_overlap"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_constrained_vibrational_spectrum_edge_and_validation_guards() -> None:
+    """Exercise all-fixed, zero-DOF holonomic, mobile-force shape, and validation guards."""
+    from ase.constraints import FixAtoms, FixBondLengths
+
+    from scgo.exceptions import SCGOValidationError
+    from scgo.ts_search.neb_surface import constrained_vibrational_spectrum
+
+    all_fixed = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    all_fixed.set_constraint(FixAtoms(indices=[0]))
+    spec_fixed = constrained_vibrational_spectrum(all_fixed, np.zeros((3, 3)))
+    assert spec_fixed["n_imaginary_modes"] == 0
+    assert spec_fixed["freqs_cm"].size == 0
+
+    pt1 = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        constrained_vibrational_spectrum(pt1, np.full((3, 3), np.nan))
+    with pytest.raises(SCGOValidationError, match="shape"):
+        constrained_vibrational_spectrum(pt1, np.eye(2))
+
+    zero_mass = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    zero_mass.set_masses([0.0])
+    with pytest.raises(SCGOValidationError, match="masses"):
+        constrained_vibrational_spectrum(zero_mass, np.eye(3))
+
+    # Mobile-only (n_mob, 3) forces array with FixBondLengths on slab+adsorbate.
+    slab_oh = Atoms(
+        "PtOH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.0], [0.0, 0.0, 2.98]]
+    )
+    slab_oh.set_constraint(FixBondLengths([(1, 2)]))
+    spec_mob_f = constrained_vibrational_spectrum(
+        slab_oh,
+        np.eye(6),
+        n_slab=1,
+        forces=np.array([[0.0, 0.0, -0.4], [0.0, 0.0, 0.4]]),
+    )
+    assert spec_mob_f["freqs_cm"].size == 5
+
+    # Free gas-phase H2 with frozen bond has 0 internal vibrational DOFs (5 rigid + 1 bond = 6).
+    h2_frozen = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    h2_frozen.set_constraint(FixBondLengths([(0, 1)]))
+    spec_zero_dof = constrained_vibrational_spectrum(h2_frozen, np.zeros((6, 6)))
+    assert spec_zero_dof["freqs_cm"].size == 0
+    assert spec_zero_dof["n_imaginary_modes"] == 0

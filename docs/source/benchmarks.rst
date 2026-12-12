@@ -10,7 +10,7 @@ Dependencies
 
 - **MACE (default):** ``pip install -e ".[mace]"`` (TorchSim GA + MACE)
 - **UMA:** separate env; ``--backend uma``
-- **UPET:** separate env with ``scgo[upet]`` + pinned ``vesin==0.6.0``
+- **UPET:** separate env with ``scgo[upet]``
 
 Output layout
 -------------

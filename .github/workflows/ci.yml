@@ -190,10 +190,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[${{ matrix.pip-extras }}]"
-          # metatomic-torchsim declares vesin<0.6 but needs NeighborList(skin=...) from 0.6.0
-          if [ "${{ matrix.suite }}" = "upet" ]; then
-            pip install 'vesin==0.6.0' --force-reinstall --no-deps
-          fi
 
       - name: Check SQLite JSON1 extension
         run: |

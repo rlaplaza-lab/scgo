@@ -46,6 +46,31 @@ class _FakeZeroRelaxer:
             results.append((0.0, ra))
         return results
 
+    def relax_neb_bands(self, bands, **_kwargs):
+        from ase.calculators.singlepoint import SinglePointCalculator
+
+        from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
+
+        outs = []
+        for band in bands:
+            imgs = []
+            for img in band:
+                c = img.copy()
+                c.calc = SinglePointCalculator(c, energy=0.0)
+                set_tags(c, potential_energy=0.0, raw_score=0.0)
+                imgs.append(c)
+            outs.append(
+                NebBandRelaxOutput(
+                    images=imgs,
+                    energies=[0.0] * len(imgs),
+                    converged=True,
+                    final_fmax=0.0,
+                    steps_taken=1,
+                    force_calls=2,
+                )
+            )
+        return outs
+
 
 @pytest.fixture
 def mock_database_dir(tmp_path):
@@ -225,7 +250,7 @@ def test_max_bands_still_uses_parallel_runner(monkeypatch, tmp_path):
 def test_run_transition_state_search_parallel_neb_executes(
     monkeypatch, mock_database_dir
 ):
-    """Ensure run_transition_state_search can run multiple TorchSim NEBs via ParallelNEBBatch."""
+    """Ensure run_transition_state_search can run multiple TorchSim NEBs via relax_neb_bands."""
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
     )

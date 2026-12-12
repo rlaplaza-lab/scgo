@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
+import numpy as np
+from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from scgo.calculators.inner_calculator import InnerDelegatingCalculator
+from scgo.calculators.inner_calculator import (
+    InnerDelegatingCalculator,
+    finalize_analytical_hessian,
+    prepare_hessian_atoms,
+)
 from scgo.calculators.torch_device import resolve_torch_device
 from scgo.constants import DEFAULT_UMA_MODEL, DEFAULT_UMA_TASK
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
@@ -71,6 +78,7 @@ class UMA(InnerDelegatingCalculator):
         # Store the resolved device so downstream helpers (e.g. TorchSim model
         # extraction) can honour an explicit device="cpu" instead of guessing.
         self.device = dev
+        self._hessian_calcs: dict[str, Any] = {}
         self._install_inner(
             FAIRChemCalculator.from_model_checkpoint(
                 model_name,
@@ -79,6 +87,35 @@ class UMA(InnerDelegatingCalculator):
                 device=dev,
             )
         )
+
+    def get_hessian(
+        self,
+        atoms: Atoms | None = None,
+        *,
+        dtype: str = "float32",
+    ) -> np.ndarray:
+        """Return analytical UMA backpropagation ``(3N, 3N)`` Hessian in eV/Å².
+
+        Uses FairChem's non-Nitro pure-PyTorch ``eSCN`` second-derivative graph with
+        ``tf32=False`` and ``hessian_vmap=False`` (avoiding multi-GiB ``vmap``
+        replication on periodic slabs while matching ``float64`` eigenvalues to
+        ``< 3e-4 cm^-1``). Pass ``dtype="float64"`` for strict IEEE double precision.
+        """
+        clean = prepare_hessian_atoms(self, atoms)
+        if clean is None:
+            return np.zeros((0, 0), dtype=np.float64)
+        dtype_key = _normalize_uma_hessian_dtype(dtype)
+        hess_calc = self._hessian_calcs.get(dtype_key)
+        if hess_calc is None:
+            raw_task = self.task_name or getattr(self._inner, "task_name", None)
+            hess_calc = build_uma_hessian_calculator(
+                self.model_name,
+                task_name=raw_task,
+                device=self.device,
+                dtype=dtype_key,
+            )
+            self._hessian_calcs[dtype_key] = hess_calc
+        return compute_uma_analytical_hessian(hess_calc, clean, device=self.device)
 
 
 def validate_uma_task(model_name: str, task_name: str | None) -> None:
@@ -116,6 +153,117 @@ def _uses_single_system_uma_inference_settings(calculator: object) -> bool:
     )
 
 
+def ensure_fairchem_torchsim_pbc_compat() -> bool:
+    """Patch ``fairchem-core<=2.26`` for ``torch-sim>=0.7`` per-system ``pbc``.
+
+    Upstream PR ``facebookresearch/fairchem#2421`` updates
+    ``_simstate_to_atomicdata_batch`` to read ``sim_state.pbc`` with shape
+    ``(n_systems, 3)`` instead of assuming ``(3,)``. Self-disables once
+    ``fairchem-core`` ships that change.
+    """
+    try:
+        import fairchem.core.calculate.torchsim_interface as fti  # type: ignore
+        import torch
+    except ImportError:
+        return False
+
+    if getattr(fti, "_scgo_pbc_070_patched", False):
+        return True
+    orig = getattr(fti, "_simstate_to_atomicdata_batch", None)
+    if not callable(orig):
+        return False
+    try:
+        src = inspect.getsource(orig)
+    except (OSError, TypeError):
+        return False
+    if "pbc.unsqueeze(0)" not in src:
+        return False
+
+    def _simstate_to_atomicdata_batch_compat(
+        sim_state: Any,
+        task_name: Any,
+        target_dtype: Any = torch.float32,
+    ) -> Any:
+        positions = sim_state.positions.to(target_dtype)
+        atomic_numbers = sim_state.atomic_numbers.long()
+        n_atoms_per_system = torch.bincount(sim_state.system_idx)
+        n_systems = sim_state.n_systems
+        if sim_state.cell is not None:
+            cell = sim_state.row_vector_cell.to(target_dtype)
+        else:
+            cell = (
+                torch.eye(3, dtype=target_dtype, device=positions.device)
+                .unsqueeze(0)
+                .expand(n_systems, -1, -1)
+            )
+        pbc = sim_state.pbc.bool()
+        if pbc.ndim == 1:
+            pbc = pbc.unsqueeze(0).expand(n_systems, 3)
+        if torch.any(pbc):
+            cell_col = cell.transpose(-2, -1)
+            positions = fti.pbc_wrap_batched(
+                positions, cell_col, sim_state.system_idx, pbc
+            )
+        charge = (
+            sim_state.charge.long()
+            if sim_state.has_extras("charge")
+            else torch.zeros(n_systems, dtype=torch.long, device=positions.device)
+        )
+        spin = (
+            sim_state.spin.long()
+            if sim_state.has_extras("spin")
+            else torch.zeros(n_systems, dtype=torch.long, device=positions.device)
+        )
+        batched_dict: dict[str, Any] = {
+            "pos": positions,
+            "atomic_numbers": atomic_numbers,
+            "cell": cell,
+            "pbc": pbc,
+            "natoms": n_atoms_per_system,
+            "edge_index": torch.empty(
+                (2, 0), dtype=torch.long, device=positions.device
+            ),
+            "cell_offsets": torch.empty(
+                (0, 3), dtype=target_dtype, device=positions.device
+            ),
+            "nedges": torch.zeros(n_systems, dtype=torch.long, device=positions.device),
+            "charge": charge,
+            "spin": spin,
+            "fixed": torch.zeros_like(atomic_numbers, dtype=torch.long),
+            "tags": torch.zeros_like(atomic_numbers, dtype=torch.long),
+            "batch": sim_state.system_idx.long(),
+            "sid": [""] * n_systems,
+        }
+        if task_name is not None:
+            task_str = task_name if isinstance(task_name, str) else task_name.value
+            batched_dict["dataset"] = [task_str] * n_systems
+        atomic_data_batch = fti.AtomicData.from_dict(batched_dict)
+        natoms_list = n_atoms_per_system.tolist()
+        n_atoms_cumsum = torch.cumsum(n_atoms_per_system, dim=0).tolist()
+        slices: dict[str, list[int]] = {}
+        cumsum: dict[str, list[int]] = {}
+        cat_dims: dict[str, int] = {}
+        for key, value in batched_dict.items():
+            if key == "batch" or not isinstance(value, torch.Tensor):
+                continue
+            cat_dims[key] = atomic_data_batch.__cat_dim__(key, value) or 0
+            if "index" in key or key == "cell_offsets":
+                slices[key] = [0] * (n_systems + 1)
+                cumsum[key] = [0, *n_atoms_cumsum]
+            elif key in ("cell", "pbc", "charge", "spin", "natoms", "nedges"):
+                slices[key] = list(range(n_systems + 1))
+                cumsum[key] = [0] * (n_systems + 1)
+            else:
+                slices[key] = [0, *n_atoms_cumsum]
+                cumsum[key] = [0] * (n_systems + 1)
+        atomic_data_batch.assign_batch_stats(slices, cumsum, cat_dims, natoms_list)
+        return atomic_data_batch.contiguous()
+
+    fti._simstate_to_atomicdata_batch = _simstate_to_atomicdata_batch_compat
+    fti._scgo_pbc_070_patched = True
+    return True
+
+
 def try_extract_torchsim_model_from_uma_calculator(
     calculator: Calculator,
 ) -> object | None:
@@ -133,6 +281,8 @@ def try_extract_torchsim_model_from_uma_calculator(
         from torch_sim.models.fairchem import FairChemModel  # type: ignore
     except ImportError:
         return None
+
+    ensure_fairchem_torchsim_pbc_compat()
 
     if _uses_single_system_uma_inference_settings(calculator):
         logger.debug(
@@ -186,3 +336,89 @@ def try_extract_torchsim_model_from_uma_calculator(
         )
         return None
     return model
+
+
+def _normalize_uma_hessian_dtype(dtype: object) -> str:
+    name = str(dtype).removeprefix("torch.").strip().lower()
+    if name not in {"float32", "float64"}:
+        raise SCGOValidationError(
+            f"Unsupported UMA Hessian dtype {dtype!r}; expected 'float32' or 'float64'."
+        )
+    return name
+
+
+def _resolve_uma_hessian_task(model_name: str, task_name: Any) -> str:
+    raw = task_name
+    if raw is None:
+        raw = _UMA_REQUIRED_TASK.get(model_name, DEFAULT_UMA_TASK)
+    task_str = str(getattr(raw, "value", raw) or "").strip()
+    return task_str or DEFAULT_UMA_TASK
+
+
+def build_uma_hessian_calculator(
+    model_name: str = DEFAULT_UMA_MODEL,
+    *,
+    task_name: Any = DEFAULT_UMA_TASK,
+    device: str | None = None,
+    dtype: str = "float32",
+) -> Any:
+    """Build a non-Nitro ``FAIRChemCalculator`` configured for analytical Hessians."""
+    try:
+        import torch
+        from fairchem.core import FAIRChemCalculator
+        from fairchem.core.units.mlip_unit.api.inference import (  # type: ignore
+            InferenceSettings,
+        )
+    except ImportError as e:
+        raise SCGOConfigurationError(_MISSING_FAIRCHEM_MSG) from e
+
+    dtype_key = _normalize_uma_hessian_dtype(dtype)
+    dev = resolve_torch_device(device, allow_mps=False, backend_name="UMA")
+    resolved_task = _resolve_uma_hessian_task(model_name, task_name)
+    validate_uma_task(model_name, resolved_task)
+    torch_dt = torch.float64 if dtype_key == "float64" else torch.float32
+    settings = InferenceSettings(
+        tf32=False,
+        activation_checkpointing=False,
+        merge_mole=False,
+        compile=False,
+        wigner_cuda=False,
+        external_graph_gen=False,
+        base_precision_dtype=torch_dt,
+        nitro=False,
+        predict_untrained_hessian={resolved_task},
+        hessian_vmap=False,
+    )
+    return FAIRChemCalculator.from_model_checkpoint(
+        model_name,
+        task_name=resolved_task,
+        inference_settings=settings,
+        device=dev,
+    )
+
+
+def compute_uma_analytical_hessian(
+    hess_calc: Any,
+    atoms: Atoms,
+    *,
+    device: object | None = None,
+) -> np.ndarray:
+    """Evaluate and clean up an analytical ``(3N, 3N)`` Hessian on ``hess_calc``."""
+    n = len(atoms)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if atoms.constraints:
+        clean = atoms.copy()
+        clean.constraints = []
+    else:
+        clean = atoms
+    raw_h = hess_calc.get_property("hessian", clean)
+    predictor = getattr(hess_calc, "predictor", None)
+    pred_model = getattr(predictor, "model", None)
+    return finalize_analytical_hessian(
+        raw_h,
+        n,
+        device=device,
+        results_to_clear=getattr(hess_calc, "results", None),
+        modules_to_zero_grad=(pred_model,) if pred_model is not None else (),
+    )

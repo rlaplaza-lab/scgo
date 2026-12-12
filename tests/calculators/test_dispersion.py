@@ -143,11 +143,13 @@ def test_dftd3_reference_tables_match_grimme_radii():
 
 @pytest.mark.requires_mace
 def test_r2scan_d3_attracts_a_separated_pair():
+    import numpy as np
     from ase import Atoms
 
     from scgo.calculators.dispersion import (
         make_r2scan_d3_model,
         r2scan_d3_energy_forces,
+        r2scan_d3_hessian,
     )
 
     atoms = Atoms("Ar2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 4.0]], pbc=False)
@@ -158,6 +160,18 @@ def test_r2scan_d3_attracts_a_separated_pair():
     assert forces[0, :2] == pytest.approx(0.0)
     assert forces[0, 2] == pytest.approx(0.00186845, rel=1e-4)
     assert forces[1] == pytest.approx(-forces[0])
+
+    assert r2scan_d3_hessian(Atoms(), model).shape == (0, 0)
+    h_d3 = r2scan_d3_hessian(atoms, model, delta=1e-4, chunk_size=3)
+    assert h_d3.shape == (6, 6)
+    np.testing.assert_allclose(h_d3, h_d3.T, atol=1e-12)
+    ap = atoms.copy()
+    ap.positions[1, 2] += 1e-4
+    am = atoms.copy()
+    am.positions[1, 2] -= 1e-4
+    _, fp = r2scan_d3_energy_forces(ap, model)
+    _, fm = r2scan_d3_energy_forces(am, model)
+    np.testing.assert_allclose(h_d3[:, 5], (fm - fp).ravel() / 2e-4, atol=1e-7)
 
 
 @pytest.mark.requires_mace

@@ -122,6 +122,11 @@ def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> 
     torch_sim = pytest.importorskip("torch_sim")
     from ase import Atoms
 
+    from scgo.calculators.torchsim_constraints import (
+        build_torchsim_point_group_from_ase_batch,
+    )
+
+    assert build_torchsim_point_group_from_ase_batch([], "Td") is None
     s0 = Atoms(
         "Pt4",
         positions=[[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]],
@@ -133,9 +138,9 @@ def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> 
         cell=[16, 16, 16],
     )
     state = torch_sim.initialize_state([s0, s1], torch.device("cpu"), torch.float64)
-    state.constraints = [
-        TorchSimPointGroupProjection([[78] * 4, [78] * 6], "Td", tol=1e-1)
-    ]
+    pg_batch = build_torchsim_point_group_from_ase_batch([s0, s1], "Td", tol=1e-1)
+    assert pg_batch is not None
+    state.constraints = [pg_batch]
 
     permuted = state[[1, 0]]
     sub0, sub1 = permuted.split()
@@ -147,3 +152,17 @@ def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> 
     assert c0.system_offsets == [0]
     assert c1.atomic_numbers == [[78] * 4]
     assert c1.system_offsets == [0]
+
+    # Exercise adjust_positions (small Td perturbation + large symmetry-breaking fallback) and adjust_forces.
+    pos_pert = sub1.positions.clone()
+    pos_pert[0, 0] += 0.02
+    c1.adjust_positions(sub1, pos_pert)
+    pos_broken = sub1.positions.clone()
+    pos_broken[0, 0] += 6.0
+    c1.adjust_positions(sub1, pos_broken)
+    assert torch.allclose(pos_broken, sub1.positions)
+    forces = torch.ones_like(sub1.positions)
+    c1.adjust_forces(sub1, forces)
+    assert torch.allclose(
+        forces.sum(dim=0), torch.zeros(3, dtype=torch.float64), atol=1e-8
+    )

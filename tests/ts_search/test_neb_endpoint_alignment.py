@@ -479,7 +479,7 @@ def test_run_transition_state_search_forwards_alignment_kwargs(monkeypatch, tmp_
     )
     assert captured["neb_cfg"].n_slab == n_slab
     assert captured["neb_cfg"].neb_surface_max_lattice_shift == 3
-    assert pair_kwargs["max_pairs"] == max_pairs
+    assert pair_kwargs["max_pairs"] == adsorbate_pair_select_cap(max_pairs)
     assert len(results) == max_pairs
 
 

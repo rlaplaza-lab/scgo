@@ -47,13 +47,10 @@ class SystemPolicy:
 
     @property
     def neb_surface_lattice_rotation(self) -> bool:
-        # Continuous in-plane Kabsch breaks registry for supported metal clusters
-        # and adsorbates (multi-eV endpoint energy jumps). Keep it only for bare
-        # slab-search rearrangements (vacancies), where the whole mobile layer
-        # can rotate together.
-        return (
-            self.uses_surface and self.slab_is_search_target and not self.has_adsorbate
-        )
+        # Continuous in-plane Kabsch rotation breaks registry for supported
+        # clusters/adsorbates and tears boundary bonds on periodic covalent slabs;
+        # discrete lattice symmetry copies remain active via allow_symmetry_copies.
+        return False
 
     @property
     def constrain_adsorbate_moves(self) -> bool:

@@ -12,6 +12,7 @@ from scgo.ts_search import transition_state_run as ts_run_mod
 from tests.helpers import capture_logger_records
 from tests.ts_search.neb_fixtures import (
     _capture_pairing_minima,
+    _gas_neb_cfg,
     _prepared_search_config,
     _run_ts_until_pairing,
 )
@@ -76,6 +77,9 @@ def test_idpp_screen_threads_prominence_barrier_and_bond_tolerance(monkeypatch):
         captured["priority_prominence"] = min_saddle_prominence
         return (2, 0.9, 0.9)
 
+    monkeypatch.setattr(
+        ts_run_mod, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
+    )
     monkeypatch.setattr(ts_run_mod, "interpolate_path", _fake_interpolate)
     monkeypatch.setattr(ts_run_mod, "validate_initial_neb_path", lambda *a, **k: None)
     monkeypatch.setattr(
@@ -84,8 +88,8 @@ def test_idpp_screen_threads_prominence_barrier_and_bond_tolerance(monkeypatch):
     monkeypatch.setattr(ts_run_mod, "idpp_band_optimization_priority", _fake_priority)
     monkeypatch.setattr(
         ts_run_mod,
-        "_evaluate_bands_in_chunks",
-        lambda bands, _relaxer, **_k: [[0.0, 0.9, 0.2, 0.9, 0.0] for _ in bands],
+        "evaluate_bands_single_point",
+        lambda bands, _relaxer: [[0.0, 0.9, 0.2, 0.9, 0.0] for _ in bands],
     )
 
     h2 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
@@ -94,27 +98,20 @@ def test_idpp_screen_threads_prominence_barrier_and_bond_tolerance(monkeypatch):
         [(0.0, h2), (0.3, h2.copy())],
         max_pairs=1,
         relaxer=object(),
-        neb_n_images=3,
-        neb_interpolation_method="linear",
-        neb_interpolation_mic=False,
-        neb_align_endpoints=False,
-        neb_perturb_sigma=0.0,
+        neb_cfg=_gas_neb_cfg(
+            neb_n_images=3,
+            neb_interpolation_method="linear",
+            neb_align_endpoints=False,
+            system_type="gas_cluster_adsorbate",
+            neb_surface_cell_remap=False,
+            neb_surface_max_lattice_shift=0,
+            max_endpoint_mismatch=1.25,
+            neb_prescreen_clash_distance=0.7,
+            min_saddle_prominence=0.63,
+            neb_max_spurious_barrier=4.2,
+            neb_interpolation_bond_tolerance_a=0.33,
+        ),
         rng=None,
-        system_type="gas_cluster_adsorbate",
-        n_slab=0,
-        n_core_mobile=None,
-        n_adsorbate_mobile=None,
-        adsorbate_fragment_lengths=None,
-        neb_surface_cell_remap=False,
-        neb_surface_lattice_rotation=False,
-        neb_surface_max_lattice_shift=0,
-        max_endpoint_mismatch=1.25,
-        neb_prescreen_clash_distance=0.7,
-        min_saddle_prominence=0.63,
-        neb_max_spurious_barrier=4.2,
-        neb_interpolation_bond_tolerance_a=0.33,
-        parallel_neb_max_batch_atoms=None,
-        parallel_neb_max_bands=None,
         logger=logging.getLogger(LOGGER_NAME),
         verbosity=0,
     )
@@ -143,6 +140,9 @@ def test_idpp_screen_rejects_drifted_symmetry_copy(monkeypatch):
             prod.info["scgo_symmetry_copy"] = True
         return [a1.copy(), a1.copy(), prod]
 
+    monkeypatch.setattr(
+        ts_run_mod, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
+    )
     monkeypatch.setattr(ts_run_mod, "interpolate_path", _fake_interpolate)
     monkeypatch.setattr(ts_run_mod, "validate_initial_neb_path", lambda *a, **k: None)
     # Pair (0, 1) product SP is 0.25 eV above reference 0.0 eV (passes 0.5 eV
@@ -150,8 +150,8 @@ def test_idpp_screen_rejects_drifted_symmetry_copy(monkeypatch):
     # Pair (0, 2) product SP matches reference 0.0 eV.
     monkeypatch.setattr(
         ts_run_mod,
-        "_evaluate_bands_in_chunks",
-        lambda _bands, _relaxer, **_k: [
+        "evaluate_bands_single_point",
+        lambda _bands, _relaxer: [
             [0.0, 0.8, 0.25],
             [0.0, 0.9, 0.0],
         ],
@@ -162,27 +162,18 @@ def test_idpp_screen_rejects_drifted_symmetry_copy(monkeypatch):
         [(0.0, h2_a), (0.0, h2_b), (0.0, h2_c)],
         max_pairs=1,
         relaxer=object(),
-        neb_n_images=1,
-        neb_interpolation_method="linear",
-        neb_interpolation_mic=False,
-        neb_align_endpoints=True,
-        neb_perturb_sigma=0.0,
+        neb_cfg=_gas_neb_cfg(
+            neb_n_images=1,
+            neb_interpolation_method="linear",
+            neb_align_endpoints=True,
+            system_type="surface_adsorbate",
+            max_endpoint_mismatch=0.5,
+            neb_prescreen_clash_distance=0.7,
+            min_saddle_prominence=0.1,
+            neb_max_spurious_barrier=8.0,
+            neb_interpolation_bond_tolerance_a=0.5,
+        ),
         rng=None,
-        system_type="surface_adsorbate",
-        n_slab=0,
-        n_core_mobile=None,
-        n_adsorbate_mobile=None,
-        adsorbate_fragment_lengths=None,
-        neb_surface_cell_remap=True,
-        neb_surface_lattice_rotation=False,
-        neb_surface_max_lattice_shift=1,
-        max_endpoint_mismatch=0.5,
-        neb_prescreen_clash_distance=0.7,
-        min_saddle_prominence=0.1,
-        neb_max_spurious_barrier=8.0,
-        neb_interpolation_bond_tolerance_a=0.5,
-        parallel_neb_max_batch_atoms=None,
-        parallel_neb_max_bands=None,
         logger=logging.getLogger(LOGGER_NAME),
         verbosity=0,
     )

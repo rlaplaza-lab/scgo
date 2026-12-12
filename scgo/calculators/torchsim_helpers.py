@@ -17,21 +17,26 @@ import copy
 import dataclasses
 import functools
 import logging
+import math
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.constraints import FixBondLengths as ASEFixBondLengths
+from ase.geometry import find_mic
 
 from scgo.calculators.dispersion import (
     DISPERSION_UNSET,
     MATPES_R2SCAN_MODEL,
     DispersionXC,
     _torch_dtype,
+    make_r2scan_d3_model,
+    r2scan_d3_hessian,
     resolve_relaxer_dispersion_xc,
     wrap_model_with_r2scan_d3,
 )
@@ -40,7 +45,7 @@ from scgo.calculators.torchsim_params import (
     build_torchsim_params,
     canonical_model_kind,
 )
-from scgo.constants import DEFAULT_UPET_VERSION
+from scgo.constants import DEFAULT_UMA_MODEL, DEFAULT_UMA_TASK, DEFAULT_UPET_VERSION
 from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
@@ -67,6 +72,7 @@ logger = get_logger(__name__)
 _MODEL_MEMORY_ESTIMATION = "Model Memory Estimation:"
 
 __all__ = [
+    "NebBandRelaxOutput",
     "TorchSimBatchRelaxer",
     "build_torchsim_fixatoms_from_ase_batch",
     "build_torchsim_relaxer",
@@ -124,39 +130,27 @@ def collect_ase_fixatoms_indices(atoms: Atoms) -> list[int]:
     return sorted(set(out))
 
 
-def _patch_torchsim_model_detach_outputs(model: Any) -> None:
-    """Detach ``forward`` outputs unless ``retain_graph`` is set (ModelInterface).
-
-    TorchSim 0.6.2 detaches states in ``_chunked_apply`` before the autobatcher
-    split (#590), but ``InFlightAutoBatcher.next_batch`` still ``pop``/splits
-    *before* detaching completed states. Graph-carrying forces plus ``FixAtoms``
-    then raise ``SplitWithSizesBackward0`` inplace. Honoring the documented
-    contract (detached outputs unless ``retain_graph``) keeps later FIRE swaps
-    safe without changing constraint implementations.
-    """
-    if getattr(model, "_scgo_detach_outputs_patch", False):
-        return
-    orig_forward = getattr(model, "forward", None)
-    if not callable(orig_forward):
-        return
-
-    @functools.wraps(orig_forward)
-    def forward(state: Any, **kwargs: Any) -> Any:
-        out = orig_forward(state, **kwargs)
-        if getattr(model, "retain_graph", False):
-            return out
-        if not isinstance(out, dict) or torch is None:
-            return out
-        return {
-            key: value.detach() if torch.is_tensor(value) else value
-            for key, value in out.items()
-        }
-
-    model.forward = forward
-    model._scgo_detach_outputs_patch = True
-
-
 _TORCHSIM_WARNINGS_REGISTERED = False
+
+
+class _UnconvergedRunnersLogFilter(logging.Filter):
+    """Silence TorchSim 0.7.0 max-steps warning logs during bounded relax/NEB passes."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        return not (
+            "reached the maximum number of steps (" in msg
+            and "without converging." in msg
+        )
+
+
+_UNCONVERGED_RUNNERS_LOG_FILTER = _UnconvergedRunnersLogFilter()
+
+
+_UNCONVERGED_MAX_STEPS_RE = (
+    r"\d+ of \d+ (?:systems|optimizer groups) reached the maximum "
+    r"number of steps \(\d+\) without converging\."
+)
 
 
 def _register_torchsim_warning_filters() -> None:
@@ -170,14 +164,172 @@ def _register_torchsim_warning_filters() -> None:
         category=UserWarning,
         module=r"warp\._src\.torch",
     )
+    warnings.filterwarnings(
+        "ignore",
+        message=_UNCONVERGED_MAX_STEPS_RE,
+        category=UserWarning,
+    )
     _TORCHSIM_WARNINGS_REGISTERED = True
 
 
-def _apply_torchsim_workarounds(model: Any | None = None) -> None:
-    """Apply process-global TorchSim warning filters and model output detach."""
-    _register_torchsim_warning_filters()
-    if model is not None:
-        _patch_torchsim_model_detach_outputs(model)
+@dataclass
+class NebBandRelaxOutput:
+    """Per-band output from :meth:`TorchSimBatchRelaxer.relax_neb_bands`."""
+
+    images: list[Atoms]
+    energies: list[float]
+    converged: bool
+    final_fmax: float | None
+    steps_taken: int
+    force_calls: int
+    failed: bool = False
+    error: str | None = None
+
+
+@functools.lru_cache(maxsize=1)
+def _tracked_neb_model_cls() -> type[Any]:
+    """Lazily construct the ``ModelInterface`` subclass wrapping ``neb_forces``."""
+    from torch_sim.models.interface import ModelInterface  # type: ignore
+    from torch_sim.optimizers import OptimState  # type: ignore
+    from torch_sim.workflows.neb import neb_forces  # type: ignore
+
+    class _TrackedNEBModel(ModelInterface):  # type: ignore[misc]
+        """Wrap a TorchSim model with ``neb_forces`` and per-band step counting."""
+
+        def __init__(
+            self,
+            model: Any,
+            *,
+            n_bands: int,
+            spring_constant: float,
+            climb: bool,
+        ) -> None:
+            super().__init__()
+            if not getattr(model, "compute_forces", True):
+                raise SCGOValidationError(
+                    "TorchSim NEB requires a model with compute_forces=True."
+                )
+            self.model = model
+            self._device = model.device
+            self._dtype = model.dtype
+            self._compute_forces = True
+            self._compute_stress = False
+            self._memory_scales_with = getattr(
+                model, "memory_scales_with", "n_atoms_x_density"
+            )
+            self.spring_constant = float(spring_constant)
+            self.climb = bool(climb)
+            self.band_steps = torch.zeros(
+                int(n_bands), dtype=torch.long, device=self._device
+            )
+            self._reactant_energy = torch.zeros(
+                int(n_bands), dtype=self._dtype, device=self._device
+            )
+            self._product_energy = torch.zeros(
+                int(n_bands), dtype=self._dtype, device=self._device
+            )
+            self._has_reactant = torch.zeros(
+                int(n_bands), dtype=torch.bool, device=self._device
+            )
+            self._has_product = torch.zeros(
+                int(n_bands), dtype=torch.bool, device=self._device
+            )
+
+        def reset_step_tracking(self) -> None:
+            self.band_steps.zero_()
+            self._has_reactant.zero_()
+            self._has_product.zero_()
+
+        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
+            band_ids = state.system_extras.get("scgo_band_id")
+            band_roles = state.system_extras.get("scgo_band_role")
+            used_cached_endpoints = False
+            if (
+                isinstance(state, OptimState)
+                and band_ids is not None
+                and band_roles is not None
+            ):
+                interior_mask = band_roles == 0
+                if (
+                    bool(interior_mask.any())
+                    and bool(self._has_reactant[band_ids].all())
+                    and bool(self._has_product[band_ids].all())
+                ):
+                    interior_sys_idx = torch.nonzero(
+                        interior_mask, as_tuple=False
+                    ).reshape(-1)
+                    int_out = self.model(state[interior_sys_idx], **kwargs)
+                    int_energy = int_out["energy"].reshape(-1)
+                    int_forces = int_out["forces"]
+                    energy = torch.empty(
+                        state.n_systems,
+                        dtype=int_energy.dtype,
+                        device=self._device,
+                    )
+                    r_mask = band_roles == -1
+                    p_mask = band_roles == 1
+                    if bool(r_mask.any()):
+                        energy[r_mask] = self._reactant_energy[band_ids[r_mask]].to(
+                            energy.dtype
+                        )
+                    if bool(p_mask.any()):
+                        energy[p_mask] = self._product_energy[band_ids[p_mask]].to(
+                            energy.dtype
+                        )
+                    energy[interior_sys_idx] = int_energy
+                    raw_forces = torch.zeros(
+                        (state.n_atoms, 3),
+                        dtype=int_forces.dtype,
+                        device=self._device,
+                    )
+                    raw_forces[interior_mask[state.system_idx]] = int_forces
+                    output: dict[str, Any] = {
+                        "energy": energy,
+                        "forces": raw_forces,
+                    }
+                    used_cached_endpoints = True
+
+            if not used_cached_endpoints:
+                output = self.model(state, **kwargs)
+                raw_forces = output["forces"]
+                if band_ids is not None and band_roles is not None:
+                    e_flat = output["energy"].reshape(-1)
+                    r_mask = band_roles == -1
+                    p_mask = band_roles == 1
+                    if bool(r_mask.any()):
+                        self._reactant_energy[band_ids[r_mask]] = (
+                            e_flat[r_mask].detach().to(self._dtype)
+                        )
+                        self._has_reactant[band_ids[r_mask]] = True
+                    if bool(p_mask.any()):
+                        self._product_energy[band_ids[p_mask]] = (
+                            e_flat[p_mask].detach().to(self._dtype)
+                        )
+                        self._has_product[band_ids[p_mask]] = True
+
+            if state.constraints:
+                raw_forces = raw_forces.clone()
+                for con in state.constraints:
+                    con.adjust_forces(state, raw_forces)
+            forces = neb_forces(
+                state,
+                output["energy"],
+                raw_forces,
+                spring_constant=self.spring_constant,
+                climb=self.climb,
+            )
+            if state.constraints:
+                forces = forces.clone()
+                for con in state.constraints:
+                    con.adjust_forces(state, forces)
+            if isinstance(state, OptimState):
+                band_ids = state.system_extras.get("scgo_band_id")
+                if band_ids is not None:
+                    uniq = torch.unique(band_ids)
+                    self.band_steps.index_add_(0, uniq, torch.ones_like(uniq))
+            return {**output, "forces": forces}
+
+    return _TrackedNEBModel
 
 
 def build_torchsim_fixatoms_from_ase_batch(
@@ -202,7 +354,7 @@ def build_torchsim_fixatoms_from_ase_batch(
     # Lazy import: do not require TorchSim until needed.
     from torch_sim.constraints import FixAtoms as TSFixAtoms  # type: ignore
 
-    _apply_torchsim_workarounds()
+    _register_torchsim_warning_filters()
 
     merged: list[int] = []
     offset = 0
@@ -313,6 +465,10 @@ def _load_default_fairchem_model(
     """Create a TorchSim FairChem model for UMA checkpoints."""
     from torch_sim.models.fairchem import FairChemModel  # type: ignore
 
+    from scgo.calculators.uma_helpers import ensure_fairchem_torchsim_pbc_compat
+
+    ensure_fairchem_torchsim_pbc_compat()
+
     return FairChemModel(
         model=fairchem_model_name,
         task_name=fairchem_task_name,
@@ -332,40 +488,6 @@ def _parse_upet_model_and_size(model_name: str) -> tuple[str, str]:
     return model, size
 
 
-def _prepare_atoms_for_metatomic_torchsim(atoms: Atoms) -> Atoms:
-    """Return a copy safe for metatomic/vesin when PBC is disabled.
-
-    Metatomic neighbor lists require zero cell vectors along non-periodic
-    directions (gas-phase clusters still use a finite ASE box for spacing). For
-    partially-periodic systems (e.g. surface slabs with ``pbc=(True, True,
-    False)``) only the **lattice vector** (row) of each non-periodic axis must be
-    zeroed; the *components* of the periodic directions (columns) are left
-    untouched. This matters for rotated slabs or ``surface_normal_axis`` 0/1,
-    where a periodic direction carries a non-zero component along the non-periodic
-    axis (and vice versa). Zeroing the column as well would corrupt the periodic
-    lattice vector.
-
-    The geometry itself lives in the atom positions, so zeroing a non-periodic
-    cell vector does not change the physics — it only satisfies the stricter
-    validation introduced in metatomic 0.4.1+ (newer than this code was
-    originally written against). The original ``reference`` cell is restored onto
-    the relaxed structure by :func:`_restore_ase_cell_from_reference`, so this
-    mutation only affects the intermediate TorchSim state. Inversions of the
-    3x3 (MIC) must complete missing vectors the way ASE ``find_mic`` does
-    (``complete_cell``), not invert the singular tensor.
-    """
-    prepared = atoms.copy()
-    if not any(prepared.pbc):
-        prepared.cell[:] = 0.0
-        return prepared
-    cell = prepared.cell.copy()
-    for axis in range(3):
-        if not prepared.pbc[axis]:
-            cell[axis, :] = 0.0
-    prepared.cell[:] = cell
-    return prepared
-
-
 def _finalize_torchsim_atoms(
     out: Atoms,
     reference: Atoms,
@@ -374,11 +496,8 @@ def _finalize_torchsim_atoms(
     forces: np.ndarray | None = None,
     relaxation_steps: int | None = None,
     reattach_metadata: bool = False,
-    restore_metatomic_cell: bool = False,
 ) -> Atoms:
     """Apply shared static/optimize result finalization to one Atoms object."""
-    if restore_metatomic_cell:
-        _restore_ase_cell_from_reference(out, reference)
     if reattach_metadata:
         _reattach_input_metadata(out, reference)
     if forces is not None:
@@ -399,12 +518,6 @@ def _finalize_torchsim_atoms(
         tag_kwargs["relaxation_steps"] = relaxation_steps
     set_tags(out, **tag_kwargs)
     return out
-
-
-def _restore_ase_cell_from_reference(relaxed: Atoms, reference: Atoms) -> None:
-    """Restore SCGO storage cell/PBC after a metatomic TorchSim relaxation."""
-    relaxed.cell = reference.cell.copy()
-    relaxed.pbc = reference.pbc
 
 
 def _reattach_input_metadata(relaxed: Atoms, source: Atoms) -> None:
@@ -442,11 +555,9 @@ def _load_default_upet_model(
     from metatomic_torchsim import MetatomicModel  # type: ignore
     from upet import get_upet
 
-    from scgo.calculators.upet_helpers import disable_metatomic_nvalchemiops
+    from scgo.calculators.upet_helpers import ensure_metatomic_torchsim_compat
 
-    # nvalchemiops CUDA NL can fail for non-cubic gas-phase cells (float max_neighbors
-    # in metatomic-torchsim); vesin handles these systems reliably.
-    disable_metatomic_nvalchemiops()
+    ensure_metatomic_torchsim_compat()
 
     if upet_checkpoint_path:
         atomistic = get_upet(checkpoint_path=upet_checkpoint_path)
@@ -794,11 +905,10 @@ class TorchSimBatchRelaxer:
             Defaults to ``expected_max_atoms`` when that is set; otherwise SCGO
             caps the probe at 50,000 atoms (tighter than torch-sim's 500,000
             default). Always pass a tight value on GPUs with limited memory.
-        cutoff: Neighbor cutoff (Å). Only forwarded to the batchers when
-            ``memory_scales_with == "n_edges"``; for the default
-            ``"n_atoms_x_density"`` metric it must NOT be passed (torch-sim
-            0.6.x raises ``TypeError``). Safe to overestimate when ``n_edges``
-            is enabled.
+        cutoff: Neighbor cutoff (Å) forwarded to
+            :class:`torch_sim.InFlightAutoBatcher` and
+            :class:`torch_sim.BinningAutoBatcher` (used when
+            ``memory_scales_with == "n_edges"``; default: ``6.0``).
         init_kwargs: Extra kwargs forwarded to the torch-sim optimizer init
             function via ``init_kwargs`` of :func:`torch_sim.optimize`.
         optimizer_kwargs: Extra kwargs forwarded to the torch-sim optimizer step
@@ -845,8 +955,7 @@ class TorchSimBatchRelaxer:
     # Hard cap on the native InFlightAutoBatcher / BinningAutoBatcher GPU probe.
     # None -> fall back to expected_max_atoms (if set) or 50,000.
     max_atoms_to_try: int | None = None
-    # Only forwarded to the batchers when memory_scales_with == "n_edges";
-    # ignored (and must not be passed) for the default "n_atoms_x_density" metric.
+    # Forwarded to InFlightAutoBatcher / BinningAutoBatcher (used for "n_edges").
     cutoff: float = 6.0
     init_kwargs: dict | None = None
     optimizer_kwargs: dict | None = None  # forwarded as **optimizer_kwargs to step-fn
@@ -890,6 +999,9 @@ class TorchSimBatchRelaxer:
             self.optimizer = self.optimizer_name
 
         supplied_model = self.model is not None
+        self._supplied_model = supplied_model
+        self._hessian_calc: Any | None = None
+        self._d3_hessian_model: Any | None = None
         self.dispersion_xc = resolve_relaxer_dispersion_xc(
             model_kind=self.model_kind,
             mace_model_name=self.mace_model_name,
@@ -903,13 +1015,14 @@ class TorchSimBatchRelaxer:
                 self.model, self.device, self.dtype
             )
         self._sync_device_dtype_from_model()
-        _apply_torchsim_workarounds(self.model)
+        _register_torchsim_warning_filters()
         if self.dispersion_xc is not None:
             self.model = wrap_model_with_r2scan_d3(self.model)
-            _apply_torchsim_workarounds(self.model)
 
         device_type = torch.device(self.device).type
         self.last_batch_relax_steps: list[int] = []
+        self._neb_max_memory_scaler: float | None = None
+        self._neb_scaler_cap_atoms: int | None = None
         self._runner_kwargs = dict(self.runner_kwargs or {})
 
         if "autobatcher" not in self._runner_kwargs:
@@ -920,12 +1033,11 @@ class TorchSimBatchRelaxer:
                 kw: dict[str, Any] = {
                     "model": self.model,
                     "memory_scales_with": self.memory_scales_with,
+                    "cutoff": self.cutoff,
                     "max_memory_scaler": self.max_memory_scaler,  # None -> estimate on first use
                     "max_atoms_to_try": cap,
                     "max_memory_padding": self.max_memory_padding,
                 }
-                if self.memory_scales_with == "n_edges":
-                    kw["cutoff"] = self.cutoff
                 self._optimize_batcher: Any = self._ts.InFlightAutoBatcher(**kw)  # type: ignore[call-arg]
                 self._static_batcher: Any = self._ts.BinningAutoBatcher(**kw)  # type: ignore[call-arg]
                 self._runner_kwargs["autobatcher"] = self._optimize_batcher
@@ -953,6 +1065,87 @@ class TorchSimBatchRelaxer:
         runner_max_steps = self._runner_kwargs.pop("max_steps", None)
         if runner_max_steps is not None:
             self.max_steps = runner_max_steps
+
+    def _add_d3_hessian_if_enabled(self, atoms: Atoms, hess: np.ndarray) -> np.ndarray:
+        """Add ``float64`` r²SCAN-D3(BJ) Hessian when ``dispersion_xc`` is active."""
+        if self.dispersion_xc is None or len(atoms) == 0:
+            return hess
+        if self._d3_hessian_model is None:
+            self._d3_hessian_model = make_r2scan_d3_model(
+                device=self.device,
+                dtype="float64",
+                compute_stress=False,
+            )
+        clean = atoms.copy()
+        clean.constraints = []
+        return hess + r2scan_d3_hessian(clean, self._d3_hessian_model)
+
+    def get_hessian(self, atoms: Atoms) -> np.ndarray | None:
+        """Return analytical ``(3N, 3N)`` Hessian in eV/Å² for MACE, UMA, UPET, or custom models."""
+        model_hess_fn = getattr(self.model, "get_hessian", None)
+        if callable(model_hess_fn):
+            return np.asarray(model_hess_fn(atoms), dtype=np.float64)
+
+        submodels = getattr(self.model, "models", None)
+        base_model = (
+            submodels[0]
+            if isinstance(submodels, (list, tuple)) and len(submodels) > 0
+            else self.model
+        )
+        base_hess_fn = getattr(base_model, "get_hessian", None)
+        if callable(base_hess_fn):
+            h_base = np.asarray(base_hess_fn(atoms), dtype=np.float64)
+            return self._add_d3_hessian_if_enabled(atoms, h_base)
+
+        base_cls = type(base_model).__name__
+        kind = canonical_model_kind(self.model_kind)
+
+        if base_cls == "MetatomicModel":
+            from scgo.calculators.upet_helpers import (
+                compute_metatomic_analytical_hessian,
+            )
+
+            h_upet = compute_metatomic_analytical_hessian(base_model, atoms)
+            return self._add_d3_hessian_if_enabled(atoms, h_upet)
+
+        if base_cls == "FairChemModel" or (
+            not self._supplied_model and kind == "fairchem"
+        ):
+            from scgo.calculators.uma_helpers import (
+                build_uma_hessian_calculator,
+                compute_uma_analytical_hessian,
+            )
+
+            if self._hessian_calc is None:
+                model_name = self.fairchem_model_name or DEFAULT_UMA_MODEL
+                task_name = (
+                    self.fairchem_task_name
+                    or getattr(base_model, "task_name", None)
+                    or DEFAULT_UMA_TASK
+                )
+                self._hessian_calc = build_uma_hessian_calculator(
+                    model_name,
+                    task_name=task_name,
+                    device=str(self.device),
+                )
+            h_uma = compute_uma_analytical_hessian(
+                self._hessian_calc, atoms, device=self.device
+            )
+            return self._add_d3_hessian_if_enabled(atoms, h_uma)
+
+        if base_cls == "MaceModel" or (not self._supplied_model and kind == "mace"):
+            if self._hessian_calc is None:
+                from scgo.calculators.mace_helpers import MACE
+
+                self._hessian_calc = MACE(
+                    model_name=self.mace_model_name,
+                    device=str(self.device),
+                    default_dtype="float64",
+                    dispersion_xc=self.dispersion_xc,
+                )
+            return self._hessian_calc.get_hessian(atoms)
+
+        return None
 
     def relax_batch(
         self, atoms_list: Sequence[Atoms], steps: int | None = None
@@ -1034,20 +1227,19 @@ class TorchSimBatchRelaxer:
             return left + right
 
     def _prepare_batch_atoms(
-        self, atoms_list: Sequence[Atoms]
-    ) -> tuple[list[Atoms], list[Atoms], object]:
-        """Prepare ASE atoms for TorchSim (metatomic cell + optional FixAtoms).
+        self,
+        atoms_list: Sequence[Atoms],
+        *,
+        always_state: bool = False,
+    ) -> tuple[list[Atoms], Any]:
+        """Prepare ASE atoms for TorchSim (constraints + FairChem extras).
 
         Returns:
-            ``(atoms_seq, reference_atoms, system_in)`` where ``system_in`` is either
-            the ASE list or a ``SimState`` with TorchSim ``FixAtoms`` attached.
+            ``(atoms_seq, system_in)`` where ``system_in`` is either ``atoms_seq``
+            or an initialized ``SimState`` when constraints, FairChem extras, or
+            ``always_state=True`` require one.
         """
         atoms_seq = list(atoms_list)
-        reference_atoms = list(atoms_list)
-        if self._uses_metatomic_model():
-            atoms_seq = [
-                _prepare_atoms_for_metatomic_torchsim(atoms) for atoms in atoms_seq
-            ]
 
         # torch_sim.initialize_state ignores ASE constraints; map FixAtoms,
         # FixBondLengths, and optional point-group projection -> TorchSim.
@@ -1078,7 +1270,7 @@ class TorchSimBatchRelaxer:
         ]
         fairchem_extras = self._build_fairchem_charge_spin_extras(atoms_seq)
         system_in: Any
-        if batch_constraints or fairchem_extras is not None:
+        if always_state or batch_constraints or fairchem_extras is not None:
             system_in = self._ts.initialize_state(
                 atoms_seq,
                 dev,
@@ -1092,22 +1284,21 @@ class TorchSimBatchRelaxer:
                 system_in.system_extras["spin"] = spins
         else:
             system_in = atoms_seq
-        return atoms_seq, reference_atoms, system_in
+        return atoms_seq, system_in
 
     def _results_from_static_props(
         self,
         props: Sequence[dict[str, Any]],
         *,
         atoms_seq: Sequence[Atoms],
-        reference_atoms: Sequence[Atoms],
     ) -> list[tuple[float, Atoms]]:
         """Map ``ts.static`` property dicts onto ASE ``(energy, atoms)`` results."""
-        if len(props) != len(reference_atoms):
+        if len(props) != len(atoms_seq):
             raise SCGORuntimeError(
                 "TorchSim static returned mismatched counts for atoms and energies"
             )
 
-        self.last_batch_relax_steps = [0] * len(reference_atoms)
+        self.last_batch_relax_steps = [0] * len(atoms_seq)
         results: list[tuple[float, Atoms]] = []
         for idx, prop in enumerate(props):
             energy_t = prop.get("potential_energy")
@@ -1128,11 +1319,10 @@ class TorchSimBatchRelaxer:
             )
             _finalize_torchsim_atoms(
                 out,
-                reference_atoms[idx],
+                atoms_seq[idx],
                 energy,
                 forces=forces,
                 relaxation_steps=0,
-                restore_metatomic_cell=self._uses_metatomic_model(),
             )
             results.append((energy, out))
         return results
@@ -1147,7 +1337,7 @@ class TorchSimBatchRelaxer:
         ``optimize(max_steps=0)``, positions are not updated and forces match the
         input geometry (ASE calculator semantics).
         """
-        atoms_seq, reference_atoms, system_in = self._prepare_batch_atoms(atoms_list)
+        atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
         logger.debug("Running TorchSim single-point evaluation via static()")
         # Persistent BinningAutoBatcher when native batching was enabled; else False.
         static_batcher = getattr(self, "_static_batcher", None)
@@ -1168,9 +1358,7 @@ class TorchSimBatchRelaxer:
                 "batch (%s); resetting batchers and re-probing GPU memory"
             ),
         )
-        return self._results_from_static_props(
-            props, atoms_seq=atoms_seq, reference_atoms=reference_atoms
-        )
+        return self._results_from_static_props(props, atoms_seq=atoms_seq)
 
     def _run_with_max_metric_retry(
         self,
@@ -1178,6 +1366,8 @@ class TorchSimBatchRelaxer:
         fn: Any,
         *,
         max_metric_warning: str,
+        batcher_override: Any = None,
+        probe_cap_override: int | None = None,
     ) -> Any:
         """Run ``fn``; on sticky max_metric, release GPU memory and reprobe once.
 
@@ -1185,13 +1375,27 @@ class TorchSimBatchRelaxer:
         it once, releases memory once, and retries or splits the batch.
         """
         try:
-            return self._call_torchsim_quiet(kind, fn)
+            return self._call_torchsim_quiet(
+                kind,
+                fn,
+                batcher_override=batcher_override,
+                probe_cap_override=probe_cap_override,
+            )
         except ValueError as exc:
             if not self._is_max_metric_value_error(exc):
                 raise
             logger.warning(max_metric_warning, exc)
             self._reset_and_reprobe()
-            return self._call_torchsim_quiet(kind, fn)
+            if batcher_override is not None and hasattr(
+                batcher_override, "max_memory_scaler"
+            ):
+                batcher_override.max_memory_scaler = None
+            return self._call_torchsim_quiet(
+                kind,
+                fn,
+                batcher_override=batcher_override,
+                probe_cap_override=probe_cap_override,
+            )
 
     @staticmethod
     def _is_max_metric_value_error(exc: BaseException) -> bool:
@@ -1202,16 +1406,42 @@ class TorchSimBatchRelaxer:
         """Atom count cap passed to the native InFlight/Binning probe."""
         return int(self.max_atoms_to_try or self.expected_max_atoms or 50_000)
 
-    def _call_torchsim_quiet(self, kind: str, fn: Any) -> Any:
+    def _call_torchsim_quiet(
+        self,
+        kind: str,
+        fn: Any,
+        *,
+        batcher_override: Any = None,
+        probe_cap_override: int | None = None,
+    ) -> Any:
         """Run ``fn`` while suppressing torch-sim Model Memory Estimation prints.
 
         Emits one INFO summary the first time the corresponding native batcher
         gains a ``max_memory_scaler``. Captured probe lines are re-logged at DEBUG.
         """
+        _register_torchsim_warning_filters()
         captured: list[str] = []
-        with suppress_matching_stdout(_MODEL_MEMORY_ESTIMATION, captured=captured):
-            result = fn()
-        self._maybe_announce_autobatcher(kind, captured)
+        runners_logger = logging.getLogger("torch_sim.runners")
+        runners_logger.addFilter(_UNCONVERGED_RUNNERS_LOG_FILTER)
+        try:
+            with (
+                warnings.catch_warnings(),
+                suppress_matching_stdout(_MODEL_MEMORY_ESTIMATION, captured=captured),
+            ):
+                warnings.filterwarnings(
+                    "ignore",
+                    message=_UNCONVERGED_MAX_STEPS_RE,
+                    category=UserWarning,
+                )
+                result = fn()
+        finally:
+            runners_logger.removeFilter(_UNCONVERGED_RUNNERS_LOG_FILTER)
+        self._maybe_announce_autobatcher(
+            kind,
+            captured,
+            batcher_override=batcher_override,
+            probe_cap_override=probe_cap_override,
+        )
         drain_inductor_filelock_summary(logger)
         return result
 
@@ -1223,15 +1453,25 @@ class TorchSimBatchRelaxer:
             self._announced_autobatcher_kinds = set()
             return self._announced_autobatcher_kinds
 
-    def _maybe_announce_autobatcher(self, kind: str, captured: list[str]) -> None:
+    def _maybe_announce_autobatcher(
+        self,
+        kind: str,
+        captured: list[str],
+        *,
+        batcher_override: Any = None,
+        probe_cap_override: int | None = None,
+    ) -> None:
         """Log a one-line autobatcher summary once per kind/scaler generation."""
         if captured and logger.isEnabledFor(logging.DEBUG):
             for line in captured:
                 logger.debug("%s", line.rstrip("\n"))
 
-        batcher_attr = "_optimize_batcher" if kind == "relax" else "_static_batcher"
-        batcher = getattr(self, batcher_attr, None)
-        if batcher is None:
+        if batcher_override is not None:
+            batcher = batcher_override
+        else:
+            batcher_attr = "_optimize_batcher" if kind == "relax" else "_static_batcher"
+            batcher = getattr(self, batcher_attr, None)
+        if batcher is None or isinstance(batcher, bool):
             return
         scaler = getattr(batcher, "max_memory_scaler", None)
         announced = self._announced_kinds()
@@ -1243,7 +1483,11 @@ class TorchSimBatchRelaxer:
             "(probe cap %d atoms)",
             kind,
             float(scaler),
-            self._autobatcher_probe_cap(),
+            int(
+                probe_cap_override
+                if probe_cap_override is not None
+                else self._autobatcher_probe_cap()
+            ),
         )
 
     def _reset_and_reprobe(self) -> None:
@@ -1257,6 +1501,8 @@ class TorchSimBatchRelaxer:
         The allocator is also freed so the re-probe starts on a clean GPU.
         """
         self.max_memory_scaler = None
+        self._neb_max_memory_scaler = None
+        self._neb_scaler_cap_atoms = None
         for batcher_attr in ("_optimize_batcher", "_static_batcher"):
             batcher = getattr(self, batcher_attr, None)
             if batcher is not None:
@@ -1284,7 +1530,7 @@ class TorchSimBatchRelaxer:
         if max_steps_now == 0:
             return self._single_point_batch(atoms_list)
 
-        _, reference_atoms, system_in = self._prepare_batch_atoms(atoms_list)
+        atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
 
         def _optimize_once():
             return self._ts.optimize(  # type: ignore[call-arg]
@@ -1359,15 +1605,708 @@ class TorchSimBatchRelaxer:
             # the input so optimize and static share one output contract.
             _finalize_torchsim_atoms(
                 relaxed,
-                reference_atoms[idx],
+                atoms_seq[idx],
                 energy,
                 forces=forces_list[idx] if forces_list is not None else None,
                 relaxation_steps=batch_steps,
                 reattach_metadata=True,
-                restore_metatomic_cell=self._uses_metatomic_model(),
             )
             results.append((energy, relaxed))
         return results
+
+    def relax_neb_bands(
+        self,
+        bands: Sequence[Sequence[Atoms]],
+        *,
+        fmax: float,
+        max_steps: int,
+        spring_constant: float = 0.1,
+        climb: bool = False,
+        two_stage: Sequence[bool] | bool = False,
+        max_concurrent_bands: int | None = None,
+        max_batch_atoms: int | None = None,
+    ) -> list[NebBandRelaxOutput]:
+        """Optimize one or more NEB bands on GPU/CPU using native TorchSim NEB forces.
+
+        Each band is grouped under a contiguous ``SimState.group_idx`` so FIRE
+        couples velocity mixing and step sizes across all images of a band while
+        :class:`torch_sim.InFlightAutoBatcher` retires converged bands immediately.
+
+        Args:
+            bands: Sequence of NEB bands (each ``[reactant, img_1, ..., product]``
+                with at least 3 images of identical atom count and numbers).
+            fmax: Per-atom NEB force convergence threshold in eV/Å.
+            max_steps: Total step budget per band.
+            spring_constant: Scalar spring constant in eV/Å².
+            climb: Enable climbing image on the highest-energy interior image.
+            two_stage: Per-band or scalar flag running a coarse Stage-1 valley
+                pre-relaxation (``climb=False``, ``max(fmax, 0.30)``, up to
+                ``min(200, max_steps // 4)`` steps) followed by Stage 2
+                (``climb=True`` to ``fmax`` for the remaining step budget).
+            max_concurrent_bands: Optional cap on how many bands share an active
+                batch simultaneously.
+            max_batch_atoms: Optional cap on total atoms across all images in an
+                active batch simultaneously.
+
+        Returns:
+            One ``NebBandRelaxOutput`` per input band, in input order.
+        """
+        if not bands:
+            return []
+        if not (math.isfinite(fmax) and fmax > 0):
+            raise SCGOValidationError(f"fmax must be finite and positive, got {fmax}")
+        if not (math.isfinite(spring_constant) and spring_constant >= 0):
+            raise SCGOValidationError(
+                f"spring_constant must be finite and >= 0, got {spring_constant}"
+            )
+        max_steps_i = int(max_steps)
+        band_lists = [list(b) for b in bands]
+        for band_i, band in enumerate(band_lists):
+            if len(band) < 3:
+                raise SCGOValidationError(
+                    f"NEB band {band_i} requires at least 3 images, got {len(band)}"
+                )
+            n0 = len(band[0])
+            nums0 = band[0].numbers
+            for img_i, img in enumerate(band[1:], start=1):
+                if len(img) != n0 or not np.array_equal(img.numbers, nums0):
+                    raise SCGOValidationError(
+                        f"NEB band {band_i} image {img_i} does not match image 0 "
+                        "atom count or atomic numbers"
+                    )
+
+        if isinstance(two_stage, bool):
+            two_flags = [
+                bool(two_stage and climb and max_steps_i >= 2) for _ in band_lists
+            ]
+        else:
+            if len(two_stage) != len(band_lists):
+                raise SCGOValidationError(
+                    f"two_stage length ({len(two_stage)}) must match bands ({len(band_lists)})"
+                )
+            two_flags = [
+                bool(flag and climb and max_steps_i >= 2) for flag in two_stage
+            ]
+
+        outputs: list[NebBandRelaxOutput | None] = [None] * len(band_lists)
+        single_indices = [i for i, flag in enumerate(two_flags) if not flag]
+        two_indices = [i for i, flag in enumerate(two_flags) if flag]
+
+        if single_indices:
+            single_outs = self._relax_neb_subset_recovering(
+                [band_lists[i] for i in single_indices],
+                fmax=float(fmax),
+                max_steps=max_steps_i,
+                spring_constant=float(spring_constant),
+                climb=bool(climb),
+                two_stage=False,
+                max_concurrent_bands=max_concurrent_bands,
+                max_batch_atoms=max_batch_atoms,
+                same_batch_retry=True,
+            )
+            for idx, out in zip(single_indices, single_outs, strict=True):
+                outputs[idx] = out
+
+        if two_indices:
+            two_outs = self._relax_neb_subset_recovering(
+                [band_lists[i] for i in two_indices],
+                fmax=float(fmax),
+                max_steps=max_steps_i,
+                spring_constant=float(spring_constant),
+                climb=True,
+                two_stage=True,
+                max_concurrent_bands=max_concurrent_bands,
+                max_batch_atoms=max_batch_atoms,
+                same_batch_retry=True,
+            )
+            for idx, out in zip(two_indices, two_outs, strict=True):
+                outputs[idx] = out
+
+        return [out for out in outputs if out is not None]
+
+    def _relax_neb_subset_recovering(
+        self,
+        bands: list[list[Atoms]],
+        **subset_kwargs: Any,
+    ) -> list[NebBandRelaxOutput]:
+        """Run ``_relax_neb_subset_once`` with GPU cache release and half-split OOM retry."""
+        same_batch_retry = bool(subset_kwargs.pop("same_batch_retry", True))
+        try:
+            return self._relax_neb_subset_once(bands, **subset_kwargs)
+        except (MemoryError, RuntimeError) as exc:
+            if not is_cuda_oom_error(exc):
+                raise
+            self._neb_max_memory_scaler = None
+            self._neb_scaler_cap_atoms = None
+            report = release_gpu_memory(logger=logger)
+            if same_batch_retry:
+                logger.warning(
+                    "TorchSim NEB batch of %d band(s) ran out of GPU memory (%s). "
+                    "%s. Retrying the same batch.",
+                    len(bands),
+                    exc,
+                    report,
+                )
+                return self._relax_neb_subset_recovering(
+                    bands, same_batch_retry=False, **subset_kwargs
+                )
+            if len(bands) == 1:
+                logger.warning(
+                    "TorchSim NEB single band still ran out of GPU memory (%s). %s.",
+                    exc,
+                    report,
+                )
+                return [
+                    NebBandRelaxOutput(
+                        images=[copy_atoms(img) for img in bands[0]],
+                        energies=[],
+                        converged=False,
+                        final_fmax=None,
+                        steps_taken=0,
+                        force_calls=0,
+                        failed=True,
+                        error=str(exc),
+                    )
+                ]
+            mid = len(bands) // 2
+            logger.warning(
+                "TorchSim NEB batch of %d band(s) still does not fit after "
+                "releasing GPU caches (%s). %s. Retrying as %d and %d.",
+                len(bands),
+                exc,
+                report,
+                mid,
+                len(bands) - mid,
+            )
+            return self._relax_neb_subset_recovering(
+                bands[:mid], same_batch_retry=True, **subset_kwargs
+            ) + self._relax_neb_subset_recovering(
+                bands[mid:], same_batch_retry=True, **subset_kwargs
+            )
+
+    @staticmethod
+    def _unwrap_periodic_neb_band(band: Sequence[Atoms]) -> list[Atoms]:
+        """Unwrap consecutive periodic NEB images so ``pos[k] - pos[k-1]`` matches MIC.
+
+        TorchSim 0.7.0 ``neb_forces`` computes neighbor image differences in raw
+        Cartesian coordinates without ``_minimum_image``, whereas ASE's
+        ``NEB.interpolate(..., mic=True)`` leaves ``band[-1]`` wrapped in its
+        original cell image. Shifting images by integer periodic lattice vectors
+        preserves exact PES energy/force invariance while keeping the NEB chain
+        continuous across cell boundaries.
+        """
+        out = list(band)
+        if len(out) < 2 or not any(bool(x) for x in out[0].pbc):
+            return out
+        cell = np.asarray(out[0].cell.array, dtype=float)
+        pbc = np.asarray(out[0].pbc, dtype=bool)
+        moiety_breaks_mic = bool(out[-1].info.get("scgo_moiety_breaks_mic"))
+        fixed_idx = collect_ase_fixatoms_indices(out[0]) if moiety_breaks_mic else []
+        prev_pos = np.asarray(out[0].get_positions(), dtype=float)
+        for k in range(1, len(out)):
+            curr_pos = np.asarray(out[k].get_positions(), dtype=float)
+            if moiety_breaks_mic:
+                if not fixed_idx:
+                    prev_pos = curr_pos
+                    continue
+                dr_sub = curr_pos[fixed_idx] - prev_pos[fixed_idx]
+                dr_mic, _ = find_mic(dr_sub, cell=cell, pbc=pbc)
+                if np.any(np.abs(dr_mic - dr_sub) > 1e-8):
+                    new_pos = curr_pos.copy()
+                    new_pos[fixed_idx] = prev_pos[fixed_idx] + dr_mic
+                    img_copy = copy_atoms(out[k])
+                    img_copy.set_positions(new_pos, apply_constraint=False)
+                    out[k] = img_copy
+                    curr_pos = new_pos
+                prev_pos = curr_pos
+                continue
+
+            dr_raw = curr_pos - prev_pos
+            dr_mic, _ = find_mic(dr_raw, cell=cell, pbc=pbc)
+            if np.any(np.abs(dr_mic - dr_raw) > 1e-8):
+                new_pos = prev_pos + dr_mic
+                img_copy = copy_atoms(out[k])
+                img_copy.set_positions(new_pos, apply_constraint=False)
+                out[k] = img_copy
+                curr_pos = new_pos
+            prev_pos = curr_pos
+        return out
+
+    def _build_grouped_neb_state(
+        self, bands: Sequence[Sequence[Atoms]]
+    ) -> tuple[list[Atoms], Any, list[int], list[int]]:
+        """Flatten ``bands`` into one grouped ``SimState`` with band ID and role extras."""
+        unwrapped_bands = [self._unwrap_periodic_neb_band(band) for band in bands]
+        flat_atoms = [img for band in unwrapped_bands for img in band]
+        atoms_seq, state = self._prepare_batch_atoms(flat_atoms, always_state=True)
+        band_sizes = [len(band) for band in unwrapped_bands]
+        band_atoms = [sum(len(img) for img in band) for band in unwrapped_bands]
+        band_ids = [b for b, size in enumerate(band_sizes) for _ in range(size)]
+        band_roles = [
+            -1 if idx == 0 else (1 if idx == size - 1 else 0)
+            for size in band_sizes
+            for idx in range(size)
+        ]
+        band_id_t = torch.tensor(band_ids, dtype=torch.long, device=self.device)
+        band_role_t = torch.tensor(band_roles, dtype=torch.long, device=self.device)
+        state.group_idx = band_id_t.clone()
+        state.system_extras["scgo_band_id"] = band_id_t
+        state.system_extras["scgo_band_role"] = band_role_t
+        return atoms_seq, state, band_sizes, band_atoms
+
+    def _run_neb_stage(
+        self,
+        state_in: Any,
+        *,
+        n_bands: int,
+        band_atoms: Sequence[int],
+        fmax: float,
+        stage_max_steps: int,
+        spring_constant: float,
+        climb: bool,
+        band_caps: Sequence[int] | None,
+        max_concurrent_bands: int | None,
+        max_batch_atoms: int | None,
+    ) -> tuple[Any, list[int]]:
+        """Execute one ``ts.optimize`` NEB pass and return ``(final_state, band_steps)``."""
+        neb_model_cls = _tracked_neb_model_cls()
+        neb_model = neb_model_cls(
+            self.model,
+            n_bands=n_bands,
+            spring_constant=spring_constant,
+            climb=climb,
+        )
+        band_caps_t = (
+            torch.tensor(list(band_caps), dtype=torch.long, device=self.device)
+            if band_caps is not None
+            else None
+        )
+
+        def _neb_convergence_fn(st: Any, last_energy: Any = None) -> Any:
+            _ = last_energy
+            sys_fmax = self._ts.system_wise_max_force(st)
+            conv = sys_fmax < float(fmax)
+            nonfinite_groups = (
+                torch.zeros(st.n_groups, dtype=torch.long, device=st.device).index_add(
+                    0, st.group_idx, (~torch.isfinite(sys_fmax)).long()
+                )
+                > 0
+            )
+            done = conv | nonfinite_groups[st.group_idx]
+            if band_caps_t is not None:
+                band_ids = st.system_extras["scgo_band_id"]
+                done = done | (neb_model.band_steps[band_ids] >= band_caps_t[band_ids])
+            return done
+
+        max_band_atoms = max(band_atoms) if band_atoms else 1
+        explicit_atom_cap: int | None = None
+        if max_batch_atoms is not None and int(max_batch_atoms) > 0:
+            explicit_atom_cap = int(max_batch_atoms)
+        if max_concurrent_bands is not None and int(max_concurrent_bands) > 0:
+            band_atom_cap = int(max_concurrent_bands) * max_band_atoms
+            explicit_atom_cap = (
+                band_atom_cap
+                if explicit_atom_cap is None
+                else min(explicit_atom_cap, band_atom_cap)
+            )
+
+        device_type = torch.device(self.device).type
+        total_neb_atoms = sum(band_atoms) if band_atoms else max_band_atoms
+        probe_cap = min(self._autobatcher_probe_cap(), total_neb_atoms)
+        if explicit_atom_cap is not None:
+            probe_cap = min(probe_cap, explicit_atom_cap)
+        probe_cap = max(probe_cap, max_band_atoms)
+
+        neb_batcher: Any
+        if device_type == "cuda" and self.autobatcher is not False:
+            cached_scaler: float | None = None
+            if (
+                self._neb_max_memory_scaler is not None
+                and self._neb_scaler_cap_atoms is not None
+                and (
+                    (
+                        explicit_atom_cap is None
+                        and self._neb_scaler_cap_atoms >= probe_cap
+                    )
+                    or self._neb_scaler_cap_atoms == probe_cap
+                )
+            ):
+                cached_scaler = self._neb_max_memory_scaler
+            elif self.max_memory_scaler is not None and explicit_atom_cap is None:
+                cached_scaler = float(self.max_memory_scaler)
+            neb_batcher = self._ts.InFlightAutoBatcher(
+                model=neb_model,
+                memory_scales_with=cast(Any, self.memory_scales_with),
+                cutoff=self.cutoff,
+                max_memory_scaler=cached_scaler,
+                max_atoms_to_try=probe_cap,
+                max_memory_padding=self.max_memory_padding,
+            )
+        elif explicit_atom_cap is not None:
+            neb_batcher = self._ts.InFlightAutoBatcher(
+                model=neb_model,
+                memory_scales_with="n_atoms",
+                cutoff=self.cutoff,
+                max_memory_scaler=float(max(explicit_atom_cap, max_band_atoms)),
+                max_memory_padding=1.0,
+            )
+        else:
+            neb_batcher = False
+
+        neb_optimizer = (
+            self.optimizer
+            if self.optimizer
+            in {self._ts.Optimizer.fire, self._ts.Optimizer.gradient_descent}
+            else self._ts.Optimizer.fire
+        )
+        run_kw: dict[str, Any] = {}
+        if self.init_kwargs and neb_optimizer == self._ts.Optimizer.fire:
+            init_kw = {
+                k: v
+                for k, v in self.init_kwargs.items()
+                if k in {"dt_start", "alpha_start"}
+            }
+            if init_kw:
+                run_kw["init_kwargs"] = init_kw
+        if self.optimizer_kwargs:
+            run_kw.update(self.optimizer_kwargs)
+        if self.runner_kwargs and "steps_between_swaps" in self.runner_kwargs:
+            run_kw["steps_between_swaps"] = self.runner_kwargs["steps_between_swaps"]
+        else:
+            run_kw["steps_between_swaps"] = 1
+
+        def _optimize_neb_once() -> Any:
+            neb_model.reset_step_tracking()
+            return self._ts.optimize(  # type: ignore[call-arg]
+                system=state_in,
+                model=neb_model,
+                optimizer=neb_optimizer,
+                convergence_fn=_neb_convergence_fn,
+                max_steps=int(stage_max_steps),
+                autobatcher=neb_batcher,
+                **run_kw,
+            )
+
+        final_state = self._run_with_max_metric_retry(
+            "neb",
+            _optimize_neb_once,
+            max_metric_warning=(
+                "Cached/sticky max_memory_scaler too tight for NEB batch (%s); "
+                "resetting batchers and re-probing GPU memory"
+            ),
+            batcher_override=neb_batcher,
+            probe_cap_override=probe_cap,
+        )
+
+        if (
+            device_type == "cuda"
+            and explicit_atom_cap is None
+            and isinstance(neb_batcher, self._ts.InFlightAutoBatcher)
+            and neb_batcher.max_memory_scaler is not None
+            and (
+                self._neb_scaler_cap_atoms is None
+                or probe_cap >= self._neb_scaler_cap_atoms
+            )
+        ):
+            self._neb_max_memory_scaler = float(neb_batcher.max_memory_scaler)
+            self._neb_scaler_cap_atoms = probe_cap
+
+        steps_taken = [int(v) for v in neb_model.band_steps.detach().cpu().tolist()]
+        return final_state, steps_taken
+
+    def _relax_neb_subset_once(
+        self,
+        bands: list[list[Atoms]],
+        *,
+        fmax: float,
+        max_steps: int,
+        spring_constant: float,
+        climb: bool,
+        two_stage: bool,
+        max_concurrent_bands: int | None,
+        max_batch_atoms: int | None,
+    ) -> list[NebBandRelaxOutput]:
+        """Optimize a homogeneous stage-mode subset of NEB bands."""
+        from torch_sim.workflows.neb import neb_forces  # type: ignore
+
+        atoms_seq, initial_state, band_sizes, band_atoms = (
+            self._build_grouped_neb_state(bands)
+        )
+        n_bands = len(bands)
+
+        if max_steps <= 0:
+            sp_results = self._single_point_batch(atoms_seq)
+            sp_energies = [float(e) for e, _ in sp_results]
+            raw_forces_np = np.vstack([at.arrays["forces"] for _, at in sp_results])
+            energy_t = torch.tensor(sp_energies, dtype=self.dtype, device=self.device)
+            raw_forces_t = torch.tensor(
+                raw_forces_np, dtype=self.dtype, device=self.device
+            )
+            if initial_state.constraints:
+                for con in initial_state.constraints:
+                    con.adjust_forces(initial_state, raw_forces_t)
+            neb_f = neb_forces(
+                initial_state,
+                energy_t,
+                raw_forces_t,
+                spring_constant=spring_constant,
+                climb=climb,
+            )
+            if initial_state.constraints:
+                for con in initial_state.constraints:
+                    con.adjust_forces(initial_state, neb_f)
+            atom_norms = torch.linalg.vector_norm(neb_f, dim=1)
+            sys_fmax_t = torch.zeros(
+                initial_state.n_systems, dtype=self.dtype, device=self.device
+            ).scatter_reduce(
+                0,
+                initial_state.system_idx,
+                atom_norms,
+                reduce="amax",
+                include_self=True,
+            )
+            sys_fmax_list = [float(v) for v in sys_fmax_t.detach().cpu().tolist()]
+            out_atoms = [at for _, at in sp_results]
+            return self._unpack_neb_band_outputs(
+                out_atoms=out_atoms,
+                atoms_seq=atoms_seq,
+                energies=sp_energies,
+                sys_fmax_list=sys_fmax_list,
+                band_sizes=band_sizes,
+                steps_per_band=[0] * n_bands,
+                calls_per_band=[1] * n_bands,
+                fmax=fmax,
+                reattach_metadata=False,
+            )
+
+        if not two_stage:
+            final_state, steps1 = self._run_neb_stage(
+                initial_state,
+                n_bands=n_bands,
+                band_atoms=band_atoms,
+                fmax=fmax,
+                stage_max_steps=max_steps,
+                spring_constant=spring_constant,
+                climb=climb,
+                band_caps=None,
+                max_concurrent_bands=max_concurrent_bands,
+                max_batch_atoms=max_batch_atoms,
+            )
+            calls1 = [s + 1 for s in steps1]
+            return self._outputs_from_final_neb_state(
+                final_state,
+                atoms_seq=atoms_seq,
+                band_sizes=band_sizes,
+                steps_per_band=steps1,
+                calls_per_band=calls1,
+                fmax=fmax,
+            )
+
+        stage1_cap = (
+            max(1, min(200, max_steps // 4))
+            if max_steps >= 8
+            else max(1, max_steps // 2)
+        )
+        stage1_fmax = max(float(fmax), 0.30)
+        stage1_state, steps1 = self._run_neb_stage(
+            initial_state,
+            n_bands=n_bands,
+            band_atoms=band_atoms,
+            fmax=stage1_fmax,
+            stage_max_steps=stage1_cap,
+            spring_constant=spring_constant,
+            climb=False,
+            band_caps=None,
+            max_concurrent_bands=max_concurrent_bands,
+            max_batch_atoms=max_batch_atoms,
+        )
+        calls1 = [s + 1 for s in steps1]
+        s1_sys_fmax = [
+            float(v)
+            for v in self._ts.system_wise_max_force(stage1_state)
+            .detach()
+            .cpu()
+            .tolist()
+        ]
+        offset = 0
+        s1_finite_bands: list[int] = []
+        for b, size in enumerate(band_sizes):
+            if all(math.isfinite(v) for v in s1_sys_fmax[offset : offset + size]):
+                s1_finite_bands.append(b)
+            offset += size
+
+        if not s1_finite_bands:
+            return self._outputs_from_final_neb_state(
+                stage1_state,
+                atoms_seq=atoms_seq,
+                band_sizes=band_sizes,
+                steps_per_band=steps1,
+                calls_per_band=calls1,
+                fmax=fmax,
+            )
+
+        if len(s1_finite_bands) < n_bands:
+            return [
+                self._relax_neb_subset_once(
+                    [bands[b]],
+                    fmax=fmax,
+                    max_steps=max_steps,
+                    spring_constant=spring_constant,
+                    climb=climb,
+                    two_stage=True,
+                    max_concurrent_bands=max_concurrent_bands,
+                    max_batch_atoms=max_batch_atoms,
+                )[0]
+                for b in range(n_bands)
+            ]
+
+        stage2_in = self._ts.SimState.from_state(stage1_state)
+        stage2_caps = [max(1, max_steps - s) for s in steps1]
+        final_state, steps2 = self._run_neb_stage(
+            stage2_in,
+            n_bands=n_bands,
+            band_atoms=band_atoms,
+            fmax=fmax,
+            stage_max_steps=max(stage2_caps),
+            spring_constant=spring_constant,
+            climb=True,
+            band_caps=stage2_caps,
+            max_concurrent_bands=max_concurrent_bands,
+            max_batch_atoms=max_batch_atoms,
+        )
+        total_steps = [s1 + s2 for s1, s2 in zip(steps1, steps2, strict=True)]
+        total_calls = [c1 + s2 + 1 for c1, s2 in zip(calls1, steps2, strict=True)]
+        return self._outputs_from_final_neb_state(
+            final_state,
+            atoms_seq=atoms_seq,
+            band_sizes=band_sizes,
+            steps_per_band=total_steps,
+            calls_per_band=total_calls,
+            fmax=fmax,
+        )
+
+    def _outputs_from_final_neb_state(
+        self,
+        final_state: Any,
+        *,
+        atoms_seq: Sequence[Atoms],
+        band_sizes: Sequence[int],
+        steps_per_band: Sequence[int],
+        calls_per_band: Sequence[int],
+        fmax: float,
+    ) -> list[NebBandRelaxOutput]:
+        """Extract per-band ASE ``Atoms``, true PES energies, and NEB convergence."""
+        energies_t = getattr(final_state, "energy", None)
+        if energies_t is None:
+            raise SCGORuntimeError(
+                "TorchSim NEB optimize did not return energy information"
+            )
+        energies = [
+            float(val) for val in energies_t.detach().cpu().reshape(-1).tolist()
+        ]
+        out_atoms = final_state.to_atoms()
+        if len(out_atoms) != len(atoms_seq) or len(energies) != len(atoms_seq):
+            raise SCGORuntimeError(
+                "TorchSim NEB returned mismatched counts for atoms and energies"
+            )
+        sys_fmax_list = [
+            float(val)
+            for val in self._ts.system_wise_max_force(final_state)
+            .detach()
+            .cpu()
+            .reshape(-1)
+            .tolist()
+        ]
+        return self._unpack_neb_band_outputs(
+            out_atoms=out_atoms,
+            atoms_seq=atoms_seq,
+            energies=energies,
+            sys_fmax_list=sys_fmax_list,
+            band_sizes=band_sizes,
+            steps_per_band=steps_per_band,
+            calls_per_band=calls_per_band,
+            fmax=fmax,
+            reattach_metadata=True,
+        )
+
+    @staticmethod
+    def _unpack_neb_band_outputs(
+        *,
+        out_atoms: Sequence[Atoms],
+        atoms_seq: Sequence[Atoms],
+        energies: Sequence[float],
+        sys_fmax_list: Sequence[float],
+        band_sizes: Sequence[int],
+        steps_per_band: Sequence[int],
+        calls_per_band: Sequence[int],
+        fmax: float,
+        reattach_metadata: bool,
+    ) -> list[NebBandRelaxOutput]:
+        """Slice flat image lists into :class:`NebBandRelaxOutput` records."""
+        band_outputs: list[NebBandRelaxOutput] = []
+        offset = 0
+        for b, size in enumerate(band_sizes):
+            band_imgs: list[Atoms] = []
+            band_e: list[float] = []
+            for sys_i in range(offset, offset + size):
+                img_out = out_atoms[sys_i]
+                energy = float(energies[sys_i])
+                if reattach_metadata:
+                    _finalize_torchsim_atoms(
+                        img_out,
+                        atoms_seq[sys_i],
+                        energy,
+                        reattach_metadata=True,
+                    )
+                    img_out.calc = SinglePointCalculator(img_out, energy=energy)
+                band_imgs.append(img_out)
+                band_e.append(energy)
+            band_sys_fmax = sys_fmax_list[offset : offset + size]
+            offset += size
+            steps_b = int(steps_per_band[b])
+            calls_b = int(calls_per_band[b])
+            non_finite = [v for v in band_sys_fmax if not math.isfinite(v)]
+            if non_finite:
+                bad_val = non_finite[0]
+                band_outputs.append(
+                    NebBandRelaxOutput(
+                        images=band_imgs,
+                        energies=band_e,
+                        converged=False,
+                        final_fmax=bad_val,
+                        steps_taken=steps_b,
+                        force_calls=calls_b,
+                        failed=True,
+                        error=(
+                            f"NEB forces are non-finite (fmax={bad_val!r}); "
+                            "refusing saddle finalization"
+                        ),
+                    )
+                )
+            else:
+                band_fmax = float(max(band_sys_fmax)) if band_sys_fmax else 0.0
+                converged = band_fmax < float(fmax)
+                err = (
+                    None
+                    if converged
+                    else (
+                        f"NEB did not converge after {steps_b} steps "
+                        f"(final_fmax={band_fmax:.6f}, fmax={float(fmax):.6f})"
+                    )
+                )
+                band_outputs.append(
+                    NebBandRelaxOutput(
+                        images=band_imgs,
+                        energies=band_e,
+                        converged=converged,
+                        final_fmax=band_fmax,
+                        steps_taken=steps_b,
+                        force_calls=calls_b,
+                        failed=False,
+                        error=err,
+                    )
+                )
+        return band_outputs
 
     def _uses_metatomic_model(self) -> bool:
         return canonical_model_kind(self.model_kind or "mace") == "upet"

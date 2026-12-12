@@ -55,26 +55,26 @@ _ADSORBATE_SURFACE: dict[str, float] = {
 }
 
 _BARE_GAS: dict[str, float] = {
-    "pair_score_gap_center": 0.30,
-    "pair_score_gap_width": 0.40,
+    "pair_score_gap_center": 0.25,
+    "pair_score_gap_width": 0.45,
     "pair_score_cum_scale": 0.09,
     "pair_score_mismatch_scale": 0.35,
     "pair_score_core_rms_scale": 0.35,
-    "pair_score_w_gap": 0.50,
-    "pair_score_w_distinct": 0.35,
-    "pair_score_w_mismatch": 0.15,
+    "pair_score_w_gap": 0.45,
+    "pair_score_w_distinct": 0.30,
+    "pair_score_w_mismatch": 0.25,
     "pair_score_w_core": 0.0,
 }
 
 _BARE_SURFACE: dict[str, float] = {
-    "pair_score_gap_center": 0.45,
+    "pair_score_gap_center": 0.30,
     "pair_score_gap_width": 0.55,
     "pair_score_cum_scale": 0.12,
     "pair_score_mismatch_scale": 0.45,
     "pair_score_core_rms_scale": 0.45,
-    "pair_score_w_gap": 0.50,
-    "pair_score_w_distinct": 0.35,
-    "pair_score_w_mismatch": 0.15,
+    "pair_score_w_gap": 0.45,
+    "pair_score_w_distinct": 0.30,
+    "pair_score_w_mismatch": 0.25,
     "pair_score_w_core": 0.0,
 }
 

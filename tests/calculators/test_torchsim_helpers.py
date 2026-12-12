@@ -163,7 +163,8 @@ def test_try_extract_torchsim_model_from_upet_calculator():
     assert result == "wrapped"
     fake_metatomic.assert_called_once()
     assert fake_metatomic.call_args[0][0] is atomistic
-    assert neighbors_mod.HAS_NVALCHEMIOPS is False
+    # CUDA nvalchemiops stays enabled for 0D/3D systems in TorchSim 0.7.0.
+    assert neighbors_mod.HAS_NVALCHEMIOPS is True
 
     calc_missing = MagicMock(spec=["_inner"])
     calc_missing._inner = MagicMock(spec=[])
@@ -366,13 +367,13 @@ def test_torchsim_native_batchers_built_on_gpu_with_probe_cap(monkeypatch):
     assert inflight["max_atoms_to_try"] == 256
     assert inflight["max_memory_padding"] == pytest.approx(1.05)
     assert inflight["max_memory_scaler"] is None  # estimated lazily on first use
-    # ``cutoff`` must NOT be forwarded for the default metric.
-    assert "cutoff" not in inflight
+    assert inflight["cutoff"] == pytest.approx(6.0)
+    assert binning["cutoff"] == pytest.approx(6.0)
     assert binning["max_atoms_to_try"] == 256
 
 
-def test_torchsim_native_batchers_forward_cutoff_only_for_n_edges(monkeypatch):
-    """``cutoff`` is only forwarded when ``memory_scales_with == "n_edges"`` (0.6.0 API)."""
+def test_torchsim_native_batchers_forward_custom_cutoff(monkeypatch):
+    """Custom ``cutoff`` is forwarded to both InFlight and Binning batchers."""
     import torch_sim as ts
 
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
@@ -1437,21 +1438,17 @@ def test_torchsim_fixatoms_and_fixbondlengths_together_keeps_frozen_atom_fixed()
     assert relaxed.get_distance(0, 1) == pytest.approx(init_length, abs=1e-5)
 
 
-def test_relax_batch_fixatoms_with_graph_carrying_forces():
-    """Graph-carrying forces + FixAtoms must not crash ts.optimize split/pop.
-
-    Production GPU GO failed with SplitWithSizesBackward0 when FIRE states still
-    had requires_grad and FixAtoms wrote inplace after autobatcher split.
-    """
+def test_relax_batch_fixatoms_with_autograd_forces():
+    """Conservative autograd forces (detached per ModelInterface 0.7.0) + FixAtoms work cleanly."""
     torch = pytest.importorskip("torch")
     pytest.importorskip("torch_sim")
     from ase import Atoms
     from ase.constraints import FixAtoms
-    from torch_sim.models.interface import ModelInterface
+    from torch_sim.models.interface import ModelInterface, _check_output_detached
 
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    class GraphForcesModel(ModelInterface):
+    class AutogradForcesModel(ModelInterface):
         def __init__(self, device, dtype) -> None:
             super().__init__()
             self._device = torch.device(device)
@@ -1466,8 +1463,8 @@ def test_relax_batch_fixatoms_with_graph_carrying_forces():
             per_atom = (pos - 1.5).pow(2).sum(dim=-1)
             energy = torch.zeros(state.n_systems, device=pos.device, dtype=pos.dtype)
             energy = energy.index_add(0, state.system_idx, per_atom)
-            (forces,) = torch.autograd.grad(energy.sum(), pos, create_graph=True)
-            return {"energy": energy, "forces": -forces}
+            (forces,) = torch.autograd.grad(energy.sum(), pos)
+            return {"energy": energy.detach(), "forces": (-forces).detach()}
 
     import numpy as np
 
@@ -1480,9 +1477,16 @@ def test_relax_batch_fixatoms_with_graph_carrying_forces():
         atoms.set_constraint(FixAtoms(indices=[0]))
         return atoms
 
+    import torch_sim as ts
+
+    model = AutogradForcesModel(device="cpu", dtype=torch.float64)
     inputs = [_h2(0.0), _h2(0.3)]
+    _check_output_detached(
+        model.forward(ts.initialize_state(inputs, torch.device("cpu"), torch.float64)),
+        model,
+    )
     relaxer = TorchSimBatchRelaxer(
-        model=GraphForcesModel(device="cpu", dtype=torch.float64),
+        model=model,
         device="cpu",
         dtype=torch.float64,
         force_tol=0.01,
@@ -1819,3 +1823,210 @@ def test_relax_batch_does_not_retry_a_non_oom_runtime_error(monkeypatch):
     with pytest.raises(RuntimeError, match="neighbor list failed"):
         relaxer.relax_batch([Atoms("H", positions=[[0.0, 0.0, 0.0]])])
     assert calls == [1]
+
+
+def test_unconverged_max_steps_warnings_and_logs_are_suppressed(caplog):
+    """TorchSim 0.7.0 max_steps UserWarning and torch_sim.runners warning are silenced."""
+    import logging
+    import warnings
+
+    import torch
+    from ase import Atoms
+    from torch_sim.models.interface import ModelInterface
+
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    class _SteepModel(ModelInterface):
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_forces = True
+            self._compute_stress = False
+
+        def forward(self, state, **_kwargs):
+            pos = state.positions
+            e = torch.zeros(state.n_systems, dtype=pos.dtype, device=pos.device)
+            e.index_add_(0, state.system_idx, (pos**2).sum(dim=1))
+            return {"energy": e, "forces": -2.0 * pos}
+
+    relaxer = TorchSimBatchRelaxer(
+        model=_SteepModel(),
+        device="cpu",
+        dtype=torch.float64,
+        force_tol=1e-9,
+        max_steps=1,
+    )
+    atoms = Atoms("H", positions=[[2.0, 0.0, 0.0]], cell=[10, 10, 10], pbc=False)
+    with (
+        warnings.catch_warnings(record=True) as caught,
+        caplog.at_level(logging.WARNING, logger="torch_sim.runners"),
+    ):
+        warnings.simplefilter("always")
+        relaxer.relax_batch([atoms], steps=1)
+
+    unconverged_warns = [w for w in caught if "without converging" in str(w.message)]
+    assert unconverged_warns == []
+    assert "without converging" not in caplog.text
+
+
+def test_relaxer_get_hessian_dispatches_across_all_backends(monkeypatch):
+    """``TorchSimBatchRelaxer.get_hessian`` routes custom, Metatomic, FairChem, MACE, and fallback models."""
+    import numpy as np
+    import torch
+    from ase import Atoms
+    from torch_sim.models.interface import ModelInterface
+
+    import scgo.calculators.uma_helpers as uma_mod
+    import scgo.calculators.upet_helpers as upet_mod
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    eye6 = np.eye(6, dtype=np.float64)
+
+    class _PlainCustomModel(ModelInterface):
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_forces = True
+            self._compute_stress = False
+
+        def forward(self, state, **_kwargs):
+            n_sys = state.n_systems
+            return {
+                "energy": torch.zeros(n_sys, dtype=torch.float64),
+                "forces": torch.zeros_like(state.positions),
+            }
+
+    # Unknown custom ModelInterface without get_hessian returns None (triggers FD backup)
+    rel_plain = TorchSimBatchRelaxer(
+        model=_PlainCustomModel(), device="cpu", dtype=torch.float64
+    )
+    assert rel_plain.get_hessian(atoms) is None
+
+    # Custom ModelInterface with get_hessian returns its analytical matrix
+    custom_with_h = _PlainCustomModel()
+    custom_with_h.get_hessian = lambda _a: 2.0 * eye6  # type: ignore[attr-defined]
+    rel_custom = TorchSimBatchRelaxer(
+        model=custom_with_h, device="cpu", dtype=torch.float64
+    )
+    h_custom = rel_custom.get_hessian(atoms)
+    assert h_custom is not None
+    np.testing.assert_allclose(h_custom, 2.0 * eye6)
+
+    # MetatomicModel routes to compute_metatomic_analytical_hessian without reloading
+    MetatomicModel = type("MetatomicModel", (_PlainCustomModel,), {})
+    monkeypatch.setattr(
+        upet_mod,
+        "compute_metatomic_analytical_hessian",
+        lambda _mm, _a: 3.0 * eye6,
+    )
+    rel_upet = TorchSimBatchRelaxer(
+        model=MetatomicModel(), model_kind="upet", device="cpu", dtype=torch.float64
+    )
+    h_upet = rel_upet.get_hessian(atoms)
+    assert h_upet is not None
+    np.testing.assert_allclose(h_upet, 3.0 * eye6)
+
+    # FairChemModel routes to build_uma_hessian_calculator + compute_uma_analytical_hessian
+    FairChemModel = type("FairChemModel", (_PlainCustomModel,), {})
+    monkeypatch.setattr(
+        uma_mod, "build_uma_hessian_calculator", lambda *_a, **_k: "fake_uma_hc"
+    )
+    monkeypatch.setattr(
+        uma_mod,
+        "compute_uma_analytical_hessian",
+        lambda hc, _a, **_k: (4.0 * eye6 if hc == "fake_uma_hc" else eye6),
+    )
+    rel_uma = TorchSimBatchRelaxer(
+        model=FairChemModel(),
+        model_kind="fairchem",
+        fairchem_model_name="uma-s-1p2p1",
+        fairchem_task_name="oc25",
+        device="cpu",
+        dtype=torch.float64,
+    )
+    h_uma = rel_uma.get_hessian(atoms)
+    assert h_uma is not None
+    np.testing.assert_allclose(h_uma, 4.0 * eye6)
+
+    # SumModel unwrapping + r2SCAN-D3 Hessian addition when dispersion_xc is enabled
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import scgo.calculators.mace_helpers as mace_mod
+    import scgo.calculators.torchsim_helpers as ts_helpers
+
+    class _SumStub(_PlainCustomModel):
+        def __init__(self, submodel) -> None:
+            super().__init__()
+            self.models = [submodel]
+
+    monkeypatch.setattr(ts_helpers, "wrap_model_with_r2scan_d3", _SumStub)
+    monkeypatch.setattr(
+        ts_helpers, "make_r2scan_d3_model", lambda **_k: "fake_d3_model"
+    )
+    monkeypatch.setattr(
+        ts_helpers,
+        "r2scan_d3_hessian",
+        lambda _a, m: 0.5 * eye6 if m == "fake_d3_model" else 0.0 * eye6,
+    )
+    rel_sum_d3 = TorchSimBatchRelaxer(
+        model=custom_with_h,
+        dispersion_xc="r2scan",
+        device="cpu",
+        dtype=torch.float64,
+    )
+    h_sum_d3 = rel_sum_d3.get_hessian(atoms)
+    assert h_sum_d3 is not None
+    np.testing.assert_allclose(h_sum_d3, 2.5 * eye6)
+
+    # MaceModel routes to lazy MACE(...).get_hessian
+    MaceModel = type("MaceModel", (_PlainCustomModel,), {})
+    monkeypatch.setattr(
+        mace_mod,
+        "MACE",
+        lambda **_k: SimpleNamespace(get_hessian=lambda _a: 5.0 * eye6),
+    )
+    rel_mace = TorchSimBatchRelaxer(
+        model=MaceModel(),
+        model_kind="mace",
+        mace_model_name="mace_matpes_0",
+        device="cpu",
+        dtype=torch.float64,
+    )
+    h_mace = rel_mace.get_hessian(atoms)
+    assert h_mace is not None
+    np.testing.assert_allclose(h_mace, 5.0 * eye6)
+
+    # Default FairChem & UPET loader helpers trigger compat shims before model init
+    fc_mod = ModuleType("torch_sim.models.fairchem")
+    fc_mod.FairChemModel = lambda **kw: ("fairchem_loaded", kw)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fc_mod)
+    monkeypatch.setattr(uma_mod, "ensure_fairchem_torchsim_pbc_compat", lambda: None)
+    assert (
+        ts_helpers._load_default_fairchem_model(
+            device="cpu",
+            dtype=torch.float32,
+            fairchem_model_name="uma-s-1p2",
+            fairchem_task_name="oc25",
+        )[0]
+        == "fairchem_loaded"
+    )
+
+    mm_ts_mod = ModuleType("metatomic_torchsim")
+    mm_ts_mod.MetatomicModel = lambda atomistic, **kw: ("upet_loaded", atomistic, kw)  # type: ignore[attr-defined]
+    upet_pkg = ModuleType("upet")
+    upet_pkg.get_upet = lambda **kw: ("atomistic", kw)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "metatomic_torchsim", mm_ts_mod)
+    monkeypatch.setitem(sys.modules, "upet", upet_pkg)
+    monkeypatch.setattr(upet_mod, "ensure_metatomic_torchsim_compat", lambda: None)
+    assert (
+        ts_helpers._load_default_upet_model(
+            device="cpu",
+            upet_model_name="pet-mad-s",
+            upet_version="1.0.2",
+        )[0]
+        == "upet_loaded"
+    )
