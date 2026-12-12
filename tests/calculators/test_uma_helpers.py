@@ -89,7 +89,8 @@ def test_r2scan_fine_tune_warns_about_missing_d3(caplog):
 
 def test_uma_calculator_stores_resolved_device_and_inference_settings(monkeypatch):
     """K6: explicit ``device="cpu"`` and ``inference_settings`` must be forwarded."""
-    fairchem_core = pytest.importorskip("fairchem.core")
+    import sys
+    from types import ModuleType
 
     from scgo.calculators import uma_helpers as uh
 
@@ -115,10 +116,12 @@ def test_uma_calculator_stores_resolved_device_and_inference_settings(monkeypatc
                 device=device,
             )
 
+    fake_fc = ModuleType("fairchem")
+    fake_fc_core = ModuleType("fairchem.core")
+    fake_fc_core.FAIRChemCalculator = _FakeFairChemCalculator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fairchem", fake_fc)
+    monkeypatch.setitem(sys.modules, "fairchem.core", fake_fc_core)
     monkeypatch.setattr(uh, "ensure_mace_uma_not_both_installed", lambda: None)
-    monkeypatch.setattr(
-        fairchem_core, "FAIRChemCalculator", _FakeFairChemCalculator, raising=False
-    )
 
     calc = uh.UMA(
         model_name="uma-s-1p2",
@@ -375,6 +378,25 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(monkeypatch):
         atol=1e-5,
     )
 
+    # Also cover cell=None + 1D pbc fallback and already-patched upstream no-op.
+    from types import SimpleNamespace
+
+    state_1d = SimpleNamespace(
+        positions=torch.zeros((2, 3), dtype=torch.float32),
+        atomic_numbers=torch.tensor([1, 1]),
+        system_idx=torch.tensor([0, 1]),
+        n_systems=2,
+        cell=None,
+        pbc=torch.tensor([False, False, False]),
+        has_extras=lambda _k: False,
+    )
+    batch_1d = fake_fti._simstate_to_atomicdata_batch(state_1d, None, torch.float32)
+    assert batch_1d.data["cell"].shape == (2, 3, 3)
+
+    fake_fti.__dict__.pop("_scgo_pbc_070_patched", None)
+    fake_fti.__dict__["_simstate_to_atomicdata_batch"] = lambda s: s
+    assert ensure_fairchem_torchsim_pbc_compat() is False
+
 
 def test_uma_hessian_helpers_dtype_task_and_cleanup(monkeypatch):
     """UMA analytical Hessian helpers validate dtype/task, symmetrize, and clear autograd buffers."""
@@ -451,3 +473,48 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(monkeypatch):
     out2 = shell.get_hessian(h2, dtype="float64")
     assert built_dtypes == ["float64"]
     np.testing.assert_allclose(out1, out2)
+
+    # Verify real build_uma_hessian_calculator InferenceSettings & missing-dep error.
+    import sys
+    from types import ModuleType
+
+    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as mp_missing:
+        mp_missing.setitem(sys.modules, "fairchem.core", None)
+        with pytest.raises(
+            SCGOConfigurationError, match="fairchem-core is not installed"
+        ):
+            uh.build_uma_hessian_calculator()
+
+    with pytest.MonkeyPatch.context() as mp_stub:
+        fc_root = ModuleType("fairchem")
+        fc_core = ModuleType("fairchem.core")
+        fc_units = ModuleType("fairchem.core.units")
+        fc_mlip = ModuleType("fairchem.core.units.mlip_unit")
+        fc_api = ModuleType("fairchem.core.units.mlip_unit.api")
+        fc_inf = ModuleType("fairchem.core.units.mlip_unit.api.inference")
+        fc_inf.InferenceSettings = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
+        fc_core.FAIRChemCalculator = SimpleNamespace(  # type: ignore[attr-defined]
+            from_model_checkpoint=lambda model_name, **kw: SimpleNamespace(
+                model_name=model_name, **kw
+            )
+        )
+        for name, mod in (
+            ("fairchem", fc_root),
+            ("fairchem.core", fc_core),
+            ("fairchem.core.units", fc_units),
+            ("fairchem.core.units.mlip_unit", fc_mlip),
+            ("fairchem.core.units.mlip_unit.api", fc_api),
+            ("fairchem.core.units.mlip_unit.api.inference", fc_inf),
+        ):
+            mp_stub.setitem(sys.modules, name, mod)
+        built_hc = uh.build_uma_hessian_calculator(
+            "uma-s-1p2p1", task_name="oc25", device="cpu", dtype="float64"
+        )
+        cfg = built_hc.inference_settings
+        assert cfg.tf32 is False
+        assert cfg.nitro is False
+        assert cfg.merge_mole is False
+        assert cfg.hessian_vmap is False
+        assert cfg.predict_untrained_hessian == {"oc25"}
+        assert cfg.base_precision_dtype == torch.float64

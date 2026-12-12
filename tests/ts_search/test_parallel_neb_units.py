@@ -401,3 +401,102 @@ def test_parallel_neb_hard_fail_skips_finalize(tmp_path):
     assert fin_fail.call_count == 0
     assert results2[0]["status"] == "failed"
     assert results2[0]["neb_converged"] is False
+
+    with (
+        patch(
+            "scgo.ts_search.parallel_neb._finalize_neb_result",
+            side_effect=SCGOValidationError("bad band endpoint"),
+        ),
+        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+    ):
+        results3, _ = run_parallel_neb_search(
+            [(0, 1)],
+            minima,
+            neb_cfg=cfg,
+            run_dir=tmp_path / "case_val_err",
+            rng=None,
+            relaxer=ok_relaxer,
+            verbosity=0,
+        )
+    assert results3[0]["status"] == "failed"
+    assert results3[0]["neb_converged"] is False
+    assert "bad band endpoint" in str(results3[0]["error"])
+
+
+def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(monkeypatch):
+    """Exercise relax_neb_bands parameter validation, moiety MIC unwrap, max_steps=0, and single-band OOM."""
+    relaxer = TorchSimBatchRelaxer(
+        model=_AnalyticDoubleWellModel(),
+        device="cpu",
+        dtype=torch.float64,
+        init_kwargs={"cell_filter": None, "scalar_pressure": 0.0, "dt_start": 0.05},
+        optimizer_kwargs={"dt_max": 0.2},
+        runner_kwargs={"steps_between_swaps": 2},
+    )
+    band = _double_well_band(n_images=3)
+    assert relaxer.relax_neb_bands([], fmax=0.05, max_steps=2) == []
+
+    with pytest.raises(SCGOValidationError, match="fmax"):
+        relaxer.relax_neb_bands([band], fmax=0.0, max_steps=2)
+    with pytest.raises(SCGOValidationError, match="spring_constant"):
+        relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2, spring_constant=-0.1)
+    with pytest.raises(SCGOValidationError, match="at least 3 images"):
+        relaxer.relax_neb_bands([band[:2]], fmax=0.05, max_steps=2)
+    with pytest.raises(SCGOValidationError, match="atom count or atomic numbers"):
+        relaxer.relax_neb_bands(
+            [[Atoms("H"), Atoms("H"), Atoms("H2")]], fmax=0.05, max_steps=2
+        )
+    with pytest.raises(SCGOValidationError, match="two_stage length"):
+        relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2, two_stage=[True, False])
+
+    # Periodic moiety-breaks-MIC unwrap shifts fixed slab atoms across PBC while leaving mobile atoms intact.
+    p0 = Atoms(
+        "H2", positions=[[0.2, 0.0, 0.0], [1.5, 0.0, 0.0]], cell=[4, 4, 4], pbc=True
+    )
+    p1 = Atoms(
+        "H2", positions=[[0.0, 0.0, 0.0], [1.7, 0.0, 0.0]], cell=[4, 4, 4], pbc=True
+    )
+    p2 = Atoms(
+        "H2", positions=[[3.8, 0.0, 0.0], [1.9, 0.0, 0.0]], cell=[4, 4, 4], pbc=True
+    )
+    p2.info["scgo_moiety_breaks_mic"] = True
+    unwrapped_no_fix = relaxer._unwrap_periodic_neb_band([p0, p1, p2])
+    assert unwrapped_no_fix[-1].positions[0, 0] == pytest.approx(3.8)
+    for img in (p0, p1, p2):
+        img.set_constraint(FixAtoms(indices=[0]))
+    unwrapped_fix = relaxer._unwrap_periodic_neb_band([p0, p1, p2])
+    assert unwrapped_fix[-1].positions[0, 0] == pytest.approx(-0.2)
+    assert unwrapped_fix[-1].positions[1, 0] == pytest.approx(1.9)
+
+    # max_steps=0 with FixAtoms projects forces before/after neb_forces; max_batch_atoms exercises explicit cap.
+    [sp_out] = relaxer.relax_neb_bands(
+        [[p0, p1, p2]], fmax=0.05, max_steps=0, spring_constant=0.1, climb=False
+    )
+    assert sp_out.steps_taken == 0 and len(sp_out.energies) == 3
+    [capped_out] = relaxer.relax_neb_bands(
+        [band],
+        fmax=0.05,
+        max_steps=2,
+        spring_constant=0.1,
+        climb=False,
+        max_batch_atoms=10,
+    )
+    assert capped_out.steps_taken >= 1
+
+    # Non-OOM RuntimeError propagates; persistent single-band CUDA OOM returns failed NebBandRelaxOutput.
+    monkeypatch.setattr(
+        relaxer,
+        "_relax_neb_subset_once",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unexpected failure")),
+    )
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2)
+
+    monkeypatch.setattr(
+        relaxer,
+        "_relax_neb_subset_once",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError(SIMULATED_OOM)),
+    )
+    [oom_out] = relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2)
+    assert oom_out.failed is True
+    assert SIMULATED_OOM in str(oom_out.error)

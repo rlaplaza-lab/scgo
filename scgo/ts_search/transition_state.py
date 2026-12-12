@@ -584,8 +584,6 @@ def _permute_atoms_block_spatially(
                 g_j = idx2[ci]
                 mapping[g_i] = g_j
                 matched_pos[g_i] = pos1[g_i] + mic_delta[ri, ci]
-        if any(slot < 0 for slot in mapping):
-            raise SCGOValidationError("spatial block match: incomplete assignment")
         order_arr = np.asarray(mapping, dtype=int)
         return matched_pos, nums2[order_arr], no_shift
 

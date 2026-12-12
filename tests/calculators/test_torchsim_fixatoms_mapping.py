@@ -698,6 +698,16 @@ def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
 
     # Slice in permuted order [2, 0, 1] (sizes 5, 3, 4 -> offsets 0, 5, 8).
     permuted = state[[2, 0, 1]]
+
+    # Mask-filtering and direct constraint resolution on a still-permuted SimState.
+    filtered = permuted[torch.tensor([True, False, True])]
+    filt_pos = filtered.positions.clone()
+    filt_pos[4, 2] += 0.25
+    filtered.set_constrained_positions(filt_pos)
+    assert float(
+        torch.linalg.norm(filtered.positions[4] - filtered.positions[3]).item()
+    ) == pytest.approx(1.12, abs=1e-8)
+
     sub_states = permuted.split()
     expected_local_pairs = [[[3, 4]], [[1, 2]], [[2, 3]]]
     expected_lengths = [1.12, 0.96, 1.05]

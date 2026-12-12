@@ -2102,6 +2102,49 @@ def test_idpp_priority_screen_forwards_clash_distance(
     assert captured["clash_distance"] == 1.0
 
 
+def test_serial_ts_search_geometry_backfill_caps_pairs(
+    tmp_path, cu3_triangle, cu3_linear, monkeypatch
+):
+    """Non-TorchSim TS runs with max_endpoint_mismatch backfill up to max_pairs valid IDPP bands."""
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        ts_run_mod,
+        "load_minima_by_composition",
+        lambda *_a, **_k: {
+            "Cu3": [
+                (0.0, cu3_triangle.copy()),
+                (0.2, cu3_linear.copy()),
+                (0.4, cu3_triangle.copy()),
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        ts_run_mod, "select_structure_pairs", lambda *_a, **_k: [(0, 1), (1, 2)]
+    )
+
+    def _fake_serial(pairs, _minima, *, prebuilt_bands=None, **_kw):
+        captured["pairs"] = list(pairs)
+        captured["prebuilt"] = dict(prebuilt_bands or {})
+        return []
+
+    monkeypatch.setattr(ts_run_mod, "_run_serial_neb_search", _fake_serial)
+    ts_run_mod.run_transition_state_search(
+        composition=["Cu", "Cu", "Cu"],
+        system_type="gas_cluster",
+        output_dir=str(tmp_path),
+        params={"calculator": "EMT", "calculator_kwargs": {}},
+        use_torchsim=False,
+        use_parallel_neb=False,
+        max_endpoint_mismatch=5.0,
+        max_pairs=1,
+        dedupe_minima=False,
+        verbosity=0,
+    )
+    assert captured["pairs"] == [(0, 1)]
+    assert (0, 1) in captured["prebuilt"]  # type: ignore[operator]
+
+
 def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
     tmp_path, h2_reactant, h2_product, monkeypatch
 ):

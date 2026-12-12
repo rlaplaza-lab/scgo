@@ -100,12 +100,9 @@ def test_torchsim_batch_relaxer_upet_requires_model_identity():
         TorchSimBatchRelaxer(model_kind="upet")
 
 
-@pytest.mark.requires_upet
 def test_upet_calculator_stores_resolved_device(monkeypatch):
     """K6: an explicit ``device="cpu"`` must be readable from the calculator."""
-    upet_ase = pytest.importorskip("upet.ase")
-
-    from scgo.calculators.upet_helpers import UPET
+    from scgo.calculators import upet_helpers as uh
 
     class _FakeUPETCalculator:
         implemented_properties = ["energy", "forces"]
@@ -113,9 +110,14 @@ def test_upet_calculator_stores_resolved_device(monkeypatch):
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
-    monkeypatch.setattr(upet_ase, "UPETCalculator", _FakeUPETCalculator)
+    fake_upet = ModuleType("upet")
+    fake_upet_ase = ModuleType("upet.ase")
+    fake_upet_ase.UPETCalculator = _FakeUPETCalculator  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "upet", fake_upet)
+    monkeypatch.setitem(sys.modules, "upet.ase", fake_upet_ase)
+    monkeypatch.setattr(uh, "ensure_mace_uma_not_both_installed", lambda: None)
 
-    calc = UPET(model_name="pet-mad-s", device="cpu")
+    calc = uh.UPET(model_name="pet-mad-s", device="cpu")
     assert calc.device == "cpu"
     assert calc._inner.kwargs["device"] == "cpu"
 
@@ -211,14 +213,32 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch)
         monkeypatch, include_flag=True, include_ase=True
     )
     assert ase_neighbors is not None
+    nl_seen: list[tuple[bool, bool, bool]] = []
+
+    def _raw_nl(positions, cutoff, *args, cell=None, pbc=None, **kwargs):
+        _ = (cutoff, args, kwargs)
+        nl_seen.append(
+            (positions.is_contiguous(), cell.is_contiguous(), pbc.is_contiguous())
+        )
+        return ("ok",)
+
     for mod in (ts_neighbors, ase_neighbors):
         mod.AllNeighborsCalculator = type(
             "AllNeighborsCalculator", (_FakeAllNeighborsCalculator,), {}
         )
         mod._compute_requested_neighbors_nvalchemi = _nvalchemi
         mod._compute_requested_neighbors_vesin = _vesin
+        mod.nvalchemi_neighbor_list = _raw_nl
 
     ensure_metatomic_torchsim_compat()
+
+    # Non-contiguous transposed tensors are made contiguous for Warp/nvalchemiops.
+    nc_pos = torch.zeros((3, 2), dtype=torch.float64).T
+    nc_cell = torch.eye(3, dtype=torch.float64).T
+    nc_pbc = torch.tensor([[True, False, True], [False, True, False]]).T[0]
+    assert not nc_pos.is_contiguous() and not nc_cell.is_contiguous()
+    ts_neighbors.nvalchemi_neighbor_list(nc_pos, 5.0, cell=nc_cell, pbc=nc_pbc)
+    assert nl_seen == [(True, True, True)]
 
     calc = ts_neighbors.AllNeighborsCalculator()
     cuda_dev = SimpleNamespace(type="cuda")
@@ -233,6 +253,15 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch)
     calls.clear()
     calc.compute([sys_2d])
     assert calls == ["vesin:full", "vesin:half"]
+
+    # Already-updated upstream AllNeighborsCalculator referencing system.pbc self-disables.
+    class _UpstreamUpdatedCalc:
+        def compute(self, systems):
+            return [system.pbc for system in systems]
+
+    ase_neighbors.AllNeighborsCalculator = _UpstreamUpdatedCalc
+    ensure_metatomic_torchsim_compat()
+    assert getattr(_UpstreamUpdatedCalc, "_scgo_mixed_pbc_compat", False) is True
 
 
 def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
@@ -313,6 +342,27 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
     # Caller's SimState.cell must remain untouched.
     assert torch.equal(fake_state.cell, orig_col_cells)
 
+    # Scalar bool and sequence pbc inputs also normalize cleanly.
+    for pbc_in in (True, [True, True, False]):
+        st_alt = SimpleNamespace(
+            positions=torch.zeros((1, 3), dtype=torch.float64),
+            atomic_numbers=torch.tensor([78]),
+            system_idx=torch.tensor([0]),
+            cell=orig_col_cells[:1].clone(),
+            row_vector_cell=orig_col_cells[:1].mT,
+            pbc=pbc_in,
+        )
+        _FakeMetatomicModel().forward(st_alt)
+
+    # Already-updated upstream MetatomicModel referencing pbc.ndim == 1 self-disables.
+    class _UpstreamUpdatedModel:
+        def forward(self, state):
+            return state.pbc.ndim == 1
+
+    model_mod.MetatomicModel = _UpstreamUpdatedModel  # type: ignore[attr-defined]
+    ensure_metatomic_torchsim_compat()
+    assert getattr(_UpstreamUpdatedModel, "_scgo_pbc_compat", False) is True
+
 
 def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(monkeypatch):
     """Analytical UPET Hessian matches exact d²E/dx² (conservative) and symmetrized -dF/dx (NC)."""
@@ -389,8 +439,23 @@ def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(monkeypatc
 
     shell = uh.UPET.__new__(uh.UPET)
     shell.atoms = None
-    shell._hessian_mm = mm_cons
+    shell._hessian_mm = None
     with pytest.raises(SCGOConfigurationError, match="Atoms object must be provided"):
         shell.get_hessian()
     assert shell.get_hessian(Atoms()).shape == (0, 0)
+    monkeypatch.setattr(
+        uh, "try_extract_torchsim_model_from_upet_calculator", lambda _c: None
+    )
+    with pytest.raises(
+        SCGOConfigurationError, match="Could not extract MetatomicModel"
+    ):
+        shell.get_hessian(atoms)
+    monkeypatch.setattr(
+        uh, "try_extract_torchsim_model_from_upet_calculator", lambda _c: mm_cons
+    )
     np.testing.assert_allclose(shell.get_hessian(atoms), expected_cons, atol=1e-12)
+
+    with pytest.MonkeyPatch.context() as mp_missing:
+        mp_missing.setitem(sys.modules, "metatomic.torch", None)
+        with pytest.raises(SCGOConfigurationError, match="upet is not installed"):
+            uh.compute_metatomic_analytical_hessian(mm_cons, atoms)

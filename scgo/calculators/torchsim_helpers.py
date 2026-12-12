@@ -1366,6 +1366,8 @@ class TorchSimBatchRelaxer:
         fn: Any,
         *,
         max_metric_warning: str,
+        batcher_override: Any = None,
+        probe_cap_override: int | None = None,
     ) -> Any:
         """Run ``fn``; on sticky max_metric, release GPU memory and reprobe once.
 
@@ -1373,13 +1375,27 @@ class TorchSimBatchRelaxer:
         it once, releases memory once, and retries or splits the batch.
         """
         try:
-            return self._call_torchsim_quiet(kind, fn)
+            return self._call_torchsim_quiet(
+                kind,
+                fn,
+                batcher_override=batcher_override,
+                probe_cap_override=probe_cap_override,
+            )
         except ValueError as exc:
             if not self._is_max_metric_value_error(exc):
                 raise
             logger.warning(max_metric_warning, exc)
             self._reset_and_reprobe()
-            return self._call_torchsim_quiet(kind, fn)
+            if batcher_override is not None and hasattr(
+                batcher_override, "max_memory_scaler"
+            ):
+                batcher_override.max_memory_scaler = None
+            return self._call_torchsim_quiet(
+                kind,
+                fn,
+                batcher_override=batcher_override,
+                probe_cap_override=probe_cap_override,
+            )
 
     @staticmethod
     def _is_max_metric_value_error(exc: BaseException) -> bool:
@@ -1944,8 +1960,12 @@ class TorchSimBatchRelaxer:
             else self._ts.Optimizer.fire
         )
         run_kw: dict[str, Any] = {}
-        if self.init_kwargs:
-            init_kw = {k: v for k, v in self.init_kwargs.items() if k != "cell_filter"}
+        if self.init_kwargs and neb_optimizer == self._ts.Optimizer.fire:
+            init_kw = {
+                k: v
+                for k, v in self.init_kwargs.items()
+                if k in {"dt_start", "alpha_start"}
+            }
             if init_kw:
                 run_kw["init_kwargs"] = init_kw
         if self.optimizer_kwargs:
@@ -1967,30 +1987,16 @@ class TorchSimBatchRelaxer:
                 **run_kw,
             )
 
-        try:
-            final_state = self._call_torchsim_quiet(
-                "neb",
-                _optimize_neb_once,
-                batcher_override=neb_batcher,
-                probe_cap_override=probe_cap,
-            )
-        except ValueError as exc:
-            if not self._is_max_metric_value_error(exc):
-                raise
-            logger.warning(
+        final_state = self._run_with_max_metric_retry(
+            "neb",
+            _optimize_neb_once,
+            max_metric_warning=(
                 "Cached/sticky max_memory_scaler too tight for NEB batch (%s); "
-                "resetting batchers and re-probing GPU memory",
-                exc,
-            )
-            self._reset_and_reprobe()
-            if isinstance(neb_batcher, self._ts.InFlightAutoBatcher):
-                neb_batcher.max_memory_scaler = None
-            final_state = self._call_torchsim_quiet(
-                "neb",
-                _optimize_neb_once,
-                batcher_override=neb_batcher,
-                probe_cap_override=probe_cap,
-            )
+                "resetting batchers and re-probing GPU memory"
+            ),
+            batcher_override=neb_batcher,
+            probe_cap_override=probe_cap,
+        )
 
         if (
             device_type == "cuda"

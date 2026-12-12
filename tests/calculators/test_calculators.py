@@ -297,3 +297,59 @@ def test_build_torchsim_params_fairchem_missing_model_name_raises_validation_err
         build_torchsim_params("UMA", {})
     with pytest.raises(SCGOValidationError, match="model_name"):
         build_torchsim_params("fairchem", {"task_name": "oc25"})
+
+
+def test_mace_get_hessian_and_finalize_cuda_cleanup(monkeypatch):
+    import numpy as np
+    import torch
+    from ase import Atoms
+    from ase.calculators.calculator import Calculator
+
+    from scgo.calculators import inner_calculator as ic
+    from scgo.calculators import mace_helpers as mh
+    from scgo.exceptions import SCGOConfigurationError
+
+    gpu_releases: list[int] = []
+    monkeypatch.setattr(ic, "release_gpu_memory", lambda: gpu_releases.append(1) or "")
+    h_cuda = ic.finalize_analytical_hessian(
+        np.ones((3, 3), dtype=np.float64), 1, device="cuda:0"
+    )
+    assert h_cuda.shape == (3, 3)
+    assert gpu_releases == [1]
+
+    lin = torch.nn.Linear(2, 2)
+    lin.weight.grad = torch.ones_like(lin.weight)
+
+    class _InnerWithHessian(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = lin
+            self.results = {"hessian": "cached"}
+
+        def get_hessian(self, atoms=None):
+            n = 3 * len(atoms)
+            return np.eye(n, dtype=np.float64)
+
+    monkeypatch.setattr(mh, "ensure_mace_uma_not_both_installed", lambda: None)
+    monkeypatch.setattr(mh, "mace_mp", lambda **_kw: Calculator())
+    calc_no_h = mh.MACE(model_name="mace_mp_small", device="cpu")
+    assert calc_no_h.get_hessian(Atoms()).shape == (0, 0)
+    with pytest.raises(SCGOConfigurationError, match="does not implement get_hessian"):
+        calc_no_h.get_hessian(Atoms("H", positions=[[0.0, 0.0, 0.0]]))
+
+    monkeypatch.setattr(mh, "mace_mp", lambda **_kw: _InnerWithHessian())
+    monkeypatch.setattr(mh, "make_r2scan_d3_model", lambda **_kw: "fake_d3")
+    monkeypatch.setattr(
+        mh,
+        "r2scan_d3_hessian",
+        lambda atoms, mod: (
+            2.0 * np.eye(3 * len(atoms)) if mod == "fake_d3" else np.zeros((3, 3))
+        ),
+    )
+    calc_d3 = mh.MACE(model_name="mace_matpes_0", device="cpu")
+    h_tot = calc_d3.get_hessian(Atoms("H", positions=[[0.0, 0.0, 0.0]]))
+    np.testing.assert_allclose(h_tot, 3.0 * np.eye(3))
+    assert lin.weight.grad is None
+    assert calc_d3._inner.results == {}

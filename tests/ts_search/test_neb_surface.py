@@ -952,3 +952,48 @@ def test_finalize_neb_result_falls_back_to_fd_when_hessian_fn_raises() -> None:
         and float(res["ts_imaginary_freq_cm"]) < -15.0
     )
     assert res["ts_mode_tangent_overlap"] == pytest.approx(1.0, abs=1e-6)
+
+
+def test_constrained_vibrational_spectrum_edge_and_validation_guards() -> None:
+    """Exercise all-fixed, zero-DOF holonomic, mobile-force shape, and validation guards."""
+    from ase.constraints import FixAtoms, FixBondLengths
+
+    from scgo.exceptions import SCGOValidationError
+    from scgo.ts_search.neb_surface import constrained_vibrational_spectrum
+
+    all_fixed = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    all_fixed.set_constraint(FixAtoms(indices=[0]))
+    spec_fixed = constrained_vibrational_spectrum(all_fixed, np.zeros((3, 3)))
+    assert spec_fixed["n_imaginary_modes"] == 0
+    assert spec_fixed["freqs_cm"].size == 0
+
+    pt1 = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        constrained_vibrational_spectrum(pt1, np.full((3, 3), np.nan))
+    with pytest.raises(SCGOValidationError, match="shape"):
+        constrained_vibrational_spectrum(pt1, np.eye(2))
+
+    zero_mass = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    zero_mass.set_masses([0.0])
+    with pytest.raises(SCGOValidationError, match="masses"):
+        constrained_vibrational_spectrum(zero_mass, np.eye(3))
+
+    # Mobile-only (n_mob, 3) forces array with FixBondLengths on slab+adsorbate.
+    slab_oh = Atoms(
+        "PtOH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.0], [0.0, 0.0, 2.98]]
+    )
+    slab_oh.set_constraint(FixBondLengths([(1, 2)]))
+    spec_mob_f = constrained_vibrational_spectrum(
+        slab_oh,
+        np.eye(6),
+        n_slab=1,
+        forces=np.array([[0.0, 0.0, -0.4], [0.0, 0.0, 0.4]]),
+    )
+    assert spec_mob_f["freqs_cm"].size == 5
+
+    # Free gas-phase H2 with frozen bond has 0 internal vibrational DOFs (5 rigid + 1 bond = 6).
+    h2_frozen = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    h2_frozen.set_constraint(FixBondLengths([(0, 1)]))
+    spec_zero_dof = constrained_vibrational_spectrum(h2_frozen, np.zeros((6, 6)))
+    assert spec_zero_dof["freqs_cm"].size == 0
+    assert spec_zero_dof["n_imaginary_modes"] == 0

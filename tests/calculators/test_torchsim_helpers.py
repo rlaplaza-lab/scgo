@@ -1950,3 +1950,83 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(monkeypatch):
     h_uma = rel_uma.get_hessian(atoms)
     assert h_uma is not None
     np.testing.assert_allclose(h_uma, 4.0 * eye6)
+
+    # SumModel unwrapping + r2SCAN-D3 Hessian addition when dispersion_xc is enabled
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import scgo.calculators.mace_helpers as mace_mod
+    import scgo.calculators.torchsim_helpers as ts_helpers
+
+    class _SumStub(_PlainCustomModel):
+        def __init__(self, submodel) -> None:
+            super().__init__()
+            self.models = [submodel]
+
+    monkeypatch.setattr(ts_helpers, "wrap_model_with_r2scan_d3", _SumStub)
+    monkeypatch.setattr(
+        ts_helpers, "make_r2scan_d3_model", lambda **_k: "fake_d3_model"
+    )
+    monkeypatch.setattr(
+        ts_helpers,
+        "r2scan_d3_hessian",
+        lambda _a, m: 0.5 * eye6 if m == "fake_d3_model" else 0.0 * eye6,
+    )
+    rel_sum_d3 = TorchSimBatchRelaxer(
+        model=custom_with_h,
+        dispersion_xc="r2scan",
+        device="cpu",
+        dtype=torch.float64,
+    )
+    h_sum_d3 = rel_sum_d3.get_hessian(atoms)
+    assert h_sum_d3 is not None
+    np.testing.assert_allclose(h_sum_d3, 2.5 * eye6)
+
+    # MaceModel routes to lazy MACE(...).get_hessian
+    MaceModel = type("MaceModel", (_PlainCustomModel,), {})
+    monkeypatch.setattr(
+        mace_mod,
+        "MACE",
+        lambda **_k: SimpleNamespace(get_hessian=lambda _a: 5.0 * eye6),
+    )
+    rel_mace = TorchSimBatchRelaxer(
+        model=MaceModel(),
+        model_kind="mace",
+        mace_model_name="mace_matpes_0",
+        device="cpu",
+        dtype=torch.float64,
+    )
+    h_mace = rel_mace.get_hessian(atoms)
+    assert h_mace is not None
+    np.testing.assert_allclose(h_mace, 5.0 * eye6)
+
+    # Default FairChem & UPET loader helpers trigger compat shims before model init
+    fc_mod = ModuleType("torch_sim.models.fairchem")
+    fc_mod.FairChemModel = lambda **kw: ("fairchem_loaded", kw)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fc_mod)
+    monkeypatch.setattr(uma_mod, "ensure_fairchem_torchsim_pbc_compat", lambda: None)
+    assert (
+        ts_helpers._load_default_fairchem_model(
+            device="cpu",
+            dtype=torch.float32,
+            fairchem_model_name="uma-s-1p2",
+            fairchem_task_name="oc25",
+        )[0]
+        == "fairchem_loaded"
+    )
+
+    mm_ts_mod = ModuleType("metatomic_torchsim")
+    mm_ts_mod.MetatomicModel = lambda atomistic, **kw: ("upet_loaded", atomistic, kw)  # type: ignore[attr-defined]
+    upet_pkg = ModuleType("upet")
+    upet_pkg.get_upet = lambda **kw: ("atomistic", kw)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "metatomic_torchsim", mm_ts_mod)
+    monkeypatch.setitem(sys.modules, "upet", upet_pkg)
+    monkeypatch.setattr(upet_mod, "ensure_metatomic_torchsim_compat", lambda: None)
+    assert (
+        ts_helpers._load_default_upet_model(
+            device="cpu",
+            upet_model_name="pet-mad-s",
+            upet_version="1.0.2",
+        )[0]
+        == "upet_loaded"
+    )
