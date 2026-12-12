@@ -249,7 +249,7 @@ def test_system_policy_surface_neb_defaults():
     assert ads.neb_surface_lattice_rotation is False
     assert slab.slab_is_search_target is True
     assert slab.neb_force_mic is True
-    assert slab.neb_surface_lattice_rotation is True
+    assert slab.neb_surface_lattice_rotation is False
     assert slab_ads.slab_is_search_target is True
     assert slab_ads.has_adsorbate is True
     assert slab_ads.neb_surface_lattice_rotation is False

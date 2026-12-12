@@ -47,7 +47,6 @@ from scgo.utils.comparators import UniquenessSettings, get_shared_mobile_atom_in
 from scgo.utils.cuda import is_cuda_oom_error
 from scgo.utils.helpers import (
     auto_niter_ts,
-    copy_atoms,
     filter_unique_minima,
     get_cluster_formula,
 )
@@ -78,16 +77,14 @@ from scgo.utils.validation import validate_composition
 
 from .neb_endpoints import prepare_neb_endpoints
 from .neb_surface import ensure_symmetry_copy_energy
-from .parallel_neb import (
-    _evaluate_bands_in_chunks,
-    normalize_parallel_neb_band_cap,
-    run_parallel_neb_search,
-)
+from .parallel_neb import run_parallel_neb_search
 from .transition_state import (
     _detach_calc,
     _validate_safe_id,
+    evaluate_bands_single_point,
     find_transition_state,
     idpp_band_optimization_priority,
+    interpolate_kwargs_from_neb_config,
     interpolate_path,
     make_ts_result_from_config,
     record_pair_result,
@@ -116,98 +113,47 @@ __all__ = [
 ]
 
 
+def _build_validated_neb_band_from_cfg(
+    atom_i: Any,
+    atom_j: Any,
+    neb_cfg: NebRunConfig,
+    *,
+    rng: Any,
+    verbosity: int,
+) -> list[Any]:
+    react_ep, prod_ep = prepare_neb_endpoints(atom_i, atom_j, neb_cfg)
+    imgs = interpolate_path(
+        react_ep,
+        prod_ep,
+        **interpolate_kwargs_from_neb_config(neb_cfg, rng=rng, verbosity=verbosity),
+    )
+    validate_initial_neb_path(
+        imgs,
+        n_slab=neb_cfg.n_slab,
+        mic=neb_cfg.neb_interpolation_mic,
+        max_endpoint_mismatch=neb_cfg.max_endpoint_mismatch,
+        clash_distance=neb_cfg.neb_prescreen_clash_distance,
+    )
+    return imgs
+
+
 def _prioritize_adsorbate_pairs_by_idpp(
     pairs: list[tuple[int, int]],
     minima: list[tuple[float, Any]],
     *,
     max_pairs: int,
     relaxer: Any,
-    neb_n_images: int,
-    neb_interpolation_method: str,
-    neb_interpolation_mic: bool,
-    neb_align_endpoints: bool,
-    neb_perturb_sigma: float,
+    neb_cfg: NebRunConfig,
     rng: Any,
-    system_type: SystemType | None,
-    n_slab: int,
-    n_core_mobile: int | None,
-    n_adsorbate_mobile: int | None,
-    adsorbate_fragment_lengths: list[int] | None,
-    neb_surface_cell_remap: bool,
-    neb_surface_lattice_rotation: bool,
-    neb_surface_max_lattice_shift: int,
-    max_endpoint_mismatch: float,
-    neb_prescreen_clash_distance: float,
-    min_saddle_prominence: float,
-    neb_max_spurious_barrier: float,
-    neb_interpolation_bond_tolerance_a: float | None,
-    parallel_neb_max_batch_atoms: int | None,
-    parallel_neb_max_bands: int | None,
     logger: Any,
     verbosity: int = 1,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor
-    | None = None,
-    neb_cfg: NebRunConfig | None = None,
 ) -> list[tuple[int, int, list[Any]]]:
-    """Keep up to ``max_pairs`` adsorbate bands, preferring robust IDPP interiors.
-
-    Endpoint-max IDPP paths are retained only when the oversampled pool holds no
-    robust-interior candidate at all (CI-NEB can still salvage some). Within the
-    robust-interior tier, bands are ordered by ascending prominence so the
-    simplest clear barriers consume the NEB budget first.
-
-    The per-pair image construction and geometry-only path validation run on the
-    CPU (no GPU). All energy evaluations are then fused into per-band batches and
-    evaluated through :func:`_evaluate_bands_in_chunks`, so the oversampled
-    screen respects the same atom budget / band cap and CUDA-OOM retry used by
-    the main pre-screen (a single unbounded ``relax_batch`` over every candidate
-    image OOM'd the 16 GB T4). ``relaxer`` must be a
-    :class:`TorchSimBatchRelaxer`.
-
-    Returns:
-        Kept ``(i, j, images)`` triples. ``images`` already carry SinglePoint
-        energy/forces from the screen and can be reused by NEB runners.
-    """
-    # CPU-only stage: build images and validate geometry. Pairs that fail CPU
-    # validation are dropped here so the batched energy eval never sees them.
+    """Keep up to ``max_pairs`` bands across all system types, preferring IDPP interiors."""
     valid_pairs: list[tuple[int, int, list[Any]]] = []
     for i, j in pairs:
         try:
-            if neb_cfg is not None:
-                react_ep, prod_ep = prepare_neb_endpoints(
-                    minima[i][1], minima[j][1], neb_cfg
-                )
-            else:
-                react_ep = copy_atoms(minima[i][1])
-                prod_ep = copy_atoms(minima[j][1])
-            images = interpolate_path(
-                react_ep,
-                prod_ep,
-                n_images=neb_n_images,
-                method=neb_interpolation_method,
-                mic=neb_interpolation_mic,
-                align_endpoints=neb_align_endpoints,
-                perturb_sigma=neb_perturb_sigma,
-                rng=rng,
-                system_type=system_type,
-                n_slab=n_slab,
-                n_core_mobile=n_core_mobile,
-                n_adsorbate_mobile=n_adsorbate_mobile,
-                adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-                neb_surface_cell_remap=neb_surface_cell_remap,
-                neb_surface_lattice_rotation=neb_surface_lattice_rotation,
-                neb_surface_max_lattice_shift=neb_surface_max_lattice_shift,
-                neb_interpolation_bond_tolerance_a=neb_interpolation_bond_tolerance_a,
-                connectivity_factor=connectivity_factor,
-                verbosity=verbosity,
-            )
-            validate_initial_neb_path(
-                images,
-                n_slab=n_slab,
-                mic=neb_interpolation_mic,
-                max_endpoint_mismatch=max_endpoint_mismatch,
-                clash_distance=neb_prescreen_clash_distance,
+            images = _build_validated_neb_band_from_cfg(
+                minima[i][1], minima[j][1], neb_cfg, rng=rng, verbosity=verbosity
             )
         except (SCGOValidationError, ValueError, RuntimeError) as exc:
             logger.debug(
@@ -228,19 +174,9 @@ def _prioritize_adsorbate_pairs_by_idpp(
         )
         return []
 
-    # Per-band energy evaluation through the atom-budgeted, OOM-retrying chunker
-    # (no single unbounded fused launch, which OOM'd the 16 GB T4). Energy lists
-    # are returned per band, in input order.
     bands = [images for _i, _j, images in valid_pairs]
-    band_cap = normalize_parallel_neb_band_cap(parallel_neb_max_bands)
-    band_energy_lists = _evaluate_bands_in_chunks(
-        bands,
-        relaxer,
-        atom_budget=parallel_neb_max_batch_atoms,
-        band_cap=band_cap,
-    )
+    band_energy_lists = evaluate_bands_single_point(bands, relaxer)
 
-    # Re-associate per-band energies with each pair.
     ranked: list[tuple[tuple[int, float, float], int, int, list[Any]]] = []
     for (i, j, images), energies in zip(valid_pairs, band_energy_lists, strict=True):
         try:
@@ -255,8 +191,8 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 energies,
                 reference_reactant_energy=float(minima[i][0]),
                 reference_product_energy=float(minima[j][0]),
-                min_saddle_prominence=min_saddle_prominence,
-                max_spurious_barrier=neb_max_spurious_barrier,
+                min_saddle_prominence=float(neb_cfg.min_saddle_prominence),
+                max_spurious_barrier=float(neb_cfg.neb_max_spurious_barrier),
             )
         except (SCGOValidationError, ValueError, RuntimeError) as exc:
             logger.debug(
@@ -267,7 +203,7 @@ def _prioritize_adsorbate_pairs_by_idpp(
             )
             continue
         priority = idpp_band_optimization_priority(
-            energies, min_saddle_prominence=min_saddle_prominence
+            energies, min_saddle_prominence=float(neb_cfg.min_saddle_prominence)
         )
         if priority[0] <= 0:
             continue
@@ -277,8 +213,6 @@ def _prioritize_adsorbate_pairs_by_idpp(
         key=lambda item: (-item[0][0], item[0][1], item[0][2], item[1], item[2])
     )
     robust = [item for item in ranked if item[0][0] >= 2]
-    # When the oversampled pool has activated IDPP bands, do not spend the
-    # NEB budget on endpoint-max slides (CI-NEB often climbs into junk).
     chosen = robust if robust else ranked
     kept = [(i, j, images) for _priority, i, j, images in chosen[: int(max_pairs)]]
     log_info_v(
@@ -289,6 +223,37 @@ def _prioritize_adsorbate_pairs_by_idpp(
         len(robust),
         verbosity=verbosity,
     )
+    return kept
+
+
+def _backfill_pairs_by_geometry(
+    pairs: list[tuple[int, int]],
+    minima: list[tuple[float, Any]],
+    *,
+    max_pairs: int,
+    neb_cfg: NebRunConfig,
+    rng: Any,
+    logger: Any,
+    verbosity: int = 1,
+) -> list[tuple[int, int, list[Any]]]:
+    """CPU-only geometry backfill collecting up to ``max_pairs`` valid IDPP bands."""
+    kept: list[tuple[int, int, list[Any]]] = []
+    for i, j in pairs:
+        try:
+            images = _build_validated_neb_band_from_cfg(
+                minima[i][1], minima[j][1], neb_cfg, rng=rng, verbosity=verbosity
+            )
+        except (SCGOValidationError, ValueError, RuntimeError) as exc:
+            logger.debug(
+                "Pair %s_%s dropped during CPU geometry backfill: %s",
+                i,
+                j,
+                exc,
+            )
+            continue
+        kept.append((i, j, images))
+        if len(kept) >= int(max_pairs):
+            break
     return kept
 
 
@@ -651,18 +616,20 @@ def run_transition_state_search(
     IDPP (default) or linear interpolation for initial path generation.
 
     Prefer :func:`scgo.param_presets.get_ts_search_params` (or ``run_ts_search`` /
-    ``run_go_ts``) for production defaults: shared ``neb_fmax=0.20`` and parallel
-    TorchSim NEB for every system type; bare gas uses 5 images; adsorbates use
-    7 images, climb, and ``energy_gap_threshold=0.75``. NEB knobs left as
-    ``None`` (spring constant, fmax, steps, interpolation method, endpoint
-    alignment, MIC, surface remap/rotation/shift, images, climb) resolve from
-    the same per-system presets via :func:`~scgo.param_presets.get_ts_defaults`
-    — e.g. adsorbate types get spring ``0.5`` / steps ``4000``, bare surfaces
-    steps ``2000``. ``use_parallel_neb`` defaults to ``True`` whenever
-    TorchSim is enabled (``None`` → on with TorchSim, off without). When
-    ``neb_n_images``, ``neb_climb``, or ``energy_gap_threshold`` are omitted
-    (``None``), values are taken from :func:`~scgo.param_presets.get_ts_defaults`
-    and the same adsorbate-aware gap rule as :func:`~scgo.get_ts_search_params`.
+    ``run_go_ts``) for production defaults: shared ``neb_fmax=0.05``, climbing
+    image (``neb_climb=True``), and parallel TorchSim NEB for every system type;
+    bare types use 5 images and adsorbates use 7 images and
+    ``energy_gap_threshold=0.75`` (``4.0`` on bare ``surface``, ``2.0`` on bare
+    clusters). NEB knobs left as ``None`` (spring constant, fmax, steps,
+    interpolation method, endpoint alignment, MIC, surface remap/rotation/shift,
+    images, climb) resolve from the same per-system presets via
+    :func:`~scgo.param_presets.get_ts_defaults` — e.g. adsorbate types get
+    spring ``0.5`` / steps ``4000``, bare surfaces steps ``2000``.
+    ``use_parallel_neb`` defaults to ``True`` whenever TorchSim is enabled
+    (``None`` → on with TorchSim, off without). When ``neb_n_images``,
+    ``neb_climb``, or ``energy_gap_threshold`` are omitted (``None``), values
+    are taken from :func:`~scgo.param_presets.get_ts_defaults` and the same
+    system-type gap rule as :func:`~scgo.get_ts_search_params`.
 
     Args:
         composition: List of atomic symbols for the mobile region. For high-level
@@ -684,7 +651,8 @@ def run_transition_state_search(
         verbosity: Logging verbosity (0=quiet, 1=normal, 2=debug, 3=trace). Default 1.
         max_pairs: Maximum number of structure pairs to evaluate. If None, evaluates all pairs.
         energy_gap_threshold: Only pair structures with energy gap below this threshold (eV).
-            ``None`` selects the system-aware preset (``2.0`` bare / ``0.75`` adsorbate).
+            ``None`` selects the system-aware preset (``2.0`` bare clusters /
+            ``4.0`` bare ``surface`` / ``0.75`` adsorbate).
             Pass ``float("inf")`` to disable the gap filter.
         similarity_tolerance: Cumulative difference tolerance for structure comparison.
         similarity_pair_cor_max: Maximum single distance difference tolerance for similarity.
@@ -702,19 +670,20 @@ def run_transition_state_search(
             system-aware preset (``5`` bare / ``7`` adsorbate).
         neb_spring_constant: Spring constant for NEB band (eV/Å²). ``None``
             selects the system-aware preset (``0.1`` bare / ``0.5`` adsorbate).
-        neb_fmax: Maximum force convergence for NEB (eV/Å). Default 0.20
-            (shared across system types; same as presets).
+        neb_fmax: Maximum force convergence for NEB (eV/Å). ``None`` selects the
+            shared preset (``0.05`` across all system types).
         neb_steps: Maximum NEB optimization steps. ``None`` selects the
             system-aware preset (``"auto"`` bare gas, resolved with
             auto_niter_ts / ``2000`` surfaces / ``4000`` adsorbate).
         neb_climb: Use climbing image NEB for better TS convergence. ``None``
-            selects the system-aware preset (``False`` bare / ``True`` adsorbate).
+            selects the system-aware preset (``True`` across all system types).
         neb_interpolation_method: Path interpolation method ('idpp' or 'linear'). Default 'idpp'.
         neb_interpolation_mic: If True, use minimum-image convention for NEB path
             interpolation. Use for periodic cells (e.g. slabs). Default False.
         neb_tangent_method: ASE NEB tangent method.
         max_endpoint_mismatch: Optional Å geometric gate on comparator ``max_diff``;
-            when set (adsorbate presets), also enables pre-NEB path/energy checks.
+            when set (all surface and adsorbate presets), also enables pair
+            oversampling and pre-NEB path/energy checks.
         neb_prescreen_clash_distance: Covalent scale for the interior-image
             prescreen. ``None`` uses the preset (0.4). A mobile pair closer than
             this times ``(r_i + r_j)`` is rejected.
@@ -813,7 +782,10 @@ def run_transition_state_search(
             ts_defaults["neb_interpolation_bond_tolerance_a"]
         )
     if energy_gap_threshold is None:
-        energy_gap_threshold = default_energy_gap_threshold(system_policy.has_adsorbate)
+        energy_gap_threshold = default_energy_gap_threshold(
+            system_policy.has_adsorbate,
+            system_type=system_type,
+        )
     validate_composition(
         composition,
         allow_empty=system_policy.slab_is_search_target
@@ -1152,8 +1124,7 @@ def run_transition_state_search(
     # when something will actually use it: the serial path builds and owns its own
     # relaxer inside _run_serial_neb_search.
     needs_idpp_screen = (
-        bool(system_policy.has_adsorbate)
-        and use_torchsim
+        use_torchsim
         and max_endpoint_mismatch is not None
         and max_pairs is not None
         and int(max_pairs) > 0
@@ -1219,42 +1190,21 @@ def run_transition_state_search(
 
     prebuilt_bands: dict[tuple[int, int], list[Any]] = {}
     if needs_idpp_screen:
-        assert max_pairs is not None and max_endpoint_mismatch is not None
+        assert max_pairs is not None
         screened = _prioritize_adsorbate_pairs_by_idpp(
             pairs,
             minima,
             max_pairs=int(max_pairs),
             relaxer=shared_relaxer,
-            neb_n_images=neb_n_images,
-            neb_interpolation_method=neb_interpolation_method,
-            neb_interpolation_mic=neb_interpolation_mic,
-            neb_align_endpoints=neb_align_endpoints,
-            neb_perturb_sigma=neb_perturb_sigma,
+            neb_cfg=neb_cfg,
             rng=rng,
-            system_type=system_type,
-            n_slab=neb_n_slab,
-            n_core_mobile=neb_n_core_m,
-            n_adsorbate_mobile=neb_n_ads_m,
-            adsorbate_fragment_lengths=neb_ads_frag_lengths,
-            neb_surface_cell_remap=neb_surface_cell_remap,
-            neb_surface_lattice_rotation=neb_surface_lattice_rotation,
-            neb_surface_max_lattice_shift=neb_surface_max_lattice_shift,
-            max_endpoint_mismatch=float(max_endpoint_mismatch),
-            neb_prescreen_clash_distance=neb_prescreen_clash_distance,
-            min_saddle_prominence=float(min_saddle_prominence),
-            neb_max_spurious_barrier=float(neb_max_spurious_barrier),
-            neb_interpolation_bond_tolerance_a=neb_interpolation_bond_tolerance_a,
-            parallel_neb_max_batch_atoms=parallel_neb_max_batch_atoms,
-            parallel_neb_max_bands=parallel_neb_max_bands,
             logger=logger,
             verbosity=verbosity,
-            connectivity_factor=connectivity_factor,
-            neb_cfg=neb_cfg,
         )
 
         if not screened:
             logger.error(
-                "No adsorbate pairs survived IDPP priority screening for TS search. "
+                "No pairs survived IDPP priority screening for TS search. "
                 "Relax neb_prescreen_clash_distance=%.3f (covalent scale), "
                 "neb_max_spurious_barrier=%.2f eV, and/or "
                 "min_saddle_prominence=%.2f eV "
@@ -1268,6 +1218,25 @@ def run_transition_state_search(
             return []
         pairs = [(i, j) for i, j, _images in screened]
         prebuilt_bands = {(i, j): images for i, j, images in screened}
+    elif (
+        not use_torchsim
+        and max_endpoint_mismatch is not None
+        and max_pairs is not None
+        and int(max_pairs) > 0
+        and len(pairs) > int(max_pairs)
+    ):
+        geo_screened = _backfill_pairs_by_geometry(
+            pairs,
+            minima,
+            max_pairs=int(max_pairs),
+            neb_cfg=neb_cfg,
+            rng=rng,
+            logger=logger,
+            verbosity=verbosity,
+        )
+        if geo_screened:
+            pairs = [(i, j) for i, j, _images in geo_screened]
+            prebuilt_bands = {(i, j): images for i, j, images in geo_screened}
     if max_pairs is not None and int(max_pairs) > 0:
         pairs = pairs[: int(max_pairs)]
         if prebuilt_bands:

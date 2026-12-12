@@ -17,21 +17,15 @@ machine-learning potential needs exactly one extra. Do not mix ``[mace]``,
 
 Current pins (see ``pyproject.toml``):
 
-- ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.6.2``,
+- ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.7.0``,
   ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.5.0``,
   ``nvidia-nccl-cu12>=2.28``
-- ``[uma]``: ``fairchem-core>=2.25.0``, ``torch-sim-atomistic[fairchem]==0.6.2``
-- ``[upet]``: ``upet>=0.3.1``, ``metatomic-torchsim>=0.1.3``,
-  ``torch-sim-atomistic==0.6.2``
+- ``[uma]``: ``fairchem-core>=2.26.0``, ``torch-sim-atomistic[fairchem]==0.7.0``
+- ``[upet]``: ``upet>=0.3.1``, ``metatomic-ase>=0.1.4``,
+  ``metatomic-torchsim>=0.1.7``, ``torch-sim-atomistic==0.7.0``
 
 The MACE default is MatPES r²SCAN plus DFT-D3(BJ)
 (``dispersion_xc="r2scan"``). See :doc:`/parameters`.
-
-After ``scgo[upet]``, install the neighbor-list pin TorchSim needs:
-
-.. code-block:: bash
-
-   pip install 'vesin==0.6.0' --force-reinstall --no-deps
 
 With ``device`` unset, MACE uses CUDA, then Apple MPS, then CPU. UMA and UPET
 use CUDA, then CPU. An unsupported ``device`` string raises
@@ -53,8 +47,7 @@ From source
    conda activate scgo
    pre-commit install
 
-``environment.yml`` is MACE-oriented. Use a separate env for UMA or UPET
-(``vesin==0.6.0`` for UPET).
+``environment.yml`` is MACE-oriented. Use a separate env for UMA or UPET.
 
 Parallel jobs and HPC
 ---------------------

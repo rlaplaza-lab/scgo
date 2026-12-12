@@ -47,7 +47,7 @@ class NebRunConfig:
     min_saddle_prominence: float
     neb_max_spurious_barrier: float
     layer_cluster_threshold_ang: float
-    neb_interpolation_bond_tolerance_a: float
+    neb_interpolation_bond_tolerance_a: float | None
     adsorbate_definition: Any | None
     connectivity_factor: ConnectivityFactorInput | None
     allow_cluster_fragmentation: bool

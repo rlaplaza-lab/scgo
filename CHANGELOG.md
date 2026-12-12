@@ -1,5 +1,63 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Analytical backpropagation Hessians (`get_hessian(atoms)`) across all three
+  MLIP calculators — `MACE` (`float64` autograd + chunked `r2scan_d3_hessian`),
+  `UMA` (non-Nitro FairChem `eSCN` second-derivative graph with `tf32=False` and
+  `hessian_vmap=False`), and `UPET` (in-memory `AtomisticModel` autograd under
+  `SDPBackend.MATH` for both conservative `d²E / dx_i dx_j` and
+  `non_conservative=True` `-dF_i / dx_j`) — with unified dispatch through
+  `TorchSimBatchRelaxer.get_hessian`.
+- Constrained transition-state vibrational characterization
+  (`constrained_vibrational_spectrum`, `IMAGINARY_CUTOFF_CM = -15.0` cm⁻¹)
+  projecting `FixAtoms`, Riemannian `FixBondLengths` constraint curvature
+  (`-lambda * grad^2 g`), and the six free-gas Eckart modes, persisting
+  `ts_imaginary_freq_cm` and `ts_mode_tangent_overlap` alongside
+  `n_imaginary_modes` in NEB result metadata and resume paths.
+- Native multi-band GPU/CPU NEB (`TorchSimBatchRelaxer.relax_neb_bands`) built
+  on `torch_sim.workflows.neb.neb_forces`, `SimState.group_idx` optimizer groups,
+  `InFlightAutoBatcher` retirement, static endpoint energy caching, and coarse
+  Stage-1 valley pre-relaxation.
+- Six-system-type CPU and CUDA MACE transition-state verification suite
+  (`tests/ts_search/test_ts_all_system_types.py`) plus UMA and UPET CUDA
+  analytical-vs-FD, Riemannian geodesic curvature, and CI-NEB TS vibrational
+  tests.
+
+### Fixed
+
+- Periodic NEB bands unwrap consecutive images via minimum-image displacements
+  (`_unwrap_periodic_neb_band`) before TorchSim `neb_forces`, and percolating 2D
+  periodic slab layers (`surface`, `surface_adsorbate`) match atoms by squared
+  MIC distance without unwrapping infinite sheets as rigid molecules.
+- Central finite-difference Hessian fallback uses `FD_DELTA_A = 0.002` Å,
+  requests raw unconstrained forces (`apply_constraint=False`) on ASE
+  calculators so `FixBondLengths` tension is preserved for Riemannian curvature
+  projection, and triggers automatically when `hessian_fn` returns `None` or
+  raises.
+
+### Changed
+
+- Upgraded `torch-sim-atomistic` from `0.6.2` to `0.7.0` (`fairchem-core>=2.26.0`,
+  `metatomic-ase>=0.1.4`, `metatomic-torchsim>=0.1.7`), migrated TorchSim
+  constraints onto `SystemConstraint` and `torch_sim.transforms`, removed the
+  manual `vesin==0.6.0` reinstall pin, and added self-disabling per-system
+  `(n_systems, 3)` `SimState.pbc` shims for FairChem and Metatomic.
+- Unified TS presets onto `TS_NEB_FMAX = 0.05` eV/Å, `neb_climb = True`,
+  `min_saddle_prominence = 0.05` eV, and `neb_surface_lattice_rotation = False`
+  across all six system types (`energy_gap_threshold = 4.0` eV and
+  `neb_max_spurious_barrier = 12.0` eV on bare `surface`;
+  `max_endpoint_mismatch = 2.2` Å on `surface_cluster_adsorbate`), with two-tier
+  interior IDPP priority ranking (`>= 0.35` eV ascending, `0.05..0.35` eV
+  descending) and oversampling whenever `max_endpoint_mismatch` is set.
+
+### Removed
+
+- Legacy custom batch-NEB / FIRE plumbing (`scgo/ts_search/force_batch.py`,
+  `ParallelNEBBatch`, `TorchSimNEB`, and `variable_spring_constants`).
+
 ## 0.9.6
 
 ### Added

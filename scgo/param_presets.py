@@ -104,9 +104,9 @@ __all__ = [
 
 # Shared NEB force tolerance for every system type. Pairing / climb / springs /
 # step budgets may differ by type; force convergence must not.
-# 0.20 eV/Å is the attainable MACE CI-NEB floor for soft adsorbate MEPs; tighter
-# values often collapse interior saddles to endpoints before forces reach 0.05.
-TS_NEB_FMAX: float = 0.20
+# 0.05 eV/Å matches DEFAULT_FMAX_THRESHOLD and ensures climbing NEB eliminates
+# spurious perpendicular negative modes into true first-order saddles.
+TS_NEB_FMAX: float = 0.05
 
 # --- Low-effort ("~25% of production") preset knobs -------------------------
 # Consumed by `get_low_effort_torchsim_ga_params` / `get_low_effort_ts_search_params`.
@@ -151,17 +151,17 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_spring_constant": 0.1,
     "neb_fmax": TS_NEB_FMAX,
     "neb_steps": "auto",
-    "neb_climb": False,
+    "neb_climb": True,
     "neb_perturb_sigma": 0.0,
     "neb_interpolation_method": "idpp",
     "neb_tangent_method": DEFAULT_NEB_TANGENT_METHOD,
     "torchsim_fmax": TS_NEB_FMAX,
     "torchsim_max_steps": "auto",
     "max_endpoint_mismatch": None,
-    # Bare gas uses a tighter saddle-prominence floor. The clash scale matches
-    # the other presets.
+    # Shared prominence floor admitting low-barrier elementary hops while
+    # two-tier IDPP priority ranks >=0.35 eV clear saddles ahead of shallow ones.
     "neb_prescreen_clash_distance": CLASH_HARD_CAP_FACTOR,
-    "min_saddle_prominence": 0.10,
+    "min_saddle_prominence": 0.05,
     "neb_max_spurious_barrier": 8.0,
     "binding_penetration_tolerance_a": 0.1,
     "layer_cluster_threshold_ang": 0.4,
@@ -178,14 +178,14 @@ _SURFACE_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_align_endpoints": True,
     "neb_interpolation_mic": True,
     "neb_surface_cell_remap": True,
-    "neb_surface_lattice_rotation": True,
+    "neb_surface_lattice_rotation": False,
     "neb_surface_max_lattice_shift": 1,
     "neb_n_images": 5,
     "neb_spring_constant": 0.1,
     "neb_fmax": TS_NEB_FMAX,
     # Shared fmax with MIC/remap paths: keep a larger step budget than gas auto.
     "neb_steps": 2000,
-    "neb_climb": False,
+    "neb_climb": True,
     "neb_perturb_sigma": 0.0,
     "neb_interpolation_method": "idpp",
     "neb_tangent_method": DEFAULT_NEB_TANGENT_METHOD,
@@ -193,7 +193,7 @@ _SURFACE_TS_NEB_DEFAULTS: dict[str, Any] = {
     "torchsim_max_steps": 2000,
     # Surface clusters newly gain the endpoint-displacement gate (was unset).
     "neb_prescreen_clash_distance": CLASH_HARD_CAP_FACTOR,
-    "min_saddle_prominence": 0.40,
+    "min_saddle_prominence": 0.05,
     "neb_max_spurious_barrier": 8.0,
     "binding_penetration_tolerance_a": 0.1,
     "layer_cluster_threshold_ang": 0.4,
@@ -223,14 +223,14 @@ _SURFACE_TS_NEB_DEFAULTS: dict[str, Any] = {
 _SURFACE_CLUSTER_TS_NEB_DEFAULTS: dict[str, Any] = {
     **_SURFACE_TS_NEB_DEFAULTS,
     "max_endpoint_mismatch": 2.5,
-    "neb_surface_lattice_rotation": False,
     "neb_max_spurious_barrier": 12.0,
 }
 
-# Bare-slab vacancy hops use a wider endpoint mismatch (3.0 Å).
+# Bare-slab vacancy hops use a wider endpoint mismatch (3.0 Å) and 12.0 eV IDPP cap.
 _SURFACE_BARE_TS_NEB_DEFAULTS: dict[str, Any] = {
     **_SURFACE_TS_NEB_DEFAULTS,
     "max_endpoint_mismatch": 3.0,
+    "neb_max_spurious_barrier": 12.0,
 }
 
 # Adsorbate paths need climb, stiffer springs, a hard geometric pair gate (Å),
@@ -243,11 +243,8 @@ _GAS_ADSORBATE_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_spring_constant": 0.5,
     # Two-stage climb needs a larger budget than bare-cluster NEBs.
     "neb_steps": 4000,
-    "neb_climb": True,
     "torchsim_max_steps": 4000,
     "max_endpoint_mismatch": 1.25,  # Å; also enables pre-NEB path gates
-    # Bare-gas base uses 0.10 eV. Adsorbate paths keep the higher floor.
-    "min_saddle_prominence": 0.40,
 }
 
 _SURFACE_ADSORBATE_TS_NEB_DEFAULTS: dict[str, Any] = {
@@ -255,12 +252,8 @@ _SURFACE_ADSORBATE_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_n_images": 7,
     "neb_spring_constant": 0.5,
     "neb_steps": 4000,
-    "neb_climb": True,
     "torchsim_max_steps": 4000,
-    "max_endpoint_mismatch": 1.5,  # Å; also enables pre-NEB path gates
-    # Inherited surface defaults enable free in-plane Kabsch; that shifts
-    # adsorbates off registry. Remap/MIC stay on via the surface base dict.
-    "neb_surface_lattice_rotation": False,
+    "max_endpoint_mismatch": 2.2,  # Å; accommodates cluster breathing during OH hops
 }
 
 # surface_adsorbate slab-search: runner infers top-layer as NEB core, so
@@ -411,12 +404,18 @@ def get_ts_defaults(system_type: SystemType) -> dict[str, Any]:
     return dict(TS_DEFAULTS_BY_SYSTEM_TYPE[system_type])
 
 
-def default_energy_gap_threshold(has_adsorbate: bool) -> float:
+def default_energy_gap_threshold(
+    has_adsorbate: bool,
+    *,
+    system_type: SystemType | None = None,
+) -> float:
     """Endpoint energy-gap cap (eV): adsorbate NEBs pair across a tighter window.
 
-    Single source for :func:`get_ts_search_params`,
-    ``coerce_ts_params_to_runner_kwargs`` callers, and the runner-side fallback.
+    Covalent bare-slab reconstructions (``system_type="surface"``, e.g. separated
+    vacancies vs coalesced divacancies) span ~2–4 eV and receive ``4.0`` eV.
     """
+    if system_type == "surface":
+        return 4.0
     return 0.75 if has_adsorbate else 2.0
 
 
@@ -894,12 +893,12 @@ def get_ts_search_params(
 
     NEB endpoint alignment is on by default (``neb_align_endpoints=True``). Surface
     system types also enable ``neb_interpolation_mic``, ``neb_surface_cell_remap``,
-    and ``neb_surface_max_lattice_shift`` (default ``1``). Free in-plane
-    ``neb_surface_lattice_rotation`` is on for bare ``surface`` and off for
-    ``surface_cluster`` (metal-island registry) plus the adsorbate surface
-    types (``surface_cluster_adsorbate``, ``surface_adsorbate``). The system
-    policy AND-gates that flag at resolve time, so an explicit ``True`` stays
-    off when the policy default is off. ``surface_cluster`` also raises
+    and ``neb_surface_max_lattice_shift`` (default ``1``). Continuous in-plane
+    ``neb_surface_lattice_rotation`` is off across all surface system types
+    (preserving slab boundary continuity and cluster/adsorbate registries;
+    discrete proper slab symmetries remain active). The system policy AND-gates
+    that flag at resolve time, so an explicit ``True`` stays off when the policy
+    default is off. ``surface_cluster`` and bare ``surface`` raise
     ``neb_max_spurious_barrier`` to ``12.0`` eV (others keep ``8.0``).
     ``neb_prescreen_clash_distance`` is ``0.4`` (a covalent scale) for every
     system type.
@@ -927,8 +926,11 @@ def get_ts_search_params(
         "allow_adsorbate_surface_detachment": False,
         "enforce_adsorbate_subgraph_integrity": True,
         "max_pairs": None,
-        # Adsorbate NEBs need closer pairs; bare clusters keep the wider window.
-        "energy_gap_threshold": default_energy_gap_threshold(policy.has_adsorbate),
+        # Adsorbate NEBs need closer pairs; bare clusters/surfaces keep wider windows.
+        "energy_gap_threshold": default_energy_gap_threshold(
+            policy.has_adsorbate,
+            system_type=system_type,
+        ),
         "similarity_tolerance": DEFAULT_COMPARATOR_TOL,
         "similarity_pair_cor_max": DEFAULT_TS_PAIR_COR_MAX,
         "use_torchsim": True,

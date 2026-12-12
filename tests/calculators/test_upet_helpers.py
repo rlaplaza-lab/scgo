@@ -92,63 +92,6 @@ def test_parse_upet_model_and_size():
         _parse_upet_model_and_size("pet_mad_s")
 
 
-def test_prepare_atoms_for_metatomic_torchsim_zeros_non_pbc_cell():
-    from ase import Atoms
-
-    from scgo.calculators.torchsim_helpers import (
-        _prepare_atoms_for_metatomic_torchsim,
-        _restore_ase_cell_from_reference,
-    )
-
-    atoms = Atoms("Pt4", positions=[[0, 0, 0]] * 4, cell=[10, 10, 10], pbc=False)
-    prepared = _prepare_atoms_for_metatomic_torchsim(atoms)
-    assert prepared.cell.sum() == 0.0
-    relaxed = prepared.copy()
-    relaxed.positions[0, 0] += 0.1
-    _restore_ase_cell_from_reference(relaxed, atoms)
-    assert relaxed.cell[0, 0] == 10.0
-    assert list(relaxed.pbc) == [False, False, False]
-
-
-def test_prepare_atoms_for_metatomic_torchsim_keeps_periodic_vectors():
-    import numpy as np
-    from ase import Atoms
-
-    from scgo.calculators.torchsim_helpers import (
-        _prepare_atoms_for_metatomic_torchsim,
-    )
-
-    # pbc=(True, True, False) with non-zero perpendicular components on the
-    # periodic rows: only the non-periodic (z) vector row must be zeroed; the
-    # periodic rows keep their full components (including off-axis terms).
-    atoms = Atoms(
-        "Pt4",
-        positions=[[0, 0, 0]] * 4,
-        cell=[[3, 0, 0.5], [0, 3, 0.4], [0, 0, 20]],
-        pbc=(True, True, False),
-    )
-    prepared = _prepare_atoms_for_metatomic_torchsim(atoms)
-    cell = np.asarray(prepared.cell.array)
-    assert np.allclose(cell[0], [3, 0, 0.5]), cell[0]
-    assert np.allclose(cell[1], [0, 3, 0.4]), cell[1]
-    assert np.allclose(cell[2], [0, 0, 0]), cell[2]
-
-    # pbc=(False, True, True): the rotated periodic row must not be corrupted.
-    atoms2 = Atoms(
-        "Pt4",
-        positions=[[0, 0, 0]] * 4,
-        cell=[[10, 0, 0], [2.772, 4.801, 0], [0, 0, 3]],
-        pbc=(False, True, True),
-    )
-    prepared2 = _prepare_atoms_for_metatomic_torchsim(atoms2)
-    cell2 = np.asarray(prepared2.cell.array)
-    assert np.allclose(cell2[0], [0, 0, 0]), cell2[0]
-    assert np.isclose(cell2[1, 0], 2.772), cell2[1, 0]
-    assert np.allclose(cell2[2], [0, 0, 3]), cell2[2]
-    # The non-periodic column must not have been zeroed (regression guard).
-    assert not np.allclose(cell2[:, 0], [0, 0, 0]), "periodic column was zeroed"
-
-
 def test_torchsim_batch_relaxer_upet_requires_model_identity():
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
     from scgo.exceptions import SCGOValidationError
@@ -236,27 +179,218 @@ def test_upet_extractor_returns_none_on_invalid_device(monkeypatch):
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) is None
 
 
-def test_disable_metatomic_nvalchemiops_warns_when_flag_missing(monkeypatch, caplog):
-    import logging
+def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch):
+    """Mixed-PBC 2D slabs on CUDA route to vesin while 0D/3D CUDA stay on nvalchemiops."""
+    from types import SimpleNamespace
 
-    from scgo.calculators.upet_helpers import disable_metatomic_nvalchemiops
+    import torch
 
-    _patch_fake_metatomic(monkeypatch, include_flag=False, include_ase=True)
-    with caplog.at_level(logging.WARNING, logger="scgo.calculators.upet_helpers"):
-        disable_metatomic_nvalchemiops()
+    from scgo.calculators.upet_helpers import ensure_metatomic_torchsim_compat
 
-    assert "HAS_NVALCHEMIOPS" in caplog.text
+    calls: list[str] = []
 
+    def _nvalchemi(systems, requested_options):
+        _ = requested_options
+        calls.append("nvalchemi")
+        return systems
 
-def test_disable_metatomic_nvalchemiops_disables_torchsim_and_ase(monkeypatch):
-    from scgo.calculators.upet_helpers import disable_metatomic_nvalchemiops
+    def _vesin(systems, calculators):
+        if calculators:
+            calls.append(f"vesin:{calculators[0]}")
+        return systems
+
+    class _FakeAllNeighborsCalculator:
+        _full_nl_options = ["full"]
+        _full_vesin_calculators = ["full"]
+        _half_vesin_calculators = ["half"]
+
+        def compute(self, systems):
+            return systems
 
     _, ts_neighbors, ase_neighbors = _patch_fake_metatomic(
         monkeypatch, include_flag=True, include_ase=True
     )
     assert ase_neighbors is not None
+    for mod in (ts_neighbors, ase_neighbors):
+        mod.AllNeighborsCalculator = type(
+            "AllNeighborsCalculator", (_FakeAllNeighborsCalculator,), {}
+        )
+        mod._compute_requested_neighbors_nvalchemi = _nvalchemi
+        mod._compute_requested_neighbors_vesin = _vesin
 
-    disable_metatomic_nvalchemiops()
+    ensure_metatomic_torchsim_compat()
 
-    assert ts_neighbors.HAS_NVALCHEMIOPS is False
-    assert ase_neighbors.HAS_NVALCHEMIOPS is False
+    calc = ts_neighbors.AllNeighborsCalculator()
+    cuda_dev = SimpleNamespace(type="cuda")
+    sys_0d = SimpleNamespace(device=cuda_dev, pbc=torch.tensor([False, False, False]))
+    sys_3d = SimpleNamespace(device=cuda_dev, pbc=torch.tensor([True, True, True]))
+    sys_2d = SimpleNamespace(device=cuda_dev, pbc=torch.tensor([True, True, False]))
+
+    calls.clear()
+    calc.compute([sys_0d, sys_3d])
+    assert calls == ["nvalchemi", "vesin:half"]
+
+    calls.clear()
+    calc.compute([sys_2d])
+    assert calls == ["vesin:full", "vesin:half"]
+
+
+def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
+    """Compat wrapper slices (n_systems, 3) SimState.pbc and zeroes non-periodic rows."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from scgo.calculators.upet_helpers import ensure_metatomic_torchsim_compat
+
+    built_systems: list[dict[str, torch.Tensor]] = []
+
+    def _fake_system(*, positions, types, cell, pbc):
+        assert cell.is_contiguous(), (
+            "System.cell must be contiguous for Warp/nvalchemiops"
+        )
+        built_systems.append(
+            {
+                "positions": positions.clone(),
+                "types": types.clone(),
+                "cell": cell.clone(),
+                "pbc": pbc.clone(),
+            }
+        )
+        return SimpleNamespace(positions=positions, cell=cell, pbc=pbc)
+
+    model_mod = ModuleType("metatomic_torchsim._model")
+    model_mod.System = _fake_system  # type: ignore[attr-defined]
+
+    class _FakeMetatomicModel:
+        def forward(self, state):
+            for idx in range(len(state.row_vector_cell)):
+                model_mod.System(
+                    positions=state.positions[state.system_idx == idx],
+                    types=state.atomic_numbers[state.system_idx == idx],
+                    cell=state.row_vector_cell[idx],
+                    pbc=state.pbc,
+                )
+            return {"energy": torch.zeros(len(state.row_vector_cell))}
+
+    model_mod.MetatomicModel = _FakeMetatomicModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "metatomic_torchsim._model", model_mod)
+
+    ensure_metatomic_torchsim_compat()
+
+    row_cells = torch.tensor(
+        [
+            [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+            [[3.0, 0.0, 0.5], [0.0, 3.0, 0.4], [0.0, 0.0, 20.0]],
+        ],
+        dtype=torch.float64,
+    )
+    orig_col_cells = row_cells.mT.contiguous()
+    assert not orig_col_cells.mT[0].is_contiguous()
+    fake_state = SimpleNamespace(
+        positions=torch.zeros((2, 3), dtype=torch.float64),
+        atomic_numbers=torch.tensor([78, 78]),
+        system_idx=torch.tensor([0, 1]),
+        cell=orig_col_cells.clone(),
+        row_vector_cell=orig_col_cells.mT,
+        pbc=torch.tensor([[False, False, False], [True, True, False]]),
+    )
+
+    _FakeMetatomicModel().forward(fake_state)
+
+    assert len(built_systems) == 2
+    assert built_systems[0]["pbc"].tolist() == [False, False, False]
+    assert float(built_systems[0]["cell"].abs().sum()) == 0.0
+    assert built_systems[1]["pbc"].tolist() == [True, True, False]
+    assert torch.allclose(
+        built_systems[1]["cell"][0],
+        torch.tensor([3.0, 0.0, 0.5], dtype=torch.float64),
+    )
+    assert torch.allclose(
+        built_systems[1]["cell"][2],
+        torch.zeros(3, dtype=torch.float64),
+    )
+    # Caller's SimState.cell must remain untouched.
+    assert torch.equal(fake_state.cell, orig_col_cells)
+
+
+def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(monkeypatch):
+    """Analytical UPET Hessian matches exact d²E/dx² (conservative) and symmetrized -dF/dx (NC)."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    import torch
+    from ase import Atoms
+
+    from scgo.calculators import upet_helpers as uh
+    from scgo.exceptions import SCGOConfigurationError
+
+    fake_meta = ModuleType("metatomic")
+    fake_meta_torch = ModuleType("metatomic.torch")
+    fake_meta_torch.System = lambda *, positions, types, cell, pbc: SimpleNamespace(  # type: ignore[attr-defined]
+        positions=positions, types=types, cell=cell, pbc=pbc
+    )
+    monkeypatch.setitem(sys.modules, "metatomic", fake_meta)
+    monkeypatch.setitem(sys.modules, "metatomic.torch", fake_meta_torch)
+
+    class _ToyAtomistic(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, *, systems, options, check_consistency):
+            _ = (options, check_consistency)
+            p = systems[0].positions
+            dr = p[1] - p[0]
+            e = (
+                2.5 * (dr[0] - 1.2) ** 2 + 1.5 * dr[1] ** 2 + 3.0 * dr[2] ** 2
+            ).reshape(1, 1)
+            # Non-conservative direct force with slight antisymmetric curl term:
+            f0 = torch.stack(
+                [
+                    5.0 * (dr[0] - 1.2) + 0.2 * dr[1],
+                    3.0 * dr[1],
+                    6.0 * dr[2],
+                ]
+            )
+            f_nc = torch.stack([f0, -f0], dim=0)
+            return {
+                "energy": SimpleNamespace(block=lambda: SimpleNamespace(values=e)),
+                "nc_forces": SimpleNamespace(
+                    block=lambda: SimpleNamespace(values=f_nc)
+                ),
+            }
+
+    toy_mod = _ToyAtomistic()
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [1.35, 0.1, -0.2]])
+
+    mm_cons = SimpleNamespace(
+        _device=torch.device("cpu"),
+        _dtype=torch.float64,
+        _nl_calculators=SimpleNamespace(compute=lambda *, systems: systems),
+        _model=toy_mod,
+        _evaluation_options=None,
+        _nc_forces=False,
+        _energy_key="energy",
+        _nc_forces_key="nc_forces",
+    )
+    h_cons = uh.compute_metatomic_analytical_hessian(mm_cons, atoms)
+    assert h_cons.shape == (6, 6)
+    diag_blk = np.diag([5.0, 3.0, 6.0])
+    expected_cons = np.block([[diag_blk, -diag_blk], [-diag_blk, diag_blk]])
+    np.testing.assert_allclose(h_cons, expected_cons, atol=1e-12)
+
+    mm_nc = SimpleNamespace(**{**mm_cons.__dict__, "_nc_forces": True})
+    h_nc = uh.compute_metatomic_analytical_hessian(mm_nc, atoms)
+    blk_nc = np.array([[5.0, 0.1, 0.0], [0.1, 3.0, 0.0], [0.0, 0.0, 6.0]])
+    expected_nc = np.block([[blk_nc, -blk_nc], [-blk_nc, blk_nc]])
+    np.testing.assert_allclose(h_nc, expected_nc, atol=1e-12)
+    assert uh.compute_metatomic_analytical_hessian(mm_cons, Atoms()).shape == (0, 0)
+
+    shell = uh.UPET.__new__(uh.UPET)
+    shell.atoms = None
+    shell._hessian_mm = mm_cons
+    with pytest.raises(SCGOConfigurationError, match="Atoms object must be provided"):
+        shell.get_hessian()
+    assert shell.get_hessian(Atoms()).shape == (0, 0)
+    np.testing.assert_allclose(shell.get_hessian(atoms), expected_cons, atol=1e-12)

@@ -22,12 +22,6 @@ For a machine-learning potential, install one extra. Do not mix `[mace]`, `[uma]
 pip install "scgo[mace]"   # or [uma] / [upet]
 ```
 
-**UPET only.** After `pip install "scgo[upet]"`, install this neighbor-list package as well:
-
-```bash
-pip install 'vesin==0.6.0' --force-reinstall --no-deps
-```
-
 Python 3.12+, with SQLite JSON1. Details: [installation guide](https://scgo.readthedocs.io/en/latest/installation.html).
 
 ## Quick start

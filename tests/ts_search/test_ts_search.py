@@ -66,47 +66,49 @@ def test_image_potential_energy_falls_back_to_metadata():
 
 
 def test_torchsim_neb_forces_match_ase_neb_with_same_pes(cu3_triangle, cu3_linear):
-    """TorchSimNEB must reuse ASE spring/climb/tangent; only PES eval is batched.
-
-    With identical per-image forces from a fake relaxer, NEB band forces must
-    match a plain ASE ``NEB`` on the same images.
-    """
+    """Native TorchSim neb_forces match ASE improvedtangent CI-NEB on the same PES."""
+    import torch
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase.mep import NEB
+    from torch_sim.models.interface import ModelInterface
 
-    from scgo.ts_search.transition_state import TorchSimNEB
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+    from scgo.ts_search.transition_state import neb_max_atom_force
 
     images_ase = interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp")
     images_ts = [img.copy() for img in images_ase]
 
     rng = np.random.default_rng(0)
+    pes_energies = [0.0, 0.35, 0.85, 0.40, 0.10]
     pes_forces = [rng.normal(scale=0.05, size=(len(img), 3)) for img in images_ase]
-    for img, forces in zip(images_ase, pes_forces, strict=True):
-        img.calc = SinglePointCalculator(img, energy=0.0, forces=forces)
+    for img, e, forces in zip(images_ase, pes_energies, pes_forces, strict=True):
+        img.calc = SinglePointCalculator(img, energy=e, forces=forces)
 
-    class _PesRelaxer:
-        def relax_batch(self, atoms_list, steps=0):
-            assert steps == 0
-            out = []
-            for atoms in atoms_list:
-                idx = next(i for i, im in enumerate(images_ts) if im is atoms)
-                ra = atoms.copy()
-                ra.arrays["forces"] = np.asarray(pes_forces[idx], dtype=float)
-                out.append((0.0, ra))
-            return out
+    class _ExactPesModel(ModelInterface):
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_forces = True
+            self._compute_stress = False
+
+        def forward(self, state, **_kwargs):
+            e_t = torch.tensor(pes_energies, dtype=torch.float64)
+            f_t = torch.tensor(np.vstack(pes_forces), dtype=torch.float64)
+            return {"energy": e_t, "forces": f_t}
 
     ase_neb = NEB(images_ase, k=0.1, climb=True, method="improvedtangent")
-    ts_neb = TorchSimNEB(
-        images_ts,
-        _PesRelaxer(),
-        k=0.1,
-        climb=True,
-        method="improvedtangent",
+    ase_fmax = neb_max_atom_force(ase_neb.get_forces())
+
+    relaxer = TorchSimBatchRelaxer(
+        model=_ExactPesModel(), device="cpu", dtype=torch.float64
     )
-    ase_f = ase_neb.get_forces()
-    ts_f = ts_neb.get_forces()
-    assert ts_neb.get_force_calls() == 1
-    np.testing.assert_allclose(ts_f, ase_f, atol=1e-12)
+    [out] = relaxer.relax_neb_bands(
+        [images_ts], fmax=0.05, max_steps=0, spring_constant=0.1, climb=True
+    )
+    assert out.force_calls == 1
+    assert out.steps_taken == 0
+    assert out.final_fmax == pytest.approx(ase_fmax, abs=1e-12)
 
 
 def test_interpolate_path_basic(h2_reactant, h2_product):
@@ -901,7 +903,7 @@ def test_adsorbate_pair_select_cap_bounds_oversample() -> None:
 
 @pytest.mark.parametrize("system_type", sorted(SYSTEM_TYPE_POLICIES))
 def test_resolve_ts_pair_select_cap_for_all_system_types(system_type) -> None:
-    """Preset mismatch must not inflate the NEB budget on bare system types."""
+    """Every system type with an endpoint-mismatch gate oversamples before screening."""
     policy = get_system_policy(system_type)
     mismatch = get_ts_defaults(system_type)["max_endpoint_mismatch"]
     max_pairs = 6
@@ -910,10 +912,10 @@ def test_resolve_ts_pair_select_cap_for_all_system_types(system_type) -> None:
         has_adsorbate=policy.has_adsorbate,
         max_endpoint_mismatch=mismatch,
     )
-    if policy.has_adsorbate and mismatch is not None:
-        assert cap == adsorbate_pair_select_cap(max_pairs)
-    else:
-        assert cap == max_pairs
+    expected = (
+        adsorbate_pair_select_cap(max_pairs) if mismatch is not None else max_pairs
+    )
+    assert cap == expected
 
 
 def test_select_structure_pairs_basic():
@@ -1813,13 +1815,12 @@ def test_find_ts_mace_gpu_torchsim(tmp_path):
 
 
 @pytest.mark.requires_mace
-class TestTorchSimNEB:
-    """TorchSim NEB with MACE (small clusters for fast tests)."""
+class TestTorchSimNativeNEB:
+    """TorchSim native batched NEB with MACE (small clusters for fast tests)."""
 
-    def test_torchsim_neb_initialization_with_mace(self, cu3_triangle, cu3_linear):
-        """TorchSimNEB + MACE relaxer wires up a batched NEB path."""
+    def test_torchsim_relax_neb_bands_with_mace(self, cu3_triangle, cu3_linear):
+        """TorchSimBatchRelaxer.relax_neb_bands optimizes a Cu3 band with MACE."""
         from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-        from scgo.ts_search.transition_state import TorchSimNEB
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -1830,15 +1831,15 @@ class TestTorchSimNEB:
             max_steps=100,
         )
 
-        # Create path for Cu3 (triangle -> linear)
         images = interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp")
+        [out] = relaxer.relax_neb_bands(
+            [images], fmax=0.5, max_steps=2, spring_constant=0.1, climb=False
+        )
 
-        # Initialize TorchSimNEB - this is where GPU batching setup happens
-        neb = TorchSimNEB(images, relaxer, k=0.1, climb=False)
-
-        assert neb.relaxer is relaxer
-        assert len(neb.images) == 5  # 3 intermediate + 2 endpoints
-        assert neb.get_force_calls() == 0
+        assert len(out.images) == 5
+        assert len(out.energies) == 5
+        assert out.force_calls >= 2
+        assert not out.failed
 
 
 def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
@@ -1847,6 +1848,11 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
     """When `use_torchsim=True` missing endpoint energies on Atoms are allowed
     and the relaxer provides single-point endpoint energies instead.
     """
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
+    from scgo.metadata.atoms import set_tags
+
     react = cu3_triangle.copy()
     prod = cu3_linear.copy()
     react.calc = None
@@ -1863,6 +1869,30 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
                 ra.arrays["forces"] = np.zeros((len(a), 3))
                 results.append((-4.1234, ra))
             return results
+
+        def relax_neb_bands(self, bands, **_kw):
+            outs = []
+            for band in bands:
+                imgs = []
+                energies = []
+                for idx, img in enumerate(band):
+                    e = -3.5 if 0 < idx < len(band) - 1 else -4.1234
+                    c = img.copy()
+                    c.calc = SinglePointCalculator(c, energy=e)
+                    set_tags(c, potential_energy=e, raw_score=-e)
+                    imgs.append(c)
+                    energies.append(e)
+                outs.append(
+                    NebBandRelaxOutput(
+                        images=imgs,
+                        energies=energies,
+                        converged=True,
+                        final_fmax=0.01,
+                        steps_taken=1,
+                        force_calls=2,
+                    )
+                )
+            return outs
 
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
@@ -2028,6 +2058,7 @@ def test_idpp_priority_screen_forwards_clash_distance(
     import logging
 
     from scgo.ts_search import transition_state_run as ts_run
+    from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
     captured: dict[str, object] = {}
 
@@ -2035,9 +2066,12 @@ def test_idpp_priority_screen_forwards_clash_distance(
         captured["clash_distance"] = clash_distance
         return None
 
+    monkeypatch.setattr(
+        ts_run, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
+    )
     monkeypatch.setattr(ts_run, "validate_initial_neb_path", _spy_validate)
     monkeypatch.setattr(
-        ts_run, "_evaluate_bands_in_chunks", lambda *a, **k: [[0.0, 0.0, 0.0]]
+        ts_run, "evaluate_bands_single_point", lambda *a, **k: [[0.0, 0.0, 0.0]]
     )
     monkeypatch.setattr(
         ts_run, "validate_initial_neb_energy_profile", lambda *a, **k: None
@@ -2049,27 +2083,19 @@ def test_idpp_priority_screen_forwards_clash_distance(
         minima,
         max_pairs=1,
         relaxer=object(),
-        neb_n_images=3,
-        neb_interpolation_method="idpp",
-        neb_interpolation_mic=False,
-        neb_align_endpoints=True,
-        neb_perturb_sigma=0.0,
+        neb_cfg=_gas_neb_cfg(
+            neb_n_images=3,
+            neb_interpolation_method="idpp",
+            neb_align_endpoints=True,
+            neb_surface_cell_remap=False,
+            neb_surface_max_lattice_shift=0,
+            max_endpoint_mismatch=float("inf"),
+            neb_prescreen_clash_distance=1.0,
+            min_saddle_prominence=0.40,
+            neb_max_spurious_barrier=8.0,
+            neb_interpolation_bond_tolerance_a=None,
+        ),
         rng=np.random.default_rng(0),
-        system_type="gas_cluster",
-        n_slab=0,
-        n_core_mobile=None,
-        n_adsorbate_mobile=None,
-        adsorbate_fragment_lengths=None,
-        neb_surface_cell_remap=False,
-        neb_surface_lattice_rotation=False,
-        neb_surface_max_lattice_shift=0,
-        max_endpoint_mismatch=float("inf"),
-        neb_prescreen_clash_distance=1.0,
-        min_saddle_prominence=0.40,
-        neb_max_spurious_barrier=8.0,
-        neb_interpolation_bond_tolerance_a=None,
-        parallel_neb_max_batch_atoms=None,
-        parallel_neb_max_bands=None,
         logger=logging.getLogger("test"),
     )
 
@@ -2638,6 +2664,7 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
     assert "non-finite" in str(res.get("error", "")).lower()
 
     # Non-finite final_fmax in find_transition_state must skip _finalize_neb_result.
+    from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
     from scgo.ts_search import transition_state as ts_mod
 
     class _NanForceRelaxer:
@@ -2645,22 +2672,24 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
             out = []
             for img in atoms_list:
                 c = img.copy()
-                c.arrays["forces"] = np.full((len(img), 3), float("nan"))
+                c.arrays["forces"] = np.zeros((len(img), 3), dtype=float)
                 out.append((-1.0, c))
             return out
 
-    class _NoopOpt:
-        def __init__(self, _neb, **_k):
-            self.nsteps = 0
-
-        def attach(self, *_a, **_k):
-            pass
-
-        def run(self, **_k):
-            pass
-
-        def close(self):
-            pass
+        def relax_neb_bands(self, bands, **_kw):
+            return [
+                NebBandRelaxOutput(
+                    images=[img.copy() for img in band],
+                    energies=[-1.0] * len(band),
+                    converged=False,
+                    final_fmax=float("nan"),
+                    steps_taken=1,
+                    force_calls=2,
+                    failed=True,
+                    error="NEB forces are non-finite (fmax=nan)",
+                )
+                for band in bands
+            ]
 
     r_atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]])
     p_atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.8]])
@@ -2679,7 +2708,6 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
         pair_id="0_1",
         n_images=1,
         neb_steps=1,
-        optimizer=_NoopOpt,  # type: ignore[arg-type]
         use_torchsim=True,
         relaxer=_NanForceRelaxer(),
         align_endpoints=False,
@@ -2945,7 +2973,10 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
     None
 ):
     """Endpoints carrying stale arrays['forces'] and calc=None must not poison cached-force checks."""
-    from scgo.ts_search.transition_state import TorchSimNEB, _image_has_cached_forces
+    from scgo.ts_search.transition_state import (
+        _image_has_cached_forces,
+        evaluate_neb_image_energies,
+    )
 
     a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]], cell=[12, 12, 12])
     # Shifted + rotated so endpoint alignment transforms product coordinates.
@@ -2982,11 +3013,12 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
             return out
 
     relaxer = _FreshForceRelaxer()
-    neb = TorchSimNEB(images, relaxer, k=0.0, climb=False)  # type: ignore[arg-type]
-    neb_forces = neb.get_forces()
+    energies = evaluate_neb_image_energies(images, relaxer)
     assert relaxer.calls == 1
     assert relaxer.batch_sizes == [4]
-    assert np.all(np.abs(neb_forces) < 10.0)  # Fresh forces, not stale +/-99.0
+    assert energies == [0.0, 0.5, 1.0, 1.5]
+    for img in images:
+        assert np.allclose(img.get_forces(), -2.0)
 
 
 def test_write_final_unique_ts_prunes_stale_xyz_and_sanitizes_nonfinite_json(

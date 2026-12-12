@@ -77,30 +77,37 @@ def _prune_stale_final_ts_xyz(final_dir: str | Path, formula: str) -> None:
         stale.unlink(missing_ok=True)
 
 
-def adsorbate_pair_select_cap(max_pairs: int) -> int:
+def ts_pair_select_cap(max_pairs: int) -> int:
     """Return oversample size: ``min(max_pairs * 10, max(max_pairs, 50))``."""
     mp = int(max_pairs)
     return min(mp * 10, max(mp, _ADSORBATE_PAIR_OVERSAMPLE_CAP))
 
 
+def adsorbate_pair_select_cap(max_pairs: int) -> int:
+    """Backwards-compatible alias for :func:`ts_pair_select_cap`."""
+    return ts_pair_select_cap(max_pairs)
+
+
 def resolve_ts_pair_select_cap(
     max_pairs: int | None,
     *,
-    has_adsorbate: bool,
-    max_endpoint_mismatch: float | None,
+    has_adsorbate: bool = False,
+    max_endpoint_mismatch: float | None = None,
 ) -> int | None:
-    """Return the ``select_structure_pairs`` cap before NEB.
+    """Return the ``select_structure_pairs`` oversample cap before NEB screening.
 
-    ``max_pairs`` is always the final NEB budget. Adsorbate searches with an
-    endpoint-mismatch gate oversample the select pool
-    (:func:`adsorbate_pair_select_cap`) so an IDPP screen can re-rank
-    candidates; bare systems (including surface presets that set
-    ``max_endpoint_mismatch``) pass ``max_pairs`` through unchanged.
+    ``max_pairs`` is always enforced as the final NEB budget. Any search with a
+    ``max_endpoint_mismatch`` gate (all adsorbate and surface presets, plus
+    any ``gas_cluster`` run that sets ``max_endpoint_mismatch``) oversamples
+    the candidate pool (:func:`ts_pair_select_cap`) so pre-NEB IDPP/geometry
+    screening can backfill past clashing, symmetry-collapsed, or barrierless
+    pairs; runs with ``max_endpoint_mismatch=None`` pass ``max_pairs`` through.
     """
+    _ = has_adsorbate
     if max_pairs is None or int(max_pairs) <= 0:
         return max_pairs
-    if has_adsorbate and max_endpoint_mismatch is not None:
-        return adsorbate_pair_select_cap(int(max_pairs))
+    if max_endpoint_mismatch is not None:
+        return ts_pair_select_cap(int(max_pairs))
     return int(max_pairs)
 
 
@@ -546,6 +553,9 @@ def select_structure_pairs(
         )
 
     energies_f = [float(m[0]) for m in minima]
+    finite_pool_e = [e for e in energies_f if math.isfinite(e)]
+    pool_e_min = min(finite_pool_e) if finite_pool_e else 0.0
+    pool_e_span = (max(finite_pool_e) - pool_e_min) if len(finite_pool_e) >= 2 else 0.0
     all_finite_sorted = all(
         math.isfinite(energies_f[k])
         and math.isfinite(energies_f[k + 1])
@@ -656,15 +666,19 @@ def select_structure_pairs(
                 )
                 continue
 
+            base_score = _score_candidate(
+                gap,
+                float(cum_diff),
+                float(max_diff),
+                core_rms,
+                ads_hop,
+            )
+            if pool_e_span > 1.5:
+                rel_low = max(0.0, min(energy_i, energy_j) - pool_e_min)
+                base_score += 0.12 * math.exp(-rel_low / 1.5)
             scored_pairs.append(
                 (
-                    _score_candidate(
-                        gap,
-                        float(cum_diff),
-                        float(max_diff),
-                        core_rms,
-                        ads_hop,
-                    ),
+                    base_score,
                     i,
                     j,
                 )
@@ -771,6 +785,12 @@ def save_transition_state_results(
                 "fidelity_energy_at_bond_change"
             ),
             "n_imaginary_modes": result.get("n_imaginary_modes"),
+            "ts_imaginary_freq_cm": _finite_float_or_none(
+                result.get("ts_imaginary_freq_cm")
+            ),
+            "ts_mode_tangent_overlap": _finite_float_or_none(
+                result.get("ts_mode_tangent_overlap")
+            ),
             "error": result.get("error"),
         }
         # Persist the constraint index lists for the reactant/product/TS Atoms so

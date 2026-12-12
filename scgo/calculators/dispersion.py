@@ -15,6 +15,7 @@ import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.cuda import release_gpu_memory
 
 # MatPES r²SCAN checkpoint. The only MACE model this correction is valid for.
 MATPES_R2SCAN_MODEL = "mace_matpes_0"
@@ -292,3 +293,63 @@ def r2scan_d3_energy_forces(
     energy = float(out["energy"].detach().cpu().reshape(-1)[0])
     forces = np.asarray(out["forces"].detach().cpu().numpy(), dtype=np.float64)
     return energy, forces
+
+
+def r2scan_d3_hessian(
+    atoms: Atoms,
+    model: Any,
+    *,
+    delta: float = 1e-4,
+    chunk_size: int = 16,
+) -> np.ndarray:
+    """Return symmetrized ``(3N, 3N)`` DFT-D3(BJ) Hessian (eV/Å²) via chunked central differences."""
+    import torch
+    import torch_sim as ts
+
+    n = len(atoms)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    n_dof = 3 * n
+    pos0 = np.asarray(atoms.get_positions(), dtype=np.float64)
+    displaced: list[Atoms] = []
+    for i in range(n):
+        for c in range(3):
+            for sign in (+1.0, -1.0):
+                img = atoms.copy()
+                img.constraints = []
+                pos = pos0.copy()
+                pos[i, c] += sign * float(delta)
+                img.set_positions(pos)
+                displaced.append(img)
+
+    step_chunk = max(1, int(chunk_size))
+    force_chunks: list[np.ndarray] = []
+    for start in range(0, len(displaced), step_chunk):
+        batch = displaced[start : start + step_chunk]
+        state = ts.initialize_state(batch, model.device, model.dtype)
+        with torch.inference_mode():
+            out = model(state)
+        f_chunk = (
+            out["forces"]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float64)
+            .reshape(len(batch), n, 3)
+        )
+        force_chunks.append(f_chunk)
+        del state, out
+    if str(model.device).startswith("cuda"):
+        release_gpu_memory()
+
+    forces = np.concatenate(force_chunks, axis=0)
+    hess = np.zeros((n_dof, n_dof), dtype=np.float64)
+    pair = 0
+    inv_2d = 1.0 / (2.0 * float(delta))
+    for i in range(n):
+        for c in range(3):
+            f_plus = forces[pair].ravel()
+            f_minus = forces[pair + 1].ravel()
+            pair += 2
+            hess[:, 3 * i + c] = (f_minus - f_plus) * inv_2d
+    return 0.5 * (hess + hess.T)

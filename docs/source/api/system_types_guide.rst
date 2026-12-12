@@ -107,16 +107,16 @@ NEB path defaults come from each system type's
   (``neb_align_endpoints=True`` in TS presets).
 - Surface types enable lattice-image remapping before NEB
   (``neb_surface_cell_remap``).
-- Bare ``surface`` enables in-plane lattice rotation. ``surface_cluster``
-  disables it (metal islands drift off registry under free Kabsch), as do
-  ``surface_cluster_adsorbate`` and ``surface_adsorbate`` (fragment-slab
-  registry).
+- Continuous in-plane lattice rotation (``neb_surface_lattice_rotation``) is
+  off across all surface system types so periodic slab boundaries and
+  cluster/adsorbate registries are preserved; discrete proper slab symmetries
+  remain active.
 - Remap search span is set by ``neb_surface_max_lattice_shift`` in TS presets
   (default ``1`` cell in each in-plane direction).
 - Surface bands apply path prep: moiety unwrap, discrete proper slab
   symmetries (a copy whose product energy drifts more than ``0.1`` eV is
-  skipped; Kabsch competes when lattice rotation is on), variable springs,
-  and diagnostic fidelity.
+  skipped; Kabsch competes when lattice rotation is on), and diagnostic
+  fidelity.
   See **Surface NEB** in :doc:`/parameters` and
   :mod:`scgo.ts_search.neb_surface`.
 

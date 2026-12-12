@@ -160,7 +160,7 @@ def test_uma_latest_models_and_torchsim_parity_gpu() -> None:
 def test_uma_parallel_nebbatch_matches_serial_ase_neb_gpu(
     cu3_triangle: Atoms, cu3_linear: Atoms, cu3_bent: Atoms
 ) -> None:
-    """Two distinct Cu3 bands through GPU ParallelNEBBatch match serial ASE UMA NEB."""
+    """Two distinct Cu3 bands through GPU relax_neb_bands match serial ASE UMA NEB."""
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
     from scgo.calculators.uma_helpers import UMA
 
@@ -231,3 +231,78 @@ def test_uma_graphite_stacking_and_defected_relaxation_gpu() -> None:
     assert_graphite_stacking_and_defected_relaxation_gpu(
         calc, relaxer, backend_label="UMA"
     )
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_uma
+def test_uma_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
+    tmp_path: Path,
+) -> None:
+    """``UMA.get_hessian`` and ``TorchSimBatchRelaxer.get_hessian`` match FD, geodesic curvature, and TS vibrations."""
+    from scgo.calculators.uma_helpers import UMA, build_uma_hessian_calculator
+    from scgo.utils.run_helpers import cleanup_torch_cuda
+    from tests.integration.gpu_smoke_common import (
+        assert_analytical_hessian_matches_fd_and_geodesic,
+        assert_pt_adatom_hop_ts_vibrations_gpu,
+        build_stretched_pt3oh_fixture,
+    )
+
+    # 1) Exact float64 non-Nitro UMA analytical Hessian vs float64 central FD & Riemannian geodesic
+    calc_f64 = UMA(
+        model_name=DEFAULT_UMA_MODEL,
+        task_name=DEFAULT_UMA_TASK,
+        device="cuda",
+        inference_settings=build_uma_hessian_calculator(
+            DEFAULT_UMA_MODEL,
+            task_name=DEFAULT_UMA_TASK,
+            device="cuda",
+            dtype="float64",
+        ).predictor.inference_settings,
+    )
+    h_f64 = assert_analytical_hessian_matches_fd_and_geodesic(
+        calc_f64,
+        fd_delta=1e-4,
+        h_atol=1e-3,
+        geod_atol=1e-3,
+        geod_eps=1e-3,
+        hessian_kwargs={"dtype": "float64"},
+    )
+    # Default float32 (tf32=False) analytical Hessian matches float64 to < 1e-4 eV/A^2
+    pt3oh = build_stretched_pt3oh_fixture()
+    h_f32 = calc_f64.get_hessian(pt3oh, dtype="float32")
+    np.testing.assert_allclose(h_f32, h_f64, atol=1e-4)
+    del calc_f64
+    cleanup_torch_cuda()
+
+    # 2) omol charge/spin analytical Hessian (OH- singlet)
+    calc_omol = UMA(
+        model_name=DEFAULT_UMA_MODEL,
+        task_name="omol",
+        device="cuda",
+        inference_settings="batch",
+    )
+    oh_ion = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.97]])
+    oh_ion.info["charge"] = -1
+    oh_ion.info["spin"] = 1
+    h_omol = calc_omol.get_hessian(oh_ion, dtype="float64")
+    assert h_omol.shape == (6, 6)
+    eigs_omol = np.linalg.eigvalsh(h_omol)
+    assert np.allclose(eigs_omol[:3], 0.0, atol=1e-4)
+    assert float(eigs_omol[-1]) > 50.0
+    del calc_omol
+    cleanup_torch_cuda()
+
+    # 3) TorchSimBatchRelaxer.get_hessian + end-to-end UMA CI-NEB TS vibrational characterization
+    relaxer = build_cuda_relaxer(
+        **_UMA_RELAXER,
+        force_tol=0.05,
+        max_steps=150,
+        expected_max_atoms=64,
+        max_atoms_to_try=64,
+    )
+    h_rel = relaxer.get_hessian(pt3oh)
+    assert h_rel is not None
+    np.testing.assert_allclose(h_rel, h_f64, atol=1e-4)
+
+    assert_pt_adatom_hop_ts_vibrations_gpu(relaxer, tmp_path / "uma_ts")

@@ -61,9 +61,9 @@ NN_DISTANCE_BAND = (0.9, 1.25)
 
 # Per-atom force tolerance a converged TS must satisfy. Pin the literal so a
 # production loosen of ``TS_NEB_FMAX`` fails loudly (see drift test in
-# tests/param_presets/test_param_presets.py). 0.20 eV/A is the soft-MEP floor;
-# tighter values collapse interior saddles to endpoints.
-TS_FMAX_CONVERGED = 0.20
+# tests/param_presets/test_param_presets.py). Matches DEFAULT_FMAX_THRESHOLD
+# (0.05 eV/A) so converged saddles eliminate spurious perpendicular negative modes.
+TS_FMAX_CONVERGED = 0.05
 ADSORPTION_HEIGHT_TOLERANCE_ANG = 0.1
 PT_O_DISTANCE_ANG = (1.8, 2.4)
 # NOTE: the plan proposed tightening hi to 2.2, but Pre-flight shows relaxed

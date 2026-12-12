@@ -8,6 +8,7 @@ import pytest
 from ase import Atoms
 from ase.build import fcc111
 
+from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
 from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import prepare_slab_search_surface_config
@@ -28,9 +29,9 @@ def _gas_neb_cfg(**overrides) -> NebRunConfig:
         "neb_align_endpoints": False,
         "neb_perturb_sigma": 0.0,
         "neb_interpolation_mic": False,
-        "neb_tangent_method": "aseneb",
+        "neb_tangent_method": DEFAULT_NEB_TANGENT_METHOD,
         "neb_surface_cell_remap": True,
-        "neb_surface_lattice_rotation": True,
+        "neb_surface_lattice_rotation": False,
         "neb_surface_max_lattice_shift": 1,
         "n_slab": 0,
         "n_core_mobile": None,
@@ -49,12 +50,11 @@ def _gas_neb_cfg(**overrides) -> NebRunConfig:
     # Per-system-type required fields (mirrors TS_DEFAULTS_BY_SYSTEM_TYPE). Set
     # here, before kwargs.update(overrides), so individual tests can still
     # override them. Must stay in sync with NebRunConfig's required fields.
-    _surface_defaults = ("surface_cluster", "surface", "surface_adsorbate")
-    _is_surface = overrides.get("system_type", "gas_cluster") in _surface_defaults
-    if _is_surface:
-        _clash, _prom, _spurious = CLASH_HARD_CAP_FACTOR, 0.40, 8.0
-    else:
-        _clash, _prom, _spurious = CLASH_HARD_CAP_FACTOR, 0.10, 8.0
+    _high_spurious = ("surface_cluster", "surface")
+    _spurious = (
+        12.0 if overrides.get("system_type", "gas_cluster") in _high_spurious else 8.0
+    )
+    _clash, _prom = CLASH_HARD_CAP_FACTOR, 0.05
     kwargs.update(
         neb_prescreen_clash_distance=_clash,
         min_saddle_prominence=_prom,
