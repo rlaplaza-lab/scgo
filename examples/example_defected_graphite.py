@@ -59,7 +59,6 @@ def _build_ts_params(surface_config: SurfaceSystemConfig) -> dict:
         seed=SEED,
     )
     ts_params["max_pairs"] = MAX_PAIRS
-    ts_params["neb_climb"] = True
     ts_params["connectivity_factor"] = 1.8
     ts_params["write_timing_json"] = True
     return ts_params

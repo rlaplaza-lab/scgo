@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
@@ -47,13 +49,10 @@ class SystemPolicy:
 
     @property
     def neb_surface_lattice_rotation(self) -> bool:
-        # Continuous in-plane Kabsch breaks registry for supported metal clusters
-        # and adsorbates (multi-eV endpoint energy jumps). Keep it only for bare
-        # slab-search rearrangements (vacancies), where the whole mobile layer
-        # can rotate together.
-        return (
-            self.uses_surface and self.slab_is_search_target and not self.has_adsorbate
-        )
+        # Continuous in-plane Kabsch rotation breaks registry for supported
+        # clusters/adsorbates and tears boundary bonds on periodic covalent slabs;
+        # discrete lattice symmetry copies remain active via allow_symmetry_copies.
+        return False
 
     @property
     def constrain_adsorbate_moves(self) -> bool:
@@ -259,3 +258,97 @@ def uses_surface(system_type: SystemType) -> bool:
 def slab_is_search_target(system_type: SystemType) -> bool:
     """Return True when GA/BH search top slab layers (not only deposited mobile)."""
     return get_system_policy(system_type).slab_is_search_target
+
+
+ClusterAdsorbateTargetMode = Literal[
+    "any",
+    "adsorbate_repositioning",
+    "nanoparticle_restructuring",
+]
+
+CLUSTER_ADSORBATE_SYSTEM_TYPES: frozenset[SystemType] = frozenset(
+    {"gas_cluster_adsorbate", "surface_cluster_adsorbate"}
+)
+
+_TARGET_MODE_ALIASES: dict[str, ClusterAdsorbateTargetMode] = {
+    "any": "any",
+    "adsorbate_repositioning": "adsorbate_repositioning",
+    "nanoparticle_restructuring": "nanoparticle_restructuring",
+    "core_restructuring": "nanoparticle_restructuring",
+}
+
+
+def normalize_cluster_adsorbate_target_mode(
+    mode: str | None,
+    *,
+    param_name: str = "ts_target_mode",
+) -> ClusterAdsorbateTargetMode:
+    """Normalize an optional cluster+adsorbate target mode string."""
+    if mode is None:
+        return "any"
+    if not isinstance(mode, str):
+        raise SCGOValidationError(
+            f"{param_name} must be a string or None, got {type(mode).__name__}."
+        )
+    key = mode.strip().lower()
+    resolved = _TARGET_MODE_ALIASES.get(key)
+    if resolved is None:
+        raise SCGOValidationError(
+            f"Unsupported {param_name}={mode!r}. Expected one of "
+            "['any', 'adsorbate_repositioning', 'nanoparticle_restructuring'] "
+            "(or alias 'core_restructuring')."
+        )
+    return resolved
+
+
+def effective_cluster_adsorbate_target_mode(
+    mode: str | None,
+    *,
+    freeze_core_geometry: bool = False,
+    param_name: str = "ts_target_mode",
+) -> ClusterAdsorbateTargetMode:
+    """Return normalized target mode, promoting ``'any'`` under ``freeze_core_geometry``."""
+    eff = normalize_cluster_adsorbate_target_mode(mode, param_name=param_name)
+    if freeze_core_geometry and eff == "any":
+        return "adsorbate_repositioning"
+    return eff
+
+
+def validate_cluster_adsorbate_targeting(
+    *,
+    system_type: SystemType,
+    target_mode: str | None = None,
+    freeze_core_geometry: Any = False,
+    reference_core: Any = None,
+    param_prefix: str = "ts",
+) -> ClusterAdsorbateTargetMode:
+    """Validate cluster+adsorbate mechanism-targeting and rigid-core settings."""
+    mode_param = f"{param_prefix}_target_mode"
+    resolved_mode = normalize_cluster_adsorbate_target_mode(
+        target_mode, param_name=mode_param
+    )
+    if not isinstance(freeze_core_geometry, bool):
+        raise SCGOValidationError(
+            f"freeze_core_geometry must be a bool, got {freeze_core_geometry!r}."
+        )
+    if reference_core is not None and not isinstance(reference_core, Atoms):
+        raise SCGOValidationError(
+            f"reference_core must be an ase.Atoms instance or None, "
+            f"got {type(reference_core).__name__}."
+        )
+    if (
+        resolved_mode != "any" or freeze_core_geometry or reference_core is not None
+    ) and system_type not in CLUSTER_ADSORBATE_SYSTEM_TYPES:
+        raise SCGOValidationError(
+            f"{mode_param}={resolved_mode!r} / freeze_core_geometry={freeze_core_geometry} "
+            f"is only supported for {sorted(CLUSTER_ADSORBATE_SYSTEM_TYPES)}, "
+            f"got system_type={system_type!r}."
+        )
+    if reference_core is not None and not freeze_core_geometry:
+        raise SCGOValidationError("reference_core requires freeze_core_geometry=True.")
+    if freeze_core_geometry and resolved_mode == "nanoparticle_restructuring":
+        raise SCGOValidationError(
+            f"freeze_core_geometry=True cannot be combined with "
+            f"{mode_param}='nanoparticle_restructuring'."
+        )
+    return resolved_mode

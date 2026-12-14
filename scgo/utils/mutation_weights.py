@@ -31,6 +31,67 @@ def _renormalize_weights(weights: dict[str, float]) -> dict[str, float]:
     return {k: v / total for k, v in non_negative.items()}
 
 
+def _apply_go_targeting_weights(
+    weights: dict[str, float],
+    *,
+    freeze_core_geometry: bool,
+    freeze_adsorbate_internal_geometry: bool,
+    go_target_mode: str,
+) -> dict[str, float]:
+    """Adjust operator weights for advanced rigid-core or targeted cluster+adsorbate GO.
+
+    Returns ``weights`` unchanged for the default ``go_target_mode="any"`` with
+    ``freeze_core_geometry=False``.
+    """
+    if not freeze_core_geometry and go_target_mode == "any":
+        return weights
+    updated = dict(weights)
+    if freeze_core_geometry:
+        # Core-only operators are unregistered under freeze_core_geometry; drop
+        # their keys so compute_mutation_weights emits no unmatched-key warning.
+        for core_only in (
+            "rotational",
+            "mirror",
+            "permutation",
+            "shell_swap",
+            "overlap_relief",
+        ):
+            updated.pop(core_only, None)
+        if freeze_adsorbate_internal_geometry:
+            updated.pop("flattening", None)
+            updated.pop("breathing", None)
+        if "fragment_reposition" in updated:
+            updated["fragment_reposition"] = max(updated["fragment_reposition"], 0.48)
+        return _renormalize_weights(updated)
+
+    if go_target_mode == "adsorbate_repositioning":
+        if "fragment_reposition" in updated:
+            updated["fragment_reposition"] = max(updated["fragment_reposition"], 0.46)
+        for core_heavy in ("flattening", "rotational", "mirror", "shell_swap"):
+            if core_heavy in updated:
+                updated[core_heavy] *= 0.25
+        return _renormalize_weights(updated)
+
+    if go_target_mode == "nanoparticle_restructuring":
+        if "fragment_reposition" in updated:
+            updated["fragment_reposition"] = min(updated["fragment_reposition"], 0.08)
+        for core_op in (
+            "flattening",
+            "rotational",
+            "mirror",
+            "anisotropic_rattle",
+            "breathing",
+            "in_plane_slide",
+            "permutation",
+            "shell_swap",
+        ):
+            if core_op in updated:
+                updated[core_op] *= 1.45
+        return _renormalize_weights(updated)
+
+    return weights
+
+
 def _drop_overlap_relief_when_frozen(
     weights: dict[str, float],
     *,
@@ -624,6 +685,8 @@ def get_adaptive_mutation_config(
     adsorbate_definition: AdsorbateDefinition | None = None,
     allow_adsorbate_surface_detachment: bool = False,
     freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
+    go_target_mode: str = "any",
     target_point_group: str | None = None,
 ) -> dict:
     """Get complete adaptive mutation configuration."""
@@ -633,6 +696,30 @@ def get_adaptive_mutation_config(
         target_point_group
     ) is not None and enforce_exact_symmetry(system_type)
     progress = current_generation / max(total_generations, 1)
+
+    def _finalize_targeted(
+        weights: dict[str, float],
+        perm: bool,
+        mut_prob: float,
+    ) -> tuple[dict[str, float], bool, float]:
+        if exact_gas:
+            return weights, perm, mut_prob
+        w = _drop_overlap_relief_when_frozen(
+            weights,
+            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            adsorbate_definition=adsorbate_definition,
+        )
+        w = _apply_go_targeting_weights(
+            w,
+            freeze_core_geometry=freeze_core_geometry,
+            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            go_target_mode=go_target_mode,
+        )
+        if freeze_core_geometry:
+            return w, False, max(float(mut_prob), 0.80)
+        if go_target_mode == "adsorbate_repositioning":
+            return w, perm, max(float(mut_prob), 0.55)
+        return w, perm, float(mut_prob)
 
     if not use_adaptive:
         if exact_gas:
@@ -644,15 +731,13 @@ def get_adaptive_mutation_config(
                 adsorbate_definition,
                 allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
             )
-            operator_weights = _drop_overlap_relief_when_frozen(
-                operator_weights,
-                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                adsorbate_definition=adsorbate_definition,
-            )
+        operator_weights, use_permutation, static_mut_prob = _finalize_targeted(
+            operator_weights, use_permutation, 0.2
+        )
         return {
             "operator_weights": operator_weights,
             "use_permutation": use_permutation,
-            "mutation_probability": 0.2,
+            "mutation_probability": static_mut_prob,
             "rattle_strength": 0.8,
             "rattle_prop": 0.3,
             "anisotropic_in_plane_strength": 1.0,
@@ -713,11 +798,6 @@ def get_adaptive_mutation_config(
         level=level,
         burst_multiplier=aggressive_burst_multiplier,
     )
-    operator_weights = _drop_overlap_relief_when_frozen(
-        operator_weights,
-        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-        adsorbate_definition=adsorbate_definition,
-    )
     if level > 0.0:
         burst_scale = 1.0 + level * max(0.0, aggressive_burst_multiplier - 1.0)
         final_mutation_prob = float(
@@ -766,6 +846,9 @@ def get_adaptive_mutation_config(
         np.clip(explore_base + level * (0.60 - explore_base), 0.05, 0.60)
     )
     unary_offspring_fraction = float(np.clip(0.40 * level, 0.0, 0.40))
+    operator_weights, use_permutation, final_mutation_prob = _finalize_targeted(
+        operator_weights, use_permutation, final_mutation_prob
+    )
 
     return {
         "operator_weights": operator_weights,

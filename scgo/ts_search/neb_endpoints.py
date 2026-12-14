@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from ase import Atoms
 
+from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.system_types import (
     StructureValidationPolicy,
@@ -47,6 +48,21 @@ def prepare_neb_endpoints(
             prod,
             neb_cfg.surface_config,
             layer_cluster_threshold_ang=neb_cfg.layer_cluster_threshold_ang,
+        )
+    if (
+        neb_cfg.freeze_core_geometry
+        and neb_cfg.n_core_mobile is not None
+        and int(neb_cfg.n_core_mobile) > 0
+    ):
+        attach_core_fixatoms(
+            react,
+            n_slab=int(neb_cfg.n_slab),
+            n_core=int(neb_cfg.n_core_mobile),
+        )
+        attach_core_fixatoms(
+            prod,
+            n_slab=int(neb_cfg.n_slab),
+            n_core=int(neb_cfg.n_core_mobile),
         )
     n_slab_validate = neb_cfg.n_slab
     n_slab_deposit: int | None = None

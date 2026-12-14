@@ -151,7 +151,7 @@ GPU_EXAMPLE_CASES = [
         require_ts_success=False,
     ),
     # example_pt5_oh_gas.py. Raised to max_pairs=4 (matching gas_cluster above;
-    # all 4 7-atom bands fuse into a single ParallelNEBBatch) so at least one
+    # all 4 7-atom bands fuse into a single relax_neb_bands batch) so at least one
     # pair reliably converges an interior saddle under the 25% two-stage budget.
     GpuExampleCase(
         system_type="gas_cluster_adsorbate",
@@ -191,9 +191,9 @@ GPU_EXAMPLE_CASES = [
         check_supported_binding=False,
         require_ts_success=False,
     ),
-    # example_n_doped_graphite.py. Raised to max_pairs=2 (was 1) so a saddle
-    # is found rather than ending with zero qualifying pairs. Same stochastic
-    # bare-surface relaxation for require_ts_success=False.
+    # example_n_doped_graphite.py. With min_saddle_prominence=0.05 and two-tier
+    # IDPP ranking, chemisorbed OH site hops on N-doped graphite reliably
+    # converge an interior saddle within max_pairs=3.
     GpuExampleCase(
         system_type="surface_adsorbate",
         composition=[],
@@ -202,11 +202,11 @@ GPU_EXAMPLE_CASES = [
         expected_formula="HO",
         connectivity_factor=CONNECTIVITY,
         freeze_adsorbate_internal_geometry=True,
-        max_pairs=2,
+        max_pairs=3,
         expected_mobile_atoms=2,
         n_core_mobile=0,
         adsorbate_fragment_lengths=[2],
-        require_ts_success=False,
+        require_ts_success=True,
     ),
 ]
 

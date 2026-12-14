@@ -82,6 +82,26 @@ For ``*_adsorbate`` runs, ``connectivity_factor`` and
   (strict template mode). Default ``False`` still preserves intra-fragment bonds
   via tag-rigid GA operators.
 
+Mechanism targeting and rigid-core mode
+---------------------------------------
+
+Default ``gas_cluster_adsorbate`` and ``surface_cluster_adsorbate`` searches
+(``go_target_mode="any"``, ``ts_target_mode="any"``,
+``freeze_core_geometry=False``) explore and rank all elementary pathways by
+general success heuristics. Advanced opt-in runs can separate adsorbate site
+migration from metal-core isomerization (see :doc:`/parameters`):
+
+- ``go_target_mode`` / ``ts_target_mode``: ``"adsorbate_repositioning"`` biases
+  GO toward multi-site adsorbate sampling and restricts TS pairing and post-NEB
+  Cartesian saddle-mode acceptance to adsorbate hops;
+  ``"nanoparticle_restructuring"`` (alias ``"core_restructuring"``) targets
+  metal-core rearrangements while rejecting adsorbate-dominated saddles.
+- ``freeze_core_geometry`` and ``reference_core``: ``freeze_core_geometry=True``
+  freezes the nanoparticle core via ``FixAtoms`` across GO and NEB (using
+  ``reference_core`` when supplied, or a relaxed bare-core seed otherwise) and
+  polishes flexible-core DB endpoints onto the frozen core frame when running
+  standalone ``run_ts_search``.
+
 Point-group symmetry
 --------------------
 
@@ -107,16 +127,16 @@ NEB path defaults come from each system type's
   (``neb_align_endpoints=True`` in TS presets).
 - Surface types enable lattice-image remapping before NEB
   (``neb_surface_cell_remap``).
-- Bare ``surface`` enables in-plane lattice rotation. ``surface_cluster``
-  disables it (metal islands drift off registry under free Kabsch), as do
-  ``surface_cluster_adsorbate`` and ``surface_adsorbate`` (fragment-slab
-  registry).
+- Continuous in-plane lattice rotation (``neb_surface_lattice_rotation``) is
+  off across all surface system types so periodic slab boundaries and
+  cluster/adsorbate registries are preserved; discrete proper slab symmetries
+  remain active.
 - Remap search span is set by ``neb_surface_max_lattice_shift`` in TS presets
   (default ``1`` cell in each in-plane direction).
 - Surface bands apply path prep: moiety unwrap, discrete proper slab
   symmetries (a copy whose product energy drifts more than ``0.1`` eV is
-  skipped; Kabsch competes when lattice rotation is on), variable springs,
-  and diagnostic fidelity.
+  skipped; Kabsch competes when lattice rotation is on), and diagnostic
+  fidelity.
   See **Surface NEB** in :doc:`/parameters` and
   :mod:`scgo.ts_search.neb_surface`.
 

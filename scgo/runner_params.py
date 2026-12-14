@@ -30,8 +30,10 @@ from scgo.system_types import (
     SystemType,
     extract_adsorbate_definition_from_params,
     get_system_policy,
+    normalize_cluster_adsorbate_target_mode,
     resolve_adsorbate_run_composition,
     resolve_connectivity_factor,
+    validate_cluster_adsorbate_targeting,
     validate_system_type_settings,
 )
 from scgo.utils.logging import get_logger
@@ -57,6 +59,7 @@ _SLOT_IDENTITY_KEYS = frozenset(
         "adsorbate_definition",
         "adsorbate_fragment_template",
         "cluster_adsorbate_config",
+        "reference_core",
     }
 )
 logger = get_logger(__name__)
@@ -432,6 +435,25 @@ def _validate_go_ts_param_coherence(
         surface_config=surface_config,
         source_label="ts_params['surface_config']",
     )
+    go_mode = validate_cluster_adsorbate_targeting(
+        system_type=system_type,
+        target_mode=go_prepared.get("go_target_mode"),
+        freeze_core_geometry=go_prepared.get("freeze_core_geometry", False),
+        reference_core=go_prepared.get("reference_core"),
+        param_prefix="go",
+    )
+    ts_mode = normalize_cluster_adsorbate_target_mode(
+        ts_params.get("ts_target_mode"),
+        param_name="ts_target_mode",
+    )
+    if bool(go_prepared.get("freeze_core_geometry", False)) and (
+        ts_mode == "nanoparticle_restructuring"
+    ):
+        raise SCGOValidationError(
+            "GO/TS coherence error: go_params['freeze_core_geometry']=True "
+            "cannot be paired with ts_params['ts_target_mode']='nanoparticle_restructuring'."
+        )
+    _ = go_mode
 
 
 def _merge_adsorbate_context_into_params(

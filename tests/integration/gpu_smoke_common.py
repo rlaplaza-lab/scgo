@@ -178,58 +178,60 @@ def assert_parallel_nebbatch_matches_serial_ase_neb(
     backend_label: str,
     steps: int = 6,
 ) -> None:
-    """Assert two Cu3 bands through GPU ParallelNEBBatch match serial ASE NEB."""
+    """Assert two Cu3 bands through native GPU ``relax_neb_bands`` match serial ASE NEB."""
     from ase.mep import NEB as AseNEB
     from ase.optimize import FIRE as AseFIRE
 
-    from scgo.ts_search.parallel_neb import ParallelNEBBatch
-    from scgo.ts_search.transition_state import TorchSimNEB, interpolate_path
+    from scgo.ts_search.transition_state import interpolate_path, neb_max_atom_force
 
     images_a = interpolate_path(cu3_triangle, cu3_linear, n_images=5, method="idpp")
     images_b = interpolate_path(cu3_linear, cu3_bent, n_images=5, method="idpp")
 
     def _ase_reference(
         images: list[Atoms],
-    ) -> tuple[np.ndarray, np.ndarray, list[float]]:
+    ) -> tuple[float, np.ndarray, list[float]]:
         band = [img.copy() for img in images]
         for img in band:
             img.calc = calc_factory()
         neb = AseNEB(band, k=0.1, method="improvedtangent")
-        forces0 = np.array(neb.get_forces())
-        AseFIRE(neb, logfile=None).run(steps=steps)  # type: ignore[arg-type]
+        fmax0 = neb_max_atom_force(neb.get_forces())
+        AseFIRE(neb, logfile=None).run(fmax=1e-6, steps=steps)  # type: ignore[arg-type]
         positions = np.array([img.get_positions() for img in band])
         energies = [float(img.get_potential_energy()) for img in band]
-        return forces0, positions, energies
+        return fmax0, positions, energies
 
     refs = [_ase_reference(images_a), _ase_reference(images_b)]
 
-    nebs = [
-        TorchSimNEB(
-            [img.copy() for img in imgs], relaxer, k=0.1, method="improvedtangent"
+    step0_outs = relaxer.relax_neb_bands(
+        [[img.copy() for img in images_a], [img.copy() for img in images_b]],
+        fmax=1e-6,
+        max_steps=0,
+        spring_constant=0.1,
+        climb=False,
+    )
+    outs = relaxer.relax_neb_bands(
+        [[img.copy() for img in images_a], [img.copy() for img in images_b]],
+        fmax=1e-6,
+        max_steps=steps,
+        spring_constant=0.1,
+        climb=False,
+    )
+
+    for neb_idx, out in enumerate(outs):
+        assert not out.failed
+        assert out.steps_taken == steps
+        ref_fmax0, ref_positions, ref_energies = refs[neb_idx]
+        assert step0_outs[neb_idx].final_fmax == pytest.approx(
+            ref_fmax0, abs=1e-3, rel=1e-3
         )
-        for imgs in (images_a, images_b)
-    ]
-    batch = ParallelNEBBatch(nebs, relaxer, max_total_steps=steps)
-    summaries = batch.run_optimization(fmax=1e-6, max_steps=steps)
 
-    for neb_idx, neb in enumerate(nebs):
-        assert not summaries[neb_idx].get("failed", False)
-        assert summaries[neb_idx]["steps_taken"] == steps
-        ref_forces0, ref_positions, ref_energies = refs[neb_idx]
-
-        start_band = [img.copy() for img in (images_a if neb_idx == 0 else images_b)]
-        start_neb = TorchSimNEB(start_band, relaxer, k=0.1, method="improvedtangent")
-        np.testing.assert_allclose(
-            np.array(start_neb.get_forces()), ref_forces0, atol=1e-3, rtol=1e-3
-        )
-
-        positions = np.array([img.get_positions() for img in neb.images])
+        positions = np.array([img.get_positions() for img in out.images])
         drift = float(np.abs(positions - ref_positions).max())
         assert drift < 5e-3, (
             f"{backend_label} band {neb_idx} trajectory drifted {drift:.2e} A"
         )
 
-        for img, ref_e in zip(neb.images, ref_energies, strict=True):
+        for img, ref_e in zip(out.images, ref_energies, strict=True):
             assert float(img.get_potential_energy()) == pytest.approx(ref_e, abs=5e-3)
 
 
@@ -358,4 +360,162 @@ def assert_graphite_stacking_and_defected_relaxation_gpu(
     n_ab = int(np.sum((dxy < 0.20) | (np.abs(dxy - c_c_bond) < 0.20)))
     assert n_ab >= 46, (
         f"{backend_label}: relaxed defected top layer lost Bernal AB registry ({n_ab}/49)"
+    )
+
+
+def build_stretched_pt3oh_fixture() -> Atoms:
+    """Return a 5-atom ``Pt3OH`` geometry with stretched ``FixBondLengths([[3, 4]])``."""
+    atoms = Atoms(
+        "Pt3OH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.52, 0.0, 0.0],
+            [1.26, 2.15, 0.10],
+            [1.26, 0.85, 1.85],
+            [1.26, 0.85, 2.88],  # stretched OH = 1.03 A so bond tension != 0
+        ],
+    )
+    atoms.set_constraint(FixBondLengths([[3, 4]]))
+    return atoms
+
+
+def assert_analytical_hessian_matches_fd_and_geodesic(
+    calc: Any,
+    *,
+    fd_delta: float = 1e-3,
+    h_atol: float = 5e-3,
+    geod_atol: float = 5e-3,
+    geod_eps: float = 2e-3,
+    hessian_kwargs: Mapping[str, Any] | None = None,
+) -> np.ndarray:
+    """Assert ``calc.get_hessian`` matches central FD forces and Riemannian ``FixBondLengths`` geodesic curvature."""
+    from scgo.ts_search.neb_surface import constrained_vibrational_spectrum
+
+    atoms = build_stretched_pt3oh_fixture()
+    eval_atoms = atoms.copy()
+    eval_atoms.calc = calc
+    f0 = np.asarray(eval_atoms.get_forces(apply_constraint=False), dtype=np.float64)
+
+    h_analytic = np.asarray(
+        calc.get_hessian(atoms, **(dict(hessian_kwargs) if hessian_kwargs else {})),
+        dtype=np.float64,
+    )
+    n_dof = 3 * len(atoms)
+    assert h_analytic.shape == (n_dof, n_dof)
+    np.testing.assert_allclose(h_analytic, h_analytic.T, atol=1e-10)
+
+    pos0 = atoms.get_positions().copy()
+    h_fd = np.zeros((n_dof, n_dof), dtype=np.float64)
+    for i in range(len(atoms)):
+        for c in range(3):
+            col = 3 * i + c
+            ap = atoms.copy()
+            ap.constraints = []
+            p_p = pos0.copy()
+            p_p[i, c] += fd_delta
+            ap.set_positions(p_p)
+            ap.calc = calc
+            fp = np.asarray(ap.get_forces(), dtype=np.float64).ravel()
+
+            am = atoms.copy()
+            am.constraints = []
+            p_m = pos0.copy()
+            p_m[i, c] -= fd_delta
+            am.set_positions(p_m)
+            am.calc = calc
+            fm = np.asarray(am.get_forces(), dtype=np.float64).ravel()
+
+            h_fd[:, col] = (fm - fp) / (2.0 * fd_delta)
+    h_fd = 0.5 * (h_fd + h_fd.T)
+    assert float(np.max(np.abs(h_analytic - h_fd))) < h_atol
+
+    # Riemannian geodesic curvature check along symmetric O-H rotation preserving ||r_H - r_O|| = d0.
+    # Differentiating tangential geodesic force -F(gamma(s)) . gamma'(s) avoids float32 energy cancellation.
+    d0 = float(np.linalg.norm(pos0[4] - pos0[3]))
+    mid = 0.5 * (pos0[3] + pos0[4])
+    tangential_derivs: list[float] = []
+    for sign in (+1.0, -1.0):
+        theta = sign * geod_eps
+        ag = atoms.copy()
+        ag.constraints = []
+        p_g = pos0.copy()
+        half_b = 0.5 * np.array([d0 * np.sin(theta), 0.0, d0 * np.cos(theta)])
+        p_g[3] = mid - half_b
+        p_g[4] = mid + half_b
+        ag.set_positions(p_g)
+        ag.calc = calc
+        f_g = np.asarray(ag.get_forces(), dtype=np.float64).ravel()
+        t_vec = np.zeros(n_dof, dtype=np.float64)
+        tangent_half = 0.5 * np.array([np.cos(theta), 0.0, -np.sin(theta)])
+        t_vec[9:12] = -tangent_half
+        t_vec[12:15] = +tangent_half
+        tangential_derivs.append(float(-np.dot(f_g, t_vec)))
+    d2e_geod = (tangential_derivs[0] - tangential_derivs[1]) / (2.0 * d0 * geod_eps)
+
+    u = (pos0[4] - pos0[3]) / d0
+    g_oh = np.zeros(n_dof, dtype=np.float64)
+    g_oh[9:12] = -u
+    g_oh[12:15] = +u
+    lam = -float(np.dot(f0.ravel(), g_oh) / np.dot(g_oh, g_oh))
+    v = np.zeros(n_dof, dtype=np.float64)
+    v[9] = -0.5
+    v[12] = +0.5
+    d2e_riem = float(v @ h_analytic @ v - lam / d0)
+    assert d2e_riem == pytest.approx(d2e_geod, abs=geod_atol)
+
+    spec = constrained_vibrational_spectrum(atoms, h_analytic, forces=f0)
+    assert spec["freqs_cm"].size == n_dof - 6 - 1
+    return h_analytic
+
+
+def assert_pt_adatom_hop_ts_vibrations_gpu(
+    relaxer: TorchSimBatchRelaxer,
+    output_dir: Path,
+) -> None:
+    """Assert CI-NEB on a ``Pt`` adatom ``fcc -> hcp`` hop on ``Pt(111)`` converges to a true ``N_imag == 1`` TS."""
+    from ase.build import add_adsorbate, fcc111
+
+    from scgo.surface.pbc import normalize_slab_pbc
+    from scgo.ts_search.transition_state import find_transition_state
+
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
+    normalize_slab_pbc(slab)
+    n_slab = len(slab)
+
+    a_fcc = slab.copy()
+    add_adsorbate(a_fcc, "Pt", height=1.9, position="fcc")
+    a_fcc.set_constraint(FixAtoms(indices=list(range(n_slab))))
+
+    a_hcp = slab.copy()
+    add_adsorbate(a_hcp, "Pt", height=1.9, position="hcp")
+    a_hcp.set_constraint(FixAtoms(indices=list(range(n_slab))))
+
+    [(_e1, r_min), (_e2, p_min)] = relaxer.relax_batch([a_fcc, a_hcp], steps=80)
+    ts_res = find_transition_state(
+        r_min,
+        p_min,
+        calculator=None,
+        output_dir=str(output_dir),
+        pair_id="0_1",
+        n_images=5,
+        spring_constant=0.2,
+        fmax=0.05,
+        neb_steps=150,
+        use_torchsim=True,
+        relaxer=relaxer,
+        climb=True,
+        neb_interpolation_mic=True,
+        n_slab=n_slab,
+        system_type="surface_cluster",
+        verbosity=0,
+    )
+    assert ts_res["status"] == "success"
+    assert ts_res["n_imaginary_modes"] == 1
+    assert (
+        ts_res["ts_imaginary_freq_cm"] is not None
+        and ts_res["ts_imaginary_freq_cm"] < -15.0
+    )
+    assert (
+        ts_res["ts_mode_tangent_overlap"] is not None
+        and ts_res["ts_mode_tangent_overlap"] > 0.90
     )

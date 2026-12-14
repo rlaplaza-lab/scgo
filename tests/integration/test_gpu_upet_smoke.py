@@ -210,7 +210,7 @@ def test_upet_latest_models_and_torchsim_parity_gpu() -> None:
 def test_upet_parallel_nebbatch_matches_serial_ase_neb_gpu(
     cu3_triangle: Atoms, cu3_linear: Atoms, cu3_bent: Atoms
 ) -> None:
-    """Two distinct Cu3 bands through GPU ParallelNEBBatch match serial ASE UPET NEB."""
+    """Two distinct Cu3 bands through GPU relax_neb_bands match serial ASE UPET NEB."""
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
     from scgo.calculators.upet_helpers import UPET
 
@@ -279,3 +279,65 @@ def test_upet_graphite_stacking_and_defected_relaxation_gpu() -> None:
     assert_graphite_stacking_and_defected_relaxation_gpu(
         calc, relaxer, backend_label="UPET"
     )
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_upet
+def test_upet_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
+    tmp_path: Path,
+) -> None:
+    """``UPET.get_hessian`` (conservative & non-conservative) and ``TorchSimBatchRelaxer.get_hessian`` match FD, geodesic curvature, and TS vibrations."""
+    from ase.build import fcc111
+
+    from scgo.calculators.upet_helpers import UPET
+    from scgo.surface.pbc import normalize_slab_pbc
+    from scgo.utils.run_helpers import cleanup_torch_cuda
+    from tests.integration.gpu_smoke_common import (
+        assert_analytical_hessian_matches_fd_and_geodesic,
+        assert_pt_adatom_hop_ts_vibrations_gpu,
+        build_stretched_pt3oh_fixture,
+    )
+
+    # 1) Conservative UPET (d^2 E / dx_i dx_j) and non-conservative UPET (-dF_i / dx_j) vs FD + geodesic
+    h_cons: np.ndarray | None = None
+    for nc in (False, True):
+        calc = UPET(
+            model_name=DEFAULT_UPET_MODEL,
+            version=DEFAULT_UPET_VERSION,
+            device="cuda",
+            non_conservative=nc,
+        )
+        h_mat = assert_analytical_hessian_matches_fd_and_geodesic(
+            calc,
+            fd_delta=1e-3,
+            h_atol=5e-3,
+            geod_atol=5e-3,
+            geod_eps=2e-3,
+        )
+        if not nc:
+            h_cons = h_mat
+        del calc
+        cleanup_torch_cuda()
+    assert h_cons is not None
+
+    # 2) TorchSimBatchRelaxer.get_hessian parity + 2D periodic slab (>12 mobile atoms) + CI-NEB TS vibrations
+    relaxer = build_cuda_relaxer(
+        **_UPET_RELAXER,
+        force_tol=0.05,
+        max_steps=150,
+        expected_max_atoms=64,
+        max_atoms_to_try=64,
+    )
+    pt3oh = build_stretched_pt3oh_fixture()
+    h_rel = relaxer.get_hessian(pt3oh)
+    assert h_rel is not None
+    np.testing.assert_allclose(h_rel, h_cons, atol=1e-4)
+
+    slab_2d = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
+    normalize_slab_pbc(slab_2d)
+    h_slab = relaxer.get_hessian(slab_2d)
+    assert h_slab is not None and h_slab.shape == (3 * len(slab_2d), 3 * len(slab_2d))
+    assert np.all(np.isfinite(h_slab))
+
+    assert_pt_adatom_hop_ts_vibrations_gpu(relaxer, tmp_path / "upet_ts")

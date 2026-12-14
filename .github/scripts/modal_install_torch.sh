@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install CUDA torch for Modal GPU CI images (cu128 -> cu126 -> cu124).
+# Install CUDA torch for Modal GPU CI images (cu126 -> cu130 -> cu128).
 set -euo pipefail
 
 TORCH_SPEC="${TORCH_SPEC:-torch>=2.12.0,<2.13}"
@@ -7,9 +7,9 @@ PYPI_INDEX="${PYPI_INDEX:-https://pypi.org/simple}"
 
 ok=0
 for index in \
-  "https://download.pytorch.org/whl/cu128" \
   "https://download.pytorch.org/whl/cu126" \
-  "https://download.pytorch.org/whl/cu124"; do
+  "https://download.pytorch.org/whl/cu130" \
+  "https://download.pytorch.org/whl/cu128"; do
   if pip install --no-cache-dir "${TORCH_SPEC}" \
     --index-url "${index}" \
     --extra-index-url "${PYPI_INDEX}"; then

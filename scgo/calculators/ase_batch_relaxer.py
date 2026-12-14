@@ -56,6 +56,7 @@ class AseBatchRelaxer:
         target_point_group: str | None = None,
         symmetry_tol: float = 1e-3,
         adsorbate_definition: AdsorbateDefinition | None = None,
+        preserve_frame: bool = False,
     ) -> None:
         self.calculator = calculator
         self.optimizer = optimizer
@@ -66,6 +67,7 @@ class AseBatchRelaxer:
         self.target_point_group = target_point_group
         self.symmetry_tol = float(symmetry_tol)
         self.adsorbate_definition = adsorbate_definition
+        self.preserve_frame = bool(preserve_frame)
 
     def relax_batch(
         self,
@@ -104,9 +106,10 @@ class AseBatchRelaxer:
                 self.optimizer,
                 fmax=self.force_tol,
                 steps=n_steps,
-                center_after_relax=not self.surface_mode,
+                center_after_relax=not self.surface_mode and not self.preserve_frame,
                 surface_mode=self.surface_mode,
                 n_slab=self.n_slab,
+                preserve_frame=self.preserve_frame,
             )
             if self.target_point_group is not None:
                 strip_point_group_constraints(relaxed)

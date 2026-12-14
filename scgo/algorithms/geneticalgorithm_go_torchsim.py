@@ -76,7 +76,10 @@ from scgo.calculators.torchsim_helpers import (
     build_torchsim_relaxer,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
+from scgo.cluster_adsorbate.constraints import (
+    prepare_atoms_for_local_relax,
+    resolve_reference_core_atoms,
+)
 from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
@@ -92,12 +95,13 @@ from scgo.database import (
 from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.database.sync import PRESET_HPC
 from scgo.exceptions import SCGOError, SCGORuntimeError, SCGOValidationError
-from scgo.initialization import compute_cell_side
+from scgo.initialization import compute_cell_side, create_initial_cluster
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import get_tag, get_tags, set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.deposition import create_deposited_cluster
 from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.constraints import PointGroupProjection
 from scgo.symmetry.operators import (
@@ -118,6 +122,7 @@ from scgo.system_types import (
     resolve_search_mobile_composition,
     resolve_structure_mic,
     uses_surface,
+    validate_cluster_adsorbate_targeting,
     validate_minimum_structure,
 )
 from scgo.utils.comparators import EnergyAndStructureComparator
@@ -262,6 +267,90 @@ class OffspringBuildContext:
     name_map: dict[str, int]
     operators_epoch: int
     fast_prefilter_enabled: bool = True
+    freeze_core_geometry: bool = False
+    reference_core_positions: np.ndarray | None = None
+
+
+def _restore_frozen_core_frame(
+    atoms: Atoms,
+    *,
+    n_slab: int,
+    reference_core_positions: np.ndarray | None,
+    surface_mode: bool,
+) -> None:
+    """Restore bit-identical frozen nanoparticle core positions (undoing gas centering or crossover drift)."""
+    if reference_core_positions is None or len(reference_core_positions) == 0:
+        return
+    n_core = len(reference_core_positions)
+    i0, i1 = int(n_slab), int(n_slab) + n_core
+    if i1 > len(atoms):
+        return
+    pos = atoms.get_positions().copy()
+    if not surface_mode:
+        shift = np.mean(reference_core_positions, axis=0) - np.mean(pos[i0:i1], axis=0)
+        pos += shift
+    pos[i0:i1] = reference_core_positions
+    atoms.set_positions(pos)
+
+
+def _resolve_frozen_core_template(
+    *,
+    reference_core: Atoms | None,
+    adsorbate_definition: AdsorbateDefinition | None,
+    surface_mode: bool,
+    surface_config: SurfaceSystemConfig | None,
+    slab_ref: Atoms | None,
+    n_slab: int,
+    blmin: dict,
+    vacuum: float,
+    rng: np.random.Generator,
+    active_relaxer: TorchSimBatchRelaxer | AseBatchRelaxer,
+) -> Atoms:
+    """Resolve and validate the canonical frozen nanoparticle core ``Atoms`` (length ``n_core``)."""
+    if adsorbate_definition is None or not adsorbate_definition.core_symbols:
+        raise SCGOValidationError(
+            "freeze_core_geometry=True requires an adsorbate_definition with non-empty core_symbols."
+        )
+    core_symbols = [str(s) for s in adsorbate_definition.core_symbols]
+
+    if reference_core is not None:
+        return resolve_reference_core_atoms(
+            reference_core,
+            core_symbols=core_symbols,
+            slab_ref=slab_ref if surface_mode else None,
+        )
+
+    if surface_mode:
+        assert slab_ref is not None and surface_config is not None
+        bare_seed = create_deposited_cluster(
+            core_symbols,
+            slab_ref,
+            blmin,
+            rng,
+            surface_config,
+            adsorbate_definition=None,
+            verbosity=0,
+        )
+        if bare_seed is None:
+            raise SCGORuntimeError(
+                "freeze_core_geometry=True could not deposit an initial bare core seed."
+            )
+        prepared_bare = prepare_atoms_for_local_relax(
+            bare_seed,
+            surface_mode=True,
+            surface_config=surface_config,
+            n_slab=n_slab,
+            freeze_adsorbate_internal_geometry=False,
+            adsorbate_definition=None,
+            adsorbate_fragment_templates=None,
+        )
+        [(_e_bare, relaxed_bare)] = active_relaxer.relax_batch([prepared_bare])
+        return relaxed_bare[n_slab:].copy()
+
+    bare_gas = create_initial_cluster(core_symbols, vacuum=vacuum, rng=rng, verbosity=0)
+    bare_gas = reorder_cluster_to_composition(bare_gas, core_symbols)
+    [(_e_gas, relaxed_gas)] = active_relaxer.relax_batch([bare_gas])
+    return reorder_cluster_to_composition(relaxed_gas, core_symbols)
 
 
 _OFFSPRING_WORKER_STATE: dict[str, Any] = {}
@@ -309,6 +398,7 @@ def _load_offspring_worker_state(ctx: OffspringBuildContext) -> None:
         target_point_group=ctx.validation.target_point_group,
         symmetry_tol=ctx.validation.symmetry_tol,
         symmetry_rmsd_max=ctx.validation.symmetry_rmsd_max,
+        freeze_core_geometry=ctx.freeze_core_geometry,
     )
     _OFFSPRING_WORKER_STATE["operators_epoch"] = ctx.operators_epoch
     _OFFSPRING_WORKER_STATE["pairing"] = pairing
@@ -538,6 +628,13 @@ def _build_offspring_worker(
                     )
     if child is None:
         return _outcome(None, None, "pairing_failed", applied=False, requested=False)
+    if ctx.freeze_core_geometry and ctx.reference_core_positions is not None:
+        _restore_frozen_core_frame(
+            child,
+            n_slab=ctx.n_slab,
+            reference_core_positions=ctx.reference_core_positions,
+            surface_mode=uses_surface(ctx.system_type),
+        )
     if ctx.freeze_adsorbate_internal_geometry:
         enforce_frozen_adsorbate_geometry(
             child,
@@ -621,6 +718,7 @@ class GAWriteContext:
     surface_config: SurfaceSystemConfig | None
     validation: StructureValidationPolicy
     freeze_adsorbate_internal_geometry: bool = False
+    freeze_core_geometry: bool = False
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None
     fitness_strategy: str = "low_energy"
     diversity_scorer: Any | None = None
@@ -638,6 +736,7 @@ def _build_ga_write_context(
     surface_config: SurfaceSystemConfig | None,
     validation: StructureValidationPolicy,
     freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
     fitness_strategy: str = "low_energy",
     diversity_scorer: Any | None = None,
@@ -661,6 +760,7 @@ def _build_ga_write_context(
         surface_config=surface_config,
         validation=validation,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        freeze_core_geometry=freeze_core_geometry,
         adsorbate_fragment_templates=adsorbate_fragment_templates,
         fitness_strategy=fitness_strategy,
         diversity_scorer=diversity_scorer,
@@ -718,6 +818,13 @@ def _write_relaxed_candidate(
         if get_system_policy(ctx.system_type).slab_is_search_target
         else None
     )
+    if relaxed.constraints:
+        # ASE DB cannot round-trip PointGroupProjection; relaxers re-attach it.
+        kept = [
+            c for c in relaxed.constraints if not isinstance(c, PointGroupProjection)
+        ]
+        original.set_constraint(copy.deepcopy(kept) if kept else [])
+
     validation_error = validate_structure_for_ga_storage(
         original,
         surface_mode=ctx.surface_mode,
@@ -726,6 +833,7 @@ def _write_relaxed_candidate(
         surface_config=ctx.surface_config,
         adsorbate_definition=ctx.adsorbate_definition,
         validation=replace(ctx.validation, n_slab_deposit=deposit),
+        preserve_frame=ctx.freeze_core_geometry,
     )
     set_tags(
         original,
@@ -743,7 +851,11 @@ def _write_relaxed_candidate(
     if (
         not fix_atoms_indices
         and not fix_bond_lengths_pairs
-        and (ctx.surface_mode or ctx.freeze_adsorbate_internal_geometry)
+        and (
+            ctx.surface_mode
+            or ctx.freeze_adsorbate_internal_geometry
+            or ctx.freeze_core_geometry
+        )
     ):
         derived = prepare_atoms_for_local_relax(
             original,
@@ -751,6 +863,7 @@ def _write_relaxed_candidate(
             surface_config=ctx.surface_config,
             n_slab=ctx.n_slab,
             freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=ctx.freeze_core_geometry,
             adsorbate_definition=ctx.adsorbate_definition,
             adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
         )
@@ -780,16 +893,6 @@ def _write_relaxed_candidate(
         run_id=run_id,
         **extra,
     )
-
-    if relaxed.constraints:
-        # ASE DB cannot round-trip PointGroupProjection; relaxers re-attach it.
-        kept = [
-            c for c in relaxed.constraints if not isinstance(c, PointGroupProjection)
-        ]
-        if kept:
-            original.set_constraint(copy.deepcopy(kept))
-        else:
-            original.set_constraint([])
 
     fitness = calculate_fitness(
         energy=energy,
@@ -911,6 +1014,7 @@ def _prepare_candidates_for_relax(
     freeze_adsorbate_internal_geometry: bool,
     adsorbate_definition: AdsorbateDefinition | None,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+    freeze_core_geometry: bool = False,
 ) -> list[Atoms]:
     """Map DB-linked candidates to frames ready for ``relaxer.relax_batch``."""
     surface_mode = uses_surface(system_type)
@@ -921,6 +1025,7 @@ def _prepare_candidates_for_relax(
             surface_config=surface_config,
             n_slab=n_slab,
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
             adsorbate_definition=adsorbate_definition,
             adsorbate_fragment_templates=adsorbate_fragment_templates,
         )
@@ -945,6 +1050,7 @@ def _commit_relaxed_batch(
     adsorbate_definition: AdsorbateDefinition | None = None,
     validation: StructureValidationPolicy,
     freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
     operator_credit: dict[str, dict[str, int]] | None = None,
     fitness_strategy: str = "low_energy",
@@ -974,6 +1080,7 @@ def _commit_relaxed_batch(
             surface_config=surface_config,
             validation=validation,
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
             adsorbate_fragment_templates=adsorbate_fragment_templates,
             fitness_strategy=fitness_strategy,
             diversity_scorer=diversity_scorer,
@@ -1082,6 +1189,7 @@ def _relax_unrelaxed_candidates(
     adsorbate_definition: AdsorbateDefinition | None = None,
     validation: StructureValidationPolicy,
     freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
     operator_credit: dict[str, dict[str, int]] | None = None,
     fitness_strategy: str = "low_energy",
@@ -1111,6 +1219,7 @@ def _relax_unrelaxed_candidates(
             surface_config=surface_config,
             validation=validation,
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
             adsorbate_fragment_templates=adsorbate_fragment_templates,
             fitness_strategy=fitness_strategy,
             diversity_scorer=diversity_scorer,
@@ -1145,6 +1254,7 @@ def _relax_unrelaxed_candidates(
             surface_config=surface_config,
             n_slab=n_slab,
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
             adsorbate_definition=adsorbate_definition,
             adsorbate_fragment_templates=adsorbate_fragment_templates,
         )
@@ -1603,6 +1713,7 @@ class _PipelineGenerationHooks:
             surface_config=kw["surface_config"],
             n_slab=kw["n_slab"],
             freeze_adsorbate_internal_geometry=kw["freeze_adsorbate_internal_geometry"],
+            freeze_core_geometry=bool(kw.get("freeze_core_geometry", False)),
             adsorbate_definition=kw["adsorbate_definition"],
             adsorbate_fragment_templates=kw["adsorbate_fragment_templates"],
         )
@@ -1687,6 +1798,9 @@ def ga_go(
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
     freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
+    go_target_mode: str = "any",
+    reference_core: Atoms | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = 1e-3,
     symmetry_rmsd_max: float = 0.05,
@@ -1829,6 +1943,15 @@ def ga_go(
         raise SCGOValidationError(
             "freeze_adsorbate_internal_geometry requires adsorbate_definition."
         )
+    resolved_go_target = validate_cluster_adsorbate_targeting(
+        system_type=system_type,
+        target_mode=go_target_mode,
+        freeze_core_geometry=freeze_core_geometry,
+        reference_core=reference_core,
+        param_prefix="go",
+    )
+    if freeze_core_geometry and adsorbate_definition is None:
+        raise SCGOValidationError("freeze_core_geometry requires adsorbate_definition.")
     surface_mode = uses_surface(system_type)
     n_fixed = 0
     search_composition = list(composition)
@@ -1938,6 +2061,7 @@ def ga_go(
                 target_point_group=exact_pg,
                 symmetry_tol=symmetry_tol,
                 adsorbate_definition=adsorbate_definition,
+                preserve_frame=freeze_core_geometry,
             )
     else:
         active_relaxer = relaxer
@@ -1967,6 +2091,8 @@ def ga_go(
         adsorbate_definition=adsorbate_definition,
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        freeze_core_geometry=freeze_core_geometry,
+        go_target_mode=resolved_go_target,
         target_point_group=target_point_group,
     )
 
@@ -1992,6 +2118,7 @@ def ga_go(
         ),
         adsorbate_definition=adsorbate_definition,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        freeze_core_geometry=freeze_core_geometry,
         adsorbate_fragment_template=adsorbate_fragment_template,
         cluster_adsorbate_config=cluster_adsorbate_config,
         connectivity_factor=connectivity_factor,
@@ -2056,6 +2183,30 @@ def ga_go(
     )
     comp = EnergyAndStructureComparator(energy_tolerance, structure_comparator)
 
+    fixed_core_for_init: Atoms | None = None
+    reference_core_positions: np.ndarray | None = None
+    if freeze_core_geometry:
+        fixed_core_for_init = _resolve_frozen_core_template(
+            reference_core=reference_core,
+            adsorbate_definition=adsorbate_definition,
+            surface_mode=surface_mode,
+            surface_config=surface_config,
+            slab_ref=slab_ref,
+            n_slab=n_slab,
+            blmin=blmin,
+            vacuum=vacuum,
+            rng=rng,
+            active_relaxer=active_relaxer,
+        )
+        reference_core_positions = fixed_core_for_init.get_positions().copy()
+    init_sites_per_core = (
+        4
+        if (
+            not freeze_core_geometry and resolved_go_target == "adsorbate_repositioning"
+        )
+        else 1
+    )
+
     t0_batch_build = perf_counter()
     if surface_mode:
         assert surface_config is not None
@@ -2086,6 +2237,8 @@ def ga_go(
                 verbosity=verbosity,
                 target_point_group=target_point_group,
                 symmetry_tol=symmetry_tol,
+                fixed_deposited_core=fixed_core_for_init,
+                sites_per_core=init_sites_per_core,
             )
     else:
         start_generator = ClusterStartGenerator(
@@ -2104,6 +2257,8 @@ def ga_go(
             verbosity=verbosity,
             target_point_group=target_point_group,
             symmetry_tol=symmetry_tol,
+            fixed_core=fixed_core_for_init,
+            sites_per_core=init_sites_per_core,
         )
     profile_timings["initial_population_batch_build_s"] = (
         perf_counter() - t0_batch_build
@@ -2241,6 +2396,13 @@ def ga_go(
                 adsorbate_definition,
                 system_type,
             )
+            if freeze_core_geometry and reference_core_positions is not None:
+                _restore_frozen_core_frame(
+                    cand,
+                    n_slab=n_slab,
+                    reference_core_positions=reference_core_positions,
+                    surface_mode=surface_mode,
+                )
             if freeze_adsorbate_internal_geometry:
                 enforce_frozen_adsorbate_geometry(
                     cand,
@@ -2256,6 +2418,7 @@ def ga_go(
                 surface_config=surface_config,
                 adsorbate_definition=adsorbate_definition,
                 validation=initial_validation,
+                preserve_frame=freeze_core_geometry,
             )
             if validation_error is not None:
                 initial_discarded_count += 1
@@ -2303,6 +2466,7 @@ def ga_go(
             surface_config=surface_config,
             validation=validation,
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
             adsorbate_fragment_templates=adsorbate_fragment_template,
             fitness_strategy=fitness_strategy,
             diversity_scorer=diversity_scorer,
@@ -2355,6 +2519,7 @@ def ga_go(
                         surface_config=surface_config,
                         n_slab=n_slab,
                         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+                        freeze_core_geometry=freeze_core_geometry,
                         adsorbate_definition=adsorbate_definition,
                         adsorbate_fragment_templates=adsorbate_fragment_template,
                     )
@@ -2493,6 +2658,8 @@ def ga_go(
                     adsorbate_definition=adsorbate_definition,
                     allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
                     freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+                    freeze_core_geometry=freeze_core_geometry,
+                    go_target_mode=resolved_go_target,
                     target_point_group=target_point_group,
                 )
                 current_mutation_probability = adaptive_config["mutation_probability"]
@@ -2559,6 +2726,8 @@ def ga_go(
                 name_map=name_map,
                 operators_epoch=generation,
                 fast_prefilter_enabled=ga_fast_prefilter_enabled,
+                freeze_core_geometry=freeze_core_geometry,
+                reference_core_positions=reference_core_positions,
             )
             n_workers_offspring = resolve_n_jobs_for_tasks(
                 n_jobs_offspring, max(1, n_offspring)
@@ -2591,6 +2760,7 @@ def ga_go(
                 "freeze_adsorbate_internal_geometry": (
                     freeze_adsorbate_internal_geometry
                 ),
+                "freeze_core_geometry": freeze_core_geometry,
                 "adsorbate_fragment_templates": adsorbate_fragment_template,
                 "operator_credit": operator_credit,
                 "fitness_strategy": fitness_strategy,

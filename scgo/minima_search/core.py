@@ -501,6 +501,13 @@ def _sanitize_global_optimizer_kwargs_for_metadata(
     gok.pop("relaxer", None)
     gok.pop("adsorbate_fragment_template", None)
     gok.pop("cluster_adsorbate_config", None)
+    ref_core = gok.pop("reference_core", None)
+    if isinstance(ref_core, Atoms):
+        gok["reference_core"] = {
+            "present": True,
+            "n_atoms": len(ref_core),
+            "symbols": ref_core.get_chemical_symbols(),
+        }
     surface_config = gok.pop("surface_config", None)
     if surface_config is not None:
         if not isinstance(surface_config, SurfaceSystemConfig):
