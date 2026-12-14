@@ -170,6 +170,7 @@ def canonicalize_relaxed_for_storage(
     *,
     surface_mode: bool = False,
     n_slab: int = 0,
+    preserve_frame: bool = False,
 ) -> None:
     """Normalize relaxed structures immediately before GA database persistence.
 
@@ -180,6 +181,8 @@ def canonicalize_relaxed_for_storage(
     """
     if surface_mode and n_slab > 0:
         canonicalize_storage_frame(atoms, pbc_aware=True, center=False, n_slab=n_slab)
+        return
+    if preserve_frame:
         return
     if np.any(atoms.get_pbc()):
         atoms.wrap()
@@ -198,6 +201,7 @@ def perform_local_relaxation(
     center_after_relax: bool = True,
     surface_mode: bool = False,
     n_slab: int = 0,
+    preserve_frame: bool = False,
 ) -> float:
     """Performs a local structure relaxation on an ASE Atoms object.
 
@@ -238,11 +242,11 @@ def perform_local_relaxation(
         dyn.run(fmax=fmax, steps=steps)
         energy = atoms.get_potential_energy()
         forces = ensure_float64_forces(atoms)
-        if center_after_relax:
+        if center_after_relax and not preserve_frame:
             canonicalize_relaxed_for_storage(atoms)
         elif surface_mode:
             canonicalize_relaxed_for_storage(atoms, surface_mode=True, n_slab=n_slab)
-        elif np.any(atoms.get_pbc()):
+        elif not preserve_frame and np.any(atoms.get_pbc()):
             atoms.wrap()
 
         set_tags(atoms, potential_energy=energy, raw_score=-energy)

@@ -31,19 +31,6 @@ def main() -> int:
         ["pip", "install", "--no-cache-dir", *install_deps],
         check=True,
     )
-    if mlip_extra == "upet":
-        # metatomic-torchsim declares vesin<0.6 but needs skin= from 0.6.0
-        subprocess.run(
-            [
-                "pip",
-                "install",
-                "--no-cache-dir",
-                "vesin==0.6.0",
-                "--force-reinstall",
-                "--no-deps",
-            ],
-            check=True,
-        )
     return 0
 
 

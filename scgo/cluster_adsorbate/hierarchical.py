@@ -191,6 +191,7 @@ def build_hierarchical_core_fragment_cluster(
     verbosity: int = 1,
     target_point_group: str | None = None,
     symmetry_tol: float = 1e-3,
+    fixed_core: Atoms | None = None,
 ) -> Atoms | None:
     """Build core cluster, place rigid fragment(s), return gas-phase structure.
 
@@ -230,21 +231,29 @@ def build_hierarchical_core_fragment_cluster(
 
     ca = resolve_cluster_adsorbate_config(cluster_adsorbate_config)
     anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(adsorbate_definition)
-    for _ in range(max_placement_attempts):
-        core = create_initial_cluster(
-            list(core_list),
-            vacuum=cluster_init_vacuum,
-            rng=rng,
-            previous_search_glob=previous_search_glob,
-            mode=init_mode,
-            plan=plan,
-            allocation=allocation,
-            emit_diagnostics=emit_diagnostics,
-            verbosity=verbosity,
-            target_point_group=target_point_group,
-            symmetry_tol=symmetry_tol,
+    if fixed_core is not None and list(fixed_core.get_chemical_symbols()) != core_list:
+        raise SCGOValidationError(
+            f"fixed_core symbols {fixed_core.get_chemical_symbols()} do not match "
+            f"expected core composition {core_list}."
         )
-        core = reorder_cluster_to_composition(core, core_list)
+    for _ in range(max_placement_attempts):
+        if fixed_core is not None:
+            core = fixed_core.copy()
+        else:
+            core = create_initial_cluster(
+                list(core_list),
+                vacuum=cluster_init_vacuum,
+                rng=rng,
+                previous_search_glob=previous_search_glob,
+                mode=init_mode,
+                plan=plan,
+                allocation=allocation,
+                emit_diagnostics=emit_diagnostics,
+                verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+            )
+            core = reorder_cluster_to_composition(core, core_list)
         placed = _place_fragments_on_core(
             core,
             fragments,
@@ -288,6 +297,8 @@ def build_hierarchical_core_fragment_cluster_batch(
     verbosity: int = 1,
     target_point_group: str | None = None,
     symmetry_tol: float = 1e-3,
+    fixed_core: Atoms | None = None,
+    sites_per_core: int = 1,
 ) -> list[Atoms]:
     """Build an entire batch of hierarchical (core + fragment) clusters.
 
@@ -343,60 +354,71 @@ def build_hierarchical_core_fragment_cluster_batch(
     anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(adsorbate_definition)
 
     reset_init_diagnostics()
-    if plan is None:
-        plan = plan_batch_initialization(
-            core_list,
-            n_structures,
-            rng,
+    if fixed_core is not None:
+        if list(fixed_core.get_chemical_symbols()) != core_list:
+            raise SCGOValidationError(
+                f"fixed_core symbols {fixed_core.get_chemical_symbols()} do not match "
+                f"expected core composition {core_list}."
+            )
+        cores = [fixed_core.copy() for _ in range(n_structures)]
+    else:
+        sites_k = max(1, int(sites_per_core))
+        n_unique_cores = max(1, (n_structures + sites_k - 1) // sites_k)
+        if plan is None:
+            plan = plan_batch_initialization(
+                core_list,
+                n_unique_cores,
+                rng,
+                vacuum=cluster_init_vacuum,
+                previous_search_glob=previous_search_glob,
+                mode=init_mode,
+            )
+        unique_cores = create_initial_cluster_batch(
+            composition=list(core_list),
+            n_structures=n_unique_cores,
+            rng=rng,
             vacuum=cluster_init_vacuum,
             previous_search_glob=previous_search_glob,
             mode=init_mode,
+            n_jobs=n_jobs,
+            plan=plan,
+            emit_diagnostics=False,
+            verbosity=verbosity,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
         )
-
-    # Generate all cores in parallel, reusing the single batch plan.
-    cores = create_initial_cluster_batch(
-        composition=list(core_list),
-        n_structures=n_structures,
-        rng=rng,
-        vacuum=cluster_init_vacuum,
-        previous_search_glob=previous_search_glob,
-        mode=init_mode,
-        n_jobs=n_jobs,
-        plan=plan,
-        emit_diagnostics=False,
-        verbosity=verbosity,
-        target_point_group=target_point_group,
-        symmetry_tol=symmetry_tol,
-    )
+        cores = [c.copy() for c in unique_cores for _ in range(sites_k)][:n_structures]
 
     results: list[Atoms] = []
     placement_rng = create_child_rng(rng)
     extra_cores = 0
-    max_extra_cores = n_structures * max_placement_attempts
+    max_extra_cores = max(1, n_structures * max_placement_attempts)
     core_iter = iter(cores)
     while len(results) < n_structures:
         core = next(core_iter, None)
         if core is None:
-            # The pre-generated cores are exhausted because placement failed on
-            # some of them; top up one core at a time, cycling the plan's
-            # strategy mix so retries do not all reuse the same allocation.
             if extra_cores >= max_extra_cores:
                 break
-            core = create_initial_cluster(
-                list(core_list),
-                rng=placement_rng,
-                vacuum=cluster_init_vacuum,
-                previous_search_glob=previous_search_glob,
-                mode=init_mode,
-                plan=plan,
-                allocation=plan.allocation_for(extra_cores),
-                emit_diagnostics=False,
-                verbosity=verbosity,
-                target_point_group=target_point_group,
-                symmetry_tol=symmetry_tol,
-            )
+            if fixed_core is not None:
+                core = fixed_core.copy()
+            else:
+                assert plan is not None
+                core = create_initial_cluster(
+                    list(core_list),
+                    rng=placement_rng,
+                    vacuum=cluster_init_vacuum,
+                    previous_search_glob=previous_search_glob,
+                    mode=init_mode,
+                    plan=plan,
+                    allocation=plan.allocation_for(extra_cores),
+                    emit_diagnostics=False,
+                    verbosity=verbosity,
+                    target_point_group=target_point_group,
+                    symmetry_tol=symmetry_tol,
+                )
             extra_cores += 1
-        core = reorder_cluster_to_composition(core, core_list)
+        if fixed_core is None:
+            core = reorder_cluster_to_composition(core, core_list)
         placed = _place_fragments_on_core(
             core,
             fragments,

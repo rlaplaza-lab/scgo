@@ -184,8 +184,40 @@ diagnostics written at finalize (not used to set ``status``):
      - ``True`` if the global energy argmax lies in the bond-change region;
        ``False`` / ``None`` as above.
    * - ``n_imaginary_modes``
-     - Finite-difference imaginary-mode count at the TS image for ≤ 12 free
-       atoms when forces are available; else ``None``. Cutoff ``−50`` cm⁻¹.
+     - Constrained vibrational imaginary-mode count (modes below ``−15.0`` cm⁻¹)
+       at the TS image on its active manifold (projecting ``FixAtoms``,
+       ``FixBondLengths`` with Riemannian geodesic curvature, and free-gas
+       Eckart modes). Computed analytically via backpropagation Hessians on
+       MACE (+ r²SCAN-D3), UMA, and UPET, or via unconstrained ``0.002`` Å
+       central finite differences for ≤ 12 mobile atoms on other potentials;
+       ``None`` when unavailable.
+   * - ``ts_imaginary_freq_cm``
+     - Lowest constrained vibrational frequency (signed cm⁻¹) when below
+       ``−15.0`` cm⁻¹; else ``None``.
+   * - ``ts_mode_tangent_overlap``
+     - Unsigned inner-product alignment ``|v_0 · τ_int|`` (in ``[0, 1]``)
+       between the lowest constrained Hessian mode and the mass-weighted NEB
+       reaction chord projected onto the active internal subspace; ``None``
+       when unavailable.
+   * - ``ts_target_mode`` / ``freeze_core_geometry``
+     - Requested cluster-adsorbate mechanism mode (``"any"``,
+       ``"adsorbate_repositioning"``, or ``"nanoparticle_restructuring"``) and
+       rigid-core flag recorded for traceability.
+   * - ``ts_mechanism``
+     - Classified cluster-adsorbate saddle mechanism
+       (``"adsorbate_repositioning"``, ``"nanoparticle_restructuring"``, or
+       ``"coupled"``) on ``gas_cluster_adsorbate`` and
+       ``surface_cluster_adsorbate``; ``None`` on other system types. When an
+       explicit ``ts_target_mode`` other than ``"any"`` is requested, a
+       mismatched mechanism marks the pair ``status="failed"``.
+   * - ``endpoint_core_rms`` / ``endpoint_ads_hop`` / ``ts_core_rms``
+     - Core RMS displacement (Å) and maximum adsorbate-atom displacement (Å)
+       between aligned endpoints, plus maximum core RMS displacement of the TS
+       image from either endpoint; ``None`` outside ``*_cluster_adsorbate``.
+   * - ``ts_mode_core_weight`` / ``ts_mode_adsorbate_weight``
+     - Normalized Cartesian squared-displacement fractions (in ``[0, 1]``) of
+       the lowest constrained vibrational mode on the nanoparticle core versus
+       adsorbate atoms; ``None`` when unavailable.
 
 Campaign-level files:
 

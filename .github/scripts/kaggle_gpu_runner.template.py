@@ -25,7 +25,7 @@ DATASET_OWNER = "rlaplaza"
 DATASET_SLUG = "scgocisrc"
 DATASET_INPUT = Path("/kaggle/input") / DATASET_SLUG
 SOURCE_ARCHIVE = "scgo-src.tar.gz"
-PYTORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu124"
+PYTORCH_CUDA_INDEX = "https://download.pytorch.org/whl/cu126"
 PYPI_INDEX = "https://pypi.org/simple"
 
 # SCGO log phrases that mark a *real* GPU-memory degradation: a fused NEB force
@@ -228,7 +228,7 @@ def _install_numpy(py: list[str], pip: list[str]) -> None:
 
 
 def _install_torch_stack(py: list[str], pip: list[str]) -> None:
-    """Install CUDA torch on Kaggle where cu124 wheels may be 2.4–2.6 only."""
+    """Install CUDA torch on Kaggle compatible with nvalchemi-toolkit-ops and metatomic."""
     attempts = (
         [
             *pip,
@@ -245,11 +245,12 @@ def _install_torch_stack(py: list[str], pip: list[str]) -> None:
             *pip,
             "install",
             "--no-cache-dir",
-            # Last-resort Kaggle workaround: unpinned torch when cu124 index lacks 2.12.x.
-            "torch",
+            "torch>=2.8.0,<2.15",
             "torchvision",
             "--index-url",
             PYTORCH_CUDA_INDEX,
+            "--extra-index-url",
+            PYPI_INDEX,
         ],
     )
     for cmd in attempts:
@@ -282,18 +283,6 @@ def _install_scgo_mlip(py: list[str], pip: list[str], *, mlip_extra: str) -> Non
 
     run([*pip, "install", "--no-cache-dir", "-e", f".[{mlip_extra},dev]", "--no-deps"])
     run([*pip, "install", "--no-cache-dir", *install_deps])
-    if mlip_extra == "upet":
-        # metatomic-torchsim declares vesin<0.6 but needs skin= from 0.6.0
-        run(
-            [
-                *pip,
-                "install",
-                "--no-cache-dir",
-                "vesin==0.6.0",
-                "--force-reinstall",
-                "--no-deps",
-            ]
-        )
 
 
 def _assert_numpy_version(py: list[str]) -> None:

@@ -220,38 +220,67 @@ Per-system-type defaults:
      - ``max_endpoint_mismatch``
    * - Bare gas
      - 0.4
-     - 0.10
+     - 0.05
      - 8.0
-     - ``None`` (clash always; energy-profile skipped)
+     - ``None`` (clash always; energy-profile skipped unless ``max_endpoint_mismatch`` is set)
    * - Surface cluster
      - 0.4
-     - 0.40
+     - 0.05
      - 12.0
      - 2.5
    * - Bare surface
      - 0.4
-     - 0.40
-     - 8.0
+     - 0.05
+     - 12.0
      - 3.0
    * - Gas adsorbate
      - 0.4
-     - 0.40
+     - 0.05
      - 8.0
      - 1.25
    * - Surface cluster adsorbate
      - 0.4
-     - 0.40
+     - 0.05
      - 8.0
-     - 1.5
+     - 2.2
    * - Surface adsorbate
      - 0.4
-     - 0.40
+     - 0.05
      - 8.0
      - 3.0
 
 ``neb_prescreen_clash_distance`` is a covalent scale, the same 0.4 for every
 preset. Prominence and the barrier cap are in eV. ``max_endpoint_mismatch``
 is in Å.
+
+Transition-state vibrational characterization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Every converged interior saddle is characterized on its active constrained
+manifold by :func:`~scgo.ts_search.neb_surface.constrained_vibrational_spectrum`,
+recording ``n_imaginary_modes`` (modes below ``-15.0 cm^-1``),
+``ts_imaginary_freq_cm``, and ``ts_mode_tangent_overlap``. Frozen ``FixAtoms``
+degrees of freedom, ``FixBondLengths`` holonomic bonds (with exact Riemannian
+geodesic curvature ``-lambda * grad^2 g``), and the six free-gas Eckart modes
+are projected out before diagonalization.
+
+All three MLIP calculators supply analytical backpropagation Hessians via
+``get_hessian(atoms)`` (and :meth:`~scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer.get_hessian`):
+
+- **MACE**: ``float64`` backpropagation Hessian plus chunked ``float64``
+  ``r²SCAN-D3(BJ)`` dispersion Hessian when dispersion is active.
+- **UMA**: FairChem non-Nitro ``eSCN`` second-derivative graph
+  (``tf32=False``, ``hessian_vmap=False``).
+- **UPET**: ``AtomisticModel`` backpropagation under ``SDPBackend.MATH`` (exact
+  second derivatives ``d²E / dx_i dx_j`` for conservative models and
+  symmetrized analytical force Jacobians ``-dF_i / dx_j`` when
+  ``non_conservative=True``).
+
+When no analytical ``get_hessian`` is available (for example classical ASE
+calculators such as ``EMT`` or custom ``ModelInterface`` potentials without a
+``get_hessian`` hook), SCGO falls back automatically to central finite
+differences of raw unconstrained forces (``FD_DELTA_A = 0.002`` Å) for up to
+``HESSIAN_MAX_MOBILE = 12`` mobile atoms.
 
 Constraint model
 ----------------
@@ -277,10 +306,20 @@ fixation is refreshed.
 Core freeze
 ~~~~~~~~~~~
 
-``fix_core`` in
-:func:`~scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate`:
-when ``True``, it freezes core indices ``0..n_core-1`` via ``FixAtoms``
-(gas-phase only; periodic cores keep their cell).
+For ``gas_cluster_adsorbate`` and ``surface_cluster_adsorbate`` workflows,
+setting ``freeze_core_geometry=True`` (optionally paired with ``reference_core``
+in ``go_params``) pins ``[fixed_slab | core]`` via ``FixAtoms``
+(:func:`~scgo.cluster_adsorbate.constraints.attach_core_fixatoms`) across GO
+initialization, adsorbate-only GA/BH moves, IDPP subset interpolation, and NEB
+endpoint alignment/polish
+(:func:`~scgo.ts_search.transition_state.align_and_polish_frozen_core_pair`). On
+batched TorchSim runs, those ``FixAtoms`` indices map directly to
+``torch_sim.constraints.FixAtoms``.
+
+At a lower level, ``fix_core=True`` in
+:func:`~scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate` freezes
+core indices ``0..n_core-1`` via ``FixAtoms`` for standalone gas-phase
+relaxations.
 
 Adsorbate rigidity
 ~~~~~~~~~~~~~~~~~~

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from ase import Atoms
@@ -555,6 +555,7 @@ def create_deposited_cluster(
     verbosity: int = 1,
     target_point_group: str | None = None,
     symmetry_tol: float = 1e-3,
+    fixed_deposited_core: Atoms | None = None,
 ) -> Atoms | None:
     """One adsorbate+slab structure, or None if placement fails.
 
@@ -625,6 +626,76 @@ def create_deposited_cluster(
             )
 
     n_slab = len(slab)
+    if fixed_deposited_core is not None:
+        if adsorbate_definition is None or not core_symbols:
+            raise SCGOValidationError(
+                "fixed_deposited_core requires an adsorbate_definition with non-empty core_symbols."
+            )
+        if list(fixed_deposited_core.get_chemical_symbols()) != core_symbols:
+            raise SCGOValidationError(
+                f"fixed_deposited_core symbols {fixed_deposited_core.get_chemical_symbols()} "
+                f"do not match core_symbols {core_symbols}."
+            )
+        assert adsorbate_fragment_template is not None
+        fixed_fragments = resolve_adsorbate_fragments(
+            adsorbate_fragment_template,
+            adsorbate_definition,
+            context="create_deposited_cluster(fixed_deposited_core)",
+        )
+        fixed_anchor, fixed_bond_axis = resolve_fragment_anchor_and_bond_axis(
+            adsorbate_definition
+        )
+        core_in_cell = fixed_deposited_core.copy()
+        core_in_cell.set_cell(slab.get_cell())
+        core_in_cell.set_pbc(slab.get_pbc())
+        fixed_sites = get_or_compute_surface_site_candidates(core_in_cell)
+        for _ in range(config.max_placement_attempts):
+            placed_fixed = place_fragments_on_core(
+                core_in_cell,
+                fixed_fragments,
+                rng,
+                cluster_adsorbate_config,
+                anchor_index=fixed_anchor,
+                bond_axis=fixed_bond_axis,
+                site_candidates=fixed_sites,
+                clash_atoms_for=lambda mob: combine_slab_adsorbate(slab, mob),
+                initial_mobile=core_in_cell.copy(),
+                combine_mobile=combine_core_adsorbate,
+                uses_surface=True,
+                batch_site_counts=batch_site_counts,
+            )
+            if placed_fixed is None:
+                continue
+            mobile_fixed, fixed_site_types = placed_fixed
+            ads_only = mobile_fixed[len(core_in_cell) :]
+            if (
+                atoms_too_close_two_sets(ads_only, core_in_cell, blmin)
+                or atoms_too_close_two_sets(ads_only, slab, blmin)
+                or (
+                    len(ads_only) > 1
+                    and atoms_too_close(ads_only, blmin, use_tags=False)
+                )
+            ):
+                continue
+            combined_fixed = combine_slab_adsorbate(slab, mobile_fixed)
+            _stamp_site_types_on_combined(combined_fixed, fixed_site_types)
+            ok, err = validate_supported_cluster_deposit(
+                combined_fixed,
+                n_slab,
+                surface_normal_axis=config.surface_normal_axis,
+                use_mic=bool(config.comparator_use_mic),
+                connectivity_factor=connectivity_factor,
+                n_core_mobile=len(core_symbols),
+                adsorbate_fragment_lengths=effective_fragment_lengths,
+            )
+            if ok:
+                return combined_fixed
+            logger.debug(
+                "Rejected fixed-core deposited structure by supported-cluster check: %s",
+                err,
+            )
+        return None
+
     for _ in range(config.max_placement_attempts):
         cluster_seed: Atoms | None
         if adsorbate_definition is None:
@@ -821,6 +892,8 @@ def create_deposited_cluster_batch(
     verbosity: int = 1,
     target_point_group: str | None = None,
     symmetry_tol: float = 1e-3,
+    fixed_deposited_core: Atoms | None = None,
+    sites_per_core: int = 1,
 ) -> list[Atoms]:
     """Generate multiple deposited structures (sequential or threaded).
 
@@ -882,6 +955,97 @@ def create_deposited_cluster_batch(
             verbosity=verbosity,
             extra=f"site types {site_summary}" if site_summary else "",
         )
+
+    sites_k = max(1, int(sites_per_core))
+    use_multi_site = (
+        fixed_deposited_core is None
+        and sites_k > 1
+        and adsorbate_definition is not None
+        and len(adsorbate_definition.core_symbols) > 0
+    )
+    if fixed_deposited_core is not None or use_multi_site:
+        if fixed_deposited_core is not None:
+            deposited_cores = [fixed_deposited_core] * n_structures
+        else:
+            assert adsorbate_definition is not None
+            core_syms = [str(s) for s in adsorbate_definition.core_symbols]
+            n_unique_cores = max(1, (n_structures + sites_k - 1) // sites_k)
+            bare_deposits = create_deposited_cluster_batch(
+                core_syms,
+                slab,
+                blmin,
+                n_unique_cores,
+                rng,
+                config,
+                previous_search_glob=previous_search_glob,
+                n_jobs=n_jobs,
+                adsorbate_definition=None,
+                verbosity=0,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+            )
+            n_slab_len = len(slab)
+            deposited_cores = [
+                b[n_slab_len:].copy() for b in bare_deposits for _ in range(sites_k)
+            ][:n_structures]
+
+        common_dep_kwargs: dict[str, Any] = {
+            "previous_search_glob": previous_search_glob,
+            "adsorbate_definition": adsorbate_definition,
+            "adsorbate_fragment_template": adsorbate_fragment_template,
+            "cluster_adsorbate_config": cluster_adsorbate_config,
+            "batch_site_counts": batch_site_counts,
+            "slab_context": shared_slab_context,
+            "emit_diagnostics": False,
+            "verbosity": verbosity,
+            "target_point_group": target_point_group,
+            "symmetry_tol": symmetry_tol,
+        }
+        out_seeded: list[Atoms] = []
+        retry_cap = _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE * (
+            4 if fixed_deposited_core is not None else 2
+        )
+        for base_core in deposited_cores:
+            placed_struct: Atoms | None = None
+            for _ in range(retry_cap):
+                child_rng = np.random.default_rng(
+                    rng.integers(0, 2**63 - 1, dtype=np.int64)
+                )
+                placed_struct = create_deposited_cluster(
+                    composition,
+                    slab,
+                    blmin,
+                    child_rng,
+                    config,
+                    fixed_deposited_core=base_core,
+                    **common_dep_kwargs,
+                )
+                if placed_struct is not None:
+                    break
+            if placed_struct is None and fixed_deposited_core is None:
+                child_rng = np.random.default_rng(
+                    rng.integers(0, 2**63 - 1, dtype=np.int64)
+                )
+                placed_struct = create_deposited_cluster(
+                    composition,
+                    slab,
+                    blmin,
+                    child_rng,
+                    config,
+                    plan=plan,
+                    **common_dep_kwargs,
+                )
+            if placed_struct is None:
+                raise SCGORuntimeError(
+                    f"Could only generate {len(out_seeded)} of {n_structures} "
+                    "deposited structures on seeded core(s)."
+                )
+            record_site_type(
+                batch_site_counts, get_tag(placed_struct, "adsorbate_site_type")
+            )
+            out_seeded.append(placed_struct)
+        _emit_batch_summary()
+        return out_seeded
 
     if n_jobs == 1:
         out: list[Atoms] = []

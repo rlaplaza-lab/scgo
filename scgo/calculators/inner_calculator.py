@@ -2,10 +2,61 @@
 
 from __future__ import annotations
 
+import gc
+from collections.abc import Sequence
+from typing import Any
+
+import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
-from scgo.exceptions import SCGORuntimeError
+from scgo.exceptions import SCGOConfigurationError, SCGORuntimeError
+from scgo.utils.cuda import release_gpu_memory
+
+
+def prepare_hessian_atoms(calc: Calculator, atoms: Atoms | None) -> Atoms | None:
+    """Resolve target ``Atoms`` for ``calc.get_hessian`` and return an unconstrained copy.
+
+    Returns ``None`` when ``len(target) == 0`` so callers can return an empty ``(0, 0)`` matrix.
+    """
+    target = atoms if atoms is not None else calc.atoms
+    if target is None:
+        raise SCGOConfigurationError(
+            f"Atoms object must be provided or attached before calling "
+            f"{type(calc).__name__}.get_hessian()."
+        )
+    if len(target) == 0:
+        return None
+    clean = target.copy()
+    clean.constraints = []
+    return clean
+
+
+def finalize_analytical_hessian(
+    raw_hessian: Any,
+    n_atoms: int,
+    *,
+    device: object | None = None,
+    results_to_clear: Any = None,
+    modules_to_zero_grad: Sequence[Any] = (),
+) -> np.ndarray:
+    """Copy ``raw_hessian`` to a symmetrized ``(3N, 3N)`` ``float64`` array and release autograd memory."""
+    hess = (
+        np.asarray(raw_hessian, dtype=np.float64)
+        .copy()
+        .reshape(3 * n_atoms, 3 * n_atoms)
+    )
+    if isinstance(results_to_clear, dict):
+        results_to_clear.clear()
+    for mod in modules_to_zero_grad:
+        if mod is not None and hasattr(mod, "parameters"):
+            for param in mod.parameters():
+                param.grad = None
+    if device is not None and str(device).startswith("cuda"):
+        release_gpu_memory()
+    else:
+        gc.collect()
+    return 0.5 * (hess + hess.T)
 
 
 class InnerDelegatingCalculator(Calculator):

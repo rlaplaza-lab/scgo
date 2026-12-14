@@ -7,9 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
 
 from scgo.algorithms.ga_common import (
     extract_constraint_index_lists,
@@ -32,6 +30,7 @@ from scgo.surface.validation import (
     validate_stored_mobile_partition_metadata,
     validate_stored_slab_adsorbate_metadata,
 )
+from scgo.system_types.policy import effective_cluster_adsorbate_target_mode
 from scgo.ts_search.ts_statistics import compute_ts_statistics
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
 from scgo.utils.comparators import ComparatorBlocks, PureInteratomicDistanceComparator
@@ -48,12 +47,30 @@ from scgo.utils.messages import (
 from scgo.utils.phase_logging import format_count_of
 
 from .transition_state import (
+    TS_MECHANISM_FLOAT_KEYS,
     _overlay_product_core,
-    _permute_atoms_block_to_match,
     _validate_safe_id,
     calculate_structure_similarity,
     minima_provenance_dict,
 )
+from .transition_state import (
+    _pair_overlay_metrics as _pair_overlay_metrics_impl,
+)
+
+
+def _pair_overlay_metrics(
+    atoms_i: Atoms,
+    atoms_j: Atoms,
+    **kwargs: Any,
+) -> tuple[float, float]:
+    """Delegate to :func:`transition_state._pair_overlay_metrics` with local overlay hook."""
+    return _pair_overlay_metrics_impl(
+        atoms_i,
+        atoms_j,
+        overlay_fn=_overlay_product_core,
+        **kwargs,
+    )
+
 
 logger = get_logger(__name__)
 
@@ -77,30 +94,37 @@ def _prune_stale_final_ts_xyz(final_dir: str | Path, formula: str) -> None:
         stale.unlink(missing_ok=True)
 
 
-def adsorbate_pair_select_cap(max_pairs: int) -> int:
+def ts_pair_select_cap(max_pairs: int) -> int:
     """Return oversample size: ``min(max_pairs * 10, max(max_pairs, 50))``."""
     mp = int(max_pairs)
     return min(mp * 10, max(mp, _ADSORBATE_PAIR_OVERSAMPLE_CAP))
 
 
+def adsorbate_pair_select_cap(max_pairs: int) -> int:
+    """Backwards-compatible alias for :func:`ts_pair_select_cap`."""
+    return ts_pair_select_cap(max_pairs)
+
+
 def resolve_ts_pair_select_cap(
     max_pairs: int | None,
     *,
-    has_adsorbate: bool,
-    max_endpoint_mismatch: float | None,
+    has_adsorbate: bool = False,
+    max_endpoint_mismatch: float | None = None,
 ) -> int | None:
-    """Return the ``select_structure_pairs`` cap before NEB.
+    """Return the ``select_structure_pairs`` oversample cap before NEB screening.
 
-    ``max_pairs`` is always the final NEB budget. Adsorbate searches with an
-    endpoint-mismatch gate oversample the select pool
-    (:func:`adsorbate_pair_select_cap`) so an IDPP screen can re-rank
-    candidates; bare systems (including surface presets that set
-    ``max_endpoint_mismatch``) pass ``max_pairs`` through unchanged.
+    ``max_pairs`` is always enforced as the final NEB budget. Any search with a
+    ``max_endpoint_mismatch`` gate (all adsorbate and surface presets, plus
+    any ``gas_cluster`` run that sets ``max_endpoint_mismatch``) oversamples
+    the candidate pool (:func:`ts_pair_select_cap`) so pre-NEB IDPP/geometry
+    screening can backfill past clashing, symmetry-collapsed, or barrierless
+    pairs; runs with ``max_endpoint_mismatch=None`` pass ``max_pairs`` through.
     """
+    _ = has_adsorbate
     if max_pairs is None or int(max_pairs) <= 0:
         return max_pairs
-    if has_adsorbate and max_endpoint_mismatch is not None:
-        return adsorbate_pair_select_cap(int(max_pairs))
+    if max_endpoint_mismatch is not None:
+        return ts_pair_select_cap(int(max_pairs))
     return int(max_pairs)
 
 
@@ -213,118 +237,6 @@ def load_minima_by_composition(
     return minima_by_formula
 
 
-def _pair_mic_context(
-    atoms: Atoms, use_mic: bool
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Return ``(cell, pbc)`` for MIC pair gates, or ``(None, None)``."""
-    if use_mic and bool(np.any(atoms.pbc)):
-        return (
-            np.asarray(atoms.cell.array, dtype=float),
-            np.asarray(atoms.pbc, dtype=bool),
-        )
-    return None, None
-
-
-def _pair_overlay_metrics(
-    atoms_i: Atoms,
-    atoms_j: Atoms,
-    *,
-    n_slab: int,
-    n_core: int,
-    use_mic: bool,
-    n_adsorbate: int | None = None,
-    max_lattice_shift: int = 1,
-) -> tuple[float, float]:
-    """``(core_rms, ads_hop)`` from ONE shared product-core overlay.
-
-    Layout is ``[slab | core | adsorbate]``. Overlay uses the same operator as
-    NEB endpoint prep (:func:`_overlay_product_core`), including
-    ``max_lattice_shift``, so pair gating and NEB alignment agree by
-    construction. Minima are not mutated.
-
-    ``core_rms`` is the RMS core displacement after the overlay, under the
-    minimum image when ``use_mic`` is set (0.0 when there is no core block).
-    ``ads_hop`` is the max adsorbate-atom displacement after fragment matching
-    (0.0 when there is no adsorbate block).
-
-    When ``n_adsorbate`` is set (surface adsorbate on a searchable top slab
-    layer), the adsorbate block is the trailing ``n_adsorbate`` atoms and any
-    middle mobile-slab block is treated as the overlay core even if
-    ``n_core==0``.
-    """
-    n_slab = max(0, int(n_slab))
-    n_core = max(0, int(n_core))
-    n_atoms = len(atoms_i)
-    if len(atoms_j) != n_atoms:
-        return 0.0, 0.0
-
-    if n_adsorbate is not None:
-        n_ads = max(0, int(n_adsorbate))
-        n_middle = n_atoms - n_slab - n_ads
-        if n_middle < 0 or n_ads <= 0:
-            n_ads = 0
-        elif n_core == 0 and n_middle > 0:
-            # Empty metal-core + searchable top layer: treat the middle block
-            # as the overlay core so the hop is OH-only, not top-layer+OH.
-            n_core = n_middle
-    else:
-        n_ads = n_atoms - n_slab - n_core
-    if n_ads < 0:
-        n_ads = 0
-
-    mic_cell, mic_pbc = _pair_mic_context(atoms_i, use_mic)
-    pos_i = np.asarray(atoms_i.get_positions(), dtype=float)
-
-    pos_j, nums_j = _overlay_product_core(
-        atoms_i,
-        np.asarray(atoms_j.get_positions(), dtype=float),
-        np.asarray(atoms_j.numbers, dtype=int),
-        n_slab=n_slab,
-        n_core=n_core,
-        mic_cell=mic_cell,
-        mic_pbc=mic_pbc,
-        max_lattice_shift=max_lattice_shift,
-    )
-
-    def _mic_norms(dlt: np.ndarray) -> np.ndarray:
-        if mic_cell is not None and mic_pbc is not None:
-            dlt, _ = find_mic(dlt, mic_cell, mic_pbc)
-        return np.linalg.norm(dlt, axis=1)
-
-    core_rms = 0.0
-    if n_core > 0:
-        i0, i1 = n_slab, n_slab + n_core
-        dlt = pos_j[i0:i1] - pos_i[i0:i1]
-        norms = _mic_norms(dlt)
-        core_rms = float(np.sqrt(np.mean(norms * norms)))
-
-    ads_hop = 0.0
-    if n_ads > 0:
-        a0, a1 = n_slab + n_core, n_slab + n_core + n_ads
-        ads_i = Atoms(
-            numbers=np.asarray(atoms_i.numbers[a0:a1], dtype=int),
-            positions=pos_i[a0:a1],
-            cell=atoms_i.cell,
-            pbc=atoms_i.pbc,
-        )
-        ads_j = Atoms(
-            numbers=nums_j[a0:a1],
-            positions=pos_j[a0:a1],
-            cell=atoms_i.cell,
-            pbc=atoms_i.pbc,
-        )
-        matched_ads, _matched_ads_nums = _permute_atoms_block_to_match(
-            ads_i,
-            ads_j,
-            mic_cell=mic_cell,
-            mic_pbc=mic_pbc,
-        )
-        hop = _mic_norms(matched_ads - pos_i[a0:a1])
-        ads_hop = float(np.max(hop))
-
-    return core_rms, ads_hop
-
-
 def select_structure_pairs(
     minima: list[tuple[float, Atoms]],
     max_pairs: int | None = None,
@@ -339,7 +251,12 @@ def select_structure_pairs(
     adsorbate_aware: bool = False,
     n_core_mobile: int | None = None,
     n_adsorbate_mobile: int | None = None,
+    ts_target_mode: str | None = "any",
+    freeze_core_geometry: bool = False,
+    pair_core_rms_min: float | None = None,
     pair_core_rms_max: float | None = None,
+    pair_ads_hop_min: float | None = None,
+    pair_ads_hop_max: float | None = None,
     pair_score_gap_center: float | None = None,
     pair_score_gap_width: float | None = None,
     pair_score_cum_scale: float | None = None,
@@ -411,13 +328,21 @@ def select_structure_pairs(
         logger.info(TS_NEED_AT_LEAST_TWO_MINIMA_TO_PAIR, len(minima))
         return []
 
+    eff_target_mode = effective_cluster_adsorbate_target_mode(
+        ts_target_mode,
+        freeze_core_geometry=bool(freeze_core_geometry),
+        param_name="ts_target_mode",
+    )
+
     defaults = pair_selection_param_defaults(
         surface_aware=bool(surface_aware),
         adsorbate_aware=bool(adsorbate_aware),
+        target_mode=eff_target_mode,
+        freeze_core_geometry=bool(freeze_core_geometry),
     )
 
     def _resolve_optional(name: str, value: float | None) -> float | None:
-        return defaults[name] if value is None else value
+        return defaults.get(name) if value is None else value
 
     def _resolve_float(name: str, value: float | None) -> float:
         resolved = defaults[name] if value is None else value
@@ -425,7 +350,10 @@ def select_structure_pairs(
             raise SCGOValidationError(f"Missing default value for {name}")
         return float(resolved)
 
+    core_rms_min_limit = _resolve_optional("pair_core_rms_min", pair_core_rms_min)
     core_rms_limit = _resolve_optional("pair_core_rms_max", pair_core_rms_max)
+    ads_hop_min_limit = _resolve_optional("pair_ads_hop_min", pair_ads_hop_min)
+    ads_hop_max_limit = _resolve_optional("pair_ads_hop_max", pair_ads_hop_max)
     gap_center = _resolve_float("pair_score_gap_center", pair_score_gap_center)
     gap_width = _resolve_float("pair_score_gap_width", pair_score_gap_width)
     cum_scale = _resolve_float("pair_score_cum_scale", pair_score_cum_scale)
@@ -445,6 +373,8 @@ def select_structure_pairs(
     n_skipped_mismatch = 0
     n_skipped_energy = 0
     n_skipped_core_rms = 0
+    n_skipped_core_rms_min = 0
+    n_skipped_ads_hop = 0
     slab_len = int(n_slab) if n_slab is not None else 0
     n_core = int(n_core_mobile) if n_core_mobile is not None else 0
     fingerprint_core = bool(adsorbate_aware) and n_core > 0
@@ -484,6 +414,25 @@ def select_structure_pairs(
     ) -> float:
         """Higher-is-better priority for capped ``max_pairs`` ranking."""
         gap_score = math.exp(-(((gap - gap_center) / max(1e-8, gap_width)) ** 2))
+        if adsorbate_aware and eff_target_mode == "nanoparticle_restructuring":
+            distinct_score = 1.0 - math.exp(-max(0.0, cum_diff) / max(1e-8, cum_scale))
+            mismatch_score = math.exp(
+                -(((max(0.0, max_diff) - mismatch_scale) / 0.65) ** 2)
+            )
+            score = (
+                w_gap * gap_score
+                + w_distinct * distinct_score
+                + w_mismatch * mismatch_score
+            )
+            if core_rms is not None and w_core > 0.0:
+                core_bell = math.exp(
+                    -(((max(0.0, core_rms) - 0.85) / max(1e-8, core_rms_scale)) ** 2)
+                )
+                passive_ads_damp = math.exp(
+                    -max(0.0, float(ads_hop or 0.0) - 0.90) / 2.0
+                )
+                score += w_core * core_bell * passive_ads_damp
+            return score
         if adsorbate_aware:
             if ads_hop is not None:
                 distinct_score = 1.0 - math.exp(
@@ -546,6 +495,9 @@ def select_structure_pairs(
         )
 
     energies_f = [float(m[0]) for m in minima]
+    finite_pool_e = [e for e in energies_f if math.isfinite(e)]
+    pool_e_min = min(finite_pool_e) if finite_pool_e else 0.0
+    pool_e_span = (max(finite_pool_e) - pool_e_min) if len(finite_pool_e) >= 2 else 0.0
     all_finite_sorted = all(
         math.isfinite(energies_f[k])
         and math.isfinite(energies_f[k + 1])
@@ -642,6 +594,22 @@ def select_structure_pairs(
 
             if (
                 core_rms is not None
+                and core_rms_min_limit is not None
+                and core_rms < float(core_rms_min_limit)
+            ):
+                n_skipped_core_rms_min += 1
+                logger.debug(
+                    "Skipping pair (%s, %s): core RMS below restructuring floor "
+                    "(core_rms=%.3f Å < %.3f Å)",
+                    i,
+                    j,
+                    core_rms,
+                    core_rms_min_limit,
+                )
+                continue
+
+            if (
+                core_rms is not None
                 and core_rms_limit is not None
                 and core_rms > float(core_rms_limit)
             ):
@@ -656,15 +624,36 @@ def select_structure_pairs(
                 )
                 continue
 
+            if ads_hop is not None and (
+                (ads_hop_min_limit is not None and ads_hop < float(ads_hop_min_limit))
+                or (
+                    ads_hop_max_limit is not None and ads_hop > float(ads_hop_max_limit)
+                )
+            ):
+                n_skipped_ads_hop += 1
+                logger.debug(
+                    "Skipping pair (%s, %s): adsorbate hop %.3f Å outside [min=%s, max=%s]",
+                    i,
+                    j,
+                    ads_hop,
+                    ads_hop_min_limit,
+                    ads_hop_max_limit,
+                )
+                continue
+
+            base_score = _score_candidate(
+                gap,
+                float(cum_diff),
+                float(max_diff),
+                core_rms,
+                ads_hop,
+            )
+            if pool_e_span > 1.5:
+                rel_low = max(0.0, min(energy_i, energy_j) - pool_e_min)
+                base_score += 0.12 * math.exp(-rel_low / 1.5)
             scored_pairs.append(
                 (
-                    _score_candidate(
-                        gap,
-                        float(cum_diff),
-                        float(max_diff),
-                        core_rms,
-                        ads_hop,
-                    ),
+                    base_score,
                     i,
                     j,
                 )
@@ -684,6 +673,16 @@ def select_structure_pairs(
         logger.debug(
             "Pair selection: skipped %d high core-RMS candidate pairs",
             n_skipped_core_rms,
+        )
+    if n_skipped_core_rms_min:
+        logger.debug(
+            "Pair selection: skipped %d low core-RMS candidate pairs",
+            n_skipped_core_rms_min,
+        )
+    if n_skipped_ads_hop:
+        logger.debug(
+            "Pair selection: skipped %d out-of-range adsorbate-hop candidate pairs",
+            n_skipped_ads_hop,
         )
 
     if not scored_pairs:
@@ -771,6 +770,16 @@ def save_transition_state_results(
                 "fidelity_energy_at_bond_change"
             ),
             "n_imaginary_modes": result.get("n_imaginary_modes"),
+            "ts_imaginary_freq_cm": _finite_float_or_none(
+                result.get("ts_imaginary_freq_cm")
+            ),
+            "ts_mode_tangent_overlap": _finite_float_or_none(
+                result.get("ts_mode_tangent_overlap")
+            ),
+            "ts_mechanism": result.get("ts_mechanism"),
+            **{
+                k: _finite_float_or_none(result.get(k)) for k in TS_MECHANISM_FLOAT_KEYS
+            },
             "error": result.get("error"),
         }
         # Persist the constraint index lists for the reactant/product/TS Atoms so
@@ -1065,6 +1074,14 @@ def write_final_unique_ts(
             "neb_converged": bool(result.get("neb_converged", False)),
             "_atoms_obj": atoms,
         }
+        if result.get("ts_mechanism") is not None:
+            item["ts_mechanism"] = result.get("ts_mechanism")
+            item["ts_mode_core_weight"] = _finite_float_or_none(
+                result.get("ts_mode_core_weight")
+            )
+            item["ts_mode_adsorbate_weight"] = _finite_float_or_none(
+                result.get("ts_mode_adsorbate_weight")
+            )
         if minima is not None:
             i, j = first_minima_indices
             item["minima_provenance"] = [

@@ -9,6 +9,7 @@ from ase import Atoms
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.connectivity_factor import ConnectivityFactorInput
+from scgo.system_types.policy import ClusterAdsorbateTargetMode
 
 
 class CalculatorKwargs(TypedDict, total=False):
@@ -66,6 +67,8 @@ class OptimizerSlotParams(TypedDict, total=False):
     detailed_timing: bool
     enforce_adsorbate_subgraph_integrity: bool
     freeze_adsorbate_internal_geometry: bool
+    freeze_core_geometry: bool
+    go_target_mode: ClusterAdsorbateTargetMode
 
 
 class GLOptimizerParams(TypedDict, total=False):
@@ -91,6 +94,8 @@ class GLOptimizerParams(TypedDict, total=False):
     allow_adsorbate_surface_detachment: bool
     enforce_adsorbate_subgraph_integrity: bool
     freeze_adsorbate_internal_geometry: bool
+    freeze_core_geometry: bool
+    go_target_mode: ClusterAdsorbateTargetMode
     target_point_group: str | None
     symmetry_tol: float
     symmetry_rmsd_max: float
@@ -98,3 +103,4 @@ class GLOptimizerParams(TypedDict, total=False):
     validation_n_jobs: int | None
     seed: int | None
     tag_final_minima: bool
+    reference_core: Atoms | None

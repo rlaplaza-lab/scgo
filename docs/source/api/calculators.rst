@@ -21,7 +21,7 @@ TorchSim helpers
 ----------------
 
 .. automodule:: scgo.calculators.torchsim_helpers
-   :members: build_torchsim_relaxer, build_torchsim_fixatoms_from_ase_batch, collect_ase_fixatoms_indices
+   :members: TorchSimBatchRelaxer, build_torchsim_relaxer, build_torchsim_fixatoms_from_ase_batch, collect_ase_fixatoms_indices
    :undoc-members:
 
 TorchSim constraints
@@ -44,3 +44,4 @@ DFT-D3(BJ) dispersion
 .. autofunction:: scgo.calculators.dispersion.make_r2scan_d3_model
 .. autofunction:: scgo.calculators.dispersion.wrap_model_with_r2scan_d3
 .. autofunction:: scgo.calculators.dispersion.r2scan_d3_energy_forces
+.. autofunction:: scgo.calculators.dispersion.r2scan_d3_hessian

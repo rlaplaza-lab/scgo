@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ase import Atoms
 
 from scgo.metadata.provenance import output_json_provenance
 from scgo.utils.atomic_json import atomic_write_json
@@ -38,6 +39,14 @@ class RunDirJSONEncoder(json.JSONEncoder):
             return obj.__name__
         if isinstance(obj, np.generic):
             return obj.item()
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        if isinstance(obj, Atoms):
+            return {
+                "present": True,
+                "n_atoms": len(obj),
+                "symbols": obj.get_chemical_symbols(),
+            }
         if is_dataclass(obj) and not isinstance(obj, type):
             return asdict(obj)
         return super().default(obj)

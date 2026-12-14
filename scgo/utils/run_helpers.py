@@ -31,6 +31,7 @@ from scgo.system_types import (
     extract_adsorbate_definition_from_params,
     get_system_policy,
     resolve_search_mobile_composition,
+    validate_cluster_adsorbate_targeting,
     validate_system_type_settings,
 )
 from scgo.utils.calculator_names import normalize_calculator_name
@@ -90,6 +91,8 @@ _VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
             "detailed_timing",
             "enforce_adsorbate_subgraph_integrity",
             "freeze_adsorbate_internal_geometry",
+            "freeze_core_geometry",
+            "go_target_mode",
         }
     ),
     "ga": frozenset(
@@ -127,6 +130,8 @@ _VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
             "detailed_timing",
             "enforce_adsorbate_subgraph_integrity",
             "freeze_adsorbate_internal_geometry",
+            "freeze_core_geometry",
+            "go_target_mode",
         }
     ),
 }
@@ -746,6 +751,8 @@ def prepare_algorithm_kwargs(
         {
             "enforce_adsorbate_subgraph_integrity",
             "freeze_adsorbate_internal_geometry",
+            "freeze_core_geometry",
+            "go_target_mode",
         }
     )
     for key in (
@@ -757,6 +764,9 @@ def prepare_algorithm_kwargs(
         "allow_adsorbate_surface_detachment",
         "enforce_adsorbate_subgraph_integrity",
         "freeze_adsorbate_internal_geometry",
+        "freeze_core_geometry",
+        "go_target_mode",
+        "reference_core",
         "target_point_group",
         "symmetry_tol",
         "symmetry_rmsd_max",
@@ -766,6 +776,18 @@ def prepare_algorithm_kwargs(
         v = params.get(key)
         if v is not None:
             base_kwargs[key] = v
+
+    resolved_go_target = validate_cluster_adsorbate_targeting(
+        system_type=system_type,
+        target_mode=base_kwargs.get("go_target_mode"),
+        freeze_core_geometry=base_kwargs.get("freeze_core_geometry", False),
+        reference_core=base_kwargs.get("reference_core"),
+        param_prefix="go",
+    )
+    base_kwargs["go_target_mode"] = resolved_go_target
+    base_kwargs["freeze_core_geometry"] = bool(
+        base_kwargs.get("freeze_core_geometry", False)
+    )
 
     if policy.has_adsorbate:
         base_kwargs["cluster_adsorbate_config"] = resolve_cluster_adsorbate_config(

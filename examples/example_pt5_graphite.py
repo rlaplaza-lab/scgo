@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pt5 on graphite GO + TS (``surface_cluster``).
 
-Presets keep no-climb NEB and no lattice rotation. This example raises
-``max_pairs`` and enables climb so a low-effort run can still land an interior
-saddle under the 12 eV spurious-barrier screen.
+Presets enable climbing NEB and disable continuous lattice rotation. This
+example raises ``max_pairs`` and keeps the production ``neb_steps`` budget so a
+low-effort run lands an interior saddle under the 12 eV spurious-barrier screen.
 """
 
 from __future__ import annotations
@@ -63,7 +63,6 @@ def _build_ts_params(surface_config: SurfaceSystemConfig) -> dict:
         seed=SEED,
     )
     ts_params["max_pairs"] = MAX_PAIRS
-    ts_params["neb_climb"] = True
     ts_params["neb_steps"] = 2000
     ts_params["connectivity_factor"] = 1.8
     ts_params["write_timing_json"] = True

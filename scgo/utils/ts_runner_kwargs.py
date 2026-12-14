@@ -10,11 +10,18 @@ from scgo.calculators.torchsim_params import build_torchsim_params
 from scgo.exceptions import (
     SCGOValidationError,
 )
+from scgo.pair_selection_defaults import (
+    pair_selection_param_defaults,
+    targeted_max_endpoint_mismatch_default,
+)
 from scgo.param_presets import TS_POSTPROCESS_DEFAULTS, get_ts_defaults
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
+    ClusterAdsorbateTargetMode,
     ConnectivityFactorInput,
     SystemType,
+    get_system_policy,
+    validate_cluster_adsorbate_targeting,
     validate_system_type_settings,
 )
 from scgo.utils.calculator_names import normalize_calculator_name
@@ -47,7 +54,7 @@ class NebRunConfig:
     min_saddle_prominence: float
     neb_max_spurious_barrier: float
     layer_cluster_threshold_ang: float
-    neb_interpolation_bond_tolerance_a: float
+    neb_interpolation_bond_tolerance_a: float | None
     adsorbate_definition: Any | None
     connectivity_factor: ConnectivityFactorInput | None
     allow_cluster_fragmentation: bool
@@ -65,6 +72,12 @@ class NebRunConfig:
     # batch. Applied together with ``parallel_neb_max_bands`` (both bounds hold);
     # ``None`` means "no atom budget" (all bands in one batch).
     parallel_neb_max_batch_atoms: int | None = None
+    ts_target_mode: ClusterAdsorbateTargetMode = "any"
+    freeze_core_geometry: bool = False
+    pair_core_rms_min: float | None = None
+    pair_core_rms_max: float | None = None
+    pair_ads_hop_min: float | None = None
+    pair_ads_hop_max: float | None = None
 
 
 # Keys without per-system defaults: pass through as-is (None when missing is
@@ -75,7 +88,12 @@ _TS_PARAM_PASSTHROUGH_KEYS: tuple[str, ...] = (
     "energy_gap_threshold",
     "similarity_tolerance",
     "similarity_pair_cor_max",
+    "ts_target_mode",
+    "freeze_core_geometry",
+    "pair_core_rms_min",
     "pair_core_rms_max",
+    "pair_ads_hop_min",
+    "pair_ads_hop_max",
     "pair_score_gap_center",
     "pair_score_gap_width",
     "pair_score_cum_scale",
@@ -306,5 +324,51 @@ def coerce_ts_params_to_runner_kwargs(
     # of the None-passthrough loop (a None there would override the default).
     raw_tag = ts_params.get("tag_ts_in_db")
     kwargs["tag_ts_in_db"] = True if raw_tag is None else bool(raw_tag)
+
+    raw_freeze_core = ts_params.get("freeze_core_geometry", False)
+    if raw_freeze_core is None:
+        raw_freeze_core = False
+    resolved_target_mode = validate_cluster_adsorbate_targeting(
+        system_type=system_type,
+        target_mode=ts_params.get("ts_target_mode"),
+        freeze_core_geometry=raw_freeze_core,
+        param_prefix="ts",
+    )
+    freeze_core = bool(raw_freeze_core)
+    kwargs["ts_target_mode"] = resolved_target_mode
+    kwargs["freeze_core_geometry"] = freeze_core
+
+    # Default TS search (ts_target_mode="any", freeze_core_geometry=False) keeps
+    # all unmodified preset values untouched. When an advanced targeted run is
+    # requested, transition any pair-selection / endpoint-mismatch knob that
+    # still matches the generic "any" preset default to the targeted regime.
+    if resolved_target_mode != "any" or freeze_core:
+        policy = get_system_policy(system_type)
+        any_pair_defaults = pair_selection_param_defaults(
+            surface_aware=policy.uses_surface,
+            adsorbate_aware=policy.has_adsorbate,
+            target_mode="any",
+            freeze_core_geometry=False,
+        )
+        targeted_pair_defaults = pair_selection_param_defaults(
+            surface_aware=policy.uses_surface,
+            adsorbate_aware=policy.has_adsorbate,
+            target_mode=resolved_target_mode,
+            freeze_core_geometry=freeze_core,
+        )
+        for p_key, targ_val in targeted_pair_defaults.items():
+            cur_val = kwargs.get(p_key)
+            if cur_val is None or cur_val == any_pair_defaults.get(p_key):
+                kwargs[p_key] = targ_val
+        if kwargs.get("max_endpoint_mismatch") == ts_defaults.get(
+            "max_endpoint_mismatch"
+        ):
+            targ_mismatch = targeted_max_endpoint_mismatch_default(
+                surface_aware=policy.uses_surface,
+                target_mode=resolved_target_mode,
+                freeze_core_geometry=freeze_core,
+            )
+            if targ_mismatch is not None:
+                kwargs["max_endpoint_mismatch"] = targ_mismatch
 
     return kwargs

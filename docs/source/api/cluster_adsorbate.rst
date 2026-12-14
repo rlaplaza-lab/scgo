@@ -76,4 +76,7 @@ Submodule reference
    :exclude-members: _*
 
 .. autofunction:: scgo.cluster_adsorbate.constraints.attach_adsorbate_internal_geometry_constraints
+.. autofunction:: scgo.cluster_adsorbate.constraints.attach_core_fixatoms
+.. autofunction:: scgo.cluster_adsorbate.constraints.resolve_reference_core_atoms
+.. autofunction:: scgo.cluster_adsorbate.constraints.prepare_atoms_for_local_relax
 .. autofunction:: scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate

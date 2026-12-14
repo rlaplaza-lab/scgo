@@ -73,6 +73,7 @@ _EXTRA_ACCEPTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "adsorbate_definition",
         "adsorbate_fragment_template",
         "cluster_adsorbate_config",
+        "reference_core",
         "validation_n_jobs",
     }
 )

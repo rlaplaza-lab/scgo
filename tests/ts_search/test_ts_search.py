@@ -66,47 +66,49 @@ def test_image_potential_energy_falls_back_to_metadata():
 
 
 def test_torchsim_neb_forces_match_ase_neb_with_same_pes(cu3_triangle, cu3_linear):
-    """TorchSimNEB must reuse ASE spring/climb/tangent; only PES eval is batched.
-
-    With identical per-image forces from a fake relaxer, NEB band forces must
-    match a plain ASE ``NEB`` on the same images.
-    """
+    """Native TorchSim neb_forces match ASE improvedtangent CI-NEB on the same PES."""
+    import torch
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase.mep import NEB
+    from torch_sim.models.interface import ModelInterface
 
-    from scgo.ts_search.transition_state import TorchSimNEB
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+    from scgo.ts_search.transition_state import neb_max_atom_force
 
     images_ase = interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp")
     images_ts = [img.copy() for img in images_ase]
 
     rng = np.random.default_rng(0)
+    pes_energies = [0.0, 0.35, 0.85, 0.40, 0.10]
     pes_forces = [rng.normal(scale=0.05, size=(len(img), 3)) for img in images_ase]
-    for img, forces in zip(images_ase, pes_forces, strict=True):
-        img.calc = SinglePointCalculator(img, energy=0.0, forces=forces)
+    for img, e, forces in zip(images_ase, pes_energies, pes_forces, strict=True):
+        img.calc = SinglePointCalculator(img, energy=e, forces=forces)
 
-    class _PesRelaxer:
-        def relax_batch(self, atoms_list, steps=0):
-            assert steps == 0
-            out = []
-            for atoms in atoms_list:
-                idx = next(i for i, im in enumerate(images_ts) if im is atoms)
-                ra = atoms.copy()
-                ra.arrays["forces"] = np.asarray(pes_forces[idx], dtype=float)
-                out.append((0.0, ra))
-            return out
+    class _ExactPesModel(ModelInterface):
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_forces = True
+            self._compute_stress = False
+
+        def forward(self, state, **_kwargs):
+            e_t = torch.tensor(pes_energies, dtype=torch.float64)
+            f_t = torch.tensor(np.vstack(pes_forces), dtype=torch.float64)
+            return {"energy": e_t, "forces": f_t}
 
     ase_neb = NEB(images_ase, k=0.1, climb=True, method="improvedtangent")
-    ts_neb = TorchSimNEB(
-        images_ts,
-        _PesRelaxer(),
-        k=0.1,
-        climb=True,
-        method="improvedtangent",
+    ase_fmax = neb_max_atom_force(ase_neb.get_forces())
+
+    relaxer = TorchSimBatchRelaxer(
+        model=_ExactPesModel(), device="cpu", dtype=torch.float64
     )
-    ase_f = ase_neb.get_forces()
-    ts_f = ts_neb.get_forces()
-    assert ts_neb.get_force_calls() == 1
-    np.testing.assert_allclose(ts_f, ase_f, atol=1e-12)
+    [out] = relaxer.relax_neb_bands(
+        [images_ts], fmax=0.05, max_steps=0, spring_constant=0.1, climb=True
+    )
+    assert out.force_calls == 1
+    assert out.steps_taken == 0
+    assert out.final_fmax == pytest.approx(ase_fmax, abs=1e-12)
 
 
 def test_interpolate_path_basic(h2_reactant, h2_product):
@@ -901,7 +903,7 @@ def test_adsorbate_pair_select_cap_bounds_oversample() -> None:
 
 @pytest.mark.parametrize("system_type", sorted(SYSTEM_TYPE_POLICIES))
 def test_resolve_ts_pair_select_cap_for_all_system_types(system_type) -> None:
-    """Preset mismatch must not inflate the NEB budget on bare system types."""
+    """Every system type with an endpoint-mismatch gate oversamples before screening."""
     policy = get_system_policy(system_type)
     mismatch = get_ts_defaults(system_type)["max_endpoint_mismatch"]
     max_pairs = 6
@@ -910,10 +912,10 @@ def test_resolve_ts_pair_select_cap_for_all_system_types(system_type) -> None:
         has_adsorbate=policy.has_adsorbate,
         max_endpoint_mismatch=mismatch,
     )
-    if policy.has_adsorbate and mismatch is not None:
-        assert cap == adsorbate_pair_select_cap(max_pairs)
-    else:
-        assert cap == max_pairs
+    expected = (
+        adsorbate_pair_select_cap(max_pairs) if mismatch is not None else max_pairs
+    )
+    assert cap == expected
 
 
 def test_select_structure_pairs_basic():
@@ -1813,13 +1815,12 @@ def test_find_ts_mace_gpu_torchsim(tmp_path):
 
 
 @pytest.mark.requires_mace
-class TestTorchSimNEB:
-    """TorchSim NEB with MACE (small clusters for fast tests)."""
+class TestTorchSimNativeNEB:
+    """TorchSim native batched NEB with MACE (small clusters for fast tests)."""
 
-    def test_torchsim_neb_initialization_with_mace(self, cu3_triangle, cu3_linear):
-        """TorchSimNEB + MACE relaxer wires up a batched NEB path."""
+    def test_torchsim_relax_neb_bands_with_mace(self, cu3_triangle, cu3_linear):
+        """TorchSimBatchRelaxer.relax_neb_bands optimizes a Cu3 band with MACE."""
         from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-        from scgo.ts_search.transition_state import TorchSimNEB
 
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -1830,15 +1831,15 @@ class TestTorchSimNEB:
             max_steps=100,
         )
 
-        # Create path for Cu3 (triangle -> linear)
         images = interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp")
+        [out] = relaxer.relax_neb_bands(
+            [images], fmax=0.5, max_steps=2, spring_constant=0.1, climb=False
+        )
 
-        # Initialize TorchSimNEB - this is where GPU batching setup happens
-        neb = TorchSimNEB(images, relaxer, k=0.1, climb=False)
-
-        assert neb.relaxer is relaxer
-        assert len(neb.images) == 5  # 3 intermediate + 2 endpoints
-        assert neb.get_force_calls() == 0
+        assert len(out.images) == 5
+        assert len(out.energies) == 5
+        assert out.force_calls >= 2
+        assert not out.failed
 
 
 def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
@@ -1847,6 +1848,11 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
     """When `use_torchsim=True` missing endpoint energies on Atoms are allowed
     and the relaxer provides single-point endpoint energies instead.
     """
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
+    from scgo.metadata.atoms import set_tags
+
     react = cu3_triangle.copy()
     prod = cu3_linear.copy()
     react.calc = None
@@ -1863,6 +1869,30 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
                 ra.arrays["forces"] = np.zeros((len(a), 3))
                 results.append((-4.1234, ra))
             return results
+
+        def relax_neb_bands(self, bands, **_kw):
+            outs = []
+            for band in bands:
+                imgs = []
+                energies = []
+                for idx, img in enumerate(band):
+                    e = -3.5 if 0 < idx < len(band) - 1 else -4.1234
+                    c = img.copy()
+                    c.calc = SinglePointCalculator(c, energy=e)
+                    set_tags(c, potential_energy=e, raw_score=-e)
+                    imgs.append(c)
+                    energies.append(e)
+                outs.append(
+                    NebBandRelaxOutput(
+                        images=imgs,
+                        energies=energies,
+                        converged=True,
+                        final_fmax=0.01,
+                        steps_taken=1,
+                        force_calls=2,
+                    )
+                )
+            return outs
 
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
@@ -2028,6 +2058,7 @@ def test_idpp_priority_screen_forwards_clash_distance(
     import logging
 
     from scgo.ts_search import transition_state_run as ts_run
+    from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
     captured: dict[str, object] = {}
 
@@ -2035,9 +2066,12 @@ def test_idpp_priority_screen_forwards_clash_distance(
         captured["clash_distance"] = clash_distance
         return None
 
+    monkeypatch.setattr(
+        ts_run, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
+    )
     monkeypatch.setattr(ts_run, "validate_initial_neb_path", _spy_validate)
     monkeypatch.setattr(
-        ts_run, "_evaluate_bands_in_chunks", lambda *a, **k: [[0.0, 0.0, 0.0]]
+        ts_run, "evaluate_bands_single_point", lambda *a, **k: [[0.0, 0.0, 0.0]]
     )
     monkeypatch.setattr(
         ts_run, "validate_initial_neb_energy_profile", lambda *a, **k: None
@@ -2049,31 +2083,66 @@ def test_idpp_priority_screen_forwards_clash_distance(
         minima,
         max_pairs=1,
         relaxer=object(),
-        neb_n_images=3,
-        neb_interpolation_method="idpp",
-        neb_interpolation_mic=False,
-        neb_align_endpoints=True,
-        neb_perturb_sigma=0.0,
+        neb_cfg=_gas_neb_cfg(
+            neb_n_images=3,
+            neb_interpolation_method="idpp",
+            neb_align_endpoints=True,
+            neb_surface_cell_remap=False,
+            neb_surface_max_lattice_shift=0,
+            max_endpoint_mismatch=float("inf"),
+            neb_prescreen_clash_distance=1.0,
+            min_saddle_prominence=0.40,
+            neb_max_spurious_barrier=8.0,
+            neb_interpolation_bond_tolerance_a=None,
+        ),
         rng=np.random.default_rng(0),
-        system_type="gas_cluster",
-        n_slab=0,
-        n_core_mobile=None,
-        n_adsorbate_mobile=None,
-        adsorbate_fragment_lengths=None,
-        neb_surface_cell_remap=False,
-        neb_surface_lattice_rotation=False,
-        neb_surface_max_lattice_shift=0,
-        max_endpoint_mismatch=float("inf"),
-        neb_prescreen_clash_distance=1.0,
-        min_saddle_prominence=0.40,
-        neb_max_spurious_barrier=8.0,
-        neb_interpolation_bond_tolerance_a=None,
-        parallel_neb_max_batch_atoms=None,
-        parallel_neb_max_bands=None,
         logger=logging.getLogger("test"),
     )
 
     assert captured["clash_distance"] == 1.0
+
+
+def test_serial_ts_search_geometry_backfill_caps_pairs(
+    tmp_path, cu3_triangle, cu3_linear, monkeypatch
+):
+    """Non-TorchSim TS runs with max_endpoint_mismatch backfill up to max_pairs valid IDPP bands."""
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        ts_run_mod,
+        "load_minima_by_composition",
+        lambda *_a, **_k: {
+            "Cu3": [
+                (0.0, cu3_triangle.copy()),
+                (0.2, cu3_linear.copy()),
+                (0.4, cu3_triangle.copy()),
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        ts_run_mod, "select_structure_pairs", lambda *_a, **_k: [(0, 1), (1, 2)]
+    )
+
+    def _fake_serial(pairs, _minima, *, prebuilt_bands=None, **_kw):
+        captured["pairs"] = list(pairs)
+        captured["prebuilt"] = dict(prebuilt_bands or {})
+        return []
+
+    monkeypatch.setattr(ts_run_mod, "_run_serial_neb_search", _fake_serial)
+    ts_run_mod.run_transition_state_search(
+        composition=["Cu", "Cu", "Cu"],
+        system_type="gas_cluster",
+        output_dir=str(tmp_path),
+        params={"calculator": "EMT", "calculator_kwargs": {}},
+        use_torchsim=False,
+        use_parallel_neb=False,
+        max_endpoint_mismatch=5.0,
+        max_pairs=1,
+        dedupe_minima=False,
+        verbosity=0,
+    )
+    assert captured["pairs"] == [(0, 1)]
+    assert (0, 1) in captured["prebuilt"]  # type: ignore[operator]
 
 
 def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
@@ -2638,6 +2707,7 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
     assert "non-finite" in str(res.get("error", "")).lower()
 
     # Non-finite final_fmax in find_transition_state must skip _finalize_neb_result.
+    from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
     from scgo.ts_search import transition_state as ts_mod
 
     class _NanForceRelaxer:
@@ -2645,22 +2715,24 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
             out = []
             for img in atoms_list:
                 c = img.copy()
-                c.arrays["forces"] = np.full((len(img), 3), float("nan"))
+                c.arrays["forces"] = np.zeros((len(img), 3), dtype=float)
                 out.append((-1.0, c))
             return out
 
-    class _NoopOpt:
-        def __init__(self, _neb, **_k):
-            self.nsteps = 0
-
-        def attach(self, *_a, **_k):
-            pass
-
-        def run(self, **_k):
-            pass
-
-        def close(self):
-            pass
+        def relax_neb_bands(self, bands, **_kw):
+            return [
+                NebBandRelaxOutput(
+                    images=[img.copy() for img in band],
+                    energies=[-1.0] * len(band),
+                    converged=False,
+                    final_fmax=float("nan"),
+                    steps_taken=1,
+                    force_calls=2,
+                    failed=True,
+                    error="NEB forces are non-finite (fmax=nan)",
+                )
+                for band in bands
+            ]
 
     r_atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]])
     p_atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.8]])
@@ -2679,7 +2751,6 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
         pair_id="0_1",
         n_images=1,
         neb_steps=1,
-        optimizer=_NoopOpt,  # type: ignore[arg-type]
         use_torchsim=True,
         relaxer=_NanForceRelaxer(),
         align_endpoints=False,
@@ -2945,7 +3016,10 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
     None
 ):
     """Endpoints carrying stale arrays['forces'] and calc=None must not poison cached-force checks."""
-    from scgo.ts_search.transition_state import TorchSimNEB, _image_has_cached_forces
+    from scgo.ts_search.transition_state import (
+        _image_has_cached_forces,
+        evaluate_neb_image_energies,
+    )
 
     a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0]], cell=[12, 12, 12])
     # Shifted + rotated so endpoint alignment transforms product coordinates.
@@ -2982,11 +3056,12 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
             return out
 
     relaxer = _FreshForceRelaxer()
-    neb = TorchSimNEB(images, relaxer, k=0.0, climb=False)  # type: ignore[arg-type]
-    neb_forces = neb.get_forces()
+    energies = evaluate_neb_image_energies(images, relaxer)
     assert relaxer.calls == 1
     assert relaxer.batch_sizes == [4]
-    assert np.all(np.abs(neb_forces) < 10.0)  # Fresh forces, not stale +/-99.0
+    assert energies == [0.0, 0.5, 1.0, 1.5]
+    for img in images:
+        assert np.allclose(img.get_forces(), -2.0)
 
 
 def test_write_final_unique_ts_prunes_stale_xyz_and_sanitizes_nonfinite_json(
@@ -3051,3 +3126,345 @@ def test_write_final_unique_ts_prunes_stale_xyz_and_sanitizes_nonfinite_json(
     assert empty_items == []
     assert not (final_dir / "Cu2_ts_01_pair_0_1.xyz").exists()
     assert other_au2.exists()
+
+
+def test_cluster_adsorbate_targeting_validation_and_default_invariance() -> None:
+    """Default 'any' TS presets stay 100% invariant; targeted modes validate and transition cleanly."""
+    from ase.constraints import FixAtoms, FixBondLengths
+
+    from scgo.cluster_adsorbate.constraints import (
+        attach_core_fixatoms,
+        resolve_reference_core_atoms,
+    )
+    from scgo.runner_params import _validate_go_ts_param_coherence
+    from scgo.system_types import validate_cluster_adsorbate_targeting
+    from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
+
+    kw_any = coerce_ts_params_to_runner_kwargs(
+        {"calculator": "EMT"}, system_type="gas_cluster_adsorbate"
+    )
+    assert kw_any["ts_target_mode"] == "any"
+    assert kw_any["freeze_core_geometry"] is False
+    assert kw_any["max_endpoint_mismatch"] == pytest.approx(1.25)
+    assert kw_any.get("pair_core_rms_max") is None
+
+    kw_rep = coerce_ts_params_to_runner_kwargs(
+        {"calculator": "EMT", "ts_target_mode": "adsorbate_repositioning"},
+        system_type="gas_cluster_adsorbate",
+    )
+    assert kw_rep["max_endpoint_mismatch"] == pytest.approx(0.55)
+    assert kw_rep["pair_core_rms_max"] == pytest.approx(0.45)
+    assert kw_rep["pair_ads_hop_min"] == pytest.approx(0.65)
+
+    kw_res = coerce_ts_params_to_runner_kwargs(
+        {
+            "calculator": "EMT",
+            "ts_target_mode": "core_restructuring",
+            "pair_core_rms_min": 0.62,
+        },
+        system_type="gas_cluster_adsorbate",
+    )
+    assert kw_res["ts_target_mode"] == "nanoparticle_restructuring"
+    assert kw_res["max_endpoint_mismatch"] == pytest.approx(1.8)
+    assert kw_res["pair_core_rms_min"] == pytest.approx(0.62)
+
+    for bad_kwargs in (
+        {"system_type": "gas_cluster", "target_mode": "adsorbate_repositioning"},
+        {"system_type": "surface_adsorbate", "freeze_core_geometry": True},
+        {"system_type": "gas_cluster_adsorbate", "target_mode": "bogus"},
+        {"system_type": "gas_cluster_adsorbate", "freeze_core_geometry": "yes"},
+        {
+            "system_type": "gas_cluster_adsorbate",
+            "reference_core": Atoms("Pt2"),
+            "freeze_core_geometry": False,
+        },
+        {
+            "system_type": "gas_cluster_adsorbate",
+            "freeze_core_geometry": True,
+            "reference_core": "not_atoms",
+        },
+        {
+            "system_type": "gas_cluster_adsorbate",
+            "freeze_core_geometry": True,
+            "target_mode": "nanoparticle_restructuring",
+        },
+    ):
+        with pytest.raises(SCGOValidationError):
+            validate_cluster_adsorbate_targeting(**bad_kwargs)  # type: ignore[arg-type]
+
+    with pytest.raises(SCGOValidationError, match="coherence"):
+        _validate_go_ts_param_coherence(
+            go_prepared={"freeze_core_geometry": True},
+            ts_params={"ts_target_mode": "nanoparticle_restructuring"},
+            system_type="gas_cluster_adsorbate",
+            surface_config=None,
+        )
+
+    slab_core_ads = Atoms("Pt4OH", positions=[[float(i), 0.0, 0.0] for i in range(6)])
+    slab_core_ads.set_constraint([FixAtoms(indices=[0]), FixBondLengths([(4, 5)])])
+    attach_core_fixatoms(slab_core_ads, n_slab=2, n_core=2)
+    fixed_idx = [
+        sorted(int(i) for i in c.get_indices())
+        for c in slab_core_ads.constraints
+        if isinstance(c, FixAtoms)
+    ]
+    assert fixed_idx == [[0, 2, 3]]
+    with pytest.raises(SCGOValidationError, match="exceeds"):
+        attach_core_fixatoms(slab_core_ads, n_slab=5, n_core=3)
+
+    slab = Atoms(
+        "Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]], pbc=[True, True, False]
+    )
+    core = Atoms("Pd2", positions=[[1.0, 1.0, 2.2], [3.5, 1.0, 2.2]])
+    assert (
+        len(
+            resolve_reference_core_atoms(
+                slab + core, core_symbols=["Pd", "Pd"], slab_ref=slab
+            )
+        )
+        == 2
+    )
+    assert (
+        len(
+            resolve_reference_core_atoms(core, core_symbols=["Pd", "Pd"], slab_ref=slab)
+        )
+        == 2
+    )
+    assert len(resolve_reference_core_atoms(core, core_symbols=["Pd", "Pd"])) == 2
+    with pytest.raises(SCGOValidationError):
+        resolve_reference_core_atoms(
+            Atoms("Au2"), core_symbols=["Pd", "Pd"], slab_ref=slab
+        )
+    with pytest.raises(SCGOValidationError):
+        resolve_reference_core_atoms(Atoms("Au2"), core_symbols=["Pd", "Pd"])
+
+
+def test_select_structure_pairs_and_classify_mechanism_discriminate_hop_vs_restructure() -> (
+    None
+):
+    """Mixed Pt5+OH pool separates adsorbate site hops from core restructuring and gates post-NEB."""
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.ts_search.transition_state import (
+        _finalize_neb_result,
+        classify_cluster_adsorbate_ts_mechanism,
+        make_ts_result,
+    )
+
+    tbp = _pt5_tbp_core()
+    sq = _pt5_square_pyramid_core()
+    m0 = _attach_oh(tbp.copy(), tbp.positions[0] + np.array([0.0, 0.0, 1.8]))
+    m1 = _attach_oh(tbp.copy(), tbp.positions[2] + np.array([1.8, 0.0, 0.0]))
+    m2 = _attach_oh(sq.copy(), sq.positions[4] + np.array([0.0, 0.0, 1.8]))
+    minima = [(-260.0, m0), (-259.8, m1), (-259.65, m2)]
+
+    hop_pairs = select_structure_pairs(
+        minima,
+        energy_gap_threshold=0.75,
+        use_mic=False,
+        adsorbate_aware=True,
+        n_core_mobile=5,
+        n_adsorbate_mobile=2,
+        ts_target_mode="adsorbate_repositioning",
+        max_endpoint_mismatch=0.55,
+    )
+    assert hop_pairs == [(0, 1)]
+
+    restruct_pairs = select_structure_pairs(
+        minima,
+        energy_gap_threshold=0.75,
+        use_mic=False,
+        adsorbate_aware=True,
+        n_core_mobile=5,
+        n_adsorbate_mobile=2,
+        ts_target_mode="nanoparticle_restructuring",
+        max_endpoint_mismatch=1.80,
+    )
+    assert (0, 1) not in restruct_pairs
+    assert set(restruct_pairs).issubset({(0, 2), (1, 2)}) and len(restruct_pairs) >= 1
+
+    hop_band = interpolate_path(
+        m0,
+        m1,
+        n_images=3,
+        method="linear",
+        align_endpoints=True,
+        system_type="gas_cluster_adsorbate",
+        n_core_mobile=5,
+        n_adsorbate_mobile=2,
+    )
+    for idx, (img, e_val) in enumerate(
+        zip(hop_band, [-10.0, -9.6, -9.2, -9.5, -9.8], strict=True)
+    ):
+        img.calc = SinglePointCalculator(
+            img, energy=e_val, forces=np.zeros((len(img), 3))
+        )
+        _ = idx
+
+    ads_mode = np.zeros((len(m0), 3), dtype=float)
+    ads_mode[5, 0] = 1.0
+    mech_hop = classify_cluster_adsorbate_ts_mechanism(
+        hop_band,
+        ts_index=2,
+        lowest_mode_cartesian=ads_mode,
+        system_type="gas_cluster_adsorbate",
+        n_core_mobile=5,
+        n_adsorbate_mobile=2,
+        ts_target_mode="adsorbate_repositioning",
+    )
+    assert mech_hop["ts_mechanism"] == "adsorbate_repositioning"
+    assert mech_hop["target_ok"] is True
+    assert mech_hop["ts_mode_adsorbate_weight"] == pytest.approx(1.0)
+
+    # Mismatched target mode demotes a converged band in _finalize_neb_result.
+    res = make_ts_result(
+        pair_id="0_1",
+        n_images=3,
+        spring_constant=0.5,
+        use_torchsim=True,
+        fmax=0.05,
+        neb_steps=100,
+        interpolation_method="idpp",
+        climb=True,
+        align_endpoints=True,
+        perturb_sigma=0.0,
+        neb_interpolation_mic=False,
+        neb_tangent_method="improvedtangent",
+        reactant_energy=-10.0,
+        product_energy=-9.8,
+    )
+    res["neb_converged"] = True
+    _finalize_neb_result(
+        res,
+        hop_band,
+        n_core_mobile=5,
+        n_adsorbate_mobile=2,
+        system_type="gas_cluster_adsorbate",
+        ts_target_mode="nanoparticle_restructuring",
+    )
+    assert res["status"] == "failed"
+    assert res["neb_converged"] is False
+    assert res["ts_mechanism"] == "adsorbate_repositioning"
+    assert "nanoparticle_restructuring" in str(res["error"])
+
+
+def test_surface_frozen_core_deposition_and_targeted_mutation_weights(tmp_path) -> None:
+    """Focused CPU checks for surface frozen-core auto-seed, multi-site deposition, and targeted weights."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from ase.build import fcc111
+    from ase.calculators.emt import EMT
+
+    from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
+    from scgo.surface import SurfaceSystemConfig, normalize_slab_pbc
+    from scgo.system_types import AdsorbateDefinition
+    from scgo.ts_search.transition_state import align_and_polish_frozen_core_pair
+    from scgo.utils.mutation_weights import get_adaptive_mutation_config
+    from scgo.utils.ts_runner_kwargs import NebRunConfig
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    w_hop = get_adaptive_mutation_config(
+        ["Pt", "Pt", "O", "H"],
+        0,
+        10,
+        system_type="surface_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        go_target_mode="adsorbate_repositioning",
+    )["operator_weights"]
+    w_rest = get_adaptive_mutation_config(
+        ["Pt", "Pt", "O", "H"],
+        0,
+        10,
+        system_type="surface_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        go_target_mode="nanoparticle_restructuring",
+    )["operator_weights"]
+    assert w_hop["fragment_reposition"] > w_rest["fragment_reposition"]
+
+    slab = fcc111("Pt", size=(3, 3, 2), vacuum=6.0, orthogonal=False)
+    normalize_slab_pbc(slab)
+    surf_cfg = SurfaceSystemConfig(slab=slab, name="pt111", fix_all_slab_atoms=True)
+    oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.97]])
+
+    # 1. Surface GA with freeze_core_geometry=True and reference_core=None auto-deposits & pins core.
+    rigid_min = ga_go(
+        ["Pt", "Pt", "O", "H"],
+        str(tmp_path / "surf_rigid"),
+        np.random.default_rng(3),
+        EMT(),
+        population_size=2,
+        niter=1,
+        niter_local_relaxation=5,
+        fmax=0.3,
+        verbosity=0,
+        system_type="surface_cluster_adsorbate",
+        surface_config=surf_cfg,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=[oh],
+        freeze_adsorbate_internal_geometry=True,
+        freeze_core_geometry=True,
+        connectivity_factor=1.6,
+    )
+    assert rigid_min
+    n_s = len(slab)
+    ref_core_pos = rigid_min[0][1].get_positions()[n_s : n_s + 2]
+    for _e, st in rigid_min:
+        np.testing.assert_allclose(
+            st.get_positions()[n_s : n_s + 2], ref_core_pos, atol=1e-7
+        )
+
+    # 2. Surface GA with go_target_mode="adsorbate_repositioning" exercises multi-site deposition.
+    hop_min = ga_go(
+        ["Pt", "Pt", "O", "H"],
+        str(tmp_path / "surf_hop"),
+        np.random.default_rng(4),
+        EMT(),
+        population_size=3,
+        niter=1,
+        niter_local_relaxation=4,
+        fmax=0.3,
+        verbosity=0,
+        system_type="surface_cluster_adsorbate",
+        surface_config=surf_cfg,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=[oh],
+        freeze_adsorbate_internal_geometry=True,
+        go_target_mode="adsorbate_repositioning",
+        connectivity_factor=1.6,
+    )
+    assert hop_min
+
+    # 3. ASE calculator fallback in align_and_polish_frozen_core_pair pins perturbed product core.
+    r_ep = rigid_min[0][1].copy()
+    p_ep = r_ep.copy()
+    p_pos = p_ep.get_positions()
+    p_pos[n_s, 0] += 0.05
+    p_pos[n_s + 2 :, 0] += 0.25
+    p_ep.set_positions(p_pos, apply_constraint=False)
+    stub_cfg = cast(
+        NebRunConfig,
+        SimpleNamespace(
+            freeze_core_geometry=True,
+            n_core_mobile=2,
+            n_slab=n_s,
+            neb_surface_max_lattice_shift=1,
+            neb_fmax=0.3,
+        ),
+    )
+    r_pol, p_pol = align_and_polish_frozen_core_pair(
+        r_ep,
+        p_ep,
+        stub_cfg,
+        relaxer=None,
+        calculator=EMT(),
+    )
+    np.testing.assert_allclose(
+        p_pol.get_positions()[n_s : n_s + 2],
+        r_pol.get_positions()[n_s : n_s + 2],
+        atol=1e-8,
+    )

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from ase import Atoms
-from ase.constraints import FixBondLengths
+from ase.constraints import FixAtoms, FixBondLengths
 
 from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
 from scgo.exceptions import SCGOValidationError
@@ -97,6 +97,76 @@ def attach_adsorbate_internal_geometry_constraints(
     attach_fix_bond_lengths(atoms, bond_pairs)
 
 
+def attach_core_fixatoms(
+    atoms: Atoms,
+    *,
+    n_slab: int,
+    n_core: int,
+) -> None:
+    """Union nanoparticle core indices ``[n_slab, n_slab + n_core)`` into ``FixAtoms``."""
+    n_core_i = int(n_core)
+    if n_core_i <= 0:
+        return
+    n_slab_i = max(0, int(n_slab))
+    end = n_slab_i + n_core_i
+    if end > len(atoms):
+        raise SCGOValidationError(
+            f"attach_core_fixatoms: n_slab + n_core ({end}) exceeds len(atoms) ({len(atoms)})"
+        )
+    existing_fixed: set[int] = set()
+    kept: list = []
+    for con in atoms.constraints or []:
+        if isinstance(con, FixAtoms):
+            existing_fixed.update(int(i) for i in con.get_indices())
+        else:
+            kept.append(con)
+    merged = sorted(existing_fixed | set(range(n_slab_i, end)))
+    if merged:
+        kept.insert(0, FixAtoms(indices=merged))
+    atoms.set_constraint(kept)
+
+
+def resolve_reference_core_atoms(
+    reference_core: Atoms,
+    *,
+    core_symbols: Sequence[str],
+    slab_ref: Atoms | None = None,
+) -> Atoms:
+    """Validate ``reference_core`` (``n_core`` or ``n_slab + n_core``) and return the ``n_core`` slice."""
+    core_list = [str(s) for s in core_symbols]
+    n_core = len(core_list)
+    ref = reference_core.copy()
+    if slab_ref is not None:
+        n_slab = len(slab_ref)
+        if len(ref) == n_slab + n_core:
+            if (
+                list(ref.get_chemical_symbols()[:n_slab])
+                != list(slab_ref.get_chemical_symbols())
+                or list(ref.get_chemical_symbols()[n_slab:]) != core_list
+            ):
+                raise SCGOValidationError(
+                    "reference_core (slab + core) symbols do not match "
+                    "surface_config.slab + core_symbols."
+                )
+            core_out = ref[n_slab:].copy()
+        elif len(ref) == n_core and list(ref.get_chemical_symbols()) == core_list:
+            core_out = ref
+        else:
+            raise SCGOValidationError(
+                f"reference_core must have {n_core} atoms matching {core_list} "
+                f"(or {n_slab + n_core} slab+core atoms), got {ref.get_chemical_symbols()}."
+            )
+        core_out.set_cell(slab_ref.get_cell())
+        core_out.set_pbc(slab_ref.get_pbc())
+        return core_out
+    if len(ref) != n_core or list(ref.get_chemical_symbols()) != core_list:
+        raise SCGOValidationError(
+            f"reference_core must have {n_core} atoms matching {core_list}, "
+            f"got {ref.get_chemical_symbols()}."
+        )
+    return ref
+
+
 def prepare_atoms_for_local_relax(
     atoms: Atoms,
     *,
@@ -106,13 +176,14 @@ def prepare_atoms_for_local_relax(
     freeze_adsorbate_internal_geometry: bool,
     adsorbate_definition: AdsorbateDefinition | None,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+    freeze_core_geometry: bool = False,
 ) -> Atoms:
-    """Copy ``atoms`` and attach slab + adsorbate constraints for local relaxation.
+    """Copy ``atoms`` and attach slab, core, and adsorbate constraints for relaxation.
 
     Mirrors the freeze/constrain sequence used by both basin hopping and the
-    genetic algorithm: optional slab ``FixAtoms`` plus optional rigid
-    adsorbate-internal-geometry constraints. Returns the copied, constrained
-    structure (the input is not modified).
+    genetic algorithm: optional slab ``FixAtoms``, optional rigid nanoparticle
+    core ``FixAtoms``, plus optional rigid adsorbate-internal-geometry
+    constraints. Returns the copied, constrained structure (input unmodified).
     """
     from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
     from scgo.surface.constraints import attach_slab_constraints
@@ -132,6 +203,12 @@ def prepare_atoms_for_local_relax(
                 if len(surface_config.slab) == n_slab
                 else None
             ),
+        )
+    if freeze_core_geometry and adsorbate_definition is not None:
+        attach_core_fixatoms(
+            c,
+            n_slab=eff_n_slab,
+            n_core=len(adsorbate_definition.core_symbols),
         )
     if freeze_adsorbate_internal_geometry:
         enforce_frozen_adsorbate_geometry(

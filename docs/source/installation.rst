@@ -17,21 +17,15 @@ machine-learning potential needs exactly one extra. Do not mix ``[mace]``,
 
 Current pins (see ``pyproject.toml``):
 
-- ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.6.2``,
-  ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.5.0``,
-  ``nvidia-nccl-cu12>=2.28``
-- ``[uma]``: ``fairchem-core>=2.25.0``, ``torch-sim-atomistic[fairchem]==0.6.2``
-- ``[upet]``: ``upet>=0.3.1``, ``metatomic-torchsim>=0.1.3``,
-  ``torch-sim-atomistic==0.6.2``
+- ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.7.0``,
+  ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.8.0``,
+  ``nvidia-nccl-cu12>=2.28`` (Linux only)
+- ``[uma]``: ``fairchem-core>=2.26.0``, ``torch-sim-atomistic[fairchem]==0.7.0``
+- ``[upet]``: ``upet>=0.3.1``, ``metatomic-ase>=0.1.4``,
+  ``metatomic-torchsim>=0.1.7``, ``torch-sim-atomistic==0.7.0``
 
 The MACE default is MatPES r²SCAN plus DFT-D3(BJ)
 (``dispersion_xc="r2scan"``). See :doc:`/parameters`.
-
-After ``scgo[upet]``, install the neighbor-list pin TorchSim needs:
-
-.. code-block:: bash
-
-   pip install 'vesin==0.6.0' --force-reinstall --no-deps
 
 With ``device`` unset, MACE uses CUDA, then Apple MPS, then CPU. UMA and UPET
 use CUDA, then CPU. An unsupported ``device`` string raises
@@ -48,13 +42,26 @@ From source
 
    git clone https://github.com/rlaplaza-lab/scgo.git
    cd scgo
-   conda env create -f environment.yml   # [mace,dev]; or:
-   # pip install -e ".[mace,dev]"         # or [uma,dev] / [upet,dev]
+   conda env create -f environment.yml        # creates 'scgo' with [mace,dev]
    conda activate scgo
+   pip install -r docs/source/requirements.txt  # optional: Sphinx docs
    pre-commit install
 
-``environment.yml`` is MACE-oriented. Use a separate env for UMA or UPET
-(``vesin==0.6.0`` for UPET).
+``environment.yml`` installs the MACE stack. Create or reinstall separate
+environments for UMA and UPET (or refresh an existing editable checkout):
+
+.. code-block:: bash
+
+   # MACE + dev (existing 'scgo' env)
+   conda activate scgo && pip install -e ".[mace,dev]"
+
+   # UMA + dev
+   conda create -n scgo-uma python=3.13 sqlite pip -c conda-forge -y
+   conda activate scgo-uma && pip install -e ".[uma,dev]"
+
+   # UPET + dev
+   conda create -n scgo-upet python=3.13 sqlite pip -c conda-forge -y
+   conda activate scgo-upet && pip install -e ".[upet,dev]"
 
 Parallel jobs and HPC
 ---------------------

@@ -65,6 +65,7 @@ from scgo.system_types import (
     StructureValidationPolicy,
     SystemType,
     resolve_structure_mic,
+    validate_cluster_adsorbate_targeting,
     validate_minimum_structure,
 )
 from scgo.utils.fitness_strategies import (
@@ -347,6 +348,9 @@ def bh_go(
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
     freeze_adsorbate_internal_geometry: bool = False,
+    freeze_core_geometry: bool = False,
+    go_target_mode: str = "any",
+    reference_core: Atoms | None = None,
     adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = 1e-3,
@@ -471,6 +475,40 @@ def bh_go(
         adsorbate_definition,
         system_type,
     )
+    validate_cluster_adsorbate_targeting(
+        system_type=system_type,
+        target_mode=go_target_mode,
+        freeze_core_geometry=freeze_core_geometry,
+        reference_core=reference_core,
+        param_prefix="go",
+    )
+    if freeze_core_geometry:
+        from scgo.cluster_adsorbate.constraints import resolve_reference_core_atoms
+
+        if adsorbate_definition is None or not adsorbate_definition.core_symbols:
+            raise SCGOValidationError(
+                "freeze_core_geometry=True requires an adsorbate_definition with core_symbols."
+            )
+        n_core_bh = len(adsorbate_definition.core_symbols)
+        eff_slab_bh = n_slab if surface_mode else 0
+        if reference_core is not None:
+            core_bh = resolve_reference_core_atoms(
+                reference_core,
+                core_symbols=adsorbate_definition.core_symbols,
+                slab_ref=(
+                    surface_config.slab
+                    if (surface_mode and surface_config is not None)
+                    else None
+                ),
+            )
+            pos_bh = atoms.get_positions().copy()
+            pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = core_bh.get_positions()
+            atoms.set_positions(pos_bh)
+        movable_indices = [i for i in movable_indices if i >= eff_slab_bh + n_core_bh]
+        if not movable_indices:
+            raise SCGOValidationError(
+                "freeze_core_geometry=True left no movable adsorbate atoms in bh_go."
+            )
 
     def _run_metadata_extras() -> dict[
         str, int | str | list[str] | list[int] | list[list[int]]
@@ -676,6 +714,7 @@ def bh_go(
             surface_config=surface_config,
             n_slab=(n_slab if surface_mode else 0),
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
             adsorbate_definition=adsorbate_definition,
             adsorbate_fragment_templates=adsorbate_fragment_template,
         )
@@ -702,9 +741,10 @@ def bh_go(
                 optimizer,
                 fmax,
                 niter_local_relaxation,
-                center_after_relax=not surface_mode,
+                center_after_relax=not surface_mode and not freeze_core_geometry,
                 surface_mode=surface_mode,
                 n_slab=n_slab,
+                preserve_frame=freeze_core_geometry,
             )
         finally:
             _strip_exact_pg(a_current)
@@ -815,7 +855,7 @@ def bh_go(
                 rng=rng,
                 movable_indices=movable_indices,
                 move_by_tag_groups=freeze_adsorbate_internal_geometry,
-                recenter_com=not surface_mode,
+                recenter_com=not surface_mode and not freeze_core_geometry,
                 adsorbate_movable_indices=ads_indices_arg,
                 adsorbate_dr=ads_dr,
                 adsorbate_move_fraction=ads_frac,
@@ -865,6 +905,7 @@ def bh_go(
                 surface_config=surface_config,
                 n_slab=(n_slab if surface_mode else 0),
                 freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+                freeze_core_geometry=freeze_core_geometry,
                 adsorbate_definition=adsorbate_definition,
                 adsorbate_fragment_templates=adsorbate_fragment_template,
             )
@@ -937,9 +978,10 @@ def bh_go(
                     optimizer,
                     fmax,
                     niter_local_relaxation,
-                    center_after_relax=not surface_mode,
+                    center_after_relax=not surface_mode and not freeze_core_geometry,
                     surface_mode=surface_mode,
                     n_slab=n_slab,
+                    preserve_frame=freeze_core_geometry,
                 )
             finally:
                 _strip_exact_pg(a_trial)

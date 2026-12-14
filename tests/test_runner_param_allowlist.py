@@ -62,6 +62,9 @@ def test_accepted_top_level_keys_match_defaults_union():
         "target_point_group",
         "symmetry_tol",
         "symmetry_rmsd_max",
+        "go_target_mode",
+        "freeze_core_geometry",
+        "reference_core",
     }
     assert set(get_default_params().keys()) | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS == expected
     assert frozenset(expected) == _EXPECTED_TOP_LEVEL_KEYS

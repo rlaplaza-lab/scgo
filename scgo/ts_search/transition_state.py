@@ -9,7 +9,7 @@ import sys
 from collections.abc import Callable, Sequence
 from copy import copy, deepcopy
 from time import perf_counter
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -26,6 +26,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from scgo.calculators import torchsim_helpers as _tsh
 from scgo.calculators.inner_calculator import InnerDelegatingCalculator
+from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_FMAX_THRESHOLD,
@@ -39,31 +40,42 @@ from scgo.initialization.geometry_helpers import union_find_components_from_edge
 from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.provenance import output_json_provenance
+from scgo.pair_selection_defaults import (
+    REPOSITION_FROZEN_PAIR_CORE_RMS_MAX,
+    REPOSITION_PAIR_ADS_HOP_MIN,
+    REPOSITION_PAIR_CORE_RMS_MAX_GAS,
+    REPOSITION_PAIR_CORE_RMS_MAX_SURFACE,
+    RESTRUCTURE_PAIR_CORE_RMS_MIN_GAS,
+    RESTRUCTURE_PAIR_CORE_RMS_MIN_SURFACE,
+)
 from scgo.system_types import (
+    CLUSTER_ADSORBATE_SYSTEM_TYPES,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     SystemType,
+    effective_cluster_adsorbate_target_mode,
     get_system_policy,
+    normalize_cluster_adsorbate_target_mode,
 )
-from scgo.ts_search.force_batch import forces_from_torchsim_batch
 from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
 from scgo.ts_search.neb_surface import (
     HESSIAN_MAX_MOBILE,
-    K_UPDATE_EVERY,
     _cell_array,
     _compact_bonded_positions,
+    _has_periodic_bonded_component,
     _infer_surface_normal_axis,
     _inplane_periodic_axes,
+    _mobile_hessian_indices,
     _mobile_intact_components,
     _pbc_for_mic_alignment,
     _requires_surface_pbc_alignment,
     apply_inplane_symmetry,
     classify_band,
     consistent_product_positions,
-    count_imaginary_modes_from_forces,
+    constrained_vibrational_spectrum,
     ensure_symmetry_copy_energy,
+    finite_difference_hessian,
     inplane_symmetry_matrices,
-    refresh_surface_neb_springs,
     symmetry_anchor_center,
     unwrap_breaks_mic,
 )
@@ -83,6 +95,7 @@ from scgo.utils.geometry_math import (
 from scgo.utils.helpers import (
     copy_atoms,
     extract_energy_from_atoms,
+    perform_local_relaxation,
     prepare_atoms_for_xyz_export,
 )
 from scgo.utils.logging import (
@@ -108,9 +121,6 @@ from scgo.utils.torchsim_policy import (
 from scgo.utils.ts_runner_kwargs import NebRunConfig
 from scgo.utils.validation import validate_atoms, validate_calculator_attached
 
-if TYPE_CHECKING:
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
 logger = get_logger(__name__)
 
 # Pre-NEB IDPP and finalize share this cap for discontinuous / unphysical barriers.
@@ -131,6 +141,15 @@ MIN_NEB_ENDPOINT_DISPLACEMENT_A: float = 0.30
 # a tie only when the maxima agree inside this tolerance, so a 1e-15 Å
 # rounding difference cannot flip the chosen cell.
 _LATTICE_SCORE_TIE_A: float = 1e-8
+
+TS_MECHANISM_FLOAT_KEYS: tuple[str, ...] = (
+    "endpoint_core_rms",
+    "endpoint_ads_hop",
+    "ts_core_rms",
+    "ts_mode_core_weight",
+    "ts_mode_adsorbate_weight",
+)
+TS_MECHANISM_KEYS: tuple[str, ...] = ("ts_mechanism", *TS_MECHANISM_FLOAT_KEYS)
 
 
 def _detach_calc(atoms: Atoms | None) -> None:
@@ -377,70 +396,6 @@ def calculate_structure_similarity(
     return _scored(comparator, atoms1_cmp, atoms2_cmp)
 
 
-class TorchSimNEB(NEB):
-    """NEB that batches PES evaluations via TorchSim for GPU efficiency.
-
-    Spring forces, climbing-image, and tangent method are ASE ``NEB`` physics.
-    Only the per-image energy/force evaluation is replaced by a batched
-    ``TorchSimBatchRelaxer.relax_batch(..., steps=0)`` single-point call
-    (``torch_sim.static``), matching ASE calculator semantics at fixed positions.
-    """
-
-    def __init__(
-        self,
-        images: list[Atoms],
-        relaxer: TorchSimBatchRelaxer,
-        k: float | list[float] = 0.1,
-        climb: bool = False,
-        parallel: bool = False,
-        remove_rotation_and_translation: bool = False,
-        method: str = DEFAULT_NEB_TANGENT_METHOD,
-    ):
-        """Initialize NEB with images and a TorchSimBatchRelaxer."""
-        super().__init__(
-            images,
-            k=k,
-            climb=climb,
-            parallel=parallel,
-            remove_rotation_and_translation=remove_rotation_and_translation,
-            method=method,
-        )
-        self.relaxer = relaxer
-        self._force_calls = 0
-        self._scgo_n_slab: int = 0
-        self._scgo_k_min: float = 0.1
-        # Set by ``ParallelNEBBatch``: the batch runner counts one force call per
-        # batched ``relax_batch`` the band participates in, so ``get_forces`` must
-        # not double-count on top of that (see B2). The serial fallback leaves
-        # this False and keeps owning the counter itself.
-        self._force_calls_counted_externally = False
-
-    def get_forces(self) -> np.ndarray:
-        """Batch-evaluate PES forces with TorchSim and return NEB forces.
-
-        When images already carry PES forces (for example because
-        ``ParallelNEBBatch`` just evaluated them in a single batched call),
-        reuse the cached arrays instead of re-invoking TorchSim.
-        """
-        if all(_image_has_cached_forces(img) for img in self.images):
-            return super().get_forces()
-
-        if not self._force_calls_counted_externally:
-            self._force_calls += 1
-        results = self.relaxer.relax_batch(self.images, steps=0)
-
-        for atoms, (energy, relaxed_atoms) in zip(self.images, results, strict=True):
-            attach_singlepoint_from_relax_output(
-                atoms, energy, relaxed_atoms, require_forces=True
-            )
-
-        return super().get_forces()
-
-    def get_force_calls(self) -> int:
-        """Return the number of times forces have been evaluated."""
-        return self._force_calls
-
-
 def _local_distance_fingerprints(atoms: Atoms) -> np.ndarray:
     """Return per-atom sorted distance fingerprint (shape: n_atoms x (n_atoms-1)).
 
@@ -627,6 +582,32 @@ def _permute_atoms_block_spatially(
     if mic_cell is None or mic_pbc is None or not bool(np.any(mic_pbc)):
         order, _cost = _hungarian_species_order(pos1, pos2, nums1, nums2, squared=False)
         return pos2[order], nums2[order], no_shift
+
+    if _has_periodic_bonded_component(a2_block, pbc=mic_pbc):
+        # Percolating 2D periodic slab layers cannot be unwrapped into one finite
+        # molecule; match each species by squared minimum-image distance and place
+        # each matched atom on the nearest periodic image to its reactant site.
+        mapping = [-1] * len(pos1)
+        matched_pos = np.empty_like(pos1)
+        for z in set(nums1.tolist()):
+            idx1 = [i for i, x in enumerate(nums1) if int(x) == int(z)]
+            idx2 = [i for i, x in enumerate(nums2) if int(x) == int(z)]
+            if len(idx1) != len(idx2):
+                raise SCGOValidationError("spatial block match: composition mismatch")
+            raw_delta = pos2[idx2][None, :, :] - pos1[idx1][:, None, :]
+            mic_flat, _ = find_mic(raw_delta.reshape(-1, 3), mic_cell, mic_pbc)
+            mic_delta = np.asarray(mic_flat, dtype=float).reshape(
+                len(idx1), len(idx2), 3
+            )
+            cost = np.sum(mic_delta * mic_delta, axis=-1)
+            rows, cols = linear_sum_assignment(cost)
+            for ri, ci in zip(rows, cols, strict=True):
+                g_i = idx1[ri]
+                g_j = idx2[ci]
+                mapping[g_i] = g_j
+                matched_pos[g_i] = pos1[g_i] + mic_delta[ri, ci]
+        order_arr = np.asarray(mapping, dtype=int)
+        return matched_pos, nums2[order_arr], no_shift
 
     pos2 = _compact_bonded_positions(a2_block, pbc=mic_pbc)
     axis_a, axis_b = _inplane_periodic_axes(mic_pbc)
@@ -1445,6 +1426,194 @@ def _overlay_product_core(
     return _rematch_gas_core_and_kabsch(atoms_i, pos_j, nums_j, n_core=n_core)
 
 
+def _pair_mic_context(
+    atoms: Atoms, use_mic: bool
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Return ``(cell, pbc)`` for MIC pair gates, or ``(None, None)``."""
+    if use_mic and bool(np.any(atoms.pbc)):
+        return (
+            np.asarray(atoms.cell.array, dtype=float),
+            np.asarray(atoms.pbc, dtype=bool),
+        )
+    return None, None
+
+
+def _pair_overlay_metrics(
+    atoms_i: Atoms,
+    atoms_j: Atoms,
+    *,
+    n_slab: int,
+    n_core: int,
+    use_mic: bool,
+    n_adsorbate: int | None = None,
+    max_lattice_shift: int = 1,
+    overlay_fn: Callable[..., tuple[np.ndarray, np.ndarray]] = _overlay_product_core,
+) -> tuple[float, float]:
+    """``(core_rms, ads_hop)`` from ONE shared product-core overlay."""
+    n_slab = max(0, int(n_slab))
+    n_core = max(0, int(n_core))
+    n_atoms = len(atoms_i)
+    if len(atoms_j) != n_atoms:
+        return 0.0, 0.0
+
+    if n_adsorbate is not None:
+        n_ads = max(0, int(n_adsorbate))
+        n_middle = n_atoms - n_slab - n_ads
+        if n_middle < 0 or n_ads <= 0:
+            n_ads = 0
+        elif n_core == 0 and n_middle > 0:
+            n_core = n_middle
+    else:
+        n_ads = max(0, n_atoms - n_slab - n_core)
+
+    mic_cell, mic_pbc = _pair_mic_context(atoms_i, use_mic)
+    pos_i = np.asarray(atoms_i.get_positions(), dtype=float)
+    pos_j, nums_j = overlay_fn(
+        atoms_i,
+        np.asarray(atoms_j.get_positions(), dtype=float),
+        np.asarray(atoms_j.numbers, dtype=int),
+        n_slab=n_slab,
+        n_core=n_core,
+        mic_cell=mic_cell,
+        mic_pbc=mic_pbc,
+        max_lattice_shift=max_lattice_shift,
+    )
+
+    def _mic_norms(dlt: np.ndarray) -> np.ndarray:
+        if mic_cell is not None and mic_pbc is not None:
+            dlt, _ = find_mic(dlt, mic_cell, mic_pbc)
+        return np.linalg.norm(dlt, axis=1)
+
+    core_rms = 0.0
+    if n_core > 0:
+        i0, i1 = n_slab, n_slab + n_core
+        dlt = pos_j[i0:i1] - pos_i[i0:i1]
+        norms = _mic_norms(dlt)
+        core_rms = float(np.sqrt(np.mean(norms * norms)))
+
+    ads_hop = 0.0
+    if n_ads > 0:
+        a0, a1 = n_slab + n_core, n_slab + n_core + n_ads
+        ads_i = Atoms(
+            numbers=np.asarray(atoms_i.numbers[a0:a1], dtype=int),
+            positions=pos_i[a0:a1],
+            cell=atoms_i.cell,
+            pbc=atoms_i.pbc,
+        )
+        ads_j = Atoms(
+            numbers=nums_j[a0:a1],
+            positions=pos_j[a0:a1],
+            cell=atoms_i.cell,
+            pbc=atoms_i.pbc,
+        )
+        matched_ads, _matched_ads_nums = _permute_atoms_block_to_match(
+            ads_i,
+            ads_j,
+            mic_cell=mic_cell,
+            mic_pbc=mic_pbc,
+        )
+        hop = _mic_norms(matched_ads - pos_i[a0:a1])
+        ads_hop = float(np.max(hop))
+
+    return core_rms, ads_hop
+
+
+def align_and_polish_frozen_core_pair(
+    react_ep: Atoms,
+    prod_ep: Atoms,
+    neb_cfg: NebRunConfig,
+    *,
+    relaxer: Any | None = None,
+    calculator: Calculator | None = None,
+) -> tuple[Atoms, Atoms]:
+    """Pin ``prod_ep``'s core onto ``react_ep``'s core under ``freeze_core_geometry``.
+
+    When ``prod_ep`` came from a frozen-core GO database (``core_rms <= 1e-4 Å``),
+    this snaps ``[n_slab : n_slab + n_core]`` to exact bit-identity with zero
+    force evaluations. When ``prod_ep`` came from a flexible-core database
+    (``core_rms > 1e-4 Å``), it snaps the core and runs a short constrained
+    adsorbate polish (up to 80 FIRE steps with ``[fixed_slab | core]`` frozen) so
+    the product endpoint is stationary on the frozen-core PES and carries an
+    updated ``scgo_frozen_core_product_energy`` reference energy.
+    """
+    if not (
+        neb_cfg.freeze_core_geometry
+        and neb_cfg.n_core_mobile is not None
+        and int(neb_cfg.n_core_mobile) > 0
+    ):
+        return react_ep, prod_ep
+    n_slab_i = max(0, int(neb_cfg.n_slab))
+    n_core_i = int(neb_cfg.n_core_mobile)
+    if len(prod_ep) != len(react_ep) or n_slab_i + n_core_i > len(react_ep):
+        return react_ep, prod_ep
+
+    i0, i1 = n_slab_i, n_slab_i + n_core_i
+    mic_cell, mic_pbc = _mic_matching_context(react_ep, n_slab=n_slab_i)
+    pos_j, nums_j = _overlay_product_core(
+        react_ep,
+        np.asarray(prod_ep.get_positions(), dtype=float),
+        np.asarray(prod_ep.numbers, dtype=int),
+        n_slab=n_slab_i,
+        n_core=n_core_i,
+        mic_cell=mic_cell,
+        mic_pbc=mic_pbc,
+        max_lattice_shift=int(neb_cfg.neb_surface_max_lattice_shift),
+    )
+    ref_pos = np.asarray(react_ep.get_positions(), dtype=float)
+    dlt = pos_j[i0:i1] - ref_pos[i0:i1]
+    if mic_cell is not None and mic_pbc is not None:
+        dlt, _ = find_mic(dlt, mic_cell, mic_pbc)
+    core_rms = float(np.sqrt(np.mean(np.sum(dlt * dlt, axis=1))))
+
+    fixed_slab = (
+        _fixed_atom_mask(react_ep)[:n_slab_i]
+        if n_slab_i > 0
+        else np.zeros(0, dtype=bool)
+    )
+
+    def _pin_frozen(target: Atoms, src_pos: np.ndarray) -> None:
+        pinned = np.asarray(src_pos, dtype=float).copy()
+        pinned[i0:i1] = ref_pos[i0:i1]
+        if n_slab_i > 0 and np.any(fixed_slab):
+            pinned[:n_slab_i][fixed_slab] = ref_pos[:n_slab_i][fixed_slab]
+        target.set_positions(pinned, apply_constraint=False)
+
+    _pin_frozen(prod_ep, pos_j)
+    prod_ep.numbers = nums_j
+    attach_core_fixatoms(react_ep, n_slab=n_slab_i, n_core=n_core_i)
+    attach_core_fixatoms(prod_ep, n_slab=n_slab_i, n_core=n_core_i)
+
+    if core_rms <= 1e-4:
+        return react_ep, prod_ep
+
+    if relaxer is not None:
+        _clear_cached_energy_tags(prod_ep)
+        [(ep_energy, ep_relaxed)] = relaxer.relax_batch([prod_ep], steps=80)
+        _pin_frozen(prod_ep, ep_relaxed.get_positions())
+        attach_singlepoint_from_relax_output(
+            prod_ep, ep_energy, ep_relaxed, require_forces=False
+        )
+        prod_ep.info["scgo_frozen_core_product_energy"] = float(ep_energy)
+    elif calculator is not None:
+        _clear_cached_energy_tags(prod_ep)
+        ep_energy = float(
+            perform_local_relaxation(
+                prod_ep,
+                calculator,
+                FIRE,
+                fmax=float(neb_cfg.neb_fmax),
+                steps=80,
+                center_after_relax=False,
+                preserve_frame=True,
+            )
+        )
+        _pin_frozen(prod_ep, prod_ep.get_positions())
+        prod_ep.info["scgo_frozen_core_product_energy"] = ep_energy
+        prod_ep.calc = calculator
+
+    return react_ep, prod_ep
+
+
 def _reorder_product_to_match_reactant(
     reactant: Atoms,
     product: Atoms,
@@ -1693,32 +1862,59 @@ def _interpolate_band_subset(
     *,
     method: str,
     mic: bool,
+    fixed_global_indices: set[int] | None = None,
 ) -> None:
-    """Run linear/IDPP on a constraint-free atom subset and copy positions back."""
+    """Run linear/IDPP on an atom subset and copy positions back."""
     idx = np.asarray(sorted({int(i) for i in subset_indices}), dtype=int)
     if len(idx) == 0 or len(images) < 3:
         return
     n_interior = len(images) - 2
     react = images[0]
     prod = images[-1]
+    r_pos = react.get_positions()[idx].copy()
+    p_pos = prod.get_positions()[idx].copy()
+    fixed_sub = (
+        [
+            loc_i
+            for loc_i, g_i in enumerate(idx.tolist())
+            if int(g_i) in fixed_global_indices
+        ]
+        if fixed_global_indices
+        else []
+    )
+    if fixed_sub:
+        p_pos[fixed_sub] = r_pos[fixed_sub]
+        if len(fixed_sub) >= len(idx):
+            for full in images:
+                pos = full.get_positions()
+                pos[idx] = r_pos
+                full.set_positions(pos, apply_constraint=False)
+            return
     sub0 = Atoms(
         numbers=react.numbers[idx],
-        positions=react.get_positions()[idx],
+        positions=r_pos,
         cell=react.cell,
         pbc=react.pbc,
     )
     sub1 = Atoms(
         numbers=prod.numbers[idx],
-        positions=prod.get_positions()[idx],
+        positions=p_pos,
         cell=prod.cell,
         pbc=prod.pbc,
     )
     sub_images = [sub0] + [sub0.copy() for _ in range(n_interior)] + [sub1]
+    if fixed_sub:
+        for sub_img in sub_images:
+            sub_img.set_constraint([FixAtoms(indices=fixed_sub)])
     neb = NEB(sub_images, method=DEFAULT_NEB_TANGENT_METHOD)
     neb.interpolate(method=method, mic=mic, apply_constraint=False)
     for full, sub in zip(images, neb.images, strict=True):
         pos = full.get_positions()
-        pos[idx] = sub.get_positions()
+        sub_pos = sub.get_positions()
+        if fixed_sub:
+            sub_pos = sub_pos.copy()
+            sub_pos[fixed_sub] = r_pos[fixed_sub]
+        pos[idx] = sub_pos
         full.set_positions(pos, apply_constraint=False)
 
 
@@ -1731,6 +1927,7 @@ def _apply_rigid_adsorbate_pose_interpolation(
     n_core: int,
     fragment_lengths: Sequence[int],
     tol: float,
+    fixed_global_indices: set[int] | None = None,
 ) -> set[int]:
     """IDPP slab/cluster/anchors; rebuild rigid fragments about each anchor.
 
@@ -1765,7 +1962,13 @@ def _apply_rigid_adsorbate_pose_interpolation(
         rigid_specs.append((members, anchor))
         posed_atoms.update(members)
 
-    _interpolate_band_subset(images, idpp_indices, method=method, mic=mic)
+    _interpolate_band_subset(
+        images,
+        idpp_indices,
+        method=method,
+        mic=mic,
+        fixed_global_indices=fixed_global_indices,
+    )
     for members, anchor in rigid_specs:
         _place_rigid_fragment_about_anchor(
             images,
@@ -1931,6 +2134,7 @@ def interpolate_path(
     | NormalizedConnectivityFactor
     | None = None,
     allow_symmetry_copies: bool = True,
+    freeze_core_geometry: bool = False,
     verbosity: int = 1,
 ) -> list[Atoms]:
     """Interpolate between two structures and return images including endpoints.
@@ -2040,7 +2244,7 @@ def interpolate_path(
                     mic_pbc=mic_pbc,
                     max_lattice_shift=neb_surface_max_lattice_shift,
                 )
-                if surface_pbc:
+                if surface_pbc and not freeze_core_geometry:
                     pos_j, used_symmetry_copy = _align_product_for_neb(
                         a1_copy,
                         pos_j,
@@ -2053,6 +2257,11 @@ def interpolate_path(
                         connectivity_factor=connectivity_factor,
                         core_only_components=True,
                     )
+                if freeze_core_geometry:
+                    pos_j = pos_j.copy()
+                    pos_j[n_slab_i : n_slab_i + n_core_b] = a1_copy.get_positions()[
+                        n_slab_i : n_slab_i + n_core_b
+                    ]
                 a2_copy.set_positions(pos_j, apply_constraint=False)
                 a2_copy.numbers = nums_j
                 _match_adsorbate_block(
@@ -2203,6 +2412,17 @@ def interpolate_path(
         and (n_slab_i > 0 or n_core_i > 0)
         and sum(int(x) for x in adsorbate_fragment_lengths) == n_ads_i
     )
+    frozen_idpp_indices: set[int] | None = None
+    if freeze_core_geometry and n_core_i > 0 and n_slab_i + n_core_i <= len(a1_copy):
+        frozen_idpp_indices = set(range(n_slab_i, n_slab_i + n_core_i))
+        frozen_idpp_indices.update(
+            int(i) for i in np.flatnonzero(_fixed_atom_mask(a1_copy))
+        )
+        p_pin = a2_copy.get_positions().copy()
+        p_pin[n_slab_i : n_slab_i + n_core_i] = a1_copy.get_positions()[
+            n_slab_i : n_slab_i + n_core_i
+        ]
+        a2_copy.set_positions(p_pin, apply_constraint=False)
     posed_atoms: set[int] = set()
     if use_rigid_pose:
         assert adsorbate_fragment_lengths is not None
@@ -2214,6 +2434,15 @@ def interpolate_path(
             n_core=n_core_i,
             fragment_lengths=list(adsorbate_fragment_lengths),
             tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
+            fixed_global_indices=frozen_idpp_indices,
+        )
+    elif frozen_idpp_indices is not None:
+        _interpolate_band_subset(
+            images,
+            range(len(a1_copy)),
+            method=method,
+            mic=interpolate_mic,
+            fixed_global_indices=frozen_idpp_indices,
         )
     else:
         neb = NEB(images, method=DEFAULT_NEB_TANGENT_METHOD)
@@ -2259,6 +2488,14 @@ def interpolate_path(
             if np.any(fixed_mask):
                 disp[fixed_mask] = 0.0
             img.set_positions(img.get_positions() + disp, apply_constraint=False)
+
+    if freeze_core_geometry and n_core_i > 0 and n_slab_i + n_core_i <= len(a1_copy):
+        ref_core_pos = a1_copy.get_positions()[n_slab_i : n_slab_i + n_core_i].copy()
+        for img in images:
+            pos = img.get_positions().copy()
+            pos[n_slab_i : n_slab_i + n_core_i] = ref_core_pos
+            img.set_positions(pos, apply_constraint=False)
+            attach_core_fixatoms(img, n_slab=n_slab_i, n_core=n_core_i)
 
     return images
 
@@ -2307,6 +2544,45 @@ def _endpoint_mobile_max_displacement(
             dlt, _cell_array(reactant.cell), _pbc_for_mic_alignment(reactant.pbc)
         )
     return float(np.linalg.norm(dlt, axis=1).max())
+
+
+def neb_two_stage_barrier_floor(n_adsorbate_mobile: int | None) -> float:
+    """Return initial interior-barrier floor (eV) required to run pre-climb Stage 1."""
+    return (
+        0.30
+        if (n_adsorbate_mobile is not None and int(n_adsorbate_mobile) > 0)
+        else 0.0
+    )
+
+
+def interpolate_kwargs_from_neb_config(
+    neb_cfg: NebRunConfig,
+    *,
+    rng: Any,
+    verbosity: int,
+) -> dict[str, Any]:
+    """Build :func:`interpolate_path` keyword arguments from a :class:`~scgo.utils.ts_runner_kwargs.NebRunConfig`."""
+    return {
+        "n_images": neb_cfg.neb_n_images,
+        "method": neb_cfg.neb_interpolation_method,
+        "mic": neb_cfg.neb_interpolation_mic,
+        "align_endpoints": neb_cfg.neb_align_endpoints,
+        "perturb_sigma": neb_cfg.neb_perturb_sigma,
+        "rng": rng,
+        "system_type": neb_cfg.system_type,
+        "n_slab": neb_cfg.n_slab,
+        "n_core_mobile": neb_cfg.n_core_mobile,
+        "n_adsorbate_mobile": neb_cfg.n_adsorbate_mobile,
+        "adsorbate_fragment_lengths": neb_cfg.adsorbate_fragment_lengths,
+        "neb_surface_cell_remap": neb_cfg.neb_surface_cell_remap,
+        "neb_surface_lattice_rotation": neb_cfg.neb_surface_lattice_rotation,
+        "neb_surface_max_lattice_shift": neb_cfg.neb_surface_max_lattice_shift,
+        "neb_interpolation_bond_tolerance_a": neb_cfg.neb_interpolation_bond_tolerance_a,
+        "connectivity_factor": neb_cfg.connectivity_factor,
+        "allow_symmetry_copies": not bool(neb_cfg.freeze_core_geometry),
+        "freeze_core_geometry": bool(neb_cfg.freeze_core_geometry),
+        "verbosity": verbosity,
+    }
 
 
 def neb_uses_two_stage_climb(
@@ -2482,7 +2758,29 @@ def validate_initial_neb_energy_profile(
                 )
 
 
-def evaluate_neb_image_energies(images: list[Atoms], relaxer: Any) -> list[float]:
+def _forces_from_relaxer(
+    relaxer: Any,
+    displaced: Sequence[Atoms],
+) -> list[np.ndarray]:
+    """Batched single-point raw PES forces via ``relaxer.relax_batch(..., steps=0)``."""
+    if not displaced:
+        return []
+    batch = relaxer.relax_batch(list(displaced), steps=0)
+    out: list[np.ndarray] = []
+    for _energy, evaluated in batch:
+        forces = evaluated.arrays.get("forces")
+        if forces is None and evaluated.calc is not None:
+            with contextlib.suppress(AttributeError, NotImplementedError):
+                forces = evaluated.get_forces()
+        if forces is None or getattr(forces, "size", 0) == 0:
+            raise SCGORuntimeError(
+                "TorchSim single-point evaluation did not return forces."
+            )
+        out.append(np.asarray(forces, dtype=float))
+    return out
+
+
+def evaluate_neb_image_energies(images: Sequence[Atoms], relaxer: Any) -> list[float]:
     """Single-point energies for a NEB band via TorchSim ``relax_batch(steps=0)``.
 
     Attaches energy/forces onto each live image for later NEB force reuse.
@@ -2497,6 +2795,26 @@ def evaluate_neb_image_energies(images: list[Atoms], relaxer: Any) -> list[float
     return energies
 
 
+def evaluate_bands_single_point(
+    bands: Sequence[Sequence[Atoms]],
+    relaxer: Any,
+) -> list[list[float]]:
+    """Batched single-point energies across multiple NEB bands via ``relax_batch(steps=0)``."""
+    if not bands:
+        return []
+    flat = [img for band in bands for img in band]
+    if not flat:
+        return [[] for _ in bands]
+    flat_energies = evaluate_neb_image_energies(flat, relaxer)
+    results: list[list[float]] = []
+    offset = 0
+    for band in bands:
+        n = len(band)
+        results.append([float(e) for e in flat_energies[offset : offset + n]])
+        offset += n
+    return results
+
+
 def evaluate_neb_image_energies_ase(images: list[Atoms]) -> list[float]:
     """Single-point energies for a NEB band with ASE calculator-backed images."""
     return [float(img.get_potential_energy()) for img in images]
@@ -2506,13 +2824,21 @@ def idpp_band_optimization_priority(
     energies: list[float] | np.ndarray,
     *,
     min_saddle_prominence: float = 0.40,
+    robust_prominence: float = 0.35,
 ) -> tuple[int, float, float]:
-    """Sort key for adsorbate NEB attempt order (higher tuple sorts first).
+    """Sort key for NEB attempt order (higher tier ``[0]``, then ascending ``[1], [2]``).
 
-    Prefers IDPP bands with a robust interior maximum (tier 2) over endpoint-max
-    bands (tier 1). Soft interior maxima (prominence below the gate) get tier 0.
-    Sort keys within a tier are ``(prominence, barrier)``; the adsorbate IDPP
-    screen orders them ascending so simpler robust barriers run first.
+    Prefers IDPP bands with an interior maximum above ``min_saddle_prominence``
+    (tier 2) over endpoint-max bands (tier 1) and sub-threshold interior maxima
+    (tier 0). Within tier 2:
+
+    - Clear barriers (``prominence >= max(min_saddle_prominence, robust_prominence)``)
+      use ``(2, prominence, barrier)`` so simpler elementary barriers run first.
+    - Shallow barriers (``min_saddle_prominence <= prominence < robust_prominence``)
+      use ``(2, 100.0 - prominence, barrier)`` so they sort immediately after
+      clear barriers and in *descending* prominence order (stronger shallow
+      diffusion barriers outrank torsional noise), while still beating tier-1
+      endpoint-max slides.
     """
     e = np.asarray(energies, dtype=float)
     if e.size < 3 or not np.all(np.isfinite(e)):
@@ -2524,7 +2850,10 @@ def idpp_band_optimization_priority(
     prominence = float(e[max_idx] - max(float(e[0]), float(e[-1])))
     if prominence < float(min_saddle_prominence):
         return (0, prominence, barrier)
-    return (2, prominence, barrier)
+    robust_floor = max(float(min_saddle_prominence), float(robust_prominence))
+    if prominence >= robust_floor:
+        return (2, prominence, barrier)
+    return (2, 100.0 - prominence, barrier)
 
 
 def make_ts_result(
@@ -2578,6 +2907,10 @@ def make_ts_result(
         "neb_tangent_method": neb_tangent_method,
         "final_fmax": None,
         "steps_taken": None,
+        "n_imaginary_modes": None,
+        "ts_imaginary_freq_cm": None,
+        "ts_mode_tangent_overlap": None,
+        **dict.fromkeys(TS_MECHANISM_KEYS),
     }
 
 
@@ -2592,7 +2925,7 @@ def make_ts_result_from_config(
     error: str | None = None,
 ) -> dict[str, Any]:
     """``make_ts_result`` filled from ``neb_cfg`` NEB fields."""
-    return make_ts_result(
+    res = make_ts_result(
         pair_id=pair_id,
         n_images=neb_cfg.neb_n_images,
         spring_constant=neb_cfg.neb_spring_constant,
@@ -2610,6 +2943,9 @@ def make_ts_result_from_config(
         product_energy=product_energy,
         error=error,
     )
+    res["ts_target_mode"] = neb_cfg.ts_target_mode
+    res["freeze_core_geometry"] = bool(neb_cfg.freeze_core_geometry)
+    return res
 
 
 def minima_provenance_dict(minima: list, idx: int) -> dict[str, Any]:
@@ -2650,6 +2986,239 @@ def attach_minima_traceability(
     ]
 
 
+def classify_cluster_adsorbate_ts_mechanism(
+    images: Sequence[Atoms],
+    *,
+    ts_index: int | None,
+    lowest_mode_cartesian: np.ndarray | None = None,
+    system_type: SystemType | None = None,
+    n_slab: int = 0,
+    n_core_mobile: int | None = None,
+    n_adsorbate_mobile: int | None = None,
+    use_mic: bool = False,
+    max_lattice_shift: int = 1,
+    ts_target_mode: str | None = "any",
+    freeze_core_geometry: bool = False,
+    pair_core_rms_min: float | None = None,
+    pair_core_rms_max: float | None = None,
+    pair_ads_hop_min: float | None = None,
+    pair_ads_hop_max: float | None = None,
+) -> dict[str, Any]:
+    """Classify a nanoparticle + adsorbate TS into adsorbate hop vs core restructuring.
+
+    Uses mass-independent Cartesian displacement fractions from the constrained
+    saddle eigenvector (falling back to the MIC central NEB tangent at
+    ``ts_index`` when Hessian eigenvectors are unavailable) together with
+    ``endpoint_core_rms``, ``ts_core_rms``, and ``endpoint_ads_hop``.
+    """
+    empty: dict[str, Any] = {
+        **dict.fromkeys(TS_MECHANISM_KEYS),
+        "target_ok": True,
+        "target_error": None,
+    }
+    if system_type is not None and system_type not in CLUSTER_ADSORBATE_SYSTEM_TYPES:
+        return empty
+    if (
+        len(images) < 3
+        or n_core_mobile is None
+        or n_adsorbate_mobile is None
+        or int(n_core_mobile) <= 0
+        or int(n_adsorbate_mobile) <= 0
+    ):
+        return empty
+    n_slab_i = max(0, int(n_slab))
+    n_core = int(n_core_mobile)
+    n_ads = int(n_adsorbate_mobile)
+    n_total = len(images[0])
+    if n_slab_i + n_core + n_ads != n_total:
+        return empty
+
+    endpoint_core_rms, endpoint_ads_hop = _pair_overlay_metrics(
+        images[0],
+        images[-1],
+        n_slab=n_slab_i,
+        n_core=n_core,
+        n_adsorbate=n_ads,
+        use_mic=bool(use_mic),
+        max_lattice_shift=int(max_lattice_shift),
+    )
+    k = (
+        int(ts_index)
+        if (ts_index is not None and 0 <= int(ts_index) < len(images))
+        else len(images) // 2
+    )
+    ts_core_r, _ = _pair_overlay_metrics(
+        images[0],
+        images[k],
+        n_slab=n_slab_i,
+        n_core=n_core,
+        n_adsorbate=n_ads,
+        use_mic=bool(use_mic),
+        max_lattice_shift=int(max_lattice_shift),
+    )
+    ts_core_p, _ = _pair_overlay_metrics(
+        images[k],
+        images[-1],
+        n_slab=n_slab_i,
+        n_core=n_core,
+        n_adsorbate=n_ads,
+        use_mic=bool(use_mic),
+        max_lattice_shift=int(max_lattice_shift),
+    )
+    ts_core_rms = float(max(ts_core_r, ts_core_p))
+
+    mode_vec: np.ndarray | None = None
+    if lowest_mode_cartesian is not None:
+        arr = np.asarray(lowest_mode_cartesian, dtype=float)
+        if arr.shape == (n_total, 3) and np.all(np.isfinite(arr)):
+            mode_vec = arr
+    if mode_vec is None and 0 < k < len(images) - 1:
+        prev_pos = np.asarray(images[k - 1].get_positions(), dtype=float)
+        curr_pos = np.asarray(images[k].get_positions(), dtype=float)
+        next_pos = np.asarray(images[k + 1].get_positions(), dtype=float)
+        if use_mic and bool(np.any(images[k].pbc)):
+            cell_arr = _cell_array(images[k].cell)
+            dp_plus, _ = find_mic(next_pos - curr_pos, cell=cell_arr, pbc=images[k].pbc)
+            dp_minus, _ = find_mic(
+                curr_pos - prev_pos, cell=cell_arr, pbc=images[k].pbc
+            )
+        else:
+            dp_plus = next_pos - curr_pos
+            dp_minus = curr_pos - prev_pos
+        tau = np.asarray(dp_plus + dp_minus, dtype=float).copy()
+        fixed_mask = _fixed_atom_mask(images[k])
+        if n_slab_i > 0:
+            fixed_mask[: min(n_slab_i, n_total)] = True
+        if np.any(fixed_mask):
+            tau[fixed_mask] = 0.0
+        mode_vec = tau
+
+    ts_mode_core_weight: float | None = None
+    ts_mode_adsorbate_weight: float | None = None
+    core_slice = slice(n_slab_i, n_slab_i + n_core)
+    ads_slice = slice(n_slab_i + n_core, n_slab_i + n_core + n_ads)
+    if mode_vec is not None:
+        core_sq = (
+            0.0
+            if freeze_core_geometry
+            else float(np.sum(mode_vec[core_slice] * mode_vec[core_slice]))
+        )
+        ads_sq = float(np.sum(mode_vec[ads_slice] * mode_vec[ads_slice]))
+        denom = core_sq + ads_sq
+        if denom > 1e-15:
+            ts_mode_core_weight = float(core_sq / denom)
+            ts_mode_adsorbate_weight = float(ads_sq / denom)
+        elif freeze_core_geometry:
+            ts_mode_core_weight = 0.0
+            ts_mode_adsorbate_weight = 1.0
+
+    eff_target = effective_cluster_adsorbate_target_mode(
+        ts_target_mode,
+        freeze_core_geometry=freeze_core_geometry,
+        param_name="ts_target_mode",
+    )
+    surface_aware = n_slab_i > 0 or _requires_surface_pbc_alignment(
+        images[0], n_slab=n_slab_i
+    )
+    max_core_excursion = max(endpoint_core_rms, ts_core_rms)
+
+    default_reposition_core_cap = (
+        REPOSITION_FROZEN_PAIR_CORE_RMS_MAX
+        if freeze_core_geometry
+        else (
+            REPOSITION_PAIR_CORE_RMS_MAX_SURFACE
+            if surface_aware
+            else REPOSITION_PAIR_CORE_RMS_MAX_GAS
+        )
+    )
+    reposition_core_cap = (
+        float(pair_core_rms_max)
+        if (eff_target == "adsorbate_repositioning" and pair_core_rms_max is not None)
+        else default_reposition_core_cap
+    )
+    reposition_ads_floor = (
+        float(
+            pair_ads_hop_min
+            if pair_ads_hop_min is not None
+            else REPOSITION_PAIR_ADS_HOP_MIN
+        )
+        if eff_target == "adsorbate_repositioning"
+        else 0.50
+    )
+    reposition_ads_ceiling = (
+        float(pair_ads_hop_max)
+        if (eff_target == "adsorbate_repositioning" and pair_ads_hop_max is not None)
+        else None
+    )
+    restructure_core_floor = (
+        float(pair_core_rms_min)
+        if (
+            eff_target == "nanoparticle_restructuring" and pair_core_rms_min is not None
+        )
+        else (
+            RESTRUCTURE_PAIR_CORE_RMS_MIN_SURFACE
+            if surface_aware
+            else RESTRUCTURE_PAIR_CORE_RMS_MIN_GAS
+        )
+    )
+
+    ads_weight_ok = ts_mode_adsorbate_weight is None or ts_mode_adsorbate_weight >= 0.50
+    core_weight_ok = ts_mode_core_weight is None or ts_mode_core_weight >= 0.20
+
+    is_reposition = (
+        max_core_excursion <= reposition_core_cap
+        and endpoint_ads_hop >= reposition_ads_floor
+        and (
+            reposition_ads_ceiling is None or endpoint_ads_hop <= reposition_ads_ceiling
+        )
+        and ads_weight_ok
+    )
+    is_restructure = max_core_excursion >= restructure_core_floor and core_weight_ok
+    if is_reposition and is_restructure:
+        if ts_mode_core_weight is not None and ts_mode_core_weight >= 0.40:
+            ts_mechanism = "nanoparticle_restructuring"
+        else:
+            ts_mechanism = "adsorbate_repositioning"
+    elif is_reposition:
+        ts_mechanism = "adsorbate_repositioning"
+    elif is_restructure:
+        ts_mechanism = "nanoparticle_restructuring"
+    else:
+        ts_mechanism = "coupled"
+
+    target_ok = eff_target == "any" or ts_mechanism == eff_target
+    target_error: str | None = None
+    if not target_ok:
+        w_core_str = (
+            f"{ts_mode_core_weight:.3f}" if ts_mode_core_weight is not None else "n/a"
+        )
+        w_ads_str = (
+            f"{ts_mode_adsorbate_weight:.3f}"
+            if ts_mode_adsorbate_weight is not None
+            else "n/a"
+        )
+        target_error = (
+            f"TS mechanism {ts_mechanism!r} does not match requested "
+            f"ts_target_mode={eff_target!r} "
+            f"(endpoint_core_rms={endpoint_core_rms:.3f} A, "
+            f"ts_core_rms={ts_core_rms:.3f} A, "
+            f"endpoint_ads_hop={endpoint_ads_hop:.3f} A, "
+            f"ts_mode_core_weight={w_core_str}, "
+            f"ts_mode_adsorbate_weight={w_ads_str})"
+        )
+
+    return {
+        "ts_mechanism": ts_mechanism,
+        "endpoint_core_rms": float(endpoint_core_rms),
+        "endpoint_ads_hop": float(endpoint_ads_hop),
+        "ts_core_rms": float(ts_core_rms),
+        "ts_mode_core_weight": ts_mode_core_weight,
+        "ts_mode_adsorbate_weight": ts_mode_adsorbate_weight,
+        "target_ok": target_ok,
+        "target_error": target_error,
+    }
+
+
 def _finalize_neb_result(
     result: dict[str, Any],
     images: list[Atoms],
@@ -2661,6 +3230,18 @@ def _finalize_neb_result(
     | NormalizedConnectivityFactor
     | None = None,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None = None,
+    hessian_fn: Callable[[Atoms], np.ndarray | None] | None = None,
+    system_type: SystemType | None = None,
+    n_core_mobile: int | None = None,
+    n_adsorbate_mobile: int | None = None,
+    use_mic: bool = False,
+    max_lattice_shift: int = 1,
+    ts_target_mode: str | None = "any",
+    freeze_core_geometry: bool = False,
+    pair_core_rms_min: float | None = None,
+    pair_core_rms_max: float | None = None,
+    pair_ads_hop_min: float | None = None,
+    pair_ads_hop_max: float | None = None,
 ) -> None:
     """Populate ``result`` with TS / endpoint geometry, energies, and barriers.
 
@@ -2702,6 +3283,10 @@ def _finalize_neb_result(
         result["fidelity_single_step"] = None
         result["fidelity_energy_at_bond_change"] = None
         result["n_imaginary_modes"] = None
+        result["ts_imaginary_freq_cm"] = None
+        result["ts_mode_tangent_overlap"] = None
+        for key in TS_MECHANISM_KEYS:
+            result[key] = None
         return
 
     if result.get("reactant_energy") is None or result.get("product_energy") is None:
@@ -2774,19 +3359,49 @@ def _finalize_neb_result(
     result["fidelity_single_step"] = single_step
     result["fidelity_energy_at_bond_change"] = energy_at_bond
     result["n_imaginary_modes"] = None
+    result["ts_imaginary_freq_cm"] = None
+    result["ts_mode_tangent_overlap"] = None
 
-    n_mobile = max(0, len(images[0]) - max(0, int(n_slab)))
-    if (
-        result.get("status") == "success"
-        and force_fn is not None
-        and 0 < n_mobile <= HESSIAN_MAX_MOBILE
-    ):
+    mobile_idx = _mobile_hessian_indices(ts_atoms, n_slab=n_slab)
+    n_mobile = len(mobile_idx)
+    lowest_mode_cart: np.ndarray | None = None
+    if result.get("status") == "success" and n_mobile > 0:
         try:
-            result["n_imaginary_modes"] = count_imaginary_modes_from_forces(
-                ts_atoms,
-                force_fn,
-                n_slab=n_slab,
-            )
+            hess: np.ndarray | None = None
+            if hessian_fn is not None:
+                try:
+                    hess = hessian_fn(ts_atoms)
+                except Exception as h_exc:  # noqa: BLE001 — fall back to FD
+                    if is_cuda_oom_error(h_exc):
+                        cleanup_torch_cuda(logger=logger)
+                    if logger is not None:
+                        logger.debug(
+                            "Analytical Hessian unavailable for pair %s (%s); "
+                            "falling back to finite differences if within cap",
+                            pair_id,
+                            h_exc,
+                        )
+            if hess is None and force_fn is not None and n_mobile <= HESSIAN_MAX_MOBILE:
+                hess = finite_difference_hessian(ts_atoms, force_fn, n_slab=n_slab)
+            if hess is not None:
+                has_fix_bonds = any(
+                    isinstance(c, FixBondLengths) for c in ts_atoms.constraints
+                )
+                base_forces: np.ndarray | None = None
+                if has_fix_bonds and force_fn is not None:
+                    base_forces = force_fn([ts_atoms])[0]
+                spec = constrained_vibrational_spectrum(
+                    ts_atoms,
+                    hess,
+                    forces=base_forces,
+                    n_slab=n_slab,
+                    band_images=images,
+                    ts_index=max_energy_idx,
+                )
+                result["n_imaginary_modes"] = spec["n_imaginary_modes"]
+                result["ts_imaginary_freq_cm"] = spec["ts_imaginary_freq_cm"]
+                result["ts_mode_tangent_overlap"] = spec["ts_mode_tangent_overlap"]
+                lowest_mode_cart = spec.get("lowest_mode_cartesian")
         except Exception as exc:  # noqa: BLE001 — optional Hessian; debug-only
             if is_cuda_oom_error(exc):
                 cleanup_torch_cuda(logger=logger)
@@ -2796,6 +3411,36 @@ def _finalize_neb_result(
                     pair_id,
                     exc,
                 )
+
+    mech = classify_cluster_adsorbate_ts_mechanism(
+        images,
+        ts_index=max_energy_idx,
+        lowest_mode_cartesian=lowest_mode_cart,
+        system_type=system_type,
+        n_slab=n_slab,
+        n_core_mobile=n_core_mobile,
+        n_adsorbate_mobile=n_adsorbate_mobile,
+        use_mic=use_mic,
+        max_lattice_shift=max_lattice_shift,
+        ts_target_mode=ts_target_mode,
+        freeze_core_geometry=freeze_core_geometry,
+        pair_core_rms_min=pair_core_rms_min,
+        pair_core_rms_max=pair_core_rms_max,
+        pair_ads_hop_min=pair_ads_hop_min,
+        pair_ads_hop_max=pair_ads_hop_max,
+    )
+    for key in TS_MECHANISM_KEYS:
+        result[key] = mech[key]
+    if result.get("status") == "success" and not mech["target_ok"]:
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        result["error"] = mech["target_error"]
+        if logger is not None:
+            logger.debug(
+                "TS mechanism gate rejected pair %s: %s",
+                pair_id,
+                mech["target_error"],
+            )
 
 
 def find_transition_state(
@@ -2834,6 +3479,12 @@ def find_transition_state(
     neb_surface_cell_remap: bool = True,
     neb_surface_lattice_rotation: bool = True,
     neb_surface_max_lattice_shift: int = 1,
+    ts_target_mode: str | None = "any",
+    freeze_core_geometry: bool = False,
+    pair_core_rms_min: float | None = None,
+    pair_core_rms_max: float | None = None,
+    pair_ads_hop_min: float | None = None,
+    pair_ads_hop_max: float | None = None,
     relaxer: Any | None = None,
     neb_cfg: NebRunConfig | None = None,
     prebuilt_images: list[Atoms] | None = None,
@@ -2890,6 +3541,12 @@ def find_transition_state(
         neb_surface_lattice_rotation = neb_cfg.neb_surface_lattice_rotation
         neb_surface_max_lattice_shift = neb_cfg.neb_surface_max_lattice_shift
         connectivity_factor = neb_cfg.connectivity_factor
+        ts_target_mode = neb_cfg.ts_target_mode
+        freeze_core_geometry = neb_cfg.freeze_core_geometry
+        pair_core_rms_min = neb_cfg.pair_core_rms_min
+        pair_core_rms_max = neb_cfg.pair_core_rms_max
+        pair_ads_hop_min = neb_cfg.pair_ads_hop_min
+        pair_ads_hop_max = neb_cfg.pair_ads_hop_max
         if system_type is None:
             system_type = neb_cfg.system_type
         if torchsim_params is None:
@@ -2923,6 +3580,11 @@ def find_transition_state(
     # Extract initial energies (safe for TorchSim where atoms have no calculator).
     reactant_energy = extract_energy_from_atoms(atoms1)
     product_energy = extract_energy_from_atoms(atoms2)
+    frozen_prod_e = atoms2.info.get("scgo_frozen_core_product_energy")
+    if frozen_prod_e is None and prebuilt_images:
+        frozen_prod_e = prebuilt_images[-1].info.get("scgo_frozen_core_product_energy")
+    if frozen_prod_e is not None:
+        product_energy = float(frozen_prod_e)
 
     # For ASE NEB we require explicit endpoint energies; for TorchSim the
     # relaxer computes them below.
@@ -2973,6 +3635,10 @@ def find_transition_state(
         reactant_energy=reactant_energy,
         product_energy=product_energy,
     )
+    result["ts_target_mode"] = normalize_cluster_adsorbate_target_mode(
+        ts_target_mode, param_name="ts_target_mode"
+    )
+    result["freeze_core_geometry"] = bool(freeze_core_geometry)
 
     t_wall0: float | None = None
     neb_opt = 0.0
@@ -3013,7 +3679,8 @@ def find_transition_state(
                 neb_surface_max_lattice_shift=neb_surface_max_lattice_shift,
                 neb_interpolation_bond_tolerance_a=neb_interpolation_bond_tolerance_a,
                 connectivity_factor=connectivity_factor,
-                allow_symmetry_copies=True,
+                allow_symmetry_copies=not bool(freeze_core_geometry),
+                freeze_core_geometry=bool(freeze_core_geometry),
                 verbosity=verbosity,
             )
         validate_initial_neb_path(
@@ -3024,7 +3691,14 @@ def find_transition_state(
             clash_distance=neb_prescreen_clash_distance,
         )
 
-        neb: NEB
+        hessian_budget = (
+            neb_cfg.parallel_neb_max_batch_atoms if neb_cfg is not None else None
+        )
+        final_images: list[Atoms]
+        final_fmax: float | None
+        steps_taken: int
+        force_calls: int | None = None
+
         if use_torchsim:
             ts_relaxer = relaxer
             if ts_relaxer is None:
@@ -3074,8 +3748,7 @@ def find_transition_state(
             )
 
             # Full-band SP only when the energy-profile gate is enabled (mirrors
-            # parallel). Forces attach for step-0 reuse. Skip when the IDPP
-            # screen already cached forces on every image.
+            # parallel). Skip when the IDPP screen already cached forces on every image.
             band_energies: list[float] | None = None
             if max_endpoint_mismatch is not None:
                 if all(_image_has_cached_forces(img) for img in images):
@@ -3096,29 +3769,35 @@ def find_transition_state(
 
             log_debug_v(
                 logger,
-                "Using TorchSim batched NEB (climb=%s)",
+                "Using TorchSim native batched NEB (climb=%s)",
                 climb,
                 verbosity=verbosity,
             )
 
             steps_budget = int(neb_steps)
             use_two_stage = neb_uses_two_stage_climb(
-                climb, steps_budget, initial_energies=band_energies
+                climb,
+                steps_budget,
+                initial_energies=band_energies,
+                min_interior_barrier=neb_two_stage_barrier_floor(n_adsorbate_mobile),
             )
-            ts_neb = TorchSimNEB(
-                images,
-                ts_relaxer,
-                k=spring_constant,
-                climb=bool(climb) and not use_two_stage,
-                method=neb_tangent_method,
+            t_neb0 = perf_counter()
+            [neb_out] = ts_relaxer.relax_neb_bands(
+                [images],
+                fmax=float(fmax),
+                max_steps=steps_budget,
+                spring_constant=float(spring_constant),
+                climb=bool(climb),
+                two_stage=use_two_stage,
+                max_batch_atoms=hessian_budget,
             )
-            ts_neb._scgo_n_slab = int(n_slab)
-            ts_neb._scgo_k_min = float(spring_constant)
-            if band_energies is not None and all(
-                _image_has_cached_forces(img) for img in images
-            ):
-                ts_neb._force_calls += 1
-            neb = ts_neb
+            neb_opt = perf_counter() - t_neb0
+            final_images = neb_out.images
+            final_fmax = neb_out.final_fmax
+            steps_taken = int(neb_out.steps_taken)
+            force_calls = int(neb_out.force_calls)
+            if neb_out.failed and neb_out.error:
+                result["error"] = neb_out.error
         else:
             if calculator is None:
                 raise SCGOValidationError("Calculator required when use_torchsim=False")
@@ -3141,10 +3820,6 @@ def find_transition_state(
                 used_symmetry_copy=bool(images[-1].info.get("scgo_symmetry_copy")),
             )
 
-            # Single-point energy pre-screen for the serial ASE path, mirroring
-            # the TorchSim path: evaluated only when the energy-profile gate is
-            # enabled (``max_endpoint_mismatch``), so bare systems do not pay
-            # n_images extra calculator calls.
             band_energies = None
             if max_endpoint_mismatch is not None:
                 band_energies = evaluate_neb_image_energies_ase(images)
@@ -3158,7 +3833,10 @@ def find_transition_state(
 
             steps_budget = int(neb_steps)
             use_two_stage = neb_uses_two_stage_climb(
-                climb, steps_budget, initial_energies=band_energies
+                climb,
+                steps_budget,
+                initial_energies=band_energies,
+                min_interior_barrier=neb_two_stage_barrier_floor(n_adsorbate_mobile),
             )
             neb = NEB(
                 images,
@@ -3167,69 +3845,60 @@ def find_transition_state(
                 method=neb_tangent_method,
                 allow_shared_calculator=shared_calc,
             )
-            neb._scgo_n_slab = int(n_slab)  # type: ignore[attr-defined]
-            neb._scgo_k_min = float(spring_constant)  # type: ignore[attr-defined]
 
-        opt_logfile = None if verbosity <= 1 else sys.stdout
-        # Two-stage CI-NEB: relax without climb, then climb (see helper docstring).
-        # Cap stage 1 at half the budget; stage 2 gets whatever remains after stage 1
-        # actually used (so early stage-1 convergence does not starve climb).
-        stage1_cap = steps_budget // 2 if use_two_stage else steps_budget
+            opt_logfile = None if verbosity <= 1 else sys.stdout
+            if use_two_stage:
+                stage1_cap = max(1, steps_budget // 2)
+                stage1_fmax = max(float(fmax), 0.15)
+            else:
+                stage1_cap = steps_budget
+                stage1_fmax = float(fmax)
 
-        log_debug_v(
-            logger,
-            "Starting NEB optimization with %s",
-            optimizer.__name__,
-            verbosity=verbosity,
-        )
-
-        t_neb0 = perf_counter()
-
-        def _refresh_springs() -> None:
-            refresh_surface_neb_springs(neb, k_min=float(spring_constant))
-
-        dyn: Optimizer = optimizer(neb, trajectory=trajectory, logfile=opt_logfile)  # type: ignore[arg-type]
-        try:
-            dyn.attach(_refresh_springs, interval=K_UPDATE_EVERY)
-            # A restarted trajectory skips the step-0 observer.
-            _refresh_springs()
-            dyn.run(fmax=fmax, steps=stage1_cap)
-            steps_taken = int(dyn.nsteps)
-        finally:
-            if hasattr(dyn, "close"):
-                dyn.close()
-        if use_two_stage:
-            neb.climb = True
-            stage2_steps = neb_stage2_step_budget(steps_budget, steps_taken)
             log_debug_v(
                 logger,
-                "Enabling climbing image for second NEB stage (%d steps)",
-                stage2_steps,
+                "Starting NEB optimization with %s",
+                optimizer.__name__,
                 verbosity=verbosity,
             )
-            stage2_kwargs: dict[str, Any] = {
-                "trajectory": trajectory,
-                "logfile": opt_logfile,
-            }
-            if trajectory is not None:
-                stage2_kwargs["append_trajectory"] = True
-            dyn2: Optimizer = optimizer(neb, **stage2_kwargs)  # type: ignore[arg-type]
-            try:
-                dyn2.attach(_refresh_springs, interval=K_UPDATE_EVERY)
-                _refresh_springs()
-                dyn2.run(fmax=fmax, steps=stage2_steps)
-                steps_taken += int(dyn2.nsteps)
-            finally:
-                if hasattr(dyn2, "close"):
-                    dyn2.close()
-        neb_opt = perf_counter() - t_neb0
 
-        try:
-            neb_forces = neb.get_forces()
-            final_fmax: float | None = neb_max_atom_force(neb_forces)
-        except (AttributeError, RuntimeError, ValueError) as exc:
-            final_fmax = None
-            result["error"] = f"Failed to evaluate final NEB forces: {exc}"
+            t_neb0 = perf_counter()
+            dyn: Optimizer = optimizer(neb, trajectory=trajectory, logfile=opt_logfile)  # type: ignore[arg-type]
+            try:
+                dyn.run(fmax=stage1_fmax, steps=stage1_cap)
+                steps_taken = int(dyn.nsteps)
+            finally:
+                if hasattr(dyn, "close"):
+                    dyn.close()
+            if use_two_stage:
+                neb.climb = True
+                stage2_steps = neb_stage2_step_budget(steps_budget, steps_taken)
+                log_debug_v(
+                    logger,
+                    "Enabling climbing image for second NEB stage (%d steps)",
+                    stage2_steps,
+                    verbosity=verbosity,
+                )
+                stage2_kwargs: dict[str, Any] = {
+                    "trajectory": trajectory,
+                    "logfile": opt_logfile,
+                }
+                if trajectory is not None:
+                    stage2_kwargs["append_trajectory"] = True
+                dyn2: Optimizer = optimizer(neb, **stage2_kwargs)  # type: ignore[arg-type]
+                try:
+                    dyn2.run(fmax=fmax, steps=stage2_steps)
+                    steps_taken += int(dyn2.nsteps)
+                finally:
+                    if hasattr(dyn2, "close"):
+                        dyn2.close()
+            neb_opt = perf_counter() - t_neb0
+            final_images = list(neb.images)
+            try:
+                neb_forces = neb.get_forces()
+                final_fmax = neb_max_atom_force(neb_forces)
+            except (AttributeError, RuntimeError, ValueError) as exc:
+                final_fmax = None
+                result["error"] = f"Failed to evaluate final NEB forces: {exc}"
 
         fmax_is_finite = final_fmax is not None and bool(np.isfinite(final_fmax))
         result["final_fmax"] = final_fmax
@@ -3272,39 +3941,56 @@ def find_transition_state(
                     fmax,
                 )
 
-            hessian_budget = (
-                neb_cfg.parallel_neb_max_batch_atoms if neb_cfg is not None else None
-            )
-
             def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
                 if use_torchsim:
-                    return forces_from_torchsim_batch(
-                        ts_relaxer, displaced, max_batch_atoms=hessian_budget
-                    )
+                    return _forces_from_relaxer(ts_relaxer, displaced)
                 out: list[np.ndarray] = []
                 for img in displaced:
                     img.calc = calculator
-                    out.append(np.asarray(img.get_forces(), dtype=float))
+                    out.append(
+                        np.asarray(img.get_forces(apply_constraint=False), dtype=float)
+                    )
                 return out
+
+            def _hessian_fn(ts_img: Atoms) -> np.ndarray | None:
+                if use_torchsim:
+                    get_h = getattr(ts_relaxer, "get_hessian", None)
+                    return get_h(ts_img) if callable(get_h) else None
+                get_h_calc = getattr(calculator, "get_hessian", None)
+                if callable(get_h_calc):
+                    return np.asarray(get_h_calc(ts_img), dtype=float)
+                return None
 
             _finalize_neb_result(
                 result,
-                neb.images,
+                final_images,
                 logger=logger,
                 max_spurious_barrier=neb_max_spurious_barrier,
                 n_slab=n_slab,
                 connectivity_factor=connectivity_factor,
                 force_fn=_force_fn,
+                hessian_fn=_hessian_fn,
+                system_type=system_type,
+                n_core_mobile=n_core_mobile,
+                n_adsorbate_mobile=n_adsorbate_mobile,
+                use_mic=neb_interpolation_mic,
+                max_lattice_shift=neb_surface_max_lattice_shift,
+                ts_target_mode=ts_target_mode,
+                freeze_core_geometry=bool(freeze_core_geometry),
+                pair_core_rms_min=pair_core_rms_min,
+                pair_core_rms_max=pair_core_rms_max,
+                pair_ads_hop_min=pair_ads_hop_min,
+                pair_ads_hop_max=pair_ads_hop_max,
             )
 
-        if isinstance(neb, TorchSimNEB) and result["status"] == "success":
-            result["force_calls"] = neb.get_force_calls()
+        if force_calls is not None and result["status"] == "success":
+            result["force_calls"] = force_calls
 
         if result["status"] == "success":
             log_debug_v(
                 logger,
                 "Transition state found at image %s",
-                format_count_of(result["ts_image_index"], len(neb.images) - 1),
+                format_count_of(result["ts_image_index"], len(final_images) - 1),
                 verbosity=verbosity,
             )
             log_debug_v(
@@ -3377,6 +4063,8 @@ def find_transition_state(
 
 _PROVENANCE_KEYS = (
     "system_type",
+    "ts_target_mode",
+    "freeze_core_geometry",
     "use_torchsim",
     "use_parallel_neb",
     "climb",
@@ -3472,6 +4160,10 @@ def load_completed_neb_result(
         "fidelity_energy_at_bond_change"
     )
     result["n_imaginary_modes"] = metadata.get("n_imaginary_modes")
+    result["ts_imaginary_freq_cm"] = metadata.get("ts_imaginary_freq_cm")
+    result["ts_mode_tangent_overlap"] = metadata.get("ts_mode_tangent_overlap")
+    for key in TS_MECHANISM_KEYS:
+        result[key] = metadata.get(key)
     result["final_fmax"] = metadata.get("final_fmax")
     result["steps_taken"] = metadata.get("steps_taken")
     result["force_calls"] = metadata.get("force_calls")
@@ -3565,6 +4257,9 @@ def save_neb_result(
                 "fidelity_energy_at_bond_change"
             ),
             "n_imaginary_modes": result.get("n_imaginary_modes"),
+            "ts_imaginary_freq_cm": result.get("ts_imaginary_freq_cm"),
+            "ts_mode_tangent_overlap": result.get("ts_mode_tangent_overlap"),
+            **{key: result.get(key) for key in TS_MECHANISM_KEYS},
             "error": result["error"],
             "final_fmax": result.get("final_fmax"),
             "steps_taken": result.get("steps_taken"),
@@ -3604,10 +4299,23 @@ def resume_completed_pair(
     j: int,
     *,
     system_type: SystemType,
+    ts_target_mode: str | None = "any",
+    freeze_core_geometry: bool = False,
 ) -> dict[str, Any] | None:
     """Load a completed pair result (or ``None``) and stamp ``system_type`` / traceability."""
     resumed = load_completed_neb_result(pair_dir, pair_id)
     if resumed is None:
+        return None
+    eff_target = effective_cluster_adsorbate_target_mode(
+        ts_target_mode,
+        freeze_core_geometry=freeze_core_geometry,
+        param_name="ts_target_mode",
+    )
+    if (
+        eff_target != "any"
+        and resumed.get("ts_mechanism") is not None
+        and resumed.get("ts_mechanism") != eff_target
+    ):
         return None
     resumed["system_type"] = system_type
     if "minima_indices" not in resumed:

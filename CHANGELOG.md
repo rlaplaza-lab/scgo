@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.9.7
+
+### Added
+
+- Analytical backpropagation Hessians (`get_hessian(atoms)`) for `MACE` (+ chunked
+  r²SCAN-D3), `UMA` (non-Nitro FairChem `eSCN`), and `UPET` (live `AtomisticModel`
+  under `SDPBackend.MATH`, conservative & `non_conservative=True`), dispatched
+  through `TorchSimBatchRelaxer.get_hessian` with an unconstrained `0.002` Å
+  central-FD fallback.
+- Constrained TS vibrational characterization (`constrained_vibrational_spectrum`,
+  `IMAGINARY_CUTOFF_CM = -15.0` cm⁻¹) projecting `FixAtoms`, Riemannian
+  `FixBondLengths` curvature, and free-gas Eckart modes (`n_imaginary_modes`,
+  `ts_imaginary_freq_cm`, `ts_mode_tangent_overlap`).
+- Native multi-band TorchSim CI-NEB (`TorchSimBatchRelaxer.relax_neb_bands`) using
+  `torch_sim.workflows.neb.neb_forces`, `SimState.group_idx`, static endpoint
+  caching, and two-stage valley pre-relaxation.
+- Advanced nanoparticle+adsorbate mechanism targeting (`go_target_mode` /
+  `ts_target_mode`: `"adsorbate_repositioning"` vs. `"nanoparticle_restructuring"`,
+  Cartesian saddle-mode block weights, and `ts_mechanism` classification) plus
+  rigid-core GO/NEB (`freeze_core_geometry=True`, `reference_core`) on
+  `gas_cluster_adsorbate` and `surface_cluster_adsorbate`.
+
+### Fixed
+
+- Periodic NEB consecutive-image minimum-image unwrapping and percolating 2D
+  periodic slab-layer MIC atom matching (`surface`, `surface_adsorbate`).
+- Fixed-cell TorchSim NEB FIRE `init_kwargs` filtering and raw unconstrained ASE
+  force evaluation (`apply_constraint=False`) during finite-difference Hessians.
+- Scoped `nvidia-nccl-cu12>=2.28` in `[mace]` to `sys_platform == 'linux'` so
+  non-Linux installs succeed, aligned `[mace]` `torch>=2.8.0` with
+  `nvalchemi-toolkit-ops[torch]==0.4.1`, and switched Kaggle/Modal CUDA wheel
+  indexes to `cu126`.
+
+### Changed
+
+- Upgraded `torch-sim-atomistic` to `0.7.0` (`fairchem-core>=2.26.0`,
+  `metatomic-ase>=0.1.4`, `metatomic-torchsim>=0.1.7`), migrated TorchSim
+  constraints onto `SystemConstraint` and `torch_sim.transforms`, removed the
+  `vesin==0.6.0` pin, and added self-disabling `(n_systems, 3)` `SimState.pbc`
+  compatibility shims.
+- Unified 6-type TS presets (`TS_NEB_FMAX = 0.05` eV/Å, `neb_climb = True`,
+  `min_saddle_prominence = 0.05` eV, `neb_surface_lattice_rotation = False`,
+  two-tier interior IDPP priority ranking, and mismatch-gated oversampling).
+
+### Removed
+
+- Legacy batch-NEB / FIRE modules (`scgo/ts_search/force_batch.py`,
+  `ParallelNEBBatch`, `TorchSimNEB`, and `variable_spring_constants`).
+
 ## 0.9.6
 
 ### Added

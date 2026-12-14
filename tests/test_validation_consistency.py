@@ -292,7 +292,7 @@ def test_find_transition_state_ase_runs_energy_prescreen(
     )
 
     assert calls, "find_transition_state was not called for gas_cluster"
-    assert calls[0]["neb_cfg"].min_saddle_prominence == 0.10
+    assert calls[0]["neb_cfg"].min_saddle_prominence == 0.05
     assert calls[0]["neb_cfg"].neb_prescreen_clash_distance == 0.4
     assert calls[0]["neb_cfg"].neb_max_spurious_barrier == 8.0
 
@@ -404,13 +404,13 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
     from scgo.system_types import SystemType
 
     cases: list[tuple[SystemType, Any, Any, float, float, float]] = [
-        ("gas_cluster", None, None, 0.4, 0.10, 8.0),
+        ("gas_cluster", None, None, 0.4, 0.05, 8.0),
         (
             "surface_cluster",
             surf,
             None,
             0.4,
-            0.40,
+            0.05,
             12.0,
         ),
     ]

@@ -23,9 +23,14 @@ from scgo.calculators.dispersion import (
     DispersionXC,
     make_r2scan_d3_model,
     r2scan_d3_energy_forces,
+    r2scan_d3_hessian,
     resolve_mace_dispersion_xc,
 )
-from scgo.calculators.inner_calculator import InnerDelegatingCalculator
+from scgo.calculators.inner_calculator import (
+    InnerDelegatingCalculator,
+    finalize_analytical_hessian,
+    prepare_hessian_atoms,
+)
 from scgo.calculators.torch_device import resolve_torch_device
 from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.logging import get_logger
@@ -182,6 +187,7 @@ class MACE(InnerDelegatingCalculator):
         self.model_name = model_name
         self.default_dtype = default_dtype
         self._d3_model: Any | None = None
+        self._d3_hessian_model: Any | None = None
         # Store the resolved device so downstream helpers (e.g. TorchSim model
         # extraction) can honour an explicit device="cpu" instead of guessing.
         self.device = selected_device
@@ -249,6 +255,38 @@ class MACE(InnerDelegatingCalculator):
                 compute_stress=False,
             )
         return r2scan_d3_energy_forces(atoms, self._d3_model)
+
+    def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
+        """Return analytical MACE backpropagation (+ r²SCAN-D3) ``(3N, 3N)`` Hessian in eV/Å²."""
+        clean = prepare_hessian_atoms(self, atoms)
+        if clean is None:
+            return np.zeros((0, 0), dtype=np.float64)
+
+        get_hess = getattr(self._inner, "get_hessian", None)
+        if not callable(get_hess):
+            raise SCGOConfigurationError(
+                "Underlying MACECalculator does not implement get_hessian()."
+            )
+        modules = list(getattr(self._inner, "models", ()) or ())
+        single_mod = getattr(self._inner, "model", None)
+        if single_mod is not None:
+            modules.append(single_mod)
+        h_mace = finalize_analytical_hessian(
+            get_hess(atoms=clean),
+            len(clean),
+            device=self.device,
+            results_to_clear=getattr(self._inner, "results", None),
+            modules_to_zero_grad=modules,
+        )
+        if self.dispersion_xc is None:
+            return h_mace
+        if self._d3_hessian_model is None:
+            self._d3_hessian_model = make_r2scan_d3_model(
+                device=self.device,
+                dtype="float64",
+                compute_stress=False,
+            )
+        return h_mace + r2scan_d3_hessian(clean, self._d3_hessian_model)
 
 
 def infer_mace_model_name_from_calculator(calculator: Calculator) -> str | None:
