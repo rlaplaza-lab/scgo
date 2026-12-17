@@ -7,11 +7,12 @@ Implements the GO->TS pipeline plumbing and the public ``run_go_ts`` /
 from __future__ import annotations
 
 import os
-import warnings
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+
+from ase.calculators.calculator import Calculator
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
@@ -50,6 +51,7 @@ from scgo.ts_search.transition_state_run import (
 from scgo.ts_search.transition_state_run import (
     run_transition_state_search as _ts_search,
 )
+from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import configure_logging, get_logger
 from scgo.utils.messages import NO_OUTPUT_DIR_CAMPAIGN_ROOT
 from scgo.utils.output_paths import (
@@ -60,7 +62,6 @@ from scgo.utils.output_paths import (
 from scgo.utils.phase_logging import format_count_of
 from scgo.utils.rng_helpers import ensure_rng
 from scgo.utils.run_helpers import (
-    cleanup_torch_cuda,
     get_calculator_class,
     log_ts_configuration,
     resolve_run_formula,
@@ -89,6 +90,7 @@ def _run_go_ts_pipeline(
     verbosity: int = 1,
     output_dir: str | Path | None = None,
     timing_filename: str = GO_TS_TIMING_JSON_FILENAME,
+    calculator_for_global_optimization: Calculator | None = None,
 ) -> dict[str, Any]:
     """Run global optimization then transition-state search; return a compact run summary.
 
@@ -136,12 +138,14 @@ def _run_go_ts_pipeline(
     searches_dir, ts_results_dir = resolve_go_ts_pipeline_paths(output_path, path_key)
 
     pipeline_t0 = perf_counter()
-    calculator_name = go_params["calculator"]
-    calculator_kwargs = go_params.get("calculator_kwargs", {})
-    calc_cls = get_calculator_class(calculator_name)
-    calculator_for_global_optimization = calc_cls(
-        **calculator_kwargs,
-    )
+    owns_calculator = calculator_for_global_optimization is None
+    if owns_calculator:
+        calculator_name = go_params["calculator"]
+        calculator_kwargs = go_params.get("calculator_kwargs", {})
+        calc_cls = get_calculator_class(calculator_name)
+        calculator_for_global_optimization = calc_cls(
+            **calculator_kwargs,
+        )
     go_t0 = perf_counter()
     try:
         minima_list = _run_go_trials(
@@ -155,8 +159,9 @@ def _run_go_ts_pipeline(
         )
     finally:
         go_wall_s = perf_counter() - go_t0
-        del calculator_for_global_optimization
-        cleanup_torch_cuda(logger=logger)
+        if owns_calculator:
+            del calculator_for_global_optimization
+            release_gpu_memory(logger=logger)
 
     minima_by_formula = {formula: minima_list}
 
@@ -415,8 +420,11 @@ def run_go_ts_campaign(
     if output_dir is None and output_root is None:
         logger.info(NO_OUTPUT_DIR_CAMPAIGN_ROOT, campaign_root)
     out: dict[str, dict[str, Any]] = {}
+    shared_calc: Calculator | None = None
     t0 = perf_counter()
     try:
+        calc_cls = get_calculator_class(go_mat["calculator"])
+        shared_calc = calc_cls(**go_mat.get("calculator_kwargs", {}))
         for comp, (ads_def, ads_temp) in zip(
             full_compositions, composition_adsorbate, strict=True
         ):
@@ -456,10 +464,14 @@ def run_go_ts_campaign(
                 verbosity=context.verbosity,
                 output_dir=context.output_dir,
                 timing_filename=f"{path_key}_{GO_TS_TIMING_JSON_FILENAME}",
+                calculator_for_global_optimization=shared_calc,
             )
     except SCGOValidationError as exc:
         _log_validation_error(exc)
         raise
+    finally:
+        del shared_calc
+        release_gpu_memory(logger=logger)
     if log_summary:
         total = sum(int(s.get("ts_total_count") or 0) for s in out.values())
         ok = sum(int(s.get("ts_success_count") or 0) for s in out.values())
@@ -486,7 +498,6 @@ def run_ts_search(
     surface_config: SurfaceSystemConfig | None = None,
     system_type: SystemType | None = None,
     adsorbates: AdsorbatesInput | None = None,
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     log_summary: bool = True,
 ) -> list[dict[str, Any]]:
     """Run transition-state search for one composition.
@@ -502,13 +513,6 @@ def run_ts_search(
     configure()
     try:
         configure_logging(verbosity)
-        if cluster_adsorbate_config is not None:
-            warnings.warn(
-                "run_ts_search(cluster_adsorbate_config=...) is deprecated; "
-                "set ts_params['cluster_adsorbate_config'] instead.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
         context = _prepare_run_ts_search_context(
             composition,
             ts_params=ts_params,
@@ -519,7 +523,6 @@ def run_ts_search(
             surface_config=surface_config,
             system_type=system_type,
             adsorbates=adsorbates,
-            cluster_adsorbate_config=cluster_adsorbate_config,
         )
     except SCGOValidationError as exc:
         _log_validation_error(exc)
@@ -532,11 +535,6 @@ def run_ts_search(
         base=context.ts_base,
     )
     t0 = perf_counter()
-    # Prefer ts_params value; deprecated run-level kwarg overrides when set.
-    ts_kwargs = dict(context.ts_kwargs)
-    ts_cac = ts_kwargs.pop("cluster_adsorbate_config", None)
-    if cluster_adsorbate_config is None:
-        cluster_adsorbate_config = ts_cac
     results = _ts_search(
         context.composition,
         output_dir=context.output_dir,
@@ -545,8 +543,7 @@ def run_ts_search(
         verbosity=verbosity,
         adsorbate_definition=context.adsorbate_definition,
         system_type=context.system_type,
-        cluster_adsorbate_config=cluster_adsorbate_config,
-        **ts_kwargs,
+        **context.ts_kwargs,
     )
     if log_summary:
         ok = sum(1 for r in results if r.get("status") == "success")
@@ -658,9 +655,11 @@ def run_ts_campaign(
     ts_kwargs.pop("adsorbate_definition", None)
 
     out_path = _resolved_path(output_dir)
+    rng = ensure_rng(prepared.seed)
     t0 = perf_counter()
     campaign: dict[str, list[dict[str, Any]]] = {}
     for comp, comp_ads_def in resolved_compositions:
+        comp_seed = int(rng.integers(0, 2**63 - 1))
         comp_ts_kwargs = (
             {**ts_kwargs, "adsorbate_definition": comp_ads_def}
             if comp_ads_def is not None
@@ -672,7 +671,7 @@ def run_ts_campaign(
                 st,
                 output_dir=out_path,
                 params=ts_calc_params,
-                seed=prepared.seed,
+                seed=comp_seed,
                 verbosity=verbosity,
                 ts_kwargs=comp_ts_kwargs,
             )

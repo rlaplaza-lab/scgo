@@ -50,7 +50,7 @@ def test_relaxer_supports_pipeline_gate():
     assert relaxer_supports_cpu_gpu_pipeline(obj) is False
 
 
-def test_double_buffer_overlaps_produce_with_relax():
+def test_double_buffer_overlaps_produce_with_relax() -> None:
     class _SleepRelaxer:
         def __init__(self) -> None:
             self.intervals: list[tuple[float, float]] = []
@@ -207,7 +207,9 @@ def test_double_buffered_drains_in_flight_job_when_produce_wave_raises():
     assert worker._results.empty()
 
 
-def test_pipelined_cuda_ga_updates_population_once_per_generation(tmp_path, rng):
+def test_pipelined_cuda_ga_updates_population_once_per_generation(
+    tmp_path, rng
+) -> None:
     """Pipelined CUDA GA collects all waves and calls population.update once per generation."""
     from scgo.ase_ga_patches.population import Population
 
@@ -230,7 +232,7 @@ def test_pipelined_cuda_ga_updates_population_once_per_generation(tmp_path, rng)
             composition=["Pt", "Pt", "Pt"],
             output_dir=str(tmp_path / "ga_pipe_parity"),
             calculator=EMT(),
-            relaxer=MockRelaxer(max_steps=1),
+            relaxer=MockRelaxer(max_steps=1),  # type: ignore[arg-type]
             niter=2,
             population_size=6,
             offspring_fraction=1.0,  # n_offspring=6 across 3 waves of batch_size=2

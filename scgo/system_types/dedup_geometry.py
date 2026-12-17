@@ -7,34 +7,34 @@ Resolves *what* to compare (role blocks) and *how strongly* each part counts
   are the region of interest and keep full weight.
 - ``surface_cluster*`` (supported deposits): the support is included at a
   reduced default weight (:data:`scgo.constants.DEFAULT_SUPPORTED_SLAB_WEIGHT`).
-  Relaxed runs use the mobile layers. A frozen slab is included in full so
-  slab–deposit distances carry the adsorption registry. Identical intra-slab
-  pairs add nothing, and a lattice translation still matches under MIC. A
-  different site does not. Sorted distances can still match a pure rotation of
-  a homonuclear adsorbate on a symmetric slab. The max single-distance gate
-  defaults to the tighter :data:`SUPPORTED_CLUSTER_PAIR_COR_MAX` because
-  block-aware fingerprints no longer dilute genuine differences. Cumulative
-  tolerance follows the shared :data:`DEFAULT_COMPARATOR_TOL`.
+  Relaxed runs use the mobile layers. On a frozen slab, the top two
+  crystallographic layers are included so slab–deposit distances carry the
+  adsorption registry without padding deep frozen bulk layers. Identical
+  intra-slab pairs add nothing, and a lattice translation still matches under
+  MIC. A different site does not. Sorted distances can still match a pure
+  rotation of a homonuclear adsorbate on a symmetric slab. When
+  ``comparator_pair_cor_max`` is ``"auto"``, the max single-distance gate
+  resolves via :data:`SUPPORTED_CLUSTER_PAIR_COR_BOND_FRACTION` scaled by the
+  active block's mean covalent bond length. Cumulative tolerance follows the
+  shared :data:`DEFAULT_COMPARATOR_TOL`.
 - Gas-phase clusters compare their deposit/adsorbate blocks directly.
 
 Explicit user knobs always win: ``comparator_component_weights`` /
-``comparator_cross_weight`` merge over the defaults, and the tightened
-max-distance gate applies only while the effective value still equals the
-generic default.
+``comparator_cross_weight`` merge over the defaults, and explicit numeric
+``comparator_pair_cor_max`` overrides bypass ``"auto"`` bond-fraction scaling.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from scgo.constants import (
-    DEFAULT_PAIR_COR_MAX,
     DEFAULT_SUPPORTED_SLAB_WEIGHT,
-    SUPPORTED_CLUSTER_PAIR_COR_MAX,
+    is_auto_sentinel,
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
@@ -48,6 +48,7 @@ from scgo.utils.comparators import (
     PureInteratomicDistanceComparator,
     UniquenessSettings,
     _validate_block_role,
+    resolve_pair_cor_max,
 )
 from scgo.utils.logging import get_logger
 
@@ -80,7 +81,7 @@ class ResolvedUniquenessGeometry:
         return PureInteratomicDistanceComparator(
             n_top=n_top,
             tol=self.settings.comparator_tol,
-            pair_cor_max=self.settings.comparator_pair_cor_max,
+            pair_cor_max=float(self.settings.comparator_pair_cor_max),  # type: ignore[arg-type]
             mic=mic,
             blocks=self.blocks,
             component_weights=self.component_weights if self.blocks else None,
@@ -170,6 +171,67 @@ def _validate_counts(
     return raw_dep, raw_ads
 
 
+def _frozen_registry_support_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
+    """Top 2 crystallographic slab layers sufficient to distinguish adsorption registry."""
+    slab = config.slab
+    n_slab = len(slab)
+    if n_slab == 0:
+        return ()
+    positions = np.asarray(slab.get_positions(), dtype=float)
+    axis = int(config.surface_normal_axis)
+    _fixed, top_two = resolve_slab_mobile_or_fixed_indices(
+        positions,
+        axis,
+        n_relax_top_slab_layers=2,
+    )
+    if not top_two:
+        return tuple(range(n_slab))
+    return tuple(sorted(int(i) for i in top_two))
+
+
+def _infer_active_symbols(
+    *,
+    system_type: SystemType,
+    n_atoms: int,
+    symbols: Sequence[str] | None,
+    surface_config: SurfaceSystemConfig | None,
+    adsorbate_definition: Any,
+    ranges: list[tuple[str, tuple[int, ...]]],
+) -> list[str] | None:
+    """Resolve element symbols of the actively compared mobile/deposit/adsorbate blocks."""
+    if symbols is not None:
+        sym_list = [str(s) for s in symbols]
+        if len(sym_list) == n_atoms:
+            picked: list[str] = []
+            for role, idx in ranges:
+                if (
+                    role != "mobile_slab"
+                    or get_system_policy(system_type).slab_is_search_target
+                ):
+                    picked.extend(sym_list[i] for i in idx)
+            return picked or sym_list
+        if sym_list:
+            return sym_list
+
+    ads_def = as_adsorbate_definition(adsorbate_definition)
+    policy = get_system_policy(system_type)
+    if policy.slab_is_search_target and surface_config is not None:
+        part = resolve_slab_search_partition(surface_config)
+        out = [str(s) for s in part.mobile_slab_symbols]
+        if ads_def is not None:
+            out.extend(str(s) for s in ads_def.adsorbate_symbols)
+        return out or None
+    if ads_def is not None:
+        n_deposit = sum(len(idx) for role, idx in ranges if role == "deposit")
+        core_syms = [str(s) for s in ads_def.core_symbols]
+        if n_deposit > 0 and not core_syms:
+            return None
+        out = core_syms + [str(s) for s in ads_def.adsorbate_symbols]
+        if out:
+            return out
+    return None
+
+
 def resolve_uniqueness_geometry(
     *,
     system_type: SystemType,
@@ -178,6 +240,7 @@ def resolve_uniqueness_geometry(
     adsorbate_definition: Any = None,
     counts: tuple[int, int] | None = None,
     settings: UniquenessSettings | None = None,
+    symbols: Sequence[str] | None = None,
 ) -> ResolvedUniquenessGeometry:
     """Resolve role blocks, weights, and tolerances for one system type.
 
@@ -193,9 +256,9 @@ def resolve_uniqueness_geometry(
         counts: Optional ``(n_deposit, n_adsorbate)`` override for callers that
             already know the split (e.g. TS mobile dims).
         settings: User geometry settings; ``component_weights`` /
-            ``cross_weight`` override the type-aware defaults, and the
-            tightened supported-cluster max-distance gate applies only when
-            that value still equals the generic default.
+            ``cross_weight`` override the type-aware defaults, and ``"auto"``
+            ``comparator_pair_cor_max`` resolves via covalent bond-fraction
+            gates (tighter for ``surface_cluster*`` supported deposits).
 
     Returns:
         :class:`ResolvedUniquenessGeometry`. Its ``blocks`` is ``None`` when
@@ -246,12 +309,27 @@ def resolve_uniqueness_geometry(
         )
 
     resolved_tol = float(user_settings.comparator_tol)
-    resolved_pair_cor = float(user_settings.comparator_pair_cor_max)
-    tightened = False
-    if tighten and blocks is not None and resolved_pair_cor == DEFAULT_PAIR_COR_MAX:
-        resolved_pair_cor = SUPPORTED_CLUSTER_PAIR_COR_MAX
-        tightened = True
-    if tightened:
+    raw_pair_cor = user_settings.comparator_pair_cor_max
+    is_auto_pair_cor = is_auto_sentinel(raw_pair_cor, include_none=True)
+    active_symbols = (
+        _infer_active_symbols(
+            system_type=system_type,
+            n_atoms=n_atoms,
+            symbols=symbols,
+            surface_config=surface_config,
+            adsorbate_definition=adsorbate_definition,
+            ranges=ranges,
+        )
+        if is_auto_pair_cor
+        else None
+    )
+    use_supported_tight = bool(tighten and blocks is not None)
+    resolved_pair_cor = resolve_pair_cor_max(
+        raw_pair_cor,
+        symbols=active_symbols,
+        supported_deposit=use_supported_tight,
+    )
+    if is_auto_pair_cor and use_supported_tight:
         logger.info(
             "Tighter %s uniqueness max-distance gate applied: "
             "pair_cor_max=%.3g (block-aware fingerprints)",
@@ -361,11 +439,12 @@ def _supported_ranges(
 
     if not bool(surface_config.fix_all_slab_atoms):
         support = _mobile_support_indices(surface_config)
+        if not support and n_slab > 0:
+            support = _frozen_registry_support_indices(surface_config)
     else:
-        # Intra-slab pairs add nothing; slab–deposit distances are the registry.
-        support = tuple(range(n_slab))
-    if not support and n_slab > 0:
-        support = tuple(range(n_slab))
+        # Top 2 slab layers capture fcc/hcp and Bernal α/β adsorption registry
+        # without O(N_bulk * N_deposit) deep-slab distance dilution.
+        support = _frozen_registry_support_indices(surface_config)
     if support:
         ranges.insert(0, ("mobile_slab", support))
         defaults["mobile_slab"] = DEFAULT_SUPPORTED_SLAB_WEIGHT

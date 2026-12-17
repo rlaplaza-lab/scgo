@@ -79,7 +79,7 @@ def test_uma_latest_models_and_torchsim_parity_gpu() -> None:
     """All latest uma-s-1p2p1 checkpoints evaluate on CUDA with ASE <-> TorchSim parity."""
     from scgo.calculators.torchsim_helpers import build_torchsim_relaxer
     from scgo.calculators.uma_helpers import UMA
-    from scgo.utils.run_helpers import cleanup_torch_cuda
+    from scgo.utils.cuda import release_gpu_memory
 
     ethanol_triplet = ethanol_molecule()
     ethanol_triplet.info["charge"] = 0
@@ -124,7 +124,7 @@ def test_uma_latest_models_and_torchsim_parity_gpu() -> None:
         assert e_ts == pytest.approx(e_ase, abs=1e-3)
         np.testing.assert_allclose(f_ts, f_ase, atol=1e-3, rtol=1e-3)
         del relaxer, calc_batch, ase_atoms
-        cleanup_torch_cuda()
+        release_gpu_memory()
 
     # Also verify default single-system Nitro UMA calculator agrees with batch mode.
     default_calc = UMA(
@@ -138,7 +138,7 @@ def test_uma_latest_models_and_torchsim_parity_gpu() -> None:
     e_default = float(pt4_default.get_potential_energy())
     f_default = np.asarray(pt4_default.get_forces(), dtype=np.float64)
     del pt4_default, default_calc
-    cleanup_torch_cuda()
+    release_gpu_memory()
 
     batch_calc = UMA(
         model_name="uma-s-1p2p1",
@@ -151,7 +151,7 @@ def test_uma_latest_models_and_torchsim_parity_gpu() -> None:
     assert e_default == pytest.approx(float(pt4_batch.get_potential_energy()), abs=5e-3)
     np.testing.assert_allclose(f_default, pt4_batch.get_forces(), atol=5e-3, rtol=5e-3)
     del pt4_batch, batch_calc
-    cleanup_torch_cuda()
+    release_gpu_memory()
 
 
 @pytest.mark.slow
@@ -241,7 +241,7 @@ def test_uma_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
 ) -> None:
     """``UMA.get_hessian`` and ``TorchSimBatchRelaxer.get_hessian`` match FD, geodesic curvature, and TS vibrations."""
     from scgo.calculators.uma_helpers import UMA, build_uma_hessian_calculator
-    from scgo.utils.run_helpers import cleanup_torch_cuda
+    from scgo.utils.cuda import release_gpu_memory
     from tests.integration.gpu_smoke_common import (
         assert_analytical_hessian_matches_fd_and_geodesic,
         assert_pt_adatom_hop_ts_vibrations_gpu,
@@ -273,7 +273,7 @@ def test_uma_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
     h_f32 = calc_f64.get_hessian(pt3oh, dtype="float32")
     np.testing.assert_allclose(h_f32, h_f64, atol=1e-4)
     del calc_f64
-    cleanup_torch_cuda()
+    release_gpu_memory()
 
     # 2) omol charge/spin analytical Hessian (OH- singlet)
     calc_omol = UMA(
@@ -291,7 +291,7 @@ def test_uma_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
     assert np.allclose(eigs_omol[:3], 0.0, atol=1e-4)
     assert float(eigs_omol[-1]) > 50.0
     del calc_omol
-    cleanup_torch_cuda()
+    release_gpu_memory()
 
     # 3) TorchSimBatchRelaxer.get_hessian + end-to-end UMA CI-NEB TS vibrational characterization
     relaxer = build_cuda_relaxer(

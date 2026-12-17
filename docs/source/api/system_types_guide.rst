@@ -94,7 +94,7 @@ migration from metal-core isomerization (see :doc:`/parameters`):
 - ``go_target_mode`` / ``ts_target_mode``: ``"adsorbate_repositioning"`` biases
   GO toward multi-site adsorbate sampling and restricts TS pairing and post-NEB
   Cartesian saddle-mode acceptance to adsorbate hops;
-  ``"nanoparticle_restructuring"`` (alias ``"core_restructuring"``) targets
+  ``"nanoparticle_restructuring"`` targets
   metal-core rearrangements while rejecting adsorbate-dominated saddles.
 - ``freeze_core_geometry`` and ``reference_core``: ``freeze_core_geometry=True``
   freezes the nanoparticle core via ``FixAtoms`` across GO and NEB (using

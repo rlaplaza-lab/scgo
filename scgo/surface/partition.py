@@ -18,10 +18,7 @@ from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import (
-    _LAYER_CLUSTER_THRESHOLD_ANG,
-    resolve_slab_mobile_or_fixed_indices,
-)
+from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
 
 __all__ = [
     "SlabSearchPartition",
@@ -64,7 +61,7 @@ class SlabSearchPartition:
 def resolve_slab_search_partition(
     config: SurfaceSystemConfig,
     *,
-    layer_cluster_threshold_ang: float = _LAYER_CLUSTER_THRESHOLD_ANG,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> SlabSearchPartition:
     """Resolve fixed bottom vs mobile top-layer indices for ``config.slab``."""
     validate_slab_search_config(config)
@@ -123,7 +120,7 @@ def reorder_slab_fixed_then_mobile(
 def prepare_slab_search_surface_config(
     config: SurfaceSystemConfig,
     *,
-    layer_cluster_threshold_ang: float = _LAYER_CLUSTER_THRESHOLD_ANG,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> tuple[SurfaceSystemConfig, SlabSearchPartition]:
     """Return a config whose slab is ordered ``[fixed...][mobile...]`` plus partition.
 

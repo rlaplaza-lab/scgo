@@ -94,7 +94,7 @@ def test_fragment_reposition_changes_relative_pose(monkeypatch) -> None:
     assert out is not None
     assert not np.allclose(out.positions[3:5], combined.positions[3:5])
 
-    # Failed mutate uses at most two place_fragment calls with a capped budget.
+    # Failed mutate uses a single place_fragment call with a capped budget.
     calls: list[int] = []
 
     def _fake_place(*args, **kwargs):
@@ -114,7 +114,7 @@ def test_fragment_reposition_changes_relative_pose(monkeypatch) -> None:
         rng=default_rng(0),
     )
     assert fail_op.mutate(combined) is None
-    assert calls == [80, 240]
+    assert calls == [80]
 
 
 def test_fragment_reposition_does_not_move_core_on_surface() -> None:

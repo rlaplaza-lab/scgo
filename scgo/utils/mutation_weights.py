@@ -1,25 +1,61 @@
-"""Adaptive mutation weight calculation for genetic algorithm optimization.
-
-This module provides functions to dynamically adjust mutation operator weights
-and parameters based on system type, cluster properties (composition, size), and
-optimization stage (generation number).
-"""
+"""Analytical degree-of-freedom mutation priors, smooth schedules, and discounted bandit credit."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+import math
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from scgo.constants import DEFAULT_REFERENCE_BOND_DIAMETER_A
+from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.utils.helpers import get_composition_counts
 
 if TYPE_CHECKING:
     from scgo.system_types import AdsorbateDefinition, SystemType
 
+WeightMode = Literal["adaptive", "static"]
 
-def _renormalize_weights(weights: dict[str, float]) -> dict[str, float]:
+_EXPLORATORY_OPERATORS = frozenset(
+    {
+        "flattening",
+        "rotational",
+        "anisotropic_rattle",
+        "mirror",
+        "shell_swap",
+        "fragment_reposition",
+        "fragment_detach",
+        "in_plane_slide",
+        "in_plane_rotate",
+        "symmetry_fragment",
+        "symmetry_operator",
+    }
+)
+_LOCAL_OPERATORS = frozenset({"rattle", "breathing", "permutation"})
+
+_STAGNATION_BOOST_MULTIPLIERS: dict[str, float] = {
+    "anisotropic_rattle": 1.25,
+    "flattening": 1.15,
+    "rotational": 1.10,
+    "mirror": 1.10,
+    "permutation": 1.18,
+    "breathing": 1.08,
+    "shell_swap": 1.12,
+    "fragment_reposition": 1.15,
+    "fragment_detach": 1.15,
+    "in_plane_slide": 1.12,
+    "in_plane_rotate": 1.12,
+    "symmetry_fragment": 1.10,
+    "symmetry_operator": 1.12,
+}
+
+_EXACT_GAS_OPERATOR_WEIGHTS = {"rattle": 0.6, "symmetry_fragment": 0.4}
+_BANDIT_DISCOUNT_GAMMA: float = 0.85
+DEFAULT_OPERATOR_CREDIT_MIN_TRIALS: float = 3.0
+
+
+def _renormalize_weights(weights: Mapping[str, float]) -> dict[str, float]:
     """Return normalized non-negative operator weights."""
     non_negative = {k: max(0.0, float(v)) for k, v in weights.items()}
     total = sum(non_negative.values())
@@ -31,6 +67,184 @@ def _renormalize_weights(weights: dict[str, float]) -> dict[str, float]:
     return {k: v / total for k, v in non_negative.items()}
 
 
+def _compositional_entropy(symbols: list[str]) -> float:
+    """Shannon mixing entropy ``-sum(p_i * ln(p_i))`` of ``symbols`` (0 for pure)."""
+    n = len(symbols)
+    if n <= 1:
+        return 0.0
+    counts = get_composition_counts(symbols)
+    if len(counts) <= 1:
+        return 0.0
+    entropy = 0.0
+    for c in counts.values():
+        p = float(c) / float(n)
+        if p > 0.0:
+            entropy -= p * math.log(p)
+    return entropy
+
+
+def dof_partition_fractions(
+    composition: Sequence[str],
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> tuple[float, float]:
+    """DOF-proportional ``(core_frac, ads_frac)`` for ``_core``/``_ads`` operator variants."""
+    del composition
+    if adsorbate_definition is None:
+        return (1.0, 0.0)
+    n_core = max(0, len(adsorbate_definition.core_symbols))
+    n_ads = max(0, len(adsorbate_definition.adsorbate_symbols))
+    total = n_core + n_ads
+    if total <= 0:
+        return (1.0, 0.0)
+    # Internal reshaping DOFs scale with 3*N_core vs internal adsorbate atoms (3*max(1, N_ads - N_frag))
+    n_frags = len(adsorbate_definition.effective_fragment_lengths)
+    d_core = float(3 * n_core)
+    d_ads = (
+        float(max(1, 3 * max(1, n_ads - max(0, n_frags // 2)))) if n_ads > 0 else 0.0
+    )
+    denom = d_core + d_ads
+    if denom <= 0.0:
+        return (0.5, 0.5)
+    c_frac = (
+        float(np.clip(d_core / denom, 0.15, 0.85))
+        if (n_core > 0 and n_ads > 0)
+        else (1.0 if n_core > 0 else 0.0)
+    )
+    return (c_frac, 1.0 - c_frac)
+
+
+def _core_composition_for_weights(
+    composition: list[str],
+    has_adsorbate: bool,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> list[str]:
+    """Composition slice used for core structural and compositional DOFs."""
+    if has_adsorbate and adsorbate_definition is not None:
+        return [str(s) for s in adsorbate_definition.core_symbols]
+    return [str(s) for s in composition]
+
+
+def _dof_operator_prior(
+    system_type: SystemType,
+    mode: WeightMode,
+    composition: list[str],
+    adsorbate_definition: AdsorbateDefinition | None,
+    *,
+    allow_adsorbate_surface_detachment: bool,
+) -> tuple[dict[str, float], bool]:
+    """Derive active operator weights analytically from system degrees of freedom."""
+    from scgo.system_types import get_system_policy
+
+    policy = get_system_policy(system_type)
+    is_adaptive = mode == "adaptive"
+    is_surface = bool(policy.uses_surface)
+    is_slab_target = bool(policy.slab_is_search_target)
+    has_ads = bool(policy.has_adsorbate and adsorbate_definition is not None)
+
+    core_comp = _core_composition_for_weights(
+        composition, policy.has_adsorbate, adsorbate_definition
+    )
+    n_core = len(core_comp)
+    h_comp = (
+        _compositional_entropy(core_comp)
+        if policy.allow_composition_permutations
+        else 0.0
+    )
+    use_permutation = h_comp > 1e-9
+
+    n_frags = (
+        len(adsorbate_definition.effective_fragment_lengths)
+        if (has_ads and adsorbate_definition is not None)
+        else 0
+    )
+    n_ads_atoms = (
+        len(adsorbate_definition.adsorbate_symbols)
+        if (has_ads and adsorbate_definition is not None)
+        else 0
+    )
+
+    # Effective DOF counts by physical channel
+    n_eff_core = max(1, min(n_core, 16)) if not is_slab_target else 0
+    n_eff_slab_mob = (
+        max(1, min(len(composition), 12)) if (is_slab_target and not has_ads) else 0
+    )
+    d_core_trans = 3.0 * float(n_eff_core + n_eff_slab_mob)
+    d_ads_internal = 1.5 * float(min(n_ads_atoms, 12))
+    d_ads_rigid = 6.0 * float(max(1, min(n_frags, 6))) if n_frags > 0 else 0.0
+    d_comp = (
+        (4.8 * float(max(2, n_eff_core + n_eff_slab_mob)) * h_comp)
+        if use_permutation
+        else 0.0
+    )
+    d_surf_reg = (0.32 * max(6.0, d_core_trans + d_ads_rigid)) if is_surface else 0.0
+
+    raw: dict[str, float] = {}
+
+    # 1. Local vibrational rattle (always registered)
+    if is_slab_target and not has_ads:
+        # Bare surface search: rattle + in_plane_slide (+ permutation if alloy slab)
+        raw["rattle"] = 0.45 * d_core_trans
+        if is_adaptive:
+            raw["in_plane_slide"] = 0.55 * d_core_trans
+        if use_permutation:
+            raw["permutation"] = 0.55 * d_comp
+        return _renormalize_weights(raw), use_permutation
+
+    if is_slab_target and has_ads:
+        # Adsorbate on search-target slab (no metal cluster core)
+        base_ads = max(6.0, d_ads_rigid + d_ads_internal)
+        raw["rattle"] = 0.22 * base_ads
+        raw["fragment_reposition"] = 0.68 * base_ads
+        if is_adaptive:
+            raw["in_plane_slide"] = 0.48 * base_ads
+            raw["in_plane_rotate"] = 0.20 * base_ads
+        return _renormalize_weights(raw), False
+
+    # Cluster / supported-cluster / cluster+adsorbate systems
+    vib_scale = max(3.0, d_core_trans + d_ads_internal)
+    raw["rattle"] = (0.34 if is_adaptive else 0.58) * vib_scale
+
+    if is_adaptive:
+        raw["anisotropic_rattle"] = 0.24 * vib_scale
+        raw["flattening"] = 0.24 * max(3.0, d_core_trans)
+        raw["rotational"] = 0.18 * max(3.0, d_core_trans)
+        raw["breathing"] = 0.09 * vib_scale
+        if is_surface or has_ads:
+            raw["mirror"] = 0.13 * max(3.0, d_core_trans)
+
+    # Compositional alloy degrees of freedom (scales smoothly with Shannon entropy H_comp)
+    if use_permutation:
+        raw["permutation"] = 0.62 * d_comp
+        raw["shell_swap"] = 0.44 * d_comp
+
+    # Adsorbate rigid-body / site-hopping degrees of freedom
+    if has_ads and n_frags > 0:
+        ads_mass = max(0.55 * vib_scale, 0.85 * d_ads_rigid)
+        if (
+            allow_adsorbate_surface_detachment
+            and is_surface
+            and not is_slab_target
+            and n_core > 0
+        ):
+            raw["fragment_reposition"] = (2.0 / 3.0) * ads_mass
+            raw["fragment_detach"] = (1.0 / 3.0) * ads_mass
+        else:
+            raw["fragment_reposition"] = ads_mass
+
+    # Surface registry degrees of freedom (2 lateral + 1 azimuthal)
+    if is_adaptive and is_surface:
+        raw["in_plane_slide"] = (2.0 / 3.0) * d_surf_reg
+        raw["in_plane_rotate"] = (1.0 / 3.0) * d_surf_reg
+
+    # Symmetric subgroup moves on unconstrained gas clusters
+    if system_type == "gas_cluster":
+        sym_share = 0.14 * max(3.0, d_core_trans)
+        raw["symmetry_fragment"] = 0.57 * sym_share
+        raw["symmetry_operator"] = 0.43 * sym_share
+
+    return _renormalize_weights(raw), use_permutation
+
+
 def _apply_go_targeting_weights(
     weights: dict[str, float],
     *,
@@ -38,23 +252,16 @@ def _apply_go_targeting_weights(
     freeze_adsorbate_internal_geometry: bool,
     go_target_mode: str,
 ) -> dict[str, float]:
-    """Adjust operator weights for advanced rigid-core or targeted cluster+adsorbate GO.
-
-    Returns ``weights`` unchanged for the default ``go_target_mode="any"`` with
-    ``freeze_core_geometry=False``.
-    """
+    """Adjust operator weights for rigid-core or targeted cluster+adsorbate GO."""
     if not freeze_core_geometry and go_target_mode == "any":
         return weights
     updated = dict(weights)
     if freeze_core_geometry:
-        # Core-only operators are unregistered under freeze_core_geometry; drop
-        # their keys so compute_mutation_weights emits no unmatched-key warning.
         for core_only in (
             "rotational",
             "mirror",
             "permutation",
             "shell_swap",
-            "overlap_relief",
         ):
             updated.pop(core_only, None)
         if freeze_adsorbate_internal_geometry:
@@ -92,29 +299,6 @@ def _apply_go_targeting_weights(
     return weights
 
 
-def _drop_overlap_relief_when_frozen(
-    weights: dict[str, float],
-    *,
-    freeze_adsorbate_internal_geometry: bool,
-    adsorbate_definition: AdsorbateDefinition | None,
-) -> dict[str, float]:
-    """Drop ``overlap_relief`` when the GA registry omits it under freeze.
-
-    Frozen tagged adsorbate searches skip that operator; leaving the key in the
-    weight table triggers a per-generation unmatched-key warning.
-    """
-    if (
-        not freeze_adsorbate_internal_geometry
-        or adsorbate_definition is None
-        or not adsorbate_definition.adsorbate_symbols
-        or "overlap_relief" not in weights
-    ):
-        return weights
-    trimmed = dict(weights)
-    trimmed.pop("overlap_relief")
-    return _renormalize_weights(trimmed)
-
-
 def _compute_stagnation_level(
     generations_without_improvement: int,
     stagnation_trigger: int,
@@ -131,31 +315,12 @@ def _compute_stagnation_level(
     return float(np.clip(progress, 0.0, 1.0))
 
 
-_STAGNATION_BOOST_MULTIPLIERS: dict[str, float] = {
-    "anisotropic_rattle": 1.25,
-    "flattening": 1.15,
-    "rotational": 1.10,
-    "mirror": 1.10,
-    # Order-disorder swaps are prime stagnation escapers for alloys.
-    "permutation": 1.10,
-    "breathing": 1.08,
-    "overlap_relief": 1.12,
-    "shell_swap": 1.08,
-    "fragment_reposition": 1.15,
-    "fragment_detach": 1.15,
-    "in_plane_slide": 1.12,
-    "in_plane_rotate": 1.12,
-    "symmetry_fragment": 1.08,
-    "symmetry_operator": 1.12,
-}
-
-
 def _apply_stagnation_boost(
     base_weights: dict[str, float],
     level: float,
     burst_multiplier: float,
 ) -> dict[str, float]:
-    """Boost flat-landscape operators under stagnation and renormalize."""
+    """Boost barrier-crossing operators smoothly under stagnation and renormalize."""
     if level <= 0.0:
         return _renormalize_weights(base_weights)
 
@@ -168,55 +333,15 @@ def _apply_stagnation_boost(
     return _renormalize_weights(boosted)
 
 
-_EXPLORATORY_OPERATORS = frozenset(
-    {
-        "flattening",
-        "rotational",
-        "anisotropic_rattle",
-        "mirror",
-        "shell_swap",
-        "fragment_reposition",
-        "fragment_detach",
-        "in_plane_slide",
-        "in_plane_rotate",
-        "symmetry_fragment",
-        "symmetry_operator",
-    }
-)
-_LOCAL_OPERATORS = frozenset({"rattle", "breathing", "permutation"})
-
-# Carved from fragment_reposition before renormalizing (0.20 -> 0.12, 0.22 -> 0.14).
-_FRAGMENT_DETACH_WEIGHT = 0.08
-
-
-def _with_fragment_detach(
-    weights: dict[str, float],
-    *,
-    enabled: bool,
-) -> dict[str, float]:
-    """Give ``fragment_detach`` a share of ``fragment_reposition`` when enabled."""
-    if not enabled or "fragment_reposition" not in weights:
-        return weights
-    donor = float(weights["fragment_reposition"])
-    if donor <= 2.0 * _FRAGMENT_DETACH_WEIGHT:
-        return weights
-    updated = dict(weights)
-    updated["fragment_reposition"] = donor - _FRAGMENT_DETACH_WEIGHT
-    updated["fragment_detach"] = _FRAGMENT_DETACH_WEIGHT
-    return updated
-
-
 def _apply_generation_mix(
     base_weights: dict[str, float],
     progress: float,
 ) -> dict[str, float]:
-    """Favor global moves early and local moves late. Mid-run keeps the table."""
-    if progress < 0.3:
-        global_factor, local_factor = 1.35, 0.75
-    elif progress < 0.7:
-        return _renormalize_weights(base_weights)
-    else:
-        global_factor, local_factor = 0.55, 1.35
+    """Smooth cosine annealing from global exploratory moves early to local moves late."""
+    p = float(np.clip(progress, 0.0, 1.0))
+    cos_val = math.cos(math.pi * p)  # +1 at p=0, 0 at p=0.5, -1 at p=1
+    global_factor = 1.0 + 0.40 * cos_val
+    local_factor = 1.0 - 0.30 * cos_val
     mixed = dict(base_weights)
     for name, weight in mixed.items():
         if name in _EXPLORATORY_OPERATORS:
@@ -227,43 +352,50 @@ def _apply_generation_mix(
 
 
 def operator_credit_weight_factor(
-    unique: int,
-    trials: int,
+    unique: float,
+    trials: float,
     *,
-    min_trials: int = 4,
+    improved: float = 0.0,
+    total_trials: float | None = None,
+    min_trials: float = DEFAULT_OPERATOR_CREDIT_MIN_TRIALS,
 ) -> float | None:
-    """Selection-weight multiplier for one operator, before renormalizing.
-
-    Returns ``None`` when the operator has fewer than ``min_trials`` relaxed
-    children, so a short sample does not change how often it is picked.
-    """
-    if trials < min_trials:
+    """Discounted Beta-posterior + UCB exploration multiplier for one operator."""
+    t_val = float(trials)
+    if t_val < float(min_trials):
         return None
-    # A small prior keeps four early misses from pinning the weight at the floor.
-    rate = (float(unique) + 2.0) / (float(trials) + 4.0)
-    return float(np.clip(0.35 + 1.25 * rate, 0.35, 1.6))
+    reward = float(unique) + 0.35 * float(improved)
+    posterior_mean = (reward + 2.0) / (t_val + 4.0)
+    ucb_bonus = (
+        0.15 * math.sqrt(math.log1p(max(t_val, float(total_trials))) / (t_val + 1.0))
+        if total_trials is not None
+        else 0.0
+    )
+    return float(np.clip(0.35 + 1.25 * (posterior_mean + ucb_bonus), 0.35, 1.75))
 
 
 def scale_weights_by_operator_credit(
     weights: list[float],
     names: list[str | None],
-    stats: dict[str, dict[str, int]] | None,
+    stats: Mapping[str, Mapping[str, float | int]] | None,
     *,
-    min_trials: int = 4,
+    min_trials: float = DEFAULT_OPERATOR_CREDIT_MIN_TRIALS,
 ) -> list[float]:
-    """Down-weight operators that rarely yield a unique relaxed child."""
+    """Scale prior operator weights by discounted novel + energy-improving bandit credit."""
     if not stats or not weights:
         return weights
+    total_trials = sum(float(rec.get("trials", 0.0)) for rec in stats.values())
     adjusted: list[float] = []
     for weight, name in zip(weights, names, strict=True):
         record = stats.get(name) if name else None
         if record is None:
             adjusted.append(weight)
             continue
-        trials = int(record.get("trials", 0))
+        trials = float(record.get("trials", 0.0))
         factor = operator_credit_weight_factor(
-            int(record.get("unique", 0)),
+            float(record.get("unique", 0.0)),
             trials,
+            improved=float(record.get("improved", 0.0)),
+            total_trials=total_trials,
             min_trials=min_trials,
         )
         if factor is None:
@@ -276,318 +408,41 @@ def scale_weights_by_operator_credit(
     return [weight / total for weight in adjusted]
 
 
-def decay_operator_credit(stats: dict[str, dict[str, int]]) -> None:
-    """Halve trial and unique counts so an early streak does not last the run."""
+def decay_operator_credit(
+    stats: dict[str, dict[str, Any]],
+    *,
+    gamma: float = _BANDIT_DISCOUNT_GAMMA,
+) -> None:
+    """Exponentially discount trial and reward counts while preserving raw integer totals."""
+    g = float(np.clip(gamma, 0.0, 1.0))
     for record in stats.values():
-        record["trials"] = int(record.get("trials", 0)) // 2
-        record["unique"] = int(record.get("unique", 0)) // 2
+        record["trials"] = float(record.get("trials", 0.0)) * g
+        record["unique"] = float(record.get("unique", 0.0)) * g
+        if "improved" in record:
+            record["improved"] = float(record.get("improved", 0.0)) * g
+        if "raw_trials" in record:
+            record["raw_trials"] = int(record["raw_trials"])
+        if "raw_unique" in record:
+            record["raw_unique"] = int(record["raw_unique"])
 
 
 def snapshot_operator_credit(
-    stats: dict[str, dict[str, int]],
-) -> dict[str, dict[str, int]]:
-    """Copy counts so later updates in this generation do not change selection."""
-    return {
-        name: {
-            "trials": int(record.get("trials", 0)),
-            "unique": int(record.get("unique", 0)),
+    stats: Mapping[str, Mapping[str, float | int]],
+) -> dict[str, dict[str, float | int]]:
+    """Copy discounted float credit statistics (and undecayed raw counts) for selection."""
+    out: dict[str, dict[str, float | int]] = {}
+    for name, record in stats.items():
+        entry: dict[str, float | int] = {
+            "trials": float(record.get("trials", 0.0)),
+            "unique": float(record.get("unique", 0.0)),
+            "improved": float(record.get("improved", 0.0)),
         }
-        for name, record in stats.items()
-    }
-
-
-@dataclass(frozen=True)
-class _WeightProfile:
-    """Raw operator weights (``None`` → alloy base); floors/drop after normalize."""
-
-    weights: Mapping[str, float] | None
-    use_permutation: bool
-    floors: Mapping[str, float] = field(default_factory=dict)
-    drop: tuple[str, ...] = ()
-    carve_fragment_detach: bool = False
-
-
-WeightMode = Literal["adaptive", "static"]
-
-# Alloy-only structural bases (majority vs mixed); surface keys enter as floors.
-_ALLOY_STRUCTURAL_WEIGHTS: dict[str, dict[str, float]] = {
-    "majority": {
-        "rattle": 0.14,
-        "overlap_relief": 0.14,
-        "permutation": 0.18,
-        "shell_swap": 0.12,
-        "flattening": 0.11,
-        "rotational": 0.07,
-        "anisotropic_rattle": 0.11,
-        "breathing": 0.05,
-    },
-    "mixed": {
-        "rattle": 0.13,
-        "overlap_relief": 0.12,
-        "permutation": 0.18,
-        "shell_swap": 0.14,
-        "flattening": 0.10,
-        "rotational": 0.07,
-        "anisotropic_rattle": 0.10,
-        "breathing": 0.04,
-    },
-}
-
-_SURFACE_ALLOY_DROP = (
-    "flattening",
-    "rotational",
-    "mirror",
-    "anisotropic_rattle",
-    "breathing",
-    "shell_swap",
-)
-
-# Key: (system_type, mode, is_alloy). Adaptive and static tables differ on purpose.
-_WEIGHT_PROFILES: dict[tuple[str, WeightMode, bool], _WeightProfile] = {
-    ("gas_cluster", "adaptive", True): _WeightProfile(None, True),
-    ("gas_cluster", "adaptive", False): _WeightProfile(
-        {
-            "rattle": 0.24,
-            "overlap_relief": 0.18,
-            "flattening": 0.18,
-            "rotational": 0.14,
-            "anisotropic_rattle": 0.14,
-            "breathing": 0.05,
-        },
-        False,
-    ),
-    ("gas_cluster", "static", True): _WeightProfile(
-        {
-            "rattle": 0.20,
-            "overlap_relief": 0.17,
-            "permutation": 0.23,
-            "shell_swap": 0.17,
-            "flattening": 0.08,
-            "anisotropic_rattle": 0.10,
-            "breathing": 0.03,
-        },
-        True,
-    ),
-    ("gas_cluster", "static", False): _WeightProfile(
-        {
-            "rattle": 0.42,
-            "overlap_relief": 0.24,
-            "flattening": 0.10,
-            "anisotropic_rattle": 0.14,
-            "breathing": 0.07,
-        },
-        False,
-    ),
-    ("surface_cluster", "adaptive", True): _WeightProfile(
-        None,
-        True,
-        floors={
-            "in_plane_slide": 0.10,
-            "in_plane_rotate": 0.11,
-            "rotational": 0.10,
-            "mirror": 0.08,
-        },
-    ),
-    ("surface_cluster", "adaptive", False): _WeightProfile(
-        {
-            "rattle": 0.16,
-            "overlap_relief": 0.14,
-            "flattening": 0.12,
-            "rotational": 0.12,
-            "mirror": 0.08,
-            "anisotropic_rattle": 0.12,
-            "breathing": 0.05,
-            "in_plane_slide": 0.10,
-            "in_plane_rotate": 0.11,
-        },
-        False,
-    ),
-    ("surface_cluster", "static", True): _WeightProfile(
-        {
-            "rattle": 0.16,
-            "overlap_relief": 0.14,
-            "permutation": 0.18,
-            "shell_swap": 0.12,
-            "flattening": 0.08,
-            "anisotropic_rattle": 0.10,
-            "in_plane_slide": 0.10,
-            "in_plane_rotate": 0.08,
-        },
-        True,
-    ),
-    ("surface_cluster", "static", False): _WeightProfile(
-        {
-            "rattle": 0.30,
-            "overlap_relief": 0.20,
-            "flattening": 0.10,
-            "anisotropic_rattle": 0.12,
-            "breathing": 0.06,
-            "in_plane_slide": 0.12,
-            "in_plane_rotate": 0.10,
-        },
-        False,
-    ),
-    ("gas_cluster_adsorbate", "adaptive", False): _WeightProfile(
-        {
-            "rattle": 0.14,
-            "overlap_relief": 0.12,
-            "fragment_reposition": 0.25,
-            "flattening": 0.10,
-            "rotational": 0.08,
-            "mirror": 0.05,
-            "anisotropic_rattle": 0.12,
-            "breathing": 0.04,
-        },
-        False,
-    ),
-    ("gas_cluster_adsorbate", "static", False): _WeightProfile(
-        {
-            "rattle": 0.18,
-            "overlap_relief": 0.15,
-            "fragment_reposition": 0.28,
-            "flattening": 0.10,
-            "anisotropic_rattle": 0.14,
-            "breathing": 0.05,
-        },
-        False,
-    ),
-    ("surface_cluster_adsorbate", "adaptive", False): _WeightProfile(
-        {
-            "rattle": 0.12,
-            "overlap_relief": 0.10,
-            "fragment_reposition": 0.20,
-            "flattening": 0.08,
-            "rotational": 0.06,
-            "mirror": 0.05,
-            "anisotropic_rattle": 0.10,
-            "breathing": 0.04,
-            "in_plane_slide": 0.12,
-            "in_plane_rotate": 0.08,
-        },
-        False,
-        carve_fragment_detach=True,
-    ),
-    ("surface_cluster_adsorbate", "static", False): _WeightProfile(
-        {
-            "rattle": 0.14,
-            "overlap_relief": 0.12,
-            "fragment_reposition": 0.22,
-            "flattening": 0.08,
-            "anisotropic_rattle": 0.12,
-            "in_plane_slide": 0.14,
-            "in_plane_rotate": 0.10,
-        },
-        False,
-        carve_fragment_detach=True,
-    ),
-    ("surface", "adaptive", True): _WeightProfile(
-        None,
-        True,
-        floors={"in_plane_slide": 0.28, "rattle": 0.22, "overlap_relief": 0.20},
-        drop=_SURFACE_ALLOY_DROP,
-    ),
-    ("surface", "adaptive", False): _WeightProfile(
-        {"rattle": 0.35, "overlap_relief": 0.25, "in_plane_slide": 0.40},
-        False,
-    ),
-    ("surface", "static", True): _WeightProfile(
-        {
-            "rattle": 0.25,
-            "overlap_relief": 0.20,
-            "permutation": 0.15,
-            "in_plane_slide": 0.40,
-        },
-        True,
-    ),
-    ("surface", "static", False): _WeightProfile(
-        {"rattle": 0.35, "overlap_relief": 0.25, "in_plane_slide": 0.40},
-        False,
-    ),
-    ("surface_adsorbate", "adaptive", False): _WeightProfile(
-        {
-            "rattle": 0.12,
-            "overlap_relief": 0.12,
-            "fragment_reposition": 0.38,
-            "in_plane_slide": 0.28,
-            "in_plane_rotate": 0.10,
-        },
-        False,
-    ),
-    ("surface_adsorbate", "static", False): _WeightProfile(
-        {
-            "rattle": 0.12,
-            "overlap_relief": 0.10,
-            "fragment_reposition": 0.38,
-            "in_plane_slide": 0.28,
-            "in_plane_rotate": 0.12,
-        },
-        False,
-    ),
-}
-
-
-def _core_composition_for_weights(
-    composition: list[str],
-    has_adsorbate: bool,
-    adsorbate_definition: AdsorbateDefinition | None,
-) -> list[str]:
-    """Composition slice used for mono/multi-element alloy weight tables."""
-    if has_adsorbate and adsorbate_definition is not None:
-        return [str(s) for s in adsorbate_definition.core_symbols]
-    return list(composition)
-
-
-def _alloy_structural_base(core_composition: list[str]) -> dict[str, float]:
-    """Raw alloy structural weights chosen by majority fraction of the core."""
-    element_counts = get_composition_counts(core_composition)
-    total_atoms = len(core_composition)
-    sorted_counts = sorted(element_counts.values(), reverse=True)
-    majority_fraction = sorted_counts[0] / max(total_atoms, 1)
-    key = "majority" if majority_fraction > 0.7 else "mixed"
-    return _ALLOY_STRUCTURAL_WEIGHTS[key]
-
-
-def _resolve_weight_profile(
-    system_type: SystemType,
-    mode: WeightMode,
-    composition: list[str],
-    adsorbate_definition: AdsorbateDefinition | None,
-    *,
-    allow_adsorbate_surface_detachment: bool,
-) -> tuple[dict[str, float], bool]:
-    """Look up and normalize the operator weights for one table row."""
-    from scgo.system_types import get_system_policy
-
-    policy = get_system_policy(system_type)
-    core_composition = _core_composition_for_weights(
-        composition, policy.has_adsorbate, adsorbate_definition
-    )
-    n_core_elements = len(set(core_composition)) if core_composition else 1
-    alloy = n_core_elements > 1 and policy.allow_composition_permutations
-    if (system_type, mode, alloy) not in _WEIGHT_PROFILES:
-        alloy = False
-    profile = _WEIGHT_PROFILES[(system_type, mode, alloy)]
-
-    raw = (
-        dict(profile.weights)
-        if profile.weights is not None
-        else dict(_alloy_structural_base(core_composition))
-    )
-    # Unconstrained bare-gas AU fragment / subgroup-operator moves.
-    if system_type == "gas_cluster":
-        raw.setdefault("symmetry_fragment", 0.08)
-        raw.setdefault("symmetry_operator", 0.06)
-    if profile.carve_fragment_detach:
-        raw = _with_fragment_detach(raw, enabled=allow_adsorbate_surface_detachment)
-    weights = _renormalize_weights(raw)
-    if profile.floors or profile.drop:
-        weights = dict(weights)
-        for key, floor in profile.floors.items():
-            weights[key] = max(weights.get(key, 0.0), floor)
-        for key in profile.drop:
-            weights.pop(key, None)
-        weights = _renormalize_weights(weights)
-    return weights, profile.use_permutation
+        if "raw_trials" in record:
+            entry["raw_trials"] = int(record["raw_trials"])
+        if "raw_unique" in record:
+            entry["raw_unique"] = int(record["raw_unique"])
+        out[name] = entry
+    return out
 
 
 def calculate_system_type_weights(
@@ -597,8 +452,8 @@ def calculate_system_type_weights(
     *,
     allow_adsorbate_surface_detachment: bool = False,
 ) -> tuple[dict[str, float], bool]:
-    """Calculate adaptive operator weights from system type and core composition."""
-    return _resolve_weight_profile(
+    """Calculate adaptive DOF-derived operator weights from system type and composition."""
+    return _dof_operator_prior(
         system_type,
         "adaptive",
         composition,
@@ -614,8 +469,8 @@ def _static_weights_for_system_type(
     *,
     allow_adsorbate_surface_detachment: bool = False,
 ) -> tuple[dict[str, float], bool]:
-    """Non-adaptive operator weight tables keyed by system type."""
-    return _resolve_weight_profile(
+    """Non-adaptive DOF-derived operator weights keyed by system type."""
+    return _dof_operator_prior(
         system_type,
         "static",
         composition,
@@ -625,23 +480,15 @@ def _static_weights_for_system_type(
 
 
 def calculate_size_adjustment(n_atoms: int) -> dict[str, float]:
-    """Calculate size-dependent adjustments for mutation parameters."""
-    if n_atoms <= 4:
-        return {
-            "rattle_strength": 1.0,
-            "mutation_probability": 0.30,
-            "rattle_prop": 0.4,
-        }
-    if n_atoms <= 10:
-        return {
-            "rattle_strength": 0.8,
-            "mutation_probability": 0.25,
-            "rattle_prop": 0.3,
-        }
+    """Continuous power-law size scaling for mutation rate and rattle amplitude."""
+    n = float(max(1, int(n_atoms)))
+    rattle_strength = float(np.clip(1.26 * (n**-0.24), 0.45, 1.05))
+    mutation_prob = float(np.clip(0.38 * (n**-0.22), 0.14, 0.35))
+    rattle_prop = float(np.clip(0.52 * (n**-0.25), 0.18, 0.45))
     return {
-        "rattle_strength": 0.6,
-        "mutation_probability": 0.20,
-        "rattle_prop": 0.25,
+        "rattle_strength": rattle_strength,
+        "mutation_probability": mutation_prob,
+        "rattle_prop": rattle_prop,
     }
 
 
@@ -649,30 +496,19 @@ def calculate_generation_adjustment(
     current_generation: int,
     total_generations: int,
 ) -> dict[str, float]:
-    """Calculate generation-dependent adjustments for mutation parameters."""
-    progress = current_generation / max(total_generations, 1)
-
-    if progress < 0.3:
-        return {
-            "mutation_probability_multiplier": 1.5,
-            "rattle_strength_multiplier": 1.2,
-        }
-    if progress < 0.7:
-        return {
-            "mutation_probability_multiplier": 1.0,
-            "rattle_strength_multiplier": 1.0,
-        }
+    """Smooth cosine generation annealing centered at ``progress = 0.5`` (multiplier 1.0)."""
+    progress = float(
+        np.clip(float(current_generation) / float(max(total_generations, 1)), 0.0, 1.0)
+    )
+    cos_val = math.cos(math.pi * progress)
     return {
-        "mutation_probability_multiplier": 0.7,
-        "rattle_strength_multiplier": 0.8,
+        "mutation_probability_multiplier": 1.0 + 0.40 * cos_val,
+        "rattle_strength_multiplier": 1.0 + 0.22 * cos_val,
     }
 
 
-_EXACT_GAS_OPERATOR_WEIGHTS = {"rattle": 0.6, "symmetry_fragment": 0.4}
-
-
 def get_adaptive_mutation_config(
-    composition: list[str],
+    composition: Sequence[str] | None = None,
     current_generation: int = 0,
     total_generations: int = 10,
     use_adaptive: bool = True,
@@ -688,14 +524,24 @@ def get_adaptive_mutation_config(
     freeze_core_geometry: bool = False,
     go_target_mode: str = "any",
     target_point_group: str | None = None,
-) -> dict:
+    base_mutation_probability: float | None = None,
+) -> dict[str, Any]:
     """Get complete adaptive mutation configuration."""
     from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
 
+    comp_list = [str(s) for s in composition] if composition is not None else []
+    bond_scale = (
+        mean_covalent_bond_length(comp_list) / DEFAULT_REFERENCE_BOND_DIAMETER_A
+        if comp_list
+        else 1.0
+    )
     exact_gas = normalize_point_group(
         target_point_group
     ) is not None and enforce_exact_symmetry(system_type)
-    progress = current_generation / max(total_generations, 1)
+    progress = float(
+        np.clip(float(current_generation) / float(max(total_generations, 1)), 0.0, 1.0)
+    )
+    core_frac, ads_frac = dof_partition_fractions(comp_list, adsorbate_definition)
 
     def _finalize_targeted(
         weights: dict[str, float],
@@ -704,13 +550,8 @@ def get_adaptive_mutation_config(
     ) -> tuple[dict[str, float], bool, float]:
         if exact_gas:
             return weights, perm, mut_prob
-        w = _drop_overlap_relief_when_frozen(
-            weights,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            adsorbate_definition=adsorbate_definition,
-        )
         w = _apply_go_targeting_weights(
-            w,
+            weights,
             freeze_core_geometry=freeze_core_geometry,
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
             go_target_mode=go_target_mode,
@@ -727,35 +568,42 @@ def get_adaptive_mutation_config(
         else:
             operator_weights, use_permutation = _static_weights_for_system_type(
                 system_type,
-                composition,
+                comp_list,
                 adsorbate_definition,
                 allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
             )
+        default_static_prob = (
+            0.2
+            if base_mutation_probability is None
+            else float(base_mutation_probability)
+        )
         operator_weights, use_permutation, static_mut_prob = _finalize_targeted(
-            operator_weights, use_permutation, 0.2
+            operator_weights, use_permutation, default_static_prob
         )
         return {
             "operator_weights": operator_weights,
             "use_permutation": use_permutation,
             "mutation_probability": static_mut_prob,
-            "rattle_strength": 0.8,
+            "rattle_strength": float(0.8 * bond_scale),
             "rattle_prop": 0.3,
-            "anisotropic_in_plane_strength": 1.0,
-            "anisotropic_normal_strength": 0.2,
+            "anisotropic_in_plane_strength": float(1.0 * bond_scale),
+            "anisotropic_normal_strength": float(0.2 * bond_scale),
             "anisotropic_rattle_prop": 0.5,
             "exploratory_crossover_probability": 0.2,
             "unary_offspring_fraction": 0.0,
             "permutation_probability": 0.4,
+            "partition_core_fraction": core_frac,
+            "partition_ads_fraction": ads_frac,
         }
 
-    n_atoms = len(composition)
+    n_atoms = len(comp_list)
 
     if exact_gas:
         operator_weights, use_permutation = dict(_EXACT_GAS_OPERATOR_WEIGHTS), False
     else:
         operator_weights, use_permutation = calculate_system_type_weights(
             system_type,
-            composition,
+            comp_list,
             adsorbate_definition=adsorbate_definition,
             allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
         )
@@ -767,9 +615,15 @@ def get_adaptive_mutation_config(
         total_generations,
     )
 
+    caller_scale = (
+        1.0
+        if base_mutation_probability is None
+        else max(0.0, float(base_mutation_probability) / 0.4)
+    )
     final_mutation_prob = (
         size_params["mutation_probability"]
         * gen_adjustments["mutation_probability_multiplier"]
+        * caller_scale
     )
     final_rattle_strength = (
         size_params["rattle_strength"] * gen_adjustments["rattle_strength_multiplier"]
@@ -781,8 +635,13 @@ def get_adaptive_mutation_config(
     anisotropic_normal_strength = float(np.clip(final_rattle_strength * 0.35, 0.1, 0.6))
     anisotropic_rattle_prop = float(np.clip(final_rattle_prop * 1.10, 0.1, 0.9))
 
+    prob_floor = (
+        0.0
+        if (base_mutation_probability is not None and base_mutation_probability <= 0.0)
+        else 0.1
+    )
     final_mutation_prob = float(
-        np.clip(final_mutation_prob, 0.1, max_mutation_probability)
+        np.clip(final_mutation_prob, prob_floor, max_mutation_probability)
     )
     final_rattle_strength = float(np.clip(final_rattle_strength, 0.3, 1.2))
     final_rattle_prop = float(np.clip(final_rattle_prop, 0.1, 0.9))
@@ -793,73 +652,66 @@ def get_adaptive_mutation_config(
         stagnation_full_trigger=stagnation_full_trigger,
     )
 
-    operator_weights = _apply_stagnation_boost(
-        operator_weights,
-        level=level,
-        burst_multiplier=aggressive_burst_multiplier,
-    )
+    if not exact_gas:
+        operator_weights = _apply_stagnation_boost(
+            operator_weights,
+            level=level,
+            burst_multiplier=aggressive_burst_multiplier,
+        )
+
     if level > 0.0:
-        burst_scale = 1.0 + level * max(0.0, aggressive_burst_multiplier - 1.0)
+        stagnation_prob_scale = 1.0 + level * (aggressive_burst_multiplier - 1.0)
         final_mutation_prob = float(
             np.clip(
-                final_mutation_prob * burst_scale,
-                0.1,
+                final_mutation_prob * stagnation_prob_scale,
+                prob_floor,
                 max_mutation_probability,
             )
         )
+        stagnation_strength_scale = 1.0 + 0.35 * level * max(
+            0.0, aggressive_burst_multiplier - 1.0
+        )
         final_rattle_strength = float(
-            np.clip(final_rattle_strength * burst_scale, 0.3, 1.2)
+            np.clip(final_rattle_strength * stagnation_strength_scale, 0.3, 1.4)
         )
-        final_rattle_prop = float(np.clip(final_rattle_prop * burst_scale, 0.1, 0.9))
         anisotropic_in_plane_strength = float(
-            np.clip(
-                anisotropic_in_plane_strength * burst_scale,
-                0.4,
-                2.0,
-            )
-        )
-        anisotropic_normal_strength = float(
-            np.clip(
-                anisotropic_normal_strength * (1.0 + 0.5 * level),
-                0.1,
-                0.8,
-            )
-        )
-        anisotropic_rattle_prop = float(
-            np.clip(
-                anisotropic_rattle_prop * burst_scale,
-                0.1,
-                0.95,
-            )
+            np.clip(anisotropic_in_plane_strength * stagnation_strength_scale, 0.4, 2.0)
         )
 
-    if progress < 0.3:
-        explore_base = 0.35
-        permutation_probability = 0.4
-    elif progress < 0.7:
-        explore_base = 0.20
-        permutation_probability = 0.25
-    else:
-        explore_base = 0.12
-        permutation_probability = float(min(0.4, 2.0 / max(n_atoms, 1)))
+    cos_val = math.cos(math.pi * progress)
+    base_explore_cross = 0.225 + 0.125 * cos_val  # 0.35 at p=0 -> 0.10 at p=1
     exploratory_crossover_probability = float(
-        np.clip(explore_base + level * (0.60 - explore_base), 0.05, 0.60)
+        np.clip(base_explore_cross + 0.30 * level, 0.05, 0.65)
     )
-    unary_offspring_fraction = float(np.clip(0.40 * level, 0.0, 0.40))
+    unary_offspring_fraction = float(np.clip(0.35 * level, 0.0, 0.35))
+    base_perm_prob = 0.35 + 0.10 * cos_val  # 0.45 at p=0 -> 0.25 at p=1
+    permutation_probability = float(np.clip(base_perm_prob + 0.25 * level, 0.20, 0.75))
+
     operator_weights, use_permutation, final_mutation_prob = _finalize_targeted(
         operator_weights, use_permutation, final_mutation_prob
     )
+    prob_cap = (
+        max(max_mutation_probability, final_mutation_prob)
+        if freeze_core_geometry
+        else max_mutation_probability
+    )
+    final_mutation_prob = float(np.clip(final_mutation_prob, prob_floor, prob_cap))
+    final_rattle_strength = float(final_rattle_strength * bond_scale)
+    anisotropic_in_plane_strength = float(anisotropic_in_plane_strength * bond_scale)
+    anisotropic_normal_strength = float(anisotropic_normal_strength * bond_scale)
 
     return {
         "operator_weights": operator_weights,
         "use_permutation": use_permutation,
-        "mutation_probability": float(final_mutation_prob),
-        "rattle_strength": float(final_rattle_strength),
-        "rattle_prop": float(final_rattle_prop),
-        "anisotropic_in_plane_strength": float(anisotropic_in_plane_strength),
-        "anisotropic_normal_strength": float(anisotropic_normal_strength),
-        "anisotropic_rattle_prop": float(anisotropic_rattle_prop),
+        "mutation_probability": final_mutation_prob,
+        "rattle_strength": final_rattle_strength,
+        "rattle_prop": final_rattle_prop,
+        "anisotropic_in_plane_strength": anisotropic_in_plane_strength,
+        "anisotropic_normal_strength": anisotropic_normal_strength,
+        "anisotropic_rattle_prop": anisotropic_rattle_prop,
         "exploratory_crossover_probability": exploratory_crossover_probability,
         "unary_offspring_fraction": unary_offspring_fraction,
-        "permutation_probability": float(permutation_probability),
+        "permutation_probability": permutation_probability,
+        "partition_core_fraction": core_frac,
+        "partition_ads_fraction": ads_frac,
     }

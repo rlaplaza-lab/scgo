@@ -6,11 +6,13 @@ optimization, enabling optimization objectives beyond simple energy minimization
 
 from __future__ import annotations
 
+import math
 from enum import StrEnum
 from typing import TYPE_CHECKING, assert_never
 
 from ase import Atoms
 
+from scgo.constants import PENALTY_ENERGY
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -77,9 +79,13 @@ def calculate_fitness(
         strategy = FitnessStrategy(strategy)
 
     if strategy == FitnessStrategy.LOW_ENERGY:
+        if not math.isfinite(energy):
+            return -PENALTY_ENERGY
         return -energy
 
     if strategy == FitnessStrategy.HIGH_ENERGY:
+        if not math.isfinite(energy) or energy >= 0.5 * PENALTY_ENERGY:
+            return -PENALTY_ENERGY
         return energy
 
     if strategy == FitnessStrategy.DIVERSITY:

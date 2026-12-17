@@ -1,8 +1,10 @@
-"""Fast CPU unit tests for native TorchSim ``relax_neb_bands`` and parallel NEB helpers."""
+"""Fast CPU unit tests for native TorchSim ``relax_neb_bands``, ``NebRunConfig``, and parallel NEB helpers."""
 
 from __future__ import annotations
 
 import itertools
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -13,13 +15,16 @@ from ase.constraints import FixAtoms, FixBondLengths
 from torch_sim.models.interface import ModelInterface
 
 from scgo.calculators.torchsim_helpers import NebBandRelaxOutput, TorchSimBatchRelaxer
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
 from scgo.ts_search.parallel_neb import (
     normalize_parallel_neb_band_cap,
     run_parallel_neb_search,
 )
 from scgo.ts_search.transition_state import (
+    _forces_from_relaxer,
     _image_has_cached_forces,
+    attach_singlepoint_from_relax_output,
     evaluate_bands_single_point,
     neb_stage2_step_budget,
 )
@@ -43,7 +48,7 @@ class _AnalyticDoubleWellModel(ModelInterface):
         self.emit_nan = emit_nan
         self.max_batch_atoms_seen = 0
 
-    def forward(self, state, **_kwargs):
+    def forward(self, state: Any, **_kwargs: Any) -> dict[str, torch.Tensor]:
         pos = state.positions
         self.max_batch_atoms_seen = max(self.max_batch_atoms_seen, int(pos.shape[0]))
         x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
@@ -61,6 +66,29 @@ class _AnalyticDoubleWellModel(ModelInterface):
         return {"energy": energy, "forces": forces}
 
 
+class _FakeCalcRaises:
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def get_forces(self, *args: Any, **kwargs: Any) -> np.ndarray:
+        raise self._exc
+
+
+class _FakeRelaxer:
+    def __init__(self, relaxed_atoms_results: list[Atoms]) -> None:
+        self._results = [(0.0, a) for a in relaxed_atoms_results]
+
+    def relax_batch(
+        self, atoms_list: list[Atoms], steps: int = 0
+    ) -> list[tuple[float, Atoms]]:
+        _ = atoms_list, steps
+        return self._results
+
+
+def _make_images(n: int = 3) -> list[Atoms]:
+    return [Atoms("Pt", positions=[[0, 0, 0]]) for _ in range(n)]
+
+
 def _double_well_band(*, y_offset: float = 0.25, n_images: int = 5) -> list[Atoms]:
     xs = np.linspace(-1.0, 1.0, n_images)
     return [
@@ -74,19 +102,70 @@ def _double_well_band(*, y_offset: float = 0.25, n_images: int = 5) -> list[Atom
     ]
 
 
-def test_stage2_step_budget_is_the_serial_remainder():
+def test_neb_run_config_builds_with_all_required_fields() -> None:
+    """Fixture helper supplies every required ``NebRunConfig`` field for gas defaults."""
+    cfg = _gas_neb_cfg()
+    assert cfg.neb_prescreen_clash_distance == CLASH_HARD_CAP_FACTOR
+    assert cfg.min_saddle_prominence == 0.05
+    assert cfg.neb_max_spurious_barrier == 8.0
+
+
+def test_neb_run_config_surface_override_uses_surface_defaults() -> None:
+    """Switching system_type picks surface-family required-field defaults."""
+    cfg = _gas_neb_cfg(system_type="surface_cluster")
+    assert cfg.neb_prescreen_clash_distance == CLASH_HARD_CAP_FACTOR
+    assert cfg.min_saddle_prominence == 0.05
+    assert cfg.neb_max_spurious_barrier == 12.0
+
+
+def test_forces_from_relaxer_handles_attributeerror_from_calc() -> None:
+    images = _make_images(3)
+    relaxed = Atoms("Pt", positions=[[0, 0, 0]])
+    relaxed.arrays.clear()
+    bad_calc: Any = _FakeCalcRaises(AttributeError("no forces"))
+    relaxed.calc = bad_calc
+
+    relaxer = _FakeRelaxer([relaxed] * len(images))
+    with pytest.raises(SCGORuntimeError, match="did not return forces"):
+        _forces_from_relaxer(relaxer, images)
+
+
+def test_forces_from_relaxer_handles_notimplementederror_from_calc() -> None:
+    images = _make_images(2)
+    relaxed = Atoms("Pt", positions=[[0, 0, 0]])
+    relaxed.arrays.clear()
+    bad_calc: Any = _FakeCalcRaises(NotImplementedError("not implemented"))
+    relaxed.calc = bad_calc
+
+    relaxer = _FakeRelaxer([relaxed] * len(images))
+    with pytest.raises(SCGORuntimeError, match="did not return forces"):
+        _forces_from_relaxer(relaxer, images)
+
+
+def test_attach_singlepoint_propagates_unexpected_exceptions() -> None:
+    target = Atoms("Pt", positions=[[0, 0, 0]])
+    relaxed = Atoms("Pt", positions=[[0, 0, 0]])
+    relaxed.arrays.clear()
+    bad_calc: Any = _FakeCalcRaises(ValueError("boom"))
+    relaxed.calc = bad_calc
+
+    with pytest.raises(ValueError, match="boom"):
+        attach_singlepoint_from_relax_output(target, 0.0, relaxed, require_forces=True)
+
+
+def test_stage2_step_budget_is_the_serial_remainder() -> None:
     assert neb_stage2_step_budget(100, 10) == 90
     assert neb_stage2_step_budget(4, 10) == 1
 
 
-def test_normalize_parallel_neb_band_cap():
+def test_normalize_parallel_neb_band_cap() -> None:
     assert normalize_parallel_neb_band_cap(None) is None
     assert normalize_parallel_neb_band_cap(0) is None
     assert normalize_parallel_neb_band_cap(-2) is None
     assert normalize_parallel_neb_band_cap(4) == 4
 
 
-def test_relax_neb_bands_converges_double_well_single_and_two_stage():
+def test_relax_neb_bands_converges_double_well_single_and_two_stage() -> None:
     """Native CPU ``relax_neb_bands`` locates the exact saddle at (0,0,0), E=1.0."""
     relaxer = TorchSimBatchRelaxer(
         model=_AnalyticDoubleWellModel(),
@@ -118,7 +197,6 @@ def test_relax_neb_bands_converges_double_well_single_and_two_stage():
         np.testing.assert_allclose(
             out.images[max_idx].get_positions()[0], [0.0, 0.0, 0.0], atol=2e-3
         )
-        # Endpoints stay fixed at x = -1 and x = +1.
         np.testing.assert_allclose(
             out.images[0].get_positions()[0], [-1.0, 0.0, 0.0], atol=1e-12
         )
@@ -127,13 +205,12 @@ def test_relax_neb_bands_converges_double_well_single_and_two_stage():
         )
 
 
-def test_relax_neb_bands_honors_max_concurrent_bands_and_atom_budget():
+def test_relax_neb_bands_honors_max_concurrent_bands_and_atom_budget() -> None:
     """InFlightAutoBatcher caps active atoms when max_concurrent_bands / max_batch_atoms are set."""
     model = _AnalyticDoubleWellModel()
     relaxer = TorchSimBatchRelaxer(model=model, device="cpu", dtype=torch.float64)
     bands = [_double_well_band(y_offset=0.1 * (i + 1)) for i in range(4)]
 
-    # Each band has 5 images x 1 atom = 5 atoms; max_concurrent_bands=2 caps batch at <= 10 atoms.
     outs = relaxer.relax_neb_bands(
         bands,
         fmax=1e-3,
@@ -146,7 +223,7 @@ def test_relax_neb_bands_honors_max_concurrent_bands_and_atom_budget():
     assert model.max_batch_atoms_seen <= 10
 
 
-def test_relax_neb_bands_preserves_fixatoms_and_fixbondlengths():
+def test_relax_neb_bands_preserves_fixatoms_and_fixbondlengths() -> None:
     """FixAtoms and FixBondLengths attached to input band images hold throughout NEB."""
     relaxer = TorchSimBatchRelaxer(
         model=_AnalyticDoubleWellModel(), device="cpu", dtype=torch.float64
@@ -156,9 +233,9 @@ def test_relax_neb_bands_preserves_fixatoms_and_fixbondlengths():
         atoms = Atoms(
             "H3",
             positions=[
-                [0.5, 0.5, 0.0],  # frozen anchor atom
+                [0.5, 0.5, 0.0],
                 [x, 0.25 * (1.0 - x**2), 0.0],
-                [x, 0.25 * (1.0 - x**2), 0.8],  # rigid 0.8 A bond with atom 1
+                [x, 0.25 * (1.0 - x**2), 0.8],
             ],
             cell=[10.0, 10.0, 10.0],
             pbc=False,
@@ -175,7 +252,7 @@ def test_relax_neb_bands_preserves_fixatoms_and_fixbondlengths():
         assert float(img.get_distance(1, 2)) == pytest.approx(0.8, abs=1e-6)
 
 
-def test_relax_neb_bands_marks_nonfinite_forces_failed():
+def test_relax_neb_bands_marks_nonfinite_forces_failed() -> None:
     """Non-finite PES forces retire the band cleanly and mark failed=True."""
     relaxer = TorchSimBatchRelaxer(
         model=_AnalyticDoubleWellModel(emit_nan=True),
@@ -190,7 +267,7 @@ def test_relax_neb_bands_marks_nonfinite_forces_failed():
     assert out.error is not None and "non-finite" in out.error.lower()
 
 
-def test_relax_neb_bands_validates_inputs():
+def test_relax_neb_bands_validates_inputs() -> None:
     relaxer = TorchSimBatchRelaxer(
         model=_AnalyticDoubleWellModel(), device="cpu", dtype=torch.float64
     )
@@ -204,7 +281,9 @@ def test_relax_neb_bands_validates_inputs():
         )
 
 
-def test_relax_neb_bands_recovers_from_cuda_oom_by_splitting_bands(monkeypatch):
+def test_relax_neb_bands_recovers_from_cuda_oom_by_splitting_bands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """When same-batch retry still OOMs, relax_neb_bands splits the band list in half."""
     relaxer = TorchSimBatchRelaxer(
         model=_AnalyticDoubleWellModel(), device="cpu", dtype=torch.float64
@@ -216,7 +295,9 @@ def test_relax_neb_bands_recovers_from_cuda_oom_by_splitting_bands(monkeypatch):
     orig_once = relaxer._relax_neb_subset_once
     attempt_sizes: list[int] = []
 
-    def _oom_above_one_band(bands, **kw):
+    def _oom_above_one_band(
+        bands: list[list[Atoms]], **kw: Any
+    ) -> list[NebBandRelaxOutput]:
         attempt_sizes.append(len(bands))
         if len(bands) > 1:
             raise RuntimeError(SIMULATED_OOM)
@@ -228,13 +309,12 @@ def test_relax_neb_bands_recovers_from_cuda_oom_by_splitting_bands(monkeypatch):
         fmax=1e-2,
         max_steps=50,
     )
-    # Two 2-band attempts (initial + same_batch_retry=False), then split into 1 + 1.
     assert attempt_sizes == [2, 2, 1, 1]
     assert len(outs) == 2
     assert all(not out.failed and out.converged for out in outs)
 
 
-def test_evaluate_bands_single_point_fuses_all_bands_in_order():
+def test_evaluate_bands_single_point_fuses_all_bands_in_order() -> None:
     """evaluate_bands_single_point dispatches one fused relax_batch(steps=0) and preserves order."""
     counter = itertools.count()
     bands = [
@@ -247,7 +327,9 @@ def test_evaluate_bands_single_point_fuses_all_bands_in_order():
     calls: list[int] = []
 
     class _RecordingRelaxer:
-        def relax_batch(self, atoms_list, steps=0):
+        def relax_batch(
+            self, atoms_list: list[Atoms], steps: int = 0
+        ) -> list[tuple[float, Atoms]]:
             assert steps == 0
             calls.append(len(atoms_list))
             out = []
@@ -264,21 +346,23 @@ def test_evaluate_bands_single_point_fuses_all_bands_in_order():
 
 
 def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
-    cu3_triangle, cu3_linear, tmp_path
-):
+    cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
+) -> None:
     """The parallel runner forwards ``neb_interpolation_bond_tolerance_a``."""
     neb_cfg = _gas_neb_cfg(
         neb_prescreen_clash_distance=1.0,
         neb_interpolation_bond_tolerance_a=0.37,
     )
-    captured: dict = {}
+    captured: dict[str, Any] = {}
 
-    def _fake_interpolate(a1, a2, **kwargs):
+    def _fake_interpolate(a1: Atoms, a2: Atoms, **kwargs: Any) -> list[Atoms]:
         captured.update(kwargs)
         return [a1.copy(), a1.copy(), a2.copy()]
 
     class _StubRelaxer:
-        def relax_neb_bands(self, bands, **_kw):
+        def relax_neb_bands(
+            self, bands: list[list[Atoms]], **_kw: Any
+        ) -> list[NebBandRelaxOutput]:
             return [
                 NebBandRelaxOutput(
                     images=[img.copy() for img in band],
@@ -291,6 +375,7 @@ def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
                 for band in bands
             ]
 
+    stub_relaxer: Any = _StubRelaxer()
     with (
         patch(
             "scgo.ts_search.parallel_neb.prepare_neb_endpoints",
@@ -310,7 +395,7 @@ def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
             neb_cfg=neb_cfg,
             run_dir=tmp_path,
             rng=None,
-            relaxer=_StubRelaxer(),
+            relaxer=stub_relaxer,
             verbosity=0,
         )
 
@@ -318,7 +403,7 @@ def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
     assert captured["neb_interpolation_bond_tolerance_a"] == pytest.approx(0.37)
 
 
-def test_parallel_neb_hard_fail_skips_finalize(tmp_path):
+def test_parallel_neb_hard_fail_skips_finalize(tmp_path: Path) -> None:
     """Converged output reaches finalize; hard-failed output skips finalize."""
     a = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.3, 0.0, 0.0]], cell=[12, 12, 12])
     b = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.8, 0.0, 0.0]], cell=[12, 12, 12])
@@ -348,7 +433,7 @@ def test_parallel_neb_hard_fail_skips_finalize(tmp_path):
         )
     ]
 
-    def _fake_finalize_ok(res, _imgs, **_k):
+    def _fake_finalize_ok(res: dict[str, Any], _imgs: Any, **_k: Any) -> None:
         res["status"] = "success"
 
     with (
@@ -423,7 +508,9 @@ def test_parallel_neb_hard_fail_skips_finalize(tmp_path):
     assert "bad band endpoint" in str(results3[0]["error"])
 
 
-def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(monkeypatch):
+def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Exercise relax_neb_bands parameter validation, moiety MIC unwrap, max_steps=0, and single-band OOM."""
     relaxer = TorchSimBatchRelaxer(
         model=_AnalyticDoubleWellModel(),
@@ -468,7 +555,6 @@ def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(monkeypatch):
     assert unwrapped_fix[-1].positions[0, 0] == pytest.approx(-0.2)
     assert unwrapped_fix[-1].positions[1, 0] == pytest.approx(1.9)
 
-    # max_steps=0 with FixAtoms projects forces before/after neb_forces; max_batch_atoms exercises explicit cap.
     [sp_out] = relaxer.relax_neb_bands(
         [[p0, p1, p2]], fmax=0.05, max_steps=0, spring_constant=0.1, climb=False
     )
@@ -483,7 +569,6 @@ def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(monkeypatch):
     )
     assert capped_out.steps_taken >= 1
 
-    # Non-OOM RuntimeError propagates; persistent single-band CUDA OOM returns failed NebBandRelaxOutput.
     monkeypatch.setattr(
         relaxer,
         "_relax_neb_subset_once",
@@ -500,3 +585,86 @@ def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(monkeypatch):
     [oom_out] = relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2)
     assert oom_out.failed is True
     assert SIMULATED_OOM in str(oom_out.error)
+
+
+def test_two_stage_partial_nan_slices_surviving_bands_directly_into_stage2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Surviving Stage-1 bands proceed directly to Stage 2 without restarting from step 0."""
+    relaxer = TorchSimBatchRelaxer(
+        model=_AnalyticDoubleWellModel(),
+        device="cpu",
+        dtype=torch.float64,
+        init_kwargs={"cell_filter": None, "scalar_pressure": 0.0, "dt_start": 0.05},
+        optimizer_kwargs={"dt_max": 0.2},
+        runner_kwargs={"steps_between_swaps": 2},
+    )
+    band_bad = _double_well_band(n_images=3)
+    band_good = _double_well_band(n_images=3)
+
+    calls: list[tuple[int, bool, float]] = []
+
+    def _fake_run_neb_stage(
+        state_in: Any,
+        *,
+        n_bands: int,
+        band_atoms: Any,
+        fmax: float,
+        stage_max_steps: Any,
+        spring_constant: Any,
+        climb: bool,
+        band_caps: Any,
+        max_concurrent_bands: Any,
+        max_batch_atoms: Any,
+    ) -> tuple[Any, list[int]]:
+        _ = (
+            band_atoms,
+            stage_max_steps,
+            spring_constant,
+            band_caps,
+            max_concurrent_bands,
+            max_batch_atoms,
+        )
+        calls.append((int(n_bands), bool(climb), float(fmax)))
+        st_out = relaxer._ts.SimState.from_state(state_in)
+        if not climb:
+            assert int(n_bands) == 2
+            pos = st_out.positions.clone()
+            pos[1, :] = float("nan")
+            pos[4, 0] = 0.12345
+            st_out.positions = pos
+            forces = torch.full_like(pos, 0.2)
+            forces[1, :] = float("nan")
+            st_out.forces = forces
+            st_out.energy = torch.tensor(
+                [0.0, float("nan"), 0.0, 0.0, 0.4, 0.0],
+                dtype=pos.dtype,
+                device=pos.device,
+            )
+            return st_out, [12, 12]
+        assert int(n_bands) == 1
+        assert float(st_out.positions[1, 0]) == pytest.approx(0.12345)
+        st_out.forces = torch.zeros_like(st_out.positions)
+        st_out.energy = torch.tensor(
+            [0.0, 0.35, 0.0],
+            dtype=st_out.positions.dtype,
+            device=st_out.positions.device,
+        )
+        return st_out, [18]
+
+    monkeypatch.setattr(relaxer, "_run_neb_stage", _fake_run_neb_stage)
+    outputs = relaxer.relax_neb_bands(
+        [band_bad, band_good],
+        fmax=0.05,
+        max_steps=90,
+        spring_constant=0.2,
+        climb=True,
+        two_stage=True,
+    )
+    assert len(calls) == 2
+    assert calls[0][0] == 2 and calls[0][1] is False
+    assert calls[1][0] == 1 and calls[1][1] is True
+    assert outputs[0].failed is True
+    assert outputs[1].failed is False
+    assert outputs[1].converged is True
+    assert outputs[1].steps_taken == 30

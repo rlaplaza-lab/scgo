@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from ase import Atoms
 from ase.data import atomic_numbers
 from ase.geometry import find_mic
-from numpy.random import default_rng
+from numpy.random import Generator, default_rng
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs
@@ -34,12 +35,18 @@ from scgo.surface.presets import (
 _NO_DB_GLOB = "tests/__no_such_db__.db"
 
 
-def _pt_blmin(slab, composition) -> dict:
+def _pt_blmin(slab: Atoms, composition: list[str]) -> dict[tuple[int, int], float]:
     zs = list(slab.get_atomic_numbers()) + [atomic_numbers[s] for s in composition]
     return build_blmin_from_zs(zs, ratio=0.7)
 
 
-def _deposit(composition, slab, blmin, rng, cfg):
+def _deposit(
+    composition: list[str],
+    slab: Atoms,
+    blmin: dict[tuple[int, int], float],
+    rng: Generator,
+    cfg: SurfaceSystemConfig,
+) -> Atoms | None:
     return create_deposited_cluster(
         composition,
         slab,

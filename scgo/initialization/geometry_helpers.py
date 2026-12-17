@@ -58,7 +58,6 @@ from .initialization_config import (
     CONVEX_HULL_VOLUME_TOLERANCE,
     KDTREE_THRESHOLD,
     LINEAR_GEOMETRY_TOLERANCE,
-    SMART_FILTERING_PERTURBATION_SCALE,
 )
 
 ExtentKind = Literal["insufficient", "linear", "planar", "3d"]
@@ -280,7 +279,8 @@ def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
 
     try:
         hull = _get_cached_hull(positions)
-        if hull.volume < CONVEX_HULL_VOLUME_TOLERANCE:
+        volume_scale = max(1e-12, scale**1.5)
+        if hull.volume < CONVEX_HULL_VOLUME_TOLERANCE * volume_scale:
             return ClusterExtent(
                 kind="planar",
                 vertices=_planar_vertices(),
@@ -328,54 +328,87 @@ def try_convex_hull(positions: np.ndarray) -> ConvexHull | None:
     return extent.hull
 
 
-def _adjust_bond_distance_for_facet_geometry(
-    bond_distance: float,
-    min_centroid_dist: float,
-    max_centroid_dist: float,
-    min_connectivity_dist: float | None,
-    max_connectivity_dist: float | None,
-) -> float:
-    """Adjust bond distance based on facet geometry constraints.
+def _trilaterate_facet_cap(
+    vertex_positions: np.ndarray,
+    target_dists: np.ndarray,
+    outward_normal: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Closed-form 3-sphere tetrahedral cap (or 2-sphere bridge arc on obtuse/wide facets).
 
-    Caps the bond distance so that a new atom placed along the facet normal
-    stays within ``max_connectivity_dist`` of the closest facet vertex, and
-    raises it again when the geometry allows keeping the atom at least
-    ``min_connectivity_dist`` away from the farthest facet vertex. Facets whose
-    closest vertex already sits beyond ``max_connectivity_dist``, and calls
-    without both connectivity bounds, leave the bond distance unchanged.
-
-    Args:
-        bond_distance: Initial bond distance for placement
-        min_centroid_dist: Minimum distance from centroid to facet vertices
-        max_centroid_dist: Maximum distance from centroid to facet vertices
-        min_connectivity_dist: Minimum connectivity distance threshold
-        max_connectivity_dist: Maximum connectivity distance threshold
-
-    Returns:
-        Adjusted bond distance that satisfies geometry constraints
+    Returns ``(cap_position, tangent_u, tangent_v)`` so optional diversity jitter
+    remains tangential to the facet plane rather than pushing into vertices.
     """
-    adjusted_bond_distance = bond_distance
-    if (
-        min_connectivity_dist is not None
-        and max_connectivity_dist is not None
-        and min_centroid_dist < max_connectivity_dist
-    ):
-        # Calculate maximum bond_distance that ensures connectivity
-        # Use strict constraint: no relaxation of connectivity threshold
-        max_bond_from_geometry = np.sqrt(
-            max_connectivity_dist**2 - min_centroid_dist**2
+    p0, p1, p2 = (
+        np.asarray(vertex_positions[0], dtype=float),
+        np.asarray(vertex_positions[1], dtype=float),
+        np.asarray(vertex_positions[2], dtype=float),
+    )
+    d0, d1, d2 = (
+        float(target_dists[0]),
+        float(target_dists[1]),
+        float(target_dists[2]),
+    )
+    d_mean = max(1e-6, (d0 + d1 + d2) / 3.0)
+    n_hat = normalize_or(outward_normal)
+
+    e10 = p1 - p0
+    x1 = float(np.linalg.norm(e10))
+    u = e10 / x1 if x1 > 1e-12 else _perpendicular_unit(n_hat)
+    v = normalize_or(np.cross(n_hat, u))
+    if x1 <= 1e-12:
+        centroid = (p0 + p1 + p2) / 3.0
+        return centroid + n_hat * d_mean, u, v
+
+    e20 = p2 - p0
+    x2 = float(np.dot(e20, u))
+    y2 = float(np.dot(e20, v))
+    if abs(y2) > 1e-12:
+        x = (d0 * d0 - d1 * d1 + x1 * x1) / (2.0 * x1)
+        y = (d0 * d0 - d2 * d2 + x2 * x2 + y2 * y2 - 2.0 * x2 * x) / (2.0 * y2)
+        h_sq = d0 * d0 - (x * x + y * y)
+        if h_sq >= (0.18 * d_mean) ** 2:
+            cap = p0 + x * u + y * v + float(np.sqrt(h_sq)) * n_hat
+            return cap, u, v
+
+    # Wide or obtuse facet where 3 spheres do not intersect above the facet:
+    # solve the 2-sphere bridge circle on the shortest edge tilted outward.
+    verts = (p0, p1, p2)
+    dists = (d0, d1, d2)
+    edges = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
+    a, b, c = min(edges, key=lambda t: float(np.linalg.norm(verts[t[1]] - verts[t[0]])))
+    pa, pb, pc = verts[a], verts[b], verts[c]
+    da, db = dists[a], dists[b]
+    eab = pb - pa
+    ell = max(float(np.linalg.norm(eab)), 1e-12)
+    u_ab = eab / ell
+    # If even the shortest hull edge spans a wide pocket (ell >= 0.96 * (da + db)),
+    # cap a vertex tilted inward across the facet plane (still outside the
+    # supporting hyperplane n_hat) so growth fills wide facets compactly rather
+    # than extending spikes.
+    if ell >= 0.96 * (da + db):
+        centroid = (p0 + p1 + p2) / 3.0
+        inward_tan = (centroid - pa) - float(np.dot(centroid - pa, n_hat)) * n_hat
+        in_norm = float(np.linalg.norm(inward_tan))
+        cap_dir = (
+            normalize_or(0.65 * n_hat + 0.75 * (inward_tan / in_norm), fallback=n_hat)
+            if in_norm > 1e-12
+            else n_hat
         )
-        if max_bond_from_geometry > 0:
-            adjusted_bond_distance = min(bond_distance, max_bond_from_geometry)
-            # Also ensure it's at least the minimum if possible
-            if min_centroid_dist < min_connectivity_dist:
-                diff_sq = min_connectivity_dist**2 - max_centroid_dist**2
-                if diff_sq > 0:
-                    min_bond_from_geometry = np.sqrt(diff_sq)
-                    adjusted_bond_distance = max(
-                        adjusted_bond_distance, min_bond_from_geometry
-                    )
-    return adjusted_bond_distance
+        return pa + da * cap_dir, u, v
+    t_ax = float(
+        np.clip((da * da - db * db + ell * ell) / (2.0 * ell), 0.1 * ell, 0.9 * ell)
+    )
+    if da * da <= t_ax * t_ax:
+        return pa + da * n_hat, u, v
+    r_perp = float(np.sqrt(max((0.25 * d_mean) ** 2, da * da - t_ax * t_ax)))
+    mid = pa + t_ax * u_ab
+    away = mid - pc
+    away_tan = away - np.dot(away, u_ab) * u_ab - np.dot(away, n_hat) * n_hat
+    away_norm = float(np.linalg.norm(away_tan))
+    tilt = n_hat + (0.30 * (away_tan / away_norm) if away_norm > 1e-12 else 0.0)
+    tilt = tilt - np.dot(tilt, u_ab) * u_ab
+    bridge_dir = normalize_or(tilt, fallback=n_hat)
+    return mid + r_perp * bridge_dir, u_ab, normalize_or(np.cross(bridge_dir, u_ab))
 
 
 def compute_bond_distance_params(
@@ -490,39 +523,34 @@ def _compute_facet_properties(
     return facet_properties
 
 
-def _compute_facet_placement_base(
-    centroid: np.ndarray,
-    min_centroid_dist: float,
+def _facet_cap_target_distances(
+    simplex_indices: np.ndarray | None,
+    radii: np.ndarray | None,
+    bond_distance: float,
+    min_connectivity_dist: float | None,
     max_connectivity_dist: float | None,
-    positions: np.ndarray,
-    hull: ConvexHull | None,
-    original_facet_idx: int | None,
+    bond_thresholds: np.ndarray | None,
+    clash_scale: float,
 ) -> np.ndarray:
-    """Return placement anchor on a facet (centroid, or interpolated toward nearest vertex)."""
-    facet_size_ratio = (
-        min_centroid_dist / max_connectivity_dist
-        if max_connectivity_dist is not None and max_connectivity_dist > 0
-        else 0.0
-    )
-    if (
-        facet_size_ratio > 0.6
-        and hull is not None
-        and original_facet_idx is not None
-        and original_facet_idx < len(hull.simplices)
-    ):
-        facet_vertex_positions = positions[hull.simplices[original_facet_idx]]
-        vertex_dists = np.linalg.norm(facet_vertex_positions - centroid, axis=1)
-        nearest_vertex = facet_vertex_positions[int(np.argmin(vertex_dists))]
-
-        if facet_size_ratio <= 1.0:
-            interpolation_factor = (facet_size_ratio - 0.6) / 0.4 * 0.5
-        else:
-            interpolation_factor = min(1.0, 0.5 + (facet_size_ratio - 1.0) / 0.5 * 0.5)
-        return (
-            centroid * (1.0 - interpolation_factor)
-            + nearest_vertex * interpolation_factor
+    """Per-vertex target bond lengths for 3-sphere facet trilateration."""
+    if radii is None or simplex_indices is None:
+        return np.full(3, float(bond_distance), dtype=float)
+    v_radii = np.asarray(radii[simplex_indices], dtype=float)
+    mean_r = max(float(np.mean(radii)), 1e-6)
+    scale = float(bond_distance) / mean_r
+    targets = v_radii * scale
+    floors = v_radii * clash_scale * 1.02
+    if bond_thresholds is not None:
+        ceils = np.asarray(bond_thresholds[simplex_indices], dtype=float) * 0.98
+    elif max_connectivity_dist is not None:
+        ceils = np.full(3, float(max_connectivity_dist) * 0.98, dtype=float)
+    else:
+        ceils = np.maximum(targets, floors)
+    if min_connectivity_dist is not None:
+        floors = np.maximum(
+            floors, min(float(min_connectivity_dist), float(np.min(ceils)))
         )
-    return centroid
+    return np.clip(targets, np.minimum(floors, ceils), ceils)
 
 
 def _filter_safe_facets_for_placement(
@@ -540,42 +568,8 @@ def _filter_safe_facets_for_placement(
     hull: ConvexHull | None = None,
     facet_order: Sequence[int] | None = None,
 ) -> list[int]:
-    """Filter facets that can safely accommodate atom placement.
-
-    Analyzes facet geometry to determine which facets can safely have an atom
-    placed on them without clashes or connectivity issues. This avoids
-    trial-and-error approaches.
-
-    The 1.5x connectivity pre-skip (facets whose nearest vertex sits well beyond
-    the connectivity threshold) is applied once by the caller before this filter
-    runs, so it is not repeated here.
-
-    Args:
-        facet_properties: List of (centroid, normal, area, (min_dist, max_dist))
-            for each facet, already sorted and pre-skipped by the caller.
-        bond_distance: Target bond distance for placement.
-        min_connectivity_dist: Minimum connectivity distance threshold.
-        max_connectivity_dist: Maximum connectivity distance threshold.
-        min_distance_factor: Factor for minimum distance checks.
-        radii: Per-existing-atom sum of the new atom's covalent radius and the
-            existing atom's covalent radius (``new_atom_radius + r_existing``),
-            reused from the caller's single precomputation. ``None`` disables the
-            clash/connectivity checks (every facet is then treated as safe).
-        positions: Array of existing atom positions.
-        connectivity_factor: Connectivity multiplier (float or dict). Defaults to
-            CONNECTIVITY_FACTOR.
-        bond_thresholds: Per-existing-atom bond cutoff for the atom being placed.
-            When set, a facet is connected only if some neighbor is inside its
-            own pair threshold.
-        hull: Optional convex hull for large-facet vertex interpolation.
-        facet_order: Optional mapping from ``facet_properties`` index to
-            ``hull.simplices`` index.
-
-    Returns:
-        List of facet indices that are safe for placement.
-    """
+    """Filter facets whose trilaterated cap satisfies clash and connectivity bounds."""
     if radii is None or min_distance_factor is None:
-        # No per-atom radius information: every facet is treated as safe.
         return list(range(len(facet_properties)))
 
     cf = normalize_connectivity_factor(connectivity_factor)
@@ -584,36 +578,33 @@ def _filter_safe_facets_for_placement(
     safe_facet_indices = []
 
     for idx, prop in enumerate(facet_properties):
-        centroid, normal, _area, (min_centroid_dist, max_centroid_dist) = prop
-
-        # Adjust bond_distance based on facet geometry
-        adjusted_bond_distance = _adjust_bond_distance_for_facet_geometry(
-            bond_distance,
-            min_centroid_dist,
-            max_centroid_dist,
-            min_connectivity_dist,
-            max_connectivity_dist,
-        )
-
+        centroid, normal, _area, _dists = prop
         original_facet_idx = (
             facet_order[idx]
             if facet_order is not None and idx < len(facet_order)
             else None
         )
-        placement_base = _compute_facet_placement_base(
-            centroid,
-            min_centroid_dist,
-            max_connectivity_dist,
-            positions,
-            hull,
-            original_facet_idx,
-        )
+        if (
+            hull is not None
+            and original_facet_idx is not None
+            and original_facet_idx < len(hull.simplices)
+        ):
+            simplex = hull.simplices[original_facet_idx]
+            v_targets = _facet_cap_target_distances(
+                simplex,
+                radii,
+                bond_distance,
+                min_connectivity_dist,
+                max_connectivity_dist,
+                bond_thresholds,
+                clash_scale,
+            )
+            expected_pos, _, _ = _trilaterate_facet_cap(
+                positions[simplex], v_targets, normal
+            )
+        else:
+            expected_pos = centroid + normal * bond_distance
 
-        # Calculate expected placement position (without perturbation for analysis)
-        expected_pos = placement_base + normal * adjusted_bond_distance
-
-        # Single vectorized pass over existing atoms for both the clash and
-        # connectivity checks (replaces the previous two Python atom loops).
         dists = np.linalg.norm(positions - expected_pos, axis=1)
         if np.any(dists < radii * clash_scale):
             continue
@@ -719,20 +710,6 @@ def _generate_batch_positions_on_convex_hull(
     )
     sorted_facet_properties = [facet_properties[i] for i in facet_order]
     sorted_areas = np.array([prop[2] for prop in sorted_facet_properties])
-
-    # Single, shared 1.5x connectivity pre-skip: facets whose nearest vertex is
-    # well beyond the connectivity threshold are extremely unlikely to yield a
-    # valid placement, so drop them once here instead of re-testing per facet.
-    if max_connectivity_dist is not None:
-        kept = [
-            i
-            for i, prop in enumerate(sorted_facet_properties)
-            if prop[3][0] <= max_connectivity_dist * 1.5
-        ]
-        sorted_facet_properties = [sorted_facet_properties[i] for i in kept]
-        facet_order = [facet_order[i] for i in kept]
-        sorted_areas = sorted_areas[kept]
-
     n_facets = len(sorted_facet_properties)
 
     # Pre-filter facets if smart filtering is enabled
@@ -791,76 +768,54 @@ def _generate_batch_positions_on_convex_hull(
             else:
                 selected_indices = list(range(n_to_select))
 
-    # Generate candidate positions for selected facets
+    # Generate candidate positions for selected facets via closed-form 3-sphere trilateration
     candidates = []
-    perturbation_scale = CONVEX_HULL_PERTURBATION_SCALE
+    clash_scale_eff = (
+        effective_clash_factor(min_distance_factor)
+        if min_distance_factor is not None
+        else BLMIN_RATIO_DEFAULT
+    )
+    tangent_jitter_sigma = min(
+        CONVEX_HULL_PERTURBATION_SCALE, 0.04 * max(bond_distance, 0.5)
+    )
 
     for idx in selected_indices:
-        (
-            chosen_centroid,
-            chosen_normal,
-            _area,
-            (
-                min_centroid_dist,
-                max_centroid_dist,
-            ),
-        ) = sorted_facet_properties[idx]
-        placement_base = _compute_facet_placement_base(
-            chosen_centroid,
-            min_centroid_dist,
-            max_connectivity_dist,
-            positions,
-            hull,
-            facet_order[idx],
+        chosen_centroid, chosen_normal, _area, (min_centroid_dist, _max_cd) = (
+            sorted_facet_properties[idx]
         )
-
-        # Adjust bond_distance based on facet geometry if constraints are provided
-        adjusted_bond_distance = _adjust_bond_distance_for_facet_geometry(
-            bond_distance,
-            min_centroid_dist,
-            max_centroid_dist,
-            min_connectivity_dist,
-            max_connectivity_dist,
-        )
-
-        # Use more conservative perturbation when close to connectivity limit
-        effective_perturbation_scale = perturbation_scale
-        if (
-            max_connectivity_dist is not None
-            and min_centroid_dist > max_connectivity_dist * 0.8
-        ):
-            # Reduce perturbation when close to connectivity limit
-            effective_perturbation_scale = perturbation_scale * 0.5
-
-        if smart_facet_filtering:
-            perturbation = rng.standard_normal(3) * (
-                effective_perturbation_scale * SMART_FILTERING_PERTURBATION_SCALE
+        simplex_idx = facet_order[idx]
+        if simplex_idx < len(hull.simplices):
+            simplex = hull.simplices[simplex_idx]
+            v_targets = _facet_cap_target_distances(
+                simplex,
+                radii,
+                bond_distance,
+                min_connectivity_dist,
+                max_connectivity_dist,
+                bond_thresholds,
+                clash_scale_eff,
+            )
+            exact_cap, tan_u, tan_v = _trilaterate_facet_cap(
+                positions[simplex], v_targets, chosen_normal
             )
         else:
-            perturbation = rng.standard_normal(3) * effective_perturbation_scale
+            exact_cap = chosen_centroid + chosen_normal * bond_distance
+            tan_u = _perpendicular_unit(chosen_normal)
+            tan_v = normalize_or(np.cross(chosen_normal, tan_u))
 
-        candidate_pos = (
-            placement_base + chosen_normal * adjusted_bond_distance + perturbation
-        )
+        jitter_2d = rng.standard_normal(2) * tangent_jitter_sigma
+        candidate_pos = exact_cap + jitter_2d[0] * tan_u + jitter_2d[1] * tan_v
 
         if not _validate_candidate(candidate_pos):
-            if (
-                max_connectivity_dist is not None
-                and min_centroid_dist > max_connectivity_dist * 0.7
-                and min_distance_factor is not None
-                and new_atom_radius is not None
-            ):
-                min_dist_to_existing = float(
-                    np.linalg.norm(positions - candidate_pos, axis=1).min()
-                )
+            if _validate_candidate(exact_cap):
+                candidate_pos = exact_cap
+            else:
                 logger.debug(
-                    "Candidate rejected: min_dist=%.3f, "
-                    "min_centroid_dist=%.3f, max_conn=%.3f",
-                    min_dist_to_existing,
+                    "Candidate rejected on facet (min_centroid_dist=%.3f, max_conn=%s)",
                     min_centroid_dist,
                     max_connectivity_dist,
                 )
-            continue
+                continue
 
         candidates.append(candidate_pos)
 
@@ -1364,7 +1319,7 @@ class StructureDiagnostics:
         suggested_connectivity_factor: float,
         summary: str,
         disconnection_message: str = "",
-    ):
+    ) -> None:
         self.is_valid = is_valid
         self.has_clashes = has_clashes
         self.is_disconnected = is_disconnected

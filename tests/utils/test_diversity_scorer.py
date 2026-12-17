@@ -143,8 +143,36 @@ def test_diversity_scorer_average_dissimilarity():
 
     score = scorer.score(candidate)
 
-    # Exact analytical dissimilarity: 0.5 * ((2.0 + 0.5 * 2.0) + (1.0 + 0.5 * 1.0)) = 2.25
-    assert score == pytest.approx(2.25)
+    # Normalized dissimilarity:
+    # ref1 (d=1): cum_diff = 2/1 = 2.0, max_diff/d_cov = 2.0/2.72
+    # ref2 (d=2): cum_diff = 1/2 = 0.5, max_diff/d_cov = 1.0/2.72
+    expected = 0.5 * ((2.0 + 0.5 * (2.0 / 2.72)) + (0.5 + 0.5 * (1.0 / 2.72)))
+    assert score == pytest.approx(expected)
+    assert score == pytest.approx(scorer._score_pairwise(candidate), rel=1e-12)
+
+
+def test_diversity_scorer_vectorized_matches_pairwise_for_alloy_and_blocks(rng):
+    """Vectorized DiversityScorer.score must match _score_pairwise exactly."""
+    from scgo.utils.comparators import ComparatorBlocks
+
+    refs = [Atoms("Pt3Au2", positions=rng.random((5, 3)) * 5.0) for _ in range(6)]
+    cand = Atoms("Pt3Au2", positions=rng.random((5, 3)) * 5.0)
+    scorer = DiversityScorer(refs, PureInteratomicDistanceComparator(n_top=5))
+    assert scorer.score(cand) == pytest.approx(
+        scorer._score_pairwise(cand), rel=1e-12, abs=1e-12
+    )
+
+    blocks = ComparatorBlocks.from_ranges([("mobile_slab", 0, 2), ("deposit", 2, 5)])
+    block_comp = PureInteratomicDistanceComparator(
+        n_top=5,
+        blocks=blocks,
+        component_weights={"mobile_slab": 0.2, "deposit": 1.0},
+        cross_weight=1.0,
+    )
+    block_scorer = DiversityScorer(refs, block_comp)
+    assert block_scorer.score(cand) == pytest.approx(
+        block_scorer._score_pairwise(cand), rel=1e-12, abs=1e-12
+    )
 
 
 def test_diversity_scorer_len():

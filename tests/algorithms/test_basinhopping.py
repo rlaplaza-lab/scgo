@@ -1,0 +1,536 @@
+"""Tests for basin-hopping global optimization moves, calculator retention, validation, and frame coherence."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import ase.db
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.build import fcc111
+from ase.calculators.emt import EMT
+from numpy.random import Generator
+
+from scgo.algorithms import basinhopping_go
+from scgo.algorithms.basinhopping_go import _move_atoms, bh_go
+from scgo.exceptions import SCGOValidationError
+from scgo.metadata.atoms import get_tag
+from scgo.system_types import get_system_policy
+from scgo.utils.helpers import perform_local_relaxation
+from tests.helpers import _pt3_with_calc
+
+# Effectively always accept the trial in the Metropolis step.
+_ALWAYS_ACCEPT_TEMPERATURE = 1e6
+
+
+def test_accepted_structure_keeps_calculator_for_next_move(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accepted BH structures retain the live run calculator across iterations."""
+    atoms, calc = _pt3_with_calc()
+    seen_calcs: list[object] = []
+    real_move = basinhopping_go._move_atoms
+
+    def _spy_move(atoms_in: Atoms, *args: Any, **kwargs: Any) -> Any:
+        seen_calcs.append(atoms_in.calc)
+        return real_move(atoms_in, *args, **kwargs)
+
+    monkeypatch.setattr(basinhopping_go, "_move_atoms", _spy_move)
+
+    minima = bh_go(
+        atoms=atoms,
+        output_dir=str(tmp_path / "bh_calc"),
+        niter=3,
+        temperature=_ALWAYS_ACCEPT_TEMPERATURE,
+        dr=0.3,
+        niter_local_relaxation=3,
+        verbosity=0,
+        rng=np.random.default_rng(0),
+    )
+
+    assert isinstance(minima, list)
+    assert len(seen_calcs) == 3
+    assert all(c is not None for c in seen_calcs)
+    assert all(c is calc for c in seen_calcs[1:])
+
+
+def test_force_based_move_survives_accepted_copy(tmp_path: Path) -> None:
+    """``highest_force`` evaluates forces using the live calculator on accepted structures."""
+    atoms, _calc = _pt3_with_calc()
+
+    minima = bh_go(
+        atoms=atoms,
+        output_dir=str(tmp_path / "bh_forces"),
+        niter=3,
+        temperature=_ALWAYS_ACCEPT_TEMPERATURE,
+        dr=0.3,
+        move_strategy="highest_force",
+        niter_local_relaxation=3,
+        verbosity=0,
+        rng=np.random.default_rng(1),
+    )
+
+    assert isinstance(minima, list)
+    assert len(minima) >= 1
+
+
+def _patch_validation_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_on_call: int,
+) -> dict[str, int]:
+    """Make ``validate_minimum_structure`` raise once, on ``fail_on_call``."""
+    calls = {"n": 0}
+    real = basinhopping_go.validate_minimum_structure
+
+    def _flaky(atoms: Atoms, **kwargs: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] == fail_on_call:
+            raise SCGOValidationError("injected invalid trial structure")
+        real(atoms, **kwargs)
+
+    monkeypatch.setattr(basinhopping_go, "validate_minimum_structure", _flaky)
+    return calls
+
+
+def test_bh_run_completes_when_one_trial_is_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    rng: Generator,
+) -> None:
+    """An invalid trial is rejected and the remaining iterations still run."""
+    calls = _patch_validation_failure(monkeypatch, fail_on_call=3)
+
+    with caplog.at_level(logging.DEBUG, logger="scgo.algorithms.basinhopping_go"):
+        minima = bh_go(
+            atoms=_pt3_with_calc()[0],
+            output_dir=str(tmp_path / "bh_invalid"),
+            niter=3,
+            temperature=0.0,
+            dr=0.3,
+            niter_local_relaxation=3,
+            verbosity=2,
+            rng=rng,
+        )
+
+    assert calls["n"] == 7
+    assert isinstance(minima, list)
+    assert len(minima) >= 1
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("rejecting invalid trial structure" in msg for msg in messages)
+
+
+def test_bh_run_completes_when_last_trial_is_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    """A rejected final trial still yields the minima collected so far."""
+    calls = _patch_validation_failure(monkeypatch, fail_on_call=5)
+
+    minima = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=str(tmp_path / "bh_invalid_last"),
+        niter=2,
+        temperature=0.0,
+        dr=0.3,
+        niter_local_relaxation=3,
+        verbosity=0,
+        rng=rng,
+    )
+
+    assert calls["n"] == 5
+    assert isinstance(minima, list)
+    assert len(minima) >= 1
+
+
+def test_bh_invalid_initial_seed_does_not_poison_later_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    """An invalid initial seed stays as walk start while later trials remain returnable."""
+    calls = _patch_validation_failure(monkeypatch, fail_on_call=1)
+
+    minima = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=str(tmp_path / "bh_bad_seed"),
+        niter=2,
+        temperature=0.0,
+        dr=0.3,
+        niter_local_relaxation=3,
+        verbosity=0,
+        rng=rng,
+        deduplicate=False,
+    )
+
+    assert calls["n"] >= 2
+    assert len(minima) >= 1
+    assert all(
+        bool(get_tag(atoms, "ga_eligible", default=False)) for _, atoms in minima
+    )
+
+
+def test_bh_go_clean_false_reuses_existing_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    """clean=False inserts and relaxes caller atoms even after a rejected Run 1 trial."""
+    out_dir = str(tmp_path / "bh_reuse")
+    _patch_validation_failure(monkeypatch, fail_on_call=3)
+    first = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=out_dir,
+        niter=1,
+        dr=0.15,
+        niter_local_relaxation=2,
+        verbosity=0,
+        run_id="run_1",
+        clean=True,
+        rng=rng,
+    )
+    assert len(first) == 1
+
+    monkeypatch.undo()
+    atoms2 = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.45, 0.0, 0.0], [4.90, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    atoms2.calc = EMT()
+    second = bh_go(
+        atoms=atoms2,
+        output_dir=out_dir,
+        niter=1,
+        dr=0.01,
+        temperature=0.0,
+        niter_local_relaxation=1,
+        verbosity=0,
+        run_id="run_2",
+        clean=False,
+        rng=rng,
+    )
+    assert len(second) >= 1
+    assert all(get_tag(a, "run_id") == "run_2" for _, a in second)
+    assert all(a.get_distance(0, 2) > 4.0 for _, a in second)
+
+    with ase.db.connect(str(tmp_path / "bh_reuse" / "bh_go.db")) as conn:
+        relaxed_gaids = {r.gaid for r in conn.select(relaxed=1) if hasattr(r, "gaid")}
+        orphan_unrelaxed = [
+            r
+            for r in conn.select(relaxed=0)
+            if hasattr(r, "gaid") and r.gaid not in relaxed_gaids
+        ]
+        assert orphan_unrelaxed
+        assert all(int(getattr(r, "extinct", 0)) == 1 for r in orphan_unrelaxed)
+
+
+def test_bh_go_preserve_trial_none_counts_rejected_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    """If preserve_mutant_symmetry returns None, bh_go skips the trial and counts it."""
+    timings: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        basinhopping_go,
+        "preserve_mutant_symmetry",
+        lambda *_args, **_kwargs: None,
+    )
+    minima = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=str(tmp_path / "bh_preserve_none"),
+        niter=3,
+        dr=0.2,
+        niter_local_relaxation=2,
+        verbosity=0,
+        timing_collector=timings,
+        rng=rng,
+    )
+    assert len(minima) == 1
+    assert timings[-1]["counters"]["rejected_invalid"] == 3
+
+
+def test_bh_go_deduplicate_false_sorts_by_fitness(
+    tmp_path: Path, rng: Generator
+) -> None:
+    """deduplicate=False still sorts minima by fitness (e.g. high_energy descending)."""
+    minima = bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=str(tmp_path / "bh_nodup_sort"),
+        niter=3,
+        dr=0.3,
+        temperature=1e6,
+        niter_local_relaxation=2,
+        fitness_strategy="high_energy",
+        deduplicate=False,
+        verbosity=0,
+        rng=rng,
+    )
+    assert len(minima) >= 2
+    energies = [float(e) for e, _ in minima]
+    assert energies == sorted(energies, reverse=True)
+
+
+def test_move_atoms_tag_groups_supports_force_strategies() -> None:
+    """_move_atoms with move_by_tag_groups=True ranks groups by force magnitude."""
+    atoms = Atoms(
+        "Pt4",
+        positions=[[0, 0, 0], [2.5, 0, 0], [0, 5.0, 0], [2.5, 5.0, 0]],
+        cell=[15, 15, 15],
+        pbc=False,
+    )
+    atoms.set_tags([0, 0, 1, 1])
+    forces = np.array(
+        [
+            [0.01, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+        ]
+    )
+
+    moved_high, desc_high = basinhopping_go._move_atoms(
+        atoms,
+        dr=0.2,
+        move_fraction=0.5,
+        move_strategy="highest_force",
+        rng=np.random.default_rng(0),
+        move_by_tag_groups=True,
+        recenter_com=False,
+        forces=forces,
+    )
+    assert desc_high == "Moved_atoms: [3,4]"
+    assert np.allclose(moved_high.positions[:2], atoms.positions[:2])
+    assert not np.allclose(moved_high.positions[2:], atoms.positions[2:])
+
+    moved_low, desc_low = basinhopping_go._move_atoms(
+        atoms,
+        dr=0.2,
+        move_fraction=0.5,
+        move_strategy="lowest_force",
+        rng=np.random.default_rng(0),
+        move_by_tag_groups=True,
+        recenter_com=False,
+        forces=forces,
+    )
+    assert desc_low == "Moved_atoms: [1,2]"
+    assert not np.allclose(moved_low.positions[:2], atoms.positions[:2])
+    assert np.allclose(moved_low.positions[2:], atoms.positions[2:])
+
+
+def test_move_atoms_skips_com_recenter_on_surface(rng: Generator) -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    z0 = float(slab.get_positions()[:, 2].max() + 1.5)
+    atoms = slab.copy() + Atoms("Pt2", positions=[[0.5, 0.5, z0], [1.5, 0.6, z0]])
+    movable = [len(slab), len(slab) + 1]
+    slab_pos_before = atoms.get_positions()[: len(slab)].copy()
+
+    moved, _desc = _move_atoms(
+        atoms,
+        dr=0.8,
+        move_fraction=1.0,
+        rng=rng,
+        movable_indices=movable,
+        recenter_com=False,
+    )
+    assert (
+        np.linalg.norm(moved.get_positions()[movable] - atoms.get_positions()[movable])
+        > 1e-6
+    )
+    np.testing.assert_allclose(moved.get_positions()[: len(slab)], slab_pos_before)
+
+
+def test_move_atoms_recenters_com_for_gas(rng: Generator) -> None:
+    atoms = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.2, 2.1, 0.0]],
+        cell=[20, 20, 20],
+        pbc=False,
+    )
+    com_before = atoms.get_center_of_mass().copy()
+    moved, _desc = _move_atoms(
+        atoms,
+        dr=0.5,
+        move_fraction=1.0,
+        rng=rng,
+        recenter_com=True,
+    )
+    np.testing.assert_allclose(moved.get_center_of_mass(), com_before, atol=1e-8)
+
+
+def test_move_atoms_single_tag_group_displaces_rigidly(rng: Generator) -> None:
+    atoms = Atoms(
+        "OHH",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [-0.24, 0.93, 0.0]],
+        cell=[20, 20, 20],
+        pbc=False,
+    )
+    atoms.set_tags([1, 1, 1])
+    before = atoms.get_positions().copy()
+    moved, desc = _move_atoms(
+        atoms,
+        dr=0.5,
+        move_fraction=1.0,
+        rng=rng,
+        movable_indices=[0, 1, 2],
+        move_by_tag_groups=True,
+        recenter_com=False,
+    )
+    delta = moved.get_positions() - before
+    assert np.linalg.norm(delta) > 1e-6
+    np.testing.assert_allclose(delta[0], delta[1], atol=1e-12)
+    np.testing.assert_allclose(delta[0], delta[2], atol=1e-12)
+    assert desc.startswith("Moved_atoms:")
+    assert "none" not in desc
+
+
+def test_move_atoms_zero_movable_honest_description(rng: Generator) -> None:
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    before = atoms.get_positions().copy()
+    moved, desc = _move_atoms(
+        atoms,
+        dr=0.5,
+        move_fraction=1.0,
+        rng=rng,
+        movable_indices=[],
+    )
+    np.testing.assert_allclose(moved.get_positions(), before)
+    assert desc == "Moved_atoms: none"
+
+
+def test_move_atoms_single_movable_atom_displaces(rng: Generator) -> None:
+    atoms = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.2, 2.1, 0.0]],
+        cell=[20, 20, 20],
+        pbc=False,
+    )
+    before = atoms.get_positions().copy()
+    moved, desc = _move_atoms(
+        atoms,
+        dr=0.8,
+        move_fraction=1.0,
+        rng=rng,
+        movable_indices=[1],
+        recenter_com=False,
+    )
+    assert np.linalg.norm(moved.get_positions()[1] - before[1]) > 1e-6
+    np.testing.assert_allclose(moved.get_positions()[0], before[0])
+    np.testing.assert_allclose(moved.get_positions()[2], before[2])
+    assert desc == "Moved_atoms: [2]"
+
+
+def test_move_atoms_adsorbate_scale_does_not_throttle_core() -> None:
+    """Mixed core+ads: adsorbate displacements respect scale while core may exceed it."""
+    policy = get_system_policy("surface_cluster_adsorbate")
+    scale = policy.adsorbate_move_scale
+    assert policy.constrain_adsorbate_moves
+    assert scale < 1.0
+
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.get_positions()[:, 2].max() + 1.5)
+    core = Atoms(
+        "Pt2",
+        positions=[[0.5, 0.5, z0], [2.0, 0.5, z0]],
+    )
+    ads = Atoms(
+        "OH",
+        positions=[[1.2, 1.5, z0 + 1.2], [1.2, 1.5, z0 + 2.16]],
+    )
+    atoms = slab.copy() + core + ads
+    tags = np.zeros(len(atoms), dtype=int)
+    tags[n_slab : n_slab + 2] = 0
+    tags[n_slab + 2 :] = 1
+    atoms.set_tags(tags)
+
+    movable = list(range(n_slab, len(atoms)))
+    core_idx = [n_slab, n_slab + 1]
+    ads_idx = [n_slab + 2, n_slab + 3]
+    dr = 1.0
+
+    core_mags: list[float] = []
+    ads_mags: list[float] = []
+    for seed in range(40):
+        moved, _desc = _move_atoms(
+            atoms,
+            dr=dr,
+            move_fraction=1.0,
+            rng=np.random.default_rng(seed),
+            movable_indices=movable,
+            recenter_com=False,
+            adsorbate_movable_indices=ads_idx,
+            adsorbate_dr=dr * scale,
+            adsorbate_move_fraction=1.0,
+        )
+        delta = moved.get_positions() - atoms.get_positions()
+        for i in core_idx:
+            mag = float(np.linalg.norm(delta[i]))
+            if mag > 1e-12:
+                core_mags.append(mag)
+        for i in ads_idx:
+            mag = float(np.linalg.norm(delta[i]))
+            if mag > 1e-12:
+                ads_mags.append(mag)
+
+    assert core_mags and ads_mags
+    ads_bound = dr * scale * np.sqrt(3.0) + 1e-9
+    assert max(ads_mags) <= ads_bound
+    assert max(core_mags) > dr * scale
+
+
+def test_move_atoms_adsorbate_only_respects_global_scale(rng: Generator) -> None:
+    policy = get_system_policy("gas_cluster_adsorbate")
+    scale = policy.adsorbate_move_scale
+    atoms = Atoms(
+        "OH",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]],
+        cell=[20, 20, 20],
+        pbc=False,
+    )
+    atoms.set_tags([1, 1])
+    before = atoms.get_positions().copy()
+    dr = 1.0
+    moved, _desc = _move_atoms(
+        atoms,
+        dr=dr * scale,
+        move_fraction=1.0,
+        rng=rng,
+        movable_indices=[0, 1],
+        recenter_com=False,
+    )
+    delta = moved.get_positions() - before
+    mags = np.linalg.norm(delta, axis=1)
+    assert np.all(mags <= dr * scale * np.sqrt(3.0) + 1e-9)
+    assert np.any(mags > 1e-6)
+
+
+def test_bh_surface_relax_keeps_slab_frame() -> None:
+    """BH-style surface relax (center_after_relax=False, surface_mode=True) preserves slab coordinates."""
+
+    class _NoOpOpt:
+        def __init__(self, atoms: Atoms, **kwargs: Any) -> None:
+            _ = kwargs
+            self.atoms = atoms
+
+        def run(self, fmax: float = 0.05, steps: int = 1) -> bool:
+            _ = (fmax, steps)
+            return True
+
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.get_positions()[:, 2].max() + 1.5)
+    atoms = slab.copy() + Atoms("Pt", positions=[[1.0, 1.0, z0]])
+    slab_before = atoms.get_positions()[:n_slab].copy()
+    perform_local_relaxation(
+        atoms,
+        EMT(),
+        _NoOpOpt,  # type: ignore[arg-type]
+        fmax=1.0,
+        steps=1,
+        center_after_relax=False,
+        surface_mode=True,
+        n_slab=n_slab,
+    )
+    np.testing.assert_allclose(atoms.get_positions()[:n_slab], slab_before, atol=1e-8)

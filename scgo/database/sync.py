@@ -33,6 +33,8 @@ _NON_RETRYABLE_OS_ERRORS = (
     FileExistsError,
 )
 
+_RETRY_RNG = random.Random()
+
 
 def _is_retryable_os_error(error: OSError) -> bool:
     """Return True for transient filesystem OSErrors (not permanent path/perm errors)."""
@@ -58,13 +60,13 @@ class RetryConfig:
 
     def get_delay(self, attempt: int) -> float:
         delay = min(self.initial_delay * (self.backoff_factor**attempt), self.max_delay)
-        return delay * random.uniform(0.5, 1.0)
+        return delay * _RETRY_RNG.uniform(0.5, 1.0)
 
 
-PRESET_AGGRESSIVE = RetryConfig(max_retries=5, initial_delay=0.1, backoff_factor=2.0)
-PRESET_DEFAULT = RetryConfig(max_retries=3, initial_delay=0.2, backoff_factor=2.0)
-PRESET_HPC = RetryConfig(max_retries=5, initial_delay=0.2, backoff_factor=2.0)
-PRESET_TS_NETWORK = RetryConfig(max_retries=5, initial_delay=0.05, backoff_factor=2.0)
+PRESET_DEFAULT = RetryConfig(max_retries=3, initial_delay=0.1, backoff_factor=2.0)
+PRESET_HPC = RetryConfig(max_retries=5, initial_delay=0.1, backoff_factor=2.0)
+PRESET_AGGRESSIVE = PRESET_HPC
+PRESET_TS_NETWORK = PRESET_HPC
 
 _LOG_METHODS = {
     "debug": logger.debug,
@@ -92,9 +94,8 @@ def database_retry(
     :exc:`PermissionError` fail immediately.
 
     When ``exception_types`` is set (e.g. ``HPC_DATABASE_EXCEPTIONS``), those
-    exception types are retried without the SQLite message filter — matching the
-    historical behavior when callers pass ``exception_types`` explicitly (e.g.
-    the basin-hopping and simple global-optimization drivers).
+    exception types are retried without the SQLite message filter, while still
+    rejecting permanent filesystem :exc:`OSError` failures immediately.
 
     Logging (shared by ``retry_on_lock`` and ``retry_transaction``):
     failed attempts and successful recovery use ``log_level`` (default DEBUG);
@@ -118,8 +119,15 @@ def database_retry(
                         raise
                 else:
                     raise
-            elif not isinstance(e, exception_types):
-                raise
+            else:
+                if not isinstance(e, exception_types):
+                    raise
+                if (
+                    isinstance(e, OSError)
+                    and not isinstance(e, sqlite3.Error)
+                    and not _is_retryable_os_error(e)
+                ):
+                    raise
 
             last_error = e
             if attempt < n_retries - 1:
@@ -150,6 +158,7 @@ def database_retry(
                 last_error,
             )
         return result
+    raise RuntimeError(f"{operation_name}: exhausted retry budget ({n_retries})")
 
 
 def is_retryable_error(error: Exception) -> bool:

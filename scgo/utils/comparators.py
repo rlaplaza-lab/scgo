@@ -14,9 +14,10 @@ fingerprints cannot see.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,11 +32,16 @@ from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
     DEFAULT_ENERGY_TOLERANCE,
+    DEFAULT_PAIR_COR_BOND_FRACTION,
     DEFAULT_PAIR_COR_MAX,
+    DEFAULT_TS_PAIR_COR_BOND_FRACTION,
+    SUPPORTED_CLUSTER_PAIR_COR_BOND_FRACTION,
+    is_auto_sentinel,
 )
 from scgo.exceptions import (
     SCGOValidationError,
 )
+from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.atoms import get_tag
 
 _SORTED_DIST_FP_INFO_KEY = "_scgo_sorted_dist_fp"
@@ -57,7 +63,16 @@ def _validate_block_role(role: str) -> str:
 
 
 def _validate_non_negative_weight(name: str, weight: Any) -> float:
-    weight_f = float(weight)
+    if isinstance(weight, bool):
+        raise SCGOValidationError(
+            f"{name} must be a non-negative finite float, got {weight!r}."
+        )
+    try:
+        weight_f = float(weight)
+    except (TypeError, ValueError) as exc:
+        raise SCGOValidationError(
+            f"{name} must be a non-negative finite float, got {weight!r}."
+        ) from exc
     if not np.isfinite(weight_f) or weight_f < 0.0:
         raise SCGOValidationError(
             f"{name} must be a non-negative finite float, got {weight!r}."
@@ -78,13 +93,7 @@ class ComparatorBlock:
     def __post_init__(self) -> None:
         _validate_block_role(self.role)
         idx = tuple(int(i) for i in self.indices)
-        # Pair each index with its successor; strict=False is intentional so a
-        # single-element tuple yields no pairs.
-        if (
-            not idx
-            or any(b <= a for a, b in zip(idx, idx[1:], strict=False))
-            or idx[0] < 0
-        ):
+        if not idx or any(b <= a for a, b in itertools.pairwise(idx)) or idx[0] < 0:
             raise SCGOValidationError(
                 f"ComparatorBlock indices must be non-empty and strictly "
                 f"increasing non-negative integers, got {self.indices!r}."
@@ -698,6 +707,10 @@ class PureInteratomicDistanceComparator:
             return 1.0
         return float(self.component_weights.get(role, 1.0))
 
+    def role_weight(self, role: str) -> float:
+        """Return the configured non-negative weight for comparator block ``role``."""
+        return self._role_weight(role)
+
     def looks_like(self, a1: Atoms, a2: Atoms) -> bool:
         """Determines if two structures are structurally similar.
 
@@ -887,12 +900,46 @@ class PureInteratomicDistanceComparator:
         return (total_cum_diff, max_diff)
 
 
+def resolve_pair_cor_max(
+    value: float | str | None,
+    *,
+    symbols: Iterable[str] | None = None,
+    supported_deposit: bool = False,
+    ts_mode: bool = False,
+) -> float:
+    """Resolve ``pair_cor_max`` (Å) from an explicit float or radii-scaled ``'auto'``."""
+    if isinstance(value, bool):
+        raise SCGOValidationError(
+            f"comparator_pair_cor_max must be a non-negative float or 'auto', got {value!r}."
+        )
+    if is_auto_sentinel(value, include_none=True):
+        bond_len = mean_covalent_bond_length(symbols or ())
+        if ts_mode:
+            fraction = DEFAULT_TS_PAIR_COR_BOND_FRACTION
+        elif supported_deposit:
+            fraction = SUPPORTED_CLUSTER_PAIR_COR_BOND_FRACTION
+        else:
+            fraction = DEFAULT_PAIR_COR_BOND_FRACTION
+        return float(fraction * bond_len)
+    if isinstance(value, str):
+        raise SCGOValidationError(
+            f"comparator_pair_cor_max must be a non-negative float or 'auto', got {value!r}."
+        )
+    assert value is not None
+    resolved = float(value)
+    if not math.isfinite(resolved) or resolved < 0.0:
+        raise SCGOValidationError(
+            f"comparator_pair_cor_max must be a non-negative finite float, got {value!r}."
+        )
+    return resolved
+
+
 @dataclass(frozen=True)
 class UniquenessSettings:
     """Geometry tolerances plus optional block-aware weighting knobs."""
 
     comparator_tol: float = DEFAULT_COMPARATOR_TOL
-    comparator_pair_cor_max: float = DEFAULT_PAIR_COR_MAX
+    comparator_pair_cor_max: float | str | None = "auto"
     component_weights: Mapping[str, float] | None = None
     cross_weight: float = DEFAULT_CROSS_WEIGHT
 
@@ -918,11 +965,14 @@ def uniqueness_settings_from_mapping(
         if cross_raw is None
         else _validate_non_negative_weight("comparator_cross_weight", cross_raw)
     )
+    resolved_pair_cor: float | str | None
+    if is_auto_sentinel(pair_cor, include_none=True):
+        resolved_pair_cor = "auto"
+    else:
+        resolved_pair_cor = resolve_pair_cor_max(pair_cor)
     return UniquenessSettings(
         comparator_tol=DEFAULT_COMPARATOR_TOL if tol is None else float(tol),
-        comparator_pair_cor_max=DEFAULT_PAIR_COR_MAX
-        if pair_cor is None
-        else float(pair_cor),
+        comparator_pair_cor_max=resolved_pair_cor,
         component_weights=weights,
         cross_weight=cross_weight,
     )
@@ -934,12 +984,17 @@ def create_geometry_comparator(
     mic: bool = False,
     settings: UniquenessSettings | None = None,
     blocks: ComparatorBlocks | None = None,
+    symbols: Iterable[str] | None = None,
 ) -> PureInteratomicDistanceComparator:
     resolved = settings if settings is not None else UniquenessSettings()
+    pair_cor = resolve_pair_cor_max(
+        resolved.comparator_pair_cor_max,
+        symbols=symbols,
+    )
     return PureInteratomicDistanceComparator(
         n_top=n_top,
         tol=resolved.comparator_tol,
-        pair_cor_max=resolved.comparator_pair_cor_max,
+        pair_cor_max=pair_cor,
         mic=mic,
         blocks=blocks,
         component_weights=resolved.component_weights,

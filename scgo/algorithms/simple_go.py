@@ -8,7 +8,6 @@ optimization without iterations.
 
 from __future__ import annotations
 
-import contextlib
 import os
 from pathlib import Path
 from typing import Any
@@ -18,12 +17,19 @@ from ase import Atoms
 from ase.optimize import LBFGS
 from ase.optimize.optimize import Optimizer
 
+from scgo.algorithms.ga_common import bootstrap_unrelaxed_seed_candidate
 from scgo.algorithms.result_collection import collect_run_minima
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.constants import DEFAULT_FMAX_THRESHOLD
+from scgo.constants import (
+    DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_LOCAL_RELAX_STEPS,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+)
 from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.symmetry.constraints import (
@@ -41,7 +47,6 @@ from scgo.system_types import (
 )
 from scgo.utils.helpers import (
     calculator_detached,
-    copy_atoms,
     perform_local_relaxation,
 )
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
@@ -56,25 +61,15 @@ from scgo.utils.validation import (
 logger = get_logger(__name__)
 
 # Atoms closer than this (Å) are effectively coincident: the local relaxation
-# would see non-finite forces, so a small rng-drawn displacement is applied.
+# would see non-finite forces, so a covalent-sum displacement is applied.
 _COINCIDENT_ATOM_TOLERANCE = 1e-3
-# Displacement (Å) used when breaking a coincident-atom starting geometry.
-_SYMMETRY_BREAK_DISPLACEMENT = 0.5
 
 
 def _break_coincident_atoms(
     atoms: Atoms | None,
     rng: np.random.Generator,
 ) -> bool:
-    """Displace coincident atoms so the local relaxation stays well defined.
-
-    Args:
-        atoms: Structure to fix in place (no-op for None or single atoms).
-        rng: Generator used to draw the displacement direction.
-
-    Returns:
-        True if a displacement was applied.
-    """
+    """Separate coincident atoms to their equilibrium covalent bond sum ``r_0 + r_1``."""
     if atoms is None or len(atoms) < 2:
         return False
     positions = atoms.get_positions()
@@ -82,12 +77,14 @@ def _break_coincident_atoms(
     if distance >= _COINCIDENT_ATOM_TOLERANCE:
         return False
 
+    syms = atoms.get_chemical_symbols()
+    target_sep = get_covalent_radius(syms[0]) + get_covalent_radius(syms[1])
     direction = np.asarray(rng.normal(size=3), dtype=float)
     norm = float(np.linalg.norm(direction))
     if norm <= 0.0:
         direction = np.array([1.0, 0.0, 0.0])
         norm = 1.0
-    positions[1] = positions[1] + direction / norm * _SYMMETRY_BREAK_DISPLACEMENT
+    positions[1] = positions[0] + (direction / norm) * target_sep
     atoms.set_positions(positions)
     return True
 
@@ -98,7 +95,7 @@ def simple_go(
     rng: np.random.Generator,
     niter: int = 1,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = 250,
+    niter_local_relaxation: int = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = LBFGS,
     verbosity: int = 1,
     run_id: str | None = None,
@@ -115,8 +112,8 @@ def simple_go(
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
-    symmetry_rmsd_max: float = 0.05,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     logfile: str | None = None,
     trajectory: str | None = None,
 ) -> list[tuple[float, Atoms]]:
@@ -195,34 +192,12 @@ def simple_go(
     )
 
     try:
-        a_optimized: Atoms | None = None
-        if not db_preexisted:
-            with contextlib.suppress(ValueError):
-                a_optimized = database_retry(
-                    da.get_an_unrelaxed_candidate,
-                    config=PRESET_HPC,
-                    exception_types=HPC_DATABASE_EXCEPTIONS,
-                )
-        if a_optimized is None:
-            seed = copy_atoms(atoms)
-            seed.calc = None
-            seed.info.setdefault("key_value_pairs", {})
-            seed.info.setdefault("data", {})
-            if run_id is not None:
-                set_tags(seed, run_id=run_id)
-            database_retry(
-                lambda: da.add_unrelaxed_candidate(seed, description="initial: seed"),
-                config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
-            )
-            seed_confid = int(seed.info["confid"])
-            a_optimized = database_retry(
-                lambda: da.get_atoms(seed_confid),
-                config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
-            )
-            a_optimized.info["confid"] = seed_confid
-            a_optimized.info.setdefault("data", {})
+        a_optimized = bootstrap_unrelaxed_seed_candidate(
+            da,
+            atoms,
+            db_preexisted=db_preexisted,
+            run_id=run_id,
+        )
         if _break_coincident_atoms(a_optimized, create_child_rng(rng)):
             logger.warning(
                 "Coincident atoms in starting geometry: applied a random "

@@ -11,9 +11,9 @@ from ase import Atoms
 
 from scgo.calculators import torchsim_helpers as _tsh
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
 from scgo.utils.phase_logging import log_neb_search_summaries
-from scgo.utils.run_helpers import cleanup_torch_cuda
 from scgo.utils.ts_runner_kwargs import NebRunConfig
 
 from .neb_endpoints import apply_endpoint_constraints_to_band, prepare_neb_endpoints
@@ -33,6 +33,7 @@ from .transition_state import (
     neb_two_stage_barrier_floor,
     neb_uses_two_stage_climb,
     record_pair_result,
+    resolve_neb_band_params,
     resume_completed_pair,
     save_neb_result,
     validate_initial_neb_energy_profile,
@@ -75,8 +76,21 @@ def run_parallel_neb_search(
     torchsim_params = neb_cfg.torchsim_params or {}
     if relaxer is None:
         relaxer = _tsh.TorchSimBatchRelaxer(**torchsim_params)
-    neb_steps_i = int(neb_cfg.neb_steps)
     system_type = neb_cfg.system_type
+    sample_mob_syms = (
+        minima[0][1].get_chemical_symbols()[max(0, int(neb_cfg.n_slab)) :]
+        if minima
+        else []
+    )
+    _default_imgs, spring_constant_f, neb_steps_i = resolve_neb_band_params(
+        neb_n_images=neb_cfg.neb_n_images,
+        neb_spring_constant=neb_cfg.neb_spring_constant,
+        neb_steps=neb_cfg.neb_steps,
+        system_type=system_type,
+        n_slab=neb_cfg.n_slab,
+        fmax=float(neb_cfg.neb_fmax),
+        mobile_symbols=sample_mob_syms,
+    )
 
     active_bands: list[list[Atoms]] = []
     neb_meta: list[tuple[int, int, int]] = []
@@ -188,6 +202,7 @@ def run_parallel_neb_search(
                 mic=neb_cfg.neb_interpolation_mic,
                 max_endpoint_mismatch=neb_cfg.max_endpoint_mismatch,
                 clash_distance=neb_cfg.neb_prescreen_clash_distance,
+                system_type=system_type,
             )
         except SCGOValidationError as e:
             _record_skipped_pair(pair_ord, pair_id, i, j, react_e, prod_e, str(e))
@@ -277,6 +292,9 @@ def run_parallel_neb_search(
             react_e = float(band_energies[0])
             prod_e = float(band_energies[-1])
         result = _make_pair_ts_result(pair_id, react_e=react_e, prod_e=prod_e)
+        result["n_images"] = max(1, len(images) - 2)
+        result["spring_constant"] = spring_constant_f
+        result["neb_steps"] = neb_steps_i
         result["system_type"] = system_type
         pair_results[pair_ord] = result
         neb_meta.append((pair_ord, i, j))
@@ -309,13 +327,13 @@ def run_parallel_neb_search(
             active_bands,
             fmax=float(neb_cfg.neb_fmax),
             max_steps=neb_steps_i,
-            spring_constant=float(neb_cfg.neb_spring_constant),
+            spring_constant=spring_constant_f,
             climb=bool(neb_cfg.neb_climb),
             two_stage=neb_two_stage,
             max_concurrent_bands=band_cap,
             max_batch_atoms=atom_budget,
         )
-        cleanup_torch_cuda(logger=logger)
+        release_gpu_memory(logger=logger)
         neb_batch_s = perf_counter() - t_batch0
 
         def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:

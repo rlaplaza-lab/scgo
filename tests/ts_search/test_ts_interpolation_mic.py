@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -13,8 +15,8 @@ from scgo.ts_search.transition_state import find_transition_state, interpolate_p
 
 
 def test_find_transition_state_records_neb_interpolation_mic(
-    h2_reactant, h2_product, tmp_path
-):
+    h2_reactant: Atoms, h2_product: Atoms, tmp_path: Path
+) -> None:
     """Result dict includes `neb_interpolation_mic`; default matches gas-phase (False)."""
     out = str(tmp_path / "neb_mic")
     result = find_transition_state(
@@ -47,8 +49,8 @@ def test_find_transition_state_records_neb_interpolation_mic(
 
 @pytest.mark.slow
 def test_find_transition_state_slab_emt_runs_with_mic(
-    tmp_path,
-):
+    tmp_path: Path,
+) -> None:
     """Small slab + one Pt adsorbate: two lateral positions, EMT NEB runs to completion."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = True
@@ -82,7 +84,7 @@ def test_find_transition_state_slab_emt_runs_with_mic(
     assert result.get("n_images") == 3
 
 
-def test_interpolate_path_mic_alignment_uses_periodic_displacements():
+def test_interpolate_path_mic_alignment_uses_periodic_displacements() -> None:
     """MIC alignment should keep endpoint displacement local under PBC."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = True
@@ -109,7 +111,7 @@ def test_interpolate_path_mic_alignment_uses_periodic_displacements():
     assert abs(float(disp[-1, 0])) < 0.5
 
 
-def test_interpolate_path_mic_alignment_anchors_fixed_slab_atoms():
+def test_interpolate_path_mic_alignment_anchors_fixed_slab_atoms() -> None:
     """MIC alignment should keep fixed slab atoms nearly stationary."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = True
@@ -137,7 +139,7 @@ def test_interpolate_path_mic_alignment_anchors_fixed_slab_atoms():
     assert float(np.max(slab_disp)) < 1e-2
 
 
-def test_interpolate_path_mic_with_n_slab_anchors_slab_prefix():
+def test_interpolate_path_mic_with_n_slab_anchors_slab_prefix() -> None:
     """Slab prefix stays registered when ``n_slab`` is passed without FixAtoms."""
     from ase.build import fcc111
 
@@ -165,7 +167,7 @@ def test_interpolate_path_mic_with_n_slab_anchors_slab_prefix():
     assert abs(float(disp[-1, 0])) < 0.5
 
 
-def test_interpolate_path_mic_inplane_rotates_mobile_cluster():
+def test_interpolate_path_mic_inplane_rotates_mobile_cluster() -> None:
     """In-plane Kabsch on mobile atoms aligns rotated adsorbate to reactant."""
     from ase.build import fcc111
 
@@ -208,11 +210,11 @@ def test_interpolate_path_mic_inplane_rotates_mobile_cluster():
 
 
 # ---------------------------------------------------------------------------
-# T6: core RMS displacement uses ase.geometry.find_mic for skewed cells
+# Core RMS displacement uses ase.geometry.find_mic for skewed cells
 # ---------------------------------------------------------------------------
 
 
-def test_core_rms_displacement_uses_find_mic_for_skewed_cell():
+def test_core_rms_displacement_uses_find_mic_for_skewed_cell() -> None:
     """Hand-rolled fractional-round MIC over-estimates displacement in skewed cells.
 
     For a strongly skewed triclinic cell the nearest fractional image is not the

@@ -18,10 +18,11 @@ import dataclasses
 import functools
 import logging
 import math
+import traceback
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import numpy as np
 from ase import Atoms
@@ -45,8 +46,15 @@ from scgo.calculators.torchsim_params import (
     build_torchsim_params,
     canonical_model_kind,
 )
-from scgo.constants import DEFAULT_UMA_MODEL, DEFAULT_UMA_TASK, DEFAULT_UPET_VERSION
+from scgo.constants import (
+    DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_SYMMETRY_TOL,
+    DEFAULT_UMA_MODEL,
+    DEFAULT_UMA_TASK,
+    DEFAULT_UPET_VERSION,
+)
 from scgo.exceptions import (
+    SCGOConfigurationError,
     SCGORuntimeError,
     SCGOValidationError,
 )
@@ -70,6 +78,11 @@ except ImportError:
 logger = get_logger(__name__)
 
 _MODEL_MEMORY_ESTIMATION = "Model Memory Estimation:"
+_OOM_SCALER_BACKOFF_FACTOR: float = 0.78
+
+_ItemT = TypeVar("_ItemT")
+_ResultT = TypeVar("_ResultT")
+_SplitMetaT = TypeVar("_SplitMetaT")
 
 __all__ = [
     "NebBandRelaxOutput",
@@ -80,24 +93,6 @@ __all__ = [
 ]
 
 
-#: Constraint type names already reported as dropped (warn once per process).
-_WARNED_DROPPED_CONSTRAINTS: set[str] = set()
-
-
-def _warn_dropped_ase_constraints(names: Sequence[str]) -> None:
-    """Warn once per process for each ASE constraint type TorchSim cannot map."""
-    new = sorted({name for name in names if name not in _WARNED_DROPPED_CONSTRAINTS})
-    if not new:
-        return
-    _WARNED_DROPPED_CONSTRAINTS.update(new)
-    logger.warning(
-        "Ignoring ASE constraint(s) that TorchSim cannot represent: %s. "
-        "Only FixAtoms and FixBondLengths are mapped to TorchSim; these "
-        "constraints are NOT enforced during batched relaxation.",
-        ", ".join(new),
-    )
-
-
 def collect_ase_fixatoms_indices(atoms: Atoms) -> list[int]:
     """Return sorted unique indices fixed by ASE :class:`ase.constraints.FixAtoms`.
 
@@ -105,9 +100,24 @@ def collect_ase_fixatoms_indices(atoms: Atoms) -> list[int]:
     their positive equivalents so that batching them into global TorchSim
     indices cannot freeze the wrong atom.
 
-    Other ASE constraint types cannot be represented in TorchSim today; they are
-    dropped with a once-per-process warning listing the constraint type names.
+    Raises:
+        SCGOValidationError: If an unsupported ASE constraint is attached (instead
+            of silently dropping it during GPU relaxation).
     """
+    from scgo.symmetry.constraints import PointGroupProjection
+
+    unsupported = [
+        type(c).__name__
+        for c in atoms.constraints
+        if not isinstance(c, (ASEFixAtoms, ASEFixBondLengths, PointGroupProjection))
+    ]
+    if unsupported:
+        names = ", ".join(sorted(set(unsupported)))
+        raise SCGOValidationError(
+            f"Unsupported ASE constraint(s) for TorchSim batched execution: {names}. "
+            "Only FixAtoms, FixBondLengths, and PointGroupProjection are supported."
+        )
+
     n_atoms = len(atoms)
     if n_atoms == 0:
         if any(isinstance(c, ASEFixAtoms) for c in atoms.constraints):
@@ -115,18 +125,9 @@ def collect_ase_fixatoms_indices(atoms: Atoms) -> list[int]:
         return []
 
     out: list[int] = []
-    dropped: list[str] = []
     for c in atoms.constraints:
-        if isinstance(c, ASEFixBondLengths):
-            # FixBondLengths is mapped to a TorchSim bond-length constraint by
-            # build_torchsim_fixbondlengths_from_ase_batch, so it is supported.
-            continue
-        if not isinstance(c, ASEFixAtoms):
-            dropped.append(type(c).__name__)
-            continue
-        out.extend(int(i) % n_atoms for i in c.index)
-    if dropped:
-        _warn_dropped_ase_constraints(dropped)
+        if isinstance(c, ASEFixAtoms):
+            out.extend(int(i) % n_atoms for i in c.index)
     return sorted(set(out))
 
 
@@ -703,7 +704,8 @@ def build_torchsim_relaxer(
 
     Args:
         dtype: Optional torch dtype (e.g. ``torch.float64``). Pass ``None`` to
-            keep :class:`TorchSimBatchRelaxer`'s default (``torch.float32``).
+            keep :class:`TorchSimBatchRelaxer`'s default (``torch.float64`` for
+            FairChem/UMA, ``torch.float32`` for MACE/UPET).
             ``torch.float64`` restores ASE MACE wrapper parity at higher cost.
     """
     from scgo.utils.torchsim_policy import (
@@ -805,33 +807,23 @@ def build_torchsim_relaxer(
         base.update(fields)
 
     if torchsim_params:
-        base.update(_filter_torchsim_params(torchsim_params))
+        base.update(_validate_torchsim_params(torchsim_params))
     return TorchSimBatchRelaxer(**base)
 
 
-def _filter_torchsim_params(torchsim_params: dict[str, Any] | None) -> dict[str, Any]:
-    """Drop unknown ``torchsim_params`` keys (stale probe/geometry knobs) with a warning.
-
-    Builds the keep-set from the :class:`TorchSimBatchRelaxer` dataclass fields so
-    it stays correct as fields change. Unknown keys (e.g. the removed
-    ``probe_atoms`` / ``geometry_tag``) are dropped rather than raising, since
-    callers may carry stale presets.
-    """
+def _validate_torchsim_params(
+    torchsim_params: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate ``torchsim_params`` keys against :class:`TorchSimBatchRelaxer` fields."""
     if not torchsim_params:
         return {}
     known_fields = {f.name for f in dataclasses.fields(TorchSimBatchRelaxer)}
-    filtered: dict[str, Any] = {}
-    for key, value in torchsim_params.items():
-        if key in known_fields:
-            filtered[key] = value
-        else:
-            warnings.warn(
-                f"Ignoring unknown torchsim_params key {key!r}; it is not a "
-                f"TorchSimBatchRelaxer field and has been dropped.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-    return filtered
+    unknown = set(torchsim_params) - known_fields
+    if unknown:
+        raise SCGOConfigurationError(
+            f"Unknown torchsim_params key(s): {', '.join(sorted(unknown))}"
+        )
+    return dict(torchsim_params)
 
 
 @dataclass(eq=False, repr=False)
@@ -849,8 +841,10 @@ class TorchSimBatchRelaxer:
     Args:
         device: Optional torch device. Defaults to CUDA when available, then MPS,
             otherwise CPU.
-        dtype: Torch dtype. Defaults to ``torch.float32`` (matching presets and
-            the TS path). Pass ``torch.float64`` for ASE MACE wrapper parity.
+        dtype: Torch dtype. Defaults to ``torch.float64`` for FairChem/UMA models
+            (preserving total-energy precision while the predictor executes in
+            native FP32/AMP) and ``torch.float32`` for MACE/UPET. Pass
+            ``torch.float64`` for ASE MACE wrapper parity.
         model: Optional TorchSim model implementing ``ModelInterface``. If
             omitted, a model is loaded according to ``model_kind`` (``"mace"``
             by default, from ``mace_model_name``).
@@ -894,7 +888,7 @@ class TorchSimBatchRelaxer:
             to :class:`torch_sim.InFlightAutoBatcher`; ``None`` estimates on
             first use.
         max_memory_padding: Safety multiplier applied by the native autobatchers
-            when estimating peak GPU memory (default: ``1.05``).
+            when estimating peak GPU memory (default: ``1.0``).
         expected_max_atoms: Optional atom count (e.g.
             ``cluster_size * population_size``) used to cap the native
             autobatcher's GPU probe via ``max_atoms_to_try`` (see
@@ -902,9 +896,9 @@ class TorchSimBatchRelaxer:
             can geometrically climb to its 500k-atom default and OOM small GPUs.
             Recommended for GA/BH/TS campaigns with known population sizes.
         max_atoms_to_try: Explicit override for the autobatcher's probe cap.
-            Defaults to ``expected_max_atoms`` when that is set; otherwise SCGO
-            caps the probe at 50,000 atoms (tighter than torch-sim's 500,000
-            default). Always pass a tight value on GPUs with limited memory.
+            Defaults to ``expected_max_atoms`` when that is set, else the dynamic
+            campaign workload cap, falling back to ``500,000`` atoms. Always pass
+            a tight value on GPUs with limited memory.
         cutoff: Neighbor cutoff (Å) forwarded to
             :class:`torch_sim.InFlightAutoBatcher` and
             :class:`torch_sim.BinningAutoBatcher` (used when
@@ -928,6 +922,11 @@ class TorchSimBatchRelaxer:
             :class:`~scgo.calculators.torchsim_constraints.TorchSimPointGroupProjection`.
         symmetry_tol: Point-group projection tolerance passed to ``libmolsymm``
             when ``target_point_group`` is active (default: ``1e-3``).
+        surface_mode: When True, suppress bare-gas point-group projection during
+            relaxation (matching :class:`~scgo.calculators.ase_batch_relaxer.AseBatchRelaxer`).
+        n_slab: Number of leading slab atoms for core-slice resolution.
+        adsorbate_definition: Optional adsorbate layout used to slice core atoms
+            when attaching point-group constraints.
     """
 
     device: object | None = None
@@ -942,18 +941,19 @@ class TorchSimBatchRelaxer:
     upet_checkpoint_path: str | None = None
     upet_non_conservative: bool = False
     optimizer_name: str = "fire"
-    force_tol: float | None = 0.05
+    force_tol: float | None = DEFAULT_FMAX_THRESHOLD
     max_steps: int | None = 100
     # Autobatching: None -> enabled on CUDA only (CPU/MPS cannot probe CUDA memory).
     autobatcher: bool | None = None
     memory_scales_with: str = "n_atoms_x_density"
     max_memory_scaler: float | None = None
-    max_memory_padding: float = 1.05
+    max_memory_padding: float = 1.0
+    target_vram_fraction: float = 0.95
     expected_max_atoms: int | None = (
         None  # Probe memory upfront with this atom count (cluster_size * pop_size)
     )
     # Hard cap on the native InFlightAutoBatcher / BinningAutoBatcher GPU probe.
-    # None -> fall back to expected_max_atoms (if set) or 50,000.
+    # None -> fall back to expected_max_atoms, dynamic workload cap, or 500,000.
     max_atoms_to_try: int | None = None
     # Forwarded to InFlightAutoBatcher / BinningAutoBatcher (used for "n_edges").
     cutoff: float = 6.0
@@ -963,13 +963,23 @@ class TorchSimBatchRelaxer:
     seed: int | None = None
     dispersion_xc: DispersionXC = DISPERSION_UNSET
     target_point_group: str | None = None
-    symmetry_tol: float = 1e-3
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL
+    surface_mode: bool = False
+    n_slab: int = 0
+    adsorbate_definition: Any = None
 
     def __post_init__(self) -> None:
         # Lazy import: only require TorchSim when actually instantiating the relaxer.
         import torch_sim as ts  # type: ignore
 
         self._ts = ts
+        vram_frac = float(self.target_vram_fraction)
+        if not (math.isfinite(vram_frac) and 0.05 <= vram_frac <= 1.0):
+            raise SCGOValidationError(
+                f"target_vram_fraction must be within [0.05, 1.0], got {self.target_vram_fraction!r}"
+            )
+        self.target_vram_fraction = vram_frac
+        self._workload_probe_cap: int | None = None
         self.device = torch.device(
             resolve_torch_device(self.device, allow_mps=True, backend_name="TorchSim")
         )
@@ -1165,8 +1175,140 @@ class TorchSimBatchRelaxer:
             return []
 
         return self._relax_batch_recovering(
-            list(atoms_list), steps=steps, same_batch_retry=True
+            list(atoms_list),
+            steps=steps,
+            same_batch_retry=True,
+            scaler_backoff_steps=2,
         )
+
+    @staticmethod
+    def _clear_oom_traceback(exc: BaseException) -> str:
+        """Capture ``str(exc)`` and clear traceback frames so GPU tensors can be freed."""
+        msg = str(exc)
+        if exc.__traceback__ is not None:
+            traceback.clear_frames(exc.__traceback__)
+        return msg
+
+    def _evict_and_release_vram(self) -> str:
+        """Evict cached AutoBatcher GPU state buffers and release CUDA/Warp allocator pools."""
+        self._evict_batcher_cached_states()
+        return release_gpu_memory(logger=logger)
+
+    def _run_items_recovering_oom(
+        self,
+        items: list[_ItemT],
+        *,
+        run_once_fn: Callable[[list[_ItemT]], list[_ResultT]],
+        item_noun: str,
+        same_batch_retry: bool = True,
+        scaler_backoff_steps: int = 0,
+        on_backoff_exhausted: Callable[[], None] | None = None,
+        on_single_item_oom: Callable[[_ItemT, str, str], list[_ResultT]],
+        snapshot_split_meta: Callable[[], _SplitMetaT] | None = None,
+        on_split_merge: Callable[[_SplitMetaT, _SplitMetaT], None] | None = None,
+    ) -> list[_ResultT]:
+        """Execute ``run_once_fn(items)`` with VRAM release, scaler backoff, and binary split."""
+        try:
+            return run_once_fn(items)
+        except (MemoryError, RuntimeError) as exc:
+            if not is_cuda_oom_error(exc):
+                raise
+            oom_msg = self._clear_oom_traceback(exc)
+
+        # Exit the `except` block before freeing GPU memory so Python drops `exc`
+        # and its traceback frame references to live forward/autograd tensors.
+        report = self._evict_and_release_vram()
+        if same_batch_retry:
+            logger.warning(
+                "TorchSim batch of %d %s ran out of GPU memory (%s). "
+                "%s. Retrying the same batch.",
+                len(items),
+                item_noun,
+                oom_msg,
+                report,
+            )
+            return self._run_items_recovering_oom(
+                items,
+                run_once_fn=run_once_fn,
+                item_noun=item_noun,
+                same_batch_retry=False,
+                scaler_backoff_steps=scaler_backoff_steps,
+                on_backoff_exhausted=on_backoff_exhausted,
+                on_single_item_oom=on_single_item_oom,
+                snapshot_split_meta=snapshot_split_meta,
+                on_split_merge=on_split_merge,
+            )
+        if (
+            scaler_backoff_steps > 0
+            and len(items) > 1
+            and self._backoff_batcher_scalers(_OOM_SCALER_BACKOFF_FACTOR)
+        ):
+            logger.warning(
+                "TorchSim batch of %d %s still exceeded VRAM (%s). "
+                "%s. Stepping down auto-calibrated batcher scaler by %.2fx.",
+                len(items),
+                item_noun,
+                oom_msg,
+                report,
+                _OOM_SCALER_BACKOFF_FACTOR,
+            )
+            return self._run_items_recovering_oom(
+                items,
+                run_once_fn=run_once_fn,
+                item_noun=item_noun,
+                same_batch_retry=False,
+                scaler_backoff_steps=scaler_backoff_steps - 1,
+                on_backoff_exhausted=on_backoff_exhausted,
+                on_single_item_oom=on_single_item_oom,
+                snapshot_split_meta=snapshot_split_meta,
+                on_split_merge=on_split_merge,
+            )
+        if on_backoff_exhausted is not None:
+            on_backoff_exhausted()
+        if len(items) == 1:
+            return on_single_item_oom(items[0], oom_msg, report)
+        mid = len(items) // 2
+        logger.warning(
+            "TorchSim batch of %d %s still does not fit after "
+            "releasing GPU caches (%s). %s. Retrying as %d and %d.",
+            len(items),
+            item_noun,
+            oom_msg,
+            report,
+            mid,
+            len(items) - mid,
+        )
+        left = self._run_items_recovering_oom(
+            items[:mid],
+            run_once_fn=run_once_fn,
+            item_noun=item_noun,
+            same_batch_retry=True,
+            scaler_backoff_steps=0,
+            on_backoff_exhausted=on_backoff_exhausted,
+            on_single_item_oom=on_single_item_oom,
+            snapshot_split_meta=snapshot_split_meta,
+            on_split_merge=on_split_merge,
+        )
+        left_meta = snapshot_split_meta() if snapshot_split_meta is not None else None
+        right = self._run_items_recovering_oom(
+            items[mid:],
+            run_once_fn=run_once_fn,
+            item_noun=item_noun,
+            same_batch_retry=True,
+            scaler_backoff_steps=0,
+            on_backoff_exhausted=on_backoff_exhausted,
+            on_single_item_oom=on_single_item_oom,
+            snapshot_split_meta=snapshot_split_meta,
+            on_split_merge=on_split_merge,
+        )
+        right_meta = snapshot_split_meta() if snapshot_split_meta is not None else None
+        if (
+            on_split_merge is not None
+            and left_meta is not None
+            and right_meta is not None
+        ):
+            on_split_merge(left_meta, right_meta)
+        return left + right
 
     def _relax_batch_recovering(
         self,
@@ -1174,57 +1316,33 @@ class TorchSimBatchRelaxer:
         *,
         steps: int | None,
         same_batch_retry: bool,
+        scaler_backoff_steps: int = 0,
     ) -> list[tuple[float, Atoms]]:
-        """Relax ``atoms_list``, releasing GPU caches once if the device is full.
+        """Relax ``atoms_list``, releasing GPU caches once if the device is full."""
 
-        Warp's neighbor-list pool and PyTorch's cache share the card. A long
-        run can leave PyTorch holding nearly all of it, so the next pool
-        allocation fails even when it only needs the inverse cells of a few
-        systems. Dropping the cache and retrying the same batch recovers that
-        case. A batch that still does not fit is split in half.
-        """
-        try:
-            return self._relax_batch_once(atoms_list, steps=steps)
-        except (MemoryError, RuntimeError) as exc:
-            if not is_cuda_oom_error(exc):
-                raise
-            report = release_gpu_memory(logger=logger)
-            if same_batch_retry:
-                logger.warning(
-                    "TorchSim batch of %d structures ran out of GPU memory (%s). "
-                    "%s. Retrying the same batch.",
-                    len(atoms_list),
-                    exc,
-                    report,
-                )
-                return self._relax_batch_recovering(
-                    atoms_list, steps=steps, same_batch_retry=False
-                )
-            if len(atoms_list) == 1:
-                raise SCGORuntimeError(
-                    "TorchSim ran out of GPU memory while relaxing one structure "
-                    f"({exc}). {report}."
-                ) from exc
-            mid = len(atoms_list) // 2
-            logger.warning(
-                "TorchSim batch of %d structures still does not fit after "
-                "releasing GPU caches (%s). %s. Retrying as %d and %d.",
-                len(atoms_list),
-                exc,
-                report,
-                mid,
-                len(atoms_list) - mid,
-            )
-            left = self._relax_batch_recovering(
-                atoms_list[:mid], steps=steps, same_batch_retry=True
-            )
-            left_steps = list(getattr(self, "last_batch_relax_steps", []))
-            right = self._relax_batch_recovering(
-                atoms_list[mid:], steps=steps, same_batch_retry=True
-            )
-            right_steps = list(getattr(self, "last_batch_relax_steps", []))
+        def _raise_single_structure(
+            _item: Atoms, oom_msg: str, report: str
+        ) -> list[tuple[float, Atoms]]:
+            raise SCGORuntimeError(
+                "TorchSim ran out of GPU memory while relaxing one structure "
+                f"({oom_msg}). {report}."
+            ) from None
+
+        def _merge_steps(left_steps: list[int], right_steps: list[int]) -> None:
             self.last_batch_relax_steps = left_steps + right_steps
-            return left + right
+
+        return self._run_items_recovering_oom(
+            atoms_list,
+            run_once_fn=lambda batch: self._relax_batch_once(batch, steps=steps),
+            item_noun="structures",
+            same_batch_retry=same_batch_retry,
+            scaler_backoff_steps=scaler_backoff_steps,
+            on_single_item_oom=_raise_single_structure,
+            snapshot_split_meta=lambda: list(
+                getattr(self, "last_batch_relax_steps", [])
+            ),
+            on_split_merge=_merge_steps,
+        )
 
     def _prepare_batch_atoms(
         self,
@@ -1259,12 +1377,19 @@ class TorchSimBatchRelaxer:
             dev,
             fixed_atom_indices=fixed_indices,
         )
-        ts_pg = build_torchsim_point_group_from_ase_batch(
-            atoms_seq,
-            self.target_point_group,
-            tol=float(self.symmetry_tol),
-            device=dev,
-        )
+        ts_pg = None
+        if self.target_point_group is not None and not self.surface_mode:
+            from scgo.system_types.composition import as_adsorbate_definition
+
+            ts_pg = build_torchsim_point_group_from_ase_batch(
+                atoms_seq,
+                self.target_point_group,
+                tol=float(self.symmetry_tol),
+                device=dev,
+                dtype=dt,
+                n_slab=int(self.n_slab),
+                adsorbate_definition=as_adsorbate_definition(self.adsorbate_definition),
+            )
         batch_constraints: list[Any] = [
             c for c in (ts_fix, ts_bond, ts_pg) if c is not None
         ]
@@ -1343,22 +1468,31 @@ class TorchSimBatchRelaxer:
         static_batcher = getattr(self, "_static_batcher", None)
         static_arg = static_batcher if static_batcher is not None else False
 
-        def _static_once():
+        def _static_once(state_arg: Any = system_in):
+            self._maybe_calibrate_batcher_vram(
+                static_arg,
+                state_arg,
+                self.model,
+                probe_cap=self._autobatcher_probe_cap(),
+            )
             return self._ts.static(  # type: ignore[call-arg]
-                system=system_in,
+                system=state_arg,
                 model=self.model,
                 autobatcher=static_arg,
             )
 
-        props = self._run_with_max_metric_retry(
-            "single-point",
-            _static_once,
-            max_metric_warning=(
-                "Cached/sticky max_memory_scaler too tight for this single-point "
-                "batch (%s); resetting batchers and re-probing GPU memory"
-            ),
-        )
-        return self._results_from_static_props(props, atoms_seq=atoms_seq)
+        try:
+            props = self._run_with_max_metric_retry(
+                "single-point",
+                _static_once,
+                max_metric_warning=(
+                    "Cached/sticky max_memory_scaler too tight for this single-point "
+                    "batch (%s); resetting batchers and re-probing GPU memory"
+                ),
+            )
+            return self._results_from_static_props(props, atoms_seq=atoms_seq)
+        finally:
+            self._evict_batcher_cached_states(static_arg)
 
     def _run_with_max_metric_retry(
         self,
@@ -1404,7 +1538,256 @@ class TorchSimBatchRelaxer:
 
     def _autobatcher_probe_cap(self) -> int:
         """Atom count cap passed to the native InFlight/Binning probe."""
-        return int(self.max_atoms_to_try or self.expected_max_atoms or 50_000)
+        workload_cap = getattr(self, "_workload_probe_cap", None)
+        return int(
+            self.max_atoms_to_try or self.expected_max_atoms or workload_cap or 500_000
+        )
+
+    def ensure_workload_probe_cap(self, workload_atoms: int) -> None:
+        """Align unpinned batcher probe caps to the active campaign workload size."""
+        if self.max_atoms_to_try is not None or self.expected_max_atoms is not None:
+            return
+        w_atoms = max(1, int(workload_atoms))
+        prev = getattr(self, "_workload_probe_cap", None)
+        if prev is not None and w_atoms <= int(prev):
+            return
+        self._workload_probe_cap = w_atoms
+        for batcher_attr in ("_optimize_batcher", "_static_batcher"):
+            batcher = getattr(self, batcher_attr, None)
+            if batcher is not None and not isinstance(batcher, bool):
+                if hasattr(batcher, "max_atoms_to_try"):
+                    batcher.max_atoms_to_try = w_atoms
+                if (
+                    prev is not None
+                    and getattr(batcher, "max_memory_scaler", None) is not None
+                ):
+                    batcher.max_memory_scaler = None
+                    self._announced_kinds().clear()
+
+    def _evict_batcher_cached_states(self, *extra_batchers: Any) -> None:
+        """Release transient GPU ``SimState`` buffers retained on AutoBatcher instances."""
+        candidates = (
+            getattr(self, "_optimize_batcher", None),
+            getattr(self, "_static_batcher", None),
+            *extra_batchers,
+        )
+        for batcher in candidates:
+            if batcher is None or isinstance(batcher, bool):
+                continue
+            for attr in ("_batched", "_first_batch", "states_iterator"):
+                if hasattr(batcher, attr):
+                    setattr(batcher, attr, None)
+            pending = getattr(batcher, "_pending", None)
+            if pending is not None and hasattr(pending, "clear"):
+                pending.clear()
+
+    def _backoff_batcher_scalers(
+        self, factor: float = _OOM_SCALER_BACKOFF_FACTOR
+    ) -> bool:
+        """Step down auto-calibrated batcher scalers after a runtime OOM."""
+        if getattr(self, "max_memory_scaler", None) is not None:
+            return False
+        backed_off = False
+        f_val = float(np.clip(factor, 0.25, 0.95))
+        neb_scaler = getattr(self, "_neb_max_memory_scaler", None)
+        if neb_scaler is not None and float(neb_scaler) > 0:
+            self._neb_max_memory_scaler = float(neb_scaler) * f_val
+            backed_off = True
+        for batcher_attr in ("_optimize_batcher", "_static_batcher"):
+            batcher = getattr(self, batcher_attr, None)
+            if batcher is None or isinstance(batcher, bool):
+                continue
+            scaler = getattr(batcher, "max_memory_scaler", None)
+            if scaler is not None and float(scaler) > 0:
+                cast(Any, batcher).max_memory_scaler = float(scaler) * f_val
+                backed_off = True
+        return backed_off
+
+    def _maybe_calibrate_batcher_vram(
+        self,
+        batcher: Any,
+        system_in: Any,
+        model: Any,
+        *,
+        probe_cap: int,
+    ) -> None:
+        """Seed ``batcher.max_memory_scaler`` to ~``target_vram_fraction`` of free CUDA VRAM."""
+        if batcher is None or isinstance(batcher, bool):
+            return
+        if getattr(batcher, "max_memory_scaler", None) is not None:
+            return
+        if (
+            torch.device(cast(Any, self.device)).type != "cuda"
+            or not torch.cuda.is_available()
+        ):
+            return
+        batcher_types = tuple(
+            t
+            for t in (
+                getattr(self._ts, "InFlightAutoBatcher", None),
+                getattr(self._ts, "BinningAutoBatcher", None),
+            )
+            if isinstance(t, type)
+        )
+        if not batcher_types or not isinstance(batcher, batcher_types):
+            return
+        calibrated = self._calibrate_vram_max_memory_scaler(
+            system_in,
+            model,
+            probe_cap=probe_cap,
+            memory_scales_with=str(
+                getattr(batcher, "memory_scales_with", self.memory_scales_with)
+            ),
+            cutoff=float(getattr(batcher, "cutoff", self.cutoff)),
+        )
+        if calibrated is not None and calibrated > 0:
+            cast(Any, batcher).max_memory_scaler = float(calibrated)
+
+    def _calibrate_vram_max_memory_scaler(
+        self,
+        system_in: Any,
+        model: Any,
+        *,
+        probe_cap: int,
+        memory_scales_with: str,
+        cutoff: float,
+    ) -> float | None:
+        """Estimate maximum memory scaler targeting ``target_vram_fraction`` of free VRAM."""
+        from torch_sim.autobatching import (  # type: ignore
+            _group_memory_scalers,
+            _group_system_offsets,
+            _systems_of_groups,
+        )
+
+        if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
+            batched = system_in
+        elif isinstance(system_in, Sequence):
+            if len(system_in) == 0:
+                return None
+            batched = self._ts.initialize_state(
+                list(system_in),
+                cast(Any, self.device),
+                cast(Any, self.dtype),
+            )
+        else:
+            return None
+
+        group_scalers = _group_memory_scalers(
+            batched, cast(Any, memory_scales_with), float(cutoff)
+        )
+        if not group_scalers:
+            return None
+        n_groups = len(group_scalers)
+        max_scaler_val = max(float(max(group_scalers)), 1e-6)
+        padding = float(getattr(self, "max_memory_padding", 1.0))
+        if n_groups <= 1:
+            return max_scaler_val
+
+        max_idx = int(np.argmax(group_scalers))
+        offsets = _group_system_offsets(batched)
+        max_group_state = batched[_systems_of_groups([max_idx], offsets)]
+        g_atoms = max(1, int(max_group_state.n_atoms))
+        g_metric = max(float(group_scalers[max_idx]), 1e-6)
+        b_max = max(1, min(n_groups, max(1, int(probe_cap)) // g_atoms))
+        if b_max <= 1:
+            return max_scaler_val
+
+        dev = torch.device(cast(Any, self.device))
+
+        def _measure_transient_bytes(
+            rep_count: int, ref_group: Any = max_group_state
+        ) -> int:
+            probe_state = (
+                ref_group
+                if rep_count == 1
+                else self._ts.concatenate_states([ref_group] * rep_count)
+            )
+            torch.cuda.synchronize(dev)
+            torch.cuda.empty_cache()
+            base_alloc = int(torch.cuda.memory_allocated(dev))
+            base_reserved = int(torch.cuda.memory_reserved(dev))
+            torch.cuda.reset_peak_memory_stats(dev)
+            _out = model(probe_state)
+            peak_alloc = int(torch.cuda.max_memory_allocated(dev))
+            peak_reserved = int(torch.cuda.max_memory_reserved(dev))
+            del _out, probe_state
+            return max(1, peak_alloc - base_alloc, peak_reserved - base_reserved)
+
+        try:
+            torch.cuda.synchronize(dev)
+            torch.cuda.empty_cache()
+            free_bytes, _total_bytes = torch.cuda.mem_get_info(dev)
+            target_frac = float(getattr(self, "target_vram_fraction", 0.95))
+            budget_bytes = float(free_bytes) * target_frac
+
+            try:
+                mem_1 = _measure_transient_bytes(1)
+            except (MemoryError, RuntimeError) as exc:
+                if is_cuda_oom_error(exc):
+                    self._clear_oom_traceback(exc)
+                    return None
+                raise
+
+            b_verified = 1
+            delta_mem = float(mem_1)
+            if b_max >= 2 and float(mem_1) < 0.55 * float(free_bytes):
+                try:
+                    mem_2 = _measure_transient_bytes(2)
+                    b_verified = 2
+                    delta_mem = max(float(mem_2 - mem_1), 0.35 * float(mem_1), 1.0)
+                except (MemoryError, RuntimeError) as exc:
+                    if not is_cuda_oom_error(exc):
+                        raise
+                    self._clear_oom_traceback(exc)
+                    return max_scaler_val
+
+            b_opt = int(
+                np.clip(
+                    1 + math.floor(max(0.0, budget_bytes - float(mem_1)) / delta_mem),
+                    1,
+                    b_max,
+                )
+            )
+            b_accepted = b_verified
+            if b_opt > b_verified:
+                b_try = b_opt
+                hard_cap = max(
+                    budget_bytes,
+                    float(free_bytes) * min(0.95, target_frac * 0.95),
+                )
+                for _attempt in range(4):
+                    if b_try <= b_verified:
+                        b_accepted = b_verified
+                        break
+                    try:
+                        mem_try = _measure_transient_bytes(b_try)
+                        if float(mem_try) <= hard_cap:
+                            b_accepted = b_try
+                        else:
+                            b_accepted = max(
+                                b_verified,
+                                min(
+                                    b_try - 1,
+                                    math.floor(b_try * (budget_bytes / float(mem_try))),
+                                ),
+                            )
+                        break
+                    except (MemoryError, RuntimeError) as exc:
+                        if not is_cuda_oom_error(exc):
+                            raise
+                        self._clear_oom_traceback(exc)
+                        torch.cuda.empty_cache()
+                        b_try = max(
+                            b_verified,
+                            min(b_try - 1, math.floor(b_try * 0.85)),
+                        )
+                        b_accepted = b_try
+
+            return float(max(float(b_accepted) * g_metric * padding, max_scaler_val))
+        finally:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(dev)
+                torch.cuda.empty_cache()
 
     def _call_torchsim_quiet(
         self,
@@ -1532,22 +1915,31 @@ class TorchSimBatchRelaxer:
 
         atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
 
-        def _optimize_once():
+        def _optimize_once(state_arg: Any = system_in):
+            self._maybe_calibrate_batcher_vram(
+                runner_kwargs.get("autobatcher"),
+                state_arg,
+                self.model,
+                probe_cap=self._autobatcher_probe_cap(),
+            )
             return self._ts.optimize(  # type: ignore[call-arg]
-                system=system_in,
+                system=state_arg,
                 model=self.model,
                 optimizer=self.optimizer,
                 **runner_kwargs,
             )
 
-        state = self._run_with_max_metric_retry(
-            "relax",
-            _optimize_once,
-            max_metric_warning=(
-                "Cached/sticky max_memory_scaler too tight for this batch (%s); "
-                "resetting batchers and re-probing GPU memory"
-            ),
-        )
+        try:
+            state = self._run_with_max_metric_retry(
+                "relax",
+                _optimize_once,
+                max_metric_warning=(
+                    "Cached/sticky max_memory_scaler too tight for this batch (%s); "
+                    "resetting batchers and re-probing GPU memory"
+                ),
+            )
+        finally:
+            self._evict_batcher_cached_states(runner_kwargs.get("autobatcher"))
 
         batch_steps = _steps_taken_from_optimize_state(state)
         self.last_batch_relax_steps = (
@@ -1729,60 +2121,46 @@ class TorchSimBatchRelaxer:
         bands: list[list[Atoms]],
         **subset_kwargs: Any,
     ) -> list[NebBandRelaxOutput]:
-        """Run ``_relax_neb_subset_once`` with GPU cache release and half-split OOM retry."""
+        """Run ``_relax_neb_subset_once`` with GPU cache release, 2-step backoff, and half-split retry."""
         same_batch_retry = bool(subset_kwargs.pop("same_batch_retry", True))
-        try:
-            return self._relax_neb_subset_once(bands, **subset_kwargs)
-        except (MemoryError, RuntimeError) as exc:
-            if not is_cuda_oom_error(exc):
-                raise
+        scaler_backoff_steps = int(subset_kwargs.pop("scaler_backoff_steps", 2))
+
+        def _reset_neb_scaler() -> None:
             self._neb_max_memory_scaler = None
             self._neb_scaler_cap_atoms = None
-            report = release_gpu_memory(logger=logger)
-            if same_batch_retry:
-                logger.warning(
-                    "TorchSim NEB batch of %d band(s) ran out of GPU memory (%s). "
-                    "%s. Retrying the same batch.",
-                    len(bands),
-                    exc,
-                    report,
-                )
-                return self._relax_neb_subset_recovering(
-                    bands, same_batch_retry=False, **subset_kwargs
-                )
-            if len(bands) == 1:
-                logger.warning(
-                    "TorchSim NEB single band still ran out of GPU memory (%s). %s.",
-                    exc,
-                    report,
-                )
-                return [
-                    NebBandRelaxOutput(
-                        images=[copy_atoms(img) for img in bands[0]],
-                        energies=[],
-                        converged=False,
-                        final_fmax=None,
-                        steps_taken=0,
-                        force_calls=0,
-                        failed=True,
-                        error=str(exc),
-                    )
-                ]
-            mid = len(bands) // 2
+
+        def _failed_single_band(
+            band: list[Atoms], oom_msg: str, report: str
+        ) -> list[NebBandRelaxOutput]:
             logger.warning(
-                "TorchSim NEB batch of %d band(s) still does not fit after "
-                "releasing GPU caches (%s). %s. Retrying as %d and %d.",
-                len(bands),
-                exc,
+                "TorchSim NEB single band still ran out of GPU memory (%s). %s.",
+                oom_msg,
                 report,
-                mid,
-                len(bands) - mid,
             )
-            return self._relax_neb_subset_recovering(
-                bands[:mid], same_batch_retry=True, **subset_kwargs
-            ) + self._relax_neb_subset_recovering(
-                bands[mid:], same_batch_retry=True, **subset_kwargs
-            )
+            return [
+                NebBandRelaxOutput(
+                    images=[copy_atoms(img) for img in band],
+                    energies=[],
+                    converged=False,
+                    final_fmax=None,
+                    steps_taken=0,
+                    force_calls=0,
+                    failed=True,
+                    error=str(oom_msg),
+                )
+            ]
+
+        return self._run_items_recovering_oom(
+            bands,
+            run_once_fn=lambda sub_bands: self._relax_neb_subset_once(
+                sub_bands, **subset_kwargs
+            ),
+            item_noun="NEB bands",
+            same_batch_retry=same_batch_retry,
+            scaler_backoff_steps=scaler_backoff_steps,
+            on_backoff_exhausted=_reset_neb_scaler,
+            on_single_item_oom=_failed_single_band,
+        )
 
     @staticmethod
     def _unwrap_periodic_neb_band(band: Sequence[Atoms]) -> list[Atoms]:
@@ -1882,8 +2260,7 @@ class TorchSimBatchRelaxer:
             else None
         )
 
-        def _neb_convergence_fn(st: Any, last_energy: Any = None) -> Any:
-            _ = last_energy
+        def _neb_convergence_fn(st: Any, _last_energy: Any = None) -> Any:
             sys_fmax = self._ts.system_wise_max_force(st)
             conv = sys_fmax < float(fmax)
             nonfinite_groups = (
@@ -1977,6 +2354,12 @@ class TorchSimBatchRelaxer:
 
         def _optimize_neb_once() -> Any:
             neb_model.reset_step_tracking()
+            self._maybe_calibrate_batcher_vram(
+                neb_batcher,
+                state_in,
+                neb_model,
+                probe_cap=probe_cap,
+            )
             return self._ts.optimize(  # type: ignore[call-arg]
                 system=state_in,
                 model=neb_model,
@@ -1987,25 +2370,31 @@ class TorchSimBatchRelaxer:
                 **run_kw,
             )
 
-        final_state = self._run_with_max_metric_retry(
-            "neb",
-            _optimize_neb_once,
-            max_metric_warning=(
-                "Cached/sticky max_memory_scaler too tight for NEB batch (%s); "
-                "resetting batchers and re-probing GPU memory"
-            ),
-            batcher_override=neb_batcher,
-            probe_cap_override=probe_cap,
-        )
+        try:
+            final_state = self._run_with_max_metric_retry(
+                "neb",
+                _optimize_neb_once,
+                max_metric_warning=(
+                    "Cached/sticky max_memory_scaler too tight for NEB batch (%s); "
+                    "resetting batchers and re-probing GPU memory"
+                ),
+                batcher_override=neb_batcher,
+                probe_cap_override=probe_cap,
+            )
+        finally:
+            self._evict_batcher_cached_states(neb_batcher)
 
         if (
             device_type == "cuda"
-            and explicit_atom_cap is None
             and isinstance(neb_batcher, self._ts.InFlightAutoBatcher)
             and neb_batcher.max_memory_scaler is not None
             and (
                 self._neb_scaler_cap_atoms is None
                 or probe_cap >= self._neb_scaler_cap_atoms
+                or (
+                    explicit_atom_cap is not None
+                    and probe_cap == self._neb_scaler_cap_atoms
+                )
             )
         ):
             self._neb_max_memory_scaler = float(neb_batcher.max_memory_scaler)
@@ -2120,6 +2509,7 @@ class TorchSimBatchRelaxer:
             max_concurrent_bands=max_concurrent_bands,
             max_batch_atoms=max_batch_atoms,
         )
+        del initial_state
         calls1 = [s + 1 for s in steps1]
         s1_sys_fmax = [
             float(v)
@@ -2130,7 +2520,9 @@ class TorchSimBatchRelaxer:
         ]
         offset = 0
         s1_finite_bands: list[int] = []
+        band_sys_ranges: list[tuple[int, int]] = []
         for b, size in enumerate(band_sizes):
+            band_sys_ranges.append((offset, offset + size))
             if all(math.isfinite(v) for v in s1_sys_fmax[offset : offset + size]):
                 s1_finite_bands.append(b)
             offset += size
@@ -2146,21 +2538,69 @@ class TorchSimBatchRelaxer:
             )
 
         if len(s1_finite_bands) < n_bands:
-            return [
-                self._relax_neb_subset_once(
-                    [bands[b]],
-                    fmax=fmax,
-                    max_steps=max_steps,
-                    spring_constant=spring_constant,
-                    climb=climb,
-                    two_stage=True,
-                    max_concurrent_bands=max_concurrent_bands,
-                    max_batch_atoms=max_batch_atoms,
-                )[0]
-                for b in range(n_bands)
+            # Slice Stage-1 results: preserve failed bands as-is from Stage 1 and
+            # continue ONLY surviving finite bands directly into Stage 2 without
+            # discarding their Stage-1 progress.
+            s1_all_outputs = self._outputs_from_final_neb_state(
+                stage1_state,
+                atoms_seq=atoms_seq,
+                band_sizes=band_sizes,
+                steps_per_band=steps1,
+                calls_per_band=calls1,
+                fmax=fmax,
+            )
+            s1_atoms_out = stage1_state.to_atoms()
+            surviving_bands: list[list[Atoms]] = []
+            for b in s1_finite_bands:
+                lo, hi = band_sys_ranges[b]
+                band_imgs: list[Atoms] = []
+                for sys_i in range(lo, hi):
+                    src_at = atoms_seq[sys_i]
+                    cur_at = copy_atoms(src_at)
+                    cur_at.set_positions(
+                        s1_atoms_out[sys_i].get_positions(), apply_constraint=False
+                    )
+                    band_imgs.append(cur_at)
+                surviving_bands.append(band_imgs)
+            sub_seq, sub_state, sub_sizes, sub_band_atoms = (
+                self._build_grouped_neb_state(surviving_bands)
+            )
+            sub_caps = [max(1, max_steps - steps1[b]) for b in s1_finite_bands]
+            sub_final, sub_steps2 = self._run_neb_stage(
+                sub_state,
+                n_bands=len(s1_finite_bands),
+                band_atoms=sub_band_atoms,
+                fmax=fmax,
+                stage_max_steps=max(sub_caps),
+                spring_constant=spring_constant,
+                climb=True,
+                band_caps=sub_caps,
+                max_concurrent_bands=max_concurrent_bands,
+                max_batch_atoms=max_batch_atoms,
+            )
+            sub_total_steps = [
+                steps1[b] + s2
+                for b, s2 in zip(s1_finite_bands, sub_steps2, strict=True)
             ]
+            sub_total_calls = [
+                calls1[b] + s2 + 1
+                for b, s2 in zip(s1_finite_bands, sub_steps2, strict=True)
+            ]
+            sub_outputs = self._outputs_from_final_neb_state(
+                sub_final,
+                atoms_seq=sub_seq,
+                band_sizes=sub_sizes,
+                steps_per_band=sub_total_steps,
+                calls_per_band=sub_total_calls,
+                fmax=fmax,
+            )
+            merged_outputs = list(s1_all_outputs)
+            for b, sub_out in zip(s1_finite_bands, sub_outputs, strict=True):
+                merged_outputs[b] = sub_out
+            return merged_outputs
 
         stage2_in = self._ts.SimState.from_state(stage1_state)
+        del stage1_state
         stage2_caps = [max(1, max_steps - s) for s in steps1]
         final_state, steps2 = self._run_neb_stage(
             stage2_in,

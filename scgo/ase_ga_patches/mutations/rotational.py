@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 
+from typing import Any
+
 import numpy as np
+from ase import Atoms
 
 from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
@@ -21,6 +24,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _pca_sorted_eigenvectors,
     _random_unit_vector,
     _reanchor_positions_to_slab,
+    lift_positions_clear_of_slab,
     split_slab_and_mobile,
 )
 from scgo.initialization.steric_scoring import _blmin_matrix
@@ -88,20 +92,20 @@ class RotationalMutation(MutationOperator):
 
     def __init__(
         self,
-        blmin,
+        blmin: Any,
         system_type: SystemType,
-        n_top=None,
-        fraction=0.33,
-        tags=None,
-        min_angle=1.57,
-        test_dist_to_slab=True,
-        target_tags=None,
-        use_tags=False,
-        rng=None,
-        verbose=False,
-        max_inner_attempts=24,
-        surface_normal_axis=2,
-    ):
+        n_top: int | None = None,
+        fraction: float = 0.33,
+        tags: Any = None,
+        min_angle: float = 1.57,
+        test_dist_to_slab: bool = True,
+        target_tags: Any = None,
+        use_tags: bool = False,
+        rng: Any = None,
+        verbose: bool = False,
+        max_inner_attempts: int = 24,
+        surface_normal_axis: int = 2,
+    ) -> None:
         self._init_operator(
             verbose,
             rng,
@@ -119,7 +123,7 @@ class RotationalMutation(MutationOperator):
         self.max_inner_attempts = max_inner_attempts
         self.last_attempt_count = 0
 
-    def _candidate_rotation_axes(self, positions):
+    def _candidate_rotation_axes(self, positions: np.ndarray) -> list[np.ndarray]:
         candidates: list[np.ndarray] = []
         if len(positions) == 2:
             bond = positions[1] - positions[0]
@@ -142,13 +146,14 @@ class RotationalMutation(MutationOperator):
                     _append_unique_unit_vector(candidates, axis)
 
         attempts = 0
-        while len(candidates) < 3 and attempts < 20:
+        max_axis_attempts = max(1, int(self.max_inner_attempts))
+        while len(candidates) < 3 and attempts < max_axis_attempts:
             _append_unique_unit_vector(candidates, _random_unit_vector(self.rng))
             attempts += 1
 
         return candidates[:3]
 
-    def _candidate_angles(self):
+    def _candidate_angles(self) -> list[float]:
         min_angle = self.min_angle
         # Prefer modest angles first so tagged adsorbate fragments stay bonded
         # to the core; large angles remain available when they still connect.
@@ -159,7 +164,12 @@ class RotationalMutation(MutationOperator):
         max_angles = max(1, min(int(self.max_inner_attempts), 5))
         return angles[:max_angles]
 
-    def _rotation_configs(self, chosen_tags, indices, positions):
+    def _rotation_configs(
+        self,
+        chosen_tags: Any,
+        indices: dict[Any, np.ndarray],
+        positions: np.ndarray,
+    ) -> list[dict[Any, tuple[np.ndarray, float]]]:
         axis_sets = {
             tag: self._candidate_rotation_axes(positions[indices[tag]])
             for tag in chosen_tags
@@ -191,18 +201,41 @@ class RotationalMutation(MutationOperator):
         max_configs = max(1, min(int(self.max_inner_attempts), 24))
         return configs[:max_configs]
 
-    def _apply_rotation_config(self, positions, indices, config):
+    def _apply_rotation_config(
+        self,
+        positions: np.ndarray,
+        indices: dict[Any, np.ndarray],
+        config: dict[Any, tuple[np.ndarray, float]],
+        *,
+        slab_positions: np.ndarray | None = None,
+    ) -> np.ndarray:
         new_positions = np.copy(positions)
-        for tag, (axis, angle) in config.items():
-            moiety = new_positions[indices[tag]]
-            center = np.mean(moiety, axis=0)
-            rotation = rotation_matrix_axis_angle(axis, angle)
-            new_positions[indices[tag]] = (
-                np.dot(rotation, (moiety - center).T).T + center
+        rotating_indices = np.concatenate([indices[tag] for tag in config])
+        stationary_mask = np.ones(len(positions), dtype=bool)
+        stationary_mask[rotating_indices] = False
+        ref_points = positions[stationary_mask]
+        if slab_positions is not None and len(slab_positions) > 0:
+            ref_points = (
+                np.vstack([ref_points, slab_positions])
+                if len(ref_points) > 0
+                else slab_positions
             )
+
+        for tag, (axis, angle) in config.items():
+            moiety_idx = indices[tag]
+            moiety = new_positions[moiety_idx]
+            if len(ref_points) > 0 and int(tag) > 0:
+                # Pivot bound adsorbate moieties around their binding anchor atom.
+                d2 = np.sum((moiety[:, None, :] - ref_points[None, :, :]) ** 2, axis=2)
+                pivot_local = int(np.argmin(np.min(d2, axis=1)))
+                pivot = moiety[pivot_local]
+            else:
+                pivot = np.mean(moiety, axis=0)
+            rotation = rotation_matrix_axis_angle(axis, angle)
+            new_positions[moiety_idx] = np.dot(rotation, (moiety - pivot).T).T + pivot
         return new_positions
 
-    def _place_trial(self, mobile, positions, slab):
+    def _place_trial(self, mobile: Atoms, positions: np.ndarray, slab: Atoms) -> Atoms:
         trial = mobile.copy()
         trial.set_constraint()
         if self._policy.uses_surface:
@@ -218,25 +251,38 @@ class RotationalMutation(MutationOperator):
         trial.center()
         return trial
 
-    def _one_plane_shift(self, positions):
-        """Single in-plane nudge of half the smallest blmin."""
-        if not self.blmin:
+    def _lift_clear_of_slab(
+        self, positions: np.ndarray, numbers: np.ndarray, slab: Atoms
+    ) -> np.ndarray | None:
+        """Analytical outward normal lift clearing slab blmin without +x bias."""
+        if not self.blmin or len(slab) == 0:
             return None
-        offset = 0.5 * min(self.blmin.values())
-        if offset <= 0.0:
+        lifted = lift_positions_clear_of_slab(
+            positions,
+            numbers,
+            slab,
+            self.blmin,
+            surface_normal_axis=self.surface_normal_axis,
+        )
+        if np.allclose(lifted, positions, rtol=0.0, atol=1e-12):
             return None
-        in_plane = [i for i in range(3) if i != self.surface_normal_axis]
-        shifted = np.array(positions, dtype=float, copy=True)
-        shifted[:, in_plane[0]] += offset
-        return shifted
+        return lifted
 
-    def _twist_angles(self):
+    def _twist_angles(self) -> list[float]:
         """Descending twist magnitudes; smaller angles recover when large ones clash."""
-        angles = [np.pi, 2.0, 1.0, 0.5, 0.2]
+        angles = [float(np.pi), 2.0, 1.0, 0.5, 0.2]
         limit = max(1, min(len(angles), int(self.max_inner_attempts)))
         return angles[:limit]
 
-    def _twist_cap(self, positions, numbers, normal, cap, pivot, angle):
+    def _twist_cap(
+        self,
+        positions: np.ndarray,
+        numbers: np.ndarray,
+        normal: np.ndarray,
+        cap: np.ndarray,
+        pivot: np.ndarray,
+        angle: float,
+    ) -> np.ndarray:
         """Rotate the cap by ``angle`` and lift it clear of blmin along ``normal``."""
         angle = float(angle)
         axis = np.asarray(normal, dtype=float)
@@ -259,7 +305,7 @@ class RotationalMutation(MutationOperator):
         newpos[cap] = rotated + float(need.max()) * axis
         return newpos
 
-    def _twist_mobile(self, slab, mobile):
+    def _twist_mobile(self, slab: Atoms, mobile: Atoms) -> Atoms | None:
         """Rotate a few outer atoms or tag groups about the nearest core atom."""
         if len(mobile) < 3:
             return None
@@ -340,7 +386,7 @@ class RotationalMutation(MutationOperator):
 
         if best_slab is None:
             return None
-        shifted = self._one_plane_shift(best_slab[1])
+        shifted = self._lift_clear_of_slab(best_slab[1], numbers, slab)
         if shifted is None:
             return None
         self.last_attempt_count += 1
@@ -352,14 +398,14 @@ class RotationalMutation(MutationOperator):
             return slab + accepted
         return None
 
-    def mutate_twist(self, atoms):
+    def mutate_twist(self, atoms: Atoms) -> Atoms | None:
         """Twist the mobile cluster even when multi-atom tags are present."""
         slab, mobile, count = split_slab_and_mobile(atoms, self.n_top)
         if count == 0:
             return None
         return self._twist_mobile(slab, mobile)
 
-    def mutate(self, atoms):
+    def mutate(self, atoms: Atoms) -> Atoms | None:
         """Does the actual mutation."""
         slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
         if n_mobile == 0:
@@ -415,9 +461,12 @@ class RotationalMutation(MutationOperator):
         if not configs:
             return None
 
+        slab_pos = slab.get_positions() if len(slab) > 0 else None
         ranked = []
         for config in configs:
-            newpos = self._apply_rotation_config(pos, indices, config)
+            newpos = self._apply_rotation_config(
+                pos, indices, config, slab_positions=slab_pos
+            )
             score = _mutation_steric_score(newpos, numbers, slab, self.blmin)
             ranked.append((score, newpos))
 
@@ -447,7 +496,7 @@ class RotationalMutation(MutationOperator):
 
         if best_slab is None:
             return None
-        shifted = self._one_plane_shift(best_slab[1])
+        shifted = self._lift_clear_of_slab(best_slab[1], numbers, slab)
         if shifted is None:
             return None
         self.last_attempt_count += 1

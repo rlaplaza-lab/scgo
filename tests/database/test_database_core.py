@@ -1,27 +1,28 @@
-"""Unified database tests for SCGO.
-
-Consolidates database setup, connection management, transactions, metadata,
-pooling, robustness, and discovery tests into a single module aligned with
-the current SCGO database APIs.
-"""
+"""Core database setup, connection management, transactions, sync, streaming, and discovery tests."""
 
 from __future__ import annotations
 
 import contextlib
 import errno
 import gc
+import logging
 import os
 import sqlite3
 import time
 from collections import Counter
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
+from ase_ga.data import DataConnection
 
+import scgo.database.connection as conn_mod
 from scgo.database import (
     RetryConfig,
     close_data_connection,
@@ -35,15 +36,17 @@ from scgo.database.discovery import (
     list_discovered_db_paths_with_run,
 )
 from scgo.database.exceptions import DatabaseSetupError
+from scgo.database.helpers import SCGODataConnection
 from scgo.database.streaming import (
     iter_relaxed_structures,
 )
-from scgo.exceptions import SCGOValidationError
+from scgo.database.sync import HPC_DATABASE_EXCEPTIONS, retry_transaction
+from scgo.exceptions import SCGODatabaseError, SCGOValidationError
 from scgo.metadata.atoms import (
     get_tag,
     set_tags,
 )
-from tests.helpers import create_test_atoms, final_minima_kvp
+from tests.helpers import assert_run_id_persisted, create_test_atoms, final_minima_kvp
 
 
 @contextmanager
@@ -53,8 +56,8 @@ def _setup_test_db(
     template: Atoms,
     *,
     initial_candidate: Atoms | None,
-    **setup_kwargs,
-):
+    **setup_kwargs: Any,
+) -> Iterator[tuple[Any, Path]]:
     da = setup_database(
         tmp_path,
         filename,
@@ -70,7 +73,9 @@ def _setup_test_db(
         gc.collect()
 
 
-def _register_unrelaxed(da, atoms: Atoms, *, description: str = "test:insert") -> None:
+def _register_unrelaxed(
+    da: Any, atoms: Atoms, *, description: str = "test:insert"
+) -> None:
     atoms.info.setdefault("key_value_pairs", {})
     atoms.info.setdefault("data", {})
     da.add_unrelaxed_candidate(atoms, description=description)
@@ -100,15 +105,15 @@ class _RecordingConnection:
     caller's error handling can be exercised.
     """
 
-    def __init__(self, real, fail_on: str | None = None):
+    def __init__(self, real: Any, fail_on: str | None = None) -> None:
         self._real = real
         self._fail_on = fail_on
         self.statements: list[str] = []
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
 
-    def execute(self, sql, *args, **kwargs):
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
         self.statements.append(sql)
         if self._fail_on is not None and self._fail_on in sql:
             raise sqlite3.OperationalError(f"simulated failure for {self._fail_on!r}")
@@ -125,7 +130,7 @@ def _stream_with_recording_connection(
         real_managed = da.c.managed_connection
 
         @contextmanager
-        def _managed(commit_frequency=5000):
+        def _managed(commit_frequency: int = 5000) -> Iterator[_RecordingConnection]:
             with real_managed(commit_frequency) as real:
                 proxy = _RecordingConnection(real, fail_on=fail_on)
                 proxies.append(proxy)
@@ -165,7 +170,7 @@ _CONCURRENT_STRESS_WORKERS = 2
 _CONCURRENT_STRESS_BATCH_SIZE = 5
 
 
-def _write_to_database(args):
+def _write_to_database(args: tuple[str, int, int]) -> tuple[bool, int]:
     """Helper function for multiprocess database writing."""
     db_path, batch_size, worker_id = args
 
@@ -184,15 +189,22 @@ def _write_to_database(args):
 
     for atoms in atoms_list:
         with get_connection(db_path, wal_mode=True) as da:
+
+            def _add_unrelaxed(a: Atoms = atoms) -> None:
+                da.add_unrelaxed_candidate(
+                    a, description=f"concurrent_stress:w{worker_id}"
+                )
+
+            def _add_relaxed(a: Atoms = atoms) -> None:
+                da.add_relaxed_step(a)
+
             database_retry(
-                lambda _a=atoms: da.add_unrelaxed_candidate(
-                    _a, description=f"concurrent_stress:w{worker_id}"
-                ),
+                _add_unrelaxed,
                 config=_STRESS_WRITE_RETRY,
                 operation_name=f"concurrent_stress_write:w{worker_id}:unrelaxed",
             )
             database_retry(
-                lambda _a=atoms: da.add_relaxed_step(_a),
+                _add_relaxed,
                 config=_STRESS_WRITE_RETRY,
                 operation_name=f"concurrent_stress_write:w{worker_id}:relaxed",
             )
@@ -202,7 +214,7 @@ def _write_to_database(args):
 class TestDatabaseSetupAndFlow:
     """Core database setup and integration workflows."""
 
-    def test_setup_database_schema(self, tmp_path, pt3_atoms):
+    def test_setup_database_schema(self, tmp_path: Path, pt3_atoms: Atoms) -> None:
         """setup_database creates a valid SQLite database schema."""
         with _setup_test_db(
             tmp_path, "test.db", pt3_atoms, initial_candidate=pt3_atoms
@@ -237,7 +249,7 @@ class TestDatabaseSetupAndFlow:
         assert "idx_systems_relaxed_json" not in indexes
         assert "idx_systems_raw_score_json" not in indexes
 
-    def test_database_error_handling(self, tmp_path, pt3_atoms):
+    def test_database_error_handling(self, tmp_path: Path, pt3_atoms: Atoms) -> None:
         """Invalid candidates are handled gracefully."""
         with _setup_test_db(tmp_path, "test.db", pt3_atoms, initial_candidate=None) as (
             da,
@@ -287,8 +299,13 @@ class TestDatabaseSetupAndFlow:
         ],
     )
     def test_add_relaxed_step_atomic_order_and_stoichiometry(
-        self, tmp_path, template, candidate, expected_symbols, should_raise
-    ):
+        self,
+        tmp_path: Path,
+        template: Atoms,
+        candidate: Atoms,
+        expected_symbols: list[str] | None,
+        should_raise: bool,
+    ) -> None:
         """Atomic order can be permuted (including duplicates) but stoichiometry cannot."""
         with _setup_test_db(tmp_path, "test.db", template, initial_candidate=None) as (
             da,
@@ -304,23 +321,24 @@ class TestDatabaseSetupAndFlow:
             rows = da.get_all_relaxed_candidates()
             assert len(rows) == 1
             inserted = rows[0]
+            assert expected_symbols is not None
             assert Counter(inserted.get_chemical_symbols()) == Counter(expected_symbols)
 
-    def test_add_relaxed_step_missing_raw_score_assigns_penalty(self, tmp_path):
+    def test_add_relaxed_step_missing_raw_score_assigns_penalty(
+        self, tmp_path: Path
+    ) -> None:
         """If raw_score is missing and energy can't be computed, add_relaxed_step should
         assign PENALTY_ENERGY and set raw_score so GA runs continue instead of failing."""
         with _setup_test_db(
             tmp_path, "test.db", Atoms("Pt2"), initial_candidate=None
         ) as (da, _):
             a = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-            # Ensure no raw_score present
             a.info.pop("key_value_pairs", None)
 
-            # Force get_potential_energy to raise to mimic a calculator failure
-            def _bad_energy():
+            def _bad_energy(*_args: Any, **_kwargs: Any) -> float:
                 raise RuntimeError("no energy")
 
-            a.get_potential_energy = _bad_energy
+            a.get_potential_energy = _bad_energy  # type: ignore[method-assign]
 
             # Insert as unrelaxed candidate to ensure ASE-assigned identifiers exist
             _register_unrelaxed(da, a)
@@ -343,7 +361,7 @@ class TestDatabaseSetupAndFlow:
                 == -PENALTY_ENERGY
             )
 
-    def test_add_relaxed_step_persists_final_id(self, tmp_path):
+    def test_add_relaxed_step_persists_final_id(self, tmp_path: Path) -> None:
         """Relaxed rows must carry final_id for mark_final_minima_in_db matching."""
         from scgo.metadata.atoms import ensure_final_id
         from scgo.utils.helpers import extract_energy_from_atoms
@@ -362,11 +380,81 @@ class TestDatabaseSetupAndFlow:
             energy = extract_energy_from_atoms(inserted)
             assert kv["final_id"] == ensure_final_id(inserted, energy)
 
+    def test_db_adapter_persists_tags_in_key_value_pairs(self, tmp_path: Path) -> None:
+        """SCGODataConnection persists tags into ``key_value_pairs``."""
+        outdir = tmp_path / "test_db_adapter"
+        db = setup_database(
+            output_dir=outdir,
+            db_filename="test.db",
+            atoms_template=Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 1]]),
+            remove_existing=True,
+        )
+        assert isinstance(db, SCGODataConnection)
+
+        a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 1]])
+        a.info["key_value_pairs"] = {
+            "run_id": "run_test_123",
+            "generation": 1,
+            "raw_score": -10.0,
+            "user_note": "hello",
+        }
+        a.info["data"] = {}
+
+        db.add_unrelaxed_candidate(a, description="test:alpha")
+
+        u = db.get_an_unrelaxed_candidate()
+        assert u is not None
+
+        assert_run_id_persisted(u, "run_test_123")
+        kv = u.info.get("key_value_pairs", {})
+        assert kv.get("user_note") == "hello"
+        assert "raw_score" in kv
+
+        close_data_connection(db)
+
+    def test_unrelaxed_tags_persisted_for_cross_process_reads(
+        self, tmp_path: Path
+    ) -> None:
+        """Tags on unrelaxed candidates are visible to independent DB readers."""
+        outdir = tmp_path / "test_db_adapter_proc"
+        db_file = outdir / "test.db"
+        db = setup_database(
+            output_dir=outdir,
+            db_filename="test.db",
+            atoms_template=Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 1]]),
+            remove_existing=True,
+        )
+        assert isinstance(db, SCGODataConnection)
+
+        a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 1]])
+        set_tags(
+            a,
+            run_id="run_proc_42",
+            trial_id=99,
+            confid="c-1",
+            raw_score=-5.0,
+            user_note="keep-me",
+        )
+        a.info["data"] = {}
+        db.add_unrelaxed_candidate(a, description="test:proc")
+
+        da2 = DataConnection(str(db_file))
+        u = da2.get_an_unrelaxed_candidate()
+        assert u is not None
+        assert_run_id_persisted(u, "run_proc_42")
+        kv = u.info.get("key_value_pairs", {})
+        assert kv.get("trial_id") == 99
+        assert kv.get("confid") == "c-1"
+        assert kv.get("user_note") == "keep-me"
+
+        close_data_connection(db)
+        close_data_connection(da2)
+
 
 class TestDatabaseConnections:
     """Connection interfaces."""
 
-    def test_get_database_basic(self, tmp_path, pt2_atoms):
+    def test_get_database_basic(self, tmp_path: Path, pt2_atoms: Atoms) -> None:
         with _setup_test_db(
             tmp_path, "test.db", pt2_atoms, initial_candidate=pt2_atoms
         ) as (_da, _db_path):
@@ -377,8 +465,8 @@ class TestDatabaseConnections:
             assert db.get_number_of_unrelaxed_candidates() == 1
 
     def test_wrapped_managed_connection_commits_inside_except_block(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         """Ephemeral managed_connection must commit even inside an active except block."""
         from ase_ga.data import DataConnection
 
@@ -411,8 +499,8 @@ class TestDatabaseConnections:
         assert "inside_except" in usernames
 
     def test_get_connection_preserves_wal_mode_on_read_and_validates_pragmas(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         """Default wal_mode=None preserves WAL; invalid PRAGMA args fail cleanly."""
         with _setup_test_db(
             tmp_path,
@@ -437,13 +525,14 @@ class TestDatabaseConnections:
             assert mode.lower() == "delete"
 
         # Invalid PRAGMA arguments (negative, zero, or bool) raise SCGOValidationError.
-        for bad_kwargs, expected_match in (
+        bad_cases: tuple[tuple[dict[str, Any], str], ...] = (
             ({"busy_timeout": -1}, "busy_timeout must be a non-negative integer"),
             ({"busy_timeout": True}, "busy_timeout must be a non-negative integer"),
             ({"cache_size_mb": 0}, "cache_size_mb must be a positive integer"),
             ({"cache_size_mb": -4}, "cache_size_mb must be a positive integer"),
             ({"cache_size_mb": True}, "cache_size_mb must be a positive integer"),
-        ):
+        )
+        for bad_kwargs, expected_match in bad_cases:
             with (
                 pytest.raises(SCGOValidationError, match=expected_match),
                 get_connection(db_path, **bad_kwargs),
@@ -451,8 +540,8 @@ class TestDatabaseConnections:
                 pass
 
     def test_get_connection_and_scgo_data_connection_rollback_on_exception(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         """Uncommitted writes roll back when exiting get_connection or SCGODataConnection on error."""
         insert_sql = (
             "INSERT INTO systems (username, numbers, positions, cell) "
@@ -496,6 +585,60 @@ class TestDatabaseConnections:
             assert check_db.get_all_relaxed_candidates() == []
             assert check_db.get_number_of_unrelaxed_candidates() == 0
 
+    def test_ensure_sqlite_json1_raises_database_error_when_missing(self) -> None:
+        """Real _ensure_sqlite_json1 wraps SQLite OperationalError into SCGODatabaseError."""
+
+        class _NoJson1Conn:
+            def execute(self, _sql: str) -> Any:
+                raise sqlite3.OperationalError("no such function: json_extract")
+
+        with pytest.raises(
+            SCGODatabaseError, match="SQLite JSON1 extension is required"
+        ):
+            conn_mod._ensure_sqlite_json1(_NoJson1Conn())  # type: ignore[arg-type]
+
+    def test_get_connection_propagates_json1_error_and_closes_handle(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """get_connection propagates SCGODatabaseError and closes the handle on failure."""
+        db_path = tmp_path / "test.db"
+        db_path.touch()
+
+        opened: list[Any] = []
+        real_open = conn_mod.DataConnection
+
+        def _tracking_dc(path: str) -> Any:
+            da = real_open(path)
+            opened.append(da)
+            return da
+
+        def _fail_json1(_conn: Any) -> None:
+            raise SCGODatabaseError("SQLite JSON1 extension is required")
+
+        monkeypatch.setattr(conn_mod, "DataConnection", _tracking_dc)
+        monkeypatch.setattr(conn_mod, "_ensure_sqlite_json1", _fail_json1)
+
+        with (
+            pytest.raises(
+                SCGODatabaseError, match="SQLite JSON1 extension is required"
+            ),
+            conn_mod.get_connection(db_path),
+        ):
+            pass
+
+        assert len(opened) == 1
+        assert getattr(opened[0].c, "connection", None) is None
+
+    def test_get_connection_succeeds_when_json1_available(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "test_ok.db"
+        db_path.touch()
+        with (
+            conn_mod.get_connection(db_path) as db,
+            db.c.managed_connection() as conn,
+        ):
+            cur = conn.execute("SELECT 1")
+            assert cur.fetchone()[0] == 1
+
 
 class TestTransactions:
     """Transaction management utilities."""
@@ -508,8 +651,12 @@ class TestTransactions:
         ],
     )
     def test_transaction_commit_or_rollback(
-        self, tmp_path, pt2_atoms, raise_inside, expected_delta
-    ):
+        self,
+        tmp_path: Path,
+        pt2_atoms: Atoms,
+        raise_inside: bool,
+        expected_delta: int,
+    ) -> None:
         with _setup_test_db(tmp_path, "test.db", pt2_atoms, initial_candidate=None) as (
             _da,
             _db_path,
@@ -553,7 +700,9 @@ class TestTransactions:
 
         assert count == initial + expected_delta
 
-    def test_transaction_joins_already_open_transaction(self, tmp_path, pt2_atoms):
+    def test_transaction_joins_already_open_transaction(
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         """An outer (ASE-owned) transaction must be joined, not re-``BEGIN``-ed."""
         with _setup_test_db(tmp_path, "test.db", pt2_atoms, initial_candidate=None) as (
             _da,
@@ -597,19 +746,16 @@ class TestTransactions:
         assert count == initial + 2
         assert {"outer", "inner"}.issubset(usernames)
 
-    def test_retry_transaction_context(self, tmp_path, pt2_atoms):
+    def test_retry_transaction_context(self, tmp_path: Path, pt2_atoms: Atoms) -> None:
         with _setup_test_db(tmp_path, "test.db", pt2_atoms, initial_candidate=None) as (
             _da,
             _db_path,
         ):
             pass
 
-        # Use retry_transaction for database transactions with lock retry
-        from scgo.database.sync import RetryConfig, retry_transaction
-
         config = RetryConfig(max_retries=3, initial_delay=0.1)
 
-        def _insert(conn):
+        def _insert(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "INSERT INTO systems (username, numbers, positions, cell) "
                 "VALUES ('test', '[78,78]', '[[0,0,0],[2.5,0,0]]', "
@@ -631,8 +777,11 @@ class TestTransactions:
         assert inserted_count == 1
 
     def test_retry_transaction_retries_body_operational_error(
-        self, tmp_path, pt2_atoms, monkeypatch
-    ):
+        self,
+        tmp_path: Path,
+        pt2_atoms: Atoms,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Body-raised retryable errors must retry (callable API, not yield CM)."""
         with _setup_test_db(tmp_path, "test.db", pt2_atoms, initial_candidate=None) as (
             _da,
@@ -640,12 +789,10 @@ class TestTransactions:
         ):
             pass
 
-        from scgo.database.sync import RetryConfig, retry_transaction
-
         monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
         attempts = {"n": 0}
 
-        def _flaky(conn):
+        def _flaky(conn: sqlite3.Connection) -> str:
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise sqlite3.OperationalError("database is locked")
@@ -667,11 +814,12 @@ class TestTransactions:
         assert attempts["n"] == 2
 
     def test_retry_transaction_savepoint_prevents_duplicate_writes_in_open_tx(
-        self, tmp_path, pt2_atoms, monkeypatch
-    ):
+        self,
+        tmp_path: Path,
+        pt2_atoms: Atoms,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Nested SAVEPOINT rolls back failed attempt writes without aborting outer tx."""
-        from scgo.database.sync import RetryConfig, retry_transaction
-
         monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
         with _setup_test_db(
             tmp_path, "savepoint.db", pt2_atoms, initial_candidate=None
@@ -685,7 +833,7 @@ class TestTransactions:
         )
         attempts = {"n": 0}
 
-        def _flaky_inner(conn):
+        def _flaky_inner(conn: sqlite3.Connection) -> str:
             attempts["n"] += 1
             conn.execute(insert_sql, (f"inner_attempt_{attempts['n']}",))
             if attempts["n"] == 1:
@@ -718,8 +866,8 @@ class TestTransactions:
         assert "inner_attempt_2" in usernames
 
     def test_transaction_validates_isolation_level_and_rolls_back_on_base_exception(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         """Non-string isolation_level raises SCGOValidationError; BaseException rolls back."""
         with _setup_test_db(
             tmp_path, "base_exc.db", pt2_atoms, initial_candidate=None
@@ -749,8 +897,8 @@ class TestTransactions:
         assert "kb_int" not in usernames
 
     def test_transaction_savepoint_and_atomicity_survive_over_5000_steps(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         """ASE's commit_frequency=5000 auto-commit is suppressed inside database_transaction."""
         with _setup_test_db(
             tmp_path, "sp5000.db", pt2_atoms, initial_candidate=None
@@ -819,17 +967,17 @@ class TestTransactions:
 class TestFilesystemSync:
     """Filesystem synchronization utilities."""
 
-    def test_get_connection_retries_on_transient_lock(self, monkeypatch, tmp_path):
+    def test_get_connection_retries_on_transient_lock(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         """get_connection retries sqlite lock errors when opening."""
-        import scgo.database.connection as conn_mod
-
         db_path = tmp_path / "test.db"
         db_path.touch()
 
         attempts = {"n": 0}
         original_dc = conn_mod.DataConnection
 
-        def flaky_data_connection(path):
+        def flaky_data_connection(path: str) -> Any:
             attempts["n"] += 1
             if attempts["n"] < 3:
                 raise sqlite3.OperationalError("database is locked")
@@ -843,11 +991,11 @@ class TestFilesystemSync:
 
         assert attempts["n"] == 3
 
-    def test_database_retry_skips_non_retryable_operational_error(self):
+    def test_database_retry_skips_non_retryable_operational_error(self) -> None:
         """database_retry must not mask schema or SQL logic failures."""
         attempts = {"n": 0}
 
-        def bad_query():
+        def bad_query() -> None:
             attempts["n"] += 1
             raise sqlite3.OperationalError("no such table: systems")
 
@@ -859,11 +1007,13 @@ class TestFilesystemSync:
 
         assert attempts["n"] == 1
 
-    def test_database_retry_retries_transient_lock(self, monkeypatch):
+    def test_database_retry_retries_transient_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """database_retry retries lock errors that clear on a later attempt."""
         attempts = {"n": 0}
 
-        def flaky_read():
+        def flaky_read() -> str:
             attempts["n"] += 1
             if attempts["n"] < 3:
                 raise sqlite3.OperationalError("database is locked")
@@ -878,13 +1028,15 @@ class TestFilesystemSync:
         assert result == "ok"
         assert attempts["n"] == 3
 
-    def test_database_retry_logs_attempts_and_recovery(self, monkeypatch, caplog):
+    def test_database_retry_logs_attempts_and_recovery(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """Mid-retry and recovery lines share one message shape at DEBUG."""
-        import logging
-
         attempts = {"n": 0}
 
-        def flaky():
+        def flaky() -> str:
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise sqlite3.OperationalError("database is locked")
@@ -907,19 +1059,19 @@ class TestFilesystemSync:
         assert any("unit_op: recovered after 1 retries" in m for m in messages)
 
     def test_retry_transaction_uses_database_retry_logging(
-        self, tmp_path, pt2_atoms, monkeypatch, caplog
-    ):
+        self,
+        tmp_path: Path,
+        pt2_atoms: Atoms,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """retry_transaction delegates logging to database_retry (DEBUG, not WARNING)."""
-        import logging
-
         with _setup_test_db(tmp_path, "test.db", pt2_atoms, initial_candidate=None):
             pass
 
-        from scgo.database.sync import RetryConfig, retry_transaction
-
         attempts = {"n": 0}
 
-        def _flaky(conn):
+        def _flaky(_conn: sqlite3.Connection) -> str:
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise sqlite3.OperationalError("database is locked")
@@ -945,11 +1097,13 @@ class TestFilesystemSync:
         assert any("flaky body: recovered after 1 retries" in m for m in messages)
         assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
-    def test_database_retry_oserror_exception_types(self, monkeypatch):
+    def test_database_retry_oserror_exception_types(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
-        attempts = []
+        attempts: list[int] = []
 
-        def flaky_operation():
+        def flaky_operation() -> str:
             attempts.append(1)
             if len(attempts) < 3:
                 raise OSError("Transient error")
@@ -971,12 +1125,14 @@ class TestFilesystemSync:
             IsADirectoryError(errno.EISDIR, "is a directory"),
         ],
     )
-    def test_database_retry_skips_permanent_os_errors(self, monkeypatch, exc):
+    def test_database_retry_skips_permanent_os_errors(
+        self, monkeypatch: pytest.MonkeyPatch, exc: OSError
+    ) -> None:
         """Permanent filesystem errors must not be retried."""
         monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
         attempts = {"n": 0}
 
-        def _fail():
+        def _fail() -> None:
             attempts["n"] += 1
             raise exc
 
@@ -985,13 +1141,13 @@ class TestFilesystemSync:
         assert attempts["n"] == 1
 
     def test_database_retry_retries_transient_errno_and_busy_and_applies_jitter(
-        self, monkeypatch
-    ):
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Transient errnos and 'busy' sqlite errors retry; get_delay applies jitter."""
         monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
         attempts = {"n": 0}
 
-        def _flaky():
+        def _flaky() -> str:
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise OSError(errno.EAGAIN, "resource temporarily unavailable")
@@ -1012,7 +1168,7 @@ class TestFilesystemSync:
 class TestDiscovery:
     """Database discovery."""
 
-    def test_discovery_find_databases(self, tmp_path):
+    def test_discovery_find_databases(self, tmp_path: Path) -> None:
         run_dir = tmp_path / "run_20260204_120000"
         run_dir.mkdir(parents=True)
 
@@ -1026,7 +1182,7 @@ class TestDiscovery:
 
         assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
 
-    def test_discovery_filter_by_run(self, tmp_path):
+    def test_discovery_filter_by_run(self, tmp_path: Path) -> None:
         for run_num in range(2):
             run_dir = tmp_path / f"run_2026020{run_num}_120000"
             run_dir.mkdir(parents=True)
@@ -1043,7 +1199,7 @@ class TestDiscovery:
             (tmp_path / "run_20260200_120000" / "ga_go.db").resolve()
         ]
 
-    def test_find_databases_uncached(self, tmp_path):
+    def test_find_databases_uncached(self, tmp_path: Path) -> None:
         run_dir = tmp_path / "run_20260204_120000"
         run_dir.mkdir(parents=True)
 
@@ -1058,7 +1214,7 @@ class TestDiscovery:
         db_files = discovery.find_databases(db_filename="*.db")
         assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
 
-    def test_empty_result_is_not_cached(self, tmp_path):
+    def test_empty_result_is_not_cached(self, tmp_path: Path) -> None:
         """Discovery must see DBs written after an earlier miss or hit.
 
         GO may query before any DB exists, then write one; or load prior DBs
@@ -1096,7 +1252,27 @@ class TestDiscovery:
 class TestRobustness:
     """Robustness, concurrency, and retry behavior."""
 
-    def test_context_manager_exception_cleanup(self, tmp_path, pt2_atoms):
+    def test_database_retry_propagates_permanent_os_errors_immediately(self) -> None:
+        """Permanent FileNotFoundError/PermissionError do not retry under HPC_DATABASE_EXCEPTIONS."""
+        attempts = 0
+
+        def _missing_file() -> None:
+            nonlocal attempts
+            attempts += 1
+            raise FileNotFoundError("no such database directory")
+
+        with pytest.raises(FileNotFoundError):
+            database_retry(
+                _missing_file,
+                config=RetryConfig(max_retries=5, initial_delay=0.001, max_delay=0.005),
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+                operation_name="open_missing_db",
+            )
+        assert attempts == 1
+
+    def test_context_manager_exception_cleanup(
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         with _setup_test_db(
             tmp_path, "test.db", pt2_atoms, initial_candidate=pt2_atoms
         ) as (_da, _db_path):
@@ -1114,7 +1290,9 @@ class TestRobustness:
             assert db.get_number_of_unrelaxed_candidates() == 1
 
     @pytest.mark.slow
-    def test_no_file_handle_leak_many_connections(self, tmp_path, pt2_atoms):
+    def test_no_file_handle_leak_many_connections(
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         initial_fd_count = _count_open_files()
         if initial_fd_count < 0:
             pytest.skip("Cannot count file descriptors on this system")
@@ -1137,7 +1315,9 @@ class TestRobustness:
         assert fd_increase < 5
 
     @pytest.mark.slow
-    def test_add_ts_to_database_no_file_handle_leak(self, tmp_path, pt2_atoms):
+    def test_add_ts_to_database_no_file_handle_leak(
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         from scgo.ts_search.ts_network import add_ts_to_database
         from tests.helpers import mark_test_minima_as_final
 
@@ -1176,7 +1356,7 @@ class TestRobustness:
 
     @pytest.mark.slow
     @pytest.mark.xdist_group(name="no_nested_pool")
-    def test_concurrent_write_stress(self, tmp_path, pt2_atoms):
+    def test_concurrent_write_stress(self, tmp_path: Path, pt2_atoms: Atoms) -> None:
         """Two processes append GA-sized batches using production retry settings."""
         with _setup_test_db(
             tmp_path,
@@ -1204,7 +1384,7 @@ class TestRobustness:
             n_relaxed = len(list(iter_relaxed_structures(da, db_file)))
         assert n_relaxed == n_workers * batch_size
 
-    def test_setup_database_wal_mode(self, tmp_path, pt2_atoms):
+    def test_setup_database_wal_mode(self, tmp_path: Path, pt2_atoms: Atoms) -> None:
         with _setup_test_db(
             tmp_path,
             "test.db",
@@ -1222,8 +1402,8 @@ class TestRobustness:
         assert mode.lower() == "wal"
 
     def test_open_data_connection_for_setup_applies_pragmas_then_closes(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         from ase.db import connect as ase_db_connect
         from ase_ga.data import DataConnection
 
@@ -1263,8 +1443,8 @@ class TestRobustness:
             close_data_connection(da)
 
     def test_setup_database_reuse_keeps_single_simulation_cell(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         """Resume (remove_existing=False) must not write a second template row."""
         from ase.db import connect as ase_db_connect
 
@@ -1299,8 +1479,11 @@ class TestRobustness:
             )
 
     def test_setup_database_remove_existing_failure_raises(
-        self, tmp_path, pt2_atoms, monkeypatch
-    ):
+        self,
+        tmp_path: Path,
+        pt2_atoms: Atoms,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Failed clean delete must raise DatabaseSetupError, not reopen stale DB."""
         da = setup_database(
             tmp_path,
@@ -1311,7 +1494,7 @@ class TestRobustness:
         )
         close_data_connection(da)
 
-        def _boom(path):
+        def _boom(_path: Any) -> None:
             raise OSError("simulated delete failure")
 
         monkeypatch.setattr(os, "remove", _boom)
@@ -1328,14 +1511,14 @@ class TestRobustness:
         "bad_name", ["../escape.db", "sub/a.db", r"sub\a.db", ".."]
     )
     def test_setup_database_rejects_path_traversal_filename(
-        self, tmp_path, pt2_atoms, bad_name
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms, bad_name: str
+    ) -> None:
         with pytest.raises(SCGOValidationError, match="Invalid db_filename"):
             setup_database(tmp_path, bad_name, pt2_atoms)
 
     def test_setup_database_validates_initial_candidate_stoichiometry(
-        self, tmp_path, pt2_atoms
-    ):
+        self, tmp_path: Path, pt2_atoms: Atoms
+    ) -> None:
         wrong_candidate = Atoms("Au2", positions=[[0, 0, 0], [2.5, 0, 0]])
         with pytest.raises(SCGOValidationError, match="initial_candidate composition"):
             setup_database(
@@ -1346,8 +1529,11 @@ class TestRobustness:
             )
 
     def test_setup_database_aux_file_cleanup_ordering(
-        self, tmp_path, pt2_atoms, monkeypatch
-    ):
+        self,
+        tmp_path: Path,
+        pt2_atoms: Atoms,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Do not delete aux files on reuse; delete aux files AFTER db_file on recreate."""
         da = setup_database(
             tmp_path,
@@ -1368,9 +1554,9 @@ class TestRobustness:
         removed: list[str] = []
         real_remove = os.remove
 
-        def _tracking_remove(path, *args, **kwargs):
+        def _tracking_remove(path: Any, *args: Any, **kwargs: Any) -> None:
             removed.append(str(path))
-            return real_remove(path, *args, **kwargs)
+            real_remove(path, *args, **kwargs)
 
         monkeypatch.setattr(os, "remove", _tracking_remove)
 
@@ -1409,7 +1595,9 @@ class TestRobustness:
 class TestDatabaseStreaming:
     """Test streaming iterators."""
 
-    def test_iter_relaxed_structures(self, tmp_path, rng):
+    def test_iter_relaxed_structures(
+        self, tmp_path: Path, rng: np.random.Generator
+    ) -> None:
         """Test iterating over relaxed structures from database."""
         db_file = tmp_path / "test.db"
         atoms = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.0, 0]])
@@ -1435,7 +1623,12 @@ class TestDatabaseStreaming:
 
         assert count == 10
 
-    def test_iter_relaxed_structures_chunked(self, tmp_path, rng, monkeypatch):
+    def test_iter_relaxed_structures_chunked(
+        self,
+        tmp_path: Path,
+        rng: np.random.Generator,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """Ensure streaming honors chunk_size and does not call get_all_relaxed_candidates."""
         db_file = tmp_path / "test.db"
         atoms = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.0, 0]])
@@ -1454,7 +1647,7 @@ class TestDatabaseStreaming:
         # Prevent accidental use of the in-memory loader
         from ase_ga.data import DataConnection
 
-        def _fail(*args, **kwargs):
+        def _fail(*args: Any, **kwargs: Any) -> Any:
             raise AssertionError(
                 "get_all_relaxed_candidates must not be called during streaming"
             )
@@ -1467,8 +1660,12 @@ class TestDatabaseStreaming:
         assert all(isinstance(e, float) for e, _ in yielded)
 
     def test_iter_relaxed_structures_logs_row_failure_and_continues(
-        self, tmp_path, rng, monkeypatch, caplog
-    ):
+        self,
+        tmp_path: Path,
+        rng: np.random.Generator,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """Row-level failures should be logged and streaming must continue."""
         db_file = tmp_path / "test.db"
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
@@ -1492,11 +1689,11 @@ class TestDatabaseStreaming:
         orig_toatoms = AtomsRow.toatoms
         call = {"n": 0}
 
-        def _maybe_fail(self, *args, **kwargs):
+        def _maybe_fail(self_row: Any, *args: Any, **kwargs: Any) -> Atoms:
             call["n"] += 1
             if call["n"] == 1:
                 raise ValueError("simulated malformed row")
-            return orig_toatoms(self, *args, **kwargs)
+            return orig_toatoms(self_row, *args, **kwargs)
 
         monkeypatch.setattr(AtomsRow, "toatoms", _maybe_fail)
 
@@ -1512,7 +1709,7 @@ class TestDatabaseStreaming:
             if rec.levelname == "WARNING"
         )
 
-    def test_streaming_returns_every_relaxed_row(self, tmp_path):
+    def test_streaming_returns_every_relaxed_row(self, tmp_path: Path) -> None:
         """Every relaxed row is streamed with its energy and systems_row_id tag."""
         n_rows = 5
         db_file = _build_relaxed_db(tmp_path, "stream.db", n_rows)
@@ -1542,17 +1739,17 @@ class TestDatabaseStreaming:
             }
         assert set(row_ids) == db_ids
 
-    def test_streaming_does_not_issue_bulk_select_star(self, tmp_path, monkeypatch):
+    def test_streaming_does_not_issue_bulk_select_star(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Primary query projects ASE columns directly; no ``SELECT *``, ``WHERE id IN``, or N get_atoms."""
-        from ase_ga.data import DataConnection
-
         db_file = _build_relaxed_db(tmp_path, "stream_no_bulk.db", 4)
         get_atoms_calls: list[int] = []
         real_get_atoms = DataConnection.get_atoms
 
-        def _counting_get_atoms(self, row_id, *a, **k):
+        def _counting_get_atoms(self_dc: Any, row_id: int, *a: Any, **k: Any) -> Atoms:
             get_atoms_calls.append(int(row_id))
-            return real_get_atoms(self, row_id, *a, **k)
+            return real_get_atoms(self_dc, row_id, *a, **k)
 
         monkeypatch.setattr(DataConnection, "get_atoms", _counting_get_atoms)
 
@@ -1564,7 +1761,7 @@ class TestDatabaseStreaming:
         assert any("SELECT systems.id," in s for s in statements)
         assert get_atoms_calls == []
 
-    def test_streaming_survives_failing_projected_query(self, tmp_path):
+    def test_streaming_survives_failing_projected_query(self, tmp_path: Path) -> None:
         """A failing projected query must fall back to per-id get_atoms cleanly."""
         n_rows = 4
         db_file = _build_relaxed_db(tmp_path, "stream_failure.db", n_rows)
@@ -1580,7 +1777,9 @@ class TestDatabaseStreaming:
 class TestRunIdPersistence:
     """Persisting ``run_id`` back into database rows."""
 
-    def test_persisted_run_id_is_queryable_via_ase_select(self, tmp_path, monkeypatch):
+    def test_persisted_run_id_is_queryable_via_ase_select(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """``persist=True`` updates ASE key-index tables, skips already-tagged rows, and retries locks."""
         from ase.db import connect as ase_db_connect
         from ase.db.sqlite import SQLite3Database
@@ -1598,11 +1797,11 @@ class TestRunIdPersistence:
         update_calls = {"n": 0}
         real_update = SQLite3Database.update
 
-        def _flaky_update(self, *args, **kwargs):
+        def _flaky_update(self_db: Any, *args: Any, **kwargs: Any) -> Any:
             update_calls["n"] += 1
             if update_calls["n"] == 1:
                 raise sqlite3.OperationalError("database is locked")
-            return real_update(self, *args, **kwargs)
+            return real_update(self_db, *args, **kwargs)
 
         monkeypatch.setattr(SQLite3Database, "update", _flaky_update)
 

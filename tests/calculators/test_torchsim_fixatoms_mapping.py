@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import numpy as np
 import pytest
@@ -53,14 +54,14 @@ def test_build_torchsim_fixatoms_batch_none_when_unconstrained() -> None:
 
 
 def test_collect_ase_fixatoms_indices_normalizes_negative_index() -> None:
-    """K8: ASE allows negative indices; TorchSim needs positive ones."""
+    """ASE allows negative indices; TorchSim normalizes them to positive indices."""
     a = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
     a.set_constraint(ASEFixAtoms(indices=[-1]))
     assert collect_ase_fixatoms_indices(a) == [1]
 
 
 def test_build_torchsim_fixatoms_batch_handles_negative_indices() -> None:
-    """K8: negative indices must map to the right *global* batch index."""
+    """Negative indices map to the corresponding global batch index."""
     torch = pytest.importorskip("torch")
 
     s1 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 0, 0]])
@@ -73,13 +74,11 @@ def test_build_torchsim_fixatoms_batch_handles_negative_indices() -> None:
     assert c.atom_idx.tolist() == [1, 2]
 
 
-def test_fixbondlengths_no_longer_dropped(caplog, monkeypatch) -> None:
-    """P3: FixBondLengths is now mapped to a TorchSim constraint (not dropped)."""
+def test_fixbondlengths_no_longer_dropped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FixBondLengths is mapped to a TorchSim constraint without warnings."""
     from ase.constraints import FixBondLengths
-
-    from scgo.calculators import torchsim_helpers as th
-
-    monkeypatch.setattr(th, "_WARNED_DROPPED_CONSTRAINTS", set())
 
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
     a.set_constraint(FixBondLengths([(0, 1)]))
@@ -94,28 +93,22 @@ def test_fixbondlengths_no_longer_dropped(caplog, monkeypatch) -> None:
     assert warnings_seen == []
 
 
-def test_unsupported_constraint_warns_once(caplog, monkeypatch) -> None:
-    """K8: dropped (non-FixAtoms/non-FixBondLengths) constraints reported once."""
+def test_unsupported_constraint_raises_validation_error() -> None:
+    """Unsupported ASE constraints fail fast with SCGOValidationError instead of silently dropping."""
     from ase.constraints import FixCartesian
 
-    from scgo.calculators import torchsim_helpers as th
-
-    monkeypatch.setattr(th, "_WARNED_DROPPED_CONSTRAINTS", set())
+    from scgo.exceptions import SCGOValidationError
 
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
     a.set_constraint(FixCartesian([0, 1, 2], mask=(True, True, True)))
 
-    with caplog.at_level(logging.WARNING, logger="scgo.calculators.torchsim_helpers"):
-        assert collect_ase_fixatoms_indices(a) == []
-        assert collect_ase_fixatoms_indices(a) == []
-
-    warnings_seen = [
-        rec for rec in caplog.records if "FixCartesian" in rec.getMessage()
-    ]
-    assert len(warnings_seen) == 1
+    with pytest.raises(SCGOValidationError, match="FixCartesian"):
+        collect_ase_fixatoms_indices(a)
 
 
-def test_empty_atoms_multiple_fixatoms_warns_once(caplog) -> None:
+def test_empty_atoms_multiple_fixatoms_warns_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Empty Atoms with multiple FixAtoms must warn once and return []."""
     a = Atoms()
     a.set_constraint([ASEFixAtoms(indices=[0]), ASEFixAtoms(indices=[1])])
@@ -131,13 +124,9 @@ def test_empty_atoms_multiple_fixatoms_warns_once(caplog) -> None:
     assert len(warnings_seen) == 1
 
 
-def test_fixatoms_still_collected_alongside_dropped_constraints(monkeypatch) -> None:
-    """A dropped constraint must not hide the FixAtoms indices."""
+def test_fixatoms_still_collected_alongside_fixbondlengths() -> None:
+    """FixAtoms and FixBondLengths coexist cleanly."""
     from ase.constraints import FixBondLengths
-
-    from scgo.calculators import torchsim_helpers as th
-
-    monkeypatch.setattr(th, "_WARNED_DROPPED_CONSTRAINTS", set())
 
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
     a.set_constraint([ASEFixAtoms(indices=[-1]), FixBondLengths([(0, 1)])])
@@ -145,7 +134,7 @@ def test_fixatoms_still_collected_alongside_dropped_constraints(monkeypatch) -> 
 
 
 def test_collect_ase_fixbondlengths_measures_target_lengths() -> None:
-    """P3: target bond lengths are read from the initial geometry."""
+    """Target bond lengths are read from the initial geometry."""
     from ase.constraints import FixBondLengths
 
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
@@ -159,7 +148,7 @@ def test_collect_ase_fixbondlengths_measures_target_lengths() -> None:
 
 
 def test_collect_ase_fixbondlengths_with_offset() -> None:
-    """P3: batch offsets shift atom indices to global coordinates."""
+    """Batch offsets shift atom indices to global coordinates."""
     from ase.constraints import FixBondLengths
 
     a = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.9]])
@@ -189,7 +178,7 @@ def test_collect_ase_fixbondlengths_normalizes_negative_indices_and_skips_empty(
 
 
 def test_build_torchsim_fixbondlengths_batch_global_indices() -> None:
-    """P3: per-structure bonds are merged into one global TorchSim constraint."""
+    """Per-structure bonds are merged into one global TorchSim constraint."""
     torch = pytest.importorskip("torch")
     from ase.constraints import FixBondLengths
 
@@ -210,7 +199,7 @@ def test_build_torchsim_fixbondlengths_batch_global_indices() -> None:
 
 
 def test_build_torchsim_fixbondlengths_none_when_unconstrained() -> None:
-    """P3: no FixBondLengths -> no TorchSim bond constraint built."""
+    """When no FixBondLengths is present, no TorchSim bond constraint is built."""
     torch = pytest.importorskip("torch")
 
     a = Atoms("H", positions=[[0, 0, 0]])
@@ -221,7 +210,7 @@ def test_build_torchsim_fixbondlengths_none_when_unconstrained() -> None:
 
 
 def test_select_constraint_packs_pairs_when_first_system_dropped(
-    monkeypatch,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """InFlight pop of system 0 must renumber remaining bonds to local [0, 1].
 
@@ -254,12 +243,12 @@ def test_select_constraint_packs_pairs_when_first_system_dropped(
 
 
 def _patch_asarray_reject_tensors(
-    monkeypatch: pytest.MonkeyPatch, torch_mod: object
+    monkeypatch: pytest.MonkeyPatch, torch_mod: Any
 ) -> None:
     """Make ``np.asarray(tensor)`` fail like CUDA ``Tensor.numpy()`` does."""
     real_asarray = np.asarray
 
-    def _asarray_guard(a, *args, **kwargs):
+    def _asarray_guard(a: Any, *args: Any, **kwargs: Any) -> np.ndarray:
         if isinstance(a, torch_mod.Tensor):
             raise TypeError(
                 "can't convert cuda:0 device type tensor to numpy. "
@@ -273,7 +262,7 @@ def _patch_asarray_reject_tensors(
     )
 
 
-def _run_fixbondlengths_simstate_pop(*, device) -> None:
+def _run_fixbondlengths_simstate_pop(*, device: Any) -> None:
     """Shared SimState attach → to(device) → pop → enforce bond length."""
     torch = pytest.importorskip("torch")
     torch_sim = pytest.importorskip("torch_sim")
@@ -315,12 +304,13 @@ def _run_fixbondlengths_simstate_pop(*, device) -> None:
     assert abs(dist - 1.2) <= 1e-9
 
 
-def test_fixbondlengths_survives_simstate_pop_of_system_zero(monkeypatch) -> None:
+def test_fixbondlengths_survives_simstate_pop_of_system_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """torch-sim InFlight pop must leave a valid packed bond constraint.
 
     CPU CI cannot exercise real CUDA tensors, so ``np.asarray`` is patched to
-    reject tensors the way CUDA ``Tensor.numpy()`` does — covering the ORR /
-    adsorbate ``initialize_state`` → ``Constraint.to(cuda)`` failure mode.
+    reject tensors the way CUDA ``Tensor.numpy()`` does.
     """
     torch = pytest.importorskip("torch")
     _patch_asarray_reject_tensors(monkeypatch, torch)
@@ -330,7 +320,7 @@ def test_fixbondlengths_survives_simstate_pop_of_system_zero(monkeypatch) -> Non
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
 def test_fixbondlengths_survives_simstate_to_cuda_and_pop() -> None:
-    """Same SimState path on a real CUDA device (user's ORR traceback)."""
+    """SimState bond constraint survives moving to CUDA and popping system 0."""
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")

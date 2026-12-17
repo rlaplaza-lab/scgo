@@ -249,8 +249,8 @@ class TestDegenerateGeometries:
     def test_pt4co1_multi_element_initialization(self, rng):
         """Test initialization for Pt4Co1 and similar multi-element clusters.
 
-        Elements like Co have NaN vdw_radii in ASE, which previously caused
-        compute_cell_side to return NaN and initialization to fail.
+        Elements like Co have NaN vdw_radii in ASE and rely on fallback VdW
+        radii so compute_cell_side returns finite cell dimensions.
         """
         comp = ["Pt", "Pt", "Pt", "Pt", "Co"]
         atoms = create_initial_cluster(comp, rng=rng, mode="random_spherical")

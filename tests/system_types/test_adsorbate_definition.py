@@ -1,12 +1,13 @@
 """Boundary tests for :class:`~scgo.system_types.AdsorbateDefinition` helpers.
 
-Pure validation/coercion (no EMT/GA). Complements
+Pure validation and coercion (no EMT/GA). Complements
 ``tests/cluster_adsorbate/test_general_adsorbate.py``.
 """
 
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from typing import Any
 
 import pytest
 from ase import Atoms
@@ -70,7 +71,7 @@ def test_from_dict_defaults_and_fields() -> None:
         ({"fragment_bond_axis": ["a", "b"]}, "fragment_bond_axis"),
     ],
 )
-def test_from_dict_rejects_bad_types(data: dict, match: str) -> None:
+def test_from_dict_rejects_bad_types(data: dict[str, Any], match: str) -> None:
     with pytest.raises(SCGOValidationError, match=match):
         AdsorbateDefinition.from_dict(data)
 
@@ -85,7 +86,7 @@ def test_as_adsorbate_definition_coercion() -> None:
     assert isinstance(coerced, AdsorbateDefinition)
     assert coerced.core_symbols == ["Pt"]
     with pytest.raises(SCGOValidationError, match="dict or AdsorbateDefinition"):
-        as_adsorbate_definition(["Pt", "O", "H"])
+        as_adsorbate_definition(["Pt", "O", "H"])  # type: ignore[arg-type]
 
 
 def test_extract_adsorbate_definition_from_params() -> None:

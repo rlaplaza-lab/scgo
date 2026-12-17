@@ -12,9 +12,12 @@ import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
 from scgo.utils.comparators import (
+    _DISTANCE_SUM_EPS,
     PureInteratomicDistanceComparator,
     _block_unit_weight,
+    _resolve_fingerprint_window,
     get_block_distance_units,
     get_sorted_dist_list,
     iter_ordered_units,
@@ -55,7 +58,10 @@ class DiversityScorer:
         self._ref_layout: DescriptorLayout | None = None
         self._ref_matrix: np.ndarray | None = None
         self._pending_rows: list[np.ndarray] = []
-        self._weight_vector_cache: dict[DescriptorLayout, np.ndarray] = {}
+        self._unit_meta_cache: dict[
+            tuple[DescriptorLayout, tuple[int, ...]],
+            list[tuple[int, int, float, float]],
+        ] = {}
         self._init_descriptors(self.reference_structures)
 
     def _init_descriptors(self, structures: list[Atoms]) -> None:
@@ -136,61 +142,98 @@ class DiversityScorer:
         descriptor = np.concatenate(parts) if parts else np.array([], dtype=float)
         return descriptor, layout
 
-    def _slice_weight_vector(
-        self, layout: DescriptorLayout, descriptor_length: int
-    ) -> np.ndarray:
-        """Per-element weights aligned with one descriptor row.
+    def _active_atomic_numbers(self, atoms: Atoms) -> np.ndarray:
+        """Atomic numbers participating in the active comparator fingerprint."""
+        blocks = self.comparator.blocks
+        all_nums = np.asarray(atoms.arrays["numbers"], dtype=int)
+        if blocks is not None:
+            selected: list[np.ndarray] = []
+            for block in blocks.blocks:
+                if self.comparator.role_weight(block.role) > 0.0:
+                    selected.append(all_nums[np.asarray(block.indices, dtype=int)])
+            if selected:
+                return np.concatenate(selected)
+        start, stop = _resolve_fingerprint_window(
+            len(atoms),
+            n_top=self.comparator.n_top,
+            index_start=self.comparator.index_start,
+            index_stop=self.comparator.index_stop,
+        )
+        return all_nums[start:stop]
 
-        Intra-block slices carry their role weight; cross-block slices carry
-        ``cross_weight * sqrt(w_i * w_j)`` of their endpoint role weights
-        (mirroring :meth:`PureInteratomicDistanceComparator.
-        __compare_block_structure__`). Legacy descriptors get all ones.
-        """
-        comparator = self.comparator
-        if comparator.blocks is None:
-            return np.ones(descriptor_length, dtype=float)
+    def _mean_bond_diameter(self, atoms: Atoms) -> float:
+        """Mean covalent bond diameter (Å) of the compared atoms."""
+        return max(
+            mean_covalent_bond_length_from_zs(self._active_atomic_numbers(atoms)),
+            _DISTANCE_SUM_EPS,
+        )
 
-        cached = self._weight_vector_cache.get(layout)
+    def _unit_slices_metadata(
+        self,
+        atoms: Atoms,
+        layout: DescriptorLayout,
+    ) -> list[tuple[int, int, float, float]]:
+        """Return ``(start, stop, unit_weight, composition_frac)`` per descriptor unit."""
+        all_nums = tuple(int(z) for z in atoms.arrays["numbers"])
+        cache_key = (layout, all_nums)
+        cached = self._unit_meta_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        weights = np.empty(descriptor_length, dtype=float)
+        comparator = self.comparator
+        blocks = comparator.blocks
+        meta: list[tuple[int, int, float, float]] = []
         offset = 0
-        for key, length in layout:
-            weights[offset : offset + length] = _block_unit_weight(
-                key,
-                comparator.blocks,
-                role_weight=comparator._role_weight,
-                cross_weight=comparator.cross_weight,
+        if blocks is not None:
+            idx_arrays = [np.asarray(b.indices, dtype=int) for b in blocks.blocks]
+            nums_arr = atoms.arrays["numbers"]
+            for key, length in layout:
+                stop = offset + length
+                weight = _block_unit_weight(
+                    key,
+                    blocks,
+                    role_weight=comparator.role_weight,
+                    cross_weight=comparator.cross_weight,
+                )
+                if key[0] == "intra":
+                    _, bi, elem = key
+                    block_nums = nums_arr[idx_arrays[bi]]
+                    frac = float(np.sum(block_nums == elem)) / max(len(block_nums), 1)
+                else:
+                    _, bi, bj, _zi, _zj = key
+                    n_pairs_block = max(len(idx_arrays[bi]) * len(idx_arrays[bj]), 1)
+                    frac = length / float(n_pairs_block)
+                meta.append((offset, stop, weight, frac))
+                offset = stop
+        else:
+            start_w, stop_w = _resolve_fingerprint_window(
+                len(atoms),
+                n_top=comparator.n_top,
+                index_start=comparator.index_start,
+                index_stop=comparator.index_stop,
             )
-            offset += length
-        if offset != descriptor_length:
-            logger.warning(
-                "Diversity weight/layout mismatch (%d vs %d); using uniform weights",
-                offset,
-                descriptor_length,
-            )
-            weights = np.ones(descriptor_length, dtype=float)
-        self._weight_vector_cache[layout] = weights
-        return weights
+            sub_nums = atoms.arrays["numbers"][start_w:stop_w]
+            n_sub = max(len(sub_nums), 1)
+            for key, length in layout:
+                stop = offset + length
+                frac = float(np.sum(sub_nums == int(key))) / float(n_sub)
+                meta.append((offset, stop, 1.0, frac))
+                offset = stop
+
+        self._unit_meta_cache[cache_key] = meta
+        return meta
 
     def score(self, atoms: Atoms) -> float:
-        """Compute average dissimilarity to all references.
+        """Compute average dimensionless dissimilarity to all references.
 
-        Calculates average dissimilarity using vectorized operations:
-        avg(cum_diff + 0.5*max_diff) over all references.
-
-        Args:
-            atoms: Structure to score.
-
-        Returns:
-            Average dissimilarity (higher = more diverse). Returns 0.0 if no references.
+        Evaluates ``avg(cum_diff + 0.5 * (max_diff / d_cov))`` across references,
+        normalizing per-unit distance differences by the reference distance sums
+        ``ref_sums`` (rather than ``min(cand_sum, ref_sum)``) so candidate
+        scores stay scale-consistent across the reference pool.
         """
         ref_descriptors = self._ref_descriptors
         if ref_descriptors is None or len(ref_descriptors) == 0:
             if self.reference_structures:
-                # No usable descriptor matrix (e.g. ragged references): score
-                # pairwise instead of failing.
                 return self._score_pairwise(atoms)
             return 0.0
 
@@ -211,42 +254,100 @@ class DiversityScorer:
         if len(candidate_desc) == 0:
             return 0.0
 
+        n_refs = ref_descriptors.shape[0]
         differences = np.abs(candidate_desc - ref_descriptors)
-        slice_weights = self._slice_weight_vector(candidate_layout, len(candidate_desc))
-        cum_diffs = (slice_weights * differences).sum(axis=1)
-        active = slice_weights > 0.0
-        if np.any(active):
-            max_diffs = np.max(differences[:, active], axis=1)
-        else:
-            max_diffs = np.zeros(len(differences), dtype=float)
-        combined_dissimilarities = cum_diffs + 0.5 * max_diffs
-        avg_dissimilarity = np.mean(combined_dissimilarities)
+        cum_diffs = np.zeros(n_refs, dtype=float)
+        max_diffs = np.zeros(n_refs, dtype=float)
 
-        return float(avg_dissimilarity)
+        for u_start, u_stop, weight, frac in self._unit_slices_metadata(
+            atoms, candidate_layout
+        ):
+            if weight <= 0.0 or u_stop <= u_start:
+                continue
+            cand_slice = candidate_desc[u_start:u_stop]
+            ref_slice = ref_descriptors[:, u_start:u_stop]
+            diff_slice = differences[:, u_start:u_stop]
+
+            cand_sum = float(np.sum(cand_slice))
+            ref_sums = np.sum(ref_slice, axis=1)
+            both_zero = (cand_sum <= _DISTANCE_SUM_EPS) & (
+                ref_sums <= _DISTANCE_SUM_EPS
+            )
+            if np.all(both_zero):
+                continue
+
+            one_zero = (~both_zero) & (
+                (cand_sum <= _DISTANCE_SUM_EPS) | (ref_sums <= _DISTANCE_SUM_EPS)
+            )
+            valid = ~(both_zero | one_zero)
+            unit_norm = np.zeros(n_refs, dtype=float)
+            unit_norm[one_zero] = 1.0
+            if np.any(valid):
+                denom = ref_sums[valid]
+                unit_norm[valid] = np.sum(diff_slice[valid], axis=1) / denom
+
+            cum_diffs += (weight * frac) * unit_norm
+            unit_max = np.max(diff_slice, axis=1)
+            unit_max = np.where(both_zero, 0.0, unit_max)
+            max_diffs = np.maximum(max_diffs, unit_max)
+
+        bond_scale = self._mean_bond_diameter(atoms)
+        combined_dissimilarities = cum_diffs + 0.5 * (max_diffs / bond_scale)
+        return float(np.mean(combined_dissimilarities))
+
+    def _pair_reference_dissimilarity(
+        self,
+        cand_atoms: Atoms,
+        cand_desc: np.ndarray,
+        cand_layout: DescriptorLayout,
+        cand_meta: list[tuple[int, int, float, float]],
+        bond_scale: float,
+        ref: Atoms,
+    ) -> float:
+        """Single-reference dissimilarity matching the vectorized ``score()`` formula."""
+        ref_desc, ref_layout = self._atoms_to_descriptor_with_layout(ref)
+        if ref_layout != cand_layout or len(ref_desc) != len(cand_desc):
+            cum_diff, max_diff = self.comparator.get_differences(cand_atoms, ref)
+            return float(cum_diff + 0.5 * (max_diff / bond_scale))
+        if len(cand_desc) == 0:
+            return 0.0
+        diff = np.abs(cand_desc - ref_desc)
+        cum_diff = 0.0
+        max_diff = 0.0
+        for u_start, u_stop, weight, frac in cand_meta:
+            if weight <= 0.0 or u_stop <= u_start:
+                continue
+            c_sum = float(np.sum(cand_desc[u_start:u_stop]))
+            r_sum = float(np.sum(ref_desc[u_start:u_stop]))
+            if c_sum <= _DISTANCE_SUM_EPS and r_sum <= _DISTANCE_SUM_EPS:
+                continue
+            d_slice = diff[u_start:u_stop]
+            if c_sum <= _DISTANCE_SUM_EPS or r_sum <= _DISTANCE_SUM_EPS:
+                u_norm = 1.0
+            else:
+                u_norm = float(np.sum(d_slice)) / r_sum
+            cum_diff += (weight * frac) * u_norm
+            max_diff = max(max_diff, float(np.max(d_slice)))
+        return float(cum_diff + 0.5 * (max_diff / bond_scale))
 
     def _score_pairwise(self, atoms: Atoms) -> float:
-        """Fallback pairwise scoring for mismatched descriptors.
-
-        Args:
-            atoms: Structure to score.
-
-        Returns:
-            Average dissimilarity computed pairwise.
-        """
+        """Fallback pairwise scoring for empty or ragged reference sets."""
         if not self.reference_structures:
             return 0.0
 
+        bond_scale = self._mean_bond_diameter(atoms)
+        cand_desc, cand_layout = self._atoms_to_descriptor_with_layout(atoms)
+        cand_meta = self._unit_slices_metadata(atoms, cand_layout)
         dissimilarities = []
         for ref in self.reference_structures:
             try:
-                cum_diff, max_diff = self.comparator.get_differences(atoms, ref)
+                dissimilarity = self._pair_reference_dissimilarity(
+                    atoms, cand_desc, cand_layout, cand_meta, bond_scale, ref
+                )
             except (ValueError, RuntimeError, SCGOValidationError) as exc:
                 logger.debug("Skipping comparator pair in diversity fallback: %s", exc)
                 continue
-            dissimilarity = cum_diff + 0.5 * max_diff
             if not np.isfinite(dissimilarity):
-                # Different composition (comparator reports an infinite
-                # difference); it carries no usable diversity information.
                 continue
             dissimilarities.append(dissimilarity)
 

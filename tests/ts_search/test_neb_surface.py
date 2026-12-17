@@ -128,19 +128,36 @@ def test_consistent_product_positions_noop_for_gas_h2():
     np.testing.assert_allclose(out, prod)
 
 
-def test_unwrap_breaks_mic_only_for_half_cell_jumps():
-    """Sub-Å polishes must keep MIC; full-cell unwraps must disable it."""
-    from scgo.ts_search.neb_surface import unwrap_breaks_mic
+def test_integer_winding_distinguishes_finite_ring_from_periodic_sheet():
+    """Integer fractional winding separates finite rings from percolating periodic networks."""
+    from scgo.ts_search.neb_surface import _component_is_periodic
 
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    pre = slab.get_positions().copy()
-    tiny = pre.copy()
-    tiny[-1, 0] += 0.05
-    assert unwrap_breaks_mic(pre, tiny, cell=slab.cell, pbc=slab.pbc) is False
-    jumped = pre.copy()
-    jumped[-1, 0] += float(slab.cell[0, 0])
-    assert unwrap_breaks_mic(pre, jumped, cell=slab.cell, pbc=slab.pbc) is True
+    cell = np.diag([4.0, 4.0, 12.0])
+    pbc = np.array([True, True, False])
+    # Finite 4-atom ring crossing x=4.0 boundary and returning -> net winding (0, 0, 0).
+    ring_pos = np.array(
+        [
+            [3.6, 1.0, 6.0],
+            [0.6, 1.0, 6.0],
+            [0.6, 2.0, 6.0],
+            [3.6, 2.0, 6.0],
+        ],
+        dtype=float,
+    )
+    ring_adj = {0: [1, 3], 1: [0, 2], 2: [1, 3], 3: [2, 0]}
+    assert _component_is_periodic(ring_pos, [0, 1, 2, 3], ring_adj, cell, pbc) is False
+
+    # 3-atom chain wrapping completely around x=[0, 4) -> net winding (+1, 0, 0).
+    chain_pos = np.array(
+        [
+            [0.2, 1.0, 6.0],
+            [1.5, 1.0, 6.0],
+            [2.8, 1.0, 6.0],
+        ],
+        dtype=float,
+    )
+    chain_adj = {0: [1, 2], 1: [0, 2], 2: [1, 0]}
+    assert _component_is_periodic(chain_pos, [0, 1, 2], chain_adj, cell, pbc) is True
 
 
 def test_interpolate_path_keeps_mic_after_tiny_moiety_polish():
@@ -407,7 +424,7 @@ def test_symmetry_product_rejected_thresholds():
     assert SYMMETRY_DRIFT_EV == 0.1
 
 
-def test_find_transition_state_symmetry_drift_skips(monkeypatch, tmp_path):
+def test_find_transition_state_symmetry_drift_skips(monkeypatch, tmp_path) -> None:
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
@@ -694,9 +711,8 @@ def test_imaginary_modes_from_negative_curvature_force_fn():
     assert result2["n_imaginary_modes"] is None
 
 
-def test_interpolate_path_sets_moiety_breaks_mic_without_double_unwrap():
-    """Removing redundant unwrap in _align_product_surface_pbc lets interpolate_path
-    detect full-cell unwraps and set interpolate_mic=False so dimers stay intact."""
+def test_interpolate_path_unwraps_full_cell_dimer_while_keeping_periodic_idpp():
+    """Continuous R^3 seed + periodic IDPP keeps full-cell-wrapped O-H intact across all images."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
@@ -711,25 +727,26 @@ def test_interpolate_path_sets_moiety_breaks_mic_without_double_unwrap():
         "OH", positions=[o_pos + [0.4, 0.0, 0.0], h_pos + [0.4, 0.0, 0.0] + a_vec]
     )
 
-    images = interpolate_path(
-        react,
-        prod,
-        n_images=3,
-        method="linear",
-        mic=True,
-        align_endpoints=True,
-        n_slab=n_slab,
-        n_core_mobile=0,
-        n_adsorbate_mobile=2,
-        neb_surface_lattice_rotation=False,
-        allow_symmetry_copies=False,
-    )
-    assert images[-1].info.get("scgo_moiety_unwrapped") is True
-    assert images[-1].info.get("scgo_moiety_breaks_mic") is True
-    # Every interior image keeps the O-H bond intact (not split across the cell).
-    for img in images[1:-1]:
-        d_oh = float(np.linalg.norm(img.positions[n_slab + 1] - img.positions[n_slab]))
-        assert d_oh == pytest.approx(0.98, abs=0.05)
+    for interp_method in ("linear", "idpp"):
+        images = interpolate_path(
+            react,
+            prod,
+            n_images=3,
+            method=interp_method,
+            mic=True,
+            align_endpoints=True,
+            n_slab=n_slab,
+            n_core_mobile=0,
+            n_adsorbate_mobile=2,
+            neb_surface_lattice_rotation=False,
+            allow_symmetry_copies=False,
+        )
+        assert images[-1].info.get("scgo_moiety_unwrapped") is True
+        for img in images[1:-1]:
+            d_oh = float(
+                np.linalg.norm(img.positions[n_slab + 1] - img.positions[n_slab])
+            )
+            assert d_oh == pytest.approx(0.98, abs=0.08)
 
 
 def test_alloy_slab_maps_to_itself_rejects_species_swap():
@@ -826,7 +843,7 @@ def test_consistent_product_positions_pins_slab_when_no_intact_bonds():
     np.testing.assert_allclose(out[:n_slab], react.get_positions()[:n_slab], atol=1e-12)
 
 
-def test_forces_from_relaxer_evaluates_displaced_in_single_batch():
+def test_forces_from_relaxer_evaluates_displaced_in_single_batch() -> None:
     """_forces_from_relaxer delegates all displaced frames to relax_batch(..., steps=0)."""
     seen_batch_sizes: list[int] = []
 
@@ -997,3 +1014,106 @@ def test_constrained_vibrational_spectrum_edge_and_validation_guards() -> None:
     spec_zero_dof = constrained_vibrational_spectrum(h2_frozen, np.zeros((6, 6)))
     assert spec_zero_dof["freqs_cm"].size == 0
     assert spec_zero_dof["n_imaginary_modes"] == 0
+
+    # Heavy Pt2 dimer with an external space-fixed 120 cm^-1 mode: flat 250 cm^-1
+    # would falsely project it out as rigid, whereas mass-scaled ~80 cm^-1 keeps it!
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 2.50]])
+    m_pt = float(pt2.get_masses()[0])
+    target_w = (120.0 * ns.units.invcm) / ns._HBAR_TO_ENERGY
+    k_trap = float((target_w**2) * m_pt)
+    spec_pt = constrained_vibrational_spectrum(pt2, np.eye(6) * k_trap)
+    assert spec_pt["freqs_cm"].size == 6
+    assert np.allclose(spec_pt["freqs_cm"], 120.0, atol=1.0)
+
+
+def test_reflection_seeded_gas_alignment_and_2d_bravais_nonsymmorphic_shift() -> None:
+    """Verify reflection-seeded gas core matching, exact integer BFS winding, and nonsymmorphic 2D slab shifts."""
+    from scgo.ts_search.neb_surface import (
+        _slab_maps_to_itself,
+        _unwrap_mic_component,
+        apply_inplane_symmetry,
+        inplane_symmetry_operations,
+        symmetry_anchor_center,
+    )
+    from scgo.ts_search.transition_state import _rematch_gas_core_and_kabsch
+    from scgo.utils.geometry_math import rotation_matrix_axis_angle
+
+    # 1. Near-planar scrambled gas cluster rotated by 155 deg around (1, 2, 1):
+    # reflection-seeded Hungarian + SO(3) fixed point recovers the exact permutation.
+    base_pos = np.array(
+        [
+            [0.0, 0.0, 0.05],
+            [2.6, 0.0, -0.04],
+            [1.3, 2.25, 0.06],
+            [-1.3, 2.25, -0.05],
+            [0.0, 4.45, 0.03],
+        ],
+        dtype=float,
+    )
+    react = Atoms("Pt5", positions=base_pos)
+    rot = rotation_matrix_axis_angle(np.array([1.0, 2.0, 1.0]), np.deg2rad(155.0))
+    perm = [3, 4, 0, 2, 1]
+    prod_pos = (base_pos[perm] @ rot.T) + np.array([3.0, -2.0, 1.5])
+    aligned_pos, aligned_nums = _rematch_gas_core_and_kabsch(
+        react,
+        prod_pos,
+        np.asarray(react.numbers, dtype=int)[perm],
+        n_core=5,
+    )
+    assert np.array_equal(aligned_nums, react.numbers)
+    rc = base_pos - base_pos.mean(axis=0)
+    ac = aligned_pos - aligned_pos.mean(axis=0)
+    assert float(np.linalg.norm(ac - rc)) < 1e-10
+
+    # 2. Exact integer lattice winding: finite triangle in a small cell has zero integer winding,
+    # whereas a 3-atom periodic chain wrapping once around x has nonzero integer winding.
+    cell = np.diag([4.5, 10.0, 10.0])
+    pbc = np.array([True, False, False])
+    adj = {0: [1, 2], 1: [0, 2], 2: [0, 1]}
+    finite_ring = np.array([[0.2, 0.0, 0.0], [1.8, 1.2, 0.0], [0.9, 2.0, 0.0]])
+    assert (
+        _unwrap_mic_component(finite_ring, [0, 1, 2], adj, cell, pbc, root=0)
+        is not None
+    )
+    periodic_chain = np.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    assert (
+        _unwrap_mic_component(periodic_chain, [0, 1, 2], adj, cell, pbc, root=0) is None
+    )
+
+    # 3. Centered 2-atom rectangular slab where a 180° rotation about an off-site
+    # fractional origin requires a half-lattice translation shift tau to map slab->slab.
+    ns_cell = np.diag([4.0, 6.0, 12.0])
+    ns_pbc = np.array([True, True, False])
+    ns_slab_pos = np.array([[0.3, 0.7, 0.0], [2.3, 3.7, 0.0]], dtype=float)
+    ns_atoms = Atoms(
+        "Pt2O",
+        positions=np.vstack([ns_slab_pos, [[0.8, 1.2, 2.0]]]),
+        cell=ns_cell,
+        pbc=ns_pbc,
+    )
+    ops = inplane_symmetry_operations(ns_atoms, n_slab=2)
+    center_ns = symmetry_anchor_center(ns_atoms, n_slab=2)
+    assert center_ns is not None
+    assert len(ops) >= 2
+    mob_mask = np.array([False, False, True])
+    anc_mask = np.array([True, True, False])
+    for rot_m, tau_v in ops:
+        assert _slab_maps_to_itself(
+            ns_slab_pos,
+            rot_m,
+            center_ns,
+            ns_cell,
+            ns_pbc,
+            slab_numbers=np.asarray(ns_atoms.numbers[:2], dtype=int),
+            shift=tau_v,
+        )
+        mapped = apply_inplane_symmetry(
+            ns_atoms.get_positions(),
+            rot_m,
+            center=center_ns,
+            mobile_mask=mob_mask,
+            anchor_mask=anc_mask,
+            ref_pos=ns_atoms.get_positions(),
+            shift=tau_v,
+        )
+        np.testing.assert_allclose(mapped[:2], ns_slab_pos, atol=1e-12)

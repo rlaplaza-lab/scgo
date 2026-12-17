@@ -1,21 +1,25 @@
-"""Regression tests for system_types validation, composition, and policy."""
+"""Tests for system_types validation, composition, and policy."""
 
 from __future__ import annotations
 
 from types import MappingProxyType
+from typing import Any
 
 import pytest
 from ase import Atoms
 from ase.build import fcc111
 
 from scgo.exceptions import SCGOValidationError
+from scgo.runner_api import select_scgo_minima_algorithm as runner_select_algorithm
 from scgo.surface import make_surface_config
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
 from scgo.system_types import (
+    SYSTEM_TYPE_POLICIES,
     AdsorbateDefinition,
     StructureValidationPolicy,
     _validate_adsorbate_tag_partition,
     as_adsorbate_definition,
+    get_system_policy,
     resolve_adsorbate_fragments,
     resolve_adsorbate_run_composition,
     select_scgo_minima_algorithm,
@@ -24,13 +28,11 @@ from scgo.system_types import (
     validate_structure_for_system_type,
     validate_system_type_settings,
 )
+from scgo.system_types.policy import normalize_cluster_adsorbate_target_mode
 
 
 def _pt_slab_large() -> Atoms:
     return fcc111("Pt", size=(4, 4, 2), vacuum=8.0, orthogonal=True)
-
-
-# --- Surface validation regressions ------------------------------------------
 
 
 def test_surface_adsorbate_fragment_integrity_uses_effective_lengths() -> None:
@@ -157,9 +159,6 @@ def test_empty_atoms_and_negative_n_slab_rejected() -> None:
         )
 
 
-# --- Composition regressions -------------------------------------------------
-
-
 def test_validate_adsorbate_definition_accepts_core_only_composition_with_lengths() -> (
     None
 ):
@@ -281,13 +280,26 @@ def test_resolve_adsorbate_run_composition_preserves_anchor_and_bond_axis() -> N
         )
 
 
-# --- Policy regressions ------------------------------------------------------
-
-
 @pytest.mark.parametrize("bad_n", [0, -1, True, False])
 def test_select_scgo_minima_algorithm_rejects_invalid_n_atoms(bad_n: int) -> None:
     with pytest.raises(SCGOValidationError, match="n_atoms >= 1"):
         select_scgo_minima_algorithm(bad_n, "gas_cluster")
+
+
+def test_select_matches_surface_trimer_uses_bh() -> None:
+    assert runner_select_algorithm(3, "surface_cluster") == "bh"
+
+
+def test_select_surface_five_uses_ga() -> None:
+    assert runner_select_algorithm(5, "surface_cluster") == "ga"
+
+
+def test_select_gas_dimer_uses_simple() -> None:
+    assert runner_select_algorithm(2, "gas_cluster") == "simple"
+
+
+def test_select_gas_adsorbate_trimer_uses_ga() -> None:
+    assert runner_select_algorithm(3, "gas_cluster_adsorbate") == "ga"
 
 
 def test_validate_system_type_settings_type_check_and_message() -> None:
@@ -302,3 +314,28 @@ def test_validate_system_type_settings_type_check_and_message() -> None:
             system_type="surface_cluster",
             surface_config="not_a_config",  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize(
+    "system_type",
+    ["not_a_type", "", "GAS_CLUSTER", "gas cluster", None, 3],
+)
+def test_get_system_policy_rejects_unknown_system_type(system_type: Any) -> None:
+    with pytest.raises(SCGOValidationError, match="Unknown system_type") as exc_info:
+        get_system_policy(system_type)
+    assert "system_type" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("system_type", sorted(SYSTEM_TYPE_POLICIES))
+def test_get_system_policy_returns_policy_for_known_types(system_type: Any) -> None:
+    assert get_system_policy(system_type).system_type == system_type
+
+
+def test_get_system_policy_rejects_unhashable_system_type() -> None:
+    with pytest.raises(SCGOValidationError, match="Invalid system_type"):
+        get_system_policy(["gas_cluster"])  # type: ignore[arg-type]
+
+
+def test_normalize_cluster_adsorbate_target_mode_rejects_unknown_mode() -> None:
+    with pytest.raises(SCGOValidationError, match="core_restructuring"):
+        normalize_cluster_adsorbate_target_mode("core_restructuring")

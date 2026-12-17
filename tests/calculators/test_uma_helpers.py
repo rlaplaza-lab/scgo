@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 
-def test_uma_class_is_ase_calculator():
+def test_uma_class_is_ase_calculator() -> None:
     from ase.calculators.calculator import Calculator
 
     from scgo.calculators.uma_helpers import UMA
@@ -13,14 +15,14 @@ def test_uma_class_is_ase_calculator():
     assert issubclass(UMA, Calculator)
 
 
-def test_get_calculator_class_uma():
+def test_get_calculator_class_uma() -> None:
     from scgo.utils.run_helpers import get_calculator_class
 
     cls = get_calculator_class("UMA")
     assert cls.__name__ == "UMA"
 
 
-def test_get_default_uma_params(monkeypatch):
+def test_get_default_uma_params(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("fairchem.core")
     pytest.importorskip("torch_sim")
     import torch
@@ -30,7 +32,7 @@ def test_get_default_uma_params(monkeypatch):
 
     loaded: dict[str, object] = {}
 
-    def _fake_fairchem_loader(**kwargs):
+    def _fake_fairchem_loader(**kwargs: Any) -> Any:
         loaded.update(kwargs)
         return torch.nn.Linear(1, 1)
 
@@ -52,7 +54,7 @@ def test_get_default_uma_params(monkeypatch):
     assert relaxer.max_steps is None
 
 
-def test_get_ts_search_params_uma_default_torchsim_flags():
+def test_get_ts_search_params_uma_default_torchsim_flags() -> None:
     pytest.importorskip("fairchem.core")
     from scgo.param_presets import get_ts_search_params
 
@@ -66,7 +68,7 @@ def test_get_ts_search_params_uma_default_torchsim_flags():
     assert ts["use_parallel_neb"] is True
 
 
-def test_uma_task_rejects_wrong_fine_tune_task():
+def test_uma_task_rejects_wrong_fine_tune_task() -> None:
     from scgo.calculators.uma_helpers import validate_uma_task
     from scgo.exceptions import SCGOValidationError
 
@@ -77,7 +79,9 @@ def test_uma_task_rejects_wrong_fine_tune_task():
     validate_uma_task("uma-s-1p2p1", "oc25")
 
 
-def test_r2scan_fine_tune_warns_about_missing_d3(caplog):
+def test_r2scan_fine_tune_warns_about_missing_d3(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     import logging
 
     from scgo.calculators.uma_helpers import validate_uma_task
@@ -87,8 +91,10 @@ def test_r2scan_fine_tune_warns_about_missing_d3(caplog):
     assert "does not attach DFT-D3" in caplog.text
 
 
-def test_uma_calculator_stores_resolved_device_and_inference_settings(monkeypatch):
-    """K6: explicit ``device="cpu"`` and ``inference_settings`` must be forwarded."""
+def test_uma_calculator_stores_resolved_device_and_inference_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit ``device="cpu"`` and ``inference_settings`` must be forwarded."""
     import sys
     from types import ModuleType
 
@@ -97,18 +103,18 @@ def test_uma_calculator_stores_resolved_device_and_inference_settings(monkeypatc
     class _FakeInner:
         implemented_properties = ["energy", "forces"]
 
-        def __init__(self, **kwargs):
+        def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
 
     class _FakeFairChemCalculator:
         @staticmethod
         def from_model_checkpoint(
-            model_name,
+            model_name: str,
             *,
-            task_name=None,
-            inference_settings="default",
-            device=None,
-        ):
+            task_name: str | None = None,
+            inference_settings: Any = "default",
+            device: str | None = None,
+        ) -> _FakeInner:
             return _FakeInner(
                 model_name=model_name,
                 task_name=task_name,
@@ -132,11 +138,11 @@ def test_uma_calculator_stores_resolved_device_and_inference_settings(monkeypatc
     assert calc.device == "cpu"
     assert calc.inference_settings == "batch"
     assert calc._inner is not None
-    assert calc._inner.kwargs["device"] == "cpu"
-    assert calc._inner.kwargs["inference_settings"] == "batch"
+    assert calc._inner.kwargs["device"] == "cpu"  # type: ignore[attr-defined]
+    assert calc._inner.kwargs["inference_settings"] == "batch"  # type: ignore[attr-defined]
 
 
-def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
+def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro() -> None:
     """Extractor checks ``calculator.device`` first and skips single-system Nitro."""
     from types import SimpleNamespace
     from unittest.mock import patch
@@ -151,7 +157,7 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
     fairchem_mod = SimpleNamespace(FairChemModel=FakeFairChemModel)
     predictor = SimpleNamespace(device="cuda:0")
 
-    calc_batch = SimpleNamespace(
+    calc_batch: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
         task_name="oc25",
         device="cpu",
@@ -163,7 +169,7 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
     assert isinstance(model, FakeFairChemModel)
     assert model._device == torch.device("cpu")
 
-    calc_default = SimpleNamespace(
+    calc_default: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
         task_name="oc25",
         device="cpu",
@@ -172,7 +178,7 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
     with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
         assert uh.try_extract_torchsim_model_from_uma_calculator(calc_default) is None
 
-    calc_merged_mole = SimpleNamespace(
+    calc_merged_mole: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
         task_name="oc25",
         device="cpu",
@@ -183,7 +189,7 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
             uh.try_extract_torchsim_model_from_uma_calculator(calc_merged_mole) is None
         )
 
-    calc_unmerged_obj = SimpleNamespace(
+    calc_unmerged_obj: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
         task_name="oc25",
         device="cpu",
@@ -197,8 +203,8 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro():
 
 
 @pytest.mark.requires_uma
-def test_fairchem_model_shell_initializes_nn_module():
-    """K7: the shell must accept an ``nn.Module`` predictor without raising."""
+def test_fairchem_model_shell_initializes_nn_module() -> None:
+    """The FairChemModel shell accepts an ``nn.Module`` predictor without raising."""
     from types import SimpleNamespace
 
     pytest.importorskip("fairchem.core")
@@ -208,12 +214,12 @@ def test_fairchem_model_shell_initializes_nn_module():
     from scgo.calculators import uma_helpers as uh
 
     predictor = torch.nn.Linear(2, 2)
-    calc = SimpleNamespace(
+    calc: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
         task_name="oc25",
     )
 
-    model = uh.try_extract_torchsim_model_from_uma_calculator(calc)
+    model: Any = uh.try_extract_torchsim_model_from_uma_calculator(calc)
 
     assert model is not None
     assert model.predictor is predictor
@@ -223,8 +229,8 @@ def test_fairchem_model_shell_initializes_nn_module():
 
 
 @pytest.mark.requires_uma
-def test_fairchem_model_shell_returns_none_on_broken_predictor():
-    """K7: an unusable predictor yields None (TorchSim reloads the checkpoint)."""
+def test_fairchem_model_shell_returns_none_on_broken_predictor() -> None:
+    """An unusable predictor yields None so TorchSim reloads the checkpoint."""
     from types import SimpleNamespace
 
     pytest.importorskip("fairchem.core")
@@ -233,7 +239,7 @@ def test_fairchem_model_shell_returns_none_on_broken_predictor():
     from scgo.calculators import uma_helpers as uh
 
     predictor = SimpleNamespace(device="not-a-real-device")
-    calc = SimpleNamespace(
+    calc: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
         task_name="oc25",
     )
@@ -241,7 +247,7 @@ def test_fairchem_model_shell_returns_none_on_broken_predictor():
     assert uh.try_extract_torchsim_model_from_uma_calculator(calc) is None
 
 
-def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin():
+def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin() -> None:
     """FairChem SimState prep must default omol spin=1 and forward atoms.info charge/spin."""
     pytest.importorskip("torch_sim")
     import torch
@@ -259,7 +265,7 @@ def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin():
             self._compute_forces = True
             self.task_name = task_name
 
-        def forward(self, state, **kwargs):  # noqa: ANN001
+        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
             del state, kwargs
             return {}
 
@@ -294,7 +300,9 @@ def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin():
     assert charged_state.spin.tolist() == [0, 2]
 
 
-def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(monkeypatch):
+def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Compat patch handles TorchSim 0.7.0 (n_systems, 3) SimState.pbc including mixed PBC."""
     import sys
     from types import ModuleType
@@ -305,29 +313,31 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(monkeypatch):
 
     from scgo.calculators.uma_helpers import ensure_fairchem_torchsim_pbc_compat
 
-    fake_fti = ModuleType("fairchem.core.calculate.torchsim_interface")
+    fake_fti: Any = ModuleType("fairchem.core.calculate.torchsim_interface")
 
     class _FakeAtomicData:
-        def __init__(self, data: dict) -> None:
+        def __init__(self, data: dict[str, Any]) -> None:
             self.data = data
-            self.batch_stats: tuple | None = None
+            self.batch_stats: tuple[Any, ...] | None = None
 
         @classmethod
-        def from_dict(cls, data: dict) -> _FakeAtomicData:
+        def from_dict(cls, data: dict[str, Any]) -> _FakeAtomicData:
             return cls(dict(data))
 
         def __cat_dim__(self, key: str, _value: object) -> int:
             return -1 if "index" in key else 0
 
-        def assign_batch_stats(self, slices, cumsum, cat_dims, natoms_list) -> None:
+        def assign_batch_stats(
+            self, slices: Any, cumsum: Any, cat_dims: Any, natoms_list: Any
+        ) -> None:
             self.batch_stats = (slices, cumsum, cat_dims, natoms_list)
 
         def contiguous(self) -> _FakeAtomicData:
             return self
 
     def _legacy_simstate_to_atomicdata_batch(
-        sim_state, task_name=None, target_dtype=torch.float32
-    ):
+        sim_state: Any, task_name: Any = None, target_dtype: Any = torch.float32
+    ) -> Any:
         # Legacy fairchem-core <= 2.26 behaviour that crashes on 2D pbc.
         _ = (task_name, target_dtype)
         pbc = sim_state.pbc.unsqueeze(0).expand(sim_state.n_systems, 3)
@@ -398,7 +408,9 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(monkeypatch):
     assert ensure_fairchem_torchsim_pbc_compat() is False
 
 
-def test_uma_hessian_helpers_dtype_task_and_cleanup(monkeypatch):
+def test_uma_hessian_helpers_dtype_task_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """UMA analytical Hessian helpers validate dtype/task, symmetrize, and clear autograd buffers."""
     from enum import Enum
     from types import SimpleNamespace

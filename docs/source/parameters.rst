@@ -53,8 +53,9 @@ All high-level ``run_*`` functions follow the same rule:
        ``ts_params``. Use the run ``system_type=`` argument. Also do not put
        identity keys (``system_type``, ``surface_config``,
        ``adsorbate_definition``, ``adsorbate_fragment_template``,
-       ``cluster_adsorbate_config``) inside ``optimizer_params`` slots. Those
-       slots hold only algorithm hyperparameters.
+       ``cluster_adsorbate_config``, ``reference_core``) inside
+       ``optimizer_params`` slots. Those slots hold only algorithm
+       hyperparameters.
    * - Run kwargs
      - These belong on the ``run_*`` call: ``system_type``,
        ``surface_config``, ``adsorbates``, ``seed``, ``verbosity``,
@@ -203,8 +204,8 @@ Runners call :func:`~scgo.runner_api.select_scgo_minima_algorithm` automatically
      - ``"any"`` (default, balanced core + adsorbate sampling), or advanced
        opt-in targeting ``"adsorbate_repositioning"`` (multi-site seeding per
        core, adsorbate-focused mutations/crossover) or
-       ``"nanoparticle_restructuring"`` (``"core_restructuring"`` alias;
-       boosted core-shape operators) on ``*_cluster_adsorbate`` types.
+       ``"nanoparticle_restructuring"`` (boosted core-shape operators) on
+       ``*_cluster_adsorbate`` types.
    * - ``target_point_group``
      - ``None``
      - Optional Schoenflies label for the nanoparticle core (e.g. ``C2v``).
@@ -254,8 +255,8 @@ Runners call :func:`~scgo.runner_api.select_scgo_minima_algorithm` automatically
      - ``True``
      - Check Hessian during validation
    * - ``imag_freq_threshold``
-     - ``50.0``
-     - Imaginary frequency cutoff (cm\ :sup:`-1`)
+     - ``"auto"``
+     - Imaginary frequency cutoff (cm\ :sup:`-1`); ``"auto"`` scales ``50.0`` by ``min(1, sqrt(20 / mu))`` against harmonic-mean mobile atomic mass ``mu`` (amu)
 
 The subsections below list **algorithm hyperparameters** only
 (``optimizer_params["simple"|"bh"|"ga"]``). Do not put ``system_type``,
@@ -282,14 +283,14 @@ Uniqueness knobs are documented in :doc:`/uniqueness`.
      - ``"auto"``
      - Local relaxation budget
    * - ``energy_tolerance``
-     - ``0.1`` eV
-     - Energy window for campaign uniqueness (see :doc:`/uniqueness`)
+     - ``"auto"``
+     - Energy window for campaign uniqueness (coupled to ``fmax`` and ``N_mobile`` within ``[0.015, 0.12]`` eV; see :doc:`/uniqueness`)
    * - ``comparator_tol``
      - ``0.05``
      - Overall shape mismatch still counted as the same isomer
    * - ``comparator_pair_cor_max``
-     - ``0.7`` Å
-     - Largest allowed difference in any one interatomic distance
+     - ``"auto"``
+     - Largest allowed difference in any one interatomic distance (``~0.257 * d_cov``)
    * - ``comparator_n_top``
      - ``None``
      - Leave ``None``; uses the moving atoms for this system type
@@ -348,14 +349,14 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
      - Optional override for the glob pattern used to discover prior ``*.db``
        searches during GA population initialization
    * - ``energy_tolerance``
-     - ``0.1`` eV
-     - Energy window for in-search and campaign uniqueness (see :doc:`/uniqueness`)
+     - ``"auto"``
+     - Energy window for in-search and campaign uniqueness (coupled to ``fmax`` and ``N_mobile`` within ``[0.015, 0.12]`` eV; see :doc:`/uniqueness`)
    * - ``comparator_tol``
      - ``0.05``
      - Overall shape mismatch still counted as the same isomer
    * - ``comparator_pair_cor_max``
-     - ``0.7`` Å (``0.45`` for supported clusters)
-     - Largest allowed difference in any one interatomic distance
+     - ``"auto"``
+     - Largest allowed difference in any one interatomic distance (``~0.257 * d_cov``, or ``~0.165 * d_cov`` for supported clusters)
    * - ``comparator_n_top``
      - ``None``
      - Leave ``None``; uses the moving atoms for this system type
@@ -412,8 +413,9 @@ Per-slot overrides are also allowlisted in ``optimizer_params["ga"]`` (and
 ``optimizer_params["bh"]``) for ``fitness_strategy``,
 ``diversity_reference_db``, ``diversity_max_references``,
 ``diversity_update_interval`` (preset slot defaults are ``None``, inheriting
-top-level ``go_params``), ``enforce_adsorbate_subgraph_integrity``, and
-``freeze_adsorbate_internal_geometry``.
+top-level ``go_params``), ``enforce_adsorbate_subgraph_integrity``,
+``freeze_adsorbate_internal_geometry``, ``freeze_core_geometry``, and
+``go_target_mode``.
 
 **BH** (``optimizer_params["bh"]``):
 
@@ -439,11 +441,11 @@ top-level ``go_params``), ``enforce_adsorbate_subgraph_integrity``, and
      - Local relaxation step budget per trial move (scales with moving-atom
        count; see :doc:`/search_effort`)
    * - ``temperature``
-     - ``1.0`` eV
-     - Metropolis energy scale for accepting uphill moves (eV; not a physical temperature)
+     - ``"auto"``
+     - Metropolis energy scale for accepting uphill moves (eV; ``"auto"`` tracks an EMA of relaxed ``|ΔE|`` clipped to ``[0.02, 2.5]`` eV; explicit float overrides)
    * - ``dr``
-     - ``0.2``
-     - Maximum step size (\ :math:`\AA`)
+     - ``"auto"``
+     - Maximum step size (\ :math:`\AA`; ``"auto"`` starts at ``0.22 * d_cov`` and adapts via Robbins-Monro toward ~45% acceptance; explicit float overrides)
    * - ``move_fraction``
      - ``0.3``
      - Fraction of atoms to move
@@ -451,7 +453,7 @@ top-level ``go_params``), ``enforce_adsorbate_subgraph_integrity``, and
      - ``True``
      - BH end-of-run uniqueness pass (campaign filtering still runs)
    * - ``energy_tolerance``
-     - ``0.1`` eV
+     - ``"auto"``
      - Energy window for uniqueness (see :doc:`/uniqueness`)
    * - ``move_strategy``
      - ``"random"``
@@ -460,8 +462,8 @@ top-level ``go_params``), ``enforce_adsorbate_subgraph_integrity``, and
      - ``0.05``
      - Overall shape mismatch still counted as the same isomer
    * - ``comparator_pair_cor_max``
-     - ``0.7`` Å (``0.45`` for supported clusters)
-     - Largest allowed difference in any one interatomic distance
+     - ``"auto"``
+     - Largest allowed difference in any one interatomic distance (``~0.257 * d_cov``, or ``~0.165 * d_cov`` for supported clusters)
    * - ``comparator_n_top``
      - ``None``
      - Leave ``None``; uses the moving atoms for this system type
@@ -520,7 +522,7 @@ system type and rarely need edits.
        below); the runner always truncates to this value before
        NEB.
    * - ``energy_gap_threshold``
-     - ``2.0`` / ``0.75`` (adsorbate)
+     - ``2.0`` / ``4.0`` (bare ``surface``) / ``0.75`` (adsorbate)
      - Hard max energy gap between endpoints (eV); pairs above this are skipped
    * - ``use_torchsim``
      - ``True``
@@ -565,18 +567,17 @@ system type and rarely need edits.
      - Overall shape mismatch for TS uniqueness (same role as GO
        ``comparator_tol``; see :doc:`/uniqueness`)
    * - ``similarity_pair_cor_max``
-     - ``0.1`` Å
-     - Largest allowed distance difference for TS uniqueness (tighter than GO
-       ``0.7`` Å; see :doc:`/uniqueness`)
+     - ``"auto"``
+     - Largest allowed distance difference for TS uniqueness (``~0.0368 * d_cov``,
+       ``0.1`` Å at Pt reference scale; see :doc:`/uniqueness`)
    * - ``ts_target_mode``
      - ``"any"``
      - Default ``"any"`` targets any transition mechanism sorted by
        success-chance heuristics. Advanced opt-in modes on
        ``gas_cluster_adsorbate`` and ``surface_cluster_adsorbate`` target
        ``"adsorbate_repositioning"`` (same-core site hops) or
-       ``"nanoparticle_restructuring"`` (``"core_restructuring"`` alias; core
-       isomer/registry changes) in both pair selection and post-NEB saddle-mode
-       gating.
+       ``"nanoparticle_restructuring"`` (core isomer/registry changes) in both
+       pair selection and post-NEB saddle-mode gating.
    * - ``freeze_core_geometry``
      - ``False``
      - Advanced rigid-core NEB mode on ``*_cluster_adsorbate`` types. Freezes
@@ -590,23 +591,23 @@ system type and rarely need edits.
        hop bounds during ``*_cluster_adsorbate`` pair selection and mechanism
        gating.
    * - ``pair_core_rms_max``
-     - see **Pair selection** below
-     - Hard max core RMS (Å) for adsorbate plus core pairing. Gas cores are
-       fingerprint-matched and Kabsch-aligned (including 1-atom translation),
+     - ``"auto"`` (``None`` on bare types)
+     - Hard max core RMS (Å) for adsorbate plus core pairing (``0.60 * d_cov`` in gas, ``0.80 * d_cov`` on surfaces when ``ts_target_mode="any"``). Gas cores are
+       fingerprint-matched and Kabsch-aligned (with reflection-seeded symmetry tie-breaking),
        then spatially rematched. Slab cores stay in the lab frame. Pair
        selection and NEB endpoint prep share this overlay.
    * - ``pair_score_*``
-     - see **Pair selection** below
-     - Soft ranking scales and weights (gap / distinct / mismatch / core)
+     - ``"auto"`` scales + normalized weights
+     - Soft ranking scales (derived from surviving-pool quantiles anchored by ``d_cov``) and weights (gap / distinct / mismatch / core)
    * - ``minima_energy_tolerance``
-     - ``0.1`` eV
+     - ``"auto"``
      - Energy window when dropping duplicate GO minima before pairing
        (see :doc:`/uniqueness`)
    * - ``dedupe_ts``
      - ``True``
      - Keep unique successful saddles in ``final_unique_ts/``
    * - ``ts_energy_tolerance``
-     - ``0.1`` eV
+     - ``"auto"``
      - Energy window for that TS uniqueness pass (geometry uses
        ``similarity_*``)
    * - ``write_timing_json``
@@ -621,16 +622,14 @@ and not ignored silently.
 Direct calls to :func:`~scgo.ts_search.run_transition_state_search` that omit
 NEB knobs use the same per-system presets
 (:func:`~scgo.param_presets.get_ts_defaults`) as ``get_ts_search_params``.
-Adsorbate types default to spring ``0.5``, steps ``4000``, and climb. Bare
-``surface`` and ``surface_cluster`` default to steps ``2000``. MIC and cell
-remap follow the system policy. Lattice rotation is on only for bare
-``surface``.
-
-.. note::
-
-   With ``neb_steps="auto"`` on surface types, the step budget uses the
-   **total** atom count including the slab, not only the mobile region. Budget
-   accordingly for large slabs.
+Across all six system types, ``neb_n_images``, ``neb_spring_constant``,
+``neb_steps``, ``torchsim_max_steps``, and ``parallel_neb_max_batch_atoms``
+default to ``"auto"``: band image count, spring stiffness, and step budget are
+resolved from the **mobile-only** composition, aligned path arc length, and
+mean covalent bond diameter ``d_cov`` via
+:func:`~scgo.ts_search.transition_state.resolve_neb_band_params` (frozen slab
+atoms never inflate ``neb_steps``). MIC and cell remap follow the system
+policy.
 
 **Pair selection**
 (:func:`~scgo.ts_search.transition_state_io.select_structure_pairs`;
@@ -677,14 +676,13 @@ when a finite cap truncates the list.
   ``max_endpoint_mismatch`` explicitly turns oversampling on there too).
 - **All presets with ``max_endpoint_mismatch`` set** (all five surface and
   adsorbate system types) oversample when ``max_pairs=N`` is positive. The
-  select pool grows to ``min(max_pairs * 10, max(max_pairs, 50))``
-  (:func:`~scgo.ts_search.transition_state_io.ts_pair_select_cap`, aliased as
-  :func:`~scgo.ts_search.transition_state_io.adsorbate_pair_select_cap`).
-  With TorchSim enabled, candidates are re-ranked by two-tier interior IDPP
-  profile (clear barriers ``>= 0.35`` eV ordered by ascending prominence first,
-  then shallow barriers ``0.05..0.35`` eV ordered by descending prominence)
-  and truncated to ``max_pairs`` for NEB; without TorchSim, CPU geometry
-  validation backfills up to ``max_pairs`` valid IDPP bands.
+  select pool grows to ``min(10 * max_pairs, max(max_pairs, 50))``
+  (:func:`~scgo.ts_search.transition_state_io.ts_pair_select_cap`).
+  Candidates are re-ranked by two-tier interior IDPP profile (clear barriers
+  ``>= 0.35`` eV ordered by ascending prominence first, then shallow barriers
+  ``0.05..0.35`` eV ordered by descending prominence) and truncated to
+  ``max_pairs`` for NEB (falling back to CPU geometry backfill when reference
+  energies are unavailable).
 
 Per-system-type defaults (with a caller-set ``max_pairs=N``):
 
@@ -701,25 +699,25 @@ Per-system-type defaults (with a caller-set ``max_pairs=N``):
      - No (unless set)
      - ``N`` → ``N``
    * - ``surface_cluster``
-     - ``2.5``
+     - ``"auto"`` (``1.00 * d_cov``)
      - Yes
-     - up to ``ts_pair_select_cap(N)`` → ``N``
+     - up to ``min(10 * N, max(N, 50))`` → ``N``
    * - ``surface``
-     - ``3.0``
+     - ``"auto"`` (``2.00 * max(d_cov, 1.50)``)
      - Yes
-     - up to ``ts_pair_select_cap(N)`` → ``N``
+     - up to ``min(10 * N, max(N, 50))`` → ``N``
    * - ``gas_cluster_adsorbate``
-     - ``1.25``
+     - ``"auto"`` (``0.75 * d_cov``)
      - Yes
-     - up to ``ts_pair_select_cap(N)`` → ``N``
+     - up to ``min(10 * N, max(N, 50))`` → ``N``
    * - ``surface_cluster_adsorbate``
-     - ``2.2``
+     - ``"auto"`` (``1.00 * d_cov``)
      - Yes
-     - up to ``ts_pair_select_cap(N)`` → ``N``
+     - up to ``min(10 * N, max(N, 50))`` → ``N``
    * - ``surface_adsorbate``
-     - ``3.0``
+     - ``"auto"`` (``2.00 * max(d_cov, 1.50)``)
      - Yes
-     - up to ``ts_pair_select_cap(N)`` → ``N``
+     - up to ``min(10 * N, max(N, 50))`` → ``N``
 
 Per-system-type values for these knobs are returned by
 :func:`~scgo.pair_selection_defaults.pair_selection_param_defaults`
@@ -747,44 +745,44 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
    :widths: 25 15 50
 
    * - ``neb_n_images``
-     - ``5`` / ``7`` (adsorbate)
-     - Number of images
+     - ``"auto"``
+     - Number of interior images (derived from aligned path arc length and ``d_cov``, floored at ``5`` bare / ``7`` adsorbate and capped at ``11``)
    * - ``neb_steps``
-     - ``"auto"`` / ``2000`` (bare surface) / ``4000`` (adsorbate)
-     - Maximum optimization steps
+     - ``"auto"``
+     - Maximum optimization steps (derived from mobile atom count, image count, and ``neb_fmax``)
    * - ``neb_fmax``
      - ``0.05``
      - Force convergence (eV/\ :math:`\AA`); shared across all system types
    * - ``neb_spring_constant``
-     - ``0.1`` / ``0.5`` (adsorbate)
-     - Spring constant (eV/\ :math:`\AA`\ :sup:`2`)
+     - ``"auto"``
+     - Spring constant (eV/\ :math:`\AA`\ :sup:`2`, scaled as ``~1 / d_cov^2``)
    * - ``neb_climb``
      - ``True``
-     - Use climbing image (coarse Stage-1 valley pre-relax before climb when appropriate)
+     - Use climbing image (coarse Stage-1 valley pre-relax at ``max(fmax, 0.30)`` before climb when appropriate)
    * - ``use_parallel_neb``
      - ``True``
      - Optimize multiple NEB bands concurrently via TorchSim optimizer groups (``group_idx``) and ``InFlightAutoBatcher`` (all system types)
    * - ``parallel_neb_max_bands``
-     - ``None`` / ``4`` (surface)
-     - Cap on concurrent in-flight bands in a TorchSim NEB batch. Surface
-       defaults to ``4`` bands for OOM safety on large slab cells. Applies
-       **simultaneously** with ``parallel_neb_max_batch_atoms`` (both bounds
-       hold via the native autobatcher probe cap); setting
-       ``parallel_neb_max_bands=None`` disables only the band-count cap.
+     - ``None``
+     - Optional cap on concurrent in-flight bands in a TorchSim NEB batch.
+       Defaults to ``None`` across all system types so data-center and
+       workstation GPUs fuse as many bands as fit in VRAM (~95% target).
+       Applies **simultaneously** with ``parallel_neb_max_batch_atoms`` when set.
    * - ``parallel_neb_max_batch_atoms``
-     - ``6000`` / ``4000`` (surface)
-     - Atom budget (sum of ``n_images * n_atoms``) capping TorchSim's native
-       autobatcher memory probe (``expected_max_atoms`` / ``max_atoms_to_try``)
-       for batched NEB optimization and single-point screens. Applies
-       **simultaneously** with ``parallel_neb_max_bands`` (setting
-       ``parallel_neb_max_batch_atoms=None`` disables only the atom cap).
+     - ``"auto"``
+     - Atom budget (sum of ``n_images * n_atoms``) for fused parallel NEB.
+       ``"auto"`` and ``None`` delegate directly to ``TorchSimBatchRelaxer``'s
+       live-model VRAM calibrator (``target_vram_fraction=0.95`` of free CUDA
+       VRAM with automatic ``0.85x`` verification and ``0.78x`` runtime scaler
+       backoff); pass a positive integer to enforce a hard atom ceiling on
+       shared multi-tenant GPUs.
    * - ``max_endpoint_mismatch``
-     - ``None`` (bare gas) / ``1.25`` (gas adsorbate) / ``2.5`` (surface cluster) / ``2.2`` (surface cluster adsorbate) / ``3.0`` (bare surface and surface adsorbate)
-     - Geometric gate (Å) on comparator difference. When set, it also enables
-       the pre-NEB endpoint-displacement check. For adsorbate plus metal core,
-       it gates core difference. Identical-core site hops are kept. For
-       adsorbate-only slabs, it gates adsorbate travel. The wider 3.0 Å
-       default keeps graphite hollow/bridge hops.
+     - ``None`` (bare gas) / ``"auto"`` (all surface and adsorbate presets)
+     - Geometric gate (Å) on comparator difference (``"auto"`` resolves in units
+       of ``d_cov``). When set, it also enables the pre-NEB
+       endpoint-displacement check. For adsorbate plus metal core, it gates
+       core difference. Identical-core site hops are kept. For adsorbate-only
+       slabs, it gates adsorbate travel.
    * - ``neb_prescreen_clash_distance``
      - ``0.4``
      - Covalent clash scale for interior images, the same for every system type.
@@ -833,8 +831,9 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
        fragment agreement uses the tighter ``NEB_RIGID_FRAGMENT_TOLERANCE_A``
        (0.05 Å).
    * - ``layer_cluster_threshold_ang``
-     - ``0.4``
-     - Layer-clustering threshold (Å) used when resolving which slab layers
+     - ``"auto"``
+     - Layer-clustering threshold (``"auto"`` adaptive bimodal rumple-vs-interlayer
+       gap detection, or explicit Å float) used when resolving which slab layers
        count as distinct for NEB endpoint ``FixAtoms`` attachment
        (``n_relax_top_slab_layers`` / ``n_fix_bottom_slab_layers`` modes).
    * - ``binding_penetration_tolerance_a``
@@ -845,8 +844,8 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - ``0.05``
      - TorchSim force tolerance (mapped internally). Keep equal to ``neb_fmax`` unless you intentionally diverge them
    * - ``torchsim_max_steps``
-     - ``"auto"`` / ``2000`` (bare surface) / ``4000`` (adsorbate)
-     - TorchSim step budget (mapped internally)
+     - ``"auto"``
+     - TorchSim step budget (mapped internally from ``neb_steps``)
 
 **NEB pre-screen gates:** path and energy-profile checks, plus per-type
 defaults, live in :doc:`/validation_and_constraints`. Bare ``gas_cluster``
@@ -858,7 +857,7 @@ leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
 - Pair selection / oversampling: see **Budget and oversampling** under
   **Pair selection** above (active whenever ``max_endpoint_mismatch`` and
   ``max_pairs`` are set)
-- Climbing NEB: coarse Stage-1 valley pre-relax (``fmax=0.30``) runs before
+- Climbing NEB: coarse Stage-1 valley pre-relax (``fmax=max(neb_fmax, 0.30)``) runs before
   climb on bare systems and on adsorbate paths with IDPP interior barrier
   ``≥ 0.30`` eV; shallower adsorbate hops climb directly from step 0
 - Finalize also rejects barriers above ``neb_max_spurious_barrier``
@@ -875,23 +874,22 @@ leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
   the policy default is off, an explicit ``True`` override stays off (same
   gate applies to GO slab final-write alignment).
 - ``neb_surface_max_lattice_shift=1``
-- ``parallel_neb_max_bands=4`` and ``parallel_neb_max_batch_atoms=4000`` (both
-  caps apply simultaneously per fused force batch on large slab cells; setting
-  either to ``None`` disables only that cap)
+- ``parallel_neb_max_bands=None`` and ``parallel_neb_max_batch_atoms="auto"``
+  (sized dynamically to ~95% of free GPU VRAM via live-model calibration;
+  explicit integer caps apply simultaneously when set)
 
 Surface path prep (always on for slab / 2D-PBC bands):
 
-- Intact mobile fragments are unwrapped before IDPP
-  (:func:`~scgo.ts_search.neb_surface.consistent_product_positions`);
-  interpolation keeps ``mic=True`` unless the unwrap exceeds half the
-  in-plane cell (:func:`~scgo.ts_search.neb_surface.unwrap_breaks_mic`).
-  Tiny bonded polishes must not disable MIC.
-- Discrete in-plane slab symmetries (proper rotations on hexagonal / square /
-  orthogonal metrics, validated on slab atoms) compete with one shared lattice
-  image per bonded fragment (lone adatoms wrap by minimum image) and, when
-  ``neb_surface_lattice_rotation`` is on, with continuous Kabsch. A symmetry
-  copy whose product single-point drifts more than ``0.1`` eV from the stored
-  minimum is skipped.
+- Intact mobile moieties, lone adatoms, and unfixed top-layer slab atoms are
+  unwrapped continuously into the reactant :math:`\mathbb{R}^3` frame
+  (:func:`~scgo.ts_search.neb_surface.consistent_product_positions`) before
+  continuous linear seeding and constrained periodic IDPP (``mic=True``).
+- Discrete in-plane 2D Bravais :math:`SL_2(\mathbb{Z})` symmetries (proper
+  rotations plus nonsymmorphic sublattice shifts, validated on slab atoms)
+  compete with one shared lattice image per bonded fragment (lone adatoms wrap
+  by minimum image) and, when ``neb_surface_lattice_rotation`` is on, with
+  continuous Kabsch. A symmetry copy whose product single-point drifts more
+  than ``0.1`` eV from the stored minimum is skipped.
 - Finalize writes diagnostic fidelity and vibrational characterization fields
   (``fidelity_single_step``, ``fidelity_energy_at_bond_change``, optional
   ``n_imaginary_modes``, ``ts_imaginary_freq_cm``, and
@@ -919,12 +917,12 @@ Surface Config
      - Path-key surface segment (filesystem-safe). Graphite preset uses
        ``"graphite"`` (e.g. ``Pt5_OH_OH_graphite_searches``).
    * - ``adsorption_height_min``
-     - ``None`` (class) / ``2.0`` (``make_surface_config``)
+     - ``None``
      - ``None`` derives the gap from the steric floor of the lowest cluster
        atom against the top layer. An explicit value (\ :math:`\AA`) is
        intersected with that covalent window and cannot go below the floor.
    * - ``adsorption_height_max``
-     - ``None`` (class) / ``3.5`` (``make_surface_config``)
+     - ``None``
      - ``None`` derives the ceiling from the bond cutoff of those same pairs.
        An explicit value is intersected with that window and cannot pass the
        cutoff.
@@ -960,7 +958,7 @@ Surface Config
      - Surface cluster init mode: ``smart``, ``seed+growth``, ``random_spherical``,
        or ``template`` (see :doc:`/api/initialization`)
    * - ``max_placement_attempts``
-     - ``200`` (class) / ``500`` (``make_surface_config``); presets use ``1000``
+     - ``200`` (``SurfaceSystemConfig`` & ``make_surface_config``); presets use ``1000``
      - Max cluster placement attempts on slab
    * - ``structure_connectivity_factor``
      - ``1.2``
@@ -973,13 +971,12 @@ Surface Config
    Use only one of the layer options, not both. See :doc:`/api/surface`.
 
 .. note::
-   All graphite and graphene presets leave ``adsorption_height_min`` and
-   ``adsorption_height_max`` as ``None`` (matching the
-   :class:`~scgo.surface.config.SurfaceSystemConfig` class default) so
-   deposition samples the full species-derived covalent window from
-   ``0.7 * (r_i + r_j)`` to ``connectivity_factor * (r_i + r_j)``. Only the
-   generic :func:`~scgo.surface.make_surface_config` helper defaults to
-   **2.0 / 3.5 Å**, intersected with that covalent window. See
+   :class:`~scgo.surface.config.SurfaceSystemConfig`,
+   :func:`~scgo.surface.make_surface_config`, and all graphite and graphene
+   presets leave ``adsorption_height_min`` and ``adsorption_height_max`` as
+   ``None`` so deposition samples the full species-derived covalent window from
+   ``0.7 * (r_i + r_j)`` to ``connectivity_factor * (r_i + r_j)``. Any explicit
+   band is intersected with that covalent window. See
    :doc:`/surface_slab_guide`.
 
 .. note::

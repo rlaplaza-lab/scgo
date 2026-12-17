@@ -154,7 +154,7 @@ def test_adsorbate_tables_match_registry(
     )
 
 
-def test_freeze_drops_overlap_relief_from_adaptive_weights():
+def test_overlap_relief_is_retired_from_adaptive_weights():
     ads = AdsorbateDefinition(**_OH)
     comp = ["Pt", "Pt", "Pt", "O", "H"]
     thawed = get_adaptive_mutation_config(
@@ -171,7 +171,7 @@ def test_freeze_drops_overlap_relief_from_adaptive_weights():
         adsorbate_definition=ads,
         freeze_adsorbate_internal_geometry=True,
     )
-    assert "overlap_relief" in thawed["operator_weights"]
+    assert "overlap_relief" not in thawed["operator_weights"]
     assert "overlap_relief" not in frozen["operator_weights"]
 
 

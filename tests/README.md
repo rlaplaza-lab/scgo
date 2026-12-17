@@ -43,7 +43,7 @@ ruff check .
 ruff format --check .
 vulture
 mypy scgo tests
-python scripts/check_orphan_pyc.py
+pytest tests/test_marker_contract.py -q
 
 # Fast subset (matches the MACE suite's CI marker; see ci.yml for uma/upet)
 pytest tests/ -m "not slow and not integration and not requires_cuda and not requires_upet and not requires_uma"
@@ -144,7 +144,7 @@ exclusive extras).
 The workflow uploads a source tarball to the private Kaggle dataset
 `rlaplaza/scgocisrc` so the GPU kernel can run without GitHub network access;
 pip installs still require internet on the kernel. The kernel requests a
-Tesla T4 (Kaggle's fallback P100 is incompatible with the cu124 wheels used
+Tesla T4 (Kaggle's fallback P100 is incompatible with the cu126 wheels used
 here).
 
 ```bash

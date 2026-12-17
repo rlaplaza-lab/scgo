@@ -211,3 +211,26 @@ def test_optional_mlip_packages_not_imported_at_collection_time() -> None:
         "(breaks sibling CI suite collection):\n"
         + "\n".join(f"  - {o}" for o in offenders)
     )
+
+
+_BYTECODE_CHECK_ROOTS = ("scgo", "tests", "benchmark", "examples", ".github/scripts")
+
+
+def test_no_orphan_bytecode() -> None:
+    """Tracked Python trees must not retain stale .pyc files after module moves/deletes."""
+    repo_root = TESTS_ROOT.parent
+    orphans: list[str] = []
+    for rel_dir in _BYTECODE_CHECK_ROOTS:
+        root = repo_root / rel_dir
+        if not root.is_dir():
+            continue
+        for pyc in root.rglob("*.pyc"):
+            if pyc.parent.name != "__pycache__":
+                orphans.append(str(pyc.relative_to(repo_root)))
+                continue
+            module = pyc.name.split(".cpython-", 1)[0]
+            if not (pyc.parent.parent / f"{module}.py").is_file():
+                orphans.append(str(pyc.relative_to(repo_root)))
+    assert not orphans, "orphan bytecode detected:\n" + "\n".join(
+        f"  - {p}" for p in sorted(orphans)
+    )

@@ -18,6 +18,7 @@ from scgo.cluster_adsorbate.placement import (
     place_fragments_on_core,
 )
 from scgo.cluster_adsorbate.sites import get_or_compute_surface_site_candidates
+from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization import (
     BatchInitPlan,
@@ -61,7 +62,7 @@ def _place_fragments_on_core(
     batch_site_counts: dict[str, int] | None,
     *,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> tuple[Atoms, list[str]] | None:
     """Place every fragment onto a single core.
 
@@ -190,7 +191,7 @@ def build_hierarchical_core_fragment_cluster(
     emit_diagnostics: bool = True,
     verbosity: int = 1,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     fixed_core: Atoms | None = None,
 ) -> Atoms | None:
     """Build core cluster, place rigid fragment(s), return gas-phase structure.
@@ -236,7 +237,12 @@ def build_hierarchical_core_fragment_cluster(
             f"fixed_core symbols {fixed_core.get_chemical_symbols()} do not match "
             f"expected core composition {core_list}."
         )
-    for _ in range(max_placement_attempts):
+    outer_attempts = (
+        (1 if len(fragments) <= 1 else min(max(1, int(max_placement_attempts)), 8))
+        if fixed_core is not None
+        else max_placement_attempts
+    )
+    for _ in range(outer_attempts):
         if fixed_core is not None:
             core = fixed_core.copy()
         else:
@@ -296,7 +302,7 @@ def build_hierarchical_core_fragment_cluster_batch(
     plan: BatchInitPlan | None = None,
     verbosity: int = 1,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     fixed_core: Atoms | None = None,
     sites_per_core: int = 1,
 ) -> list[Atoms]:
@@ -392,30 +398,27 @@ def build_hierarchical_core_fragment_cluster_batch(
     results: list[Atoms] = []
     placement_rng = create_child_rng(rng)
     extra_cores = 0
-    max_extra_cores = max(1, n_structures * max_placement_attempts)
+    max_extra_cores = 0 if fixed_core is not None else max(4, min(32, n_structures * 2))
     core_iter = iter(cores)
     while len(results) < n_structures:
         core = next(core_iter, None)
         if core is None:
             if extra_cores >= max_extra_cores:
                 break
-            if fixed_core is not None:
-                core = fixed_core.copy()
-            else:
-                assert plan is not None
-                core = create_initial_cluster(
-                    list(core_list),
-                    rng=placement_rng,
-                    vacuum=cluster_init_vacuum,
-                    previous_search_glob=previous_search_glob,
-                    mode=init_mode,
-                    plan=plan,
-                    allocation=plan.allocation_for(extra_cores),
-                    emit_diagnostics=False,
-                    verbosity=verbosity,
-                    target_point_group=target_point_group,
-                    symmetry_tol=symmetry_tol,
-                )
+            assert plan is not None
+            core = create_initial_cluster(
+                list(core_list),
+                rng=placement_rng,
+                vacuum=cluster_init_vacuum,
+                previous_search_glob=previous_search_glob,
+                mode=init_mode,
+                plan=plan,
+                allocation=plan.allocation_for(extra_cores),
+                emit_diagnostics=False,
+                verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+            )
             extra_cores += 1
         if fixed_core is None:
             core = reorder_cluster_to_composition(core, core_list)

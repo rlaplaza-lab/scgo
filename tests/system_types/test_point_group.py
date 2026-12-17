@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import numpy as np
 import pytest
 from ase import Atoms
+from ase.constraints import FixAtoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag
-from scgo.symmetry.analyze import analyze_cluster_symmetry, extract_cluster_core
-from scgo.symmetry.metadata import TAG_POINT_GROUP, TAG_POINT_GROUP_BROKEN
+from scgo.symmetry.analyze import (
+    analyze_cluster_symmetry,
+    analyze_positions,
+    extract_cluster_core,
+    molsymm_analysis_for_core,
+)
+from scgo.symmetry.metadata import (
+    TAG_POINT_GROUP,
+    TAG_POINT_GROUP_BROKEN,
+    decode_point_group_subgroups,
+)
 from scgo.symmetry.policy import (
     contains_required_point_group,
     enforce_exact_symmetry,
@@ -166,10 +179,10 @@ def test_gas_validation_keeps_valid_and_rejects_break() -> None:
         )
 
 
-def test_no_target_ignores_analysis_failure(monkeypatch) -> None:
+def test_no_target_ignores_analysis_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     atoms = water_c2v_atoms()
 
-    def _boom(*_a, **_k):
+    def _boom(*_a: Any, **_k: Any) -> Any:
         raise SCGOValidationError("analysis failed")
 
     monkeypatch.setattr(
@@ -283,8 +296,6 @@ def test_symmetry_tags_round_trip_extxyz() -> None:
 
 def test_rewrite_restores_mirror_on_mild_break() -> None:
     """A mild H shift that still contains C2v is snapped by symmetrize."""
-    import numpy as np
-
     atoms = water_c2v_atoms()
     pos = atoms.get_positions()
     pos[1, 0] += 0.04
@@ -308,3 +319,112 @@ def test_rewrite_restores_mirror_on_mild_break() -> None:
         )
         < 1e-6
     )
+
+
+def _pt4_td_atoms() -> Atoms:
+    a = 2.7 / (2.0 * np.sqrt(2.0))
+    return Atoms(
+        "Pt4",
+        positions=[
+            [a, a, a],
+            [a, -a, -a],
+            [-a, a, -a],
+            [-a, -a, a],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def test_apply_point_group_validation_rewrite_restores_perturbed_td() -> None:
+    atoms = _pt4_td_atoms()
+    rng = np.random.default_rng(7)
+    atoms.set_positions(atoms.get_positions() + rng.normal(scale=0.015, size=(4, 3)))
+    assert analyze_cluster_symmetry(atoms, tol=1e-3).point_group == "C1"
+
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    fixed = apply_point_group_validation(
+        atoms,
+        system_type="gas_cluster",
+        validation=StructureValidationPolicy(
+            target_point_group="Td",
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+        ),
+        rewrite=True,
+    )
+    sym_after = analyze_cluster_symmetry(fixed, tol=1e-3)
+    assert sym_after.point_group == "Td"
+
+    broken = _pt4_td_atoms()
+    bpos = broken.get_positions()
+    bpos[0] += [0.4, 0.25, -0.3]
+    broken.set_positions(bpos)
+    with pytest.raises(SCGOValidationError, match="symmetrize failed"):
+        apply_point_group_validation(
+            broken,
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(
+                target_point_group="Td",
+                symmetry_tol=1e-3,
+                symmetry_rmsd_max=0.05,
+            ),
+            rewrite=True,
+        )
+
+
+def test_policy_normalization_and_infinite_group_containment() -> None:
+    assert normalize_point_group("___") is None
+    assert normalize_point_group("_ _") is None
+    assert normalize_point_group("   ") is None
+
+    assert not contains_required_point_group("Kh", "BOGUS")
+    assert not contains_required_point_group("Kh", "S3")
+    assert not contains_required_point_group("Kh", "C2d")
+    assert contains_required_point_group("Kh", "D12h")
+    assert contains_required_point_group("Kh", "Oh")
+
+    assert contains_required_point_group("Dinfh", "D8h")
+    assert contains_required_point_group("Dinfh", "C12v")
+    assert contains_required_point_group("Dinfh", "S10")
+    assert not contains_required_point_group("Dinfh", "Td")
+    assert not contains_required_point_group("Dinfh", "BOGUS")
+
+    assert contains_required_point_group("Cinfv", "C12v")
+    assert contains_required_point_group("Cinfv", "C9")
+    assert not contains_required_point_group("Cinfv", "D2h")
+    assert not contains_required_point_group("Cinfv", "C2h")
+
+
+def test_analyze_and_symmetrize_reject_nonfinite_and_invalid_tol() -> None:
+    nan_pos = np.array([[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]])
+    inf_pos = np.array([[0.0, 0.0, 0.0], [float("inf"), 0.0, 0.0]])
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        analyze_positions([78, 78], nan_pos)
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        analyze_positions([78, 78], inf_pos)
+    with pytest.raises(
+        SCGOValidationError, match="Symmetry tolerance must be finite and > 0"
+    ):
+        analyze_positions(
+            [78, 78], np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]), tol=0.0
+        )
+    with pytest.raises(
+        SCGOValidationError, match="Symmetry tolerance must be finite and > 0"
+    ):
+        analyze_positions(
+            [78, 78], np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]), tol=float("nan")
+        )
+
+    nan_atoms = Atoms("Pt2", positions=nan_pos)
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        analyze_cluster_symmetry(nan_atoms)
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        molsymm_analysis_for_core(nan_atoms)
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        symmetrize_cluster_core(nan_atoms, point_group="Dinfh")
+
+
+def test_decode_point_group_subgroups_tuple_and_whitespace() -> None:
+    assert decode_point_group_subgroups(("C1", " C2v ", "")) == ["C1", "C2v"]
+    assert decode_point_group_subgroups(" C1 , Cs , C2v ") == ["C1", "Cs", "C2v"]

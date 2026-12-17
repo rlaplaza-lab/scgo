@@ -1,18 +1,19 @@
-"""Tests for parameter presets and run-helper utilities."""
+"""Tests for parameter presets, top-level runner param allowlisting, and run-helper utilities."""
 
 from __future__ import annotations
 
+import inspect
 import logging
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_ENERGY_TOLERANCE,
     DEFAULT_FMAX_THRESHOLD,
-    DEFAULT_IMAG_FREQ_THRESHOLD,
-    DEFAULT_PAIR_COR_MAX,
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import (
@@ -23,8 +24,14 @@ from scgo.param_presets import (
     get_testing_params,
     get_uma_ga_benchmark_params,
 )
+from scgo.runner_go import (
+    _EXPECTED_TOP_LEVEL_KEYS,
+    _EXTRA_ACCEPTED_TOP_LEVEL_KEYS,
+    _run_go_trials,
+)
 from scgo.utils.helpers import auto_niter_local_relaxation
 from scgo.utils.run_helpers import (
+    _VALID_ALGO_PARAMS,
     _get_calculators,
     _normalize_optimizer_class,
     _resolve_fitness_strategy,
@@ -42,7 +49,7 @@ from scgo.utils.run_helpers import (
 from scgo.utils.search_budget import bh_auto_budget, ga_auto_budget
 
 
-def test_get_default_params_structure():
+def test_get_default_params_structure() -> None:
     """get_default_params should return a dict with expected top-level keys."""
     params = get_default_params()
     for key in [
@@ -57,7 +64,9 @@ def test_get_default_params_structure():
     ]:
         assert key in params
     assert set(params["optimizer_params"].keys()) == {"simple", "bh", "ga"}
-    assert params["optimizer_params"]["bh"]["temperature"] == pytest.approx(1.0)
+    assert params["optimizer_params"]["bh"]["temperature"] == "auto"
+    assert params["optimizer_params"]["bh"]["dr"] == "auto"
+    assert params["imag_freq_threshold"] == "auto"
     identity_keys = {
         "system_type",
         "surface_config",
@@ -69,17 +78,77 @@ def test_get_default_params_structure():
         assert identity_keys.isdisjoint(slot), f"{algo} slot has identity keys"
 
 
-def test_go_slots_share_uniqueness_defaults():
+def test_go_slots_share_uniqueness_defaults() -> None:
     params = get_default_params()
     for algo in ("simple", "bh", "ga"):
         slot = params["optimizer_params"][algo]
-        assert slot["energy_tolerance"] == pytest.approx(DEFAULT_ENERGY_TOLERANCE)
+        assert slot["energy_tolerance"] == "auto"
         assert slot["comparator_tol"] == pytest.approx(DEFAULT_COMPARATOR_TOL)
-        assert slot["comparator_pair_cor_max"] == pytest.approx(DEFAULT_PAIR_COR_MAX)
+        assert slot["comparator_pair_cor_max"] == "auto"
         assert slot["comparator_n_top"] is None
 
 
-def test_torchsim_ga_params_stamps_surface_config_top_level_only():
+def test_direct_helper_auto_defaults_contract() -> None:
+    """Direct helper and algorithm signatures expose 'auto' defaults consistently with presets."""
+    from scgo.algorithms.basinhopping_go import bh_go
+    from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
+    from scgo.ase_ga_patches.mutations.rattle import (
+        AnisotropicRattleMutation,
+        RattleMutation,
+    )
+    from scgo.minima_search.core import run_trials
+    from scgo.surface.constraints import attach_slab_constraints
+    from scgo.surface.partition import resolve_slab_search_partition
+    from scgo.ts_search.transition_state_io import write_final_unique_ts
+    from scgo.ts_search.transition_state_run import (
+        run_transition_state_search,
+        validate_initial_neb_path,
+    )
+    from scgo.utils.helpers import filter_unique_minima, is_true_minimum
+
+    expected: list[tuple[Any, dict[str, Any]]] = [
+        (is_true_minimum, {"imag_freq_threshold": "auto"}),
+        (
+            filter_unique_minima,
+            {"energy_tolerance": "auto", "comparator_pair_cor_max": "auto"},
+        ),
+        (
+            run_trials,
+            {"validate_with_hessian": False, "imag_freq_threshold": "auto"},
+        ),
+        (
+            bh_go,
+            {"dr": "auto", "temperature": "auto", "energy_tolerance": "auto"},
+        ),
+        (ga_go, {"energy_tolerance": "auto"}),
+        (
+            run_transition_state_search,
+            {
+                "minima_energy_tolerance": "auto",
+                "ts_energy_tolerance": "auto",
+                "similarity_pair_cor_max": "auto",
+            },
+        ),
+        (
+            write_final_unique_ts,
+            {"energy_tolerance": "auto", "similarity_pair_cor_max": "auto"},
+        ),
+        (RattleMutation.__init__, {"rattle_strength": "auto"}),
+        (
+            AnisotropicRattleMutation.__init__,
+            {"in_plane_strength": "auto", "normal_strength": "auto"},
+        ),
+        (validate_initial_neb_path, {"min_endpoint_displacement": "auto"}),
+        (resolve_slab_search_partition, {"layer_cluster_threshold_ang": "auto"}),
+        (attach_slab_constraints, {"layer_cluster_threshold_ang": "auto"}),
+    ]
+    for fn, defaults in expected:
+        params = inspect.signature(fn).parameters
+        for key, val in defaults.items():
+            assert params[key].default == val, f"{fn.__qualname__}.{key}"
+
+
+def test_torchsim_ga_params_stamps_surface_config_top_level_only() -> None:
     """Surface builders put ``surface_config`` on the top-level dict, not in slots."""
     from ase.build import fcc111
 
@@ -88,8 +157,6 @@ def test_torchsim_ga_params_stamps_surface_config_top_level_only():
 
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
-    # Avoid loading the MACE relaxer: monkeypatch via get_default_params path is
-    # heavy; call the builder and strip relaxer if present, or skip on load fail.
     try:
         params = get_torchsim_ga_params(
             system_type="surface_cluster", surface_config=cfg, seed=1
@@ -111,8 +178,8 @@ def test_torchsim_ga_params_stamps_surface_config_top_level_only():
     ],
 )
 def test_low_effort_builders_stamp_surface_config_top_level_only(
-    monkeypatch, builder_name
-):
+    monkeypatch: pytest.MonkeyPatch, builder_name: str
+) -> None:
     """Low-effort GO builders mirror TorchSim: top-level surface only, no slot identity."""
     from ase.build import fcc111
 
@@ -122,14 +189,14 @@ def test_low_effort_builders_stamp_surface_config_top_level_only(
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
 
-    def _fake_torchsim(**kwargs):
-        p = get_default_params()
+    def _fake_torchsim(**kwargs: Any) -> Any:
+        p: dict[str, Any] = dict(get_default_params())
         if kwargs.get("surface_config") is not None:
             p["surface_config"] = kwargs["surface_config"]
         return p
 
-    def _fake_build(calculator, **kwargs):
-        p = get_default_params()
+    def _fake_build(calculator: str, **kwargs: Any) -> Any:
+        p: dict[str, Any] = dict(get_default_params())
         p["calculator"] = calculator
         if kwargs.get("calculator_kwargs") is not None:
             p["calculator_kwargs"] = dict(kwargs["calculator_kwargs"])
@@ -138,12 +205,15 @@ def test_low_effort_builders_stamp_surface_config_top_level_only(
         p["optimizer_params"]["ga"]["relaxer"] = object()
         return p
 
-    # Bypass MLIP / TorchSim construction so this stays a cheap unit test.
     monkeypatch.setattr(presets, "get_torchsim_ga_params", _fake_torchsim)
     monkeypatch.setattr(presets, "_build_ga_calculator_params", _fake_build)
 
     builder = getattr(presets, builder_name)
-    kwargs: dict = {"system_type": "surface_cluster", "surface_config": cfg, "seed": 1}
+    kwargs: dict[str, Any] = {
+        "system_type": "surface_cluster",
+        "surface_config": cfg,
+        "seed": 1,
+    }
     if builder_name == "get_low_effort_upet_ga_params":
         kwargs["model_name"] = "pet-mad-s"
         kwargs["version"] = "1.6.0"
@@ -157,33 +227,31 @@ def test_low_effort_builders_stamp_surface_config_top_level_only(
         assert "system_type" not in params["optimizer_params"][algo]
 
 
-def test_get_minimal_ga_params_merged_with_defaults():
+def test_get_minimal_ga_params_merged_with_defaults() -> None:
     """initialize_params should deep-merge minimal GA params with defaults."""
     base = get_default_params()
     minimal = get_minimal_ga_params(seed=42, model_name="mace_mp_small")
 
     merged = initialize_params(minimal)
 
-    # Top-level keys from defaults must still be present
     assert merged["validate_with_hessian"] == base["validate_with_hessian"]
     assert merged["calculator"] == "MACE"
     assert merged["seed"] == 42
     assert merged["calculator_kwargs"]["model_name"] == "mace_mp_small"
 
-    # GA sub-dict should be a shallow override of defaults
-    default_ga = base["optimizer_params"]["ga"]
+    default_ga: dict[str, Any] = dict(base["optimizer_params"]["ga"])
+    minimal_ga: dict[str, Any] = dict(minimal["optimizer_params"]["ga"])
     merged_ga = merged["optimizer_params"]["ga"]
     for key, default_value in default_ga.items():
-        if key in minimal["optimizer_params"]["ga"]:
-            assert merged_ga[key] == minimal["optimizer_params"]["ga"][key]
+        if key in minimal_ga:
+            assert merged_ga[key] == minimal_ga[key]
         else:
             assert merged_ga[key] == default_value
 
-    # get_minimal_ga_params pins n_jobs_offspring=1 explicitly (sequential runner).
     assert merged_ga["n_jobs_offspring"] == 1
 
 
-def test_initialize_params_deep_merge_user_overrides():
+def test_initialize_params_deep_merge_user_overrides() -> None:
     """User overrides should replace only the provided nested keys."""
     user = {
         "calculator": "EMT",
@@ -195,16 +263,13 @@ def test_initialize_params_deep_merge_user_overrides():
     }
     merged = initialize_params(user)
 
-    # Calculator override is respected (and drops MACE default kwargs).
     assert merged["calculator"] == "EMT"
     assert merged["calculator_kwargs"] == {}
 
-    # BH niter overridden, but other BH keys preserved from defaults
     bh_params = merged["optimizer_params"]["bh"]
     assert bh_params["niter"] == 5
     assert "temperature" in bh_params
 
-    # GA params untouched except for defaults
     assert "ga" in merged["optimizer_params"]
 
     uma = initialize_params({"calculator": "UMA"})
@@ -214,14 +279,23 @@ def test_initialize_params_deep_merge_user_overrides():
     }
 
 
-def test_validate_algorithm_params_raises_on_unexpected_keys():
+def test_validate_algorithm_params_accepts_known_keys() -> None:
+    """Each algorithm accepts its declared key set without raising."""
+    for algo, keys in _VALID_ALGO_PARAMS.items():
+        validate_algorithm_params(dict.fromkeys(keys), algo)
+
+
+def test_validate_algorithm_params_raises_on_unexpected_keys() -> None:
     """validate_algorithm_params should fail on unexpected keys."""
-    algo_params = {"niter": 10, "unknown_key": 123}
     with pytest.raises(SCGOValidationError, match="Unexpected BH algorithm parameters"):
-        validate_algorithm_params(algo_params, chosen_go="bh")
+        validate_algorithm_params({"niter": 10, "unknown_key": 123}, chosen_go="bh")
+    with pytest.raises(SCGOValidationError, match="Unexpected GA algorithm parameters"):
+        validate_algorithm_params({"not_a_real_algo_key": 1}, chosen_go="ga")
 
 
-def test_validate_algorithm_params_accepts_offspring_fraction(caplog):
+def test_validate_algorithm_params_accepts_offspring_fraction(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """GA-specific key `offspring_fraction` should NOT trigger an unexpected-key warning."""
     caplog.set_level("WARNING")
     algo_params = {"offspring_fraction": 0.5}
@@ -232,13 +306,165 @@ def test_validate_algorithm_params_accepts_offspring_fraction(caplog):
     assert not any("Unexpected GA algorithm parameters" in str(msg) for msg in warnings)
 
 
-def test_validate_algorithm_params_rejects_surface_config():
+def test_validate_algorithm_params_rejects_surface_config() -> None:
     """``surface_config`` is identity — forbidden in optimizer slots."""
     with pytest.raises(SCGOValidationError, match="Unexpected GA algorithm parameters"):
         validate_algorithm_params({"surface_config": None}, chosen_go="ga")
 
 
-def test_get_testing_params_is_lightweight():
+def test_accepted_top_level_keys_match_defaults_union() -> None:
+    """Top-level allowlist equals get_default_params() keys plus the extra accepted keys."""
+    expected = {
+        "validate_with_hessian",
+        "calculator",
+        "calculator_kwargs",
+        "surface_config",
+        "fmax_threshold",
+        "check_hessian",
+        "imag_freq_threshold",
+        "optimizer_params",
+        "fitness_strategy",
+        "diversity_reference_db",
+        "diversity_max_references",
+        "diversity_update_interval",
+        "tag_final_minima",
+        "connectivity_factor",
+        "allow_cluster_fragmentation",
+        "allow_adsorbate_surface_detachment",
+        "enforce_adsorbate_subgraph_integrity",
+        "freeze_adsorbate_internal_geometry",
+        "adsorbate_definition",
+        "adsorbate_fragment_template",
+        "cluster_adsorbate_config",
+        "n_jobs",
+        "validation_n_jobs",
+        "seed",
+        "target_point_group",
+        "symmetry_tol",
+        "symmetry_rmsd_max",
+        "go_target_mode",
+        "freeze_core_geometry",
+        "reference_core",
+    }
+    assert set(get_default_params().keys()) | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS == expected
+    assert frozenset(expected) == _EXPECTED_TOP_LEVEL_KEYS
+
+
+def test_validation_n_jobs_accepted_by_param_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
+    )
+    params = get_testing_params()
+    params["calculator"] = "EMT"
+    params["validation_n_jobs"] = 2
+    result = _run_go_trials(
+        ["Pt", "Pt", "Pt", "Pt"],
+        "gas_cluster",
+        params=params,
+        seed=0,
+        verbosity=0,
+        output_dir=tmp_path,
+    )
+    assert result == []
+    assert captured["validation_n_jobs"] == 2
+
+
+def test_unexpected_top_level_param_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("scgo.runner_go.run_trials", lambda **_kwargs: [])
+    params: dict[str, Any] = dict(get_testing_params())
+    params["calculator"] = "EMT"
+    params["not_a_real_param"] = 1
+    with pytest.raises(SCGOValidationError, match="Unexpected parameter keys"):
+        _run_go_trials(
+            ["Pt", "Pt", "Pt", "Pt"],
+            "gas_cluster",
+            params=params,
+            seed=0,
+            verbosity=0,
+            output_dir=tmp_path,
+        )
+
+
+def test_top_level_n_jobs_cascades_to_ga(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Top-level ``n_jobs`` fans out to GA population init and offspring."""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
+    )
+    params = get_testing_params()
+    params["calculator"] = "EMT"
+    params["optimizer_params"]["ga"]["population_size"] = 4
+    params["n_jobs"] = -2
+    _run_go_trials(
+        ["Pt", "Pt", "Pt", "Pt"],
+        "gas_cluster",
+        params=params,
+        seed=0,
+        verbosity=0,
+        output_dir=tmp_path,
+    )
+    ga_kwargs = captured["global_optimizer_kwargs"]
+    assert ga_kwargs["n_jobs_population_init"] == -2
+    assert ga_kwargs["n_jobs_offspring"] == -2
+
+
+def test_per_stage_override_takes_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit per-stage key overrides the top-level ``n_jobs`` for that stage."""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
+    )
+    params = get_testing_params()
+    params["calculator"] = "EMT"
+    params["optimizer_params"]["ga"]["population_size"] = 4
+    params["n_jobs"] = -2
+    params["optimizer_params"]["ga"]["n_jobs_offspring"] = 1
+    _run_go_trials(
+        ["Pt", "Pt", "Pt", "Pt"],
+        "gas_cluster",
+        params=params,
+        seed=0,
+        verbosity=0,
+        output_dir=tmp_path,
+    )
+    ga_kwargs = captured["global_optimizer_kwargs"]
+    assert ga_kwargs["n_jobs_population_init"] == -2  # inherits top-level
+    assert ga_kwargs["n_jobs_offspring"] == 1  # explicit override
+
+
+def test_validation_n_jobs_inherits_top_level_n_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``validation_n_jobs`` inherits top-level ``n_jobs`` when not set directly."""
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
+    )
+    params = get_testing_params()
+    params["calculator"] = "EMT"
+    params["optimizer_params"]["ga"]["population_size"] = 4
+    params["n_jobs"] = -2
+    _run_go_trials(
+        ["Pt", "Pt", "Pt", "Pt"],
+        "gas_cluster",
+        params=params,
+        seed=0,
+        verbosity=0,
+        output_dir=tmp_path,
+    )
+    assert captured["validation_n_jobs"] == -2
+
+
+def test_get_testing_params_is_lightweight() -> None:
     """get_testing_params should favour EMT and very small iteration counts."""
     params = get_testing_params()
     defaults = get_default_params()
@@ -249,12 +475,12 @@ def test_get_testing_params_is_lightweight():
     bh = params["optimizer_params"]["bh"]
     ga = params["optimizer_params"]["ga"]
 
-    assert bh["niter"] <= 5
-    assert ga["population_size"] <= 10
-    assert ga["niter"] <= 5
+    assert isinstance(bh["niter"], int) and bh["niter"] <= 5
+    assert isinstance(ga["population_size"], int) and ga["population_size"] <= 10
+    assert isinstance(ga["niter"], int) and ga["niter"] <= 5
 
 
-def test_get_testing_params_merges_like_defaults():
+def test_get_testing_params_merges_like_defaults() -> None:
     """Sparse overrides on get_testing_params still deep-merge with defaults."""
     merged = initialize_params({"calculator": "EMT"})
     testing = get_testing_params()
@@ -265,7 +491,7 @@ def test_get_testing_params_merges_like_defaults():
     )
 
 
-def test_initialize_ts_params_sparse_merge():
+def test_initialize_ts_params_sparse_merge() -> None:
     """Sparse TS dicts deep-merge onto get_ts_search_params defaults."""
     merged = initialize_ts_params(
         {"calculator": "EMT", "neb_n_images": 7},
@@ -278,7 +504,7 @@ def test_initialize_ts_params_sparse_merge():
     assert merged["energy_gap_threshold"] == base["energy_gap_threshold"]
 
 
-def test_initialize_ts_params_calculator_kwargs_deep_merge():
+def test_initialize_ts_params_calculator_kwargs_deep_merge() -> None:
     user = {
         "calculator_kwargs": {"model_name": "mace_mp_small"},
     }
@@ -299,7 +525,7 @@ def test_initialize_ts_params_calculator_kwargs_deep_merge():
     assert switched["calculator_kwargs"] == {"model_name": "mace_mp_small"}
 
 
-def test_diff_param_overrides_nested_paths():
+def test_diff_param_overrides_nested_paths() -> None:
     base = get_default_params()
     merged = initialize_params({"optimizer_params": {"ga": {"niter": 5}}})
     overrides = diff_param_overrides(base, merged)
@@ -307,7 +533,7 @@ def test_diff_param_overrides_nested_paths():
     assert overrides["optimizer_params.ga.niter"] == 5
 
 
-def test_log_params_resolution_logs_overrides(caplog):
+def test_log_params_resolution_logs_overrides(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO)
     user = {"calculator": "EMT"}
     merged = initialize_params(user)
@@ -323,7 +549,7 @@ def test_log_params_resolution_logs_overrides(caplog):
     assert any("calculator" in rec.message for rec in caplog.records)
 
 
-def test_log_params_resolution_no_user_dict(caplog):
+def test_log_params_resolution_no_user_dict(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO)
     merged = get_default_params()
     log_params_resolution(
@@ -337,14 +563,14 @@ def test_log_params_resolution_no_user_dict(caplog):
     assert any("no user overrides" in rec.message for rec in caplog.records)
 
 
-def test_get_high_energy_params_sets_fitness_strategy():
+def test_get_high_energy_params_sets_fitness_strategy() -> None:
     params = get_high_energy_params()
     assert params["fitness_strategy"] == "high_energy"
     assert params["optimizer_params"]["ga"]["population_size"] == "auto"
     assert params["optimizer_params"]["bh"]["temperature"] == pytest.approx(2.0)
 
 
-def test_get_diversity_params_sets_reference_db():
+def test_get_diversity_params_sets_reference_db() -> None:
     params = get_diversity_params(
         reference_db_glob="Pt*_searches/**/*.db",
         max_references=50,
@@ -352,14 +578,15 @@ def test_get_diversity_params_sets_reference_db():
     )
     assert params["fitness_strategy"] == "diversity"
     assert params["diversity_reference_db"] == "Pt*_searches/**/*.db"
-    # Slot None defaults must not shadow the top-level values.
-    diversity = resolve_diversity_params(params["optimizer_params"]["ga"], params, "ga")
+    diversity = resolve_diversity_params(
+        dict(params["optimizer_params"]["ga"]), dict(params), "ga"
+    )
     assert diversity["diversity_max_references"] == 50
     assert diversity["diversity_update_interval"] == 2
 
 
 @pytest.mark.requires_uma
-def test_get_uma_ga_benchmark_params_structure():
+def test_get_uma_ga_benchmark_params_structure() -> None:
     fairchem = pytest.importorskip("fairchem")
     if not hasattr(fairchem, "core"):
         pytest.skip("fairchem.core not available")
@@ -432,8 +659,14 @@ class TestResolveAutoParams:
         ],
     )
     def test_resolve_auto_params_single_key(
-        self, key, value, composition_len, chosen_go, expect_missing, expected_fn
-    ):
+        self,
+        key: str,
+        value: Any,
+        composition_len: int,
+        chosen_go: str,
+        expect_missing: bool,
+        expected_fn: Callable[[list[str]], int] | None,
+    ) -> None:
         composition = ["Pt"] * composition_len
         resolved = resolve_auto_params({key: value}, composition, chosen_go)
 
@@ -444,7 +677,7 @@ class TestResolveAutoParams:
         assert expected_fn is not None
         assert resolved[key] == expected_fn(composition)
 
-    def test_resolve_auto_params_mixed(self):
+    def test_resolve_auto_params_mixed(self) -> None:
         """Test resolve_auto_params handles multiple auto parameters."""
         composition = ["Pt"] * 8
         algo_params = {
@@ -464,7 +697,7 @@ class TestResolveAutoParams:
             "population_size": expected_pop,
         }
 
-    def test_prepare_algorithm_kwargs_surface_ga_floors_niter_local(self):
+    def test_prepare_algorithm_kwargs_surface_ga_floors_niter_local(self) -> None:
         from ase.build import fcc111
 
         from scgo.constants import SURFACE_GA_MIN_LOCAL_RELAX_STEPS
@@ -499,13 +732,13 @@ class TestResolveAutoParams:
 class TestNormalizeOptimizerClass:
     """Tests for _normalize_optimizer_class helper function."""
 
-    def test_normalize_optimizer_string(self):
+    def test_normalize_optimizer_string(self) -> None:
         """Test _normalize_optimizer_class converts optimizer string to class."""
         from ase.optimize import LBFGS
 
         assert _normalize_optimizer_class("LBFGS") is LBFGS
 
-    def test_normalize_optimizer_class(self):
+    def test_normalize_optimizer_class(self) -> None:
         """Test _normalize_optimizer_class preserves optimizer class."""
         from ase.optimize import LBFGS
 
@@ -517,25 +750,25 @@ class TestNormalizeOptimizerClass:
 class TestResolveFitnessStrategy:
     """Tests for _resolve_fitness_strategy helper function."""
 
-    def test_resolve_fitness_strategy_from_top_level(self):
+    def test_resolve_fitness_strategy_from_top_level(self) -> None:
         """Test _resolve_fitness_strategy inherits from top-level params."""
-        algo_params = {}
+        algo_params: dict[str, Any] = {}
         params = {"fitness_strategy": "high_energy"}
 
         strategy = _resolve_fitness_strategy(algo_params, params)
 
         assert strategy == "high_energy"
 
-    def test_resolve_fitness_strategy_none_inherits_from_top_level(self):
+    def test_resolve_fitness_strategy_none_inherits_from_top_level(self) -> None:
         """Preset None in optimizer_params should inherit from top-level."""
-        algo_params = {"fitness_strategy": None}
+        algo_params: dict[str, Any] = {"fitness_strategy": None}
         params = {"fitness_strategy": "high_energy"}
 
         strategy = _resolve_fitness_strategy(algo_params, params)
 
         assert strategy == "high_energy"
 
-    def test_resolve_fitness_strategy_algorithm_override(self):
+    def test_resolve_fitness_strategy_algorithm_override(self) -> None:
         """Test _resolve_fitness_strategy uses algorithm-specific override."""
         algo_params = {"fitness_strategy": "diversity"}
         params = {"fitness_strategy": "high_energy"}
@@ -548,14 +781,14 @@ class TestResolveFitnessStrategy:
 class TestResolveDiversityParams:
     """Tests for resolve_diversity_params function."""
 
-    def test_resolve_diversity_params_from_algo_params(self):
+    def test_resolve_diversity_params_from_algo_params(self) -> None:
         """Test resolve_diversity_params extracts from algo_params."""
         algo_params = {
             "diversity_reference_db": "test.db",
             "diversity_max_references": 50,
             "diversity_update_interval": 10,
         }
-        params = {}
+        params: dict[str, Any] = {}
 
         diversity = resolve_diversity_params(algo_params, params, "ga")
 
@@ -563,9 +796,9 @@ class TestResolveDiversityParams:
         assert diversity["diversity_max_references"] == 50
         assert diversity["diversity_update_interval"] == 10
 
-    def test_resolve_diversity_params_from_top_level(self):
+    def test_resolve_diversity_params_from_top_level(self) -> None:
         """Test resolve_diversity_params extracts from top-level params."""
-        algo_params = {}
+        algo_params: dict[str, Any] = {}
         params = {
             "diversity_reference_db": "top_level.db",
             "diversity_max_references": 75,
@@ -578,7 +811,7 @@ class TestResolveDiversityParams:
         assert diversity["diversity_max_references"] == 75
         assert diversity["diversity_update_interval"] == 15
 
-    def test_resolve_diversity_params_algo_overrides_top_level(self):
+    def test_resolve_diversity_params_algo_overrides_top_level(self) -> None:
         """Test algo_params override top-level params."""
         algo_params = {
             "diversity_reference_db": "algo.db",
@@ -592,35 +825,35 @@ class TestResolveDiversityParams:
 
         diversity = resolve_diversity_params(algo_params, params, "ga")
 
-        assert diversity["diversity_reference_db"] == "algo.db"  # Algo overrides
-        assert diversity["diversity_max_references"] == 30  # Algo overrides
-        assert diversity["diversity_update_interval"] == 5  # From top-level
+        assert diversity["diversity_reference_db"] == "algo.db"
+        assert diversity["diversity_max_references"] == 30
+        assert diversity["diversity_update_interval"] == 5
 
-    def test_resolve_diversity_params_defaults(self):
+    def test_resolve_diversity_params_defaults(self) -> None:
         """Test resolve_diversity_params uses defaults when not provided."""
         algo_params = {"diversity_reference_db": "test.db"}
-        params = {}
+        params: dict[str, Any] = {}
 
         diversity = resolve_diversity_params(algo_params, params, "ga")
 
         assert diversity["diversity_reference_db"] == "test.db"
-        assert diversity["diversity_max_references"] == 100  # Default
-        assert diversity["diversity_update_interval"] == 5  # Default
+        assert diversity["diversity_max_references"] == 100
+        assert diversity["diversity_update_interval"] == 5
 
-    def test_resolve_diversity_params_missing_reference_db_raises(self):
+    def test_resolve_diversity_params_missing_reference_db_raises(self) -> None:
         """Test resolve_diversity_params raises error when reference_db missing."""
-        algo_params = {}
-        params = {}
+        algo_params: dict[str, Any] = {}
+        params: dict[str, Any] = {}
 
         with pytest.raises(
             SCGOValidationError, match="diversity_reference_db is required"
         ):
             resolve_diversity_params(algo_params, params, "ga")
 
-    def test_resolve_diversity_params_error_message_includes_algorithm(self):
+    def test_resolve_diversity_params_error_message_includes_algorithm(self) -> None:
         """Test error message includes algorithm name."""
-        algo_params = {}
-        params = {}
+        algo_params: dict[str, Any] = {}
+        params: dict[str, Any] = {}
 
         with pytest.raises(
             SCGOValidationError, match="diversity_reference_db is required"
@@ -634,7 +867,7 @@ class TestResolveDiversityParams:
 class TestLogConfiguration:
     """Tests for log_configuration function."""
 
-    def test_log_configuration_output(self, caplog):
+    def test_log_configuration_output(self, caplog: pytest.LogCaptureFixture) -> None:
         """Test log_configuration logs configuration details."""
         caplog.set_level(logging.INFO)
         params = {
@@ -642,7 +875,7 @@ class TestLogConfiguration:
             "validate_with_hessian": False,
             "check_hessian": True,
             "fmax_threshold": DEFAULT_FMAX_THRESHOLD,
-            "imag_freq_threshold": DEFAULT_IMAG_FREQ_THRESHOLD,
+            "imag_freq_threshold": "auto",
         }
         optimizer_kwargs = {"niter": 10, "temperature": 0.01}
 
@@ -660,7 +893,9 @@ class TestLogConfiguration:
         assert "BH" in log_output or "bh" in log_output
         assert "EMT" in log_output
 
-    def test_log_configuration_quiet_mode(self, caplog):
+    def test_log_configuration_quiet_mode(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Test log_configuration doesn't log in quiet mode."""
         caplog.set_level(logging.INFO)
         params = {"calculator": "EMT"}
@@ -675,10 +910,11 @@ class TestLogConfiguration:
             verbosity=0,
         )
 
-        # Should not log anything in quiet mode
         assert len(caplog.records) == 0
 
-    def test_log_configuration_redacts_relaxer_model_dump(self, caplog):
+    def test_log_configuration_redacts_relaxer_model_dump(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
         """Test log_configuration keeps relaxer logging compact."""
         caplog.set_level(logging.INFO)
         params = {
@@ -686,11 +922,11 @@ class TestLogConfiguration:
             "validate_with_hessian": False,
             "check_hessian": True,
             "fmax_threshold": DEFAULT_FMAX_THRESHOLD,
-            "imag_freq_threshold": DEFAULT_IMAG_FREQ_THRESHOLD,
+            "imag_freq_threshold": "auto",
         }
 
         class _VerboseRelaxer:
-            def __repr__(self):
+            def __repr__(self) -> str:
                 return "VerboseRelaxer(model=VERY_LONG_MODEL_DUMP)"
 
         optimizer_kwargs = {"relaxer": _VerboseRelaxer()}
@@ -712,18 +948,20 @@ class TestLogConfiguration:
 class TestGetCalculatorClass:
     """Tests for get_calculator_class function."""
 
-    def test_get_calculator_class_valid(self):
+    def test_get_calculator_class_valid(self) -> None:
         """Test get_calculator_class returns exact ASE EMT class."""
         from ase.calculators.emt import EMT
 
         assert get_calculator_class("EMT") is EMT
 
-    def test_get_calculator_class_unknown_raises(self):
+    def test_get_calculator_class_unknown_raises(self) -> None:
         """Test get_calculator_class raises error for unknown calculator."""
         with pytest.raises(SCGOValidationError, match="Unknown calculator"):
             get_calculator_class("UNKNOWN_CALC")
 
-    def test_get_calculator_class_unavailable_raises(self, monkeypatch):
+    def test_get_calculator_class_unavailable_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Test get_calculator_class raises error for unavailable calculator."""
         emt = _get_calculators()["EMT"]
         monkeypatch.setattr(
@@ -736,7 +974,7 @@ class TestGetCalculatorClass:
 
 @pytest.mark.requires_upet
 @pytest.mark.slow
-def test_get_low_effort_upet_ga_params_structure():
+def test_get_low_effort_upet_ga_params_structure() -> None:
     """UPET low-effort GO preset: reduced budget + attached relaxer (no CUDA)."""
     pytest.importorskip("upet")
     from scgo.param_presets import get_low_effort_upet_ga_params
@@ -763,13 +1001,17 @@ def test_get_low_effort_upet_ga_params_structure():
     assert ga["relaxer"].max_steps is None
 
 
-def test_get_low_effort_upet_ga_params_relaxer_matches_nondefault_model(monkeypatch):
+def test_get_low_effort_upet_ga_params_relaxer_matches_nondefault_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Non-default model_name must reach attach (same PES as ASE calc)."""
     from scgo.param_presets import get_low_effort_upet_ga_params
 
-    captured: dict = {}
+    captured: dict[str, Any] = {}
 
-    def _fake_attach(ga, calculator_kwargs, **kwargs):
+    def _fake_attach(
+        ga: dict[str, Any], calculator_kwargs: dict[str, Any], **kwargs: Any
+    ) -> None:
         captured["calculator_kwargs"] = dict(calculator_kwargs)
         ga["relaxer"] = SimpleNamespace(max_steps=kwargs.get("max_steps"))
 
@@ -788,7 +1030,7 @@ def test_get_low_effort_upet_ga_params_relaxer_matches_nondefault_model(monkeypa
 
 @pytest.mark.requires_uma
 @pytest.mark.slow
-def test_get_low_effort_uma_ga_params_structure():
+def test_get_low_effort_uma_ga_params_structure() -> None:
     """UMA low-effort GO preset: reduced budget + attached default uma-s-1p2p1 relaxer."""
     pytest.importorskip("fairchem")
     from scgo.param_presets import get_low_effort_uma_ga_params
@@ -814,7 +1056,7 @@ def test_get_low_effort_uma_ga_params_structure():
     assert ga["relaxer"].fairchem_model_name == "uma-s-1p2p1"
 
 
-def test_low_effort_ts_search_params_upet_floors_neb_steps():
+def test_low_effort_ts_search_params_upet_floors_neb_steps() -> None:
     """UPET TS low-effort path returns the same floored neb_steps as MACE."""
     from scgo.param_presets import (
         get_low_effort_ts_search_params,
@@ -835,7 +1077,9 @@ def test_low_effort_ts_search_params_upet_floors_neb_steps():
     assert upet["calculator"] == "UPET"
 
 
-def _skip_if_model_unavailable(get_params):
+def _skip_if_model_unavailable(
+    get_params: Callable[[], Any],
+) -> Any:
     """Build params; skip the test if the relaxer model cannot load here."""
     pytest.importorskip("torch")
     try:
@@ -846,8 +1090,8 @@ def _skip_if_model_unavailable(get_params):
 
 @pytest.mark.requires_mace
 @pytest.mark.slow
-def test_get_torchsim_ga_params_relaxer_invariants():
-    """T1.3: MACE TorchSim preset exposes the expected relaxer invariants."""
+def test_get_torchsim_ga_params_relaxer_invariants() -> None:
+    """MACE TorchSim preset exposes the expected relaxer invariants."""
     pytest.importorskip("mace")
     from scgo.param_presets import get_torchsim_ga_params
 
@@ -858,7 +1102,7 @@ def test_get_torchsim_ga_params_relaxer_invariants():
     relaxer = ga["relaxer"]
     assert relaxer.model_kind == "mace"
     assert relaxer.autobatcher is True
-    assert relaxer.expected_max_atoms == 600
+    assert relaxer.expected_max_atoms is None
     assert relaxer.max_steps is None
     assert ga["niter"] == "auto"
     assert ga["population_size"] == "auto"
@@ -866,8 +1110,8 @@ def test_get_torchsim_ga_params_relaxer_invariants():
 
 @pytest.mark.requires_uma
 @pytest.mark.slow
-def test_get_uma_ga_benchmark_params_relaxer_invariants():
-    """T1.3: UMA benchmark preset exposes the expected relaxer invariants."""
+def test_get_uma_ga_benchmark_params_relaxer_invariants() -> None:
+    """UMA benchmark preset exposes the expected relaxer invariants."""
     pytest.importorskip("fairchem")
     from scgo.param_presets import get_uma_ga_benchmark_params
 
@@ -875,14 +1119,14 @@ def test_get_uma_ga_benchmark_params_relaxer_invariants():
     ga = params["optimizer_params"]["ga"]
     relaxer = ga["relaxer"]
     assert relaxer.autobatcher is True
-    assert relaxer.expected_max_atoms == 600
+    assert relaxer.expected_max_atoms is None
     assert relaxer.max_steps is None
 
 
 @pytest.mark.requires_uma
 @pytest.mark.slow
-def test_get_default_uma_params_relaxer_invariants():
-    """T1.3: UMA default preset exposes the expected relaxer invariants."""
+def test_get_default_uma_params_relaxer_invariants() -> None:
+    """UMA default preset exposes the expected relaxer invariants."""
     pytest.importorskip("fairchem")
     from scgo.param_presets import get_default_uma_params
 
@@ -896,8 +1140,8 @@ def test_get_default_uma_params_relaxer_invariants():
 
 @pytest.mark.requires_upet
 @pytest.mark.slow
-def test_get_upet_ga_benchmark_params_relaxer_invariants():
-    """T1.3: UPET benchmark preset exposes the expected relaxer invariants."""
+def test_get_upet_ga_benchmark_params_relaxer_invariants() -> None:
+    """UPET benchmark preset exposes the expected relaxer invariants."""
     pytest.importorskip("upet")
     from scgo.param_presets import get_upet_ga_benchmark_params
 
@@ -905,14 +1149,14 @@ def test_get_upet_ga_benchmark_params_relaxer_invariants():
     ga = params["optimizer_params"]["ga"]
     relaxer = ga["relaxer"]
     assert relaxer.autobatcher is True
-    assert relaxer.expected_max_atoms == 600
+    assert relaxer.expected_max_atoms is None
     assert relaxer.max_steps is None
 
 
 @pytest.mark.requires_upet
 @pytest.mark.slow
-def test_get_default_upet_params_relaxer_invariants():
-    """T1.3: UPET default preset exposes the expected relaxer invariants."""
+def test_get_default_upet_params_relaxer_invariants() -> None:
+    """UPET default preset exposes the expected relaxer invariants."""
     pytest.importorskip("upet")
     from scgo.param_presets import get_default_upet_params
 

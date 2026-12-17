@@ -1,17 +1,27 @@
-"""AU-compatible parent selection for exact-gas crossover."""
+"""AU-compatible parent selection and representative blending for exact-gas crossover."""
 
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
+import pytest
 from ase import Atoms
+from numpy.random import Generator
 
+from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.pair_selection import (
     _matched_coords,
     au_record,
     paired_rmsd,
     select_symmetric_parent_pair,
+)
+from scgo.symmetry.representatives import (
+    _principal_axis,
+    blend_core_representatives,
+    displace_core_representatives_along_free_axes,
+    validated_linear_axis,
 )
 from tests.symmetry_fixtures import (
     SYMMETRY_TEST_TOL,
@@ -19,8 +29,10 @@ from tests.symmetry_fixtures import (
     kabsch_rmsd,
 )
 
+pytestmark = pytest.mark.requires_molsymm
 
-def _oh_case():
+
+def _oh_case() -> Any:
     from tests.symmetry_fixtures import SYMMETRY_CLUSTER_CASES
 
     return next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "Pt6_Oh")
@@ -42,14 +54,16 @@ class _Pop:
     def update(self) -> None:
         return None
 
-    def __get_fitness__(self, indices, with_history=True):
+    def __get_fitness__(
+        self, indices: list[int], with_history: bool = True
+    ) -> list[float]:
         assert with_history is False
         if self._fitness is not None:
             return [self._fitness[i] for i in indices]
         return [1.0 for _ in indices]
 
 
-def test_au_self_pair_matches(rng) -> None:
+def test_au_self_pair_matches(rng: Generator) -> None:
     case = _oh_case()
     atoms = build_case_cluster(case, rng)
     record = au_record(
@@ -68,7 +82,7 @@ def test_au_self_pair_matches(rng) -> None:
     )
 
 
-def test_one_rep_paired_rmsd_nonzero_on_scaled_cluster(rng) -> None:
+def test_one_rep_paired_rmsd_nonzero_on_scaled_cluster(rng: Generator) -> None:
     case = _oh_case()
     base = build_case_cluster(case, rng)
     scaled = base.copy()
@@ -93,7 +107,7 @@ def test_one_rep_paired_rmsd_nonzero_on_scaled_cluster(rng) -> None:
     assert np.isclose(got, expected, atol=1e-8)
 
 
-def test_au_rejects_unequal_rep_counts(rng) -> None:
+def test_au_rejects_unequal_rep_counts(rng: Generator) -> None:
     case = _oh_case()
     atoms = build_case_cluster(case, rng)
     record_a = au_record(
@@ -122,7 +136,7 @@ def test_au_rejects_unequal_rep_counts(rng) -> None:
     )
 
 
-def test_select_prefers_diverse_when_available(rng) -> None:
+def test_select_prefers_diverse_when_available(rng: Generator) -> None:
     case = _oh_case()
     base = build_case_cluster(case, rng)
     near = base.copy()
@@ -177,7 +191,7 @@ def test_select_prefers_diverse_when_available(rng) -> None:
     assert population.pairs == set()
 
 
-def test_select_returns_near_clone_when_only_compatible(rng) -> None:
+def test_select_returns_near_clone_when_only_compatible(rng: Generator) -> None:
     case = _oh_case()
     a = build_case_cluster(case, rng)
     b = a.copy()
@@ -198,7 +212,7 @@ def test_select_returns_near_clone_when_only_compatible(rng) -> None:
     assert population.pairs == pairs_before
 
 
-def test_select_sanitizes_negative_and_nonfinite_fitness(rng) -> None:
+def test_select_sanitizes_negative_and_nonfinite_fitness(rng: Generator) -> None:
     case = _oh_case()
     a = build_case_cluster(case, rng)
     b = a.copy()
@@ -210,8 +224,8 @@ def test_select_sanitizes_negative_and_nonfinite_fitness(rng) -> None:
         atoms.info["raw_score"] = -1.0
         atoms.info["confid"] = i
 
-    # Two negative fitnesses must not multiply into a positive weight, and NaN/Inf
-    # must not crash rng.choice.
+    # Negative fitnesses must not multiply into a positive weight, and NaN/Inf
+    # must not fail rng.choice.
     pop = _Pop([a, b, c], fitness=[-5.0, -4.0, float("nan")])
     chosen = select_symmetric_parent_pair(
         pop,
@@ -236,7 +250,7 @@ def test_select_sanitizes_negative_and_nonfinite_fitness(rng) -> None:
     assert ids == {2, 3}
 
 
-def test_select_none_when_no_compatible(rng) -> None:
+def test_select_none_when_no_compatible(rng: Generator) -> None:
     case = _oh_case()
     a = build_case_cluster(case, rng)
     # Different size / composition cannot match AU representatives.
@@ -252,6 +266,229 @@ def test_select_none_when_no_compatible(rng) -> None:
             point_group=case.point_group,
             tol=SYMMETRY_TEST_TOL,
             rmsd_max=0.05,
+        )
+        is None
+    )
+
+
+def test_cinfv_perpendicular_and_antiparallel_blending_and_rmsd() -> None:
+    """Linear heteronuclear Cinfv chains align across perpendicular and flipped axes."""
+    parent_a = Atoms(
+        "PtAuAg",
+        positions=[[-2.6, 0.0, 0.0], [0.0, 0.0, 0.0], [2.8, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    # Rotated 90 deg to y-axis and flipped, with slightly stretched bonds.
+    parent_b = Atoms(
+        "PtAuAg",
+        positions=[[0.0, 2.9, 0.0], [0.0, 0.0, 0.0], [0.0, -3.1, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    child, n_tried = blend_core_representatives(
+        parent_a,
+        parent_b,
+        np.random.default_rng(12),
+        point_group="Cinfv",
+        tol=1e-2,
+        rmsd_max=0.5,
+    )
+    assert child is not None and n_tried >= 1
+    assert analyze_cluster_symmetry(child, tol=1e-2).point_group == "Cinfv"
+    # Atoms remain well-separated along parent_a's x-axis without collapsing.
+    xs = child.get_positions()[:, 0]
+    assert xs[0] < xs[1] < xs[2]
+    assert abs(xs[1] - xs[0]) > 2.4
+    assert abs(xs[2] - xs[1]) > 2.6
+
+    # Identical 90-deg rotated + flipped Cinfv has zero paired_rmsd.
+    parent_a_rot = Atoms(
+        "PtAuAg",
+        positions=[[0.0, 2.6, 0.0], [0.0, 0.0, 0.0], [0.0, -2.8, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    rec_a = au_record(parent_a, point_group="Cinfv", tol=1e-2)
+    rec_a_rot = au_record(parent_a_rot, point_group="Cinfv", tol=1e-2)
+    rec_b = au_record(parent_b, point_group="Cinfv", tol=1e-2)
+    assert rec_a is not None and rec_a_rot is not None and rec_b is not None
+    assert paired_rmsd(rec_a, rec_a_rot, point_group="Cinfv", tol=1e-2) < 1e-8
+    assert paired_rmsd(rec_a, rec_b, point_group="Cinfv", tol=1e-2) > 0.15
+
+
+def test_dinfh_perpendicular_blending_and_center_cutoff() -> None:
+    """Linear Dinfh Pt3 parents blend across perpendicular axes with small center noise."""
+    parent_a = Atoms(
+        "Pt3",
+        positions=[[-2.6, 0.0, 0.0], [1e-5, 0.0, 0.0], [2.6, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    parent_b = Atoms(
+        "Pt3",
+        positions=[[0.0, -3.0, 0.0], [0.0, -1e-5, 0.0], [0.0, 3.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    child, n_tried = blend_core_representatives(
+        parent_a,
+        parent_b,
+        np.random.default_rng(19),
+        point_group="Dinfh",
+        tol=1e-2,
+        rmsd_max=0.5,
+    )
+    assert child is not None and n_tried >= 1
+    assert analyze_cluster_symmetry(child, tol=1e-2).point_group == "Dinfh"
+    xs = np.sort(child.get_positions()[:, 0])
+    assert 2.6 < (xs[2] - xs[1]) < 3.0
+    assert abs((xs[1] - xs[0]) - (xs[2] - xs[1])) < 1e-4
+
+    rec_a = au_record(parent_a, point_group="Dinfh", tol=1e-2)
+    rec_b = au_record(parent_b, point_group="Dinfh", tol=1e-2)
+    assert rec_a is not None and rec_b is not None
+    assert paired_rmsd(rec_a, rec_b, point_group="Dinfh", tol=1e-2) > 0.2
+
+
+def test_principal_axis_none_for_coincident_points() -> None:
+    assert _principal_axis(np.zeros((4, 3))) is None
+    assert _principal_axis(np.full((3, 3), 2.5)) is None
+
+
+def test_kabsch_rmsd_zero_on_90_degree_rotation() -> None:
+    pts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.4, 0.3, -0.5],
+            [-1.1, 2.2, 0.8],
+            [0.7, -1.6, 2.1],
+            [-2.0, -0.9, -1.4],
+        ],
+        dtype=np.float64,
+    )
+    rot_90_z = np.array(
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    rotated = pts @ rot_90_z.T + np.array([3.5, -2.0, 1.2])
+    assert kabsch_rmsd(pts, rotated) < 1e-12
+
+
+@pytest.mark.parametrize("pg", ["Cinfv", "Dinfh"])
+def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
+    pg: str,
+) -> None:
+    rng = np.random.default_rng(101)
+    tol = 1e-2
+
+    # 1. NaN / Inf positions return clean None / (None, 0) without LinAlgError.
+    valid_linear = Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, -1.35], [0.0, 0.0, 1.35]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_pos = np.array([[0.0, 0.0, 0.0], [bad_val, 0.0, 2.7]])
+        assert _principal_axis(bad_pos) is None
+        assert (
+            validated_linear_axis(
+                bad_pos, point_group=pg, tol=tol, atomic_numbers=[78, 78]
+            )
+            is None
+        )
+        bad_atoms = Atoms("Pt2", positions=bad_pos, cell=[20.0, 20.0, 20.0], pbc=False)
+        assert au_record(bad_atoms, point_group=pg, tol=tol) is None
+        assert blend_core_representatives(
+            bad_atoms, valid_linear, rng, point_group=pg, tol=tol, rmsd_max=0.5
+        ) == (None, 0)
+        assert blend_core_representatives(
+            valid_linear, bad_atoms, rng, point_group=pg, tol=tol, rmsd_max=0.5
+        ) == (None, 0)
+        assert (
+            displace_core_representatives_along_free_axes(
+                bad_atoms, rng, strength=0.2, tol=tol, point_group=pg
+            )
+            is None
+        )
+
+    # 2. 2D D4h square never passes as Cinfv/Dinfh or collapses onto 1D.
+    square_a = Atoms(
+        "Pt4",
+        positions=[
+            [1.35, 1.35, 0.0],
+            [1.35, -1.35, 0.0],
+            [-1.35, 1.35, 0.0],
+            [-1.35, -1.35, 0.0],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    square_b = square_a.copy()
+    square_b.set_positions(square_a.get_positions() * 1.15)
+    assert analyze_cluster_symmetry(square_a, tol=tol).point_group == "D4h"
+    assert au_record(square_a, point_group=pg, tol=tol) is None
+    assert blend_core_representatives(
+        square_a, square_b, rng, point_group=pg, tol=tol, rmsd_max=0.5
+    ) == (None, 0)
+    assert (
+        displace_core_representatives_along_free_axes(
+            square_a, rng, strength=0.2, tol=tol, point_group=pg
+        )
+        is None
+    )
+
+    # 3. Bent Cs triangles (homonuclear scalene and heteronuclear) never collapse onto 1D.
+    bent_pt3 = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.65, 0.0, 0.0], [0.75, 2.25, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    bent_hetero = Atoms(
+        "PtAuAg",
+        positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [0.85, 2.2, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    for bent in (bent_pt3, bent_hetero):
+        assert analyze_cluster_symmetry(bent, tol=tol).point_group == "Cs"
+        bent_scaled = bent.copy()
+        bent_scaled.set_positions(bent.get_positions() * 1.1)
+        assert au_record(bent, point_group=pg, tol=tol) is None
+        assert blend_core_representatives(
+            bent, bent_scaled, rng, point_group=pg, tol=tol, rmsd_max=0.5
+        ) == (None, 0)
+        assert (
+            displace_core_representatives_along_free_axes(
+                bent, rng, strength=0.2, tol=tol, point_group=pg
+            )
+            is None
+        )
+
+
+def test_dinfh_rejects_heteronuclear_linear_chain() -> None:
+    rng = np.random.default_rng(77)
+    co_a = Atoms(
+        "CO",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.13]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    co_b = Atoms(
+        "CO",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.28]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    assert au_record(co_a, point_group="Cinfv", tol=1e-2) is not None
+    assert au_record(co_a, point_group="Dinfh", tol=1e-2) is None
+    assert blend_core_representatives(
+        co_a, co_b, rng, point_group="Dinfh", tol=1e-2, rmsd_max=0.5
+    ) == (None, 0)
+    assert (
+        displace_core_representatives_along_free_axes(
+            co_a, rng, strength=0.2, tol=1e-2, point_group="Dinfh"
         )
         is None
     )

@@ -1,17 +1,25 @@
-"""TorchSim point-group projection survives in-flight batch filtering."""
+"""TorchSim point-group projection batch filtering and cached Reynolds projection."""
 
 from __future__ import annotations
 
+from typing import Any
+
+import numpy as np
 import pytest
-import torch
+from ase import Atoms
 
 from scgo.calculators.torchsim_constraints import TorchSimPointGroupProjection
+from scgo.symmetry.constraints import (
+    PointGroupProjection,
+    attach_point_group_constraint,
+)
 
 pytestmark = pytest.mark.requires_molsymm
 
 
 def test_select_constraint_keeps_remaining_system() -> None:
     """Dropping the first system must rebuild a projection for the second."""
+    torch = pytest.importorskip("torch")
     zs_a = [78, 78, 78, 78]  # Pt4
     zs_b = [78, 78, 78, 78, 78, 78]  # Pt6
     constraint = TorchSimPointGroupProjection(
@@ -34,6 +42,7 @@ def test_select_constraint_keeps_remaining_system() -> None:
 
 
 def test_select_constraint_returns_none_when_empty() -> None:
+    torch = pytest.importorskip("torch")
     constraint = TorchSimPointGroupProjection(
         [[78, 78]],
         "Dinfh",
@@ -47,6 +56,7 @@ def test_select_constraint_returns_none_when_empty() -> None:
 
 def test_heterogeneous_batch_reindex_merge_and_select() -> None:
     """Heterogeneous batches (system 0 unconstrained, system 1 constrained) track system_idx."""
+    torch = pytest.importorskip("torch")
     zs_b = [78, 78, 78, 78]  # Pt4
     zs_c = [78, 78, 78, 78, 78, 78]  # Pt6
 
@@ -119,8 +129,8 @@ def test_merge_rejects_heterogeneous_point_group_or_tol() -> None:
 
 def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> None:
     """Permuted SimState slicing must remap system_offsets and system_idx together."""
+    torch = pytest.importorskip("torch")
     torch_sim = pytest.importorskip("torch_sim")
-    from ase import Atoms
 
     from scgo.calculators.torchsim_constraints import (
         build_torchsim_point_group_from_ase_batch,
@@ -166,3 +176,75 @@ def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> 
     assert torch.allclose(
         forces.sum(dim=0), torch.zeros(3, dtype=torch.float64), atol=1e-8
     )
+
+
+def _pt4_td_atoms() -> Atoms:
+    a = 2.7 / (2.0 * np.sqrt(2.0))
+    return Atoms(
+        "Pt4",
+        positions=[
+            [a, a, a],
+            [a, -a, -a],
+            [-a, a, -a],
+            [-a, -a, a],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import molsymm
+
+    torch = pytest.importorskip("torch")
+    from scgo.calculators.torchsim_constraints import (
+        build_torchsim_point_group_from_ase_batch,
+    )
+
+    td = _pt4_td_atoms()
+    attach_point_group_constraint(td, point_group="Td", tol=1e-3)
+    proj = next(c for c in td.constraints if isinstance(c, PointGroupProjection))
+    assert proj.get_removed_dof(td) == 11
+
+    ts_proj = build_torchsim_point_group_from_ase_batch([td.copy()], "Td", tol=1e-3)
+    assert ts_proj is not None
+
+    def _forbid_molsymm(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("Per-step projection must not call molsymm")
+
+    monkeypatch.setattr(molsymm, "symmetrize", _forbid_molsymm)
+    monkeypatch.setattr(molsymm, "analyze", _forbid_molsymm)
+
+    proposed = td.get_positions().copy()
+    proposed[0] += np.array([0.25, 0.15, 0.20])
+    proj.adjust_positions(td, proposed)
+    assert not np.allclose(proposed, td.get_positions())
+    td.set_positions(proposed, apply_constraint=False)
+    forces = np.array(
+        [[1.2, -0.4, 0.8], [-0.3, 0.9, -0.5], [0.7, 0.2, -1.1], [-0.5, -0.6, 0.4]],
+        dtype=np.float64,
+    )
+    proj.adjust_forces(td, forces)
+    assert not np.allclose(forces, 0.0)
+
+    class _DummyState:
+        n_systems = 1
+        device = torch.device("cpu")
+        n_atoms_per_system = torch.tensor([4], dtype=torch.long)
+        positions = torch.tensor(_pt4_td_atoms().get_positions(), dtype=torch.float64)
+
+    st = _DummyState()
+    assert int(ts_proj.get_removed_dof(st)[0].item()) == 11
+    new_pos_t = st.positions.clone()
+    new_pos_t[0] += torch.tensor([0.25, 0.15, 0.20], dtype=torch.float64)
+    ts_proj.adjust_positions(st, new_pos_t)
+    assert np.allclose(new_pos_t.numpy(), proposed, atol=1e-12)
+    st.positions = new_pos_t
+    forces_t = torch.tensor(
+        [[1.2, -0.4, 0.8], [-0.3, 0.9, -0.5], [0.7, 0.2, -1.1], [-0.5, -0.6, 0.4]],
+        dtype=torch.float64,
+    )
+    ts_proj.adjust_forces(st, forces_t)
+    assert np.allclose(forces_t.numpy(), forces, atol=1e-12)

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import cast
 
+import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import (
@@ -153,13 +154,22 @@ class SurfaceSystemConfig:
                 f"max_placement_attempts must be >= 1, got {self.max_placement_attempts}"
             )
 
-        vacuum_length = slab.cell.lengths()[self.surface_normal_axis]
-        if vacuum_length < 10.0:
+        cell_height = float(slab.cell.lengths()[self.surface_normal_axis])
+        slab_axis_coords = slab.get_positions()[:, self.surface_normal_axis]
+        slab_thickness = (
+            float(np.max(slab_axis_coords) - np.min(slab_axis_coords))
+            if len(slab_axis_coords) > 1
+            else 0.0
+        )
+        vacuum_gap = cell_height - slab_thickness
+        if vacuum_gap < 6.0:
             logger.warning(
-                "Slab cell length along axis %d (%.2f Å) might be too small to "
-                "prevent periodic interaction across the vacuum gap",
+                "Slab vacuum gap along axis %d (%.2f Å; cell=%.2f Å, slab=%.2f Å) "
+                "might be too small to prevent periodic interaction across the gap",
                 self.surface_normal_axis,
-                vacuum_length,
+                vacuum_gap,
+                cell_height,
+                slab_thickness,
             )
 
         if (
@@ -194,16 +204,17 @@ def make_surface_config(
     slab: Atoms,
     *,
     name: str = DEFAULT_SURFACE_NAME,
-    adsorption_height_min: float = 2.0,
-    adsorption_height_max: float = 3.5,
+    adsorption_height_min: float | None = None,
+    adsorption_height_max: float | None = None,
     fix_all_slab_atoms: bool = True,
     comparator_use_mic: bool = True,
-    max_placement_attempts: int = 500,
+    max_placement_attempts: int = 200,
 ) -> SurfaceSystemConfig:
     """Build a :class:`~scgo.surface.config.SurfaceSystemConfig` from an arbitrary ASE slab.
 
-    The height arguments are Ångström overrides and are intersected with the
-    covalent window.
+    Leaving ``adsorption_height_min`` / ``adsorption_height_max`` as ``None``
+    derives non-clashing contact heights analytically from covalent radii;
+    explicit Ångström overrides are intersected with the physical contact window.
     """
     return SurfaceSystemConfig(
         slab=slab,

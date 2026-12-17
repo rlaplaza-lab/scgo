@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 from collections import OrderedDict
 from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 from scipy.spatial.distance import pdist
@@ -98,7 +99,9 @@ def _blmin_lookup(
 
 
 def _blmin_matrix(
-    atomic_numbers, blmin: Mapping[tuple[int, int], float], other=None
+    atomic_numbers: Any,
+    blmin: Mapping[tuple[int, int], float],
+    other: Any = None,
 ) -> np.ndarray:
     """Dense ``(n_a × n_b)`` blmin threshold matrix for element-number arrays.
 
@@ -126,7 +129,9 @@ def _blmin_matrix(
 
 
 def steric_deficit(
-    positions, atomic_numbers, blmin: Mapping[tuple[int, int], float]
+    positions: Any,
+    atomic_numbers: Any,
+    blmin: Mapping[tuple[int, int], float],
 ) -> float:
     """Sum of blmin violations within a single structure (lower is better)."""
     n_atoms = len(positions)
@@ -147,14 +152,14 @@ def steric_deficit(
 
 
 def steric_deficit_two_sets(
-    left_positions,
-    left_numbers,
-    right_positions,
-    right_numbers,
+    left_positions: Any,
+    left_numbers: Any,
+    right_positions: Any,
+    right_numbers: Any,
     blmin: Mapping[tuple[int, int], float],
     *,
-    cell=None,
-    pbc=None,
+    cell: Any = None,
+    pbc: Any = None,
 ) -> tuple[float, bool]:
     """Return ``(deficit, hard_clash)`` between two disjoint atom sets.
 

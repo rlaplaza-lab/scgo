@@ -65,6 +65,51 @@ def _population_candidate_sort_key(a: Atoms) -> tuple[float, int]:
     return (-_raw_score(a), _population_tie_id(a))
 
 
+def _normalized_rank_quantiles(values: list[float]) -> list[float]:
+    """Outlier-invariant normalized rank quantiles in ``[0, 1]`` (1 = highest, ties equal)."""
+    n = len(values)
+    if n == 0:
+        return []
+    if n == 1:
+        return [1.0]
+    arr = np.asarray(values, dtype=float)
+    if float(np.max(arr) - np.min(arr)) <= 1e-12:
+        return [1.0] * n
+    unique_sorted = np.unique(arr)
+    if len(unique_sorted) <= 1:
+        return [1.0] * n
+    # Average rank per unique value so ties receive identical selection weights.
+    ranks = np.empty(n, dtype=float)
+    order = np.argsort(arr, kind="mergesort")
+    sorted_vals = arr[order]
+    start = 0
+    while start < n:
+        end = start + 1
+        while end < n and abs(sorted_vals[end] - sorted_vals[start]) <= 1e-12:
+            end += 1
+        avg_rank = 0.5 * (start + end - 1)
+        ranks[order[start:end]] = avg_rank
+        start = end
+    r_min = float(np.min(ranks))
+    r_max = float(np.max(ranks))
+    if r_max - r_min <= 1e-12:
+        return [1.0] * n
+    return [float((r - r_min) / (r_max - r_min)) for r in ranks]
+
+
+def _pair_was_used(c1id: Any, c2id: Any, pairs: set[Any]) -> bool:
+    """Check whether ``(c1id, c2id)`` appears in ``pairs`` regardless of ID type."""
+    if c1id is None or c2id is None or not pairs:
+        return False
+    try:
+        ordered = (min(c1id, c2id), max(c1id, c2id))
+        if ordered in pairs:
+            return True
+    except TypeError:
+        pass
+    return (c1id, c2id) in pairs or (c2id, c1id) in pairs
+
+
 class Population:
     """Population class which maintains the current population
     and proposes which candidates to pair together.
@@ -104,14 +149,14 @@ class Population:
 
     def __init__(
         self,
-        data_connection,
-        population_size,
-        comparator=None,
-        logfile=None,
-        use_extinct=False,
-        rng=None,
+        data_connection: Any,
+        population_size: int,
+        comparator: Any = None,
+        logfile: str | None = None,
+        use_extinct: bool = False,
+        rng: Any = None,
         run_id: str | None = None,
-    ):
+    ) -> None:
         self.dc = data_connection
         self.population_size = population_size
         if comparator is None:
@@ -299,78 +344,61 @@ class Population:
         self.pop.sort(key=self._candidate_sort_key)
 
     def __get_fitness__(self, indecies, with_history=True):
-        """Calculates the fitness using the formula from
-            L.B. Vilhelmsen et al., JACS, 2012, 134 (30), pp 12807-12816
-
-        Sign change on the fitness compared to the formulation in the
-        abovementioned paper due to maximizing raw_score instead of
-        minimizing energy. (Set raw_score=-energy to optimize the energy)
-        """
+        """Outlier-invariant rank-quantile Vilhelmsen fitness (maximizing ``raw_score``)."""
         scores = [_raw_score(x) for x in self.pop]
-        min_s = min(scores)
-        max_s = max(scores)
-        T = min_s - max_s
         if isinstance(indecies, int):
             indecies = [indecies]
 
-        if abs(T) < 1e-12:
-            # All candidates have the same score; assign uniform fitness
+        quantiles = _normalized_rank_quantiles(scores)
+        if not quantiles or max(scores) - min(scores) < 1e-12:
             f = [1.0 for _ in indecies]
         else:
-            f = [
-                0.5 * (1.0 - tanh(2.0 * (scores[i] - max_s) / T - 1.0))
-                for i in indecies
-            ]
+            # q=1 (best) -> u=0 -> 0.5*(1 - tanh(-1)); q=0 (worst) -> u=1 -> 0.5*(1 - tanh(1))
+            f = [0.5 * (1.0 - tanh(2.0 * (1.0 - quantiles[i]) - 1.0)) for i in indecies]
         if with_history:
             f = _apply_pairing_history_penalty(f, self.pop, indecies)
         return f
 
     def get_two_candidates(self, with_history=True):
-        """Returns two candidates for pairing employing the
-        fitness criteria from
-        L.B. Vilhelmsen et al., JACS, 2012, 134 (30), pp 12807-12816
-        and the roulette wheel selection scheme described in
-        R.L. Johnston Dalton Transactions,
-        Vol. 22, No. 22. (2003), pp. 4193-4207
-
-        Returns None if the population holds fewer than two candidates.
-        """
+        """Select two distinct parent candidates in O(1) via masked upper-triangle weights."""
         if len(self.pop) < 2:
             self.update()
 
-        if len(self.pop) < 2:
+        n_pop = len(self.pop)
+        if n_pop < 2:
             return None
 
-        fit = self.__get_fitness__(range(len(self.pop)), with_history)
+        fit = self.__get_fitness__(range(n_pop), with_history)
         p = np.clip(np.asarray(fit, dtype=float), 0.0, None)
-        total = float(p.sum())
-        if (
-            not np.isfinite(total)
-            or total < 1e-12
-            or int(np.count_nonzero(p > 0.0)) < 2
-        ):
-            # Fewer than two positive-weight candidates; fall back to uniform sampling.
-            probs = None
-        else:
-            probs = p / total
+        if not np.all(np.isfinite(p)) or int(np.count_nonzero(p > 0.0)) < 2:
+            p = np.ones(n_pop, dtype=float)
 
-        # Fitness-proportional selection without replacement: the two indices
-        # are distinct by construction, so a confid collision is impossible.
-        # Bounded retry: only the pairing history can reject a drawn pair.
-        for _attempt in range(100):
-            idx = self.rng.choice(len(self.pop), size=2, replace=False, p=probs)
-            c1 = self.pop[int(idx[0])]
-            c2 = self.pop[int(idx[1])]
-            c1id = c1.info.get("confid")
-            c2id = c2.info.get("confid")
-            used_before = (
-                c1id is not None
-                and c2id is not None
-                and (min(c1id, c2id), max(c1id, c2id)) in self.pairs
-            )
-            if not used_before:
-                break
-        return (c1.copy(), c2.copy())
+        iu, ju = np.triu_indices(n_pop, k=1)
+        base_weights = p[iu] * p[ju]
+        if float(np.sum(base_weights)) <= 1e-18:
+            base_weights = np.ones(len(iu), dtype=float)
+
+        unused_mask = np.array(
+            [
+                not _pair_was_used(
+                    self.pop[int(i)].info.get("confid"),
+                    self.pop[int(j)].info.get("confid"),
+                    self.pairs,
+                )
+                for i, j in zip(iu, ju, strict=True)
+            ],
+            dtype=bool,
+        )
+        masked_weights = np.where(unused_mask, base_weights, 0.0)
+        masked_total = float(np.sum(masked_weights))
+        weights = masked_weights if masked_total > 1e-18 else base_weights
+        probs = weights / float(np.sum(weights))
+
+        pair_idx = int(self.rng.choice(len(iu), p=probs))
+        i_sel, j_sel = int(iu[pair_idx]), int(ju[pair_idx])
+        if self.rng.random() < 0.5:
+            i_sel, j_sel = j_sel, i_sel
+        return (self.pop[i_sel].copy(), self.pop[j_sel].copy())
 
     def get_two_symmetric_candidates(
         self,
@@ -453,21 +481,24 @@ class FitnessStrategyPopulation(Population):
 
     def __init__(
         self,
-        data_connection,
-        population_size,
-        fitness_strategy: str = "low_energy",
-        diversity_scorer=None,
+        data_connection: Any,
+        population_size: int,
+        fitness_strategy: str | FitnessStrategy = "low_energy",
+        diversity_scorer: Any = None,
         diversity_update_interval: int = 5,
-        comparator=None,
-        logfile=None,
-        use_extinct=False,
-        rng=None,
+        comparator: Any = None,
+        logfile: str | None = None,
+        use_extinct: bool = False,
+        rng: Any = None,
         run_id: str | None = None,
-    ):
+    ) -> None:
         """Initialize fitness strategy population."""
         validate_fitness_strategy(fitness_strategy)
-        if isinstance(fitness_strategy, str):
-            fitness_strategy = FitnessStrategy(fitness_strategy)
+        resolved_strategy = (
+            FitnessStrategy(fitness_strategy)
+            if isinstance(fitness_strategy, str)
+            else fitness_strategy
+        )
         if (
             isinstance(diversity_update_interval, bool)
             or not isinstance(diversity_update_interval, int)
@@ -477,7 +508,7 @@ class FitnessStrategyPopulation(Population):
                 "diversity_update_interval must be an integer >= 1, "
                 f"got {diversity_update_interval!r}"
             )
-        self.fitness_strategy = fitness_strategy
+        self.fitness_strategy: FitnessStrategy = resolved_strategy
         self.diversity_scorer = diversity_scorer
         self.diversity_update_interval = diversity_update_interval
         self._generation_count = 0
@@ -524,15 +555,11 @@ class FitnessStrategyPopulation(Population):
         # Calculate fitness for each candidate
         fitness_values = [self._candidate_rank_score(self.pop[i]) for i in indecies]
 
-        # Normalize fitness to a strictly positive range (0.1..1.0) so even the
-        # lowest-scoring candidate retains non-zero selection weight for pairing.
+        # Outlier-invariant rank-quantile normalization into [0.1, 1.0].
         if len(fitness_values) > 1:
-            min_f = min(fitness_values)
-            max_f = max(fitness_values)
-            if max_f > min_f:
-                fitness_values = [
-                    0.1 + 0.9 * (f - min_f) / (max_f - min_f) for f in fitness_values
-                ]
+            if max(fitness_values) > min(fitness_values) + 1e-12:
+                quantiles = _normalized_rank_quantiles(fitness_values)
+                fitness_values = [0.1 + 0.9 * q for q in quantiles]
             else:
                 fitness_values = [1.0 for _ in fitness_values]
         elif len(fitness_values) == 1:

@@ -404,14 +404,10 @@ def compute_uma_analytical_hessian(
     device: object | None = None,
 ) -> np.ndarray:
     """Evaluate and clean up an analytical ``(3N, 3N)`` Hessian on ``hess_calc``."""
-    n = len(atoms)
-    if n == 0:
+    clean = prepare_hessian_atoms(hess_calc, atoms)
+    if clean is None:
         return np.zeros((0, 0), dtype=np.float64)
-    if atoms.constraints:
-        clean = atoms.copy()
-        clean.constraints = []
-    else:
-        clean = atoms
+    n = len(clean)
     raw_h = hess_calc.get_property("hessian", clean)
     predictor = getattr(hess_calc, "predictor", None)
     pred_model = getattr(predictor, "model", None)

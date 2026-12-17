@@ -9,7 +9,10 @@ any finite group molsymm can plan. Used alongside magic-number polyhedra in
 from __future__ import annotations
 
 import hashlib
+from collections import Counter
+from collections.abc import Sequence
 from logging import Logger
+from math import ceil
 
 import numpy as np
 from ase import Atoms
@@ -52,24 +55,7 @@ _CACHE_NS = "symmetry_templates"
 _TYPE_PREFIX = "symmetry:"
 _MAX_ATTEMPTS = 8
 _PLAN_BUDGET = 8
-# Above this size, auto-discovery only tries high-yield groups (explicit
-# ``symmetry:<PG>`` still accepts any finite group molsymm can plan).
-_LARGE_N = 48
-_LARGE_N_GROUPS: tuple[str, ...] = (
-    "Ih",
-    "I",
-    "Oh",
-    "O",
-    "Td",
-    "Th",
-    "T",
-    "D6h",
-    "D5h",
-    "D6d",
-    "D5d",
-    "C6v",
-    "C5v",
-)
+_MAX_DISCOVERY_ASYMMETRIC_UNIT = 12
 
 
 def symmetry_template_type(point_group: str) -> str:
@@ -89,18 +75,82 @@ def _stable_rng_seed(point_group: str, composition: list[str]) -> int:
     return int.from_bytes(digest[:8], "little") % (2**31)
 
 
-def _discovery_groups(n_atoms: int) -> tuple[str, ...]:
-    catalog = iter_finite_point_groups()
-    if n_atoms > _LARGE_N:
-        catalog_set = set(catalog)
-        return tuple(pg for pg in _LARGE_N_GROUPS if pg in catalog_set)
-    # Low-order groups make ``wyckoff_plans`` combinatorial as N grows.
-    min_order = 4 if n_atoms > 24 else 2
-    return tuple(
-        pg
-        for pg in catalog
-        if (order := _group_order_hint(pg)) is not None and order >= min_order
+def _group_stoichiometry_feasible(
+    point_group: str,
+    counts: Counter[str],
+    n_atoms: int,
+) -> bool:
+    """Fast group-theoretic feasibility screen before enumerating Wyckoff plans."""
+    if n_atoms <= 1:
+        return False
+    # Heteronuclear singletons can only sit on the origin (at most 1) or along
+    # a polar symmetry axis / mirror plane (Cn, Cnv, Cs).
+    n_singletons = sum(1 for c in counts.values() if c == 1)
+    if n_singletons > 1 and not (
+        point_group == "Cs"
+        or (
+            point_group.startswith("C")
+            and point_group != "Ci"
+            and not point_group.endswith("h")
+        )
+    ):
+        return False
+    # Pure tetrahedral/octahedral/icosahedral groups allow at most 1 origin atom;
+    # every other Wyckoff orbit has multiplicity >= 4 (Td/T), 6 (Oh/O), or 12 (Ih/I).
+    min_non_origin_mult = {
+        "T": 4,
+        "Td": 4,
+        "Th": 6,
+        "O": 6,
+        "Oh": 6,
+        "I": 12,
+        "Ih": 12,
+    }.get(point_group, 1)
+    if min_non_origin_mult > 1:
+        small_species = [c for c in counts.values() if c < min_non_origin_mult]
+        if len(small_species) > 1 or (small_species and small_species[0] != 1):
+            return False
+    return True
+
+
+def _principal_axis_order(point_group: str) -> int:
+    """Return principal axial rotation order ``n`` for ``C_n/D_n/S_n`` families, or 0 for polyhedral."""
+    digits = "".join(ch for ch in point_group if ch.isdigit())
+    return int(digits) if digits else 0
+
+
+def _discovery_groups(composition: Sequence[str] | int) -> tuple[str, ...]:
+    """Filter discovery groups by 3D crystallographic/polyhedral axes (n <= 6), AU bound, and stoichiometry."""
+    if isinstance(composition, int):
+        n_atoms = composition
+        counts: Counter[str] | None = None
+    else:
+        comp_list = list(composition)
+        n_atoms = len(comp_list)
+        counts = Counter(comp_list)
+    if n_atoms <= 1:
+        return ()
+
+    max_au = (
+        _MAX_DISCOVERY_ASYMMETRIC_UNIT if (counts is None or len(counts) <= 1) else 4
     )
+    catalog = iter_finite_point_groups()
+    out: list[str] = []
+    for pg in catalog:
+        order = _group_order_hint(pg)
+        if order is None or order < 2:
+            continue
+        # Auto-discovery restricts axial families to <= 6-fold (explicit symmetry:<PG> still allows any n).
+        if _principal_axis_order(pg) > 6:
+            continue
+        if ceil(n_atoms / order) > max_au:
+            continue
+        if counts is not None and not _group_stoichiometry_feasible(
+            pg, counts, n_atoms
+        ):
+            continue
+        out.append(pg)
+    return tuple(out)
 
 
 def generate_symmetry_template_for_group(
@@ -195,9 +245,7 @@ def generate_symmetry_template_matches(
         return []
 
     groups = (
-        point_groups
-        if point_groups is not None
-        else _discovery_groups(len(composition))
+        point_groups if point_groups is not None else _discovery_groups(composition)
     )
     results: list[Atoms] = []
     for pg in groups:

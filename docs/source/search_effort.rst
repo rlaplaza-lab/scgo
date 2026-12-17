@@ -170,15 +170,18 @@ The step budgets inside a single local relaxation or nudged-elastic-band
 optimization use their own logarithmic curves rather than the search-effort
 floor :math:`M`:
 
-- ``niter_local_relaxation="auto"`` scales with the **moving-atom count**
-  :math:`N_{\mathrm{mobile}}` as
-  ``clip(floor(50 + 50 * ln(1 + N_mobile)), 50, 2000)``, and surface genetic
-  algorithms floor that budget at ``400`` steps.
-- ``neb_steps="auto"`` scales with the **total atom count**
-  :math:`N_{\mathrm{total}}` (including any slab atoms) as
-  ``clip(floor(50 + 180 * ln(1 + N_total)), 150, 5000)`` (the default on the
-  ``gas_cluster`` TS preset, while surface and adsorbate TS presets fix
-  ``2000`` or ``4000`` steps).
+- ``niter_local_relaxation="auto"`` scales with the **moving-atom degrees of
+  freedom** and force tolerance ``fmax``. On bare ``gas_cluster`` at the
+  default ``fmax=0.05`` eV/Å it matches
+  ``clip(floor(50 + 50 * ln(1 + N_mobile)), 50, 2000)``; tighter ``fmax``
+  multiplies by ``1 + 0.35 * max(0, ln(0.05 / fmax))``, adsorbate fragments
+  and slab interfaces add soft-DOF terms, and surface presets floor the
+  automatic budget at ``400 * tol_factor`` steps.
+- ``neb_steps="auto"`` (now the default across **all six** system types)
+  scales strictly with the **moving-atom count** :math:`N_{\mathrm{mobile}}`
+  (never frozen slab atoms), the resolved image count, and ``neb_fmax`` via
+  :func:`~scgo.ts_search.transition_state.resolve_neb_band_params`, floored at
+  ``1400`` steps on bare surfaces and ``2500`` steps on adsorbate presets.
 
 Those limits bound one relaxation or one NEB band, not how many distinct
 structures a global search tries.

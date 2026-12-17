@@ -8,6 +8,7 @@ import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
+from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.metadata import (
     TAG_POINT_GROUP,
@@ -90,9 +91,10 @@ def bh_uses_representative_moves(
     *,
     system_type: SystemType | None,
     target_point_group: str | None,
-    atoms: Atoms | None,  # noqa: ARG001
+    atoms: Atoms | None,
 ) -> bool:
     """True when BH should displace AU representatives (exact gas + target)."""
+    _ = atoms
     if system_type is None or not enforce_exact_symmetry(system_type):
         return False
     return normalize_point_group(target_point_group) is not None
@@ -220,8 +222,8 @@ def preserve_mutant_symmetry(
     *,
     system_type: SystemType | None = None,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
-    symmetry_rmsd_max: float = 0.05,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
@@ -321,8 +323,8 @@ class SymmetricCoreMutation(_SymmetryOperatorBase):
         *,
         system_type: SystemType,
         target_point_group: str,
-        symmetry_tol: float = 1e-3,
-        symmetry_rmsd_max: float = 0.05,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
         n_slab: int = 0,
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
@@ -395,8 +397,8 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
         *,
         system_type: SystemType,
         target_point_group: str,
-        symmetry_tol: float = 1e-3,
-        symmetry_rmsd_max: float = 0.05,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
         n_slab: int = 0,
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
@@ -416,7 +418,7 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
         )
 
     def get_new_individual(self, parents):
-        if len(parents) < 2:
+        if len(parents) < 2 or self.target_point_group is None:
             return None, self.descriptor
         from scgo.symmetry.representatives import blend_core_representatives
 
@@ -451,8 +453,8 @@ class SymmetryFragmentPairing(_SymmetryOperatorBase):
         *,
         system_type: SystemType,
         target_point_group: str | None = None,
-        symmetry_tol: float = 1e-3,
-        symmetry_rmsd_max: float = 0.05,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
         n_slab: int = 0,
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
@@ -606,8 +608,8 @@ class SymmetryFragmentMutation(_SymmetryOperatorBase):
         *,
         system_type: SystemType,
         target_point_group: str | None = None,
-        symmetry_tol: float = 1e-3,
-        symmetry_rmsd_max: float = 0.05,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
         n_slab: int = 0,
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
@@ -665,8 +667,8 @@ class SymmetryOperatorMutation(_SymmetryOperatorBase):
         *,
         system_type: SystemType,
         target_point_group: str | None = None,
-        symmetry_tol: float = 1e-3,
-        symmetry_rmsd_max: float = 0.05,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
         n_slab: int = 0,
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,

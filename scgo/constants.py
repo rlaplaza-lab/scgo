@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+
+def is_auto_sentinel(value: Any, *, include_none: bool = False) -> bool:
+    """Return True when ``value`` is the ``'auto'`` string sentinel (or ``None`` if requested)."""
+    if value is None:
+        return bool(include_none)
+    return isinstance(value, str) and value.strip().lower() == "auto"
+
+
 PENALTY_ENERGY: float = 1.0e6
 """Penalty energy (eV) for failed optimizations."""
 
@@ -20,15 +30,24 @@ merging distinct isomers that usually sit farther apart.
 DEFAULT_COMPARATOR_TOL: float = 0.05
 """Cumulative structure-comparator difference tolerance (normalized, unitless)."""
 
+DEFAULT_REFERENCE_BOND_DIAMETER_A: float = 2.72
+"""Reference covalent bond diameter (Å, ``2 * r_cov(Pt)``) anchoring relative distance gates."""
+
 DEFAULT_PAIR_COR_MAX: float = 0.7
-"""Max single interatomic-distance difference (Å) for GO uniqueness comparison."""
+"""Reference max single interatomic-distance difference (Å) at Pt bond scale."""
+
+DEFAULT_PAIR_COR_BOND_FRACTION: float = (
+    DEFAULT_PAIR_COR_MAX / DEFAULT_REFERENCE_BOND_DIAMETER_A
+)
+"""Dimensionless ``pair_cor_max / d_cov`` ratio (~0.257) for general GO uniqueness."""
 
 DEFAULT_TS_PAIR_COR_MAX: float = 0.1
-"""Max single interatomic-distance difference (Å) for TS pair near-dupe gating.
+"""Reference max single interatomic-distance difference (Å) for TS near-dupe gating."""
 
-Tighter than :data:`DEFAULT_PAIR_COR_MAX` because TS pairing must reject near-
-duplicates before NEB, while GO uniqueness tolerates more structural variation.
-"""
+DEFAULT_TS_PAIR_COR_BOND_FRACTION: float = (
+    DEFAULT_TS_PAIR_COR_MAX / DEFAULT_REFERENCE_BOND_DIAMETER_A
+)
+"""Dimensionless ``pair_cor_max / d_cov`` ratio (~0.0368) for TS near-dupe gating."""
 
 DEFAULT_CROSS_WEIGHT: float = 1.0
 """Default weight on cross-block distance terms in block-aware uniqueness."""
@@ -42,13 +61,12 @@ Set ``comparator_component_weights={"mobile_slab": 0.0}`` to exclude them.
 """
 
 SUPPORTED_CLUSTER_PAIR_COR_MAX: float = 0.45
-"""Tighter max-distance gate for supported-deposit (``surface_cluster*``) types.
+"""Reference max-distance gate (Å) for supported-deposit (``surface_cluster*``) types."""
 
-Block-aware fingerprints keep deposit/adsorbate differences undiluted by slab
-padding, so a tighter single-distance gate is useful. Applied only when the
-effective value still equals :data:`DEFAULT_PAIR_COR_MAX`. Cumulative
-tolerance uses the shared :data:`DEFAULT_COMPARATOR_TOL`.
-"""
+SUPPORTED_CLUSTER_PAIR_COR_BOND_FRACTION: float = (
+    SUPPORTED_CLUSTER_PAIR_COR_MAX / DEFAULT_REFERENCE_BOND_DIAMETER_A
+)
+"""Dimensionless ``pair_cor_max / d_cov`` ratio (~0.165) for supported-deposit uniqueness."""
 
 DEFAULT_FMAX_THRESHOLD: float = 0.05
 """Default local-relaxation / Hessian-validation force threshold (eV/Å)."""
@@ -75,6 +93,21 @@ warns when interior images stretch frozen bonds.
 
 SURFACE_GA_MIN_LOCAL_RELAX_STEPS: int = 400
 """Minimum local-relaxation steps for GA with ``surface_config`` (slab adsorption)."""
+
+DEFAULT_LOCAL_RELAX_STEPS: int = 250
+"""Fallback local-relaxation step cap when explicit steps are omitted."""
+
+DEFAULT_SYMMETRY_TOL: float = 1e-3
+"""Default Cartesian/character point-group symmetry tolerance."""
+
+DEFAULT_SYMMETRY_RMSD_MAX: float = 0.05
+"""Default max symmetrization RMSD (Å) for symmetry-constrained moves."""
+
+DEFAULT_DIVERSITY_MAX_REFERENCES: int = 100
+"""Default reference-pool cap for diversity-aware scoring."""
+
+DEFAULT_DIVERSITY_UPDATE_INTERVAL: int = 5
+"""Default generation/step interval between diversity pool refreshes."""
 
 DEFAULT_UMA_MODEL: str = "uma-s-1p2p1"
 """Default fairchem UMA checkpoint (``calculator_kwargs['model_name']``)."""

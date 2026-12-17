@@ -196,7 +196,6 @@ def test_benchmark_parallel_neb_validates_serial_and_parallel_ts_contexts(
             surface_config=kwargs.get("surface_config"),
             system_type=kwargs.get("system_type"),
             adsorbates=kwargs.get("adsorbates"),
-            cluster_adsorbate_config=kwargs.get("cluster_adsorbate_config"),
         )
         ts_contexts.append(ctx)
         formula_ts_results_dir(tmp_path, "Pt5").mkdir(parents=True, exist_ok=True)

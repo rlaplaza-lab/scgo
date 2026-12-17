@@ -23,7 +23,6 @@ from scgo.surface import deposition as deposition_module
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import (
     _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE,
-    _near_surface_rotation_matrix,
     _place_cluster_above_slab,
     create_deposited_cluster,
     create_deposited_cluster_batch,
@@ -33,7 +32,6 @@ from scgo.surface.objectives import adsorption_energy
 from scgo.surface.presets import make_graphene_surface_config
 from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition
-from scgo.utils.geometry_math import rotation_matrix_axis_angle
 from tests.helpers import build_pt111_slab
 
 
@@ -126,27 +124,6 @@ def test_place_cluster_above_slab_samples_the_configured_height_range(
     assert max(gaps) <= high + 1e-9
     assert len({round(g, 4) for g in gaps}) >= 10
     assert max(gaps) - min(gaps) > 0.4
-
-
-def test_near_surface_rotation_uses_independent_tilt_azimuth() -> None:
-    spin, tilt, tilt_az = 0.3, 0.2, 1.7
-
-    class _SeqRng:
-        def __init__(self, values: list[float]) -> None:
-            self._it = iter(values)
-
-        def uniform(self, low: float, _high: float) -> float:
-            return next(self._it)
-
-    mat = _near_surface_rotation_matrix(
-        _SeqRng([spin, tilt, tilt_az]),  # type: ignore[arg-type]
-        axis=2,
-    )
-    normal = np.array([0.0, 0.0, 1.0])
-    tied = rotation_matrix_axis_angle(
-        np.array([np.cos(spin), np.sin(spin), 0.0]), tilt
-    ) @ rotation_matrix_axis_angle(normal, spin)
-    assert not np.allclose(mat, tied)
 
 
 def test_create_ga_pairing_surface_requires_matching_template(pt_slab: Atoms) -> None:
@@ -392,20 +369,17 @@ def test_connectivity_factor_propagates_to_ca_when_ca_omitted(
     oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.97, 0.0, 0.0]])
     seen_cf: list[float] = []
 
-    def _spy_build(
-        _ads_def: Any,
+    def _spy_place(
+        _core: Any,
+        _frags: Any,
         _rng: Any,
-        _glob: Any,
-        _tmpl: Any,
         ca_cfg: Any,
         **_kwargs: Any,
     ) -> None:
         seen_cf.append(float(ca_cfg.structure_connectivity_factor.global_factor))
         return None
 
-    monkeypatch.setattr(
-        deposition_module, "build_hierarchical_core_fragment_cluster", _spy_build
-    )
+    monkeypatch.setattr(deposition_module, "place_fragments_on_core", _spy_place)
     blmin = _build_surface_blmin(pt_slab, ["Pt", "Pt", "O", "H"])
     assert (
         create_deposited_cluster(

@@ -1,12 +1,16 @@
-"""Regression tests for template caps in strategy allocation.
+"""Tests for template caps and non-template floors in strategy allocation.
 
 Covers the template-count cap and the non-template floor that keeps seed /
 exact / random slots when many Wyckoff templates are available.
 """
 
+from __future__ import annotations
+
 from collections import Counter
 
+import numpy as np
 from ase import Atoms
+from numpy.random import Generator
 
 from scgo.initialization.strategy_allocation import (
     _allocate_initialization_strategies,
@@ -27,21 +31,21 @@ def _make_templates(n_templates: int) -> list[Atoms]:
 class TestTemplateTargetCap:
     """Target counts must never exceed the number of available templates."""
 
-    def test_target_allocation_capped_by_n_templates(self):
+    def test_target_allocation_capped_by_n_templates(self) -> None:
         """A large structure budget cannot request more templates than exist."""
         targets = _calculate_target_allocations(
             n_templates=5, n_seed_combinations=0, n_structures=100
         )
         assert targets["template"] <= 5
 
-    def test_target_allocation_scales_below_cap(self):
+    def test_target_allocation_scales_below_cap(self) -> None:
         """Small structure budgets are still limited by n_structures."""
         targets = _calculate_target_allocations(
             n_templates=5, n_seed_combinations=0, n_structures=2
         )
         assert targets["template"] <= 2
 
-    def test_target_allocation_respects_non_template_floor(self):
+    def test_target_allocation_respects_non_template_floor(self) -> None:
         """Log targets leave room for the non-template reserve."""
         n_templates = 24
         n_structures = 36
@@ -55,7 +59,7 @@ class TestTemplateTargetCap:
 class TestAllocateInitializationStrategies:
     """End-to-end allocation behaviour with plentiful templates."""
 
-    def test_template_allocations_respect_template_count(self, rng):
+    def test_template_allocations_respect_template_count(self, rng: Generator) -> None:
         """Template allocations never exceed the number of templates available."""
         n_templates = 5
         n_structures = 100
@@ -78,7 +82,7 @@ class TestAllocateInitializationStrategies:
         assert max(usage.values()) == 1
         assert len(allocations) == n_structures
 
-    def test_allocation_with_seeds_still_capped(self, rng):
+    def test_allocation_with_seeds_still_capped(self, rng: Generator) -> None:
         """The template cap holds when seed combinations are also available."""
         n_templates = 4
         n_structures = 60
@@ -97,7 +101,7 @@ class TestAllocateInitializationStrategies:
         assert template_count <= n_templates
         assert len(allocations) == n_structures
 
-    def test_fewer_structures_than_templates(self, rng):
+    def test_fewer_structures_than_templates(self, rng: Generator) -> None:
         """With fewer structures than templates the budget is still respected."""
         templates = _make_templates(10)
 
@@ -114,7 +118,7 @@ class TestAllocateInitializationStrategies:
         assert template_count <= 10
         assert len(allocations) == 3
 
-    def test_exact_reserved_when_many_templates(self, rng):
+    def test_exact_reserved_when_many_templates(self, rng: Generator) -> None:
         """Exact reuse keeps one slot even when templates outnumber structures."""
         templates = _make_templates(24)
 
@@ -131,7 +135,7 @@ class TestAllocateInitializationStrategies:
         assert any(s == "exact" for s, _ in allocations)
         assert len(allocations) == 10
 
-    def test_many_templates_leave_non_template_slots(self, rng):
+    def test_many_templates_leave_non_template_slots(self, rng: Generator) -> None:
         """Wyckoff-heavy sets must not consume the entire mid-size population."""
         n_templates = 24
         n_structures = 36
@@ -159,7 +163,7 @@ class TestAllocateInitializationStrategies:
         assert counts["random_spherical"] >= 1
         assert len(allocations) == n_structures
 
-    def test_small_template_set_still_gets_full_coverage(self, rng):
+    def test_small_template_set_still_gets_full_coverage(self, rng: Generator) -> None:
         """Classic small polyhedra sets still receive one-of-each when they fit."""
         n_templates = 5
         n_structures = 40
@@ -179,7 +183,9 @@ class TestAllocateInitializationStrategies:
         assert set(usage) == set(range(n_templates))
         assert sum(1 for s, _ in allocations if s == "random_spherical") >= 1
 
-    def test_exact_slot_not_wiped_out_by_seed_combinations(self, rng):
+    def test_exact_slot_not_wiped_out_by_seed_combinations(
+        self, rng: Generator
+    ) -> None:
         """Exact slot stolen by _apply_guarantees survives _generate_allocations_list."""
         allocations = _allocate_initialization_strategies(
             n_structures=5,
@@ -195,10 +201,10 @@ class TestAllocateInitializationStrategies:
         assert counts["exact"] >= 1
         assert counts["seed+growth"] == 4
 
-    def test_single_structure_allocates_templates_and_scales_monotonically(self):
+    def test_single_structure_allocates_templates_and_scales_monotonically(
+        self,
+    ) -> None:
         """n_structures == 1 samples templates when available and is monotonic in seeds."""
-        import numpy as np
-
         templates = _make_templates(5)
         n_trials = 400
         rng_t = np.random.default_rng(123)

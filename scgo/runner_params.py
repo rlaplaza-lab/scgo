@@ -16,7 +16,6 @@ from typing import Any
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.runner_composition import (
     CompositionInput,
@@ -362,22 +361,6 @@ def _prepare_run_context(
     return st, params_prep, ads_def, ads_template, full_comp, resolved_surface
 
 
-def _validate_go_ts_surface_config(
-    *,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-) -> None:
-    """For surface system types, require a resolved ``SurfaceSystemConfig``."""
-    if not get_system_policy(system_type).uses_surface:
-        return
-    if not isinstance(surface_config, SurfaceSystemConfig):
-        raise SCGOValidationError(
-            f"system_type={system_type!r} requires surface_config "
-            "(run argument or top-level go_params/ts_params key) "
-            "to be a SurfaceSystemConfig."
-        )
-
-
 def _require_top_level_surface_consistency(
     *,
     explicit_config: Any,
@@ -435,7 +418,7 @@ def _validate_go_ts_param_coherence(
         surface_config=surface_config,
         source_label="ts_params['surface_config']",
     )
-    go_mode = validate_cluster_adsorbate_targeting(
+    validate_cluster_adsorbate_targeting(
         system_type=system_type,
         target_mode=go_prepared.get("go_target_mode"),
         freeze_core_geometry=go_prepared.get("freeze_core_geometry", False),
@@ -453,7 +436,6 @@ def _validate_go_ts_param_coherence(
             "GO/TS coherence error: go_params['freeze_core_geometry']=True "
             "cannot be paired with ts_params['ts_target_mode']='nanoparticle_restructuring'."
         )
-    _ = go_mode
 
 
 def _merge_adsorbate_context_into_params(
@@ -804,10 +786,6 @@ def _prepare_go_ts_preamble(
         system_type=st,
         surface_config=resolved_surface,
     )
-    _validate_go_ts_surface_config(
-        system_type=st,
-        surface_config=resolved_surface,
-    )
     ts_kwargs = _coerce_ts_for_runner(
         ts_mat, fn_name=context, system_type=st, surface_config=resolved_surface
     )
@@ -936,7 +914,6 @@ def _prepare_run_ts_search_context(
     surface_config: SurfaceSystemConfig | None,
     system_type: SystemType | None,
     adsorbates: AdsorbatesInput | None,
-    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
 ) -> RunTSContext:
     context_name = "run_ts_search"
     prepared = _prepare_ts_preamble(
@@ -946,14 +923,11 @@ def _prepare_run_ts_search_context(
         ts_params=ts_params,
         seed=seed,
     )
-    context_params = dict(prepared.ts_mat)
-    if cluster_adsorbate_config is not None:
-        context_params["cluster_adsorbate_config"] = cluster_adsorbate_config
     _, _, ads_def, _, comp, _ = _prepare_run_context(
         composition,
         system_type=prepared.system_type,
         surface_config=prepared.resolved_surface,
-        params=context_params,
+        params=prepared.ts_mat,
         adsorbates=adsorbates,
         context=context_name,
     )

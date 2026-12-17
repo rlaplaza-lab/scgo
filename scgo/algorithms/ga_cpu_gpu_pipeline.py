@@ -9,8 +9,8 @@ one full ``relax_batch`` so TorchSim InFlight stays packed.
 
 from __future__ import annotations
 
-import queue
 import threading
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -65,11 +65,17 @@ class GpuRelaxResult:
     relax_s: float = 0.0
 
 
+class _ConditionDeque(deque):  # type: ignore[type-arg]
+    """Deque with Queue-compatible ``empty()`` inspection helper."""
+
+    def empty(self) -> bool:
+        return len(self) == 0
+
+
 class GpuRelaxWorker:
     """Thread that owns ``relaxer.relax_batch`` calls for one GA run."""
 
     _STOP = object()
-    _POLL_TIMEOUT_S = 0.5
 
     def __init__(self, relaxer: Any, max_pending: int = 2) -> None:
         if (
@@ -82,94 +88,118 @@ class GpuRelaxWorker:
             )
         self._relaxer = relaxer
         self._max_pending = max_pending
-        self._jobs: queue.Queue[Any] = queue.Queue(maxsize=self._max_pending)
-        self._results: queue.Queue[GpuRelaxResult] = queue.Queue()
+        self._cond = threading.Condition()
+        self._jobs: _ConditionDeque = _ConditionDeque()
+        self._results: _ConditionDeque = _ConditionDeque()
+        self._dead = False
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._thread = threading.Thread(
-            target=self._run, name="scgo-ga-gpu-relax", daemon=True
-        )
-        self._thread.start()
+        with self._cond:
+            if self._thread is not None:
+                return
+            self._dead = False
+            self._thread = threading.Thread(
+                target=self._run, name="scgo-ga-gpu-relax", daemon=True
+            )
+            self._thread.start()
 
     def submit(self, job: GpuRelaxJob) -> None:
-        if self._thread is None:
-            raise SCGORuntimeError("GpuRelaxWorker.submit called before start()")
-        while True:
-            if not self._thread.is_alive():
+        with self._cond:
+            if self._thread is None:
+                raise SCGORuntimeError("GpuRelaxWorker.submit called before start()")
+            while len(self._jobs) >= self._max_pending:
+                if self._dead or not self._thread.is_alive():
+                    raise SCGORuntimeError(
+                        "GpuRelaxWorker thread exited unexpectedly before accepting job"
+                    )
+                self._cond.wait()
+            if self._dead or not self._thread.is_alive():
                 raise SCGORuntimeError(
                     "GpuRelaxWorker thread exited unexpectedly before accepting job"
                 )
-            try:
-                self._jobs.put(job, timeout=self._POLL_TIMEOUT_S)
-                return
-            except queue.Full:
-                continue
+            self._jobs.append(job)
+            self._cond.notify_all()
 
     def wait_result(self) -> GpuRelaxResult:
-        while True:
-            try:
-                return self._results.get(timeout=self._POLL_TIMEOUT_S)
-            except queue.Empty:
-                if self._thread is None or not self._thread.is_alive():
-                    try:
-                        return self._results.get_nowait()
-                    except queue.Empty as exc:
-                        raise SCGORuntimeError(
-                            "GpuRelaxWorker thread exited unexpectedly without "
-                            "producing a result"
-                        ) from exc
+        with self._cond:
+            while not self._results:
+                if self._thread is None or self._dead or not self._thread.is_alive():
+                    if self._results:
+                        return self._results.popleft()
+                    raise SCGORuntimeError(
+                        "GpuRelaxWorker thread exited unexpectedly without "
+                        "producing a result"
+                    )
+                self._cond.wait()
+            return self._results.popleft()
 
     def shutdown(self) -> None:
-        if self._thread is None:
-            return
-        while self._thread.is_alive():
-            try:
-                self._jobs.put(self._STOP, timeout=self._POLL_TIMEOUT_S)
-                break
-            except queue.Full:
-                continue
-        self._thread.join()
-        self._thread = None
-        self._jobs = queue.Queue(maxsize=self._max_pending)
-        self._results = queue.Queue()
+        with self._cond:
+            thread = self._thread
+            if thread is None:
+                return
+            while (
+                len(self._jobs) >= self._max_pending
+                and not self._dead
+                and thread.is_alive()
+            ):
+                self._cond.wait()
+            if not self._dead and thread.is_alive():
+                self._jobs.append(self._STOP)
+                self._cond.notify_all()
+        thread.join()
+        with self._cond:
+            self._thread = None
+            self._jobs.clear()
+            self._results.clear()
+            self._dead = False
 
     def _run(self) -> None:
-        while True:
-            job = self._jobs.get()
-            if job is self._STOP:
-                break
-            t0 = perf_counter()
-            originals: list[Atoms] = []
-            try:
-                if not isinstance(job, GpuRelaxJob):
-                    raise SCGORuntimeError(
-                        f"GpuRelaxWorker got unexpected job type {type(job)!r}"
-                    )
-                originals = job.originals
-                relaxed = self._relaxer.relax_batch(job.prepared)
-                if len(relaxed) != len(originals):
-                    raise SCGORuntimeError(TORCHSIM_BATCH_SIZE_MISMATCH)
-                self._results.put(
-                    GpuRelaxResult(
+        try:
+            while True:
+                with self._cond:
+                    while not self._jobs:
+                        self._cond.wait()
+                    job = self._jobs.popleft()
+                    self._cond.notify_all()
+                if job is self._STOP:
+                    break
+                t0 = perf_counter()
+                originals: list[Atoms] = []
+                try:
+                    if not isinstance(job, GpuRelaxJob):
+                        raise SCGORuntimeError(
+                            f"GpuRelaxWorker got unexpected job type {type(job)!r}"
+                        )
+                    originals = job.originals
+                    relaxed = self._relaxer.relax_batch(job.prepared)
+                    if len(relaxed) != len(originals):
+                        raise SCGORuntimeError(TORCHSIM_BATCH_SIZE_MISMATCH)
+                    res = GpuRelaxResult(
                         originals=originals,
                         relaxed_results=list(relaxed),
                         relax_s=perf_counter() - t0,
                     )
-                )
-            except BaseException as exc:
-                self._results.put(
-                    GpuRelaxResult(
+                    with self._cond:
+                        self._results.append(res)
+                        self._cond.notify_all()
+                except BaseException as exc:
+                    res = GpuRelaxResult(
                         originals=originals,
                         relaxed_results=[],
                         error=exc,
                         relax_s=perf_counter() - t0,
                     )
-                )
-                if not isinstance(exc, Exception):
-                    break
+                    with self._cond:
+                        self._results.append(res)
+                        self._cond.notify_all()
+                    if not isinstance(exc, Exception):
+                        break
+        finally:
+            with self._cond:
+                self._dead = True
+                self._cond.notify_all()
 
 
 def run_double_buffered_with_worker(

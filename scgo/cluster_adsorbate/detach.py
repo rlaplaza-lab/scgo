@@ -7,7 +7,6 @@ from dataclasses import replace
 import numpy as np
 from ase import Atoms
 from ase_ga.utilities import atoms_too_close_two_sets
-from scipy.spatial import ConvexHull, QhullError
 
 from scgo.ase_ga_patches.mutations._common import _resolve_op_connectivity_factor
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
@@ -16,6 +15,7 @@ from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
 )
+from scgo.cluster_adsorbate.feasibility import estimate_fragment_footprint_radius
 from scgo.cluster_adsorbate.helpers import (
     parse_positive_fragment_lengths,
     resolve_fragment_anchor_and_bond_axis,
@@ -27,7 +27,6 @@ from scgo.cluster_adsorbate.sites import (
     _empty_sites,
     count_site_candidates,
 )
-from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.geometry_helpers import _find_connected_components
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
@@ -43,24 +42,15 @@ from scgo.system_types.connectivity_factor import (
     pair_bond_threshold,
 )
 from scgo.system_types.structure_validation import StructureValidationPolicy
-from scgo.utils.geometry_math import mic_displacement, unwrap_fragment_positions
+from scgo.utils.geometry_math import (
+    pairwise_distances as _geom_pairwise_distances,
+)
+from scgo.utils.geometry_math import (
+    unwrap_fragment_positions,
+)
 
-# In-plane distance to the nearest core atom, in bond-threshold units.
-# The lower edge clears the fragment so it is no longer bonded to the core.
+# 3D spillover neighborhood around the core, in bond-threshold units.
 _NEIGHBORHOOD_LENGTHS = 3.0
-_DETACH_CLEARANCE_A = 0.05
-_PLACEMENT_TRIES = 8
-
-
-def _in_plane_distance(delta: np.ndarray, axis: int) -> float:
-    copied = np.array(delta, dtype=float, copy=True)
-    copied[int(axis)] = 0.0
-    return float(np.linalg.norm(copied))
-
-
-def _drop_normal(points: np.ndarray, axis: int) -> np.ndarray:
-    keep = [index for index in range(3) if index != int(axis)]
-    return np.asarray(points, dtype=float)[..., keep]
 
 
 def _max_pair_threshold(
@@ -88,32 +78,38 @@ def _max_pair_threshold(
     return longest
 
 
-def _fragment_extent(fragment: Atoms, anchor_index: int) -> float:
-    positions = fragment.get_positions()
-    if len(positions) <= 1:
-        return 0.0
-    anchor = positions[int(anchor_index)]
-    return float(np.max(np.linalg.norm(positions - anchor, axis=1)))
-
-
-def _hull_equations(core_xy: np.ndarray) -> np.ndarray | None:
-    """Unit-normal hull equations, or ``None`` when the core is not a polygon."""
-    if len(core_xy) < 3:
-        return None
-    try:
-        hull = ConvexHull(core_xy)
-    except QhullError:
-        return None
-    return np.asarray(hull.equations, dtype=float)
-
-
-def _inside_expanded_hull(
-    point_xy: np.ndarray,
-    equations: np.ndarray,
-    margin: float,
-) -> bool:
-    signed = equations[:, :2] @ np.asarray(point_xy, dtype=float) + equations[:, 2]
-    return bool(np.all(signed <= margin + 1e-8))
+def _spillover_3d_bounds(
+    fragment: Atoms,
+    core: Atoms,
+    slab: Atoms,
+    anchor_index: int,
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
+) -> tuple[float, float, float]:
+    """Return ``(est_height, minimum, maximum)`` 3D spillover bounds around ``core``."""
+    length = _max_pair_threshold(
+        fragment.get_chemical_symbols(),
+        core.get_chemical_symbols(),
+        connectivity_factor,
+    )
+    if length <= 0.0:
+        return 0.0, 0.0, 0.0
+    anchor_sym = fragment.get_chemical_symbols()[int(anchor_index)]
+    r_anchor = get_covalent_radius(anchor_sym)
+    slab_syms = slab.get_chemical_symbols()
+    r_slab_mean = (
+        float(np.mean([get_covalent_radius(s) for s in set(slab_syms)]))
+        if slab_syms
+        else 1.0
+    )
+    est_height = 0.95 * (r_anchor + r_slab_mean)
+    ext = (
+        estimate_fragment_footprint_radius(fragment, anchor_index)
+        if len(fragment) > 1
+        else 0.0
+    )
+    minimum = max(0.75 * length, length - ext * 0.25)
+    maximum = max(_NEIGHBORHOOD_LENGTHS * length, minimum + 1.5 * length)
+    return est_height, minimum, maximum
 
 
 def _filter_spillover_sites(
@@ -123,53 +119,38 @@ def _filter_spillover_sites(
     slab: Atoms,
     fragment: Atoms,
     anchor_index: int,
-    axis: int,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Keep slab sites beside the cluster, not under it and not across the cell."""
+    """Keep slab sites beside the cluster using true 3D MIC distances to the core."""
     kept = _empty_sites()
     if len(core) == 0 or len(slab) == 0:
         return kept
-    length = _max_pair_threshold(
-        fragment.get_chemical_symbols(),
-        core.get_chemical_symbols(),
-        connectivity_factor,
+    est_height, minimum, maximum = _spillover_3d_bounds(
+        fragment, core, slab, anchor_index, connectivity_factor
     )
-    if length <= 0.0:
+    if maximum <= 0.0:
         return kept
-    minimum = length + _fragment_extent(fragment, anchor_index) + _DETACH_CLEARANCE_A
-    maximum = max(_NEIGHBORHOOD_LENGTHS * length, minimum + length)
 
     core_positions = unwrap_fragment_positions(
         core.get_positions(), slab.cell, slab.pbc
     )
-    core_radius = max(get_covalent_radius(sym) for sym in core.get_chemical_symbols())
-    com = np.mean(core_positions, axis=0)
-    equations = _hull_equations(_drop_normal(core_positions, axis))
+    use_mic = bool(np.any(slab.pbc))
 
     for site_type, candidates in sites.items():
-        accepted: list[SurfaceSiteCandidate] = []
-        for candidate in candidates:
-            nearest = min(
-                _in_plane_distance(
-                    mic_displacement(
-                        core_position, candidate.anchor, slab.cell, slab.pbc
-                    ),
-                    axis,
-                )
-                for core_position in core_positions
-            )
-            if not (minimum < nearest <= maximum):
-                continue
-            if equations is not None:
-                site_xy = _drop_normal(
-                    com + mic_displacement(com, candidate.anchor, slab.cell, slab.pbc),
-                    axis,
-                )
-                if _inside_expanded_hull(site_xy, equations, core_radius):
-                    continue
-            accepted.append(candidate)
-        kept[site_type] = accepted
+        if not candidates:
+            continue
+        est_anchors = np.array(
+            [c.anchor + est_height * c.normal for c in candidates], dtype=float
+        )
+        d_mat = _geom_pairwise_distances(
+            est_anchors, core_positions, cell=slab.cell, pbc=slab.pbc, use_mic=use_mic
+        )
+        nearest_3d = np.min(d_mat, axis=1)
+        kept[site_type] = [
+            cand
+            for cand, d_val in zip(candidates, nearest_3d, strict=True)
+            if minimum < float(d_val) <= maximum
+        ]
     return kept
 
 
@@ -186,31 +167,16 @@ def _component_roots(
     return roots
 
 
-def _placement_config(
-    base: ClusterAdsorbateConfig,
-    *,
-    relaxed: bool,
-) -> ClusterAdsorbateConfig:
-    """Slab-contact heights. Connectivity to the clash target stays off."""
-    height_min = base.height_min
-    height_max = base.height_max
-    attempts = base.max_placement_attempts
-    blmin_ratio = max(base.blmin_ratio, BLMIN_RATIO_DEFAULT)
-    min_distance = max(base.structure_min_distance_factor, BLMIN_RATIO_DEFAULT)
-    if relaxed:
-        if height_min is not None:
-            height_min *= 0.9
-        if height_max is not None:
-            height_max *= 1.15
-        attempts = min(max(attempts * 3, 80), 400)
+def _placement_config(base: ClusterAdsorbateConfig) -> ClusterAdsorbateConfig:
+    """Slab-contact heights with core+other_ads non-bonding enforced directly."""
     return replace(
         base,
-        max_placement_attempts=attempts,
+        max_placement_attempts=min(max(base.max_placement_attempts, 32), 120),
         random_spin_about_normal=True,
-        height_min=height_min,
-        height_max=height_max,
-        blmin_ratio=blmin_ratio,
-        structure_min_distance_factor=min_distance,
+        blmin_ratio=max(base.blmin_ratio, BLMIN_RATIO_DEFAULT),
+        structure_min_distance_factor=max(
+            base.structure_min_distance_factor, BLMIN_RATIO_DEFAULT
+        ),
         structure_check_connectivity=False,
     )
 
@@ -258,16 +224,6 @@ class FragmentDetachMutation(_FragmentMutation):
         combined = slab + new_mobile
         n_core = int(self.adsorbate_definition.n_core)
         frag_lengths = list(self.adsorbate_definition.effective_fragment_lengths)
-        ok, _msg = validate_adsorbate_fragment_integrity(
-            combined,
-            n_slab=n_slab,
-            n_core_mobile=n_core,
-            adsorbate_fragment_lengths=frag_lengths,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
-        )
-        if not ok:
-            return False
         tags = new_mobile.get_tags()
         roots = _component_roots(new_mobile, connectivity_factor, use_mic)
         core_roots = {roots[int(index)] for index in np.flatnonzero(tags == 0)}
@@ -332,7 +288,6 @@ class FragmentDetachMutation(_FragmentMutation):
             slab=slab,
             fragment=fragment_tmpl,
             anchor_index=anchor,
-            axis=axis,
             connectivity_factor=connectivity_factor,
         )
         if count_site_candidates(sites) == 0:
@@ -342,31 +297,30 @@ class FragmentDetachMutation(_FragmentMutation):
         clash_mobile = mobile[~ads_mask]
         clash_target = combine_core_adsorbate(slab, clash_mobile)
         frag_bond_axis = None if len(fragment_tmpl) == 1 else bond_axis
-        for relaxed in (False, True):
-            cfg = _placement_config(ca, relaxed=relaxed)
-            for _ in range(_PLACEMENT_TRIES):
-                placed = place_fragment_on_cluster(
-                    site_layer,
-                    fragment_tmpl,
-                    self.rng,
-                    cfg,
-                    anchor_index=anchor,
-                    bond_axis=frag_bond_axis,
-                    site_core=site_layer,
-                    clash_atoms=clash_target,
-                    site_candidates=sites,
-                    uses_surface=True,
-                )
-                if placed is None:
-                    break
-                new_mobile = mobile.copy()
-                new_mobile.positions[ads_mask] = placed.get_positions()
-                if self._accepts(
-                    slab,
-                    new_mobile,
-                    target_tag,
-                    connectivity_factor,
-                    use_mic,
-                ):
-                    return slab + new_mobile
+        cfg = _placement_config(ca)
+        placed = place_fragment_on_cluster(
+            site_layer,
+            fragment_tmpl,
+            self.rng,
+            cfg,
+            anchor_index=anchor,
+            bond_axis=frag_bond_axis,
+            site_core=site_layer,
+            clash_atoms=clash_target,
+            site_candidates=sites,
+            uses_surface=True,
+            must_not_bond_atoms=clash_mobile,
+        )
+        if placed is None:
+            return None
+        new_mobile = mobile.copy()
+        new_mobile.positions[ads_mask] = placed.get_positions()
+        if self._accepts(
+            slab,
+            new_mobile,
+            target_tag,
+            connectivity_factor,
+            use_mic,
+        ):
+            return slab + new_mobile
         return None

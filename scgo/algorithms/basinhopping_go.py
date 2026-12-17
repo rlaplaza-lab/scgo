@@ -7,7 +7,6 @@ local minimizations, with Metropolis acceptance criteria.
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import os
 from pathlib import Path
@@ -21,6 +20,8 @@ from ase.optimize.optimize import Optimizer
 from tqdm import tqdm
 
 from scgo.algorithms.ga_common import (
+    _extract_cached_forces,
+    bootstrap_unrelaxed_seed_candidate,
     ga_run_metadata_extras,
     maybe_apply_mobile_core_ads_tags,
     resolve_run_uniqueness_comparator,
@@ -29,18 +30,27 @@ from scgo.algorithms.ga_common import (
 )
 from scgo.algorithms.result_collection import collect_run_minima
 from scgo.algorithms.run_context import validate_and_resolve_run_context
+from scgo.ase_ga_patches.mutations._common import project_steric_and_connectivity
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_ENERGY_TOLERANCE,
+    DEFAULT_CROSS_WEIGHT,
+    DEFAULT_DIVERSITY_MAX_REFERENCES,
+    DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     DEFAULT_FMAX_THRESHOLD,
-    DEFAULT_PAIR_COR_MAX,
+    DEFAULT_LOCAL_RELAX_STEPS,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+    is_auto_sentinel,
 )
 from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin_from_zs
+from scgo.initialization.atomic_radii import (
+    build_blmin_from_zs,
+    mean_covalent_bond_length,
+)
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
@@ -76,9 +86,9 @@ from scgo.utils.fitness_strategies import (
 from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
 from scgo.utils.helpers import (
     calculator_detached,
-    copy_atoms,
     filter_unique_minima,
     perform_local_relaxation,
+    resolve_energy_tolerance,
 )
 from scgo.utils.logging import (
     get_logger,
@@ -103,19 +113,6 @@ from scgo.utils.validation import (
 )
 
 logger = get_logger(__name__)
-
-
-def _extract_cached_forces(atoms: Atoms) -> np.ndarray | None:
-    """Return cached forces from ``atoms.calc.results`` or ``atoms.arrays`` if present."""
-    if atoms.calc is not None:
-        calc_results = getattr(atoms.calc, "results", None)
-        if isinstance(calc_results, dict) and "forces" in calc_results:
-            val = calc_results["forces"]
-            if val is not None:
-                return np.asarray(val, dtype=float).copy()
-    if "forces" in atoms.arrays:
-        return np.asarray(atoms.arrays["forces"], dtype=float).copy()
-    return None
 
 
 def _move_atoms(
@@ -312,26 +309,26 @@ def bh_go(
     output_dir: str,
     niter: int = 100,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = 250,
+    niter_local_relaxation: int = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = LBFGS,
-    dr: float = 0.5,
+    dr: float | str = "auto",
     move_fraction: float = 0.3,
     move_strategy: str = "random",
-    temperature: float = 1.0,
+    temperature: float | str = "auto",
     deduplicate: bool = True,
-    energy_tolerance: float = DEFAULT_ENERGY_TOLERANCE,
+    energy_tolerance: float | str = "auto",
     comparator_tol: float = DEFAULT_COMPARATOR_TOL,
-    comparator_pair_cor_max: float = DEFAULT_PAIR_COR_MAX,
+    comparator_pair_cor_max: float | str | None = "auto",
     comparator_n_top: int | None = None,
     comparator_component_weights: dict[str, float] | None = None,
-    comparator_cross_weight: float = 1.0,
+    comparator_cross_weight: float = DEFAULT_CROSS_WEIGHT,
     verbosity: int = 1,
     run_id: str | None = None,
     clean: bool = False,
     fitness_strategy: str = "low_energy",
     diversity_reference_db: str | None = None,
-    diversity_max_references: int = 100,
-    diversity_update_interval: int = 5,
+    diversity_max_references: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
+    diversity_update_interval: int = DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     surface_config: SurfaceSystemConfig | None = None,
     n_slab: int = 0,
     system_type: SystemType = "gas_cluster",
@@ -353,8 +350,8 @@ def bh_go(
     reference_core: Atoms | None = None,
     adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
-    symmetry_rmsd_max: float = 0.05,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     db_enable_expression_indexes: bool = False,
     *,
     rng: np.random.Generator,
@@ -369,11 +366,12 @@ def bh_go(
         niter_local_relaxation: Maximum steps allowed for each local relaxation.
         optimizer: ASE optimizer class (e.g., BFGS) for local relaxations.
         rng: Random number generator (numpy.random.Generator). Required.
-        dr: Maximum displacement distance for each atom during random move step (Å).
+        dr: Maximum displacement distance for each atom during random move step (Å),
+            or ``"auto"`` (default) for covalent-bond-scaled Robbins-Monro adaptation.
         move_fraction: Fraction of atoms to move during each perturbation step.
         move_strategy: Strategy for selecting atoms to move ('random', 'highest_force', 'lowest_force').
         temperature: Metropolis energy scale (eV) for accepting uphill fitness
-            moves. Default ``1.0`` matches ASE BasinHopping.
+            moves, or ``"auto"`` (default) for adaptive uphill EMA scaling.
         write_timing_json: Optional ``timing.json`` (see ``timing_output_dir``).
             Set in ``optimizer_params['bh']`` inside ``params``/``go_params``.
         detailed_timing: Per-iteration split rows in JSON when ``write_timing_json``
@@ -414,7 +412,12 @@ def bh_go(
     validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     calculator = validate_calculator_attached(atoms, "basin hopping")
     validate_positive("fmax", fmax, strict=True)
-    validate_positive("dr", dr, strict=True)
+    dr_is_auto = is_auto_sentinel(dr)
+    if not dr_is_auto:
+        validate_positive("dr", dr, strict=True)  # type: ignore[arg-type]
+    temp_is_auto = is_auto_sentinel(temperature)
+    if not temp_is_auto:
+        validate_positive("temperature", temperature, strict=False)  # type: ignore[arg-type]
     validate_in_range("move_fraction", move_fraction, 0.0, 1.0)
     validate_in_choices(
         "move_strategy", move_strategy, ["random", "highest_force", "lowest_force"]
@@ -563,6 +566,18 @@ def bh_go(
     blmin = build_blmin_from_zs(all_atom_types, ratio=BLMIN_RATIO_DEFAULT)
     comp_mic = resolve_structure_mic(system_type, surface_config)
 
+    d_cov_bh = mean_covalent_bond_length(mobile_composition)
+    dr_base = 0.25 * d_cov_bh if dr_is_auto else float(dr)
+    dr_min_bound = 0.08 * d_cov_bh
+    dr_max_bound = 0.65 * d_cov_bh
+    temp_val = 0.25 if temp_is_auto else float(temperature)
+    uphill_ema: float | None = None
+    resolved_energy_tol = resolve_energy_tolerance(
+        energy_tolerance,
+        fmax=fmax,
+        n_mobile=len(movable_indices),
+    )
+
     # Scale adsorbate moves only; keep full dr/fraction for core when mixed.
     tags = atoms.get_tags()
     ads_movable = [i for i in movable_indices if int(tags[i]) > 0]
@@ -570,24 +585,29 @@ def bh_go(
     mixed_core_ads = (
         policy.constrain_adsorbate_moves and bool(ads_movable) and bool(core_movable)
     )
-    if mixed_core_ads:
-        move_dr = dr
-        move_frac = move_fraction
-        ads_dr: float | None = dr * policy.adsorbate_move_scale
-        ads_frac: float | None = min(move_fraction, 0.25)
-        ads_indices_arg: list[int] | None = ads_movable
-    elif policy.constrain_adsorbate_moves and ads_movable:
-        move_dr = dr * policy.adsorbate_move_scale
-        move_frac = min(move_fraction, 0.25)
-        ads_dr = None
-        ads_frac = None
-        ads_indices_arg = None
-    else:
-        move_dr = dr
-        move_frac = move_fraction
-        ads_dr = None
-        ads_frac = None
-        ads_indices_arg = None
+
+    def _step_scales(
+        cur_dr: float,
+    ) -> tuple[float, float, float | None, float | None, list[int] | None]:
+        if mixed_core_ads:
+            return (
+                cur_dr,
+                move_fraction,
+                cur_dr * policy.adsorbate_move_scale,
+                min(move_fraction, 0.25),
+                ads_movable,
+            )
+        if policy.constrain_adsorbate_moves and ads_movable:
+            return (
+                cur_dr * policy.adsorbate_move_scale,
+                min(move_fraction, 0.25),
+                None,
+                None,
+                None,
+            )
+        return (cur_dr, move_fraction, None, None, None)
+
+    move_dr, move_frac, ads_dr, ads_frac, ads_indices_arg = _step_scales(dr_base)
 
     # Match GA/GO: mobile-only n_top and comparator_use_mic (not surface_mode alone).
     effective_n_top = (
@@ -605,6 +625,7 @@ def bh_go(
         comparator_n_top=comparator_n_top,
         effective_n_top=effective_n_top,
         mic=comp_mic,
+        symbols=mobile_composition,
     )
 
     # Load reference structures and create DiversityScorer for diversity strategy
@@ -680,34 +701,64 @@ def bh_go(
                 timing_collector=timing_collector,
             )
 
-        a_current: Atoms | None = None
-        if not db_preexisted:
-            with contextlib.suppress(ValueError):
-                a_current = database_retry(
-                    da.get_an_unrelaxed_candidate,
-                    config=PRESET_HPC,
-                    exception_types=HPC_DATABASE_EXCEPTIONS,
-                )
-        if a_current is None:
-            seed = copy_atoms(atoms)
-            seed.calc = None
-            seed.info.setdefault("key_value_pairs", {})
-            seed.info.setdefault("data", {})
-            if run_id is not None:
-                set_tags(seed, run_id=run_id)
-            database_retry(
-                lambda: da.add_unrelaxed_candidate(seed, description="initial: seed"),
-                config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
+        a_current = bootstrap_unrelaxed_seed_candidate(
+            da,
+            atoms,
+            db_preexisted=db_preexisted,
+            run_id=run_id,
+        )
+
+        def _project_bh_geometry(candidate: Atoms) -> None:
+            """Project clashing/disconnected BH candidate onto feasible steric manifold in-place."""
+            if exact_pg is not None or not movable_indices:
+                return
+            pos_all = candidate.get_positions()
+            num_all = candidate.get_atomic_numbers()
+            tag_all = candidate.get_tags()
+            slab_prefix = candidate[:n_frozen_prefix] if n_frozen_prefix > 0 else None
+            mob_slice_idx = np.arange(n_frozen_prefix, len(candidate), dtype=int)
+            if len(mob_slice_idx) == 0:
+                return
+            mov_set = set(movable_indices)
+            local_mov_mask = np.array(
+                [int(g_idx) in mov_set for g_idx in mob_slice_idx], dtype=bool
             )
-            seed_confid = int(seed.info["confid"])
-            a_current = database_retry(
-                lambda: da.get_atoms(seed_confid),
-                config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
+            mob_tags = np.asarray(tag_all[n_frozen_prefix:], dtype=int).copy()
+            keep_ads_rigid = bool(
+                freeze_adsorbate_internal_geometry or adsorbate_definition is not None
             )
-            a_current.info["confid"] = seed_confid
-            a_current.info.setdefault("data", {})
+            if keep_ads_rigid:
+                neg_id = -1
+                for loc_i in range(len(mob_tags)):
+                    if mob_tags[loc_i] <= 0:
+                        mob_tags[loc_i] = neg_id
+                        neg_id -= 1
+            proj_mob = project_steric_and_connectivity(
+                pos_all[n_frozen_prefix:],
+                num_all[n_frozen_prefix:],
+                blmin,
+                cell=candidate.get_cell(),
+                pbc=candidate.get_pbc(),
+                tags=mob_tags,
+                use_tags=keep_ads_rigid,
+                movable_mask=local_mov_mask,
+                slab=slab_prefix,
+                test_dist_to_slab=n_frozen_prefix > 0,
+                use_mic=comp_mic,
+                check_connectivity=not policy.uses_surface,
+                connectivity_factor=connectivity_factor,
+                max_steps=8,
+                margin=0.015,
+                rng=rng,
+            )
+            pos_all[n_frozen_prefix:] = proj_mob
+            candidate.set_positions(pos_all, apply_constraint=False)
+
+        if fails_fast_geometric_prefilter(
+            a_current, blmin, n_slab=n_frozen_prefix, use_mic=comp_mic
+        ):
+            _project_bh_geometry(a_current)
+
         a_current = prepare_atoms_for_local_relax(
             a_current,
             surface_mode=surface_mode,
@@ -882,25 +933,38 @@ def bh_go(
             return preserved, "Moved_atoms: symmetry_representatives"
 
         for iteration in iteration_iterator:
-            if bh_uses_representative_moves(
+            move_dr, move_frac, ads_dr, ads_frac, ads_indices_arg = _step_scales(
+                dr_base
+            )
+            use_rep_moves = bh_uses_representative_moves(
                 system_type=system_type,
                 target_point_group=target_point_group,
                 atoms=a_current,
-            ):
+            )
+            if use_rep_moves:
                 moved = _symmetry_move(a_current)
                 if moved is None:
                     profile_counters["rejected_invalid"] += 1
+                    if dr_is_auto:
+                        dr_base = float(
+                            np.clip(dr_base * 0.90, dr_min_bound, dr_max_bound)
+                        )
                     continue
-                a_trial, desc = moved
+                cand_trial, desc = moved
             else:
-                a_trial, desc = _standard_move(a_current)
-                preserved_trial = _preserve_trial(a_trial)
+                cand_trial, desc = _standard_move(a_current)
+                _project_bh_geometry(cand_trial)
+                preserved_trial = _preserve_trial(cand_trial)
                 if preserved_trial is None:
                     profile_counters["rejected_invalid"] += 1
+                    if dr_is_auto:
+                        dr_base = float(
+                            np.clip(dr_base * 0.90, dr_min_bound, dr_max_bound)
+                        )
                     continue
-                a_trial = preserved_trial
+                cand_trial = preserved_trial
             a_trial = prepare_atoms_for_local_relax(
-                a_trial,
+                cand_trial,
                 surface_mode=surface_mode,
                 surface_config=surface_config,
                 n_slab=(n_slab if surface_mode else 0),
@@ -911,7 +975,6 @@ def bh_go(
             )
             if run_id is not None:
                 set_tags(a_trial, run_id=run_id)
-
             if fails_fast_geometric_prefilter(
                 a_trial,
                 blmin,
@@ -919,21 +982,19 @@ def bh_go(
                 use_mic=comp_mic,
             ):
                 profile_counters["rejected_invalid"] += 1
-                log_debug_v(
-                    logger,
-                    "Iteration %d: rejecting trial before relax (steric prefilter)",
-                    iteration,
-                    verbosity=verbosity,
-                )
+                if dr_is_auto:
+                    dr_base = float(np.clip(dr_base * 0.90, dr_min_bound, dr_max_bound))
                 continue
-            invalid = _structure_error(a_trial, rewrite_point_group=True)
-            if invalid is not None:
+            invalid_pre = _structure_error(a_trial, rewrite_point_group=True)
+            if invalid_pre is not None:
                 profile_counters["rejected_invalid"] += 1
+                if dr_is_auto:
+                    dr_base = float(np.clip(dr_base * 0.90, dr_min_bound, dr_max_bound))
                 log_debug_v(
                     logger,
-                    "Iteration %d: rejecting trial before relax (%s)",
+                    "Iteration %d: rejecting pre-relax trial structure (%s)",
                     iteration,
-                    invalid,
+                    invalid_pre,
                     verbosity=verbosity,
                 )
                 continue
@@ -1036,6 +1097,21 @@ def bh_go(
             dt_w = perf_counter() - t_w0
             accumulate_timing(profile_timings, "offspring_relaxed_write_s", dt_w)
 
+            # Robbins-Monro online adaptation for auto dr (target ~55% basin escape)
+            if dr_is_auto:
+                same_basin = abs(
+                    e_trial - e_current
+                ) <= resolved_energy_tol and comparator.looks_like(a_trial, a_current)
+                rm_lr = 0.25 / ((iteration + 4.0) ** 0.5)
+                # same_basin=1 -> increase dr; same_basin=0 -> decrease dr toward 45% same-basin
+                dr_base = float(
+                    np.clip(
+                        dr_base * np.exp(rm_lr * ((1.0 if same_basin else 0.0) - 0.45)),
+                        dr_min_bound,
+                        dr_max_bound,
+                    )
+                )
+
             # Fitness-based acceptance criterion
             accept = False
             if fitness_trial > fitness_current:
@@ -1049,22 +1125,33 @@ def bh_go(
                     fitness_trial,
                     verbosity=verbosity,
                 )
-            elif temperature > 0.0:
-                # Metropolis acceptance based on fitness difference
+            else:
                 fitness_diff = fitness_trial - fitness_current
-                acceptance_prob = np.exp(fitness_diff / temperature)
-                accept = rng.random() < acceptance_prob
+                if temp_is_auto and fitness_diff < -1e-6:
+                    uphill_mag = abs(float(fitness_diff))
+                    uphill_ema = (
+                        uphill_mag
+                        if uphill_ema is None
+                        else 0.80 * uphill_ema + 0.20 * uphill_mag
+                    )
+                    # Target ~45% uphill Metropolis acceptance: T = |dE| / (-ln 0.45)
+                    temp_val = float(np.clip(1.25 * uphill_ema, 0.02, 5.0))
+                if temp_val > 0.0:
+                    acceptance_prob = float(
+                        np.exp(np.clip(fitness_diff / temp_val, -100.0, 0.0))
+                    )
+                    accept = bool(rng.random() < acceptance_prob)
 
-                log_debug_v(
-                    logger,
-                    "Iteration %d: Metropolis test "
-                    "(fitness_diff: %.4f, acceptance_prob: %.4f, accept: %s)",
-                    iteration,
-                    fitness_diff,
-                    acceptance_prob,
-                    accept,
-                    verbosity=verbosity,
-                )
+                    log_debug_v(
+                        logger,
+                        "Iteration %d: Metropolis test "
+                        "(fitness_diff: %.4f, acceptance_prob: %.4f, accept: %s)",
+                        iteration,
+                        fitness_diff,
+                        acceptance_prob,
+                        accept,
+                        verbosity=verbosity,
+                    )
 
             if accept:
                 profile_counters["accepted"] += 1
@@ -1121,7 +1208,9 @@ def bh_go(
             return []
 
         result_minima = (
-            filter_unique_minima(all_minima, energy_tolerance, comparer=comparator)
+            filter_unique_minima(
+                all_minima, resolved_energy_tol, comparer=comparator, fmax=fmax
+            )
             if deduplicate
             else all_minima
         )

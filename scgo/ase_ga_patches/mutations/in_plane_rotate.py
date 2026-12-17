@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 
+from typing import Any
+
 import numpy as np
+from ase import Atoms
 from ase.geometry import find_mic
 
 from scgo.ase_ga_patches._tag_gather import (
@@ -16,6 +19,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _accept_connected_kwargs,
     _filter_unique_tags,
     _mutation_steric_score,
+    lift_positions_clear_of_slab,
     split_slab_and_mobile,
 )
 from scgo.system_types import SystemType
@@ -24,7 +28,7 @@ from scgo.utils.geometry_math import rotation_matrix_axis_angle
 __all__ = ["InPlaneRotateMutation"]
 
 
-def _unwrap_mobile_cluster_pbc(atoms) -> None:
+def _unwrap_mobile_cluster_pbc(atoms: Atoms) -> None:
     """MIC-unwrap a finite mobile cluster across PBC without splitting moieties."""
     n = len(atoms)
     if n <= 1:
@@ -87,16 +91,16 @@ class InPlaneRotateMutation(MutationOperator):
 
     def __init__(
         self,
-        blmin,
-        n_top,
+        blmin: Any,
+        n_top: int | None,
         system_type: SystemType,
         surface_normal_axis: int = 2,
         min_angle: float = 0.25,
-        target_tags=None,
-        rng=None,
+        target_tags: Any = None,
+        rng: Any = None,
         verbose: bool = False,
         max_inner_attempts: int = 24,
-    ):
+    ) -> None:
         self._init_operator(
             verbose,
             rng,
@@ -123,7 +127,7 @@ class InPlaneRotateMutation(MutationOperator):
         max_angles = max(1, min(int(self.max_inner_attempts), len(angles)))
         return angles[:max_angles]
 
-    def mutate(self, atoms):
+    def mutate(self, atoms: Atoms) -> Atoms | None:
         slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
         if n_mobile == 0 or not self.blmin:
             return None
@@ -149,8 +153,6 @@ class InPlaneRotateMutation(MutationOperator):
 
         axis = np.zeros(3, dtype=float)
         axis[self.surface_normal_axis] = 1.0
-        in_plane = [i for i in range(3) if i != self.surface_normal_axis]
-        rescue_offset = 0.5 * min(self.blmin.values())
         accept_kwargs = _accept_connected_kwargs(self, slab)
 
         ranked: list[tuple[float, np.ndarray]] = []
@@ -171,19 +173,19 @@ class InPlaneRotateMutation(MutationOperator):
             if accepted is not None:
                 return slab + accepted
 
-            if self._policy.uses_surface and rescue_offset > 0.0:
-                for dx in (0.0, rescue_offset, -rescue_offset):
-                    for dy in (0.0, rescue_offset, -rescue_offset):
-                        if dx == 0.0 and dy == 0.0:
-                            continue
-                        rescue = newpos.copy()
-                        rescue[mask, in_plane[0]] += dx
-                        rescue[mask, in_plane[1]] += dy
-                        mutant.set_positions(rescue, apply_constraint=False)
-                        accepted = _accept_connected_candidate(
-                            top, mutant, **accept_kwargs
-                        )
-                        if accepted is not None:
-                            return slab + accepted
+            if self._policy.uses_surface and self.test_dist_to_slab and len(slab) > 0:
+                lifted = lift_positions_clear_of_slab(
+                    newpos,
+                    numbers,
+                    slab,
+                    self.blmin,
+                    surface_normal_axis=self.surface_normal_axis,
+                    movable_mask=mask,
+                )
+                if not np.array_equal(lifted, newpos):
+                    mutant.set_positions(lifted, apply_constraint=False)
+                    accepted = _accept_connected_candidate(top, mutant, **accept_kwargs)
+                    if accepted is not None:
+                        return slab + accepted
 
         return None

@@ -1,8 +1,9 @@
-"""Heuristic checks for whether adsorbate fragments can be placed on a core."""
+"""Spherical solid-angle packing feasibility checks for adsorbate placement."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import asin, cos, floor, pi
 
 import numpy as np
 from ase import Atoms
@@ -11,9 +12,14 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius, get_vdw_radius
 from scgo.utils.messages import validation_context_prefix
 
+# Tammes spherical-cap packing efficiency on S^2 (covers tetrahedral N=4 at ~0.84
+# down to multi-ligand coordination shells around ~0.78).
+_SPHERICAL_CAP_PACKING_EFFICIENCY: float = 0.82
+_CORE_PACKING_FRACTION: float = 0.52
+
 
 def estimate_fragment_footprint_radius(fragment: Atoms, anchor_index: int = 0) -> float:
-    """Estimate minimum separation radius (Å) for placing a rigid fragment."""
+    """Estimate total bounding separation radius (Å) for placing a rigid fragment."""
     if len(fragment) == 0:
         return 0.0
     if not (0 <= anchor_index < len(fragment)):
@@ -29,10 +35,76 @@ def estimate_fragment_footprint_radius(fragment: Atoms, anchor_index: int = 0) -
     return max_extent + vdw_pad
 
 
-def _estimate_symbol_sphere_radius(symbols: Sequence[str]) -> float:
-    if not symbols:
+def _estimate_lateral_steric_radius(fragment: Atoms, anchor_index: int = 0) -> float:
+    """Estimate lateral radius perpendicular to the radial anchor->substituent axis."""
+    if len(fragment) == 0:
         return 0.0
-    return max(get_covalent_radius(s) for s in symbols)
+    symbols = fragment.get_chemical_symbols()
+    pos = fragment.get_positions()
+    anchor = pos[int(anchor_index)]
+    rel = pos - anchor
+    dists = np.linalg.norm(rel, axis=1)
+    if len(fragment) == 1 or float(np.max(dists)) <= 1e-8:
+        return 0.80 * get_vdw_radius(symbols[int(anchor_index)])
+
+    # Outward axis is the mean unit vector from anchor to non-zero atoms
+    nonzero = dists > 1e-8
+    unit_vecs = rel[nonzero] / dists[nonzero, None]
+    mean_dir = np.sum(unit_vecs, axis=0)
+    dir_norm = float(np.linalg.norm(mean_dir))
+    axis = mean_dir / dir_norm if dir_norm > 1e-6 else unit_vecs[0]
+
+    # Lateral offset perpendicular to outward binding axis + clash radius
+    proj = (rel @ axis)[:, None] * axis[None, :]
+    perp = np.linalg.norm(rel - proj, axis=1)
+    atom_steric = np.array([0.80 * get_vdw_radius(s) for s in symbols], dtype=float)
+    return float(np.max(perp + atom_steric))
+
+
+def estimate_core_site_capacity(
+    core_symbols: Sequence[str],
+    adsorbate_fragments: Sequence[Atoms] | None = None,
+    adsorbate_fragment_lengths: Sequence[int] | None = None,
+) -> int:
+    """Estimate maximum non-clashing ligand capacity via spherical solid-angle packing."""
+    n_core = len(core_symbols)
+    if n_core <= 0:
+        return 0
+    core_radii = [get_covalent_radius(s) for s in core_symbols]
+    r_core_rms = float(np.sqrt(np.mean(np.square(core_radii))))
+    r_core_sphere = r_core_rms * ((n_core / _CORE_PACKING_FRACTION) ** (1.0 / 3.0))
+
+    if adsorbate_fragments is not None and len(adsorbate_fragments) > 0:
+        anchor_radii = [
+            get_covalent_radius(frag.get_chemical_symbols()[0])
+            for frag in adsorbate_fragments
+            if len(frag) > 0
+        ]
+        lat_radii = [
+            _estimate_lateral_steric_radius(frag, 0)
+            for frag in adsorbate_fragments
+            if len(frag) > 0
+        ]
+        r_anchor = float(np.mean(anchor_radii)) if anchor_radii else 0.70
+        r_lat = float(np.mean(lat_radii)) if lat_radii else 1.20
+    else:
+        # Geometry-agnostic fallback from fragment atom counts
+        lengths = (
+            [max(1, int(x)) for x in adsorbate_fragment_lengths if int(x) > 0]
+            if adsorbate_fragment_lengths
+            else [1]
+        )
+        mean_len = float(np.mean(lengths))
+        r_anchor = 0.65
+        # Monatomic/linear small ligands pack compactly; branched polyatomics subtend wider cones
+        r_lat = 1.05 + 0.18 * max(0.0, mean_len - 1.0) ** 0.75
+
+    r_shell = r_core_sphere + r_anchor
+    sin_half = min(0.96, max(0.15, r_lat / max(2.0 * r_shell, 1e-6)))
+    theta = asin(sin_half)
+    omega = max(1e-6, 2.0 * pi * (1.0 - cos(theta)))
+    raw_cap = floor((4.0 * pi * _SPHERICAL_CAP_PACKING_EFFICIENCY) / omega)
+    return max(2, raw_cap)
 
 
 def validate_adsorbate_placement_feasibility(
@@ -42,11 +114,7 @@ def validate_adsorbate_placement_feasibility(
     *,
     context: str = "",
 ) -> None:
-    """Raise :class:`~scgo.exceptions.SCGOValidationError` when fragment count likely exceeds placement capacity.
-
-    This is a fast, geometry-agnostic heuristic used before global optimization.
-    It does not replace runtime placement validation.
-    """
+    """Raise :class:`~scgo.exceptions.SCGOValidationError` when fragment solid angle exceeds core surface capacity."""
     prefix = validation_context_prefix(context)
     lengths = [n for n in (int(x) for x in adsorbate_fragment_lengths) if n > 0]
     n_frags = len(lengths)
@@ -59,37 +127,30 @@ def validate_adsorbate_placement_feasibility(
         if n_frags == 1:
             return
         if adsorbate_fragments is not None and len(adsorbate_fragments) == n_frags:
-            radii = [
-                estimate_fragment_footprint_radius(frag) for frag in adsorbate_fragments
+            lat_radii = [
+                _estimate_lateral_steric_radius(frag, 0) for frag in adsorbate_fragments
             ]
-            min_sep = 2.0 * max(radii) if radii else 0.0
-            span = sum(2.0 * r for r in radii) + max(0, n_frags - 1) * min_sep
-            if span > 40.0:
+            # 2D packing disk diameter needed for n_frags lateral footprints
+            total_area = sum(pi * (r**2) for r in lat_radii)
+            equiv_diameter = 2.0 * float(np.sqrt(total_area / (0.55 * pi)))
+            if equiv_diameter > 60.0:
                 raise SCGOValidationError(
                     f"{prefix}adsorbate-only system with {n_frags} fragments appears "
-                    f"too extended for reliable placement (estimated span {span:.1f} Å)."
+                    f"too extended for reliable placement (packing diameter {equiv_diameter:.1f} Å)."
                 )
         return
 
-    max_by_size = max(min(n_core, 2), (n_core + 1) // 2)
-
-    if n_frags > max_by_size:
+    capacity = estimate_core_site_capacity(
+        core_symbols,
+        adsorbate_fragments=(
+            adsorbate_fragments
+            if adsorbate_fragments is not None and len(adsorbate_fragments) == n_frags
+            else None
+        ),
+        adsorbate_fragment_lengths=lengths,
+    )
+    if n_frags > capacity:
         raise SCGOValidationError(
             f"{prefix}cannot place {n_frags} adsorbate fragments on a core with "
-            f"{n_core} atoms: heuristic site capacity is about {max_by_size}."
+            f"{n_core} atoms: heuristic site capacity is about {capacity}."
         )
-
-    if adsorbate_fragments is not None and len(adsorbate_fragments) == n_frags:
-        core_radius = _estimate_symbol_sphere_radius(core_symbols) * (
-            n_core ** (1.0 / 3.0)
-        )
-        frag_radii = [
-            estimate_fragment_footprint_radius(frag) for frag in adsorbate_fragments
-        ]
-        largest_frag = max(frag_radii) if frag_radii else 0.0
-        if largest_frag > 2.5 * core_radius and n_frags > 1:
-            raise SCGOValidationError(
-                f"{prefix}largest adsorbate fragment footprint ({largest_frag:.1f} Å) "
-                f"is large compared to the {n_core}-atom core; multiple fragments "
-                "are unlikely to fit without overlap."
-            )

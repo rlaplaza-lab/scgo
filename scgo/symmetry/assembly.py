@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from math import pi, sin
 from typing import Any
 
@@ -12,13 +12,19 @@ import numpy as np
 from ase import Atoms
 from ase.cluster import Icosahedron, Octahedron
 from ase.data import atomic_numbers as _symbol_to_z
-from ase.data import covalent_radii as _covalent_radii
 from numpy.random import Generator
+from scipy.optimize import minimize
 from scipy.spatial.distance import pdist, squareform
 
+from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import get_covalent_radius_by_z
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    CONNECTIVITY_FACTOR,
+)
 from scgo.symmetry.analyze import ClusterSymmetry, analyze_positions
-from scgo.symmetry.child_geometry import _is_graph_connected
+from scgo.symmetry.child_geometry import child_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
     _group_order_hint,
@@ -26,6 +32,9 @@ from scgo.symmetry.policy import (
     normalize_point_group,
     require_point_group_label,
 )
+from scgo.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 _UNSET = object()
 
@@ -100,32 +109,111 @@ def check_composition_compatible_with_point_group(
         )
 
 
-def _unique_z_index(zs: list[int]) -> int | None:
-    """Index of the sole atom whose Z appears once, else ``None``."""
+def _build_linear_axial_cluster(
+    zs: list[int],
+    symbols: list[str],
+    point_group: str,
+    rng: Generator,
+    *,
+    cell_side: float,
+    tol: float,
+    validate_fn: Callable[[Atoms], bool] | None,
+    apply_tags: bool = True,
+) -> Atoms:
+    """Constructive 1D axial builder along z-hat for ``Cinfv`` and ``Dinfh``."""
+    pg = require_point_group_label(point_group)
+    n = len(zs)
     counts = Counter(zs)
-    uniques = [z for z, c in counts.items() if c == 1]
-    if len(uniques) != 1:
-        return None
-    return zs.index(uniques[0])
+    odd_zs = [z for z, c in counts.items() if c % 2 == 1]
+    if pg == "Dinfh" and len(odd_zs) > 1:
+        raise SCGOValidationError(
+            f"Stoichiometry {symbols} violates Dinfh inversion parity "
+            f"(>1 element with odd count)."
+        )
 
+    by_z: dict[int, list[int]] = {}
+    for idx, z in enumerate(zs):
+        by_z.setdefault(int(z), []).append(idx)
 
-def _is_water_ohh(zs: list[int]) -> bool:
-    return len(zs) == 3 and sorted(zs) == [1, 1, 8]
+    for _trial in range(8):
+        xyz = np.zeros((n, 3), dtype=np.float64)
+        if pg == "Dinfh":
+            pair_pool: list[int] = []
+            center_z: int | None = odd_zs[0] if odd_zs else None
+            for z, c in sorted(counts.items()):
+                pair_pool.extend([z] * (c // 2))
+            if len(pair_pool) > 1:
+                pair_pool = [pair_pool[int(i)] for i in rng.permutation(len(pair_pool))]
 
+            used_offsets: dict[int, int] = {}
+            z_cursor = 0.0
+            prev_z_num: int | None = None
+            if center_z is not None:
+                c_idx = by_z[center_z][0]
+                used_offsets[center_z] = 1
+                xyz[c_idx, 2] = 0.0
+                prev_z_num = center_z
 
-def _covalent_radius_z(z: int) -> float:
-    r = float(_covalent_radii[int(z)])
-    if not np.isfinite(r) or r <= 0.0:
-        return 1.2
-    return r
+            for k, pz in enumerate(pair_pool):
+                off = used_offsets.get(pz, 0)
+                idx_pos = by_z[pz][off]
+                idx_neg = by_z[pz][off + 1]
+                used_offsets[pz] = off + 2
+                bond_scale = 0.90 + 0.18 * float(rng.random())
+                if k == 0 and prev_z_num is None:
+                    half_bond = 0.5 * bond_scale * (2.0 * get_covalent_radius_by_z(pz))
+                    z_cursor = half_bond
+                else:
+                    ref_z = pz if prev_z_num is None else prev_z_num
+                    z_cursor += bond_scale * (
+                        get_covalent_radius_by_z(ref_z) + get_covalent_radius_by_z(pz)
+                    )
+                xyz[idx_pos, 2] = z_cursor
+                xyz[idx_neg, 2] = -z_cursor
+                prev_z_num = pz
+        else:
+            order = [int(i) for i in rng.permutation(n)]
+            xyz[order[0], 2] = 0.0
+            z_cursor = 0.0
+            for pos_i in range(1, n):
+                prev_i = order[pos_i - 1]
+                curr_i = order[pos_i]
+                # Asymmetric bond scales ensure Cinfv diversity and break inversion when n >= 3
+                bond_scale = 0.86 + 0.24 * float(rng.random())
+                z_cursor += bond_scale * (
+                    get_covalent_radius_by_z(zs[prev_i])
+                    + get_covalent_radius_by_z(zs[curr_i])
+                )
+                xyz[curr_i, 2] = z_cursor
+            xyz[:, 2] -= float(np.mean(xyz[:, 2]))
+
+        try:
+            return _finalize_symmetric_atoms(
+                zs,
+                symbols,
+                xyz,
+                pg,
+                cell_side=cell_side,
+                tol=tol,
+                validate_fn=validate_fn,
+                apply_tags=apply_tags,
+            )
+        except SCGOValidationError:
+            continue
+
+    raise SCGOValidationError(
+        f"Failed to assemble a valid {pg!r} linear cluster for {symbols}"
+    )
 
 
 def _typical_bond(zs: list[int], *, pair: tuple[int, int] | None = None) -> float:
     """Nearest-neighbor length (~0.95 × Cordero sum) for metal ideal seeds."""
     if pair is not None:
         i, j = pair
-        return 0.95 * (_covalent_radius_z(zs[i]) + _covalent_radius_z(zs[j]))
-    mean_r = float(np.mean([_covalent_radius_z(z) for z in zs]))
+        return 0.95 * (
+            get_covalent_radius_by_z(zs[i]) + get_covalent_radius_by_z(zs[j])
+        )
+    mean_r = float(np.mean([get_covalent_radius_by_z(z) for z in zs]))
     return 0.95 * 2.0 * mean_r
 
 
@@ -143,7 +231,7 @@ def _mono_metal_ase_seed_positions(
     pg = require_point_group_label(point_group)
     n = len(zs)
     pt_z = int(_symbol_to_z["Pt"])
-    scale = _covalent_radius_z(int(zs[0])) / _covalent_radius_z(pt_z)
+    scale = get_covalent_radius_by_z(int(zs[0])) / get_covalent_radius_by_z(pt_z)
     if pg in ("Oh", "O"):
         for length in range(1, 8):
             max_cutoff = (length - 1) // 2
@@ -173,136 +261,8 @@ def _ideal_seed_positions(
     zs: list[int],
     point_group: str,
 ) -> np.ndarray | None:
-    """Known-good seeds for a few (stoichiometry, group) pairs.
-
-    Metal seeds size themselves from covalent radii so connectivity validation
-    can pass.
-    """
-    pg = require_point_group_label(point_group)
-    n = len(zs)
-    if pg == "C2v" and n == 3:
-        if _is_water_ohh(zs):
-            oxygen = np.array([0.0, 0.0, 0.1173], dtype=np.float64)
-            hydrogens = [
-                np.array([0.0, 0.7572, -0.4692], dtype=np.float64),
-                np.array([0.0, -0.7572, -0.4692], dtype=np.float64),
-            ]
-            pts: np.ndarray = np.zeros((3, 3), dtype=np.float64)
-            h_i = 0
-            for i, z in enumerate(zs):
-                if z == 8:
-                    pts[i] = oxygen
-                else:
-                    pts[i] = hydrogens[h_i]
-                    h_i += 1
-            return pts
-        apex_i = _unique_z_index(zs)
-        if apex_i is None:
-            return None
-        base_idx = [i for i in range(3) if i != apex_i]
-        bond = _typical_bond(zs, pair=(apex_i, base_idx[0]))
-        half = 0.79 * bond
-        drop = 0.25 * bond
-        pts = np.zeros((3, 3), dtype=np.float64)
-        pts[apex_i] = np.array([0.0, 0.0, 0.35 * bond], dtype=np.float64)
-        pts[base_idx[0]] = np.array([0.0, half, -drop], dtype=np.float64)
-        pts[base_idx[1]] = np.array([0.0, -half, -drop], dtype=np.float64)
-        return pts
-    if pg in ("Td", "T") and n == 4 and len(set(zs)) == 1:
-        bond = _typical_bond(zs)
-        a = bond / (2.0 * np.sqrt(2.0))
-        return np.array(
-            [
-                [a, a, a],
-                [a, -a, -a],
-                [-a, a, -a],
-                [-a, -a, a],
-            ],
-            dtype=np.float64,
-        )
-    if pg in ("Td", "T") and n == 5:
-        counts = Counter(zs)
-        if sorted(counts.values()) != [1, 4]:
-            return None
-        center_i = _unique_z_index(zs)
-        if center_i is None:
-            return None
-        ligand_i = next(i for i in range(5) if i != center_i)
-        bond = _typical_bond(zs, pair=(center_i, ligand_i))
-        a = bond / np.sqrt(3.0)
-        corners = [
-            np.array([a, a, a], dtype=np.float64),
-            np.array([a, -a, -a], dtype=np.float64),
-            np.array([-a, a, -a], dtype=np.float64),
-            np.array([-a, -a, a], dtype=np.float64),
-        ]
-        pts = np.zeros((5, 3), dtype=np.float64)
-        corner_i = 0
-        for i in range(5):
-            if i == center_i:
-                pts[i] = 0.0
-            else:
-                pts[i] = corners[corner_i]
-                corner_i += 1
-        return pts
-    if pg in ("Oh", "O") and n == 6 and len(set(zs)) == 1:
-        bond = _typical_bond(zs)
-        a = bond / np.sqrt(2.0)
-        return np.array(
-            [
-                [a, 0.0, 0.0],
-                [-a, 0.0, 0.0],
-                [0.0, a, 0.0],
-                [0.0, -a, 0.0],
-                [0.0, 0.0, a],
-                [0.0, 0.0, -a],
-            ],
-            dtype=np.float64,
-        )
-    if pg == "D3h" and n == 3 and len(set(zs)) == 1:
-        bond = _typical_bond(zs)
-        a = bond / np.sqrt(3.0)
-        return np.array(
-            [
-                [a, 0.0, 0.0],
-                [-0.5 * a, 0.5 * np.sqrt(3.0) * a, 0.0],
-                [-0.5 * a, -0.5 * np.sqrt(3.0) * a, 0.0],
-            ],
-            dtype=np.float64,
-        )
-    if pg == "C3v" and n == 4:
-        counts = Counter(zs)
-        if sorted(counts.values()) != [1, 3]:
-            return None
-        apex_i = _unique_z_index(zs)
-        if apex_i is None:
-            return None
-        base_idx = [i for i in range(4) if i != apex_i]
-        bond = _typical_bond(zs, pair=(apex_i, base_idx[0]))
-        h = 0.65 * bond
-        r = bond * np.sqrt(max(1.0 - 0.65**2, 0.25))
-        z_base = -0.2 * bond
-        pts = np.zeros((4, 3), dtype=np.float64)
-        pts[apex_i] = np.array([0.0, 0.0, h + z_base], dtype=np.float64)
-        base = [
-            np.array([r, 0.0, z_base], dtype=np.float64),
-            np.array([-0.5 * r, 0.5 * np.sqrt(3.0) * r, z_base], dtype=np.float64),
-            np.array([-0.5 * r, -0.5 * np.sqrt(3.0) * r, z_base], dtype=np.float64),
-        ]
-        for j, bi in enumerate(base_idx):
-            pts[bi] = base[j]
-        return pts
-    if pg == "Cs" and n >= 2:
-        pts = np.zeros((n, 3), dtype=np.float64)
-        x = 0.0
-        pts[0, 1] = 0.05 * _typical_bond(zs, pair=(0, min(1, n - 1)))
-        for i in range(1, n):
-            bond = _typical_bond(zs, pair=(i - 1, i))
-            x += bond
-            pts[i, 0] = x
-            pts[i, 1] = 0.08 * bond * (1 if i % 2 else -1)
-        return pts
-    return _mono_metal_ase_seed_positions(zs, pg)
+    """Analytical mono-metal ASE polyhedral scaffold when Wyckoff plans are unavailable."""
+    return _mono_metal_ase_seed_positions(zs, point_group)
 
 
 def _chamber_interior_axis(site: Any, rng: Generator) -> tuple[np.ndarray, float]:
@@ -348,23 +308,13 @@ def _sample_wyckoff_au_position(
 
     projector = np.asarray(site.projector, dtype=np.float64)
     chamber = np.asarray(site.chamber, dtype=np.float64)
+    c0, mu0 = _chamber_interior_axis(site, rng)
     if dof == 1:
-        c0, _ = _chamber_interior_axis(site, rng)
         flip = (rng.random() < 0.5) if sign is None else (sign < 0)
         return (-c0 if flip else c0) * float(scale)
 
     if chamber.size == 0:
-        for _ in range(32):
-            raw = rng.normal(size=3)
-            cand = projector @ raw if projector.size else raw
-            nrm = float(np.linalg.norm(cand))
-            if nrm > 1e-8:
-                return (cand / nrm) * float(scale)
-        raise RuntimeError(
-            f"Wyckoff site {getattr(site, 'label', '?')!r} produced a zero AU position"
-        )
-
-    c0, mu0 = _chamber_interior_axis(site, rng)
+        return c0 * float(scale)
 
     raw_global = rng.normal(size=(32, 3))
     sigmas = rng.uniform(0.25, 1.25, size=(16, 1))
@@ -414,14 +364,28 @@ def _z_reorder_indices(
     return perm
 
 
-def _rescale_min_pairwise(xyz: np.ndarray, target_nn: float) -> np.ndarray:
-    """Isotropically scale so the nearest-neighbor distance equals ``target_nn``."""
+def _rescale_min_pairwise(
+    xyz: np.ndarray,
+    target_nn: float,
+    zs: Sequence[int] | None = None,
+) -> np.ndarray:
+    """Isotropically scale so the minimum pair-radii ratio ``d_ij / (r_i + r_j)`` is ``0.95``."""
     if len(xyz) < 2:
         return xyz
-    dmin = float(pdist(xyz).min())
-    if dmin < 1e-12:
+    dists = pdist(xyz)
+    if float(dists.min()) < 1e-12:
         raise RuntimeError("assembled positions have coincident atoms")
-    return xyz * (float(target_nn) / dmin)
+    if zs is not None and len(zs) == len(xyz):
+        radii = np.asarray(
+            [get_covalent_radius_by_z(int(z)) for z in zs], dtype=np.float64
+        )
+        iu, ju = np.triu_indices(len(xyz), k=1)
+        r_sum = radii[iu] + radii[ju]
+        min_ratio = float(np.min(dists / np.maximum(r_sum, 1e-9)))
+        if min_ratio < 1e-12:
+            raise RuntimeError("assembled positions have coincident atoms")
+        return xyz * (0.95 / min_ratio)
+    return xyz * (float(target_nn) / float(dists.min()))
 
 
 def _orbit_radius_hint(multiplicity: int, target_nn: float) -> float:
@@ -437,15 +401,14 @@ def _orbit_radius_hint(multiplicity: int, target_nn: float) -> float:
 def _mst_bottleneck_and_bridges(
     n: int,
     norm_dist_mat: np.ndarray,
-) -> tuple[float, float, list[tuple[int, int, float]]]:
+) -> tuple[float, list[tuple[int, int, float]]]:
     """Prim's MST over ``d_ij / cutoff_ij``; connected iff ``max_weight <= 1``."""
     in_tree = np.zeros(n, dtype=bool)
     in_tree[0] = True
     min_w = norm_dist_mat[0].copy()
     parent = np.zeros(n, dtype=np.intp)
     max_w = 0.0
-    excess = 0.0
-    bridges: list[tuple[int, int, float]] = []
+    mst_edges: list[tuple[int, int, float]] = []
     for _ in range(n - 1):
         masked = np.where(in_tree, np.inf, min_w)
         v = int(np.argmin(masked))
@@ -454,14 +417,12 @@ def _mst_bottleneck_and_bridges(
         in_tree[v] = True
         if w > max_w:
             max_w = w
-        if w > 1.0:
-            excess += w - 1.0
-            bridges.append((u, v, w))
+        mst_edges.append((u, v, w))
         row_v = norm_dist_mat[v]
         better = (~in_tree) & (row_v < min_w)
         min_w[better] = row_v[better]
         parent[better] = v
-    return max_w, excess, bridges
+    return max_w, mst_edges
 
 
 def _initial_free_scales(
@@ -555,12 +516,14 @@ def _pack_wyckoff_plan_connected(
     pool_size: int = _WYCKOFF_GEOMETRY_POOL_SIZE,
     eval_budget: list[int] | None = None,
 ) -> list[np.ndarray]:
-    """Search AU radial scales so assembled orbits form one covalent component.
+    """Optimize Wyckoff AU radial scales via linear-basis L-BFGS-B packing.
 
-    Uses Weyl-chamber interior directions, shell-stratified initial radii, and
-    Minimum Spanning Tree bridge + ``dmin``-pinch guided radial updates.
-    Collects up to ``pool_size`` connected geometries across distinct angular
-    trials so the caller can pick among them and retry finalization.
+    Because assembled orbit coordinates are affine-linear in the free radial
+    scales ``s = (s_1, ..., s_K)`` for fixed Weyl-chamber unit directions
+    (``X(s) = X_0 + sum_k s_k B_k``), each angular trial calls ``plan.assemble``
+    only ``K + 1`` times to extract the basis ``(X_0, B_k)`` and then solves a
+    smooth pair-radii-normalized clash + MST-connectivity objective in pure
+    NumPy via ``L-BFGS-B``.
     """
     orbits = list(plan.orbits)
     free_orbits = [o for o in orbits if int(o.degrees_of_freedom) > 0]
@@ -569,25 +532,20 @@ def _pack_wyckoff_plan_connected(
         return []
 
     n = len(zs)
-    radii = np.asarray([_covalent_radius_z(z) for z in zs], dtype=np.float64)
+    radii = np.asarray([get_covalent_radius_by_z(z) for z in zs], dtype=np.float64)
     iu, ju = np.triu_indices(n, k=1)
-    bond_cutoffs = 1.2 * (radii[iu] + radii[ju])
+    r_sum_pairs = radii[iu] + radii[ju]
+    clash_floor_pairs = (BLMIN_RATIO_DEFAULT + 0.02) * r_sum_pairs
+    soft_min_pairs = 0.80 * r_sum_pairs
+    bond_cutoffs = CONNECTIVITY_FACTOR * r_sum_pairs
+    soft_bond_pairs = 1.15 * r_sum_pairs
 
-    raw_free_idx_list: list[int] = []
-    fi = 0
-    for orbit in orbits:
-        mult = int(orbit.multiplicity)
-        if int(orbit.degrees_of_freedom) == 0:
-            raw_free_idx_list.extend([-1] * mult)
-        else:
-            raw_free_idx_list.extend([fi] * mult)
-            fi += 1
-    raw_free_idx = np.asarray(raw_free_idx_list, dtype=np.intp)
     perm: np.ndarray | None = None
-    reord_free_idx: np.ndarray | None = None
+    lo = 0.18 * float(target_nn)
+    hi = 6.0 * float(target_nn)
+    bounds = [(lo, hi)] * n_free
+    max_lbfgs_iter = min(25, max(10, int(scale_steps)))
 
-    lo = 0.2 * float(target_nn)
-    hi = 5.5 * float(target_nn)
     pool: list[np.ndarray] = []
     target_pool = max(1, int(pool_size))
 
@@ -611,208 +569,147 @@ def _pack_wyckoff_plan_connected(
                 unit = _sample_wyckoff_au_position(site, 1.0, rng, sign=sgn)
             else:
                 unit = _sample_wyckoff_au_position(site, 1.0, rng)
-            unit = unit / float(np.linalg.norm(unit))
+            unit = unit / max(float(np.linalg.norm(unit)), 1e-12)
             directions.append(unit)
             free_dirs.append(unit)
 
-        found_in_trial = False
-        for init_i in range(3):
-            if eval_budget is not None and eval_budget[0] <= 0:
-                return pool
-            base = _initial_free_scales(orbits, free_dirs, sites, target_nn, rng)
-            if init_i == 0:
-                scales = base
-            elif init_i == 1:
-                scales = 0.70 * base + 0.30 * float(np.median(base))
-            else:
-                scales = base * (0.65 + 0.70 * rng.random(n_free))
-            best_scales = scales.copy()
-            best_score = float("inf")
-            best_bridges: list[tuple[int, int, float]] = []
-            best_clash_orbits: tuple[int, int] = (-1, -1)
-            best_scale_fac = 1.0
-            best_radii_atom: np.ndarray | None = None
-            best_conn_xyz: np.ndarray | None = None
-            best_conn_compact = float("inf")
-            post_conn_steps = 0
-
-            for _step in range(scale_steps):
-                if eval_budget is not None:
-                    if eval_budget[0] <= 0:
-                        if best_conn_xyz is not None:
-                            pool.append(best_conn_xyz)
-                        return pool
-                    eval_budget[0] -= 1
-                au_rows: list[np.ndarray] = []
-                free_i = 0
-                for direction in directions:
-                    if direction is None:
-                        au_rows.append(np.zeros(3, dtype=np.float64))
-                    else:
-                        au_rows.append(direction * float(scales[free_i]))
-                        free_i += 1
-                try:
-                    analysis = plan.assemble(
-                        np.asfortranarray(np.vstack(au_rows), dtype=np.float64)
-                    )
-                    raw = np.asarray(analysis.frame_xyz, dtype=np.float64)
-                    if perm is None:
-                        assembled_zs = [int(z) for z in analysis.atomic_numbers]
-                        if len(assembled_zs) != len(raw):
-                            raise SCGOValidationError(
-                                "Wyckoff assemble size mismatch vs requested composition"
-                            )
-                        perm = _z_reorder_indices(assembled_zs, zs)
-                        reord_free_idx = raw_free_idx[perm]
-                    reordered = raw[perm]
-                    if n >= 2:
-                        raw_d = pdist(reordered)
-                        min_pair_k = int(np.argmin(raw_d))
-                        dmin = float(raw_d[min_pair_k])
-                        if dmin < 1e-12:
-                            raise RuntimeError(
-                                "assembled positions have coincident atoms"
-                            )
-                        scale_fac = float(target_nn) / dmin
-                        xyz = reordered * scale_fac
-                        scaled_d = raw_d * scale_fac
-                        norm_d = scaled_d / bond_cutoffs
-                        norm_mat = squareform(norm_d)
-                        max_w, excess, bridges = _mst_bottleneck_and_bridges(
-                            n, norm_mat
-                        )
-                        connected = max_w <= 1.0
-                        compact = float(norm_d.mean())
-                    else:
-                        xyz = reordered
-                        connected = True
-                        excess = 0.0
-                        compact = 0.0
-                        bridges = []
-                        min_pair_k = 0
-                        scale_fac = 1.0
-                except (RuntimeError, ValueError, SCGOValidationError):
-                    if _step == 0:
-                        break
-                    scales = np.clip(
-                        best_scales * (0.85 + 0.3 * rng.random(n_free)),
-                        lo,
-                        hi,
-                    )
-                    continue
-
-                score = (0.0 if connected else (100.0 + 20.0 * excess)) + compact
-                if score < best_score:
-                    best_score = score
-                    best_scales = scales.copy()
-                    best_bridges = bridges
-                    best_scale_fac = scale_fac
-                    if n >= 2 and reord_free_idx is not None:
-                        ci, cj = int(iu[min_pair_k]), int(ju[min_pair_k])
-                        best_clash_orbits = (
-                            int(reord_free_idx[ci]),
-                            int(reord_free_idx[cj]),
-                        )
-                        centroid = xyz.mean(axis=0)
-                        best_radii_atom = np.linalg.norm(xyz - centroid, axis=1)
-                if connected:
-                    if compact < best_conn_compact:
-                        best_conn_compact = compact
-                        best_conn_xyz = xyz.copy()
-                    post_conn_steps += 1
-                    if post_conn_steps >= 4:
-                        break
-                    scales = np.clip(
-                        best_scales * (0.78 + 0.44 * rng.random(n_free)),
-                        lo,
-                        hi,
-                    )
-                    continue
-
-                if best_conn_xyz is not None:
-                    post_conn_steps += 1
-                    if post_conn_steps >= 4:
-                        break
-                    scales = np.clip(
-                        best_scales * (0.82 + 0.36 * rng.random(n_free)),
-                        lo,
-                        hi,
-                    )
-                    continue
-
-                scales = best_scales.copy()
-                if (
-                    _step % 3 != 2
-                    and best_bridges
-                    and reord_free_idx is not None
-                    and best_radii_atom is not None
-                ):
-                    co, cd = best_clash_orbits
-                    if co == cd and co >= 0 and best_scale_fac > 1.12:
-                        scales[co] *= min(best_scale_fac, 1.45) * (
-                            0.97 + 0.08 * float(rng.random())
-                        )
-                    elif co != cd and best_scale_fac > 1.12:
-                        if co == -1 and cd >= 0:
-                            scales[cd] *= min(best_scale_fac, 1.35) * (
-                                0.98 + 0.08 * float(rng.random())
-                            )
-                        elif cd == -1 and co >= 0:
-                            scales[co] *= min(best_scale_fac, 1.35) * (
-                                0.98 + 0.08 * float(rng.random())
-                            )
-                        elif co >= 0 and cd >= 0:
-                            hi_o, lo_o = (
-                                (co, cd) if scales[co] >= scales[cd] else (cd, co)
-                            )
-                            scales[hi_o] *= 1.14 + 0.08 * float(rng.random())
-                            scales[lo_o] *= 0.88 + 0.06 * float(rng.random())
-                    bu, bv, bw = max(best_bridges, key=lambda item: item[2])
-                    ou, ov = int(reord_free_idx[bu]), int(reord_free_idx[bv])
-                    ru, rv = float(best_radii_atom[bu]), float(best_radii_atom[bv])
-                    o_in, o_out = (ou, ov) if ru < rv else (ov, ou)
-                    pull = 1.0 / min(max(bw, 1.06), 1.45)
-                    if o_out >= 0:
-                        scales[o_out] *= pull * (0.96 + 0.08 * float(rng.random()))
-                    if o_in >= 0 and o_in != o_out:
-                        scales[o_in] *= min(1.20, (1.0 / pull) ** 0.5) * (
-                            0.96 + 0.08 * float(rng.random())
-                        )
-                    scales = np.clip(scales, lo, hi)
+        def _assemble_at(
+            scale_vec: np.ndarray,
+            _dirs: list[np.ndarray | None] = directions,
+        ) -> np.ndarray:
+            nonlocal perm
+            if eval_budget is not None:
+                eval_budget[0] -= 1
+            au_rows: list[np.ndarray] = []
+            k_i = 0
+            for d_vec in _dirs:
+                if d_vec is None:
+                    au_rows.append(np.zeros(3, dtype=np.float64))
                 else:
-                    scales = np.clip(
-                        best_scales * (0.78 + 0.44 * rng.random(n_free)),
-                        lo,
-                        hi,
+                    au_rows.append(d_vec * float(scale_vec[k_i]))
+                    k_i += 1
+            analysis = plan.assemble(
+                np.asfortranarray(np.vstack(au_rows), dtype=np.float64)
+            )
+            raw = np.asarray(analysis.frame_xyz, dtype=np.float64)
+            if perm is None:
+                assembled_zs = [int(z) for z in analysis.atomic_numbers]
+                if len(assembled_zs) != len(raw):
+                    raise SCGOValidationError(
+                        "Wyckoff assemble size mismatch vs requested composition"
                     )
-            if best_conn_xyz is not None:
-                pool.append(best_conn_xyz)
-                found_in_trial = True
-                if len(pool) >= target_pool:
-                    return pool
-            if found_in_trial:
-                break
+                perm = _z_reorder_indices(assembled_zs, zs)
+            return raw[perm]
+
+        s_ref = _initial_free_scales(orbits, free_dirs, sites, target_nn, rng)
+        delta_probe = 0.05 * max(float(target_nn), 1.0)
+        try:
+            x_ref = _assemble_at(s_ref)
+            basis_list: list[np.ndarray] = []
+            for k in range(n_free):
+                step_vec = s_ref.copy()
+                step_vec[k] += delta_probe
+                basis_list.append((_assemble_at(step_vec) - x_ref) / delta_probe)
+            basis = np.stack(basis_list, axis=0)  # (K, N, 3)
+            x_zero = x_ref - np.einsum("k,kni->ni", s_ref, basis)  # (N, 3)
+        except (RuntimeError, ValueError, SCGOValidationError):
+            continue
+
+        basis_diff = basis[:, iu, :] - basis[:, ju, :]  # (K, P, 3)
+        x0_diff = x_zero[iu] - x_zero[ju]  # (P, 3)
+
+        basis_cen = basis - basis.mean(axis=1, keepdims=True)
+
+        def _loss_and_grad(
+            s_vec: np.ndarray,
+            _x0_diff: np.ndarray = x0_diff,
+            _basis_diff: np.ndarray = basis_diff,
+            _x_zero: np.ndarray = x_zero,
+            _basis: np.ndarray = basis,
+            _basis_cen: np.ndarray = basis_cen,
+        ) -> tuple[float, np.ndarray]:
+            s_arr = np.asarray(s_vec, dtype=np.float64)
+            pair_vec = _x0_diff + np.einsum("k,kpi->pi", s_arr, _basis_diff)  # (P, 3)
+            d_sq = np.sum(pair_vec * pair_vec, axis=1)
+            d_val = np.sqrt(d_sq + 1e-12)
+            unit_pair = pair_vec / d_val[:, None]
+
+            # 1) Steric clash hinge: max(0, soft_min - d)^2
+            clash_viol = np.maximum(0.0, soft_min_pairs - d_val)
+            loss = float(np.sum(clash_viol * clash_viol))
+            dloss_dd = -2.0 * clash_viol  # (P,)
+
+            # 2) MST connectivity hinge over normalized ratios d / bond_cutoffs
+            if n >= 2:
+                norm_mat = squareform(d_val / bond_cutoffs)
+                np.fill_diagonal(norm_mat, np.inf)
+                _max_w, mst_edges = _mst_bottleneck_and_bridges(n, norm_mat)
+                for u, v, _w in mst_edges:
+                    # Map (u, v) to upper-triangle index p_idx
+                    a_i, b_i = (u, v) if u < v else (v, u)
+                    p_idx = a_i * n - (a_i * (a_i + 1)) // 2 + (b_i - a_i - 1)
+                    conn_viol = float(d_val[p_idx] - soft_bond_pairs[p_idx])
+                    if conn_viol > 0.0:
+                        loss += 2.0 * conn_viol * conn_viol
+                        dloss_dd[p_idx] += 4.0 * conn_viol
+
+            # 3) Mild compactness regularizer so shells stay cohesive
+            x_cur = _x_zero + np.einsum("k,kni->ni", s_arr, _basis)
+            x_cen = x_cur - x_cur.mean(axis=0, keepdims=True)
+            loss += 1e-3 * float(np.sum(x_cen * x_cen))
+
+            grad_pair = np.einsum("p,pi,kpi->k", dloss_dd, unit_pair, _basis_diff)
+            grad_comp = 2e-3 * np.einsum("ni,kni->k", x_cen, _basis_cen)
+            return loss, grad_pair + grad_comp
+
+        found_in_trial = False
+        for init_i in range(2):
+            s0 = (
+                s_ref
+                if init_i == 0
+                else np.clip(s_ref * (0.65 + 0.75 * rng.random(n_free)), lo, hi)
+            )
+            res = minimize(
+                _loss_and_grad,
+                s0,
+                method="L-BFGS-B",
+                jac=True,
+                bounds=bounds,
+                options={"maxiter": max_lbfgs_iter, "ftol": 1e-7},
+            )
+            s_opt = np.clip(np.asarray(res.x, dtype=np.float64), lo, hi)
+            xyz = x_zero + np.einsum("k,kni->ni", s_opt, basis)
+            if n >= 2:
+                d_opt = pdist(xyz)
+                min_d = float(d_opt.min())
+                if min_d < 1e-9:
+                    continue
+                alpha_min = float(np.max(clash_floor_pairs / d_opt))
+                norm_mat = squareform(d_opt / bond_cutoffs)
+                np.fill_diagonal(norm_mat, np.inf)
+                max_w, _mst_edges = _mst_bottleneck_and_bridges(n, norm_mat)
+                alpha_max = 1.0 / max(max_w, 1e-9)
+                if alpha_min <= alpha_max:
+                    alpha = float(np.clip(1.0, alpha_min * 1.01, alpha_max * 0.99))
+                    if alpha_min * 1.01 > alpha_max * 0.99:
+                        alpha = 0.5 * (alpha_min + alpha_max)
+                    cand_xyz = xyz * alpha
+                    # Re-assemble once via molsymm when budget allows so frame_xyz is exact
+                    try:
+                        cand_xyz = _assemble_at(s_opt * alpha)
+                    except (RuntimeError, ValueError, SCGOValidationError) as exc:
+                        logger.debug(
+                            "Wyckoff exact re-assemble fallback to linear basis: %s",
+                            exc,
+                        )
+                    pool.append(cand_xyz)
+                    found_in_trial = True
+                    if len(pool) >= target_pool:
+                        return pool
+                    break
+        if found_in_trial and len(pool) >= target_pool:
+            return pool
     return pool
-
-
-def _positions_look_connected(
-    zs: Sequence[int],
-    xyz: np.ndarray,
-    *,
-    factor: float = 1.2,
-) -> bool:
-    """Vectorized covalent-radii connectivity check."""
-    n = len(zs)
-    if n <= 1:
-        return True
-    pos = np.asarray(xyz, dtype=np.float64)
-    if not np.all(np.isfinite(pos)):
-        return False
-    radii = np.asarray([_covalent_radius_z(int(z)) for z in zs], dtype=np.float64)
-    iu, ju = np.triu_indices(n, k=1)
-    dists = pdist(pos)
-    bonded = dists <= float(factor) * (radii[iu] + radii[ju])
-    return _is_graph_connected(n, iu[bonded], ju[bonded])
 
 
 def _wyckoff_plan_sort_key(
@@ -850,7 +747,7 @@ def _wyckoff_pack_sort_key(
             z = int(orbit.atomic_number)
             c = max(counts.get(z, 1), 1)
             penalty += float(orbit.multiplicity) / float(c)
-        rarity_score = int(round(1000.0 * penalty))
+        rarity_score = round(1000.0 * penalty)
     sig = tuple(sorted((str(o.label), int(o.atomic_number)) for o in orbits))
     return (
         stacked_1dof,
@@ -888,13 +785,56 @@ def _finalize_symmetric_atoms(
     atoms.set_cell([cell_side, cell_side, cell_side])
     atoms.center()
     sym = _ensure_assembled_point_group(zs, atoms, point_group, tol=tol)
-    if not _positions_look_connected(zs, atoms.get_positions()):
+    if not child_geometry_ok(atoms, start=0, end=len(atoms)):
         raise SCGOValidationError("assembled cluster is not connected")
     if validate_fn is not None and not validate_fn(atoms):
         raise SCGOValidationError("validate_fn rejected assembled cluster")
     if apply_tags:
         apply_symmetry_tags(atoms, sym, target_point_group=point_group, broken=False)
     return atoms
+
+
+_MAX_WYCKOFF_PLANS = 10_000
+
+
+def _estimate_wyckoff_plan_count(
+    sites_list: Sequence[Any],
+    zs: Sequence[int],
+    *,
+    cap: int = _MAX_WYCKOFF_PLANS,
+) -> int:
+    """Exact per-species knapsack DP upper bound on ``molsymm.wyckoff_plans(pg, zs)``.
+
+    Evaluates in O(M * N * |sites|) with ~1 KB RAM so combinatorial low-order
+    groups on large multimetallic compositions never materialize millions of
+    plan objects in ``libmolsymm``.
+    """
+    if not zs or not sites_list:
+        return 0
+    fixed_mults = [
+        int(s.multiplicity) for s in sites_list if int(s.degrees_of_freedom) == 0
+    ]
+    free_mults = [
+        int(s.multiplicity) for s in sites_list if int(s.degrees_of_freedom) > 0
+    ]
+    counts = Counter(int(z) for z in zs)
+    total = 1
+    for c_z in counts.values():
+        dp = [0] * (c_z + 1)
+        dp[0] = 1
+        for m in fixed_mults:
+            for k in range(c_z, m - 1, -1):
+                dp[k] += dp[k - m]
+        for m in free_mults:
+            for k in range(m, c_z + 1):
+                dp[k] = min(cap + 1, dp[k] + dp[k - m])
+        ways = dp[c_z]
+        if ways == 0:
+            return 0
+        total *= ways
+        if total > cap:
+            return cap + 1
+    return total
 
 
 def _try_build_via_wyckoff(
@@ -915,13 +855,20 @@ def _try_build_via_wyckoff(
     """Construct via ``wyckoff_plans`` + AU sampling, or ``None`` if exhausted."""
     pg = require_point_group_label(point_group)
     try:
+        raw_sites = list(molsymm.wyckoff_positions(pg))
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    plan_est = _estimate_wyckoff_plan_count(raw_sites, zs)
+    if plan_est == 0 or plan_est > _MAX_WYCKOFF_PLANS:
+        return None
+    try:
         plans = list(molsymm.wyckoff_plans(pg, zs))
     except (RuntimeError, TypeError, ValueError):
         return None
     if not plans:
         return None
 
-    sites = {str(s.label): s for s in molsymm.wyckoff_positions(pg)}
+    sites = {str(s.label): s for s in raw_sites}
     constrained_plans = sorted(plans, key=_wyckoff_plan_sort_key)
     n = len(zs)
     n_elements = len({int(z) for z in zs})
@@ -982,7 +929,7 @@ def _try_build_via_wyckoff(
                             "Wyckoff assemble size mismatch vs requested composition"
                         )
                     perm = _z_reorder_indices(assembled_zs, zs)
-                xyz = _rescale_min_pairwise(raw[perm], target_nn)
+                xyz = _rescale_min_pairwise(raw[perm], target_nn, zs)
                 atoms = _finalize_symmetric_atoms(
                     zs,
                     symbols,
@@ -1090,54 +1037,40 @@ def _try_build_via_wyckoff(
 
 def _scaffold_analysis(
     zs: list[int],
-    rng: Generator,
     point_group: str,
     *,
     tol: float,
-    scale: float,
-    max_attempts: int,
     ideal_seed: np.ndarray | None | object = _UNSET,
 ) -> tuple[Any, np.ndarray]:
-    """Return ``(Analysis, xyz)`` with parent group ``point_group`` (or higher)."""
+    """Return ``(Analysis, xyz)`` from a deterministic analytical polyhedral seed."""
     n = len(zs)
     pg = require_point_group_label(point_group)
-    last_err: Exception | None = None
     ideal = _ideal_seed_positions(zs, pg) if ideal_seed is _UNSET else ideal_seed
-
-    def _iter_seeds() -> Iterator[np.ndarray]:
-        if isinstance(ideal, np.ndarray):
-            yield ideal
-            for _ in range(min(8, max_attempts)):
-                yield ideal + 0.02 * scale * rng.normal(size=ideal.shape)
-        for _ in range(max_attempts):
-            raw = rng.normal(size=(n, 3))
-            norms = np.linalg.norm(raw, axis=1, keepdims=True)
-            norms = np.maximum(norms, 1e-8)
-            yield raw / norms * (0.5 * scale + scale * rng.random((n, 1)))
-
-    for raw in _iter_seeds():
-        try:
-            analysis = molsymm.analyze(
-                zs, np.asfortranarray(raw, dtype=np.float64), primary=float(tol)
-            )
-        except RuntimeError as exc:
-            last_err = exc
-            continue
-        detected = normalize_point_group(str(analysis.point_group))
-        subgroups = [normalize_point_group(s) or s for s in analysis.subgroups]
-        xyz = np.asarray(raw, dtype=np.float64)
-        if detected == pg:
-            return analysis, xyz
-        if pg in subgroups:
-            analysis.select_subgroup(pg)
-            return analysis, xyz
-        last_err = RuntimeError(
-            f"detected {detected!r}, need {pg!r} (or higher containing it)"
+    if not isinstance(ideal, np.ndarray):
+        raise SCGOValidationError(
+            f"Could not scaffold point group {pg!r} for {n} atoms: "
+            "no analytical Wyckoff or polyhedral seed exists."
         )
-    msg = f"Could not scaffold point group {pg!r} for {n} atoms"
-    if last_err is not None:
-        msg = f"{msg}: {last_err}"
-    raise SCGOValidationError(msg)
+    try:
+        analysis = molsymm.analyze(
+            zs, np.asfortranarray(ideal, dtype=np.float64), primary=float(tol)
+        )
+    except RuntimeError as exc:
+        raise SCGOValidationError(
+            f"Could not scaffold point group {pg!r} for {n} atoms: {exc}"
+        ) from exc
+    detected = normalize_point_group(str(analysis.point_group))
+    subgroups = [normalize_point_group(s) or s for s in analysis.subgroups]
+    xyz = np.asarray(ideal, dtype=np.float64)
+    if detected == pg:
+        return analysis, xyz
+    if pg in subgroups:
+        analysis.select_subgroup(pg)
+        return analysis, xyz
+    raise SCGOValidationError(
+        f"Could not scaffold point group {pg!r} for {n} atoms: "
+        f"detected {detected!r}, need {pg!r}"
+    )
 
 
 def _randomize_assembly_pieces(
@@ -1194,7 +1127,7 @@ def build_wyckoff_cluster(
     rng: Generator,
     *,
     cell_side: float,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     max_attempts: int = 8,
     validate_fn: Callable[[Atoms], bool] | None = None,
     plan_budget_cap: int | None = 8,
@@ -1216,6 +1149,20 @@ def build_wyckoff_cluster(
 
     symbols = list(composition)
     zs = _symbols_to_z(symbols)
+    if pg in ("Cinfv", "Dinfh"):
+        try:
+            return _build_linear_axial_cluster(
+                zs,
+                symbols,
+                pg,
+                rng,
+                cell_side=cell_side,
+                tol=tol,
+                validate_fn=validate_fn,
+                apply_tags=apply_tags,
+            )
+        except SCGOValidationError:
+            return None
     return _try_build_via_wyckoff(
         zs,
         symbols,
@@ -1238,7 +1185,7 @@ def build_symmetric_cluster(
     rng: Generator,
     *,
     cell_side: float,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     max_attempts: int = 50,
     displace_scale: float | None = None,
     validate_fn: Callable[[Atoms], bool] | None = None,
@@ -1246,8 +1193,8 @@ def build_symmetric_cluster(
     """Build a cluster with ``point_group`` via Wyckoff plans or SubgroupAssembly.
 
     Prefers libmolsymm 3.1+ ``wyckoff_plans`` + AU sampling + ``assemble``. When
-    that yields no valid geometry (or no plans), falls back to ideal/ASE/random
-    scaffolds and ``SubgroupAssembly`` piece rattling.
+    that yields no valid geometry (or no plans), falls back to analytical
+    polyhedral scaffolds and ``SubgroupAssembly`` piece rattling.
     """
     if not composition:
         return Atoms()
@@ -1258,8 +1205,32 @@ def build_symmetric_cluster(
     symbols = list(composition)
     zs = _symbols_to_z(symbols)
     n = len(zs)
-    scale = max(1.0, 0.6 * (n ** (1.0 / 3.0)) * 2.5)
+    if pg in ("Cinfv", "Dinfh"):
+        return _build_linear_axial_cluster(
+            zs,
+            symbols,
+            pg,
+            rng,
+            cell_side=cell_side,
+            tol=tol,
+            validate_fn=validate_fn,
+            apply_tags=True,
+        )
+    if pg == "C1" or (pg == "Kh" and n == 1):
+        from scgo.initialization.random_spherical import random_spherical
+
+        atoms = random_spherical(symbols, cell_side=cell_side, rng=rng)
+        return _finalize_symmetric_atoms(
+            zs,
+            symbols,
+            atoms.get_positions(),
+            pg,
+            cell_side=cell_side,
+            tol=tol,
+            validate_fn=validate_fn,
+        )
     target_nn = _typical_bond(zs)
+    scale = max(1.0, 0.6 * (n ** (1.0 / 3.0)) * target_nn)
     last_err: Exception | None = None
 
     wyckoff_atoms = _try_build_via_wyckoff(
@@ -1284,11 +1255,8 @@ def build_symmetric_cluster(
     try:
         analysis, scaffold_xyz = _scaffold_analysis(
             zs,
-            rng,
             pg,
             tol=tol,
-            scale=scale,
-            max_attempts=max_attempts,
             ideal_seed=ideal_seed,
         )
     except SCGOValidationError as exc:

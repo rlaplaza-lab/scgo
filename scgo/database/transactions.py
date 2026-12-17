@@ -10,6 +10,7 @@ from contextlib import contextmanager
 
 from ase_ga.data import DataConnection
 
+from scgo.database.constants import _SCGO_TX_DEPTH_ATTR
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -19,7 +20,6 @@ logger = get_logger(__name__)
 
 
 _VALID_ISOLATION_LEVELS = frozenset({"DEFERRED", "IMMEDIATE", "EXCLUSIVE"})
-_SCGO_TX_DEPTH_ATTR = "_scgo_tx_depth"
 
 
 @contextmanager

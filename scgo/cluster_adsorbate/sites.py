@@ -12,9 +12,21 @@ from ase import Atoms
 from ase.data import atomic_numbers as _symbol_to_z
 from scipy.spatial import Delaunay, QhullError, Voronoi, cKDTree
 
+from scgo.constants import DEFAULT_SYMMETRY_TOL
+from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.geometry_helpers import resolve_cluster_extent
-from scgo.utils.geometry_math import normalize_or
+from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+from scgo.system_types.connectivity_factor import (
+    ConnectivityFactorInput,
+    NormalizedConnectivityFactor,
+    normalize_connectivity_factor,
+    pair_bond_threshold,
+)
+from scgo.utils.geometry_math import kabsch_rotation, normalize_or
+from scgo.utils.logging import get_logger
 from scgo.utils.validation import validate_surface_normal_axis
+
+logger = get_logger(__name__)
 
 SiteType = Literal["vertex", "edge", "facet"]
 
@@ -53,7 +65,17 @@ _PERIODIC_SHIFTS_2D = np.array(
     ],
     dtype=float,
 )
-_PLANAR_NN_TOL = 1e-2
+_OCTAHEDRAL_AXES = np.array(
+    [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
+    ],
+    dtype=float,
+)
 
 
 def _empty_sites() -> dict[SiteType, list[SurfaceSiteCandidate]]:
@@ -98,7 +120,7 @@ def get_or_compute_surface_site_candidates(
     core: Atoms,
     *,
     dedupe_symmetry_orbits: bool = False,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
     """Return surface sites for ``core``, caching by geometry, PBC, and options.
 
@@ -136,7 +158,8 @@ def _core_to_analysis_frame(
         import molsymm  # orbit dedupe only; sites is on the GO import path
 
         analysis = molsymm.analyze(zs, pos, primary=float(tol))
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.debug("Point-group site deduplication skipped: %s", exc)
         return None
     if int(analysis.order) <= 1:
         return None
@@ -145,20 +168,16 @@ def _core_to_analysis_frame(
     centered = pos - com
     if frame.shape != centered.shape:
         return None
-    u, _s, vt = np.linalg.svd(centered.T @ frame)
-    rot = u @ vt
-    if np.linalg.det(rot) < 0:
-        u[:, -1] *= -1
-        rot = u @ vt
+    rot = kabsch_rotation(frame, centered)
     ops = [np.asarray(R, dtype=np.float64) for R in analysis.operations]
-    return ops, lambda x: (x - com) @ rot
+    return ops, lambda x: (x - com) @ rot.T
 
 
 def dedupe_sites_by_point_group_orbits(
     sites: dict[SiteType, list[SurfaceSiteCandidate]],
     core: Atoms,
     *,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
     """Keep one site per symmetry orbit under the core point group.
 
@@ -194,16 +213,33 @@ def dedupe_sites_by_point_group_orbits(
 def compute_surface_site_candidates(
     core: Atoms,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Build vertex/edge/facet sites from 3D hull or PCA extent.
+    """Build vertex/edge/facet sites deterministically for any ``N >= 1`` core.
 
-    Empty for ``n < 4``. Periodic planar slabs stay empty here so callers use
-    :func:`planar_layer_site_candidates` (Voronoi hollows).
+    Periodic planar slabs stay empty here so callers use
+    :func:`planar_layer_site_candidates` (2.5D periodic Voronoi hollows).
     """
     out = _empty_sites()
-    if len(core) < 4:
+    n_core = len(core)
+    if n_core == 0:
+        return out
+    has_pbc = any(bool(p) for p in core.get_pbc())
+    if has_pbc and n_core < 4:
         return out
 
     pos = core.get_positions()
+    if n_core == 1:
+        anchor0 = pos[0].copy()
+        for normal in _OCTAHEDRAL_AXES:
+            out["vertex"].append(
+                SurfaceSiteCandidate(
+                    site_type="vertex",
+                    anchor=anchor0.copy(),
+                    normal=normal.copy(),
+                    site_index=0,
+                )
+            )
+        return out
+
     com = np.mean(pos, axis=0)
     extent = resolve_cluster_extent(pos)
 
@@ -513,17 +549,14 @@ def planar_layer_site_candidates(
     layer: Atoms,
     *,
     surface_normal_axis: int = 2,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Build atom-, bond-midpoint and hollow sites for a flat slab layer (no 3D hull).
+    """Build atom-, bond-midpoint and hollow sites for a slab layer via 2.5D Voronoi.
 
-    Graphene/graphite top layers are planar and have no 3D convex hull. Use
-    each atom as a vertex (on-top) site, nearest-neighbor midpoints as edge
-    (bridge) sites, and the in-plane Voronoi vertices as facet (hollow) sites,
-    all with the outward surface normal along ``surface_normal_axis``.
-
-    Raises:
-        SCGOValidationError: If ``layer`` is non-empty and
-            ``surface_normal_axis`` is not 0, 1, or 2.
+    Uses each atom as a vertex (on-top) site, covalently bonded first-shell
+    midpoints as edge (bridge) sites, and in-plane Voronoi vertices as facet
+    (hollow) sites, all with the outward surface normal along ``surface_normal_axis``.
     """
     out = _empty_sites()
     if len(layer) == 0:
@@ -544,6 +577,11 @@ def planar_layer_site_candidates(
     if len(pos) < 2:
         return out
 
+    symbols = layer.get_chemical_symbols()
+    radii = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
+    cf = normalize_connectivity_factor(connectivity_factor)
+    max_r = float(np.max(radii))
+
     setup = _planar_periodic_setup(layer, pos, axis)
     in_plane = setup.in_plane
     proj = setup.proj
@@ -558,13 +596,25 @@ def planar_layer_site_candidates(
             d_min = float(setup.nn_dists[i, 1])
             if d_min <= 0.0:
                 continue
-            for tiled_idx in tree.query_ball_point(
-                wrapped_proj[i], r=(1.0 + _PLANAR_NN_TOL) * d_min
-            ):
+            max_i_bond = pair_bond_threshold(
+                float(radii[i]), max_r, symbols[i], symbols[i], cf
+            )
+            query_r = min(max(max_i_bond, d_min * 1.05), d_min * 1.28)
+            for tiled_idx in tree.query_ball_point(wrapped_proj[i], r=query_r):
                 shift_idx, j = divmod(int(tiled_idx), n_atoms)
                 sx = int(_PERIODIC_SHIFTS_2D[shift_idx, 0])
                 sy = int(_PERIODIC_SHIFTS_2D[shift_idx, 1])
                 if j == i and sx == 0 and sy == 0:
+                    continue
+                shift_vec = np.array([sx, sy], dtype=float) @ in_plane_cell
+                d_2d = float(
+                    np.linalg.norm((wrapped_proj[j] + shift_vec) - wrapped_proj[i])
+                )
+                d_3d = float(np.hypot(d_2d, float(pos[j, axis] - pos[i, axis])))
+                p_thresh = pair_bond_threshold(
+                    float(radii[i]), float(radii[j]), symbols[i], symbols[j], cf
+                )
+                if d_3d > p_thresh or d_2d > d_min * 1.28:
                     continue
                 if i < j:
                     edge_key = (i, j, sx, sy)
@@ -591,10 +641,25 @@ def planar_layer_site_candidates(
             d_min = float(setup.nn_dists[i, 1])
             if d_min <= 0.0:
                 continue
-            for j in tree.query_ball_point(proj[i], r=(1.0 + _PLANAR_NN_TOL) * d_min):
-                if j == i:
+            max_i_bond = pair_bond_threshold(
+                float(radii[i]), max_r, symbols[i], symbols[i], cf
+            )
+            query_r = min(max(max_i_bond, d_min * 1.05), d_min * 1.28)
+            for j in tree.query_ball_point(proj[i], r=query_r):
+                j_int = int(j)
+                if j_int == i:
                     continue
-                nn_pairs.add((min(i, int(j)), max(i, int(j))))
+                d_3d = float(np.linalg.norm(pos[j_int] - pos[i]))
+                p_thresh = pair_bond_threshold(
+                    float(radii[i]),
+                    float(radii[j_int]),
+                    symbols[i],
+                    symbols[j_int],
+                    cf,
+                )
+                if d_3d > p_thresh:
+                    continue
+                nn_pairs.add((min(i, j_int), max(i, j_int)))
         for i, j in sorted(nn_pairs):
             midpoint = 0.5 * (pos[i] + pos[j])
             out["edge"].append(
@@ -637,21 +702,9 @@ def filter_sites_to_outward(
     *,
     axis: int,
     top_layer_z_min: float,
-    tol: float = 1e-6,
+    tol: float = 0.35,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Keep only candidates whose normal points away from the slab bulk.
-
-    A full 3D convex hull of a slab top-layer slice yields normals in every
-    direction; roughly half aim under or beside the slab and are unusable for
-    deposition. A candidate is kept when its normal has a positive component
-    along ``axis`` and its anchor sits at or above ``top_layer_z_min``.
-
-    Returns a **new** dict; ``sites`` is never mutated (the hull cache in
-    :func:`scgo.cluster_adsorbate.sites.get_or_compute_surface_site_candidates` shares its value).
-
-    Raises:
-        SCGOValidationError: If ``axis`` is not 0, 1, or 2.
-    """
+    """Keep only candidates whose normal points into the unobstructed upward cone."""
     ax = validate_surface_normal_axis(int(axis))
     out = _empty_sites()
     for site_type, entries in sites.items():
@@ -662,6 +715,14 @@ def filter_sites_to_outward(
             and float(candidate.anchor[ax]) >= top_layer_z_min
         ]
         out[site_type] = kept
+    if count_site_candidates(out) == 0 and tol > 1e-6:
+        for site_type, entries in sites.items():
+            out[site_type] = [
+                candidate
+                for candidate in entries
+                if float(candidate.normal[ax]) > 1e-6
+                and float(candidate.anchor[ax]) >= top_layer_z_min
+            ]
     return out
 
 

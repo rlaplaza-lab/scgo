@@ -14,9 +14,8 @@ Notable tunables (library-internal, not GO preset keys):
 from __future__ import annotations
 
 # Placement and retry parameters
-MAX_PLACEMENT_ATTEMPTS_PER_ATOM = 500
-MAX_CONNECTIVITY_RETRIES = 10
-MAX_CONSECUTIVE_FAILURES = 50
+MAX_PLACEMENT_ATTEMPTS_PER_ATOM = 64
+MAX_CONNECTIVITY_RETRIES = 4
 
 # Bonded when d <= (r_i + r_j) * factor. Clash when d < (r_i + r_j) * floor.
 CONNECTIVITY_FACTOR = 1.2
@@ -166,14 +165,6 @@ TEMPLATE_DIVERSITY_BOOST_FACTOR = 0.15
 # Tolerance and thresholds
 LINEAR_GEOMETRY_TOLERANCE = 1e-4  # Tolerance for linear geometry detection
 POSITION_COMPARISON_TOLERANCE_FACTOR = 0.05  # 5% of bond length for position comparison
-SMART_FILTERING_PERTURBATION_SCALE = (
-    0.3  # Reduced perturbation scale for smart facet filtering
-)
-
-# Relaxation and scaling
-PLACEMENT_RELAXATION_FACTOR = 0.25  # Relaxation factor for placement attempts
-MIN_DISTANCE_THRESHOLD_LOW = 0.4  # Lower threshold for min_distance_factor
-MIN_DISTANCE_THRESHOLD_HIGH = 0.8  # Upper threshold for min_distance_factor
 CONNECTIVITY_SUGGESTION_BUFFER = 1.05  # Buffer for connectivity factor suggestions
 
 # Physical and computational

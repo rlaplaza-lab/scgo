@@ -21,9 +21,13 @@ from scgo.cluster_adsorbate.helpers import (
     resolve_fragment_anchor_and_bond_axis,
 )
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
+from scgo.cluster_adsorbate.sites import count_site_candidates
 from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
-from scgo.surface.deposition import _outward_slab_site_candidates
+from scgo.surface.deposition import (
+    _exposed_deposited_core_sites,
+    _outward_slab_site_candidates,
+)
 from scgo.surface.validation import (
     layer_stacking_cutoff_from_template,
     validate_supported_cluster_deposit,
@@ -69,6 +73,8 @@ class FragmentRepositionMutation(_FragmentMutation):
 
         metal_core = mobile[core_mask]
         clash_mobile = mobile[~ads_mask]
+        other_ads_mask = (~core_mask) & (~ads_mask)
+        other_ads = mobile[other_ads_mask] if bool(np.any(other_ads_mask)) else None
         clash_target = (
             combine_core_adsorbate(slab, clash_mobile)
             if len(slab) > 0
@@ -85,49 +91,97 @@ class FragmentRepositionMutation(_FragmentMutation):
         use_mic = bool(self._policy.uses_surface)
         connectivity_factor = _resolve_op_connectivity_factor(self)
         is_slab_target = bool(self._policy.slab_is_search_target)
-        precomputed_sites = (
-            _outward_slab_site_candidates(metal_core, self.surface_normal_axis)
-            if is_slab_target
-            else None
-        )
-        relaxed = replace(
+        if is_slab_target:
+            site_core_for_sites = metal_core
+            precomputed_sites = _outward_slab_site_candidates(
+                metal_core, self.surface_normal_axis
+            )
+        elif len(slab) > 0:
+            site_core_for_sites = metal_core.copy()
+            site_core_for_sites.set_pbc(False)
+            precomputed_sites = _exposed_deposited_core_sites(
+                metal_core, self.surface_normal_axis
+            )
+            if count_site_candidates(precomputed_sites) == 0:
+                return None
+        else:
+            site_core_for_sites = metal_core.copy()
+            site_core_for_sites.set_pbc(False)
+            precomputed_sites = None
+        eff_anchor = anchor if 0 <= anchor < len(fragment_tmpl) else 0
+        current_anchor_pos = mobile.get_positions()[ads_mask][eff_anchor].copy()
+        placement_cfg = replace(
             ca,
-            max_placement_attempts=min(max(ca.max_placement_attempts * 3, 80), 400),
+            max_placement_attempts=min(max(ca.max_placement_attempts, 24), 120),
             random_spin_about_normal=True,
-            height_min=None if ca.height_min is None else ca.height_min * 0.75,
-            height_max=None if ca.height_max is None else ca.height_max * 1.5,
             blmin_ratio=max(ca.blmin_ratio, BLMIN_RATIO_DEFAULT),
             structure_min_distance_factor=max(
                 ca.structure_min_distance_factor, BLMIN_RATIO_DEFAULT
             ),
         )
-        for cfg in (ca, relaxed):
-            placed = place_fragment_on_cluster(
-                metal_core,
-                fragment_tmpl,
-                self.rng,
-                cfg,
-                anchor_index=anchor,
-                bond_axis=frag_bond_axis,
-                site_core=metal_core,
-                clash_atoms=clash_target,
-                site_candidates=precomputed_sites,
-                uses_surface=use_mic,
+        placed = place_fragment_on_cluster(
+            metal_core,
+            fragment_tmpl,
+            self.rng,
+            placement_cfg,
+            anchor_index=anchor,
+            bond_axis=frag_bond_axis,
+            site_core=site_core_for_sites,
+            clash_atoms=clash_target,
+            site_candidates=precomputed_sites,
+            uses_surface=use_mic,
+            must_not_bond_atoms=other_ads,
+            occupied_anchors=[current_anchor_pos],
+        )
+        if placed is None:
+            return None
+        new_mobile = mobile.copy()
+        new_mobile.positions[ads_mask] = placed.get_positions()
+        if len(slab) > 0 and atoms_too_close_two_sets(new_mobile, slab, self.blmin):
+            return None
+        if not _preserves_mobile_connectivity(
+            mobile,
+            new_mobile,
+            use_mic=use_mic,
+            connectivity_factor=connectivity_factor,
+        ):
+            return None
+        combined = slab + new_mobile if len(slab) > 0 else new_mobile
+        if use_mic and (len(slab) > 0 or is_slab_target):
+            if is_slab_target:
+                deposit_n_slab = len(slab) + n_core_mobile
+                deposit_n_core = 0
+                deposit_validation: StructureValidationPolicy | None = (
+                    StructureValidationPolicy(
+                        allow_cluster_fragmentation=True,
+                        allow_adsorbate_surface_detachment=True,
+                    )
+                )
+            else:
+                deposit_n_slab = len(slab)
+                deposit_n_core = int(self.adsorbate_definition.n_core)
+                deposit_validation = None
+            stacking_cutoff = layer_stacking_cutoff_from_template(
+                combined[:deposit_n_slab],
+                len(slab),
+                surface_normal_axis=self.surface_normal_axis,
+                connectivity_factor=connectivity_factor,
+                use_mic=use_mic,
             )
-            if placed is None:
-                continue
-            new_mobile = mobile.copy()
-            new_mobile.positions[ads_mask] = placed.get_positions()
-            if len(slab) > 0 and atoms_too_close_two_sets(new_mobile, slab, self.blmin):
-                continue
-            if not _preserves_mobile_connectivity(
-                mobile,
-                new_mobile,
+            ok, _msg = validate_supported_cluster_deposit(
+                combined,
+                deposit_n_slab,
+                surface_normal_axis=self.surface_normal_axis,
                 use_mic=use_mic,
                 connectivity_factor=connectivity_factor,
-            ):
-                continue
-            combined = slab + new_mobile if len(slab) > 0 else new_mobile
+                n_core_mobile=deposit_n_core,
+                adsorbate_fragment_lengths=lengths,
+                validation=deposit_validation,
+                slab_stacking_cutoff_a=stacking_cutoff,
+            )
+            if not ok:
+                return None
+        else:
             ok, _msg = validate_adsorbate_fragment_integrity(
                 combined,
                 n_slab=len(slab),
@@ -137,44 +191,7 @@ class FragmentRepositionMutation(_FragmentMutation):
                 use_mic=use_mic,
             )
             if not ok:
-                continue
-            if use_mic and (len(slab) > 0 or is_slab_target):
-                if is_slab_target:
-                    deposit_n_slab = len(slab) + n_core_mobile
-                    deposit_n_core = 0
-                    deposit_validation: StructureValidationPolicy | None = (
-                        StructureValidationPolicy(
-                            allow_cluster_fragmentation=True,
-                            allow_adsorbate_surface_detachment=True,
-                        )
-                    )
-                else:
-                    deposit_n_slab = len(slab)
-                    deposit_n_core = int(self.adsorbate_definition.n_core)
-                    deposit_validation = None
-                stacking_cutoff = layer_stacking_cutoff_from_template(
-                    combined[:deposit_n_slab],
-                    len(slab),
-                    surface_normal_axis=self.surface_normal_axis,
-                    connectivity_factor=connectivity_factor,
-                    use_mic=use_mic,
-                )
-                ok, _msg = validate_supported_cluster_deposit(
-                    combined,
-                    deposit_n_slab,
-                    surface_normal_axis=self.surface_normal_axis,
-                    use_mic=use_mic,
-                    connectivity_factor=connectivity_factor,
-                    n_core_mobile=deposit_n_core,
-                    adsorbate_fragment_lengths=lengths,
-                    validation=deposit_validation,
-                    slab_stacking_cutoff_a=stacking_cutoff,
-                )
-                if not ok:
-                    continue
-            # Core atoms are not moved; do not reanchor the whole mobile region
-            # (that would lift the core off the slab if the fragment becomes lowest).
-            if not self._policy.uses_surface:
-                new_mobile.center()
-            return slab + new_mobile
-        return None
+                return None
+        if not self._policy.uses_surface:
+            new_mobile.center()
+        return slab + new_mobile

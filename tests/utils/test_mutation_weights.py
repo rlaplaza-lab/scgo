@@ -15,28 +15,38 @@ from scgo.utils.mutation_weights import (
 
 
 def test_calculate_size_adjustment_small():
-    """Test size adjustments for small cluster."""
+    """Smooth power-law size adjustments are largest for small clusters."""
     params = calculate_size_adjustment(3)
 
-    assert params["rattle_strength"] == pytest.approx(1.0)
-    assert params["mutation_probability"] == pytest.approx(0.30)
+    assert 0.85 <= params["rattle_strength"] <= 1.05
+    assert 0.25 <= params["mutation_probability"] <= 0.35
     assert "rattle_prop" in params
 
 
 def test_calculate_size_adjustment_medium():
-    """Test size adjustments for medium cluster."""
+    """Smooth power-law size adjustments decrease continuously for medium clusters."""
+    small = calculate_size_adjustment(3)
     params = calculate_size_adjustment(7)
 
-    assert params["rattle_strength"] == pytest.approx(0.8)
-    assert params["mutation_probability"] == pytest.approx(0.25)
+    assert 0.65 <= params["rattle_strength"] < small["rattle_strength"]
+    assert 0.20 <= params["mutation_probability"] < small["mutation_probability"]
 
 
 def test_calculate_size_adjustment_large():
-    """Test size adjustments for large cluster."""
+    """Smooth power-law size adjustments decrease continuously without step cliffs."""
+    med = calculate_size_adjustment(7)
     params = calculate_size_adjustment(15)
-
-    assert params["rattle_strength"] == pytest.approx(0.6)
-    assert params["mutation_probability"] == pytest.approx(0.20)
+    # Continuous across old n=4 and n=10 cliff boundaries
+    assert (
+        calculate_size_adjustment(4)["rattle_strength"]
+        > calculate_size_adjustment(5)["rattle_strength"]
+    )
+    assert (
+        calculate_size_adjustment(10)["rattle_strength"]
+        > calculate_size_adjustment(11)["rattle_strength"]
+    )
+    assert 0.45 <= params["rattle_strength"] < med["rattle_strength"]
+    assert 0.14 <= params["mutation_probability"] < med["mutation_probability"]
 
 
 def test_calculate_generation_adjustment_early():
@@ -256,31 +266,32 @@ def test_stagnation_boost_increases_permutation_for_alloys() -> None:
 
 
 def test_gas_alloy_table_lists_only_gas_registered_operators() -> None:
-    """Surface-only keys (mirror / in_plane_slide) stay out of gas tables."""
+    """DOF-derived gas alloy weights list only gas-registered operators and scale with entropy."""
     weights, use_perm = calculate_system_type_weights(
         "gas_cluster", ["Au", "Au", "Pt", "Pt"]
     )
     assert use_perm is True
     assert "mirror" not in weights
     assert "in_plane_slide" not in weights
-    # Effective distribution unchanged versus the pre-cleanup table: the same
-    # relative shares over the registered subset (well-mixed alloy branch).
-    expected = {
-        "rattle": 0.13,
-        "overlap_relief": 0.12,
-        "permutation": 0.18,
-        "shell_swap": 0.14,
-        "flattening": 0.10,
-        "rotational": 0.07,
-        "anisotropic_rattle": 0.10,
-        "breathing": 0.04,
-        "symmetry_fragment": 0.08,
-        "symmetry_operator": 0.06,
+    assert "overlap_relief" not in weights
+    expected_keys = {
+        "rattle",
+        "permutation",
+        "shell_swap",
+        "flattening",
+        "rotational",
+        "anisotropic_rattle",
+        "breathing",
+        "symmetry_fragment",
+        "symmetry_operator",
     }
-    total = sum(expected.values())
-    for name, raw in expected.items():
-        assert weights[name] == pytest.approx(raw / total)
-    assert set(weights) == set(expected)
+    assert set(weights) == expected_keys
+    assert sum(weights.values()) == pytest.approx(1.0)
+    # Equimolar alloy has higher compositional entropy than 1:7 dilute alloy
+    dilute_weights, _ = calculate_system_type_weights(
+        "gas_cluster", ["Au"] + ["Pt"] * 7
+    )
+    assert weights["permutation"] > dilute_weights["permutation"]
 
 
 def test_early_generations_favor_global_operators() -> None:
@@ -354,12 +365,37 @@ def test_credit_prior_keeps_a_short_losing_streak_above_the_floor() -> None:
 
 
 def test_operator_credit_snapshot_is_independent_of_later_decay() -> None:
-    stats = {"rattle": {"trials": 8, "unique": 4}}
-    decay_operator_credit(stats)
-    assert stats["rattle"] == {"trials": 4, "unique": 2}
+    stats = {"rattle": {"trials": 8.0, "unique": 4.0, "improved": 2.0}}
+    decay_operator_credit(stats, gamma=0.85)
+    assert stats["rattle"]["trials"] == pytest.approx(6.8)
+    assert stats["rattle"]["unique"] == pytest.approx(3.4)
+    assert stats["rattle"]["improved"] == pytest.approx(1.7)
     frozen = snapshot_operator_credit(stats)
-    stats["rattle"]["trials"] = 99
-    assert frozen["rattle"]["trials"] == 4
+    stats["rattle"]["trials"] = 99.0
+    assert frozen["rattle"]["trials"] == pytest.approx(6.8)
+
+
+def test_base_mutation_probability_anchors_adaptive_schedule() -> None:
+    low = get_adaptive_mutation_config(
+        ["Pt"] * 5,
+        current_generation=2,
+        total_generations=10,
+        base_mutation_probability=0.2,
+    )
+    high = get_adaptive_mutation_config(
+        ["Pt"] * 5,
+        current_generation=2,
+        total_generations=10,
+        base_mutation_probability=0.6,
+    )
+    zero = get_adaptive_mutation_config(
+        ["Pt"] * 5,
+        current_generation=2,
+        total_generations=10,
+        base_mutation_probability=0.0,
+    )
+    assert high["mutation_probability"] > low["mutation_probability"]
+    assert zero["mutation_probability"] == pytest.approx(0.0)
 
 
 def test_scale_weights_by_operator_credit_missing_trials_key() -> None:

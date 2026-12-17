@@ -20,8 +20,8 @@ complete directory structure. TS runs add sibling ``{path_key}_ts_results/`` tre
 with the same run-oriented layout (``run_*/``, summaries, deduplicated exports);
 pair work lives under ``pair_*`` subdirs.
 
-Benchmark GA presets enable ``write_timing_json`` and ``detailed_timing`` so CLI
-profiling lines match ``{run_dir}/timing.json`` on disk.
+Benchmark CLI scripts explicitly enable ``write_timing_json`` and ``detailed_timing``
+on their preset dicts so CLI profiling lines match ``{run_dir}/timing.json`` on disk.
 
 Entry points
 ------------

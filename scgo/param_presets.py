@@ -16,12 +16,12 @@ from scgo.calculators.torchsim_params import build_torchsim_params
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
-    DEFAULT_ENERGY_TOLERANCE,
+    DEFAULT_DIVERSITY_MAX_REFERENCES,
+    DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     DEFAULT_FMAX_THRESHOLD,
-    DEFAULT_IMAG_FREQ_THRESHOLD,
     DEFAULT_NEB_TANGENT_METHOD,
-    DEFAULT_PAIR_COR_MAX,
-    DEFAULT_TS_PAIR_COR_MAX,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
     DEFAULT_UMA_MODEL,
     DEFAULT_UMA_TASK,
     DEFAULT_UPET_MODEL,
@@ -32,6 +32,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
+    VACUUM_DEFAULT,
 )
 from scgo.pair_selection_defaults import pair_selection_param_defaults
 from scgo.surface.config import SurfaceSystemConfig
@@ -81,24 +82,24 @@ __all__ = [
     "TS_POSTPROCESS_DEFAULTS",
     "default_calculator_kwargs",
     "default_energy_gap_threshold",
-    "get_default_params",
     "default_params_top_level_keys",
-    "get_minimal_ga_params",
-    "get_testing_params",
-    "get_torchsim_ga_params",
+    "get_default_params",
+    "get_default_uma_params",
+    "get_default_upet_params",
     "get_diversity_params",
     "get_high_energy_params",
     "get_low_effort_torchsim_ga_params",
-    "get_low_effort_upet_ga_params",
-    "get_low_effort_uma_ga_params",
     "get_low_effort_ts_search_params",
+    "get_low_effort_uma_ga_params",
+    "get_low_effort_upet_ga_params",
+    "get_minimal_ga_params",
+    "get_testing_params",
+    "get_torchsim_ga_params",
     "get_ts_defaults",
     "get_ts_search_params",
-    "low_effort_neb_steps",
-    "get_default_uma_params",
-    "get_default_upet_params",
     "get_uma_ga_benchmark_params",
     "get_upet_ga_benchmark_params",
+    "low_effort_neb_steps",
 ]
 
 
@@ -106,15 +107,12 @@ __all__ = [
 # step budgets may differ by type; force convergence must not.
 # 0.05 eV/Å matches DEFAULT_FMAX_THRESHOLD and ensures climbing NEB eliminates
 # spurious perpendicular negative modes into true first-order saddles.
-TS_NEB_FMAX: float = 0.05
+TS_NEB_FMAX: float = DEFAULT_FMAX_THRESHOLD
 
 # --- Low-effort ("~25% of production") preset knobs -------------------------
 # Consumed by `get_low_effort_torchsim_ga_params` / `get_low_effort_ts_search_params`.
 # These are the single tuning surface for the examples and the Kaggle GPU CI
 # matrix, which both build their params from those two functions.
-
-# Fraction of the production budget the low-effort presets aim for.
-_LOW_EFFORT_SCALE: float = 0.25
 
 # GA generations / population, scaled from the production benchmark reference
 # in `_get_base_ga_benchmark_params` (niter=10, population_size=50).
@@ -147,8 +145,8 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_surface_cell_remap": False,
     "neb_surface_lattice_rotation": False,
     "neb_surface_max_lattice_shift": 1,
-    "neb_n_images": 5,
-    "neb_spring_constant": 0.1,
+    "neb_n_images": "auto",
+    "neb_spring_constant": "auto",
     "neb_fmax": TS_NEB_FMAX,
     "neb_steps": "auto",
     "neb_climb": True,
@@ -158,20 +156,14 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "torchsim_fmax": TS_NEB_FMAX,
     "torchsim_max_steps": "auto",
     "max_endpoint_mismatch": None,
-    # Shared prominence floor admitting low-barrier elementary hops while
-    # two-tier IDPP priority ranks >=0.35 eV clear saddles ahead of shallow ones.
     "neb_prescreen_clash_distance": CLASH_HARD_CAP_FACTOR,
     "min_saddle_prominence": 0.05,
     "neb_max_spurious_barrier": 8.0,
     "binding_penetration_tolerance_a": 0.1,
-    "layer_cluster_threshold_ang": 0.4,
+    "layer_cluster_threshold_ang": "auto",
     "neb_interpolation_bond_tolerance_a": 0.5,
-    # None = no explicit band-count cap (chunked by atom budget below).
     "parallel_neb_max_bands": None,
-    # Atom budget per fused force batch (sum of n_images * n_atoms). Both band
-    # and atom caps apply simultaneously when set; gas cells are small, so a
-    # larger atom budget keeps the GPU saturated.
-    "parallel_neb_max_batch_atoms": 6000,
+    "parallel_neb_max_batch_atoms": "auto",
 }
 
 _SURFACE_TS_NEB_DEFAULTS: dict[str, Any] = {
@@ -180,97 +172,44 @@ _SURFACE_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_surface_cell_remap": True,
     "neb_surface_lattice_rotation": False,
     "neb_surface_max_lattice_shift": 1,
-    "neb_n_images": 5,
-    "neb_spring_constant": 0.1,
+    "neb_n_images": "auto",
+    "neb_spring_constant": "auto",
     "neb_fmax": TS_NEB_FMAX,
-    # Shared fmax with MIC/remap paths: keep a larger step budget than gas auto.
-    "neb_steps": 2000,
+    "neb_steps": "auto",
     "neb_climb": True,
     "neb_perturb_sigma": 0.0,
     "neb_interpolation_method": "idpp",
     "neb_tangent_method": DEFAULT_NEB_TANGENT_METHOD,
     "torchsim_fmax": TS_NEB_FMAX,
-    "torchsim_max_steps": 2000,
-    # Surface clusters newly gain the endpoint-displacement gate (was unset).
+    "torchsim_max_steps": "auto",
     "neb_prescreen_clash_distance": CLASH_HARD_CAP_FACTOR,
     "min_saddle_prominence": 0.05,
     "neb_max_spurious_barrier": 8.0,
     "binding_penetration_tolerance_a": 0.1,
-    "layer_cluster_threshold_ang": 0.4,
+    "layer_cluster_threshold_ang": "auto",
     "neb_interpolation_bond_tolerance_a": 0.5,
-    "max_endpoint_mismatch": 1.25,
-    # Surface OOM safety: chunk parallel NEB + CUDA cleanup between chunks.
-    # 4 bands/force-batch trades some headroom for throughput. A chunk that
-    # still OOMs is retried once at half the atom budget before its bands fail,
-    # so lower this (down to 1) only for very large slab cells.
-    "parallel_neb_max_bands": 4,
-    # Atom budget per fused force batch (sum of n_images * n_atoms); both band
-    # and atom caps apply simultaneously. Kept at/below the previous 4-band x
-    # ~130-atom x 7-image path (~3.6k) so the on-disk memory-scaler cache bucket
-    # is reused instead of re-probed.
-    "parallel_neb_max_batch_atoms": 4000,
+    "max_endpoint_mismatch": "auto",
+    "parallel_neb_max_bands": None,
+    "parallel_neb_max_batch_atoms": "auto",
 }
 
-# Supported clusters: Pt/metal rearrangements on graphite routinely exceed the
-# shared 1.25 Å * 3 cartesian gate (~6 Å). Widen the hard gate so near-minima
-# pairs are not discarded before NEB.
-# Free in-plane Kabsch (inherited from bare surface) shifts metal islands off
-# graphite registry and drifts endpoint energies by several eV; keep remap/MIC
-# but disable lattice rotation (same rationale as adsorbate surface presets).
-# Metal-deposit IDPP often overestimates the CI-NEB barrier (~11 eV IDPP →
-# ~3 eV converged); raise the spurious cap just above that false-positive
-# band while still rejecting discontinuous ~30 eV failures.
-_SURFACE_CLUSTER_TS_NEB_DEFAULTS: dict[str, Any] = {
+_SURFACE_REARRANGEMENT_TS_NEB_DEFAULTS: dict[str, Any] = {
     **_SURFACE_TS_NEB_DEFAULTS,
-    "max_endpoint_mismatch": 2.5,
     "neb_max_spurious_barrier": 12.0,
 }
 
-# Bare-slab vacancy hops use a wider endpoint mismatch (3.0 Å) and 12.0 eV IDPP cap.
-_SURFACE_BARE_TS_NEB_DEFAULTS: dict[str, Any] = {
-    **_SURFACE_TS_NEB_DEFAULTS,
-    "max_endpoint_mismatch": 3.0,
-    "neb_max_spurious_barrier": 12.0,
-}
-
-# Adsorbate paths need climb, stiffer springs, a hard geometric pair gate (Å),
-# and a larger step budget. Keep neb_fmax and torchsim_fmax equal to the shared
-# tolerance so ASE and TorchSim stay synced. Parallel multi-band NEB is on for
-# every system type via get_ts_search_params.
 _GAS_ADSORBATE_TS_NEB_DEFAULTS: dict[str, Any] = {
     **_GAS_TS_NEB_DEFAULTS,
-    "neb_n_images": 7,
-    "neb_spring_constant": 0.5,
-    # Two-stage climb needs a larger budget than bare-cluster NEBs.
-    "neb_steps": 4000,
-    "torchsim_max_steps": 4000,
-    "max_endpoint_mismatch": 1.25,  # Å; also enables pre-NEB path gates
-}
-
-_SURFACE_ADSORBATE_TS_NEB_DEFAULTS: dict[str, Any] = {
-    **_SURFACE_TS_NEB_DEFAULTS,
-    "neb_n_images": 7,
-    "neb_spring_constant": 0.5,
-    "neb_steps": 4000,
-    "torchsim_max_steps": 4000,
-    "max_endpoint_mismatch": 2.2,  # Å; accommodates cluster breathing during OH hops
-}
-
-# surface_adsorbate slab-search: runner infers top-layer as NEB core, so
-# max_endpoint_mismatch gates core fingerprint (pair_core_rms_max is the
-# registry hard gate). Wider than cluster+adsorbate 1.5 Å for ~2.5 Å site hops.
-_SURFACE_ONLY_ADSORBATE_TS_NEB_DEFAULTS: dict[str, Any] = {
-    **_SURFACE_ADSORBATE_TS_NEB_DEFAULTS,
-    "max_endpoint_mismatch": 3.0,
+    "max_endpoint_mismatch": "auto",
 }
 
 TS_DEFAULTS_BY_SYSTEM_TYPE: dict[SystemType, dict[str, Any]] = {
     "gas_cluster": dict(_GAS_TS_NEB_DEFAULTS),
     "gas_cluster_adsorbate": dict(_GAS_ADSORBATE_TS_NEB_DEFAULTS),
-    "surface_cluster": dict(_SURFACE_CLUSTER_TS_NEB_DEFAULTS),
-    "surface_cluster_adsorbate": dict(_SURFACE_ADSORBATE_TS_NEB_DEFAULTS),
-    "surface": dict(_SURFACE_BARE_TS_NEB_DEFAULTS),
-    "surface_adsorbate": dict(_SURFACE_ONLY_ADSORBATE_TS_NEB_DEFAULTS),
+    "surface_cluster": dict(_SURFACE_REARRANGEMENT_TS_NEB_DEFAULTS),
+    "surface_cluster_adsorbate": dict(_SURFACE_TS_NEB_DEFAULTS),
+    "surface": dict(_SURFACE_REARRANGEMENT_TS_NEB_DEFAULTS),
+    "surface_adsorbate": dict(_SURFACE_TS_NEB_DEFAULTS),
 }
 
 
@@ -291,7 +230,7 @@ def _get_default_params_template() -> GLOptimizerParams:
         },
         "fmax_threshold": DEFAULT_FMAX_THRESHOLD,
         "check_hessian": True,
-        "imag_freq_threshold": DEFAULT_IMAG_FREQ_THRESHOLD,
+        "imag_freq_threshold": "auto",
         "n_jobs": DEFAULT_N_JOBS,  # Single CPU knob (see DEFAULT_N_JOBS); opt in with -1/-2
         "tag_final_minima": True,
         "connectivity_factor": CONNECTIVITY_FACTOR,  # Default for cluster validation
@@ -302,36 +241,36 @@ def _get_default_params_template() -> GLOptimizerParams:
         "freeze_core_geometry": False,
         "go_target_mode": "any",
         "target_point_group": None,
-        "symmetry_tol": 1e-3,
-        "symmetry_rmsd_max": 0.05,
+        "symmetry_tol": DEFAULT_SYMMETRY_TOL,
+        "symmetry_rmsd_max": DEFAULT_SYMMETRY_RMSD_MAX,
         "fitness_strategy": "low_energy",  # Default: minimize energy
         "diversity_reference_db": None,  # For diversity strategy
-        "diversity_max_references": 100,  # Performance limit
-        "diversity_update_interval": 5,  # Update references every N iterations/generations
+        "diversity_max_references": DEFAULT_DIVERSITY_MAX_REFERENCES,  # Performance limit
+        "diversity_update_interval": DEFAULT_DIVERSITY_UPDATE_INTERVAL,  # Update references every N iterations/generations
         "optimizer_params": {
             "simple": {
                 "optimizer": "FIRE",
                 "fmax": DEFAULT_FMAX_THRESHOLD,
                 "niter": 1,
                 "niter_local_relaxation": "auto",
-                "energy_tolerance": DEFAULT_ENERGY_TOLERANCE,
+                "energy_tolerance": "auto",
                 "comparator_tol": DEFAULT_COMPARATOR_TOL,
-                "comparator_pair_cor_max": DEFAULT_PAIR_COR_MAX,
+                "comparator_pair_cor_max": "auto",
                 "comparator_n_top": None,
             },
             "bh": {
                 "optimizer": "FIRE",
-                "temperature": 1.0,  # Metropolis energy scale (eV), ASE-style
+                "temperature": "auto",
                 "fmax": DEFAULT_FMAX_THRESHOLD,
                 "niter": "auto",
-                "dr": 0.2,
+                "dr": "auto",
                 "move_fraction": 0.3,
                 "niter_local_relaxation": "auto",
                 "move_strategy": "random",
                 "deduplicate": True,
-                "energy_tolerance": DEFAULT_ENERGY_TOLERANCE,
+                "energy_tolerance": "auto",
                 "comparator_tol": DEFAULT_COMPARATOR_TOL,
-                "comparator_pair_cor_max": DEFAULT_PAIR_COR_MAX,
+                "comparator_pair_cor_max": "auto",
                 "comparator_n_top": None,
                 "comparator_component_weights": None,
                 "comparator_cross_weight": DEFAULT_CROSS_WEIGHT,
@@ -348,10 +287,10 @@ def _get_default_params_template() -> GLOptimizerParams:
                 "mutation_probability": 0.4,
                 "offspring_fraction": 0.5,
                 "fmax": DEFAULT_FMAX_THRESHOLD,
-                "vacuum": 10.0,
-                "energy_tolerance": DEFAULT_ENERGY_TOLERANCE,
+                "vacuum": VACUUM_DEFAULT,
+                "energy_tolerance": "auto",
                 "comparator_tol": DEFAULT_COMPARATOR_TOL,
-                "comparator_pair_cor_max": DEFAULT_PAIR_COR_MAX,
+                "comparator_pair_cor_max": "auto",
                 "comparator_n_top": None,
                 "comparator_component_weights": None,
                 "comparator_cross_weight": DEFAULT_CROSS_WEIGHT,
@@ -423,16 +362,15 @@ def default_energy_gap_threshold(
 
 TS_POSTPROCESS_DEFAULTS: dict[str, Any] = {
     "dedupe_minima": True,
-    "minima_energy_tolerance": DEFAULT_ENERGY_TOLERANCE,
+    "minima_energy_tolerance": "auto",
     "dedupe_ts": True,
-    "ts_energy_tolerance": DEFAULT_ENERGY_TOLERANCE,
+    "ts_energy_tolerance": "auto",
 }
 """System-type-agnostic TS post-processing defaults (single specification).
 
-Consumed by :func:`get_ts_search_params` and
-``scgo.utils.ts_runner_kwargs.coerce_ts_params_to_runner_kwargs``;
-``run_transition_state_search`` keeps importing ``DEFAULT_ENERGY_TOLERANCE``
-directly for its signature.
+Consumed by :func:`get_ts_search_params`,
+``scgo.utils.ts_runner_kwargs.coerce_ts_params_to_runner_kwargs``, and
+``run_transition_state_search`` (which also defaults to ``"auto"`` directly).
 """
 
 
@@ -471,14 +409,9 @@ def get_minimal_ga_params(
     """
     params = get_default_params()
 
-    # Override GA-specific settings for faster/leaner runs
+    # Override GA-specific worker controls for deterministic single-process runs
     params["optimizer_params"]["ga"].update(
         {
-            "niter": "auto",
-            "population_size": "auto",
-            "mutation_probability": 0.4,
-            "energy_tolerance": DEFAULT_ENERGY_TOLERANCE,
-            "niter_local_relaxation": "auto",
             "n_jobs_population_init": 1,  # Sequential for runners (explicit control)
             "n_jobs_offspring": 1,  # Match init: avoid parallel offspring when init is serial
         }
@@ -543,7 +476,7 @@ def _get_base_ga_benchmark_params(seed: int) -> GLOptimizerParams:
     # Customize GA parameters for benchmarking
     params["optimizer_params"]["ga"].update(
         {
-            "fmax": 0.05,
+            "fmax": DEFAULT_FMAX_THRESHOLD,
             "niter_local_relaxation": 200,
             "niter": 10,
             "population_size": 50,
@@ -646,7 +579,7 @@ def _build_ga_calculator_params(
     ga = params["optimizer_params"]["ga"]
     if effort == "benchmark":
         autobatcher: bool | None = True
-        expected_max_atoms: int | None = 600
+        expected_max_atoms: int | None = None
     else:
         autobatcher = None
         expected_max_atoms = None
@@ -676,10 +609,10 @@ def get_uma_ga_benchmark_params(
 
     Tuned for regression and profiling alongside the MACE TorchSim benchmark preset
     (:func:`get_torchsim_ga_params`): fixed local relaxation budget from the base
-    preset (200 steps, not ``"auto"``), with autobatching and ``expected_max_atoms=600``
-    for stable GPU memory behavior. Pass as-is to ``run_*`` or override keys.
-    For general UMA runs with default GA ``"auto"`` local steps, use
-    :func:`get_default_uma_params` instead.
+    preset (200 steps, not ``"auto"``), with autobatching and runtime VRAM
+    auto-calibration (``expected_max_atoms=None``). Pass as-is to ``run_*`` or
+    override keys. For general UMA runs with default GA ``"auto"`` local steps,
+    use :func:`get_default_uma_params` instead.
     """
     return _build_ga_calculator_params(
         "UMA",
@@ -723,9 +656,10 @@ def get_upet_ga_benchmark_params(
     """GA benchmark parameters using UPET with TorchSim (mirrors UMA benchmark preset).
 
     Tuned for regression alongside MACE/UMA benchmark presets: fixed local relaxation
-    budget (200 steps), autobatching, and ``expected_max_atoms=600``. Pass as-is to
-    ``run_*`` or override keys. For general UPET runs with default GA ``"auto"``
-    local steps, use :func:`get_default_upet_params` instead.
+    budget (200 steps), autobatching, and runtime VRAM auto-calibration
+    (``expected_max_atoms=None``). Pass as-is to ``run_*`` or override keys. For
+    general UPET runs with default GA ``"auto"`` local steps, use
+    :func:`get_default_upet_params` instead.
     """
     return _build_ga_calculator_params(
         "UPET",
@@ -824,8 +758,8 @@ def get_torchsim_ga_params(
 
 def get_diversity_params(
     reference_db_glob: str = DEFAULT_DB_GLOB,
-    max_references: int = 100,
-    update_interval: int = 5,
+    max_references: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
+    update_interval: int = DEFAULT_DIVERSITY_UPDATE_INTERVAL,
 ) -> GLOptimizerParams:
     """Return params for diversity-based optimization (reference DB, intervals).
 
@@ -934,17 +868,15 @@ def get_ts_search_params(
             system_type=system_type,
         ),
         "similarity_tolerance": DEFAULT_COMPARATOR_TOL,
-        "similarity_pair_cor_max": DEFAULT_TS_PAIR_COR_MAX,
+        "similarity_pair_cor_max": "auto",
         "use_torchsim": True,
-        # Surface OOM safety: chunk parallel NEB + CUDA cleanup between chunks.
-        # parallel_neb_max_bands defaults to 4 bands/force-batch (set in
-        # _SURFACE_TS_NEB_DEFAULTS); lower it for very large slab cells.
+        # Surface OOM safety: parallel NEB auto-calibrates fused atom batches
+        # against live VRAM (`parallel_neb_max_batch_atoms="auto"`).
         "use_parallel_neb": True,
     }
     params.update(TS_POSTPROCESS_DEFAULTS)
     params.update(
         pair_selection_param_defaults(
-            surface_aware=policy.uses_surface,
             adsorbate_aware=policy.has_adsorbate,
         )
     )
@@ -979,7 +911,7 @@ def _apply_low_effort_ga_budget(
 ) -> GLOptimizerParams:
     """Shrink GA search budget for demos/CI; leave calculator/relaxer untouched."""
     policy = get_system_policy(system_type)
-    niter_local = (
+    niter_local: int | str = (
         _LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
         if policy.has_adsorbate and not policy.uses_surface
         else _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
@@ -1116,19 +1048,15 @@ def get_low_effort_uma_ga_params(
 
 
 def low_effort_neb_steps(system_type: SystemType) -> int:
-    """Return the low-effort ``neb_steps`` budget for one system type.
+    """Return the low-effort ``neb_steps`` floor for ``system_type``.
 
-    ~25% of the production budget, floored so every band can still converge to
-    ``neb_fmax``. Gas system types use ``neb_steps="auto"`` in production (a
-    composition-dependent value resolved at run time), which cannot be scaled
-    here, so they fall back to the floor directly.
+    All production TS presets use ``neb_steps="auto"`` (resolved at run time from
+    composition and endpoint displacement). Low-effort demos and CI runs cap/floor
+    every band at ``_LOW_EFFORT_NEB_FLOOR`` so bands still reach ``neb_fmax``
+    and an interior saddle peak deterministically.
     """
-    floor = _LOW_EFFORT_NEB_FLOOR
-    base = get_ts_defaults(system_type)["neb_steps"]
-    if not isinstance(base, int):
-        # "auto": resolved from composition at run time, so only the floor applies.
-        return floor
-    return max(floor, round(base * _LOW_EFFORT_SCALE))
+    _ = get_ts_defaults(system_type)
+    return _LOW_EFFORT_NEB_FLOOR
 
 
 def get_low_effort_ts_search_params(
@@ -1139,15 +1067,15 @@ def get_low_effort_ts_search_params(
     surface_config: SurfaceSystemConfig | None = None,
     seed: int | None = None,
 ) -> dict[str, Any]:
-    """Return reduced-budget TS params (~25% of production) for demos and CI.
+    """Return reduced-budget TS params for demos and CI.
 
     Thin wrapper over :func:`get_ts_search_params`. Every physics knob is
-    inherited unchanged — ``neb_n_images`` (7 for adsorbate types, 5 otherwise),
-    ``neb_climb``, ``neb_fmax``, spring constant, MIC / cell remap / lattice
-    rotation, ``max_endpoint_mismatch``, ``energy_gap_threshold``,
+    inherited unchanged — ``neb_n_images="auto"``, ``neb_climb``, ``neb_fmax``,
+    ``neb_spring_constant="auto"``, MIC / cell remap / lattice rotation,
+    ``max_endpoint_mismatch``, ``energy_gap_threshold``,
     ``pair_core_rms_max`` / ``pair_score_*``, and ``parallel_neb_max_bands`` — so
     a saddle found here is as valid as one from a production run. Only
-    ``neb_steps`` / ``torchsim_max_steps`` shrink, to
+    ``neb_steps`` / ``torchsim_max_steps`` are pinned to
     :func:`low_effort_neb_steps`, and timing JSON export is off.
 
     ``max_pairs`` is deliberately left at the preset default (``None`` = no cap):

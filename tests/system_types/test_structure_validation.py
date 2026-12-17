@@ -1,28 +1,25 @@
-"""Unified connectivity-policy validation gates (consolidation + correctness).
-
-Covers the single :func:`~scgo.system_types.validate_connectivity_policy`
-entry point, the gateway factor resolution, the MIC clash fix, the
-``simple_go`` config-factor path, and the TS/surface gate parity.
-"""
+"""Tests for connectivity policy, structural validation gateway, and TS gate parity."""
 
 from __future__ import annotations
 
-import importlib
+from typing import Any
 
 import pytest
 from ase import Atoms
 from ase.build import fcc111
-from ase.calculators.emt import EMT
 
+from scgo.algorithms.ga_common import validate_structure_for_ga_storage
 from scgo.cluster_adsorbate import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.surface import make_surface_config
+from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import (
     AdsorbateDefinition,
     StructureValidationPolicy,
+    _validate_adsorbate_tag_partition,
     normalize_connectivity_factor,
     resolve_connectivity_factor,
     validate_connectivity_policy,
@@ -42,7 +39,24 @@ def _pt_slab_large() -> Atoms:
     return fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
 
 
-# --- Task 2: factor resolution precedence ------------------------------------
+def _disconnected_gas_cluster() -> Atoms:
+    """Two isolated Pt atoms far apart — not a single connected component."""
+    return Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def _connected_gas_cluster() -> Atoms:
+    """Two Pt atoms at a bonded separation."""
+    return Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
 
 
 def test_resolve_connectivity_factor_precedence() -> None:
@@ -67,16 +81,9 @@ def test_resolve_connectivity_factor_precedence() -> None:
     ) == normalize_connectivity_factor(CONNECTIVITY_FACTOR)
 
 
-# --- Task 1: unified policy across system types -----------------------------
-
-
 def test_validate_connectivity_policy_gas_single_component() -> None:
-    connected = Atoms(
-        "Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[20, 20, 20], pbc=False
-    )
-    fragmented = Atoms(
-        "Pt2", positions=[[0, 0, 0], [8.0, 0, 0]], cell=[20, 20, 20], pbc=False
-    )
+    connected = _connected_gas_cluster()
+    fragmented = _disconnected_gas_cluster()
     assert validate_connectivity_policy(
         connected,
         uses_surface=False,
@@ -95,6 +102,12 @@ def test_validate_connectivity_policy_gas_single_component() -> None:
     )
     assert not ok
     assert "not connected" in msg
+
+    validate_structure_for_system_type(connected, system_type="gas_cluster")
+    with pytest.raises(SCGOValidationError, match="not connected"):
+        validate_structure_for_system_type(fragmented, system_type="gas_cluster")
+    with pytest.raises(SCGOValidationError, match="not connected"):
+        validate_minimum_structure(fragmented, system_type="gas_cluster")
 
 
 def test_validate_connectivity_policy_surface_entry_point() -> None:
@@ -171,9 +184,6 @@ def test_bare_surface_has_no_connectivity_gate() -> None:
     )
 
 
-# --- Task 2: gateway honors ClusterAdsorbateConfig ---------------------------
-
-
 def test_gateway_honors_cluster_adsorbate_config() -> None:
     atoms = Atoms(
         "Pt2", positions=[[0, 0, 0], [4.0, 0, 0]], cell=[20, 20, 20], pbc=False
@@ -190,9 +200,6 @@ def test_gateway_honors_cluster_adsorbate_config() -> None:
     )
 
 
-# --- Task 2 (gas/adsorbate): clash + whole-region connectivity ---------------
-
-
 def test_gas_adsorbate_requires_whole_region_connectivity() -> None:
     core = Atoms(
         "Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[20, 20, 20], pbc=False
@@ -206,7 +213,7 @@ def test_gas_adsorbate_requires_whole_region_connectivity() -> None:
 
 
 def test_gas_adsorbate_rejects_clashing_minimum() -> None:
-    """Overlapping atoms must still be rejected at the gateway (clash sibling)."""
+    """Overlapping atoms must be rejected at the gateway."""
     clashing = Atoms(
         "Pt2",
         positions=[[0.0, 0.0, 0.0], [0.2, 0.0, 0.0]],
@@ -217,46 +224,36 @@ def test_gas_adsorbate_rejects_clashing_minimum() -> None:
         validate_structure_for_system_type(clashing, system_type="gas_cluster")
 
 
-# --- Task 4: simple_go honors per-config factor ------------------------------
-
-
-def test_simple_go_honors_config_factor(tmp_path, rng) -> None:
-    from scgo.algorithms.simple_go import simple_go
-
-    atoms = Atoms(
-        "Pt2",
-        positions=[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-    atoms.calc = EMT()
-
-    # Default factor rejects the fragmented (4.0 A apart) dimer.
-    strict = simple_go(
-        atoms,
-        str(tmp_path / "strict"),
-        rng=rng,
-        niter_local_relaxation=1,
-        verbosity=0,
+def test_ga_storage_rejects_fragmented_bare_cluster() -> None:
+    err = validate_structure_for_ga_storage(
+        _disconnected_gas_cluster(),
+        surface_mode=False,
+        n_slab=0,
         system_type="gas_cluster",
+        surface_config=None,
     )
-    assert strict == []
-
-    # A permissive ClusterAdsorbateConfig factor connects it.
-    permissive = ClusterAdsorbateConfig(structure_connectivity_factor=3.0)
-    loose = simple_go(
-        atoms,
-        str(tmp_path / "loose"),
-        rng=rng,
-        niter_local_relaxation=1,
-        verbosity=0,
-        system_type="gas_cluster",
-        cluster_adsorbate_config=permissive,
+    assert err is not None
+    assert (
+        validate_structure_for_ga_storage(
+            _connected_gas_cluster(),
+            surface_mode=False,
+            n_slab=0,
+            system_type="gas_cluster",
+            surface_config=None,
+        )
+        is None
     )
-    assert loose != []
 
 
-# --- Task 7: MIC clash + connectivity on surface -----------------------------
+def test_bh_ga_simple_share_validation_helper() -> None:
+    """All three optimizers resolve the same rejection semantics."""
+    from scgo.algorithms.basinhopping_go import validate_minimum_structure as bh_v
+    from scgo.algorithms.geneticalgorithm_go_torchsim import (
+        validate_minimum_structure as ga_v,
+    )
+    from scgo.algorithms.simple_go import validate_minimum_structure as simple_v
+
+    assert bh_v is ga_v is simple_v is validate_minimum_structure
 
 
 def test_surface_validation_mic_true() -> None:
@@ -277,7 +274,7 @@ def test_surface_validation_mic_true() -> None:
         return combine_slab_adsorbate(slab, mobile)
 
     # Real-space 7.1 A apart, 2.9 A apart through the x-periodic image:
-    # inside the 1.2 Pt–Pt cutoff (3.26 A) and outside the 0.7 steric floor.
+    # inside the 1.2 Pt-Pt cutoff (3.26 A) and outside the 0.7 steric floor.
     combined = _combined(0.5, 7.6)
     # use_mic=False -> genuinely disconnected -> rejected.
     ok, _ = validate_supported_cluster_deposit(
@@ -291,10 +288,7 @@ def test_surface_validation_mic_true() -> None:
     assert ok
 
 
-# --- Task 9: TS gate matches the GO gate -------------------------------------
-
-
-def _surface_adsorbate_valid():
+def _surface_adsorbate_valid() -> tuple[Atoms, SurfaceSystemConfig]:
     slab = _pt_slab()
     z_top = slab_surface_extreme(slab, 2, upper=True)
     mobile = Atoms(
@@ -318,7 +312,7 @@ def test_ts_gate_matches_go_gate() -> None:
     )
 
     # TS path routes through the same gate -> stays "success".
-    results = [
+    results: list[dict[str, Any]] = [
         {
             "status": "success",
             "reactant_structure": combined,
@@ -380,7 +374,7 @@ def test_ts_gate_parity_honors_cluster_adsorbate_config() -> None:
 
     # TS gate, called WITHOUT an explicit connectivity_factor so the config is
     # actually exercised (gateway precedence: explicit float wins over config).
-    results = [
+    results: list[dict[str, Any]] = [
         {
             "status": "success",
             "reactant_structure": tight,
@@ -398,7 +392,7 @@ def test_ts_gate_parity_honors_cluster_adsorbate_config() -> None:
     assert results[0]["status"] == "success"
 
     # The default factor (no config) must still reject the same structure.
-    rejected = [
+    rejected: list[dict[str, Any]] = [
         {
             "status": "success",
             "reactant_structure": tight,
@@ -415,18 +409,75 @@ def test_ts_gate_parity_honors_cluster_adsorbate_config() -> None:
     assert rejected[0]["status"] == "failed"
 
 
-# --- Task 1: only ONE single-component message author ------------------------
+def test_adsorbate_tag_partition_accepts_correct_tags() -> None:
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["O", "O"],
+        adsorbate_fragment_lengths=[2],
+    )
+    atoms = Atoms(
+        "Pt2O2",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [4.5, 0.0, 0.0],
+            [5.7, 0.0, 0.0],
+        ],
+    )
+    atoms.set_tags([0, 0, 1, 1])
+    _validate_adsorbate_tag_partition(atoms, 0, ads_def)
+    validate_minimum_structure(
+        atoms,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+    )
 
 
-def test_dead_duplicate_removed() -> None:
-    """``validate_connectivity_policy`` is the sole connected-components author.
+def test_adsorbate_tag_partition_rejects_mistagged() -> None:
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["O", "O"],
+        adsorbate_fragment_lengths=[2],
+    )
+    atoms = Atoms(
+        "Pt2O2",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [4.5, 0.0, 0.0],
+            [5.7, 0.0, 0.0],
+        ],
+    )
+    atoms.set_tags([0, 1, 0, 1])
+    with pytest.raises(SCGOValidationError, match="tag partition"):
+        _validate_adsorbate_tag_partition(atoms, 0, ads_def)
+    with pytest.raises(SCGOValidationError, match="tag partition"):
+        validate_minimum_structure(
+            atoms,
+            system_type="gas_cluster_adsorbate",
+            adsorbate_definition=ads_def,
+        )
 
-    ``_validate_mobile_connectivity_policy`` must be gone while
-    ``validate_combined_cluster_structure`` (the init/public seam) survives.
-    """
-    from scgo import validate_combined_cluster_structure as exported
-    from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 
-    assert exported is validate_combined_cluster_structure
-    surface_validation = importlib.import_module("scgo.surface.validation")
-    assert not hasattr(surface_validation, "_validate_mobile_connectivity_policy")
+def test_validate_minimum_structure_forwards_binding_penetration_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``validate_minimum_structure`` forwards ``binding_penetration_tolerance_a``."""
+    captured: dict[str, object] = {}
+
+    def _capture(atoms: Atoms, **kwargs: Any) -> None:
+        _ = atoms
+        captured.update(kwargs)
+
+    monkeypatch.setattr(
+        "scgo.system_types.validation.validate_structure_for_system_type",
+        _capture,
+    )
+    validate_minimum_structure(
+        Atoms("Pt", positions=[[0.0, 0.0, 0.0]]),
+        system_type="gas_cluster",
+        validation=StructureValidationPolicy(binding_penetration_tolerance_a=0.35),
+    )
+    forwarded = captured.get("validation")
+    assert isinstance(forwarded, StructureValidationPolicy)
+    assert forwarded.binding_penetration_tolerance_a == pytest.approx(0.35)

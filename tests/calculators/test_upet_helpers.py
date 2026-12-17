@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from types import ModuleType
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,10 +16,8 @@ def _patch_fake_metatomic(
     include_flag: bool = True,
     include_ase: bool = False,
     return_value: object = "wrapped",
-) -> tuple[MagicMock, ModuleType, ModuleType | None]:
+) -> tuple[MagicMock, Any, Any]:
     """Install fake ``metatomic_torchsim`` (and optional ``metatomic_ase``) modules."""
-    from typing import Any
-
     fake_metatomic = MagicMock(return_value=return_value)
     neighbors_mod: Any = ModuleType("metatomic_torchsim._neighbors")
     if include_flag:
@@ -40,7 +39,7 @@ def _patch_fake_metatomic(
     return fake_metatomic, neighbors_mod, ase_neighbors
 
 
-def test_upet_class_is_ase_calculator():
+def test_upet_class_is_ase_calculator() -> None:
     from ase.calculators.calculator import Calculator
 
     from scgo.calculators.upet_helpers import UPET
@@ -48,14 +47,14 @@ def test_upet_class_is_ase_calculator():
     assert issubclass(UPET, Calculator)
 
 
-def test_get_calculator_class_upet():
+def test_get_calculator_class_upet() -> None:
     from scgo.utils.run_helpers import get_calculator_class
 
     cls = get_calculator_class("UPET")
     assert cls.__name__ == "UPET"
 
 
-def test_get_default_upet_params():
+def test_get_default_upet_params() -> None:
     pytest.importorskip("upet")
     from scgo.param_presets import get_default_upet_params
 
@@ -68,7 +67,7 @@ def test_get_default_upet_params():
     assert p["calculator_kwargs"]["version"] == "1.6.0"
 
 
-def test_get_ts_search_params_upet_default_torchsim_flags():
+def test_get_ts_search_params_upet_default_torchsim_flags() -> None:
     pytest.importorskip("upet")
     from scgo.param_presets import get_ts_search_params
 
@@ -82,7 +81,7 @@ def test_get_ts_search_params_upet_default_torchsim_flags():
     assert ts["use_parallel_neb"] is True
 
 
-def test_parse_upet_model_and_size():
+def test_parse_upet_model_and_size() -> None:
     from scgo.calculators.torchsim_helpers import _parse_upet_model_and_size
     from scgo.exceptions import SCGOValidationError
 
@@ -92,7 +91,7 @@ def test_parse_upet_model_and_size():
         _parse_upet_model_and_size("pet_mad_s")
 
 
-def test_torchsim_batch_relaxer_upet_requires_model_identity():
+def test_torchsim_batch_relaxer_upet_requires_model_identity() -> None:
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
     from scgo.exceptions import SCGOValidationError
 
@@ -100,14 +99,16 @@ def test_torchsim_batch_relaxer_upet_requires_model_identity():
         TorchSimBatchRelaxer(model_kind="upet")
 
 
-def test_upet_calculator_stores_resolved_device(monkeypatch):
-    """K6: an explicit ``device="cpu"`` must be readable from the calculator."""
+def test_upet_calculator_stores_resolved_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit ``device="cpu"`` must be readable from the calculator."""
     from scgo.calculators import upet_helpers as uh
 
     class _FakeUPETCalculator:
         implemented_properties = ["energy", "forces"]
 
-        def __init__(self, **kwargs):
+        def __init__(self, **kwargs: Any) -> None:
             self.kwargs = kwargs
 
     fake_upet = ModuleType("upet")
@@ -119,11 +120,14 @@ def test_upet_calculator_stores_resolved_device(monkeypatch):
 
     calc = uh.UPET(model_name="pet-mad-s", device="cpu")
     assert calc.device == "cpu"
-    assert calc._inner.kwargs["device"] == "cpu"
+    assert calc._inner is not None
+    assert calc._inner.kwargs["device"] == "cpu"  # type: ignore[attr-defined]
 
 
-def test_upet_extractor_uses_the_calculator_device(monkeypatch):
-    """K6: the TorchSim extractor must honour the calculator's stored device."""
+def test_upet_extractor_uses_the_calculator_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The TorchSim extractor honors the calculator's stored device."""
     from types import SimpleNamespace
 
     import torch
@@ -133,14 +137,16 @@ def test_upet_extractor_uses_the_calculator_device(monkeypatch):
     atomistic = object()
     meta_calc = SimpleNamespace(model=atomistic, device=None)
     inner = SimpleNamespace(calculator=meta_calc, non_conservative=False)
-    calc = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
+    calc: Any = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
 
     fake_metatomic, _, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
     assert fake_metatomic.call_args.kwargs["device"] == torch.device("cpu")
 
 
-def test_upet_extractor_calls_bound_model_getter_method(monkeypatch):
+def test_upet_extractor_calls_bound_model_getter_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """metatomic_ase MetatomicCalculator exposes ``calc.model()`` as a method."""
     from types import SimpleNamespace
 
@@ -153,11 +159,11 @@ def test_upet_extractor_calls_bound_model_getter_method(monkeypatch):
     class _FakeMetatomicCalc:
         device = "cpu"
 
-        def model(self):
+        def model(self) -> object:
             return atomistic
 
     inner = SimpleNamespace(calculator=_FakeMetatomicCalc(), non_conservative=True)
-    calc = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
+    calc: Any = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
 
     fake_metatomic, _, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
@@ -166,13 +172,15 @@ def test_upet_extractor_calls_bound_model_getter_method(monkeypatch):
     assert fake_metatomic.call_args.kwargs["non_conservative"] is True
 
 
-def test_upet_extractor_returns_none_on_invalid_device(monkeypatch):
+def test_upet_extractor_returns_none_on_invalid_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from types import SimpleNamespace
 
     from scgo.calculators import upet_helpers as uh
 
     meta_calc = SimpleNamespace(model=object(), device="cuda:bogus")
-    calc = SimpleNamespace(
+    calc: Any = SimpleNamespace(
         _inner=SimpleNamespace(calculator=meta_calc, non_conservative=False),
         non_conservative=False,
         device=None,
@@ -181,7 +189,9 @@ def test_upet_extractor_returns_none_on_invalid_device(monkeypatch):
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) is None
 
 
-def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch):
+def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Mixed-PBC 2D slabs on CUDA route to vesin while 0D/3D CUDA stay on nvalchemiops."""
     from types import SimpleNamespace
 
@@ -191,12 +201,12 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch)
 
     calls: list[str] = []
 
-    def _nvalchemi(systems, requested_options):
+    def _nvalchemi(systems: Any, requested_options: Any) -> Any:
         _ = requested_options
         calls.append("nvalchemi")
         return systems
 
-    def _vesin(systems, calculators):
+    def _vesin(systems: Any, calculators: Any) -> Any:
         if calculators:
             calls.append(f"vesin:{calculators[0]}")
         return systems
@@ -206,7 +216,7 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch)
         _full_vesin_calculators = ["full"]
         _half_vesin_calculators = ["half"]
 
-        def compute(self, systems):
+        def compute(self, systems: Any) -> Any:
             return systems
 
     _, ts_neighbors, ase_neighbors = _patch_fake_metatomic(
@@ -215,7 +225,14 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch)
     assert ase_neighbors is not None
     nl_seen: list[tuple[bool, bool, bool]] = []
 
-    def _raw_nl(positions, cutoff, *args, cell=None, pbc=None, **kwargs):
+    def _raw_nl(
+        positions: Any,
+        cutoff: Any,
+        *args: Any,
+        cell: Any = None,
+        pbc: Any = None,
+        **kwargs: Any,
+    ) -> tuple[str]:
         _ = (cutoff, args, kwargs)
         nl_seen.append(
             (positions.is_contiguous(), cell.is_contiguous(), pbc.is_contiguous())
@@ -256,7 +273,7 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch)
 
     # Already-updated upstream AllNeighborsCalculator referencing system.pbc self-disables.
     class _UpstreamUpdatedCalc:
-        def compute(self, systems):
+        def compute(self, systems: Any) -> list[Any]:
             return [system.pbc for system in systems]
 
     ase_neighbors.AllNeighborsCalculator = _UpstreamUpdatedCalc
@@ -264,7 +281,9 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(monkeypatch)
     assert getattr(_UpstreamUpdatedCalc, "_scgo_mixed_pbc_compat", False) is True
 
 
-def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
+def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Compat wrapper slices (n_systems, 3) SimState.pbc and zeroes non-periodic rows."""
     from types import SimpleNamespace
 
@@ -274,7 +293,7 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
 
     built_systems: list[dict[str, torch.Tensor]] = []
 
-    def _fake_system(*, positions, types, cell, pbc):
+    def _fake_system(*, positions: Any, types: Any, cell: Any, pbc: Any) -> Any:
         assert cell.is_contiguous(), (
             "System.cell must be contiguous for Warp/nvalchemiops"
         )
@@ -288,11 +307,11 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
         )
         return SimpleNamespace(positions=positions, cell=cell, pbc=pbc)
 
-    model_mod = ModuleType("metatomic_torchsim._model")
-    model_mod.System = _fake_system  # type: ignore[attr-defined]
+    model_mod: Any = ModuleType("metatomic_torchsim._model")
+    model_mod.System = _fake_system
 
     class _FakeMetatomicModel:
-        def forward(self, state):
+        def forward(self, state: Any) -> dict[str, Any]:
             for idx in range(len(state.row_vector_cell)):
                 model_mod.System(
                     positions=state.positions[state.system_idx == idx],
@@ -302,7 +321,7 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
                 )
             return {"energy": torch.zeros(len(state.row_vector_cell))}
 
-    model_mod.MetatomicModel = _FakeMetatomicModel  # type: ignore[attr-defined]
+    model_mod.MetatomicModel = _FakeMetatomicModel
     monkeypatch.setitem(sys.modules, "metatomic_torchsim._model", model_mod)
 
     ensure_metatomic_torchsim_compat()
@@ -356,15 +375,17 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(monkeypatch):
 
     # Already-updated upstream MetatomicModel referencing pbc.ndim == 1 self-disables.
     class _UpstreamUpdatedModel:
-        def forward(self, state):
-            return state.pbc.ndim == 1
+        def forward(self, state: Any) -> bool:
+            return bool(state.pbc.ndim == 1)
 
-    model_mod.MetatomicModel = _UpstreamUpdatedModel  # type: ignore[attr-defined]
+    model_mod.MetatomicModel = _UpstreamUpdatedModel
     ensure_metatomic_torchsim_compat()
     assert getattr(_UpstreamUpdatedModel, "_scgo_pbc_compat", False) is True
 
 
-def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(monkeypatch):
+def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Analytical UPET Hessian matches exact d²E/dx² (conservative) and symmetrized -dF/dx (NC)."""
     from types import SimpleNamespace
 
@@ -388,7 +409,9 @@ def test_compute_metatomic_analytical_hessian_conservative_and_nc_cpu(monkeypatc
             super().__init__()
             self.dummy = torch.nn.Parameter(torch.tensor(1.0))
 
-        def forward(self, *, systems, options, check_consistency):
+        def forward(
+            self, *, systems: Any, options: Any, check_consistency: Any
+        ) -> dict[str, Any]:
             _ = (options, check_consistency)
             p = systems[0].positions
             dr = p[1] - p[0]

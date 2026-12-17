@@ -7,8 +7,10 @@ search) to reduce duplication.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import typing
+from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
@@ -36,15 +38,14 @@ from scgo.ase_ga_patches.mutations import (
     InPlaneRotateMutation,
     InPlaneSlideMutation,
     MirrorMutation,
-    OverlapReliefMutation,
     RattleMutation,
     RotationalMutation,
     ShellSwapMutation,
 )
 from scgo.ase_ga_patches.mutations._common import (
     _IDENTITY_ATOL,
-    _mobile_clashes,
     _mobile_is_connected,
+    project_steric_and_connectivity,
 )
 from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
@@ -55,10 +56,18 @@ from scgo.cluster_adsorbate.hierarchical import (
     build_hierarchical_core_fragment_cluster_batch,
 )
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
-
-# Prefer tag reader for raw_score and other fields
-from scgo.database import SCGODatabaseManager
+from scgo.constants import (
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+    is_auto_sentinel,
+)
+from scgo.database import (
+    HPC_DATABASE_EXCEPTIONS,
+    SCGODatabaseManager,
+    database_retry,
+)
 from scgo.database.constants import DEFAULT_DB_GLOB
+from scgo.database.sync import PRESET_HPC
 from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
@@ -69,7 +78,7 @@ from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
 )
-from scgo.metadata.atoms import get_tag
+from scgo.metadata.atoms import get_tag, set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import (
     create_deposited_cluster,
@@ -114,7 +123,7 @@ from scgo.utils.fitness_strategies import (
     FitnessStrategy,
     get_fitness_from_atoms,
 )
-from scgo.utils.helpers import canonicalize_relaxed_for_storage
+from scgo.utils.helpers import canonicalize_relaxed_for_storage, copy_atoms
 from scgo.utils.logging import get_logger, log_info_v
 from scgo.utils.mutation_weights import scale_weights_by_operator_credit
 from scgo.utils.parallel_workers import resolve_n_jobs, validate_n_jobs
@@ -136,6 +145,58 @@ from scgo.utils.validation import (
 logger = get_logger(__name__)
 
 
+def _extract_cached_forces(atoms: Atoms) -> np.ndarray | None:
+    """Return cached forces from ``atoms.calc.results`` or ``atoms.arrays`` if present."""
+    if atoms.calc is not None:
+        calc_results = getattr(atoms.calc, "results", None)
+        if isinstance(calc_results, dict) and "forces" in calc_results:
+            val = calc_results["forces"]
+            if val is not None:
+                return np.asarray(val, dtype=float).copy()
+    if "forces" in atoms.arrays:
+        return np.asarray(atoms.arrays["forces"], dtype=float).copy()
+    return None
+
+
+def bootstrap_unrelaxed_seed_candidate(
+    da: typing.Any,
+    atoms: Atoms,
+    *,
+    db_preexisted: bool,
+    run_id: str | None = None,
+) -> Atoms:
+    """Load or insert the initial unrelaxed seed candidate for single-trajectory GO."""
+    candidate: Atoms | None = None
+    if not db_preexisted:
+        with contextlib.suppress(ValueError):
+            candidate = database_retry(
+                da.get_an_unrelaxed_candidate,
+                config=PRESET_HPC,
+                exception_types=HPC_DATABASE_EXCEPTIONS,
+            )
+    if candidate is None:
+        seed = copy_atoms(atoms)
+        seed.calc = None
+        seed.info.setdefault("key_value_pairs", {})
+        seed.info.setdefault("data", {})
+        if run_id is not None:
+            set_tags(seed, run_id=run_id)
+        database_retry(
+            lambda: da.add_unrelaxed_candidate(seed, description="initial: seed"),
+            config=PRESET_HPC,
+            exception_types=HPC_DATABASE_EXCEPTIONS,
+        )
+        seed_confid = int(seed.info["confid"])
+        candidate = database_retry(
+            lambda: da.get_atoms(seed_confid),
+            config=PRESET_HPC,
+            exception_types=HPC_DATABASE_EXCEPTIONS,
+        )
+        candidate.info["confid"] = seed_confid
+        candidate.info.setdefault("data", {})
+    return candidate
+
+
 def resolve_run_uniqueness_comparator(
     *,
     system_type: SystemType,
@@ -143,12 +204,13 @@ def resolve_run_uniqueness_comparator(
     surface_config: SurfaceSystemConfig | None,
     adsorbate_definition: AdsorbateDefinition | None,
     comparator_tol: float,
-    comparator_pair_cor_max: float,
+    comparator_pair_cor_max: float | str | None,
     comparator_component_weights: dict[str, float] | None,
     comparator_cross_weight: float,
     comparator_n_top: int | None,
     effective_n_top: int,
     mic: bool,
+    symbols: Sequence[str] | None = None,
 ) -> tuple[
     PureInteratomicDistanceComparator, UniquenessSettings, ComparatorBlocks | None
 ]:
@@ -170,6 +232,7 @@ def resolve_run_uniqueness_comparator(
             surface_config=surface_config,
             adsorbate_definition=adsorbate_definition,
             settings=user_geometry,
+            symbols=symbols,
         )
         return (
             resolved_geo.build_comparator(n_top=effective_n_top, mic=mic),
@@ -180,8 +243,15 @@ def resolve_run_uniqueness_comparator(
         n_top=effective_n_top,
         mic=mic,
         settings=user_geometry,
+        symbols=symbols,
     )
-    return comparator, user_geometry, None
+    resolved_legacy = UniquenessSettings(
+        comparator_tol=user_geometry.comparator_tol,
+        comparator_pair_cor_max=comparator.pair_cor_max,
+        component_weights=user_geometry.component_weights,
+        cross_weight=user_geometry.cross_weight,
+    )
+    return comparator, resolved_legacy, None
 
 
 def _copy_adsorbate_fragment_template(
@@ -596,7 +666,7 @@ class ClusterStartGenerator(StartGenerator):
         max_hierarchical_attempts: int = 200,
         verbosity: int = 1,
         target_point_group: str | None = None,
-        symmetry_tol: float = 1e-3,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
         fixed_core: Atoms | None = None,
         sites_per_core: int = 1,
     ) -> None:
@@ -809,7 +879,7 @@ class SurfaceClusterStartGenerator(StartGenerator):
         cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
         verbosity: int = 1,
         target_point_group: str | None = None,
-        symmetry_tol: float = 1e-3,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
         fixed_deposited_core: Atoms | None = None,
         sites_per_core: int = 1,
     ) -> None:
@@ -908,6 +978,65 @@ class SurfaceClusterStartGenerator(StartGenerator):
         return atoms
 
 
+def rattle_mobile_slab_positions(
+    slab: Atoms,
+    *,
+    n_fixed: int,
+    rattle_strength: float,
+    rng: Generator,
+    blmin: dict | None = None,
+    check_connectivity: bool = False,
+) -> Atoms:
+    """Rattle mobile top-layer slab atoms with nearest-neighbor scaling + steric projection."""
+    atoms = slab.copy()
+    n_total = len(atoms)
+    if n_fixed < 0 or n_fixed >= n_total or rattle_strength <= 0.0:
+        return atoms
+    base_pos = atoms.get_positions()
+    nums = atoms.get_atomic_numbers()
+    eff_blmin = (
+        blmin
+        if blmin is not None
+        else build_blmin_from_zs(nums, ratio=BLMIN_RATIO_DEFAULT)
+    )
+    use_mic = bool(np.any(atoms.pbc))
+
+    from scgo.utils.geometry_math import pairwise_distances as _pw_dist
+
+    mob_pos = base_pos[n_fixed:]
+    d_mat = _pw_dist(mob_pos, base_pos, cell=atoms.cell, pbc=atoms.pbc, use_mic=use_mic)
+    d_mat_masked = np.where(d_mat > 1e-6, d_mat, np.inf)
+    finite_nn = d_mat_masked[np.isfinite(d_mat_masked)]
+    d_nn = float(np.median(np.min(d_mat_masked, axis=1))) if finite_nn.size else 2.5
+    mean_blmin = float(np.mean(list(eff_blmin.values()))) if eff_blmin else 1.5
+    sigma = min(
+        float(rattle_strength),
+        0.15 * d_nn,
+        0.35 * max(0.05, d_nn - mean_blmin),
+    )
+
+    pos = base_pos.copy()
+    pos[n_fixed:] += rng.normal(0.0, max(sigma, 1e-4), size=mob_pos.shape)
+    fixed_slab = slab[:n_fixed] if n_fixed > 0 else None
+    projected_mob = project_steric_and_connectivity(
+        pos[n_fixed:],
+        nums[n_fixed:],
+        eff_blmin,
+        cell=atoms.cell,
+        pbc=atoms.pbc,
+        slab=fixed_slab,
+        test_dist_to_slab=n_fixed > 0,
+        use_mic=use_mic,
+        check_connectivity=check_connectivity,
+        max_steps=8,
+        margin=0.015,
+        rng=rng,
+    )
+    pos[n_fixed:] = projected_mob
+    atoms.set_positions(pos)
+    return atoms
+
+
 class SurfaceSlabStartGenerator(StartGenerator):
     """StartGenerator for bare slab search: rattle top-layer atoms of a fixed slab."""
 
@@ -988,22 +1117,39 @@ class SurfaceSlabStartGenerator(StartGenerator):
         )
 
     def _make_candidate(self) -> Atoms:
-        base_pos = self.slab.get_positions()
-        mobile_shape = base_pos[self.n_fixed :].shape
-        scales = [self.rattle_strength * (0.72**k) for k in range(12)]
+        atoms = rattle_mobile_slab_positions(
+            self.slab,
+            n_fixed=self.n_fixed,
+            rattle_strength=self.rattle_strength,
+            rng=self.rng,
+            blmin=self._blmin,
+            check_connectivity=self._check_mobile_connectivity,
+        )
+        if self._mobile_candidate_ok(atoms, atoms.get_positions()[self.n_fixed :]):
+            return atoms
+        # Final low-amplitude safety draw if parent geometry had tight connectivity
+        atoms_small = rattle_mobile_slab_positions(
+            self.slab,
+            n_fixed=self.n_fixed,
+            rattle_strength=min(5e-3, max(0.0, self.rattle_strength)),
+            rng=self.rng,
+            blmin=self._blmin,
+            check_connectivity=self._check_mobile_connectivity,
+        )
+        if self._mobile_candidate_ok(
+            atoms_small, atoms_small.get_positions()[self.n_fixed :]
+        ):
+            return atoms_small
+        fallback = self.slab.copy()
         if self.rattle_strength > 0.0:
-            scales.append(min(5e-3, self.rattle_strength))
-        last_atoms: Atoms | None = None
-        for scale in scales:
-            atoms = self.slab.copy()
-            pos = base_pos.copy()
-            pos[self.n_fixed :] += self.rng.normal(0.0, scale, size=mobile_shape)
-            atoms.set_positions(pos)
-            last_atoms = atoms
-            if self._mobile_candidate_ok(atoms, pos[self.n_fixed :]):
-                return atoms
-        assert last_atoms is not None
-        return last_atoms
+            pos = fallback.get_positions()
+            pos[self.n_fixed :] += self.rng.normal(
+                0.0, 1e-4, size=pos[self.n_fixed :].shape
+            )
+            fallback.set_positions(pos)
+            if self._mobile_candidate_ok(fallback, pos[self.n_fixed :]):
+                return fallback
+        return self.slab.copy()
 
     def get_new_candidate(self) -> Atoms:
         if self._candidate_count < len(self._candidate_batch):
@@ -1030,8 +1176,8 @@ def create_ga_pairing(
     surface_normal_axis: int = 2,
     blmin: dict | None = None,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
-    symmetry_rmsd_max: float = 0.05,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     freeze_core_geometry: bool = False,
 ) -> (
     CutAndSplicePairing
@@ -1265,10 +1411,23 @@ def _effective_operator_weight(
     name: str | None,
     operator_weights: dict[str, float],
     name_map: dict[str, int],
+    *,
+    core_fraction: float | None = None,
+    ads_fraction: float | None = None,
 ) -> float:
-    """Map base adaptive weights onto partitioned adsorbate operator names."""
+    """Map base adaptive weights onto DOF-partitioned ``_core`` / ``_ads`` operator names."""
     if not name:
         return 0.0
+
+    def _variant_frac(vname: str) -> float:
+        root_k, default_f = OPERATOR_PARTITION_SPECS[vname]
+        if root_k == "in_plane_slide":
+            return default_f
+        if vname.endswith("_core") and core_fraction is not None:
+            return float(core_fraction)
+        if vname.endswith("_ads") and ads_fraction is not None:
+            return float(ads_fraction)
+        return default_f
 
     partition_specs = OPERATOR_PARTITION_SPECS
     if name in operator_weights:
@@ -1281,14 +1440,14 @@ def _effective_operator_weight(
         if not peer_names:
             return allocated
         active_fraction = _UNSCOPED_PARTITION_FRACTION + sum(
-            partition_specs[n][1] for n in peer_names
+            _variant_frac(n) for n in peer_names
         )
         return allocated * (_UNSCOPED_PARTITION_FRACTION / active_fraction)
 
     if name not in partition_specs:
         return 0.0
 
-    root, fraction = partition_specs[name]
+    root, _default_fraction = partition_specs[name]
     if root not in operator_weights:
         return 0.0
 
@@ -1299,7 +1458,8 @@ def _effective_operator_weight(
         return 0.0
 
     allocated = float(operator_weights[root])
-    active_fraction = sum(partition_specs[n][1] for n in peer_names) + (
+    fraction = _variant_frac(name)
+    active_fraction = sum(_variant_frac(n) for n in peer_names) + (
         _UNSCOPED_PARTITION_FRACTION if root in name_map else 0.0
     )
     if active_fraction <= 0.0:
@@ -1400,12 +1560,15 @@ def create_mutation_operators(
     *,
     n_slab: int = 0,
     surface_normal_axis: int = 2,
+    rattle_strength: float | str = "auto",
+    anisotropic_in_plane_strength: float | str = "auto",
+    anisotropic_normal_strength: float | str = "auto",
     flattening_thickness_factor: float = 0.5,
-    flattening_max_inner_attempts: int = 12,
+    flattening_max_inner_attempts: int = 6,
     rotational_max_inner_attempts: int = 24,
     mirror_max_tries: int = 12,
-    breathing_max_inner_attempts: int = 1000,
-    in_plane_slide_max_inner_attempts: int = 1000,
+    breathing_max_inner_attempts: int = 8,
+    in_plane_slide_max_inner_attempts: int = 12,
     in_plane_slide_max_displacement: float = 10.0,
     breathing_scale_min: float = 0.82,
     breathing_scale_max: float = 1.22,
@@ -1419,8 +1582,8 @@ def create_mutation_operators(
     | None = None,
     allow_adsorbate_surface_detachment: bool = False,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
-    symmetry_rmsd_max: float = 0.05,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
 ) -> tuple[list, dict[str, int]]:
     """Create mutation operators once at start of GA.
 
@@ -1497,10 +1660,6 @@ def create_mutation_operators(
     ads_only_rattle_tags = (
         ads_tags if (freeze_core_geometry and use_partition_tags and ads_tags) else None
     )
-    include_overlap_relief = not (
-        (freeze_adsorbate_internal_geometry or freeze_core_geometry)
-        and use_partition_tags
-    )
     # Crystalline slab search: skip cluster-shape operators.
     include_cluster_shape_ops = not policy.slab_is_search_target
 
@@ -1535,31 +1694,25 @@ def create_mutation_operators(
             SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng)),  # type: ignore[arg-type]
         ], {"rattle": 0, "symmetry_fragment": 1}
 
+    eff_rattle_strength: float | str = (
+        "auto"
+        if is_auto_sentinel(rattle_strength)
+        else float(rattle_strength) * shared_move_scale
+    )
     rattle: RattleMutation = RattleMutation(
         blmin,
         n_to_optimize,
-        rattle_strength=0.8 * shared_move_scale,
+        rattle_strength=eff_rattle_strength,
         rattle_prop=min(0.4, 0.4 * shared_move_scale),
         use_tags=use_partition_tags,
         target_tags=ads_only_rattle_tags,
         system_type=system_type,
         surface_normal_axis=surface_normal_axis,
-        rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+        rng=get_child_rng_or_none(rng),
     )
-    rattle._move_scale = shared_move_scale
+    rattle._move_scale = shared_move_scale  # type: ignore[attr-defined]
     operators.append(rattle)
     name_map["rattle"] = 0
-
-    overlap_relief: OverlapReliefMutation = OverlapReliefMutation(
-        blmin,
-        n_to_optimize,
-        system_type=system_type,
-        use_tags=use_partition_tags,
-        rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-    )
-    if include_overlap_relief:
-        operators.append(overlap_relief)
-        name_map["overlap_relief"] = len(operators) - 1
 
     if (
         len(set(composition)) > 1
@@ -1645,19 +1798,29 @@ def create_mutation_operators(
                 operators.append(mirror)
                 name_map["mirror"] = len(operators) - 1
 
+        eff_aniso_in_plane: float | str = (
+            "auto"
+            if is_auto_sentinel(anisotropic_in_plane_strength)
+            else float(anisotropic_in_plane_strength) * shared_move_scale
+        )
+        eff_aniso_normal: float | str = (
+            "auto"
+            if is_auto_sentinel(anisotropic_normal_strength)
+            else float(anisotropic_normal_strength) * shared_move_scale
+        )
         anisotropic: AnisotropicRattleMutation = AnisotropicRattleMutation(
             blmin,
             n_to_optimize,
-            in_plane_strength=1.0 * shared_move_scale,
-            normal_strength=0.2 * shared_move_scale,
+            in_plane_strength=eff_aniso_in_plane,
+            normal_strength=eff_aniso_normal,
             rattle_prop=min(0.5, 0.5 * shared_move_scale),
             use_tags=use_partition_tags,
             target_tags=ads_only_rattle_tags,
             system_type=system_type,
             surface_normal_axis=surface_normal_axis,
-            rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+            rng=get_child_rng_or_none(rng),
         )
-        anisotropic._move_scale = shared_move_scale
+        anisotropic._move_scale = shared_move_scale  # type: ignore[attr-defined]
         operators.append(anisotropic)
         name_map["anisotropic_rattle"] = len(operators) - 1
 
@@ -1877,10 +2040,20 @@ def compute_mutation_weights(
         )
     index_to_name = {idx: name for name, idx in name_map.items()}
 
+    core_frac = adaptive_config.get("partition_core_fraction")
+    ads_frac = adaptive_config.get("partition_ads_fraction")
     weights: list[float] = []
     for i in range(len(operators_list)):
         name = index_to_name.get(i)
-        weights.append(_effective_operator_weight(name, operator_weights, name_map))
+        weights.append(
+            _effective_operator_weight(
+                name,
+                operator_weights,
+                name_map,
+                core_fraction=float(core_frac) if core_frac is not None else None,
+                ads_fraction=float(ads_frac) if ads_frac is not None else None,
+            )
+        )
 
     s = float(sum(weights))
     if s > 0.0:
@@ -1933,22 +2106,6 @@ def _moved_past_identity(parent: Atoms, mutant: Atoms) -> bool:
     return float(np.max(np.linalg.norm(delta, axis=1))) > _IDENTITY_ATOL
 
 
-def _mobile_region_clashes(operator, atoms: Atoms) -> bool:
-    """True when ``operator`` would see a blmin clash on ``atoms``."""
-    blmin = getattr(operator, "blmin", None)
-    if not blmin:
-        return False
-    n_top = getattr(operator, "n_top", None)
-    count = len(atoms) if n_top is None else int(n_top)
-    return _mobile_clashes(
-        atoms[len(atoms) - count :],
-        blmin=blmin,
-        slab=atoms[: len(atoms) - count],
-        test_dist_to_slab=bool(getattr(operator, "test_dist_to_slab", False)),
-        use_tags=bool(getattr(operator, "use_tags", False)),
-    )
-
-
 def draw_successful_mutation(
     selector: OperationSelector,
     atoms: Atoms,
@@ -1956,13 +2113,7 @@ def draw_successful_mutation(
     *,
     max_tries: int = 3,
 ) -> tuple[Atoms | None, list[str]]:
-    """Try up to ``max_tries`` operators, sampled without replacement.
-
-    Probabilities come from ``_mutation_draw_probabilities`` (0.8 weight +
-    0.2/n floor), so a low-weight operator stays reachable.
-    ``overlap_relief`` on a clash-free child does not consume a try. An
-    unmoved mutant is a miss.
-    """
+    """Try up to ``max_tries`` operators, sampled without replacement."""
     tried_names: list[str] = []
     n_ops = len(selector.oplist)
     weights = _selector_weights(selector)
@@ -1979,8 +2130,6 @@ def draw_successful_mutation(
         chosen = remaining.pop(picked)
         name = index_to_name[chosen]
         operator = selector.oplist[chosen]
-        if name == "overlap_relief" and not _mobile_region_clashes(operator, atoms):
-            continue
         tried_names.append(name)
         mutant = operator.mutate(atoms)
         if mutant is not None:
@@ -2034,9 +2183,12 @@ def update_early_stopping_state_unified(
     best_value: float | None,
     generations_without_improvement: int,
     early_stopping_niter: int,
+    *,
+    min_delta: float = 0.0,
 ) -> tuple[float | None, int, bool]:
     """Update early stopping for energy-based and fitness-based strategies."""
     fitness_strategy = _as_fitness_strategy(fitness_strategy)
+    delta_req = max(0.0, float(min_delta))
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
         if len(population.pop) == 0:
@@ -2051,7 +2203,7 @@ def update_early_stopping_state_unified(
             default=-float("inf"),
         )
 
-        if best_value is None or current_best_fitness > best_value:
+        if best_value is None or current_best_fitness > best_value + delta_req:
             return current_best_fitness, 0, False
 
         updated_generations: int = generations_without_improvement + 1
@@ -2063,7 +2215,7 @@ def update_early_stopping_state_unified(
 
     current_best_energy = -float(get_tag(population.pop[0], "raw_score", default=0.0))
 
-    if best_value is None or current_best_energy < best_value:
+    if best_value is None or current_best_energy < best_value - delta_req:
         return current_best_energy, 0, False
 
     updated_generations = generations_without_improvement + 1

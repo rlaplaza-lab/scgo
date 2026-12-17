@@ -70,7 +70,7 @@ def test_run_transition_state_search_handles_cuda_oom(tmp_path, monkeypatch):
         cleaned["called"] = True
 
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.cleanup_torch_cuda", fake_cleanup
+        "scgo.ts_search.transition_state_run.release_gpu_memory", fake_cleanup
     )
 
     results = run_transition_state_search(
@@ -98,7 +98,7 @@ def test_pairwise_cleanup_even_without_errors(tmp_path, monkeypatch):
     """GPU cleanup should be attempted after every pair, not only on OOMs.
 
     We simulate a minimal two-pair search and verify our patched
-    `cleanup_torch_cuda` hook is invoked once per pair. This regression test
+    `release_gpu_memory` hook is invoked once per pair. This regression test
     guards against future edits that accidentally remove the unconditional
     cleanup added after prior regression investigations.
     """
@@ -110,7 +110,7 @@ def test_pairwise_cleanup_even_without_errors(tmp_path, monkeypatch):
         calls["count"] += 1
 
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.cleanup_torch_cuda", fake_cleanup
+        "scgo.ts_search.transition_state_run.release_gpu_memory", fake_cleanup
     )
 
     results = run_transition_state_search(

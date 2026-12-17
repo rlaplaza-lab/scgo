@@ -1,6 +1,10 @@
-"""Tests for supported-cluster deposit validation (surface contact + connectivity)."""
+"""Tests for supported-cluster deposit, slab-first prefix, and mobile symbol validation."""
 
 from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import pytest
@@ -13,15 +17,21 @@ from scgo.initialization.geometry_helpers import (
     pairwise_distances,
 )
 from scgo.metadata.atoms import set_tags
+from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
 from scgo.surface.validation import (
     _mobile_indices_touch_slab,
     _slab_surface_layer_indices,
     validate_stored_mobile_partition_metadata,
+    validate_stored_slab_adsorbate_metadata,
     validate_supported_cluster_deposit,
+    validate_surface_config_slab_prefix,
 )
 from scgo.system_types import (
+    AdsorbateDefinition,
     StructureValidationPolicy,
+    validate_mobile_symbols_match_adsorbate_definition,
     validate_structure_for_system_type,
 )
 from tests.helpers import build_pt111_slab
@@ -208,12 +218,10 @@ FLAG_MATRIX = [
 
 
 @pytest.mark.parametrize("case", FLAG_MATRIX, ids=[c[0] for c in FLAG_MATRIX])
-def test_validate_supported_cluster_deposit_flag_matrix(pt_slab: Atoms, case) -> None:
-    """Parametrized matrix over mobile layouts and contact/connectivity flags.
-
-    Each case reproduces the exact ``(ok, msg)`` expectation of the original
-    single-purpose tests it replaces.
-    """
+def test_validate_supported_cluster_deposit_flag_matrix(
+    pt_slab: Atoms, case: Any
+) -> None:
+    """Parametrized matrix over mobile layouts and contact/connectivity flags."""
     _name, build, flags, expect_ok, expect_msg = case
     n_slab = len(pt_slab)
     combined = build(pt_slab)
@@ -473,7 +481,7 @@ def test_validate_supported_cluster_deposit_rejects_cross_fragment_adsorbate_bon
     assert "bonded to fragment" in msg
 
 
-def test_mobile_touch_slab_kdtree_matches_bruteforce():
+def test_mobile_touch_slab_kdtree_matches_bruteforce() -> None:
     slab = Atoms(
         "Cu8",
         positions=[
@@ -528,7 +536,9 @@ def test_mobile_touch_slab_kdtree_matches_bruteforce():
     ],
     ids=["graphene_120deg", "fcc111_60deg"],
 )
-def test_mobile_touch_slab_mic_non_orthogonal_and_unwrapped(slab_builder) -> None:
+def test_mobile_touch_slab_mic_non_orthogonal_and_unwrapped(
+    slab_builder: Callable[[], Atoms],
+) -> None:
     """Non-orthogonal cells and unwrapped coordinates >= 1 cell match exact MIC."""
     slab = slab_builder()
     cell = np.asarray(slab.cell, dtype=float)
@@ -630,3 +640,206 @@ def test_validation_edge_cases_n_slab_and_stored_mobile_metadata() -> None:
         SCGOValidationError, match="adsorbate_fragment_chemical_symbols_json"
     ):
         validate_stored_mobile_partition_metadata(only_ads)
+
+
+def test_validate_surface_config_slab_prefix_accepts_matching_combine() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    cfg = SurfaceSystemConfig(slab=slab)
+    ads = Atoms("Pt", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
+    combined = combine_slab_adsorbate(slab, ads)
+    validate_surface_config_slab_prefix(combined, cfg)
+
+
+def test_validate_surface_config_slab_prefix_rejects_swapped_adsorbate_first() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    cfg = SurfaceSystemConfig(slab=slab)
+    ads = Atoms("Au", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
+    bad = ads + slab.copy()
+    with pytest.raises(SCGOValidationError, match="Slab-first ordering contract"):
+        validate_surface_config_slab_prefix(bad, cfg)
+
+
+def test_validate_surface_config_slab_prefix_rejects_too_short() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    cfg = SurfaceSystemConfig(slab=slab)
+    short = Atoms("Pt", positions=[[0.0, 0.0, 0.0]], cell=slab.cell, pbc=slab.pbc)
+    with pytest.raises(SCGOValidationError, match="at least"):
+        validate_surface_config_slab_prefix(short, cfg)
+
+
+def test_attach_slab_constraints_from_surface_config_validates_first() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    cfg = SurfaceSystemConfig(slab=slab)
+    ads = Atoms("Au", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
+    bad = ads + slab.copy()
+    with pytest.raises(SCGOValidationError, match="Slab-first ordering contract"):
+        attach_slab_constraints_from_surface_config(bad, cfg)
+
+
+def test_validate_stored_slab_adsorbate_metadata_with_json() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    ads = Atoms("Cu", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
+    combined = combine_slab_adsorbate(slab, ads)
+    syms = slab.get_chemical_symbols()
+    set_tags(
+        combined,
+        n_slab_atoms=len(slab),
+        system_type="surface_cluster_adsorbate",
+        slab_chemical_symbols_json=json.dumps(syms),
+    )
+    validate_stored_slab_adsorbate_metadata(combined)
+
+    combined2 = combined.copy()
+    nums = combined2.get_atomic_numbers()
+    nums[0] = 79  # Au vs Pt
+    combined2.set_atomic_numbers(nums)
+    with pytest.raises(SCGOValidationError, match="slab_chemical_symbols_json"):
+        validate_stored_slab_adsorbate_metadata(combined2)
+
+
+def test_validate_stored_slab_adsorbate_metadata_skips_without_json() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    ads = Atoms("Cu", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
+    combined = combine_slab_adsorbate(slab, ads)
+    set_tags(
+        combined,
+        n_slab_atoms=len(slab),
+        system_type="surface_cluster_adsorbate",
+    )
+    validate_stored_slab_adsorbate_metadata(combined)
+
+
+def test_metadata_validation_keeps_adsorbate_order_for_pt5_two_oh() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    ads = Atoms(
+        "Pt5OHOH",
+        positions=[
+            [1.0, 1.0, 8.0],
+            [2.0, 1.0, 8.2],
+            [3.0, 1.0, 8.4],
+            [1.5, 2.0, 8.6],
+            [2.5, 2.0, 8.8],
+            [1.2, 1.2, 9.3],
+            [1.6, 1.2, 9.7],
+            [2.2, 1.2, 9.4],
+            [2.6, 1.2, 9.8],
+        ],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    combined = combine_slab_adsorbate(slab, ads)
+    set_tags(
+        combined,
+        n_slab_atoms=len(slab),
+        system_type="surface_cluster_adsorbate",
+        slab_chemical_symbols_json=json.dumps(slab.get_chemical_symbols()),
+    )
+    validate_stored_slab_adsorbate_metadata(combined)
+    assert combined.get_chemical_symbols()[len(slab) :] == [
+        "Pt",
+        "Pt",
+        "Pt",
+        "Pt",
+        "Pt",
+        "O",
+        "H",
+        "O",
+        "H",
+    ]
+
+
+def _def_pt5_oh() -> AdsorbateDefinition:
+    return AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+    )
+
+
+def _well_spaced_pt5_oh_positions() -> np.ndarray:
+    o_pos = np.array([1.0, 0.5, 3.2])
+    h_pos = o_pos + np.array([0.0, 0.0, 0.95])
+    return np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [0.0, 2.8, 0.0],
+            [2.6, 2.8, 0.0],
+            [1.3, 1.4, 2.0],
+            o_pos,
+            h_pos,
+        ],
+        dtype=float,
+    )
+
+
+def test_validate_mobile_symbols_gas_accept() -> None:
+    atoms = Atoms(
+        "Pt5OH",
+        positions=[[0, 0, 0]] * 7,
+        cell=[20, 20, 20],
+        pbc=False,
+    )
+    validate_mobile_symbols_match_adsorbate_definition(atoms, 0, _def_pt5_oh())
+
+
+def test_validate_mobile_symbols_gas_reject_wrong_order() -> None:
+    atoms = Atoms(
+        "OHPt5",
+        positions=[[0, 0, 0]] * 7,
+        cell=[20, 20, 20],
+        pbc=False,
+    )
+    with pytest.raises(SCGOValidationError, match="Mobile symbols mismatch"):
+        validate_mobile_symbols_match_adsorbate_definition(atoms, 0, _def_pt5_oh())
+
+
+def test_validate_structure_gas_adsorbate_accepts() -> None:
+    positions = _well_spaced_pt5_oh_positions()
+    oh_bond = float(np.linalg.norm(positions[6] - positions[5]))
+    assert 0.9 <= oh_bond <= 1.2
+    atoms = Atoms(
+        "Pt5OH",
+        positions=positions,
+        cell=[24, 24, 24],
+        pbc=False,
+    )
+    validate_structure_for_system_type(
+        atoms,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=_def_pt5_oh(),
+    )
+
+
+def test_validate_mobile_symbols_after_slab_prefix_accepts() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    n_s = len(slab)
+    ads = Atoms(
+        "Pt5OHOH",
+        positions=[[1.0, 1.0, 10.0 + 0.2 * i] for i in range(9)],
+        cell=slab.get_cell(),
+        pbc=slab.get_pbc(),
+    )
+    combined = combine_slab_adsorbate(slab, ads)
+    ad_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H", "O", "H"],
+    )
+    validate_mobile_symbols_match_adsorbate_definition(combined, n_s, ad_def)
+
+
+def test_validate_mobile_symbols_after_slab_prefix_rejects_wrong_block_order() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    n_s = len(slab)
+    bad_mobile = Atoms(
+        "OHOHPt5",
+        positions=[[1.0, 1.0, 10.0 + 0.2 * i] for i in range(9)],
+        cell=slab.get_cell(),
+        pbc=slab.get_pbc(),
+    )
+    combined = combine_slab_adsorbate(slab, bad_mobile)
+    ad_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H", "O", "H"],
+    )
+    with pytest.raises(SCGOValidationError, match="Mobile symbols mismatch"):
+        validate_mobile_symbols_match_adsorbate_definition(combined, n_s, ad_def)

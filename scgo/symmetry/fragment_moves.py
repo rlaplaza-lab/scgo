@@ -9,7 +9,13 @@ import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
+from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
+from scgo.initialization.atomic_radii import get_covalent_radius_by_z
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    CLASH_HARD_CAP_FACTOR,
+)
 from scgo.symmetry.analyze import (
     _atomic_numbers_from_atoms,
     analyze_cluster_symmetry,
@@ -93,6 +99,80 @@ def _core_rms(candidate: Atoms, start: int, end: int, ref: np.ndarray) -> float:
     return float(np.sqrt(np.mean((new_pos - ref) ** 2)))
 
 
+def _solve_clash_free_linear_step(
+    x0: np.ndarray,
+    v: np.ndarray,
+    zs: Sequence[int],
+    *,
+    clash_ratio: float,
+    min_rms: float = _MIN_CORE_RMS,
+    max_t: float = 1.0,
+    prefer_max: bool = True,
+    rng: Generator | None = None,
+) -> float | None:
+    """Analytical 1D step ``t in [t_rms, max_t]`` satisfying ``||x0_ij + t v_ij|| >= d_min,ij``."""
+    n = len(zs)
+    v_rms = float(np.sqrt(np.mean(v * v)))
+    if not np.isfinite(v_rms) or v_rms <= 1e-12:
+        return None
+    t_lo = max(1e-4, float(min_rms) / v_rms)
+    t_hi = float(max_t)
+    if t_lo > t_hi + 1e-12:
+        return None
+    if n < 2:
+        return min(t_lo, t_hi) if not prefer_max else t_hi
+
+    radii = np.asarray([get_covalent_radius_by_z(int(z)) for z in zs], dtype=np.float64)
+    iu, ju = np.triu_indices(n, k=1)
+    dx = x0[iu] - x0[ju]
+    dv = v[iu] - v[ju]
+    d_min_sq = ((radii[iu] + radii[ju]) * float(clash_ratio)) ** 2
+
+    a = np.sum(dv * dv, axis=1)
+    b = np.sum(dx * dv, axis=1)
+    c = np.sum(dx * dx, axis=1) - d_min_sq
+
+    forbidden: list[tuple[float, float]] = []
+    # Stationary pairs (a ~ 0) that already clash forbid all t
+    stationary_mask = a <= 1e-14
+    if bool(np.any(c[stationary_mask] < -1e-12)):
+        return None
+
+    active = np.flatnonzero(~stationary_mask)
+    if active.size:
+        aa = a[active]
+        bb = b[active]
+        cc = c[active]
+        disc = bb * bb - aa * cc
+        hit = disc > 0.0
+        if bool(np.any(hit)):
+            sqrt_d = np.sqrt(disc[hit])
+            aa_h = aa[hit]
+            bb_h = bb[hit]
+            r1 = (-bb_h - sqrt_d) / aa_h
+            r2 = (-bb_h + sqrt_d) / aa_h
+            for lo_i, hi_i in zip(np.minimum(r1, r2), np.maximum(r1, r2), strict=True):
+                if float(hi_i) > t_lo and float(lo_i) < t_hi:
+                    forbidden.append((max(t_lo, float(lo_i)), min(t_hi, float(hi_i))))
+
+    forbidden.sort()
+    allowed: list[tuple[float, float]] = []
+    cursor = min(t_lo, t_hi)
+    for f_lo, f_hi in forbidden:
+        if f_lo > cursor + 1e-9:
+            allowed.append((cursor, f_lo))
+        cursor = max(cursor, f_hi)
+    if t_hi >= cursor - 1e-9:
+        allowed.append((cursor, max(cursor, t_hi)))
+
+    if not allowed:
+        return None
+    if prefer_max or rng is None:
+        return float(allowed[-1][1])
+    seg_lo, seg_hi = allowed[int(rng.integers(len(allowed)))]
+    return float(rng.uniform(seg_lo, seg_hi))
+
+
 def _analysis_for(
     atoms: Atoms,
     *,
@@ -118,7 +198,7 @@ def _analysis_for(
 
 
 def _mobile_region_clashes(atoms: Atoms, *, start: int, end: int) -> bool:
-    """True when the edited core/mobile slice violates covalent blmin (ratio 0.7)."""
+    """True when the edited core/mobile slice violates covalent blmin."""
     from ase_ga.utilities import atoms_too_close
 
     from scgo.initialization.atomic_radii import build_blmin_from_zs
@@ -126,7 +206,9 @@ def _mobile_region_clashes(atoms: Atoms, *, start: int, end: int) -> bool:
     mobile = atoms[start:end]
     if len(mobile) < 2:
         return False
-    blmin = build_blmin_from_zs(sorted({int(z) for z in mobile.numbers}), ratio=0.7)
+    blmin = build_blmin_from_zs(
+        sorted({int(z) for z in mobile.numbers}), ratio=BLMIN_RATIO_DEFAULT
+    )
     return bool(atoms_too_close(mobile, blmin))
 
 
@@ -227,8 +309,8 @@ def exchange_core_fragments(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
-    rmsd_max: float | None = 0.05,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rmsd_max: float | None = DEFAULT_SYMMETRY_RMSD_MAX,
 ) -> Atoms | None:
     """Swap one high-disagreement AU site from ``parent_b`` into ``parent_a``."""
     pg = normalize_point_group(point_group)
@@ -336,30 +418,52 @@ def exchange_core_fragments(
         return None
     primary = int(rng.choice(len(reps_a), p=weights / total))
     ranked = [primary] + [i for i in order if i != primary]
+    zs_a = _atomic_numbers_from_atoms(parent_a[start_a:end_a])
+    clash_ratio = CLASH_HARD_CAP_FACTOR if pg is not None else BLMIN_RATIO_DEFAULT
+    free_axes_a = list(frag_a.free_axes)
     for site in ranked:
-        # Try full site transfer first; if geometry/clash rejects it (e.g. a
-        # stretched parent orbit), fall back to a damped single-site pull.
-        for alpha in (1.0, float(rng.uniform(0.5, 0.8)), 0.35):
-            blended = pos_a[reps_a].copy()
-            blended[site] = (1.0 - alpha) * pos_a[
-                reps_a[site]
-            ] + alpha * aligned_b_reps[site]
-            accepted = _reconstruct_accepted(
-                parent_a,
-                frag_a,
-                blended,
-                point_group=pg,
-                n_slab=n_slab,
-                n_core=n_core,
-                adsorbate_definition=adsorbate_definition,
-                tol=tol,
-                rmsd_max=rmsd_max,
-                start=start_a,
-                end=end_a,
-                ref_pos=pos_a,
+        base_reps = pos_a[reps_a].copy()
+        target_site = aligned_b_reps[site].copy()
+        unit = _unit_axes(free_axes_a[site] if site < len(free_axes_a) else [])
+        if unit:
+            target_site = base_reps[site] + _project_onto_axes(
+                target_site - base_reps[site], unit
             )
-            if accepted is not None:
-                return accepted
+        trial_one = base_reps.copy()
+        trial_one[site] = target_site
+        try:
+            full_one = np.asarray(frag_a.reconstruct(trial_one), dtype=np.float64)
+        except RuntimeError:
+            continue
+        v_mat = full_one - pos_a
+        t_star = _solve_clash_free_linear_step(
+            pos_a,
+            v_mat,
+            zs_a,
+            clash_ratio=clash_ratio,
+            max_t=1.0,
+            prefer_max=True,
+        )
+        if t_star is None:
+            continue
+        blended = base_reps.copy()
+        blended[site] = base_reps[site] + t_star * (target_site - base_reps[site])
+        accepted = _reconstruct_accepted(
+            parent_a,
+            frag_a,
+            blended,
+            point_group=pg,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+            rmsd_max=rmsd_max,
+            start=start_a,
+            end=end_a,
+            ref_pos=pos_a,
+        )
+        if accepted is not None:
+            return accepted
     return None
 
 
@@ -393,8 +497,8 @@ def mutate_core_fragment(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
-    rmsd_max: float | None = 0.05,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rmsd_max: float | None = DEFAULT_SYMMETRY_RMSD_MAX,
 ) -> Atoms | None:
     """Edit the freest AU site (scale, else kick, else same-Z swap)."""
     pg = normalize_point_group(point_group)
@@ -441,7 +545,8 @@ def mutate_core_fragment(
             ref_pos=pos,
         )
 
-    # 1) Freest sites: mild scale of free radial component, else kick.
+    # 1) Freest sites: analytical clash-free radial scale or free-axis step.
+    clash_ratio = CLASH_HARD_CAP_FACTOR if pg is not None else BLMIN_RATIO_DEFAULT
     for _n_axes, site in _site_freedom(free_axes, len(reps)):
         axes = free_axes[site] if site < len(free_axes) else []
         unit = _unit_axes(axes)
@@ -452,19 +557,42 @@ def mutate_core_fragment(
         free = _project_onto_axes(delta, unit)
         free_len = float(np.linalg.norm(free))
         if free_len > 1e-12:
-            for _trial in range(3):
-                factor = _scale_factor(rng, free_len)
+            factor = _scale_factor(rng, free_len)
+            dir_step = (factor - 1.0) * free
+            probe_reps = new_reps.copy()
+            probe_reps[site] = new_reps[site] + dir_step
+            try:
+                v_mat = np.asarray(frag.reconstruct(probe_reps), dtype=np.float64) - pos
+                t_star = _solve_clash_free_linear_step(
+                    pos, v_mat, zs, clash_ratio=clash_ratio, max_t=1.0, prefer_max=True
+                )
+            except RuntimeError:
+                t_star = None
+            if t_star is not None:
                 trial_reps = new_reps.copy()
-                trial_reps[site] = center + (delta - free) + factor * free
+                trial_reps[site] = new_reps[site] + t_star * dir_step
                 accepted = _accept(trial_reps)
                 if accepted is not None:
                     return accepted
-        for strength in (0.18, 0.12, 0.08):
-            trial_reps = pos[reps].copy()
-            trial_reps[site] = _kick_along_axes(trial_reps[site], axes, rng, strength)
-            accepted = _accept(trial_reps)
-            if accepted is not None:
-                return accepted
+
+        kick_target = _kick_along_axes(pos[reps[site]], axes, rng, 0.20)
+        dir_kick = kick_target - pos[reps[site]]
+        if float(np.linalg.norm(dir_kick)) > 1e-12:
+            probe_reps = pos[reps].copy()
+            probe_reps[site] = kick_target
+            try:
+                v_mat = np.asarray(frag.reconstruct(probe_reps), dtype=np.float64) - pos
+                t_star = _solve_clash_free_linear_step(
+                    pos, v_mat, zs, clash_ratio=clash_ratio, max_t=1.0, prefer_max=True
+                )
+            except RuntimeError:
+                t_star = None
+            if t_star is not None:
+                trial_reps = pos[reps].copy()
+                trial_reps[site] = pos[reps[site]] + t_star * dir_kick
+                accepted = _accept(trial_reps)
+                if accepted is not None:
+                    return accepted
 
     # 2) Swap the farthest same-element, same-orbit-multiplicity representative pair.
     mults = _representative_multiplicities(analysis, frag)
@@ -490,7 +618,7 @@ def mutate_core_operators(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     displace_strength: float = 0.25,
 ) -> Atoms | None:
     """Drop to the listed subgroup that unlocks the most free axes, then kick."""
@@ -551,44 +679,54 @@ def mutate_core_operators(
         return None
     scored.sort(key=lambda t: t[0], reverse=True)
 
-    # Prefer the freest subgroup; if the kick fails to leave the parent group,
-    # try the next-best subgroup once.
+    zs_sub = _atomic_numbers_from_atoms(atoms[start:end])
     for _score, chosen, frag, movable, free_axes in scored[:2]:
         reps = [int(i) for i in frag.representatives]
         site = max(movable, key=lambda i: len(_unit_axes(free_axes[i])))
-        for strength in (
-            float(displace_strength),
-            float(displace_strength) * 0.7,
-            float(displace_strength) * 0.45,
-        ):
-            new_reps = pos[reps].copy()
-            new_reps[site] = _kick_along_axes(
-                new_reps[site], free_axes[site], rng, strength
+        kick_target = _kick_along_axes(
+            pos[reps[site]], free_axes[site], rng, float(displace_strength)
+        )
+        dir_kick = kick_target - pos[reps[site]]
+        if float(np.linalg.norm(dir_kick)) <= 1e-12:
+            continue
+        probe_reps = pos[reps].copy()
+        probe_reps[site] = kick_target
+        try:
+            v_mat = np.asarray(frag.reconstruct(probe_reps), dtype=np.float64) - pos
+        except RuntimeError:
+            continue
+        t_star = _solve_clash_free_linear_step(
+            pos,
+            v_mat,
+            zs_sub,
+            clash_ratio=BLMIN_RATIO_DEFAULT,
+            min_rms=max(float(tol) * 4.0, 0.02),
+            max_t=1.0,
+            prefer_max=True,
+        )
+        if t_star is None:
+            continue
+        full = pos + t_star * v_mat
+        child = _write_core_positions(atoms, start, end, full)
+        if _mobile_region_clashes(child, start=start, end=end):
+            continue
+        try:
+            sym = analyze_cluster_symmetry(
+                child,
+                n_slab=n_slab,
+                n_core=n_core,
+                adsorbate_definition=adsorbate_definition,
+                tol=tol,
             )
-            try:
-                full = np.asarray(frag.reconstruct(new_reps), dtype=np.float64)
-            except RuntimeError:
-                continue
-            child = _write_core_positions(atoms, start, end, full)
-            if _mobile_region_clashes(child, start=start, end=end):
-                continue
-            try:
-                sym = analyze_cluster_symmetry(
-                    child,
-                    n_slab=n_slab,
-                    n_core=n_core,
-                    adsorbate_definition=adsorbate_definition,
-                    tol=tol,
-                )
-            except SCGOValidationError:
-                continue
-            detected = normalize_point_group(sym.point_group) or sym.point_group
-            if detected == parent_pg:
-                continue
-            if not contains_required_point_group(
-                detected, chosen, detected_subgroups=sym.subgroups
-            ):
-                continue
-            apply_symmetry_tags(child, sym, target_point_group=None, broken=False)
-            return child
+        except SCGOValidationError:
+            continue
+        detected = normalize_point_group(sym.point_group) or sym.point_group
+        if detected == parent_pg:
+            continue
+        if not contains_required_point_group(
+            detected, chosen, detected_subgroups=sym.subgroups
+        ):
+            continue
+        apply_symmetry_tags(child, sym, target_point_group=None, broken=False)
+        return child
     return None

@@ -60,7 +60,7 @@ def atomic_write_json(
         )
         try:
             handle = os.fdopen(fd, "w", encoding="utf-8")
-        except Exception:
+        except BaseException:
             os.close(fd)
             raise
         with handle:

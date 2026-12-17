@@ -106,7 +106,7 @@ def test_upet_latest_models_and_torchsim_parity_gpu() -> None:
         build_torchsim_relaxer,
     )
     from scgo.calculators.upet_helpers import UPET
-    from scgo.utils.run_helpers import cleanup_torch_cuda
+    from scgo.utils.cuda import release_gpu_memory
 
     pt4 = pt4_distorted()
     ethanol = ethanol_molecule()
@@ -188,7 +188,7 @@ def test_upet_latest_models_and_torchsim_parity_gpu() -> None:
                 e_mad16_cons = e_ase
 
         del relaxer, calc, ase_atoms
-        cleanup_torch_cuda()
+        release_gpu_memory()
 
     assert e_mad16_cons is not None and e_mad16_nc is not None
     # Direct-force mode shares the energy head with conservative mode.
@@ -201,7 +201,7 @@ def test_upet_latest_models_and_torchsim_parity_gpu() -> None:
     assert np.isfinite(float(omol_ethanol.get_potential_energy()))
     assert np.all(np.isfinite(omol_ethanol.get_forces()))
     del omol_ethanol, omol_calc
-    cleanup_torch_cuda()
+    release_gpu_memory()
 
 
 @pytest.mark.slow
@@ -292,7 +292,7 @@ def test_upet_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
 
     from scgo.calculators.upet_helpers import UPET
     from scgo.surface.pbc import normalize_slab_pbc
-    from scgo.utils.run_helpers import cleanup_torch_cuda
+    from scgo.utils.cuda import release_gpu_memory
     from tests.integration.gpu_smoke_common import (
         assert_analytical_hessian_matches_fd_and_geodesic,
         assert_pt_adatom_hop_ts_vibrations_gpu,
@@ -318,7 +318,7 @@ def test_upet_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
         if not nc:
             h_cons = h_mat
         del calc
-        cleanup_torch_cuda()
+        release_gpu_memory()
     assert h_cons is not None
 
     # 2) TorchSimBatchRelaxer.get_hessian parity + 2D periodic slab (>12 mobile atoms) + CI-NEB TS vibrations

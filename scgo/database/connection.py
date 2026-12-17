@@ -11,6 +11,7 @@ from pathlib import Path
 from ase.db.sqlite import SQLite3Database as _ASESQLiteDatabase
 from ase_ga.data import DataConnection
 
+from scgo.database.constants import _SCGO_TX_DEPTH_ATTR
 from scgo.database.sync import PRESET_AGGRESSIVE, retry_on_lock
 from scgo.exceptions import (
     SCGODatabaseError,
@@ -22,7 +23,6 @@ logger = get_logger(__name__)
 
 _MANAGED_CONNECTION_ATTR = "managed_connection"
 _SCGO_PATCHED_ATTR = "_scgo_patched"
-_SCGO_TX_DEPTH_ATTR = "_scgo_tx_depth"
 
 
 def _force_close_ase_connection(conn: sqlite3.Connection) -> None:

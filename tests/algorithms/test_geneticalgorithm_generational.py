@@ -1,31 +1,46 @@
+"""Tests for generational TorchSim GA execution, batching, logging, and candidate reads."""
+
+from __future__ import annotations
+
 import math
 import pickle
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase_ga.data import DataConnection
+from numpy.random import Generator
 
 import scgo.algorithms.geneticalgorithm_go_torchsim as ga_mod
 from scgo.algorithms import ga_go
+from scgo.algorithms.geneticalgorithm_go_torchsim import _read_candidate_batch
+from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
 from scgo.database import get_connection
-from scgo.metadata.atoms import get_tag
+from scgo.metadata.atoms import get_tag, set_tags
+from scgo.system_types import AdsorbateDefinition
 from scgo.system_types.structure_validation import StructureValidationPolicy
+from scgo.utils.logging import configure_logging
 from tests.helpers import (
     MockRelaxer,
     assert_minima_structurally_valid,
     assert_serial_parallel_offspring_equal,
+    create_preparedb,
 )
 
 
-def test_ga_go_generational_smoke(tmp_path, rng):
+def test_ga_go_generational_smoke(tmp_path: Path, rng: Generator) -> None:
     calc = EMT()
     relaxer = MockRelaxer(max_steps=1)
     minima = ga_go(
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "ga_go_gen"),
         calculator=calc,
-        relaxer=relaxer,
+        relaxer=relaxer,  # type: ignore[arg-type]
         niter=1,
         population_size=3,
         niter_local_relaxation=1,
@@ -36,7 +51,7 @@ def test_ga_go_generational_smoke(tmp_path, rng):
     assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
-def test_ga_go_accepts_optimizer(tmp_path, rng):
+def test_ga_go_accepts_optimizer(tmp_path: Path, rng: Generator) -> None:
     from ase.optimize import LBFGS
 
     minima = ga_go(
@@ -56,7 +71,7 @@ def test_ga_go_accepts_optimizer(tmp_path, rng):
     assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
-def test_ga_go_optimizer_default_is_fire():
+def test_ga_go_optimizer_default_is_fire() -> None:
     import inspect
 
     from ase.optimize import FIRE
@@ -66,15 +81,20 @@ def test_ga_go_optimizer_default_is_fire():
 
 
 def test_ga_go_offspring_fraction_creates_expected_offspring(
-    tmp_path, rng, monkeypatch
-):
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     calc = EMT()
     relaxer = MockRelaxer(max_steps=1)
     counter = {"i": 0}
 
-    def fake_create_pairing(atoms_template, n_to_optimize, _rng_arg, **kwargs):
+    def fake_create_pairing(
+        atoms_template: Atoms, n_to_optimize: int, _rng_arg: Generator, **kwargs: Any
+    ) -> Any:
+        _ = kwargs
+
         class Pairing:
-            def get_new_individual(self, parents):
+            def get_new_individual(self, parents: list[Atoms]) -> tuple[Atoms, str]:
+                _ = parents
                 i = counter["i"]
                 counter["i"] += 1
                 # Distinct clash-free triangles so offspring count is not gated
@@ -105,7 +125,7 @@ def test_ga_go_offspring_fraction_creates_expected_offspring(
         composition=["Pt"] * 3,
         output_dir=str(outdir),
         calculator=calc,
-        relaxer=relaxer,
+        relaxer=relaxer,  # type: ignore[arg-type]
         niter=1,
         population_size=population_size,
         offspring_fraction=offs_frac,
@@ -126,9 +146,9 @@ def test_ga_go_offspring_fraction_creates_expected_offspring(
     assert len(unique_confids) - population_size == expected_offspring
 
 
-def test_ga_go_parallel_offspring_deterministic(tmp_path):
+def test_ga_go_parallel_offspring_deterministic(tmp_path: Path) -> None:
     calc = EMT()
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "composition": ["Pt"] * 3,
         "calculator": calc,
         "relaxer": MockRelaxer(max_steps=1),
@@ -153,9 +173,9 @@ def test_ga_go_parallel_offspring_deterministic(tmp_path):
 
 
 @pytest.mark.requires_multicore
-def test_ga_go_parallel_offspring_deterministic_adaptive_pt4(tmp_path):
+def test_ga_go_parallel_offspring_deterministic_adaptive_pt4(tmp_path: Path) -> None:
     calc = EMT()
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "composition": ["Pt"] * 4,
         "calculator": calc,
         "relaxer": MockRelaxer(max_steps=1),
@@ -183,23 +203,25 @@ def test_ga_go_parallel_offspring_deterministic_adaptive_pt4(tmp_path):
 class _RecordingRelaxer:
     """Records confid order passed to relax_batch."""
 
-    def __init__(self, max_steps: int | None = None):
+    def __init__(self, max_steps: int | None = None) -> None:
         self.max_steps = max_steps
         self.confid_order: list[int] = []
 
-    def relax_batch(self, batch: list[Atoms]):
+    def relax_batch(self, batch: list[Atoms]) -> list[tuple[float, Atoms]]:
         for atoms in batch:
             self.confid_order.append(int(atoms.info.get("confid", -1)))
         return [(float(i) * 0.1, a.copy()) for i, a in enumerate(batch)]
 
 
-def test_relax_unrelaxed_candidates_sorted_by_confid(tmp_path, rng):
+def test_relax_unrelaxed_candidates_sorted_by_confid(
+    tmp_path: Path, rng: Generator
+) -> None:
     relaxer = _RecordingRelaxer(max_steps=1)
     ga_go(
         composition=["Pt"] * 3,
         output_dir=str(tmp_path / "sorted_relax"),
         calculator=EMT(),
-        relaxer=relaxer,
+        relaxer=relaxer,  # type: ignore[arg-type]
         niter=1,
         population_size=3,
         offspring_fraction=0.67,
@@ -215,7 +237,7 @@ def test_relax_unrelaxed_candidates_sorted_by_confid(tmp_path, rng):
     assert relaxer.confid_order == sorted(relaxer.confid_order)
 
 
-def test_offspring_build_context_picklable(rng):
+def test_offspring_build_context_picklable(rng: Generator) -> None:
     from ase.calculators.emt import EMT
     from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
@@ -284,17 +306,19 @@ def test_offspring_build_context_picklable(rng):
     assert unpickled.atoms_template.calc is None
 
 
-def test_ga_go_parallel_offspring_handles_worker_failures(tmp_path, rng, monkeypatch):
+def test_ga_go_parallel_offspring_handles_worker_failures(
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     calc = EMT()
     relaxer = MockRelaxer(max_steps=1)
     base_factory = ga_mod.create_ga_pairing
     call_counter = {"n": 0}
 
-    def flaky_pairing_factory(*args, **kwargs):
+    def flaky_pairing_factory(*args: Any, **kwargs: Any) -> Any:
         pairing = base_factory(*args, **kwargs)
         base_get = pairing.get_new_individual
 
-        def wrapped_get(parents):
+        def wrapped_get(parents: list[Atoms]) -> Any:
             call_counter["n"] += 1
             if call_counter["n"] % 4 == 0:
                 raise RuntimeError("synthetic crossover failure")
@@ -309,7 +333,7 @@ def test_ga_go_parallel_offspring_handles_worker_failures(tmp_path, rng, monkeyp
         composition=["Pt"] * 3,
         output_dir=str(tmp_path / "ga_go_worker_failures"),
         calculator=calc,
-        relaxer=relaxer,
+        relaxer=relaxer,  # type: ignore[arg-type]
         niter=1,
         population_size=4,
         offspring_fraction=0.5,
@@ -322,7 +346,9 @@ def test_ga_go_parallel_offspring_handles_worker_failures(tmp_path, rng, monkeyp
     assert isinstance(minima, list)
 
 
-def test_ga_persisted_unconstrained_rows_are_centered(tmp_path, rng):
+def test_ga_persisted_unconstrained_rows_are_centered(
+    tmp_path: Path, rng: Generator
+) -> None:
     calc = EMT()
     outdir_ase = tmp_path / "ga_center_ase"
     ga_go(
@@ -353,7 +379,7 @@ def test_ga_persisted_unconstrained_rows_are_centered(tmp_path, rng):
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(outdir_ts),
         calculator=calc,
-        relaxer=MockRelaxer(max_steps=1),
+        relaxer=MockRelaxer(max_steps=1),  # type: ignore[arg-type]
         niter=1,
         population_size=3,
         niter_local_relaxation=1,
@@ -374,17 +400,10 @@ def test_ga_persisted_unconstrained_rows_are_centered(tmp_path, rng):
         )
 
 
-def test_relax_unrelaxed_relaxes_when_available_below_max_batch(tmp_path):
-    """P1.2: no early-return stall when available < max_batch (not forced).
-
-    Before this change ``_relax_unrelaxed_candidates`` returned (0, 0) when
-    ``available < max_batch`` and ``force=False``, deferring work and starving
-    the GPU. Now it relaxes all available candidates.
-    """
-    from ase_ga.data import DataConnection
-
-    from tests.helpers import create_preparedb
-
+def test_relax_unrelaxed_relaxes_when_available_below_max_batch(
+    tmp_path: Path,
+) -> None:
+    """_relax_unrelaxed_candidates relaxes all pending candidates even when available < max_batch."""
     db_path = tmp_path / "ga_relax_stall.db"
     atoms = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]], cell=[10, 10, 10])
     create_preparedb(atoms, db_path, population_size=10)
@@ -415,7 +434,7 @@ def test_relax_unrelaxed_relaxes_when_available_below_max_batch(tmp_path):
     # Return relaxed copies with no key_value_pairs so the GA's raw_score
     # fallback (raw_score = -energy) applies, mirroring a real TorchSim relaxer.
     class _StrippedRelaxer:
-        def relax_batch(self, batch):
+        def relax_batch(self, batch: list[Atoms]) -> list[tuple[float, Atoms]]:
             out = []
             for i, a in enumerate(batch):
                 ra = Atoms(
@@ -431,7 +450,7 @@ def test_relax_unrelaxed_relaxes_when_available_below_max_batch(tmp_path):
 
     eligible, ineligible, _reasons = ga_mod._relax_unrelaxed_candidates(
         da,
-        relaxer,
+        relaxer,  # type: ignore[arg-type]
         max_batch=10,  # larger than available (3)
         composition=["Pt", "Pt", "Pt"],
         system_type="gas_cluster",
@@ -444,14 +463,10 @@ def test_relax_unrelaxed_relaxes_when_available_below_max_batch(tmp_path):
 
 
 def test_relax_unrelaxed_ineligible_count_stable_across_write_retry(
-    tmp_path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """SQLite write retries must not double-count ineligible outcomes."""
     import sqlite3
-
-    from ase_ga.data import DataConnection
-
-    from tests.helpers import create_preparedb
 
     db_path = tmp_path / "ga_ineligible_retry.db"
     atoms = Atoms(
@@ -475,7 +490,7 @@ def test_relax_unrelaxed_ineligible_count_stable_across_write_retry(
             a.info["confid"] = gaid
 
     class _DisconnectedRelaxer:
-        def relax_batch(self, batch):
+        def relax_batch(self, batch: list[Atoms]) -> list[tuple[float, Atoms]]:
             out = []
             for i, a in enumerate(batch):
                 ra = Atoms(
@@ -490,7 +505,7 @@ def test_relax_unrelaxed_ineligible_count_stable_across_write_retry(
     real_add = DataConnection.add_relaxed_step
     calls = {"n": 0}
 
-    def flaky_add(self, *args, **kwargs):
+    def flaky_add(self: DataConnection, *args: Any, **kwargs: Any) -> Any:
         calls["n"] += 1
         if calls["n"] == 1:
             raise sqlite3.OperationalError("database is locked")
@@ -500,7 +515,7 @@ def test_relax_unrelaxed_ineligible_count_stable_across_write_retry(
 
     eligible, ineligible, reasons = ga_mod._relax_unrelaxed_candidates(
         da,
-        _DisconnectedRelaxer(),
+        _DisconnectedRelaxer(),  # type: ignore[arg-type]
         max_batch=10,
         composition=["Pt", "Pt", "Pt"],
         system_type="gas_cluster",
@@ -515,8 +530,11 @@ def test_relax_unrelaxed_ineligible_count_stable_across_write_retry(
     assert all(not bool(get_tag(row, "ga_eligible", default=False)) for row in rows)
 
 
-def test_per_gen_max_targets_population_when_batch_size_none(tmp_path, rng):
+def test_per_gen_max_targets_population_when_batch_size_none(
+    tmp_path: Path, rng: Generator
+) -> None:
     """batch_size=None relaxes all generation offspring in one batch; explicit batch_size caps each call."""
+    _ = rng
 
     class _BatchSizeRecorder:
         def __init__(self, max_steps: int = 1) -> None:
@@ -532,7 +550,7 @@ def test_per_gen_max_targets_population_when_batch_size_none(tmp_path, rng):
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "batch_none"),
         calculator=EMT(),
-        relaxer=rec_none,
+        relaxer=rec_none,  # type: ignore[arg-type]
         niter=1,
         population_size=4,
         offspring_fraction=1.0,
@@ -551,7 +569,7 @@ def test_per_gen_max_targets_population_when_batch_size_none(tmp_path, rng):
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "batch_capped"),
         calculator=EMT(),
-        relaxer=rec_capped,
+        relaxer=rec_capped,  # type: ignore[arg-type]
         niter=1,
         population_size=4,
         offspring_fraction=1.0,
@@ -566,22 +584,24 @@ def test_per_gen_max_targets_population_when_batch_size_none(tmp_path, rng):
     assert sum(rec_capped.batch_sizes) == 8
 
 
-def test_ga_fast_prefilter_disabled_runs_real_pairing(tmp_path, rng, monkeypatch):
+def test_ga_fast_prefilter_disabled_runs_real_pairing(
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """ga_fast_prefilter_enabled=False still passes real blmin to CutAndSplicePairing."""
-    seen_blmins: list[dict] = []
+    seen_blmins: list[dict[Any, Any]] = []
     real_create_pairing = ga_mod.create_ga_pairing
 
-    def _spy_pairing(*args, **kwargs):
+    def _spy_pairing(*args: Any, **kwargs: Any) -> Any:
         seen_blmins.append(dict(kwargs.get("blmin") or {}))
         return real_create_pairing(*args, **kwargs)
 
     monkeypatch.setattr(ga_mod, "create_ga_pairing", _spy_pairing)
-    timings: list[dict] = []
+    timings: list[dict[str, Any]] = []
     minima = ga_go(
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "ga_no_prefilter"),
         calculator=EMT(),
-        relaxer=MockRelaxer(max_steps=1),
+        relaxer=MockRelaxer(max_steps=1),  # type: ignore[arg-type]
         niter=1,
         population_size=4,
         offspring_fraction=0.5,
@@ -598,7 +618,9 @@ def test_ga_fast_prefilter_disabled_runs_real_pairing(tmp_path, rng, monkeypatch
     assert timings and timings[-1]["counters"]["offspring_created"] >= 1
 
 
-def test_ga_batch_size_smaller_than_offspring_drains_and_chunks_flush(tmp_path):
+def test_ga_batch_size_smaller_than_offspring_drains_and_chunks_flush(
+    tmp_path: Path,
+) -> None:
     """batch_size < n_offspring drains every generation in chunks and never bypasses batch_size."""
     from ase_ga.data import DataConnection
 
@@ -615,12 +637,12 @@ def test_ga_batch_size_smaller_than_offspring_drains_and_chunks_flush(tmp_path):
 
     recorder = _ChunkRecorder()
     out_dir = tmp_path / "ga_drain"
-    timings: list[dict] = []
+    timings: list[dict[str, Any]] = []
     minima = ga_go(
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(out_dir),
         calculator=EMT(),
-        relaxer=recorder,
+        relaxer=recorder,  # type: ignore[arg-type]
         niter=2,
         population_size=5,
         offspring_fraction=1.0,  # n_offspring=5 > batch_size=2
@@ -647,7 +669,9 @@ def test_ga_batch_size_smaller_than_offspring_drains_and_chunks_flush(tmp_path):
         close_data_connection(da, log_errors=False)
 
 
-def test_write_relaxed_candidate_persists_metadata_and_forces(tmp_path):
+def test_write_relaxed_candidate_persists_metadata_and_forces(
+    tmp_path: Path,
+) -> None:
     """_write_relaxed_candidate writes metadata when generation/run_id are None and preserves forces."""
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase_ga.data import DataConnection
@@ -706,7 +730,9 @@ def test_write_relaxed_candidate_persists_metadata_and_forces(tmp_path):
         close_data_connection(da, log_errors=False)
 
 
-def test_offspring_worker_reuses_pairing_across_epochs(monkeypatch):
+def test_offspring_worker_reuses_pairing_across_epochs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Advancing operators_epoch refreshes weights without rebuilding pairing/operators."""
     from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
@@ -769,7 +795,7 @@ def test_offspring_worker_reuses_pairing_across_epochs(monkeypatch):
         load_calls = {"n": 0}
         real_load = ga_mod._load_offspring_worker_state
 
-        def _spy_load(c):
+        def _spy_load(c: Any) -> Any:
             load_calls["n"] += 1
             return real_load(c)
 
@@ -828,10 +854,10 @@ def test_offspring_worker_reuses_pairing_across_epochs(monkeypatch):
         ga_mod._OFFSPRING_WORKER_STATE.clear()
 
 
-def test_ga_go_restores_caller_relaxer_attributes(tmp_path, rng):
+def test_ga_go_restores_caller_relaxer_attributes(
+    tmp_path: Path, rng: Generator
+) -> None:
     """Caller-supplied relaxer attributes are restored in finally after ga_go."""
-    from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
-
     relaxer = AseBatchRelaxer(
         EMT(),
         max_steps=99,
@@ -856,16 +882,16 @@ def test_ga_go_restores_caller_relaxer_attributes(tmp_path, rng):
     assert relaxer.symmetry_tol == pytest.approx(0.123)
 
 
-def test_ga_go_reports_mutation_counters(tmp_path, rng):
+def test_ga_go_reports_mutation_counters(tmp_path: Path, rng: Generator) -> None:
     """Offspring workers expose mutation request/application counters."""
-    payloads: list[dict] = []
+    payloads: list[dict[str, Any]] = []
     calc = EMT()
     relaxer = MockRelaxer(max_steps=1)
     minima = ga_go(
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "ga_go_mut_counters"),
         calculator=calc,
-        relaxer=relaxer,
+        relaxer=relaxer,  # type: ignore[arg-type]
         niter=2,
         population_size=4,
         niter_local_relaxation=1,
@@ -886,3 +912,247 @@ def test_ga_go_reports_mutation_counters(tmp_path, rng):
         < counters["offspring_mutations_applied"]
         <= counters["offspring_mutations_requested"]
     )
+
+
+def test_ga_flush_forwards_freeze_core_geometry_and_restores_preserve_frame(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Post-loop GA flush forwards freeze_core_geometry=True and restores caller preserve_frame."""
+    seen_freeze_flags: list[bool] = []
+    real_relax_unrelaxed = ga_mod._relax_unrelaxed_candidates
+
+    def _spy_relax_unrelaxed(*args: Any, **kwargs: Any) -> Any:
+        seen_freeze_flags.append(bool(kwargs.get("freeze_core_geometry", False)))
+        return real_relax_unrelaxed(*args, **kwargs)
+
+    monkeypatch.setattr(ga_mod, "_relax_unrelaxed_candidates", _spy_relax_unrelaxed)
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    oh_template = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.97]])
+    ref_core = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]],
+        cell=[16.0, 16.0, 16.0],
+    )
+    caller_relaxer = AseBatchRelaxer(
+        EMT(),
+        force_tol=0.2,
+        max_steps=3,
+        preserve_frame=False,
+    )
+    ga_mod.ga_go(
+        ["Pt", "Pt", "Pt", "O", "H"],
+        str(tmp_path),
+        np.random.default_rng(7),
+        EMT(),
+        niter=1,
+        population_size=3,
+        niter_local_relaxation=3,
+        n_jobs_population_init=1,
+        n_jobs_offspring=1,
+        relaxer=caller_relaxer,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=oh_template,
+        freeze_core_geometry=True,
+        reference_core=ref_core,
+        verbosity=0,
+    )
+    assert len(seen_freeze_flags) >= 2
+    assert all(seen_freeze_flags)
+    assert caller_relaxer.preserve_frame is False
+
+
+def test_ga_go_offspring_logging_levels(
+    tmp_path: Path,
+    rng: Generator,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """Verbosity 1 shows phase summaries; verbosity 2 adds per-offspring detail."""
+    calc = EMT()
+    relaxer = MockRelaxer(max_steps=1)
+    outdir_v1 = tmp_path / "ga_go_log_v1"
+
+    configure_logging(1)
+    minima = ga_go(
+        composition=["Pt"] * 3,
+        output_dir=str(outdir_v1),
+        calculator=calc,
+        relaxer=relaxer,  # type: ignore[arg-type]
+        niter=1,
+        population_size=4,
+        offspring_fraction=0.5,
+        niter_local_relaxation=1,
+        batch_size=None,
+        rng=rng,
+        verbosity=1,
+    )
+    assert isinstance(minima, list)
+    captured_v1 = capfd.readouterr().out
+    assert "Population initialization" in captured_v1
+    assert "--- Generation 0 ---" in captured_v1
+    assert "Crossover:" in captured_v1
+    assert "Mutation:" in captured_v1
+    assert "Offspring:" in captured_v1
+    assert "Relaxation:" in captured_v1
+    assert "Offspring rejected by system_type validation" not in captured_v1
+    assert "Selected parents for pairing" not in captured_v1
+    assert "Pairing produced child" not in captured_v1
+
+    configure_logging(2)
+    outdir_v2 = tmp_path / "ga_go_log_v2"
+    minima = ga_go(
+        composition=["Pt"] * 3,
+        output_dir=str(outdir_v2),
+        calculator=calc,
+        relaxer=relaxer,  # type: ignore[arg-type]
+        niter=1,
+        population_size=4,
+        offspring_fraction=0.5,
+        niter_local_relaxation=1,
+        batch_size=None,
+        rng=rng,
+        verbosity=2,
+    )
+    assert isinstance(minima, list)
+    captured_v2 = capfd.readouterr().out
+    assert "--- Generation 0 ---" in captured_v2
+    assert "Crossover:" in captured_v2
+    assert "Offspring 1:" in captured_v2 or "Offspring 2:" in captured_v2
+    assert "Generation 0 offspring loop: n_offspring=" not in captured_v2
+    assert "Offspring rejected by system_type validation" not in captured_v2
+
+
+def test_read_candidate_batch_excludes_relaxed_gaid_and_respects_to_take(
+    tmp_path: Path,
+) -> None:
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pt2.center(vacuum=5.0)
+    db_path = tmp_path / "candidates.db"
+    prep = create_preparedb(pt2, db_path, population_size=4)
+    for i in range(2):
+        cand = pt2.copy()
+        set_tags(cand, raw_score=-float(i + 1))
+        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
+
+    da = DataConnection(str(db_path))
+    assert len(_read_candidate_batch(da, to_take=1)) == 1
+    batch = _read_candidate_batch(da, to_take=10)
+    assert len(batch) == 2
+    gaid = int(batch[0].info["confid"])
+
+    relaxed = pt2.copy()
+    relaxed.info["confid"] = gaid
+    relaxed.info.setdefault("key_value_pairs", {})
+    relaxed.info.setdefault("data", {})
+    relaxed.calc = EMT()
+    energy = float(relaxed.get_potential_energy())
+    relaxed.calc = SinglePointCalculator(relaxed, energy=energy)
+    set_tags(relaxed, raw_score=-energy)
+    da.add_relaxed_step(relaxed)
+
+    assert list(da.c.select(relaxed=0, gaid=gaid))
+    remaining = _read_candidate_batch(da, to_take=10)
+    assert len(remaining) == 1
+    assert int(remaining[0].info["confid"]) != gaid
+
+
+def test_read_candidate_batch_none_returns_all_pending(tmp_path: Path) -> None:
+    """to_take=None returns every unrelaxed gaid without capping."""
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pt2.center(vacuum=5.0)
+    db_path = tmp_path / "all_pending.db"
+    prep = create_preparedb(pt2, db_path, population_size=10)
+    for i in range(5):
+        cand = pt2.copy()
+        set_tags(cand, raw_score=-float(i + 1))
+        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
+
+    da = DataConnection(str(db_path))
+    batch = _read_candidate_batch(da, to_take=None)
+    assert len(batch) == 5
+
+
+def test_read_candidate_batch_uses_metadata_only_selects(tmp_path: Path) -> None:
+    """The exclusion selects for relaxed/queued/pending use include_data=False."""
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pt2.center(vacuum=5.0)
+    db_path = tmp_path / "meta.db"
+    prep = create_preparedb(pt2, db_path, population_size=4)
+    for i in range(2):
+        cand = pt2.copy()
+        set_tags(cand, raw_score=-float(i + 1))
+        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
+
+    da = DataConnection(str(db_path))
+
+    original_select = da.c.select
+    exclusion_select_kwargs: list[dict[str, Any]] = []
+
+    def _spy_select(*args: Any, **kwargs: Any) -> Any:
+        if ("relaxed" in kwargs or "queued" in kwargs) and "gaid" not in kwargs:
+            exclusion_select_kwargs.append(kwargs)
+        return original_select(*args, **kwargs)
+
+    with patch.object(da.c, "select", side_effect=_spy_select):
+        _read_candidate_batch(da, to_take=10)
+
+    assert len(exclusion_select_kwargs) == 3, (
+        f"Expected 3 exclusion selects, got {len(exclusion_select_kwargs)}"
+    )
+    for kw in exclusion_select_kwargs:
+        assert kw.get("include_data") is False, (
+            f"Exclusion select called with include_data={kw.get('include_data')} — "
+            "expected False for metadata-only reads"
+        )
+
+
+def test_read_candidate_batch_order_sorted_by_gaid(tmp_path: Path) -> None:
+    """Returned candidates are sorted by gaid regardless of insertion order."""
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pt2.center(vacuum=5.0)
+    db_path = tmp_path / "order.db"
+    prep = create_preparedb(pt2, db_path, population_size=10)
+    for i in range(4):
+        cand = pt2.copy()
+        set_tags(cand, raw_score=-float(4 - i))
+        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
+
+    da = DataConnection(str(db_path))
+    batch = _read_candidate_batch(da, to_take=None)
+    confids = [int(a.info["confid"]) for a in batch]
+    assert confids == sorted(confids), "batch must be sorted by gaid"
+
+
+def test_read_candidate_batch_excludes_many_relaxed_gaids(tmp_path: Path) -> None:
+    """With many already-relaxed gaids, only genuinely pending ones are returned."""
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pt2.center(vacuum=5.0)
+    db_path = tmp_path / "many_relaxed.db"
+    prep = create_preparedb(pt2, db_path, population_size=20)
+    for i in range(8):
+        cand = pt2.copy()
+        set_tags(cand, raw_score=-float(i + 1))
+        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
+
+    da = DataConnection(str(db_path))
+    all_unrelaxed = _read_candidate_batch(da, to_take=None)
+    assert len(all_unrelaxed) == 8
+    for cand in all_unrelaxed[:6]:
+        gaid = int(cand.info["confid"])
+        rel = pt2.copy()
+        rel.info["confid"] = gaid
+        rel.info["key_value_pairs"] = {"raw_score": -1.0}
+        rel.info["data"] = {}
+        rel.calc = SinglePointCalculator(rel, energy=-1.0)
+        da.add_relaxed_step(rel)
+
+    remaining = _read_candidate_batch(da, to_take=None)
+    assert len(remaining) == 2
+    remaining_gaids = {int(a.info["confid"]) for a in remaining}
+    relaxed_gaids = {int(c.info["confid"]) for c in all_unrelaxed[:6]}
+    assert remaining_gaids.isdisjoint(relaxed_gaids)

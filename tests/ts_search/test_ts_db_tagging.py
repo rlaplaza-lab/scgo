@@ -10,7 +10,7 @@ from scgo.metadata.atoms import set_tags
 from scgo.ts_search.ts_network import tag_unique_ts_in_databases
 
 
-def test_tag_unique_ts_uses_source_db_relpath(tmp_path, monkeypatch):
+def test_tag_unique_ts_uses_source_db_relpath(tmp_path, monkeypatch) -> None:
     run_a = tmp_path / "run_a"
     run_b = tmp_path / "run_b"
     run_a.mkdir()
@@ -178,3 +178,51 @@ def test_tag_unique_ts_in_databases_is_idempotent(tmp_path):
             if get_tag(r, "final_unique_ts")
         ]
     assert len(ts_rows) == 1
+
+
+def test_tag_unique_ts_refuses_arbitrary_db_on_ambiguous_basename(
+    tmp_path, monkeypatch
+) -> None:
+    """Multiple DBs sharing a basename without a matching run_id must not pick paths[0]."""
+    run_a = tmp_path / "run_a"
+    run_b = tmp_path / "run_b"
+    run_a.mkdir()
+    run_b.mkdir()
+    db_a = str(run_a / "ga_go.db")
+    db_b = str(run_b / "ga_go.db")
+    open(db_a, "a").close()
+    open(db_b, "a").close()
+
+    monkeypatch.setattr(
+        "scgo.ts_search.ts_network.list_discovered_db_paths_with_run",
+        lambda *a, **k: [(db_a, "run_a"), (db_b, "run_b")],
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.ts_network.add_ts_to_database",
+        lambda **_k: (_ for _ in ()).throw(
+            AssertionError("must not write to arbitrary DB")
+        ),
+    )
+
+    min_a = Atoms("Pt2", positions=[[0, 0, 0], [1.0, 0, 0]])
+    min_b = Atoms("Pt2", positions=[[0, 0, 0], [1.2, 0, 0]])
+    set_tags(min_a, source_db="ga_go.db", run_id="run_missing", confid=1)
+    set_tags(min_b, source_db="ga_go.db", run_id="run_missing", confid=2)
+    minima = [(-1.0, min_a), (-0.9, min_b)]
+    unique_ts = [
+        {
+            "ts_energy": -0.5,
+            "_atoms_obj": Atoms("Pt2", positions=[[0, 0, 0], [1.1, 0, 0]]),
+            "filename": "ts_0_1.xyz",
+            "connected_edges": [
+                {
+                    "pair_id": "0_1",
+                    "minima_indices": [0, 1],
+                    "barrier_height": 0.4,
+                    "neb_converged": True,
+                    "minima_provenance": None,
+                }
+            ],
+        }
+    ]
+    assert tag_unique_ts_in_databases(unique_ts, minima, str(tmp_path)) == 0

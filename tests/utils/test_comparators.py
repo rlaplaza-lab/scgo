@@ -1,20 +1,22 @@
-"""Comparator regression and fingerprint tests (consolidated).
-
-Merges the former ``test_comparators_mic.py`` and
-``test_comparator_composition.py`` suites and the comparator tests that lived in
-``test_fitness_strategies.py``.
-"""
+"""Structure and energy-structure comparator and fingerprint tests."""
 
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
 
-from scgo.constants import DEFAULT_COMPARATOR_TOL, DEFAULT_PAIR_COR_MAX
+from scgo.constants import (
+    DEFAULT_COMPARATOR_TOL,
+    DEFAULT_PAIR_COR_MAX,
+    DEFAULT_REFERENCE_BOND_DIAMETER_A,
+    DEFAULT_TS_PAIR_COR_BOND_FRACTION,
+)
+from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import resolve_neb_mic, resolve_structure_mic
@@ -30,6 +32,7 @@ from scgo.utils.comparators import (
     create_geometry_comparator,
     get_block_distance_units,
     get_sorted_dist_list,
+    resolve_pair_cor_max,
     uniqueness_settings_from_mapping,
 )
 from scgo.utils.diversity_scorer import DiversityScorer
@@ -87,7 +90,7 @@ def test_resolve_structure_mic_gas_vs_surface() -> None:
 # --- Composition mismatch handling -------------------------------------------
 
 
-def test_looks_like_false_for_same_elements_different_counts():
+def test_looks_like_false_for_same_elements_different_counts() -> None:
     """Au2Pt vs AuPt2: same element set, different counts -> not similar."""
     a1 = Atoms("Au2Pt", positions=POSITIONS)
     a2 = Atoms("AuPt2", positions=POSITIONS)
@@ -100,7 +103,7 @@ def test_looks_like_false_for_same_elements_different_counts():
     assert math.isinf(max_diff)
 
 
-def test_looks_like_false_for_disjoint_elements():
+def test_looks_like_false_for_disjoint_elements() -> None:
     """Pt3 vs Au3 (disjoint elements) returns False instead of raising."""
     a1 = Atoms("Pt3", positions=POSITIONS)
     a2 = Atoms("Au3", positions=POSITIONS)
@@ -109,7 +112,7 @@ def test_looks_like_false_for_disjoint_elements():
     assert comp.looks_like(a1, a2) is False
 
 
-def test_same_composition_comparison_still_works():
+def test_same_composition_comparison_still_works() -> None:
     """Identical / distinct same-composition structures keep their verdicts."""
     a1 = Atoms("Au2Pt", positions=POSITIONS)
     same = a1.copy()
@@ -122,7 +125,7 @@ def test_same_composition_comparison_still_works():
     assert bool(comp.looks_like(a1, different)) is False
 
 
-def test_ga_style_population_dedup_does_not_crash():
+def test_ga_style_population_dedup_does_not_crash() -> None:
     """GA-style looks_like over a mixed-composition pool must not raise."""
     pool = [
         Atoms("Au2Pt", positions=POSITIONS),
@@ -150,7 +153,7 @@ def test_ga_style_population_dedup_does_not_crash():
     assert counts == [1, 0, 0, 1]
 
 
-def test_diversity_scorer_handles_mixed_compositions():
+def test_diversity_scorer_handles_mixed_compositions() -> None:
     """Diversity scoring over mixed compositions stays finite and non-negative."""
     comp = PureInteratomicDistanceComparator()
     scorer = DiversityScorer(
@@ -166,7 +169,7 @@ def test_diversity_scorer_handles_mixed_compositions():
 # --- Fingerprint helpers -----------------------------------------------------
 
 
-def test_get_sorted_dist_list():
+def test_get_sorted_dist_list() -> None:
     """Test the get_sorted_dist_list function with a simple H2O molecule."""
     atoms = Atoms("H2O", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
     dist_dict = get_sorted_dist_list(atoms)
@@ -177,7 +180,7 @@ def test_get_sorted_dist_list():
     assert math.isclose(dist_dict[1][0], 1.0)
 
 
-def test_comparator_identical_structures():
+def test_comparator_identical_structures() -> None:
     """Test that identical structures are recognized as similar."""
     atoms1 = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
     atoms2 = atoms1.copy()
@@ -185,7 +188,7 @@ def test_comparator_identical_structures():
     assert comp.looks_like(atoms1, atoms2)
 
 
-def test_comparator_different_structures():
+def test_comparator_different_structures() -> None:
     """Test that different structures are recognized as dissimilar."""
     atoms1 = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
     atoms2 = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [0, 2, 0]])
@@ -193,7 +196,7 @@ def test_comparator_different_structures():
     assert not comp.looks_like(atoms1, atoms2)
 
 
-def test_comparator_different_composition_returns_false():
+def test_comparator_different_composition_returns_false() -> None:
     """Different compositions are not similar (must not raise)."""
     atoms1 = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
     atoms2 = Atoms("Au3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
@@ -201,7 +204,7 @@ def test_comparator_different_composition_returns_false():
     assert comp.looks_like(atoms1, atoms2) is False
 
 
-def test_comparator_tolerance():
+def test_comparator_tolerance() -> None:
     """Test that tolerance parameter affects structure comparison."""
     atoms1 = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
     atoms2 = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.51]])
@@ -214,7 +217,7 @@ def test_comparator_tolerance():
     assert not comp_strict.looks_like(atoms1, atoms2)
 
 
-def _fp_store(atoms: Atoms, *, n_top: int = 0, mic: bool = False) -> dict:
+def _fp_store(atoms: Atoms, *, n_top: int = 0, mic: bool = False) -> dict[str, Any]:
     """Return the per-window cache entry stored on the Atoms object."""
     store = getattr(atoms, _SORTED_DIST_FP_ATTR_KEY, {})
     n = len(atoms)
@@ -229,7 +232,7 @@ def _fp_store(atoms: Atoms, *, n_top: int = 0, mic: bool = False) -> dict:
     )
 
 
-def test_sorted_dist_list_cache_hit_on_repeated_looks_like():
+def test_sorted_dist_list_cache_hit_on_repeated_looks_like() -> None:
     """Repeated looks_like / get_sorted_dist_list should populate and reuse cache."""
     atoms1 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.1, 0]])
     atoms2 = atoms1.copy()
@@ -256,7 +259,7 @@ def test_sorted_dist_list_cache_hit_on_repeated_looks_like():
     assert get_sorted_dist_list(atoms1) is refreshed
 
 
-def test_sorted_dist_list_mic_matches_nested_get_distance():
+def test_sorted_dist_list_mic_matches_nested_get_distance() -> None:
     """MIC fingerprint via get_all_distances agrees with nested get_distance."""
     atoms = Atoms(
         "Cu4",
@@ -304,13 +307,31 @@ def _with_raw_score(atoms: Atoms, energy: float) -> Atoms:
 def test_uniqueness_settings_from_mapping_defaults_and_overrides() -> None:
     defaults = uniqueness_settings_from_mapping(None)
     assert defaults.comparator_tol == pytest.approx(DEFAULT_COMPARATOR_TOL)
-    assert defaults.comparator_pair_cor_max == pytest.approx(DEFAULT_PAIR_COR_MAX)
+    assert defaults.comparator_pair_cor_max == "auto"
+    comp = create_geometry_comparator(n_top=3, settings=defaults, symbols=["H", "H"])
+    assert comp.pair_cor_max == pytest.approx((DEFAULT_PAIR_COR_MAX / 2.72) * 0.62)
 
     overridden = uniqueness_settings_from_mapping(
         {"comparator_tol": None, "comparator_pair_cor_max": 0.4}
     )
     assert overridden.comparator_tol == pytest.approx(DEFAULT_COMPARATOR_TOL)
     assert overridden.comparator_pair_cor_max == pytest.approx(0.4)
+
+
+def test_similarity_pair_cor_max_auto_uses_ts_bond_fraction() -> None:
+    """TS mode 'auto' resolves to 0.1 A at Pt scale and scales down proportionally on light C/O/H."""
+    pt_gate = resolve_pair_cor_max("auto", symbols=["Pt", "Pt"], ts_mode=True)
+    assert pt_gate == pytest.approx(
+        DEFAULT_TS_PAIR_COR_BOND_FRACTION * DEFAULT_REFERENCE_BOND_DIAMETER_A
+    )
+    assert pt_gate == pytest.approx(0.1)
+
+    cho_syms = ["C", "O", "H"]
+    cho_gate = resolve_pair_cor_max("auto", symbols=cho_syms, ts_mode=True)
+    assert cho_gate == pytest.approx(
+        DEFAULT_TS_PAIR_COR_BOND_FRACTION * mean_covalent_bond_length(cho_syms)
+    )
+    assert cho_gate < 0.06
 
 
 def test_energy_and_structure_comparator_energy_and_geometry() -> None:

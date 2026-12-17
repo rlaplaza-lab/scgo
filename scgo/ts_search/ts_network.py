@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import math
 import os
 import sqlite3
 from collections import defaultdict
@@ -16,25 +15,23 @@ from ase.constraints import FixAtoms
 from scgo.database import get_connection
 from scgo.database.discovery import list_discovered_db_paths_with_run
 from scgo.database.sync import PRESET_TS_NETWORK, database_retry
-from scgo.exceptions import SCGODatabaseError
+from scgo.exceptions import SCGODatabaseError, SCGOValidationError
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.provenance import output_json_provenance
 from scgo.ts_search.transition_state import minima_provenance_dict
 from scgo.ts_search.ts_statistics import compute_ts_statistics
 from scgo.utils.atomic_json import atomic_write_json
-from scgo.utils.helpers import get_cluster_formula
+from scgo.utils.helpers import (
+    finite_float_or_none as _finite_float_or_none,
+)
+from scgo.utils.helpers import (
+    get_cluster_formula,
+    validate_pair_id,
+)
 from scgo.utils.logging import get_logger
 from scgo.utils.path_keys import resolve_run_path_key
 
 logger = get_logger(__name__)
-
-
-def _finite_float_or_none(value: Any) -> float | None:
-    """Return ``float(value)`` when finite, else ``None`` (RFC 8259 JSON-safe)."""
-    if value is None:
-        return None
-    val = float(value)
-    return val if math.isfinite(val) else None
 
 
 def _stamp_ts_metadata(
@@ -297,7 +294,6 @@ def tag_unique_ts_in_databases(
                 for path in paths:
                     if needle in path:
                         return path
-            return paths[0]
         return None
 
     edges_by_db: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -537,14 +533,9 @@ def save_ts_network_metadata(
             )
             continue
 
-        parts = str(result["pair_id"]).split("_")
-        if len(parts) != 2:
-            logger.warning("Bad pair_id %r (expected i_j)", result.get("pair_id"))
-            continue
         try:
-            min_idx_1 = int(parts[0])
-            min_idx_2 = int(parts[1])
-        except ValueError as e:
+            min_idx_1, min_idx_2 = validate_pair_id(result.get("pair_id"))  # type: ignore[arg-type]
+        except SCGOValidationError as e:
             logger.warning("Could not parse pair_id %r: %s", result.get("pair_id"), e)
             continue
 

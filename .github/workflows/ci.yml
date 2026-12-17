@@ -80,9 +80,9 @@ jobs:
         run: |
           mypy scgo tests
 
-      - name: Check for orphan test bytecode
+      - name: Run repository contract checks
         run: |
-          python scripts/check_orphan_pyc.py
+          pytest tests/test_marker_contract.py -q
 
   matrix-prep:
     name: Select test matrix

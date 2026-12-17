@@ -18,10 +18,7 @@ from scgo.cluster_adsorbate.config import (
     resolve_cluster_adsorbate_config,
 )
 from scgo.cluster_adsorbate.helpers import resolve_fragment_anchor_and_bond_axis
-from scgo.cluster_adsorbate.hierarchical import (
-    _stamp_site_metadata,
-    build_hierarchical_core_fragment_cluster,
-)
+from scgo.cluster_adsorbate.hierarchical import _stamp_site_metadata
 from scgo.cluster_adsorbate.placement import place_fragments_on_core
 from scgo.cluster_adsorbate.sites import (
     SiteType,
@@ -31,6 +28,7 @@ from scgo.cluster_adsorbate.sites import (
     get_or_compute_planar_layer_site_candidates,
     get_or_compute_surface_site_candidates,
 )
+from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.exceptions import (
     SCGORuntimeError,
@@ -60,14 +58,17 @@ from scgo.system_types import (
     resolve_adsorbate_fragments,
     resolve_connectivity_factor,
 )
-from scgo.system_types.connectivity_factor import bond_thresholds_to_atom
+from scgo.system_types.connectivity_factor import (
+    bond_threshold_cross_matrix,
+    bond_thresholds_to_atom,
+)
 from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc,
     random_rotation_matrix,
     slab_surface_extreme,
     top_layer_indices,
 )
-from scgo.utils.geometry_math import rotation_matrix_axis_angle
+from scgo.utils.geometry_math import in_plane_mic_distance_sq
 from scgo.utils.logging import get_logger
 from scgo.utils.parallel_workers import resolve_n_jobs, resolve_n_jobs_for_tasks
 from scgo.utils.phase_logging import format_count_summary
@@ -83,6 +84,8 @@ logger = get_logger(__name__)
 # Bounded outer retries per structure in create_deposited_cluster_batch;
 # create_deposited_cluster already loops config.max_placement_attempts internally.
 _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE = 3
+_POSE_TRIALS_PER_GAS_SEED = 16
+_MAX_GAS_SEED_DRAWS = 5
 
 
 class _UnsetType:
@@ -111,22 +114,27 @@ def _slab_surface_layer(
 def _outward_slab_site_candidates(
     site_core: Atoms, axis: int
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Hull sites of a slab top-layer slice, restricted to outward-facing ones.
+    """Outward adsorption sites of a slab top-layer slice.
 
-    The 3D convex hull of a slab slice also yields downward/sideways normals,
-    which point into the bulk. Those are filtered out (never in place: the hull
-    dict is cached by positions hash). Planar layers, or slices whose sites are
-    all filtered away, fall back to :func:`planar_layer_site_candidates`.
+    Periodic slab slices use 2.5D periodic Voronoi/bridge triangulation directly
+    (avoiding 3D convex-hull chord facets across buckled periodic surfaces).
+    Non-periodic slices filter 3D hull sites to the upward cone and fall back to
+    2.5D planar sites when coplanar.
     """
+    has_pbc = any(bool(p) for p in site_core.get_pbc())
+    if has_pbc:
+        sites = get_or_compute_planar_layer_site_candidates(
+            site_core, surface_normal_axis=axis
+        )
+        if count_site_candidates(sites) > 0:
+            return sites
     sites = get_or_compute_surface_site_candidates(site_core)
     if count_site_candidates(sites) > 0:
         top_layer_z_min = float(np.min(site_core.get_positions()[:, axis]))
         sites = filter_sites_to_outward(
             sites, axis=axis, top_layer_z_min=top_layer_z_min
         )
-    if count_site_candidates(sites) == 0:
-        # Planar top layers (graphene/graphite) have no 3D convex hull; reuse the
-        # cached planar-layer getter so the Voronoi build happens once per geometry.
+    if not has_pbc and count_site_candidates(sites) == 0:
         sites = get_or_compute_planar_layer_site_candidates(
             site_core, surface_normal_axis=axis
         )
@@ -143,15 +151,119 @@ def _stamp_site_types_on_combined(combined: Atoms, site_types: list[str]) -> Non
     _stamp_site_metadata(combined, site_types)
 
 
-def _site_types_from_structure(source: Atoms) -> list[str]:
-    """Read back the site-type list stamped on ``source`` (empty when absent)."""
-    site_types = get_tag(source, "adsorbate_site_types_json")
-    if isinstance(site_types, list) and site_types:
-        return [str(x) for x in site_types]
-    site_type = get_tag(source, "adsorbate_site_type")
-    if isinstance(site_type, str) and site_type:
-        return [site_type]
-    return []
+def _exposed_deposited_core_sites(
+    core_in_cell: Atoms,
+    axis: int,
+) -> dict[SiteType, list[SurfaceSiteCandidate]]:
+    """Core adsorption sites excluding slab-occluded downward normals.
+
+    Lateral perimeter vertices/edges whose free-space 3D hull normal tilts slightly
+    toward the support (``-0.55 <= n_axis < 0.15``) are projected into the
+    unobstructed upward cone (``n_axis >= 0.15``) so placed adsorbates clear the slab.
+    """
+    finite_core = core_in_cell.copy()
+    finite_core.set_pbc(False)
+    raw = get_or_compute_surface_site_candidates(finite_core)
+    if count_site_candidates(raw) == 0:
+        return raw
+    filtered: dict[SiteType, list[SurfaceSiteCandidate]] = {
+        "vertex": [],
+        "edge": [],
+        "facet": [],
+    }
+    for st, entries in raw.items():
+        kept: list[SurfaceSiteCandidate] = []
+        for cand in entries:
+            nz = float(cand.normal[axis])
+            if nz < -0.55:
+                continue
+            if nz < 0.15:
+                n_vec = np.array(cand.normal, dtype=float, copy=True)
+                n_vec[axis] = 0.15
+                n_norm = float(np.linalg.norm(n_vec))
+                if n_norm > 1e-12:
+                    n_vec /= n_norm
+                kept.append(
+                    SurfaceSiteCandidate(
+                        site_type=cand.site_type,
+                        anchor=cand.anchor.copy(),
+                        normal=n_vec,
+                        site_index=cand.site_index,
+                    )
+                )
+            else:
+                kept.append(cand)
+        filtered[st] = kept
+    return filtered
+
+
+def _place_adsorbates_on_deposited_core(
+    core_in_cell: Atoms,
+    slab: Atoms,
+    fragments: Sequence[Atoms],
+    anchor: int,
+    bond_axis: tuple[int, int] | None,
+    blmin: dict,
+    rng: Generator,
+    config: SurfaceSystemConfig,
+    ca: ClusterAdsorbateConfig,
+    connectivity_factor: NormalizedConnectivityFactor,
+    effective_fragment_lengths: list[int] | None,
+    batch_site_counts: dict[str, int] | None,
+    *,
+    max_attempts: int,
+) -> Atoms | None:
+    """Place adsorbate fragments onto exposed sites of an already-deposited metal core."""
+    n_slab = len(slab)
+    exposed_sites = _exposed_deposited_core_sites(
+        core_in_cell, config.surface_normal_axis
+    )
+    if count_site_candidates(exposed_sites) == 0:
+        return None
+    outer_trials = 1 if len(fragments) <= 1 else min(max(1, int(max_attempts)), 8)
+    for _ in range(outer_trials):
+        placed = place_fragments_on_core(
+            core_in_cell,
+            fragments,
+            rng,
+            ca,
+            anchor_index=anchor,
+            bond_axis=bond_axis,
+            site_candidates=exposed_sites,
+            clash_atoms_for=lambda mob: combine_slab_adsorbate(slab, mob),
+            initial_mobile=core_in_cell.copy(),
+            combine_mobile=combine_core_adsorbate,
+            uses_surface=True,
+            batch_site_counts=batch_site_counts,
+        )
+        if placed is None:
+            continue
+        mobile_full, site_types = placed
+        ads_only = mobile_full[len(core_in_cell) :]
+        if (
+            atoms_too_close_two_sets(ads_only, core_in_cell, blmin)
+            or atoms_too_close_two_sets(ads_only, slab, blmin)
+            or (len(ads_only) > 1 and atoms_too_close(ads_only, blmin, use_tags=False))
+        ):
+            continue
+        combined = combine_slab_adsorbate(slab, mobile_full)
+        _stamp_site_types_on_combined(combined, site_types)
+        ok, err = validate_supported_cluster_deposit(
+            combined,
+            n_slab,
+            surface_normal_axis=config.surface_normal_axis,
+            use_mic=bool(config.comparator_use_mic),
+            connectivity_factor=connectivity_factor,
+            n_core_mobile=len(core_in_cell),
+            adsorbate_fragment_lengths=effective_fragment_lengths,
+        )
+        if ok:
+            return combined
+        logger.debug(
+            "Rejected core-first deposited structure by supported-cluster check: %s",
+            err,
+        )
+    return None
 
 
 def _build_adsorbate_fragments_on_slab(
@@ -232,22 +344,6 @@ def _build_adsorbate_fragments_on_slab(
     return None
 
 
-def _near_surface_rotation_matrix(rng: Generator, axis: int) -> np.ndarray:
-    """Mostly in-plane rotation with a small independent tilt off the normal."""
-    in_plane_angle = float(rng.uniform(0.0, 2.0 * np.pi))
-    tilt = float(rng.uniform(-0.35, 0.35))
-    tilt_azimuth = float(rng.uniform(0.0, 2.0 * np.pi))
-    normal = np.zeros(3, dtype=float)
-    normal[axis] = 1.0
-    in_plane = [i for i in range(3) if i != axis]
-    rot_axis = np.zeros(3, dtype=float)
-    rot_axis[in_plane[0]] = np.cos(tilt_azimuth)
-    rot_axis[in_plane[1]] = np.sin(tilt_azimuth)
-    return rotation_matrix_axis_angle(rot_axis, tilt) @ rotation_matrix_axis_angle(
-        normal, in_plane_angle
-    )
-
-
 def _in_plane_translation_near_slab_atom(
     slab: Atoms,
     axis: int,
@@ -255,11 +351,9 @@ def _in_plane_translation_near_slab_atom(
     cluster_radius: float,
     *,
     top_indices: Sequence[int] | None = None,
+    top_weights: np.ndarray | None = None,
 ) -> np.ndarray:
-    """In-plane translation onto a random top-layer slab atom, with a small offset.
-
-    With an empty slab, falls back to a random fractional in-plane shift.
-    """
+    """In-plane translation onto a top-layer slab atom (optionally defect/dopant-weighted)."""
     cell = slab.get_cell()
     slab_positions = slab.get_positions()
     in_plane = [i for i in range(3) if i != axis]
@@ -270,7 +364,16 @@ def _in_plane_translation_near_slab_atom(
         return np.asarray(u * cell[in_plane[0]] + v * cell[in_plane[1]], dtype=float)
 
     if top_indices:
-        atom_idx = int(top_indices[int(rng.integers(0, len(top_indices)))])
+        if (
+            top_weights is not None
+            and len(top_weights) == len(top_indices)
+            and float(np.sum(top_weights)) > 0.0
+        ):
+            probs = top_weights / float(np.sum(top_weights))
+            pick = int(rng.choice(len(top_indices), p=probs))
+        else:
+            pick = int(rng.integers(0, len(top_indices)))
+        atom_idx = int(top_indices[pick])
     else:
         atom_idx = int(rng.integers(0, n_slab))
     atom_pos = slab_positions[atom_idx]
@@ -293,26 +396,17 @@ def _in_plane_translation(
     cluster_radius: float | None = None,
     *,
     top_indices: Sequence[int] | None = None,
+    top_weights: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Random fractional shift along the two cell directions not dominated by ``axis``.
-
-    For ``axis == 2``, uses ``cell[0]`` and ``cell[1]``. Uses ``[0, 1)`` fractions.
-    If ``cluster_radius`` is positive, the shift is centered on a random top-layer
-    slab atom instead.
-
-    Args:
-        slab: The slab atoms
-        axis: Surface normal axis
-        rng: Random number generator
-        cluster_radius: Approximate radius of the cluster (optional)
-        top_indices: Optional top-layer slab atom indices to sample from.
-
-    Returns:
-        Shift vector
-    """
+    """Random fractional shift along the two cell directions not dominated by ``axis``."""
     if cluster_radius is not None and cluster_radius > 0:
         return _in_plane_translation_near_slab_atom(
-            slab, axis, rng, cluster_radius, top_indices=top_indices
+            slab,
+            axis,
+            rng,
+            cluster_radius,
+            top_indices=top_indices,
+            top_weights=top_weights,
         )
 
     cell = slab.get_cell()
@@ -328,12 +422,14 @@ def combine_slab_adsorbate(slab: Atoms, adsorbate: Atoms) -> Atoms:
 
 @dataclass(frozen=True)
 class _SlabDepositionContext:
-    """Slab top-layer data reused across placement attempts (lazy height-bound cache)."""
+    """Slab top-layer data, intrinsic defect/dopant site prior, and height-bound cache."""
 
     connectivity_factor: NormalizedConnectivityFactor
     top_idx: tuple[int, ...]
     top_symbols: tuple[str, ...]
     top_radii: np.ndarray
+    all_radii: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=float))
+    defect_weights: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=float))
     _height_bounds: dict[str, tuple[float, float]] = field(
         default_factory=dict, compare=False, repr=False
     )
@@ -358,6 +454,54 @@ class _SlabDepositionContext:
         return h_min, h_max
 
 
+def _compute_intrinsic_top_site_weights(
+    slab: Atoms,
+    top_idx: Sequence[int],
+    axis: int,
+    cf: NormalizedConnectivityFactor,
+) -> np.ndarray:
+    """Weight top-layer slab atoms smoothly by under-coordination and dopant identity."""
+    n_top = len(top_idx)
+    if n_top == 0:
+        return np.empty(0, dtype=float)
+    if n_top == 1:
+        return np.ones(1, dtype=float)
+
+    symbols = slab.get_chemical_symbols()
+    all_radii = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
+    pos = slab.get_positions()
+
+    top_pos = pos[list(top_idx)]
+    top_syms = [symbols[i] for i in top_idx]
+    top_r = all_radii[list(top_idx)]
+
+    d_xy_sq = in_plane_mic_distance_sq(
+        top_pos,
+        pos,
+        cell=slab.cell.array,
+        pbc=slab.get_pbc(),
+        surface_normal_axis=axis,
+    )
+    dz = top_pos[:, None, axis] - pos[None, :, axis]
+    d_3d = np.sqrt(d_xy_sq + dz * dz)
+
+    thresh = bond_threshold_cross_matrix(top_r, top_syms, all_radii, symbols, cf)
+    bonded = (d_3d <= thresh) & (d_3d > 1e-8)
+    cn = np.sum(bonded, axis=1).astype(float)
+    median_cn = float(np.median(cn))
+
+    # Majority chemical element on top layer
+    counts: dict[str, int] = {}
+    for s in top_syms:
+        counts[s] = counts.get(s, 0) + 1
+    majority_sym = max(counts, key=lambda k: counts[k])
+    is_dopant = np.array(
+        [1.0 if s != majority_sym else 0.0 for s in top_syms], dtype=float
+    )
+    under_coord = np.maximum(0.0, median_cn - cn)
+    return 1.0 + 2.0 * under_coord + 1.5 * is_dopant
+
+
 def _build_slab_deposition_context(
     slab: Atoms,
     axis: int,
@@ -365,25 +509,108 @@ def _build_slab_deposition_context(
     *,
     connectivity_factor: NormalizedConnectivityFactor | None = None,
 ) -> _SlabDepositionContext:
-    """Top-layer symbols/radii for ``slab``; pass a resolved CA/surface factor when set."""
+    """Top-layer symbols/radii and intrinsic site weights for ``slab``."""
     slab_symbols = slab.get_chemical_symbols()
+    all_radii = np.array(
+        [get_covalent_radius(sym) for sym in slab_symbols], dtype=float
+    )
     top_idx: list[int] = []
     if slab_symbols:
         thickness = covalent_surface_layer_thickness(slab_symbols)
         top_idx = top_layer_indices(slab.get_positions(), axis, thickness=thickness)
     top_symbols = tuple(slab_symbols[i] for i in top_idx)
-    top_radii = np.array([get_covalent_radius(sym) for sym in top_symbols], dtype=float)
+    top_radii = all_radii[top_idx] if top_idx else np.empty(0, dtype=float)
     cf = (
         connectivity_factor
         if connectivity_factor is not None
         else normalize_connectivity_factor(config.structure_connectivity_factor)
     )
+    defect_weights = _compute_intrinsic_top_site_weights(slab, top_idx, axis, cf)
     return _SlabDepositionContext(
         connectivity_factor=cf,
         top_idx=tuple(top_idx),
         top_symbols=top_symbols,
         top_radii=top_radii,
+        all_radii=all_radii,
+        defect_weights=defect_weights,
     )
+
+
+def _ray_cast_drop_interval(
+    base_positions: np.ndarray,
+    cluster_symbols: list[str],
+    cluster_radii: np.ndarray,
+    slab: Atoms,
+    slab_top: float,
+    axis: int,
+    slab_context: _SlabDepositionContext,
+) -> tuple[float, float]:
+    """Exact 3D vertical ray-sphere interval ``[dz_floor, dz_ceil]`` above ``slab_top``.
+
+    ``base_positions`` is shifted so ``min(base_positions[:, axis]) == slab_top``.
+    Any vertical offset ``dz in [dz_floor, dz_ceil]`` yields ``min(placed[:, axis])
+    == slab_top + dz`` with guaranteed 3D non-clashing clearance against all slab
+    atoms and guaranteed covalent contact with at least one top-layer slab atom
+    (whenever ``dz_floor <= dz_ceil``).
+    """
+    slab_pos = slab.get_positions()
+    c_min = float(np.min(base_positions[:, axis]))
+    z0 = base_positions[:, axis] - c_min + float(slab_top)  # (M,)
+    d_xy_sq = in_plane_mic_distance_sq(
+        base_positions,
+        slab_pos,
+        cell=slab.cell.array,
+        pbc=slab.get_pbc(),
+        surface_normal_axis=axis,
+    )
+
+    all_r = (
+        slab_context.all_radii
+        if len(slab_context.all_radii) == len(slab_pos)
+        else np.array(
+            [get_covalent_radius(s) for s in slab.get_chemical_symbols()], dtype=float
+        )
+    )
+    d_min_mat = (cluster_radii[:, None] + all_r[None, :]) * BLMIN_RATIO_DEFAULT
+    d_min_sq = d_min_mat * d_min_mat
+    hit_clash = d_xy_sq < d_min_sq
+
+    bottom_i = int(np.argmin(base_positions[:, axis]))
+    h_min_1d, h_max_1d = slab_context.height_bounds(cluster_symbols[bottom_i])
+
+    if bool(np.any(hit_clash)):
+        z_diff = slab_pos[None, :, axis] - z0[:, None]
+        lift = z_diff[hit_clash] + np.sqrt(
+            np.maximum(0.0, d_min_sq[hit_clash] - d_xy_sq[hit_clash])
+        )
+        dz_floor = max(h_min_1d, float(np.max(lift)))
+    else:
+        dz_floor = h_min_1d
+
+    top_idx = list(slab_context.top_idx)
+    if top_idx:
+        d_xy_top_sq = d_xy_sq[:, top_idx]
+        d_bond_top = bond_threshold_cross_matrix(
+            cluster_radii,
+            cluster_symbols,
+            slab_context.top_radii,
+            slab_context.top_symbols,
+            slab_context.connectivity_factor,
+        )
+        d_bond_sq = d_bond_top * d_bond_top
+        hit_bond = d_xy_top_sq <= d_bond_sq
+        if bool(np.any(hit_bond)):
+            z_top_diff = slab_pos[top_idx, axis][None, :] - z0[:, None]
+            reach = z_top_diff[hit_bond] + np.sqrt(
+                np.maximum(0.0, d_bond_sq[hit_bond] - d_xy_top_sq[hit_bond])
+            )
+            dz_ceil = float(np.max(reach))
+        else:
+            dz_ceil = max(dz_floor, h_max_1d)
+    else:
+        dz_ceil = max(dz_floor, h_max_1d)
+
+    return dz_floor, dz_ceil
 
 
 def _place_cluster_above_slab(
@@ -395,7 +622,6 @@ def _place_cluster_above_slab(
     config: SurfaceSystemConfig,
     cluster_atomic_numbers: np.ndarray | None = None,
     *,
-    prefer_surface_normal: bool = False,
     slab_context: _SlabDepositionContext | None = None,
 ) -> np.ndarray:
     """Rotate/translate centered cluster positions into a deposited position.
@@ -411,8 +637,6 @@ def _place_cluster_above_slab(
             height window is the steric floor through the bond cutoff of the
             lowest atom against the top layer, intersected with the config
             heights.
-        prefer_surface_normal: Use a mostly in-plane rotation with a small tilt
-            instead of a uniformly random rotation.
         slab_context: Optional precomputed top-layer data; built when omitted.
 
     Returns:
@@ -426,11 +650,7 @@ def _place_cluster_above_slab(
         raise SCGOValidationError(
             "Cannot estimate deposition height: cluster has no atomic numbers"
         )
-    rotation = (
-        _near_surface_rotation_matrix(rng, axis)
-        if prefer_surface_normal
-        else random_rotation_matrix(rng)
-    )
+    rotation = random_rotation_matrix(rng)
     rotated_positions = cluster_positions @ rotation.T
     cluster_radius = float(np.max(np.linalg.norm(rotated_positions, axis=1)))
 
@@ -461,8 +681,6 @@ def _place_cluster_above_slab(
     ):
         if vacancy_pool is not None and len(vacancy_pool) > 1:
             defect_pos = vacancy_pool[int(rng.integers(0, len(vacancy_pool)))]
-        # Bias the in-plane center onto the vacancy; the z height is still set
-        # below by the shared slab_top + effective_height logic.
         in_plane = [i for i in range(3) if i != axis]
         shift = np.zeros(3, dtype=float)
         shift[in_plane[0]] = defect_pos[in_plane[0]]
@@ -475,17 +693,41 @@ def _place_cluster_above_slab(
 
         translated_positions = rotated_positions + shift
     else:
+        use_intrinsic_bias = (
+            config.defect_bias_probability > 0.0
+            and defect_pos is None
+            and rng.random() < config.defect_bias_probability
+        )
         translated_positions = rotated_positions + _in_plane_translation(
-            slab, axis, rng, cluster_radius, top_indices=slab_context.top_idx
+            slab,
+            axis,
+            rng,
+            cluster_radius,
+            top_indices=slab_context.top_idx,
+            top_weights=(slab_context.defect_weights if use_intrinsic_bias else None),
         )
 
-    bottom_i = int(np.argmin(translated_positions[:, axis]))
-    z_bottom = int(cluster_atomic_numbers[bottom_i])
-    if z_bottom < 0 or z_bottom >= len(chemical_symbols):
-        raise SCGOValidationError(
-            f"Cannot estimate deposition height: unknown atomic number {z_bottom}"
-        )
-    h_min, h_max = slab_context.height_bounds(chemical_symbols[z_bottom])
+    cluster_symbols: list[str] = []
+    for z_val in cluster_atomic_numbers:
+        zi = int(z_val)
+        if zi <= 0 or zi >= len(chemical_symbols):
+            raise SCGOValidationError(
+                f"Cannot estimate deposition height: unknown atomic number {zi}"
+            )
+        cluster_symbols.append(chemical_symbols[zi])
+    cluster_radii = np.array(
+        [get_covalent_radius(s) for s in cluster_symbols], dtype=float
+    )
+
+    h_min, h_max = _ray_cast_drop_interval(
+        translated_positions,
+        cluster_symbols,
+        cluster_radii,
+        slab,
+        slab_top,
+        axis,
+        slab_context,
+    )
     if config.adsorption_height_min is not None:
         h_min = max(h_min, float(config.adsorption_height_min))
     if config.adsorption_height_max is not None:
@@ -554,7 +796,7 @@ def create_deposited_cluster(
     emit_diagnostics: bool = True,
     verbosity: int = 1,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     fixed_deposited_core: Atoms | None = None,
 ) -> Atoms | None:
     """One adsorbate+slab structure, or None if placement fails.
@@ -600,6 +842,9 @@ def create_deposited_cluster(
     empty_core_anchor: int | None = None
     empty_core_bond_axis: tuple[int, int] | None = None
     empty_core_ca = cluster_adsorbate_config
+    core_ads_fragments: list[Atoms] | None = None
+    core_ads_anchor: int = 0
+    core_ads_bond_axis: tuple[int, int] | None = None
     if adsorbate_definition is not None:
         if adsorbate_fragment_template is None:
             raise SCGOValidationError(
@@ -624,6 +869,15 @@ def create_deposited_cluster(
             empty_core_ca = _apply_surface_heights_to_ca(
                 cluster_adsorbate_config, config
             )
+        else:
+            core_ads_fragments = resolve_adsorbate_fragments(
+                adsorbate_fragment_template,
+                adsorbate_definition,
+                context="create_deposited_cluster",
+            )
+            core_ads_anchor, core_ads_bond_axis = resolve_fragment_anchor_and_bond_axis(
+                adsorbate_definition
+            )
 
     n_slab = len(slab)
     if fixed_deposited_core is not None:
@@ -636,84 +890,107 @@ def create_deposited_cluster(
                 f"fixed_deposited_core symbols {fixed_deposited_core.get_chemical_symbols()} "
                 f"do not match core_symbols {core_symbols}."
             )
-        assert adsorbate_fragment_template is not None
-        fixed_fragments = resolve_adsorbate_fragments(
-            adsorbate_fragment_template,
-            adsorbate_definition,
-            context="create_deposited_cluster(fixed_deposited_core)",
-        )
-        fixed_anchor, fixed_bond_axis = resolve_fragment_anchor_and_bond_axis(
-            adsorbate_definition
-        )
+        assert core_ads_fragments is not None
         core_in_cell = fixed_deposited_core.copy()
         core_in_cell.set_cell(slab.get_cell())
         core_in_cell.set_pbc(slab.get_pbc())
-        fixed_sites = get_or_compute_surface_site_candidates(core_in_cell)
-        for _ in range(config.max_placement_attempts):
-            placed_fixed = place_fragments_on_core(
-                core_in_cell,
-                fixed_fragments,
-                rng,
-                cluster_adsorbate_config,
-                anchor_index=fixed_anchor,
-                bond_axis=fixed_bond_axis,
-                site_candidates=fixed_sites,
-                clash_atoms_for=lambda mob: combine_slab_adsorbate(slab, mob),
-                initial_mobile=core_in_cell.copy(),
-                combine_mobile=combine_core_adsorbate,
-                uses_surface=True,
-                batch_site_counts=batch_site_counts,
-            )
-            if placed_fixed is None:
-                continue
-            mobile_fixed, fixed_site_types = placed_fixed
-            ads_only = mobile_fixed[len(core_in_cell) :]
-            if (
-                atoms_too_close_two_sets(ads_only, core_in_cell, blmin)
-                or atoms_too_close_two_sets(ads_only, slab, blmin)
-                or (
-                    len(ads_only) > 1
-                    and atoms_too_close(ads_only, blmin, use_tags=False)
-                )
-            ):
-                continue
-            combined_fixed = combine_slab_adsorbate(slab, mobile_fixed)
-            _stamp_site_types_on_combined(combined_fixed, fixed_site_types)
-            ok, err = validate_supported_cluster_deposit(
-                combined_fixed,
-                n_slab,
-                surface_normal_axis=config.surface_normal_axis,
-                use_mic=bool(config.comparator_use_mic),
-                connectivity_factor=connectivity_factor,
-                n_core_mobile=len(core_symbols),
-                adsorbate_fragment_lengths=effective_fragment_lengths,
-            )
-            if ok:
-                return combined_fixed
-            logger.debug(
-                "Rejected fixed-core deposited structure by supported-cluster check: %s",
-                err,
-            )
-        return None
+        return _place_adsorbates_on_deposited_core(
+            core_in_cell,
+            slab,
+            core_ads_fragments,
+            core_ads_anchor,
+            core_ads_bond_axis,
+            blmin,
+            rng,
+            config,
+            cluster_adsorbate_config,
+            connectivity_factor,
+            effective_fragment_lengths,
+            batch_site_counts,
+            max_attempts=config.max_placement_attempts,
+        )
 
-    for _ in range(config.max_placement_attempts):
-        cluster_seed: Atoms | None
-        if adsorbate_definition is None:
-            cluster_seed = create_initial_cluster(
-                list(composition),
+    # Deposit-core-first for surface_cluster_adsorbate: build bare metal core,
+    # land it onto the slab via analytical 3D ray-cast, then place fragments onto
+    # the exposed outward sites of (slab + deposited_core). Redraw a fresh core
+    # seed every _POSE_TRIALS_PER_GAS_SEED failed pose attempts (bounded).
+    if adsorbate_definition is not None and len(core_symbols) > 0:
+        assert core_ads_fragments is not None
+
+        def _draw_core_seed(*, emit: bool) -> tuple[np.ndarray, np.ndarray]:
+            seed_core = create_initial_cluster(
+                core_symbols,
                 vacuum=config.cluster_init_vacuum,
                 rng=rng,
                 previous_search_glob=previous_search_glob,
                 mode=config.init_mode,
                 plan=plan,
                 allocation=allocation,
-                emit_diagnostics=emit_diagnostics,
+                emit_diagnostics=emit,
                 verbosity=verbosity,
                 target_point_group=target_point_group,
                 symmetry_tol=symmetry_tol,
             )
-        elif len(core_symbols) == 0:
-            assert empty_core_fragments is not None
+            nums = seed_core.get_atomic_numbers()
+            centered = seed_core.get_positions().copy()
+            centered -= np.mean(centered, axis=0)
+            return nums, centered
+
+        core_nums, core_centered = _draw_core_seed(emit=emit_diagnostics)
+        seed_draws = 1
+
+        for attempt in range(config.max_placement_attempts):
+            if (
+                attempt > 0
+                and attempt % _POSE_TRIALS_PER_GAS_SEED == 0
+                and seed_draws < _MAX_GAS_SEED_DRAWS
+            ):
+                core_nums, core_centered = _draw_core_seed(emit=False)
+                seed_draws += 1
+            dep_core_pos = _place_cluster_above_slab(
+                cluster_positions=core_centered.copy(),
+                slab=slab,
+                slab_top=slab_top,
+                axis=axis,
+                rng=rng,
+                config=config,
+                cluster_atomic_numbers=core_nums,
+                slab_context=slab_context,
+            )
+            core_in_cell = Atoms(
+                numbers=core_nums,
+                positions=dep_core_pos,
+                cell=slab.get_cell(),
+                pbc=slab.get_pbc(),
+            )
+            if atoms_too_close(core_in_cell, blmin, use_tags=False):
+                continue
+            if atoms_too_close_two_sets(core_in_cell, slab, blmin):
+                continue
+            placed_combined = _place_adsorbates_on_deposited_core(
+                core_in_cell,
+                slab,
+                core_ads_fragments,
+                core_ads_anchor,
+                core_ads_bond_axis,
+                blmin,
+                rng,
+                config,
+                cluster_adsorbate_config,
+                connectivity_factor,
+                effective_fragment_lengths,
+                batch_site_counts,
+                max_attempts=1,
+            )
+            if placed_combined is not None:
+                return placed_combined
+        return None
+
+    # Adsorbate-only on invariant slab sites (no metal core).
+    if adsorbate_definition is not None:
+        assert empty_core_fragments is not None
+        ads_only_trials = min(max(1, int(config.max_placement_attempts)), 8)
+        for _ in range(ads_only_trials):
             combined = _build_adsorbate_fragments_on_slab(
                 slab,
                 empty_core_fragments,
@@ -729,6 +1006,8 @@ def create_deposited_cluster(
                 bond_axis=empty_core_bond_axis,
             )
             if combined is None:
+                if len(empty_core_fragments) <= 1:
+                    break
                 continue
             mobile = combined[n_slab:]
             if atoms_too_close(mobile, blmin, use_tags=False):
@@ -755,42 +1034,49 @@ def create_deposited_cluster(
                 )
                 continue
             return combined
-        else:
-            assert adsorbate_fragment_template is not None
-            cluster_seed = build_hierarchical_core_fragment_cluster(
-                adsorbate_definition,
-                rng,
-                previous_search_glob,
-                adsorbate_fragment_template,
-                cluster_adsorbate_config,
-                cluster_init_vacuum=config.cluster_init_vacuum,
-                init_mode=config.init_mode,
-                max_placement_attempts=1,
-                batch_site_counts=batch_site_counts,
-                plan=plan,
-                allocation=allocation,
-                emit_diagnostics=emit_diagnostics,
-                verbosity=verbosity,
-                target_point_group=target_point_group,
-                symmetry_tol=symmetry_tol,
-            )
-            if cluster_seed is None:
-                continue
-        assert cluster_seed is not None
-        atomic_numbers = cluster_seed.get_atomic_numbers()
-        cluster_positions = cluster_seed.get_positions().copy()
+        return None
 
-        cluster_positions -= np.mean(cluster_positions, axis=0)
-        prefer_surface = adsorbate_definition is not None
+    # Bare surface_cluster (no adsorbate_definition): build gas cluster and
+    # sample poses via analytical 3D ray-cast drop-to-contact, redrawing a fresh
+    # gas seed periodically if a seed cannot land cleanly.
+    def _draw_bare_seed(*, emit: bool) -> tuple[np.ndarray, np.ndarray]:
+        seed_atoms = create_initial_cluster(
+            list(composition),
+            vacuum=config.cluster_init_vacuum,
+            rng=rng,
+            previous_search_glob=previous_search_glob,
+            mode=config.init_mode,
+            plan=plan,
+            allocation=allocation,
+            emit_diagnostics=emit,
+            verbosity=verbosity,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+        )
+        nums = seed_atoms.get_atomic_numbers()
+        centered = seed_atoms.get_positions().copy()
+        centered -= np.mean(centered, axis=0)
+        return nums, centered
+
+    atomic_numbers, cluster_positions = _draw_bare_seed(emit=emit_diagnostics)
+    seed_draws = 1
+
+    for attempt in range(config.max_placement_attempts):
+        if (
+            attempt > 0
+            and attempt % _POSE_TRIALS_PER_GAS_SEED == 0
+            and seed_draws < _MAX_GAS_SEED_DRAWS
+        ):
+            atomic_numbers, cluster_positions = _draw_bare_seed(emit=False)
+            seed_draws += 1
         deposited_positions = _place_cluster_above_slab(
-            cluster_positions=cluster_positions,
+            cluster_positions=cluster_positions.copy(),
             slab=slab,
             slab_top=slab_top,
             axis=axis,
             rng=rng,
             config=config,
             cluster_atomic_numbers=atomic_numbers,
-            prefer_surface_normal=prefer_surface,
             slab_context=slab_context,
         )
 
@@ -807,24 +1093,14 @@ def create_deposited_cluster(
             continue
 
         combined = combine_slab_adsorbate(slab, adsorbate)
-        # The bare Atoms rebuild above drops the site metadata stamped on the
-        # gas-phase seed; re-stamp it so batch anti-repetition can see it.
-        _stamp_site_types_on_combined(
-            combined, _site_types_from_structure(cluster_seed)
-        )
-
         ok, err = validate_supported_cluster_deposit(
             combined,
             n_slab,
             surface_normal_axis=config.surface_normal_axis,
             use_mic=bool(config.comparator_use_mic),
             connectivity_factor=connectivity_factor,
-            n_core_mobile=(
-                int(adsorbate_definition.n_core)
-                if adsorbate_definition is not None
-                else None
-            ),
-            adsorbate_fragment_lengths=effective_fragment_lengths,
+            n_core_mobile=None,
+            adsorbate_fragment_lengths=None,
         )
         if not ok:
             logger.debug(
@@ -891,7 +1167,7 @@ def create_deposited_cluster_batch(
     batch_site_counts: dict[str, int] | None = None,
     verbosity: int = 1,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     fixed_deposited_core: Atoms | None = None,
     sites_per_core: int = 1,
 ) -> list[Atoms]:
@@ -1002,8 +1278,10 @@ def create_deposited_cluster_batch(
             "symmetry_tol": symmetry_tol,
         }
         out_seeded: list[Atoms] = []
-        retry_cap = _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE * (
-            4 if fixed_deposited_core is not None else 2
+        retry_cap = (
+            _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE
+            if fixed_deposited_core is not None
+            else _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE * 2
         )
         for base_core in deposited_cores:
             placed_struct: Atoms | None = None
@@ -1022,19 +1300,6 @@ def create_deposited_cluster_batch(
                 )
                 if placed_struct is not None:
                     break
-            if placed_struct is None and fixed_deposited_core is None:
-                child_rng = np.random.default_rng(
-                    rng.integers(0, 2**63 - 1, dtype=np.int64)
-                )
-                placed_struct = create_deposited_cluster(
-                    composition,
-                    slab,
-                    blmin,
-                    child_rng,
-                    config,
-                    plan=plan,
-                    **common_dep_kwargs,
-                )
             if placed_struct is None:
                 raise SCGORuntimeError(
                     f"Could only generate {len(out_seeded)} of {n_structures} "

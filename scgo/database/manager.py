@@ -198,7 +198,6 @@ class SCGODatabaseManager:
             discovered_entries=discovered,
         )
 
-        # Cache results
         if self.enable_caching:
             self._store_cached(cache_key, minima, fp)
 
@@ -264,7 +263,6 @@ class SCGODatabaseManager:
             db_files=matched_paths,
         )
 
-        # Cache results
         if self.enable_caching:
             self._store_cached(cache_key, structures, fp)
 

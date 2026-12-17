@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -35,10 +36,13 @@ from tests.helpers import (
 class _FakeZeroRelaxer:
     """Lightweight TorchSimBatchRelaxer stand-in returning zero energies and forces."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         pass
 
-    def relax_batch(self, atoms_list, steps=0):
+    def relax_batch(
+        self, atoms_list: list[Atoms], steps: int = 0
+    ) -> list[tuple[float, Atoms]]:
+        _ = steps
         results = []
         for a in atoms_list:
             ra = a.copy()
@@ -46,7 +50,7 @@ class _FakeZeroRelaxer:
             results.append((0.0, ra))
         return results
 
-    def relax_neb_bands(self, bands, **_kwargs):
+    def relax_neb_bands(self, bands: list[list[Atoms]], **_kwargs: Any) -> list[Any]:
         from ase.calculators.singlepoint import SinglePointCalculator
 
         from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
@@ -73,11 +77,11 @@ class _FakeZeroRelaxer:
 
 
 @pytest.fixture
-def mock_database_dir(tmp_path):
+def mock_database_dir(tmp_path: Path) -> str:
     return str(create_cu2_ts_searches_dir(tmp_path / "cu2_db", n_minima=3))
 
 
-def test_load_minima_by_composition(mock_database_dir):
+def test_load_minima_by_composition(mock_database_dir: str) -> None:
     searches_dir = Path(mock_database_dir) / "Cu2_searches"
     minima = load_minima_by_composition(str(searches_dir), composition=["Cu", "Cu"])
 
@@ -89,8 +93,8 @@ def test_load_minima_by_composition(mock_database_dir):
     assert energies == sorted(energies)
 
 
-def test_save_transition_state_results(tmp_path):
-    ts_results = [
+def test_save_transition_state_results(tmp_path: Path) -> None:
+    ts_results: list[dict[str, Any]] = [
         {
             "status": "success",
             "pair_id": "0_1",
@@ -141,7 +145,7 @@ def test_save_transition_state_results(tmp_path):
     assert len(summary["results"]) == 2
 
 
-def test_save_transition_state_results_skipped_pair(tmp_path):
+def test_save_transition_state_results_skipped_pair(tmp_path: Path) -> None:
     ts_results = [
         {
             "status": "skipped",
@@ -161,7 +165,9 @@ def test_save_transition_state_results_skipped_pair(tmp_path):
     assert summary["results"][0]["error"] == "validation failed"
 
 
-def test_run_transition_state_search_parallel_neb_requires_torchsim(mock_database_dir):
+def test_run_transition_state_search_parallel_neb_requires_torchsim(
+    mock_database_dir: str,
+) -> None:
     params = {"calculator": "EMT"}
 
     with pytest.raises(
@@ -182,7 +188,9 @@ def test_run_transition_state_search_parallel_neb_requires_torchsim(mock_databas
         )
 
 
-def test_max_bands_still_uses_parallel_runner(monkeypatch, tmp_path):
+def test_max_bands_still_uses_parallel_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """``use_parallel_neb=True`` always dispatches to the parallel runner.
 
     Surface presets pass ``parallel_neb_max_bands=4`` so the runner chunks
@@ -196,14 +204,14 @@ def test_max_bands_still_uses_parallel_runner(monkeypatch, tmp_path):
     atoms_a = Atoms("Cu2", positions=[[0, 0, 0], [2.2, 0, 0]], cell=[12, 12, 12])
     atoms_b = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0.3, 0]], cell=[12, 12, 12])
     formula = get_cluster_formula(["Cu", "Cu"])
-    serial_calls: list[dict] = []
-    parallel_calls: list[dict] = []
+    serial_calls: list[dict[str, Any]] = []
+    parallel_calls: list[dict[str, Any]] = []
 
-    def _fake_serial(*_a, **kwargs):
+    def _fake_serial(*_a: Any, **kwargs: Any) -> list[Any]:
         serial_calls.append(kwargs)
         return []
 
-    def _fake_parallel(*_a, **kwargs):
+    def _fake_parallel(*_a: Any, **kwargs: Any) -> tuple[list[Any], dict[str, Any]]:
         parallel_calls.append(kwargs)
         return [], {}
 
@@ -248,8 +256,8 @@ def test_max_bands_still_uses_parallel_runner(monkeypatch, tmp_path):
 
 @pytest.mark.slow
 def test_run_transition_state_search_parallel_neb_executes(
-    monkeypatch, mock_database_dir
-):
+    monkeypatch: pytest.MonkeyPatch, mock_database_dir: str
+) -> None:
     """Ensure run_transition_state_search can run multiple TorchSim NEBs via relax_neb_bands."""
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
@@ -288,8 +296,8 @@ def test_run_transition_state_search_parallel_neb_executes(
 
 
 def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
-    monkeypatch, mock_database_dir
-):
+    monkeypatch: pytest.MonkeyPatch, mock_database_dir: str
+) -> None:
     """Parallel NEB path should forward `neb_perturb_sigma` and the shared RNG to `interpolate_path()`."""
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
@@ -305,9 +313,11 @@ def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
     import scgo.ts_search.transition_state as ts_mod
 
     real_interp = ts_mod.interpolate_path
-    captured = []
+    captured: list[dict[str, Any]] = []
 
-    def wrapper(a1, a2, n_images, method, **kwargs):
+    def wrapper(
+        a1: Atoms, a2: Atoms, n_images: int, method: str, **kwargs: Any
+    ) -> list[Atoms]:
         captured.append(kwargs)
         return real_interp(a1, a2, n_images=n_images, method=method, **kwargs)
 
@@ -343,7 +353,7 @@ def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
         assert kw.get("perturb_sigma") == pytest.approx(neb_pert)
 
 
-def test_run_transition_state_search_no_minima(tmp_path):
+def test_run_transition_state_search_no_minima(tmp_path: Path) -> None:
     params = {"calculator": "EMT"}
 
     results = run_transition_state_search(
@@ -357,7 +367,7 @@ def test_run_transition_state_search_no_minima(tmp_path):
     assert results == []
 
 
-def test_run_transition_state_search_deduplicates_minima(tmp_path):
+def test_run_transition_state_search_deduplicates_minima(tmp_path: Path) -> None:
     """Deduplicate identical minima across run directories."""
     # Build two run_* dirs with identical Cu2 minima
     for run_id in ("run_A", "run_B"):
@@ -415,7 +425,7 @@ def test_run_transition_state_search_deduplicates_minima(tmp_path):
     assert len(dedup_pairs) <= len(raw_pairs)
 
 
-def test_interpolate_path_does_not_modify_endpoints():
+def test_interpolate_path_does_not_modify_endpoints() -> None:
     """Interpolation preserves endpoints."""
     import numpy as np
 
@@ -434,7 +444,9 @@ def test_interpolate_path_does_not_modify_endpoints():
     assert np.allclose(images[-1].get_positions(), a2.get_positions())
 
 
-def test_find_transition_state_reports_final_fmax_and_neb_converged(tmp_path):
+def test_find_transition_state_reports_final_fmax_and_neb_converged(
+    tmp_path: Path,
+) -> None:
     from ase.calculators.emt import EMT
 
     from scgo.ts_search.transition_state import find_transition_state
@@ -485,7 +497,9 @@ def test_find_transition_state_reports_final_fmax_and_neb_converged(tmp_path):
         assert res["neb_converged"] is False
 
 
-def test_run_transition_state_search_tags_non_ga_db_files(tmp_path, monkeypatch):
+def test_run_transition_state_search_tags_non_ga_db_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Tag converged TSs back into minima DBs named 'bh_go.db' or 'simple_go.db'."""
     from ase import Atoms
     from ase.calculators.emt import EMT
@@ -494,7 +508,7 @@ def test_run_transition_state_search_tags_non_ga_db_files(tmp_path, monkeypatch)
     from scgo.database import get_connection
     from scgo.metadata.atoms import get_tag
 
-    def _make_db(sub_root, db_name: str) -> str:
+    def _make_db(sub_root: Path, db_name: str) -> str:
         run_dir = sub_root / "Pt2_searches" / "run_20260101_120000"
         run_dir.mkdir(parents=True, exist_ok=True)
         db_path = run_dir / db_name
@@ -522,7 +536,16 @@ def test_run_transition_state_search_tags_non_ga_db_files(tmp_path, monkeypatch)
         mark_test_minima_as_final(db_path)
         return str(db_path)
 
-    def _fake_find_ts(react, prod, _calc, *, output_dir, pair_id, **_kwargs):
+    def _fake_find_ts(
+        react: Atoms,
+        prod: Atoms,
+        _calc: Any,
+        *,
+        output_dir: Any,
+        pair_id: str,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        _ = output_dir
         ts_atoms = react.copy()
         pos = ts_atoms.get_positions()
         pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.2, 0.0]
@@ -583,7 +606,7 @@ def test_run_transition_state_search_tags_non_ga_db_files(tmp_path, monkeypatch)
 @pytest.mark.slow
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
-def test_run_transition_state_search_torchsim(tmp_path):
+def test_run_transition_state_search_torchsim(tmp_path: Path) -> None:
     """Test TS search with TorchSim batched forces finds a converged interior saddle on GPU."""
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
@@ -655,7 +678,9 @@ def test_run_transition_state_search_torchsim(tmp_path):
         assert result.get("force_calls", 0) > 0
 
 
-def test_run_transition_state_search_auto_tags_mixed_db_formats(tmp_path, monkeypatch):
+def test_run_transition_state_search_auto_tags_mixed_db_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """End-to-end: ``tag_ts_in_db=True`` discovers mixed DB formats and tags a TS."""
     from ase import Atoms
     from ase.calculators.emt import EMT
@@ -689,7 +714,16 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(tmp_path, monkey
     bh_db = _make_db("bh_go.db", 2.5)
     simple_db = _make_db("simple_go.db", 2.7)
 
-    def _fake_find_ts(react, prod, _calc, *, output_dir, pair_id, **_kwargs):
+    def _fake_find_ts(
+        react: Atoms,
+        prod: Atoms,
+        _calc: Any,
+        *,
+        output_dir: Any,
+        pair_id: str,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        _ = output_dir
         ts_atoms = react.copy()
         pos = ts_atoms.get_positions()
         pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.25, 0.0]
@@ -747,10 +781,12 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(tmp_path, monkey
     assert (_count_ts_markers(bh_db) + _count_ts_markers(simple_db)) == 1
 
 
-def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(monkeypatch):
-    """P1 regression: the post-run deposit/connectivity GATE must bound the mobile
-    region by the frozen prefix (``n_fixed``), not the total slab, for slab-as-search-
-    target system types (``surface_adsorbate``).
+def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The post-run deposit/connectivity gate bounds the mobile region by the frozen
+    prefix (``n_fixed``), not the total slab, for slab-as-search-target system types
+    (``surface_adsorbate``).
 
     For ``surface_adsorbate`` the slab is reordered so fixed layers are ``0..n_fixed-1``
     and the top layers (+ adsorbate) stay mobile. Passing the total slab count as the
@@ -787,7 +823,10 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(monkeypatch)
 
     captured: dict[str, int] = {}
 
-    def _fake_deposit(atoms, n_slab, *, surface_normal_axis, **kw):
+    def _fake_deposit(
+        atoms: Atoms, n_slab: int, *, surface_normal_axis: int, **kw: Any
+    ) -> tuple[bool, str]:
+        _ = atoms, surface_normal_axis, kw
         captured["n_slab"] = int(n_slab)
         return True, ""
 
@@ -799,7 +838,7 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(monkeypatch)
         lambda *a, **k: None,
     )
 
-    ts_result = [
+    ts_result: list[dict[str, Any]] = [
         {
             "status": "success",
             "reactant_structure": combined,

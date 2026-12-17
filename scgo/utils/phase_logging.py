@@ -5,10 +5,13 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from scgo.utils.logging import TRACE
-from scgo.utils.mutation_weights import operator_credit_weight_factor
+from scgo.utils.mutation_weights import (
+    DEFAULT_OPERATOR_CREDIT_MIN_TRIALS,
+    operator_credit_weight_factor,
+)
 
 if TYPE_CHECKING:
     from logging import Logger
@@ -212,8 +215,8 @@ class InitDiagnosticsCollector:
     """Thread-safe accumulator for initialization fallbacks and placement failures."""
 
     _lock = threading.Lock()
-    _fallback_records: list[tuple[str, str]] = []
-    _placement_failures: list[tuple[str, str]] = []
+    _fallback_records: ClassVar[list[tuple[str, str]]] = []
+    _placement_failures: ClassVar[list[tuple[str, str]]] = []
 
     @classmethod
     def reset(cls) -> None:
@@ -410,20 +413,30 @@ def log_relaxation_summary(
 
 def _mutation_yield_detail(
     name: str,
-    unique: int,
-    trials: int,
+    raw_unique: int,
+    raw_trials: int,
     *,
     include_selection: bool,
+    decayed_unique: float = 0.0,
+    decayed_trials: float = 0.0,
+    decayed_improved: float = 0.0,
+    total_decayed_trials: float | None = None,
 ) -> str:
     """One operator line: counts, percent new, and optional selection effect."""
-    percent = round(100.0 * unique / trials)
+    percent = round(100.0 * raw_unique / raw_trials)
     line = (
-        f"{name}: {format_count_of(unique, trials, before='new', after='relaxed')} "
+        f"{name}: {format_count_of(raw_unique, raw_trials, before='new', after='relaxed')} "
         f"({percent}% new)"
     )
     if not include_selection:
         return line
-    factor = operator_credit_weight_factor(unique, trials)
+    factor = operator_credit_weight_factor(
+        decayed_unique,
+        decayed_trials,
+        improved=decayed_improved,
+        total_trials=total_decayed_trials,
+        min_trials=DEFAULT_OPERATOR_CREDIT_MIN_TRIALS,
+    )
     if factor is None:
         note = "too few relaxations to change how often it is picked"
     elif factor < 1.0:
@@ -437,7 +450,7 @@ def _mutation_yield_detail(
 
 def log_mutation_structure_yield(
     logger: Logger,
-    stats: Mapping[str, Mapping[str, int]],
+    stats: Mapping[str, Mapping[str, int | float]],
     *,
     verbosity: int,
 ) -> None:
@@ -449,31 +462,45 @@ def log_mutation_structure_yield(
     """
     if verbosity < 1 or not stats:
         return
-    active = [
-        (name, int(record.get("unique", 0)), int(record.get("trials", 0)))
-        for name, record in sorted(stats.items())
-        if int(record.get("trials", 0)) > 0
-    ]
+    active: list[tuple[str, int, int, Mapping[str, int | float]]] = []
+    for name, record in sorted(stats.items()):
+        raw_trials = int(
+            round(float(record.get("raw_trials", record.get("trials", 0))))
+        )
+        if raw_trials > 0:
+            raw_unique = int(
+                round(float(record.get("raw_unique", record.get("unique", 0))))
+            )
+            active.append((name, raw_unique, raw_trials, record))
     if not active:
         return
     summary = "New structures by mutation: " + ", ".join(
-        f"{name} {format_count_of(unique, trials, before='new', after='relaxed')}"
-        for name, unique, trials in active
+        f"{name} {format_count_of(raw_unique, raw_trials, before='new', after='relaxed')}"
+        for name, raw_unique, raw_trials, _record in active
     )
     logger.info("%s", summary)
     if verbosity < 2:
         return
     include_selection = verbosity >= 3
+    total_decayed_trials = (
+        sum(float(r.get("trials", 0.0)) for r in stats.values())
+        if include_selection
+        else None
+    )
     level = TRACE if include_selection else logging.DEBUG
-    for name, unique, trials in active:
+    for name, raw_unique, raw_trials, record in active:
         logger.log(
             level,
             "%s",
             _mutation_yield_detail(
                 name,
-                unique,
-                trials,
+                raw_unique,
+                raw_trials,
                 include_selection=include_selection,
+                decayed_unique=float(record.get("unique", 0.0)),
+                decayed_trials=float(record.get("trials", 0.0)),
+                decayed_improved=float(record.get("improved", 0.0)),
+                total_decayed_trials=total_decayed_trials,
             ),
         )
 

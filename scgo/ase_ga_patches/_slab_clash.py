@@ -16,8 +16,10 @@ the pairing inner loop.  The two key savings are:
 Semantic equivalence with ASE-GA:
 
 - ``SlabClashChecker.is_too_close`` reproduces
-  ``atoms_too_close_two_sets(slab, child, blmin)`` exactly: same PBC image set
-  (``[-1,0,1]`` per periodic axis), same ``cdist``, same type-pair min.
+  ``atoms_too_close_two_sets(slab, child, blmin)`` on standard supercells
+  (``[-1, 0, 1]`` per periodic axis) and widens the periodic stencil up to
+  ``[-4..4]`` via ``_pbc_neighbour_ranges`` when perpendicular cell altitudes
+  are smaller than ``max(blmin)``.
 - ``mobile_too_close_no_copy`` reproduces the ``use_tags=False`` branch of
   ``atoms_too_close(child, blmin, use_tags=False)`` without calling
   ``atoms.copy()`` on every pairing candidate.
@@ -31,7 +33,10 @@ from __future__ import annotations
 
 import itertools
 
+from typing import Any
+
 import numpy as np
+from ase import Atoms
 from scipy.spatial.distance import cdist
 
 from scgo.ase_ga_patches._tag_gather import (
@@ -42,9 +47,57 @@ from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
 
 
-def _pbc_neighbour_ranges(pbc) -> list[list[int]]:
-    """``[-1, 0, 1]`` per periodic axis, else ``[0]`` (ASE-GA image convention)."""
-    return [[-1, 0, 1] if bool(pbc[i]) else [0] for i in range(3)]
+def _pbc_neighbour_ranges(
+    pbc: Any,
+    cell: np.ndarray | None = None,
+    max_cutoff: float | None = None,
+) -> list[list[int]]:
+    """Periodic image stencil per axis derived from perpendicular cell altitudes.
+
+    Defaults to ``[-1, 0, 1]`` on standard supercells where each periodic
+    altitude exceeds ``max_cutoff``, and widens automatically on narrow or
+    skewed unit cells so sub-altitude periodic clashes are never missed.
+    """
+    altitudes: np.ndarray | None = None
+    if cell is not None and max_cutoff is not None and float(max_cutoff) > 0.0:
+        cell_arr = np.asarray(cell, dtype=float)
+        if cell_arr.shape == (3, 3):
+            det = abs(float(np.linalg.det(cell_arr)))
+            if det > 1e-8:
+                recip = np.linalg.inv(cell_arr).T
+                recip_norms = np.linalg.norm(recip, axis=1)
+                altitudes = np.where(
+                    recip_norms > 1e-12,
+                    1.0 / np.maximum(recip_norms, 1e-12),
+                    np.inf,
+                )
+            else:
+                vec_norms = np.linalg.norm(cell_arr, axis=1)
+                altitudes = np.where(vec_norms > 1e-12, vec_norms, np.inf)
+
+    ranges: list[list[int]] = []
+    for i in range(3):
+        if not bool(pbc[i]):
+            ranges.append([0])
+            continue
+        n_img = 1
+        if (
+            altitudes is not None
+            and max_cutoff is not None
+            and np.isfinite(altitudes[i])
+            and altitudes[i] > 1e-8
+        ):
+            n_img = max(
+                1, min(4, int(np.ceil(float(max_cutoff) / float(altitudes[i]))))
+            )
+        ranges.append(list(range(-n_img, n_img + 1)))
+    return ranges
+
+
+def _max_blmin_cutoff(blmin: dict) -> float:
+    if not blmin:
+        return 0.0
+    return float(max(blmin.values()))
 
 
 class SlabClashChecker:
@@ -74,11 +127,11 @@ class SlabClashChecker:
     ) -> None:
         self._num_slab = np.asarray(slab_numbers, dtype=int)
 
-        # Build all PBC image displacements once – identical to ASE-GA logic.
-        neighbours = _pbc_neighbour_ranges(pbc)
-        images: list[np.ndarray] = []
+        # Build all PBC image displacements once using exact cell-altitude stencil bounds.
         slab_pos = np.asarray(slab_positions, dtype=float)
         cell_arr = np.asarray(cell, dtype=float)
+        neighbours = _pbc_neighbour_ranges(pbc, cell_arr, _max_blmin_cutoff(blmin))
+        images: list[np.ndarray] = []
         for nx, ny, nz in itertools.product(*neighbours):
             displacement = cell_arr.T @ np.array([nx, ny, nz], dtype=float)
             images.append(slab_pos + displacement)
@@ -140,7 +193,8 @@ def mobile_too_close_no_copy(
     cell_arr = np.asarray(cell, dtype=float)
     req_matrix = _blmin_matrix(num, blmin)
     diag_idx = np.diag_indices(n)
-    neighbours = _pbc_neighbour_ranges(pbc)
+    max_req = float(np.max(req_matrix)) if req_matrix.size else 0.0
+    neighbours = _pbc_neighbour_ranges(pbc, cell_arr, max_req)
 
     for nx, ny, nz in itertools.product(*neighbours):
         displacement = cell_arr.T @ np.array([nx, ny, nz], dtype=float)
@@ -155,7 +209,7 @@ def mobile_too_close_no_copy(
 
 
 def mobile_too_close_tagged(
-    child_atoms,
+    child_atoms: Atoms,
     blmin: dict,
     *,
     system_type: SystemType,
@@ -185,7 +239,8 @@ def mobile_too_close_tagged(
     cell_arr = np.asarray(cell, dtype=float)
     req_matrix = _blmin_matrix(numbers, blmin)
     same_tag = tags[:, None] == tags[None, :]
-    neighbours = _pbc_neighbour_ranges(pbc)
+    max_req = float(np.max(req_matrix)) if req_matrix.size else 0.0
+    neighbours = _pbc_neighbour_ranges(pbc, cell_arr, max_req)
 
     for nx, ny, nz in itertools.product(*neighbours):
         displacement = cell_arr.T @ np.array([nx, ny, nz], dtype=float)

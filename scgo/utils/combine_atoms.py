@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import numpy as np
 from ase import Atoms
 
+from scgo.initialization.atomic_radii import covalent_surface_layer_thickness
 from scgo.utils.geometry_math import random_rotation_matrix
 
 __all__ = [
@@ -43,17 +46,36 @@ def slab_surface_extreme(
 
 
 def top_layer_indices(
-    positions: np.ndarray,
+    positions: Atoms | np.ndarray,
     axis: int,
     *,
-    thickness: float = 2.5,
+    thickness: float | None = None,
+    symbols: Iterable[str] | None = None,
 ) -> list[int]:
-    """Indices of atoms within ``thickness`` Å of the upper surface extreme."""
-    pos = np.asarray(positions, dtype=float)
-    if len(pos) == 0 or not np.isfinite(thickness) or thickness < 0.0:
+    """Indices of atoms within ``thickness`` Å of the upper surface extreme.
+
+    When ``thickness`` is omitted, derives one covalent diameter of the largest
+    species from ``positions`` (if an ``Atoms``) or ``symbols``.
+    """
+    if isinstance(positions, Atoms):
+        pos = np.asarray(positions.get_positions(), dtype=float)
+        eff_symbols: Iterable[str] | None = (
+            symbols if symbols is not None else positions.get_chemical_symbols()
+        )
+    else:
+        pos = np.asarray(positions, dtype=float)
+        eff_symbols = symbols
+    if len(pos) == 0:
+        return []
+    resolved_thickness = (
+        covalent_surface_layer_thickness(eff_symbols)
+        if thickness is None and eff_symbols is not None
+        else (0.0 if thickness is None else float(thickness))
+    )
+    if not np.isfinite(resolved_thickness) or resolved_thickness < 0.0:
         return []
     coords = pos[:, axis]
     if not np.all(np.isfinite(coords)):
         return []
-    cutoff = float(np.max(coords)) - float(thickness)
+    cutoff = float(np.max(coords)) - resolved_thickness
     return np.flatnonzero(coords >= cutoff).tolist()

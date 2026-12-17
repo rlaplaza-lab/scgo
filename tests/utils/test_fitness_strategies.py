@@ -87,6 +87,19 @@ def test_calculate_fitness_high_energy():
     assert fitness > 0  # EMT energy is positive
 
 
+def test_calculate_fitness_high_energy_rejects_penalty_energy():
+    """PENALTY_ENERGY structures must never rank as best under high_energy."""
+    from scgo.constants import PENALTY_ENERGY
+
+    atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    assert calculate_fitness(PENALTY_ENERGY, atoms, "high_energy") == pytest.approx(
+        -PENALTY_ENERGY
+    )
+    assert calculate_fitness(float("nan"), atoms, "high_energy") == pytest.approx(
+        -PENALTY_ENERGY
+    )
+
+
 def test_calculate_fitness_diversity_no_references():
     """Test diversity fitness with no references returns 0."""
     atoms = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])

@@ -69,7 +69,7 @@ _TEMPLATE_CORE_OPERATOR_NAMES = ("rattle", "rotational", "anisotropic_rattle")
 
 # Overlap relief on a parent that already satisfies blmin has nothing to repair.
 # Returning a jittered copy only spends a relaxation on a near-duplicate.
-_CLASH_FREE_DECLINE_OPERATOR_NAMES = frozenset({"overlap_relief"})
+_CLASH_FREE_DECLINE_OPERATOR_NAMES: frozenset[str] = frozenset()
 # Unconstrained symmetry moves need a non-C1 detected group; C1 parents decline.
 _SYMMETRY_DECLINE_WITHOUT_GROUP_OPERATOR_NAMES = frozenset(
     {"symmetry_fragment", "symmetry_operator"}
@@ -89,7 +89,7 @@ def _assert_mutation_expectation_for_parent(
     ok: bool,
     *,
     n_slab: int,
-    parent,
+    parent: Atoms,
 ) -> None:
     """Like ``_assert_mutation_expectation``, with C1-aware symmetry declines."""
     if op_name in _SYMMETRY_DECLINE_WITHOUT_GROUP_OPERATOR_NAMES:
@@ -99,7 +99,7 @@ def _assert_mutation_expectation_for_parent(
         try:
             sym = analyze_cluster_symmetry(parent, n_slab=n_slab)
             usable = _finite_group_label(sym) is not None
-        except Exception:
+        except (SCGOValidationError, RuntimeError, ValueError):
             usable = False
         if not usable:
             assert not ok, (
@@ -838,10 +838,10 @@ def _mutation_ten_of_ten(
 @pytest.mark.parametrize(
     "setup, excluded",
     [
-        (_gas_cluster_setup, frozenset({"overlap_relief"})),
-        (_surface_cluster_setup, frozenset({"overlap_relief"})),
-        (_gas_cluster_adsorbate_setup, frozenset({"overlap_relief"})),
-        (_surface_cluster_adsorbate_setup, frozenset({"overlap_relief"})),
+        (_gas_cluster_setup, frozenset()),
+        (_surface_cluster_setup, frozenset()),
+        (_gas_cluster_adsorbate_setup, frozenset()),
+        (_surface_cluster_adsorbate_setup, frozenset()),
     ],
 )
 def test_mutation_operators_pass_full_gate_ten_of_ten(setup, excluded) -> None:

@@ -232,14 +232,15 @@ Tuning deposition
 Key options on :class:`~scgo.surface.config.SurfaceSystemConfig`:
 
 * ``adsorption_height_min`` / ``adsorption_height_max``: optional gap between
-  the slab top and the lowest cluster atom. All graphite and graphene presets
-  leave both as ``None``, which samples the species-derived covalent window
-  from ``0.7 * (r_i + r_j)`` to ``connectivity_factor * (r_i + r_j)``; only the
-  generic :func:`~scgo.surface.make_surface_config` helper defaults to ``2.0``
-  / ``3.5`` Å. Any explicit band is intersected with that covalent window, and
-  accepted placements must also pass the ``0.7`` steric clash check.
-* ``max_placement_attempts``: retries per structure (default 1000 for the
-  presets) before giving up on a sterically valid placement.
+  the slab top and the lowest cluster atom. Both :class:`~scgo.surface.config.SurfaceSystemConfig`,
+  :func:`~scgo.surface.make_surface_config`, and all graphite and graphene
+  presets default both to ``None``, which samples the species-derived covalent
+  window from ``0.7 * (r_i + r_j)`` to ``connectivity_factor * (r_i + r_j)``.
+  Any explicit band is intersected with that covalent window, and accepted
+  placements must also pass the ``0.7`` steric clash check.
+* ``max_placement_attempts``: retries per structure (default ``200`` on
+  ``SurfaceSystemConfig`` / ``make_surface_config``; ``1000`` on the graphite
+  and graphene presets) before giving up on a sterically valid placement.
 * ``defect_bias_probability``: fraction of placements targeting the vacancy
   (0.0-1.0; ignored when the slab has no recorded vacancy).
 * ``fix_all_slab_atoms`` / ``n_relax_top_slab_layers``: how much of the slab

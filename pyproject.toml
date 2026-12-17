@@ -26,7 +26,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Information Analysis",
 ]
 dependencies = [
-    "ase>=3.22.0",
+    "ase>=3.30.0",
     "ase-ga>=0.1.0",
     "libmolsymm>=3.1.0",
     "numpy>=2.2,<2.5",
@@ -148,17 +148,15 @@ python_version = "3.12"
 ignore_missing_imports = true
 warn_unused_ignores = false
 exclude = [
-    "^(examples|scripts|docs|benchmark|Pt24Co12_C6h_C3_crossover)/",
+    "^(examples|docs|benchmark)/",
 ]
 
 [tool.vulture]
 paths = ["scgo", "tests"]
 exclude = [
     "examples/",
-    "scripts/",
     "docs/",
     "benchmark/",
-    "Pt24Co12_C6h_C3_crossover/",
 ]
 min_confidence = 60
 ignore_decorators = ["@pytest.fixture"]

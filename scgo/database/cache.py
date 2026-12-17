@@ -47,7 +47,7 @@ class UnifiedCache:
         >>> cache.clear_namespace("namespace1")
     """
 
-    def __init__(self, max_size: int = 1000):
+    def __init__(self, max_size: int = 4096):
         """Initialize the unified cache.
 
         Args:
@@ -187,7 +187,7 @@ _global_cache: UnifiedCache | None = None
 _global_cache_lock = threading.Lock()
 
 
-def get_global_cache(max_size: int = 1000) -> UnifiedCache:
+def get_global_cache(max_size: int = 4096) -> UnifiedCache:
     """Return the global cache singleton (``max_size`` applies on creation only)."""
     global _global_cache
     if _global_cache is None:

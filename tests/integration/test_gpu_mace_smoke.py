@@ -94,7 +94,7 @@ def test_mace_latest_foundation_models_and_torchsim_parity_gpu() -> None:
 
     from scgo.calculators.mace_helpers import MACE
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-    from scgo.utils.run_helpers import cleanup_torch_cuda
+    from scgo.utils.cuda import release_gpu_memory
 
     pt4 = pt4_distorted()
     ethanol = ethanol_molecule()
@@ -154,7 +154,7 @@ def test_mace_latest_foundation_models_and_torchsim_parity_gpu() -> None:
             e_matpes_raw = e_ase
 
         del relaxer, calc, ase_atoms
-        cleanup_torch_cuda()
+        release_gpu_memory()
 
     assert e_matpes_d3 is not None and e_matpes_raw is not None
     # Attractive r2SCAN DFT-D3(BJ) contribution lowers total energy on Pt4.

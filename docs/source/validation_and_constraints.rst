@@ -134,23 +134,28 @@ soft ranking (``pair_score_*``) are documented under **Pair selection** in
 :doc:`/parameters`. Defaults come from
 :func:`~scgo.pair_selection_defaults.pair_selection_param_defaults`.
 
-``max_pairs`` is the NEB budget. Adsorbate searches may oversample the select
-pool (then re-rank) via
+``max_pairs`` is the NEB budget. Presets with ``max_endpoint_mismatch`` set
+oversample the select pool to ``min(10 * max_pairs, max(max_pairs, 50))`` (then
+re-rank) via
 :func:`~scgo.ts_search.transition_state_io.resolve_ts_pair_select_cap`. Bare
-types do not. See **Budget and oversampling** in :doc:`/parameters`.
+``gas_cluster`` does not unless ``max_endpoint_mismatch`` is set. See **Budget
+and oversampling** in :doc:`/parameters`.
 
 Pairing regimes per system type (intentional):
 
 - ``surface_cluster`` uses the **bare-surface** regime: no core-RMS gate;
   distinctness and mismatch gates only.
 - On ``surface_adsorbate`` runs with an inferred top-layer mobile block, the
-  inferred block is gated by ``pair_core_rms_max`` (default ``2.0`` Å). Whole
-  layer shifts can legitimately exceed this; raise the knob to relax.
+  inferred block is gated by ``pair_core_rms_max`` (default ``"auto"``,
+  ``0.80 * d_cov`` on surfaces). Whole layer shifts can legitimately exceed
+  this; pass an explicit float or ``None`` to relax.
 
 .. note::
 
    The clash prescreen is a covalent scale and does not grow with the number
-   of mobile atoms. ``max_endpoint_mismatch`` stays an absolute distance.
+   of mobile atoms. Default ``"auto"`` ``max_endpoint_mismatch`` and
+   ``pair_core_rms_max`` scale with the active block's mean covalent bond
+   diameter ``d_cov``, while explicit numeric overrides remain absolute Å.
 
 .. note::
 
@@ -167,17 +172,20 @@ alignment (not gas Kabsch):
 - One shared in-plane lattice image per bonded mobile fragment, ranked by
   Cartesian displacement. Minimum-image scores cannot see that shift, and a
   per-atom wrap would split a fragment that straddles the cell. Lone adatoms
-  still wrap by minimum image. Discrete slab-validated proper rotations then
-  compete when the cell metrics allow, scored alongside Kabsch when
-  ``neb_surface_lattice_rotation`` is on. Policy defaults keep Kabsch off for
-  ``surface_cluster`` and adsorbate surface types; the runner AND-gates the
-  knob so an explicit ``True`` cannot re-enable it for those types. In-plane
-  Kabsch overlays both centers of mass and leaves the surface-normal offset.
-- Moiety-aware unwrap of intact mobile fragments so ASE ``mic=True``
-  interpolation does not split a bonded adsorbate across a cell boundary.
-  Tiny bonded polishes keep ``mic=True``;
-  :func:`~scgo.ts_search.neb_surface.unwrap_breaks_mic` disables MIC only when
-  the unwrap exceeds half the shorter in-plane cell.
+  still wrap by minimum image. Discrete 2D Bravais :math:`SL_2(\mathbb{Z})`
+  proper rotations (plus nonsymmorphic sublattice fractional shifts, centered
+  on the circular fractional slab reference) validated on slab atoms then
+  compete, scored alongside Kabsch when ``neb_surface_lattice_rotation`` is on.
+  Policy defaults keep continuous in-plane Kabsch off across all surface system
+  types; the runner AND-gates the knob so an explicit ``True`` cannot re-enable
+  it when the policy default is off. In-plane Kabsch overlays both centers of
+  mass and leaves the surface-normal offset.
+- Continuous :math:`\mathbb{R}^3` unwrapping of intact mobile moieties, lone
+  adatoms, and unfixed top-layer slab atoms into the reactant frame
+  (:func:`~scgo.ts_search.neb_surface.consistent_product_positions`), paired
+  with continuous linear seeding and constrained periodic IDPP (``mic=True``)
+  so bonded fragments never split across a cell boundary while intra-image
+  distances retain full periodic minimum-image geometry.
 - If a symmetry copy's product single-point drifts more than ``0.1`` eV from
   the stored GO minimum, the band is skipped.
 
@@ -196,9 +204,10 @@ runs only when ``max_endpoint_mismatch`` is set (bare ``gas_cluster`` leaves it
 
 - ``validate_initial_neb_path`` always checks that the aligned endpoints are
   actually distinct (maximum mobile displacement at least
-  ``MIN_NEB_ENDPOINT_DISPLACEMENT_A`` = 0.3 Å; a label-swap or symmetry image of
-  the same minimum has no transition path) and that interior images do not
-  clash (any mobile pair closer than ``neb_prescreen_clash_distance`` times
+  :func:`~scgo.ts_search.transition_state.resolve_min_neb_endpoint_displacement`,
+  ``~0.11 * d_cov`` clipped to ``[0.15, 0.35]`` Å; a label-swap or symmetry
+  image of the same minimum has no transition path) and that interior images do
+  not clash (any mobile pair closer than ``neb_prescreen_clash_distance`` times
   its covalent sum).
   An upper aligned endpoint-displacement gate also runs when
   ``max_endpoint_mismatch`` is set.
@@ -227,42 +236,45 @@ Per-system-type defaults:
      - 0.4
      - 0.05
      - 12.0
-     - 2.5
+     - ``"auto"`` (``1.00 * d_cov``)
    * - Bare surface
      - 0.4
      - 0.05
      - 12.0
-     - 3.0
+     - ``"auto"`` (``2.00 * max(d_cov, 1.50)``)
    * - Gas adsorbate
      - 0.4
      - 0.05
      - 8.0
-     - 1.25
+     - ``"auto"`` (``0.75 * d_cov``)
    * - Surface cluster adsorbate
      - 0.4
      - 0.05
      - 8.0
-     - 2.2
+     - ``"auto"`` (``1.00 * d_cov``)
    * - Surface adsorbate
      - 0.4
      - 0.05
      - 8.0
-     - 3.0
+     - ``"auto"`` (``2.00 * max(d_cov, 1.50)``)
 
 ``neb_prescreen_clash_distance`` is a covalent scale, the same 0.4 for every
 preset. Prominence and the barrier cap are in eV. ``max_endpoint_mismatch``
-is in Å.
+resolves in Å from ``d_cov`` when ``"auto"`` (or takes an explicit float in Å).
 
 Transition-state vibrational characterization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Every converged interior saddle is characterized on its active constrained
 manifold by :func:`~scgo.ts_search.neb_surface.constrained_vibrational_spectrum`,
-recording ``n_imaginary_modes`` (modes below ``-15.0 cm^-1``),
-``ts_imaginary_freq_cm``, and ``ts_mode_tangent_overlap``. Frozen ``FixAtoms``
-degrees of freedom, ``FixBondLengths`` holonomic bonds (with exact Riemannian
-geodesic curvature ``-lambda * grad^2 g``), and the six free-gas Eckart modes
-are projected out before diagonalization.
+recording ``n_imaginary_modes`` (modes below the mass-scaled cutoff
+``-15.0 * min(1, sqrt(20 / mu)) cm^-1``, where ``mu`` is the harmonic-mean
+mobile atomic mass in amu), ``ts_imaginary_freq_cm``, and
+``ts_mode_tangent_overlap``. Frozen ``FixAtoms`` degrees of freedom,
+``FixBondLengths`` holonomic bonds (with exact Riemannian geodesic curvature
+``-lambda * grad^2 g``), and the six free-gas Eckart modes (gated at
+``250.0 * min(1, sqrt(20 / mu)) cm^-1``) are projected out before
+diagonalization.
 
 All three MLIP calculators supply analytical backpropagation Hessians via
 ``get_hessian(atoms)`` (and :meth:`~scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer.get_hessian`):

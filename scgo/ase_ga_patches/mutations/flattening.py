@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 
+from typing import Any
+
 import numpy as np
+from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
@@ -14,6 +17,8 @@ from scgo.ase_ga_patches.mutations._common import (
     _pin_subset_contact_atom,
     _prepare_mobile_target,
     _reanchor_positions_to_slab,
+    _resolve_op_connectivity_factor,
+    seat_positions_onto_slab,
 )
 from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
@@ -49,17 +54,17 @@ class FlatteningMutation(MutationOperator):
 
     def __init__(
         self,
-        blmin,
-        n_top,
+        blmin: Any,
+        n_top: int | None,
         system_type: SystemType,
-        thickness_factor=0.5,
-        test_dist_to_slab=True,
-        target_tags=None,
-        rng=None,
-        verbose=False,
-        max_inner_attempts=12,
-        surface_normal_axis=2,
-    ):
+        thickness_factor: float = 0.5,
+        test_dist_to_slab: bool = True,
+        target_tags: Any = None,
+        rng: Any = None,
+        verbose: bool = False,
+        max_inner_attempts: int = 6,
+        surface_normal_axis: int = 2,
+    ) -> None:
         self._init_operator(
             verbose,
             rng,
@@ -74,7 +79,12 @@ class FlatteningMutation(MutationOperator):
         self.max_inner_attempts = max_inner_attempts
         self.last_attempt_count = 0
 
-    def _candidate_normals(self, positions, center_of_mass, slab):
+    def _candidate_normals(
+        self,
+        positions: np.ndarray,
+        center_of_mass: np.ndarray,
+        slab: Atoms,
+    ) -> list[np.ndarray]:
         max_candidates = max(1, min(int(self.max_inner_attempts), 6))
         return _geometry_candidate_directions(
             positions,
@@ -86,11 +96,11 @@ class FlatteningMutation(MutationOperator):
 
     def _resolve_normal_offsets(
         self,
-        projected_positions,
-        target_offsets,
-        atomic_numbers,
-        clearance_margin,
-    ):
+        projected_positions: np.ndarray,
+        target_offsets: np.ndarray,
+        atomic_numbers: np.ndarray,
+        clearance_margin: float,
+    ) -> np.ndarray:
         from scipy.spatial.distance import pdist, squareform
 
         n_atoms = len(projected_positions)
@@ -133,13 +143,13 @@ class FlatteningMutation(MutationOperator):
 
     def _build_flatten_candidate(
         self,
-        positions,
-        center_of_mass,
-        normal,
-        atomic_numbers,
-        desired_thickness,
-        avg_blmin,
-    ):
+        positions: np.ndarray,
+        center_of_mass: np.ndarray,
+        normal: np.ndarray,
+        atomic_numbers: np.ndarray,
+        desired_thickness: float,
+        avg_blmin: float,
+    ) -> tuple[float, np.ndarray]:
         centered = positions - center_of_mass
         original_offsets = np.dot(centered, normal)
         projected_positions = positions - original_offsets[:, np.newaxis] * normal
@@ -148,7 +158,8 @@ class FlatteningMutation(MutationOperator):
         if current_span <= 1e-12:
             target_offsets = np.zeros(len(positions), dtype=float)
         else:
-            compression = min(1.0, desired_thickness / current_span)
+            eff_thickness = min(desired_thickness, 0.70 * current_span)
+            compression = min(1.0, eff_thickness / current_span)
             target_offsets = (
                 original_offsets - np.mean(original_offsets)
             ) * compression
@@ -174,13 +185,13 @@ class FlatteningMutation(MutationOperator):
         score = flatten_ratio + 0.15 * (rms_displacement / max(avg_blmin, 1e-12))
         return score, candidate_positions
 
-    def mutate(self, atoms):
+    def mutate(self, atoms: Atoms) -> Atoms | None:
         if not self.blmin:
             return None
         prepared = _prepare_mobile_target(self, atoms)
         if prepared is None:
             return None
-        slab, top, pos, atomic_numbers, _, _, _, mask = prepared
+        slab, top, pos, atomic_numbers, _, _, tags, mask = prepared
         mutant = top.copy()
         mutant.set_constraint()
 
@@ -213,6 +224,24 @@ class FlatteningMutation(MutationOperator):
             self.last_attempt_count += 1
             if pin_subset:
                 new_positions = _pin_subset_contact_atom(pos, new_positions, mask)
+                if tags is not None:
+                    leftover_mask = ~mask
+                    leftover_tags = np.asarray(tags, dtype=int)[leftover_mask]
+                    if leftover_tags.size > 0 and bool(np.all(leftover_tags > 0)):
+                        sub_idx = np.flatnonzero(mask)
+                        for frag_tag in np.unique(leftover_tags):
+                            frag_idx = np.flatnonzero(
+                                leftover_mask
+                                & (np.asarray(tags, dtype=int) == int(frag_tag))
+                            )
+                            d2 = np.sum(
+                                (pos[sub_idx, None, :] - pos[None, frag_idx, :]) ** 2,
+                                axis=2,
+                            )
+                            anchor = int(sub_idx[int(np.argmin(np.min(d2, axis=1)))])
+                            new_positions[frag_idx] += (
+                                new_positions[anchor] - pos[anchor]
+                            )
             rms = (
                 np.linalg.norm(new_positions - pos) / max(1, len(new_positions)) ** 0.5
             )
@@ -225,6 +254,16 @@ class FlatteningMutation(MutationOperator):
                     slab,
                     self.surface_normal_axis,
                 )
+                if self.test_dist_to_slab and len(slab) > 0:
+                    new_positions = seat_positions_onto_slab(
+                        new_positions,
+                        atomic_numbers,
+                        slab,
+                        self.blmin,
+                        connectivity_factor=_resolve_op_connectivity_factor(self),
+                        surface_normal_axis=self.surface_normal_axis,
+                        movable_mask=mask,
+                    )
             mutant.set_positions(new_positions, apply_constraint=False)
             # Only center gas-phase clusters; surface adsorbates must keep
             # their positions relative to the slab.

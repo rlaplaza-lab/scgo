@@ -11,7 +11,7 @@ import math
 import numpy as np
 from ase import Atoms
 
-from scgo.utils.logging import get_logger
+from scgo.utils.logging import get_logger, log_info_v
 
 from .initialization_config import (
     EXACT_BASE_PCT,
@@ -81,41 +81,69 @@ def _calculate_target_allocations(
     return targets
 
 
-def _distribute_remaining(
-    targets: dict[str, int],
-    remaining: int,
-    n_templates: int,
-    n_seed_combinations: int,
-    n_structures: int,
-    n_exact: int = 0,
+def _apportion_bounded_targets(
+    desired: dict[str, float],
+    floors: dict[str, int],
+    caps: dict[str, int],
+    budget: int,
 ) -> dict[str, int]:
-    """Distribute remaining slots to templates, seeds and exact up to caps."""
-    if remaining <= 0:
-        return targets
+    """Single-pass Largest-Remainder (Hamilton) integer apportionment within [floors, caps]."""
+    keys = ("template", "seed", "exact")
+    clamped_floors = {k: max(0, min(int(floors[k]), int(caps[k]))) for k in keys}
+    floor_sum = sum(clamped_floors.values())
 
-    # Prefer filling up to caps (templates first, then seeds, then exact).
-    if n_templates > 0:
-        template_cap = _max_template_slots(n_structures, n_templates)
-        if targets["template"] < template_cap:
-            add = min(remaining, template_cap - targets["template"])
-            targets["template"] += add
-            remaining -= add
+    if budget <= 0:
+        return dict.fromkeys(keys, 0)
+    if floor_sum > budget:
+        # Proportional Hamilton apportionment of the floors themselves within budget.
+        raw = {k: (clamped_floors[k] / floor_sum) * budget for k in keys}
+        base = {k: math.floor(raw[k]) for k in keys}
+        rem = budget - sum(base.values())
+        order = sorted(keys, key=lambda k: (-(raw[k] - base[k]), keys.index(k)))
+        for k in order:
+            if rem <= 0:
+                break
+            if base[k] < caps[k]:
+                base[k] += 1
+                rem -= 1
+        return base
 
-    if remaining > 0 and n_seed_combinations > 0:
-        seed_cap = 2 * n_seed_combinations
-        if targets["seed"] < seed_cap:
-            add = min(remaining, seed_cap - targets["seed"])
-            targets["seed"] += add
-            remaining -= add
+    clipped = {k: float(min(caps[k], max(clamped_floors[k], desired[k]))) for k in keys}
+    if sum(clipped.values()) <= budget:
+        return {k: round(clipped[k]) for k in keys}
 
-    if remaining > 0 and n_exact > 0:
-        exact_cap = 2 * n_exact
-        if targets["exact"] < exact_cap:
-            add = min(remaining, exact_cap - targets["exact"])
-            targets["exact"] += add
-            remaining -= add
+    avail = budget - floor_sum
+    excess = {k: max(0.0, clipped[k] - clamped_floors[k]) for k in keys}
+    excess_sum = sum(excess.values())
+    out = dict(clamped_floors)
+    if avail <= 0 or excess_sum <= 0.0:
+        return out
 
-    return targets
+    scaled = {k: (excess[k] / excess_sum) * avail for k in keys}
+    rems: list[tuple[float, int, str]] = []
+    for idx, k in enumerate(keys):
+        whole = min(caps[k] - out[k], math.floor(scaled[k]))
+        out[k] += whole
+        rems.append((scaled[k] - whole, -idx, k))
+
+    leftover = budget - sum(out.values())
+    for _frac, _neg_idx, k in sorted(rems, reverse=True):
+        if leftover <= 0:
+            break
+        if out[k] < caps[k]:
+            out[k] += 1
+            leftover -= 1
+
+    # Distribute any remaining unallocated excess capacity in priority order.
+    if leftover > 0:
+        for k in keys:
+            if leftover <= 0:
+                break
+            room = max(0, caps[k] - out[k])
+            take = min(leftover, room)
+            out[k] += take
+            leftover -= take
+    return out
 
 
 def _apply_guarantees(
@@ -125,18 +153,18 @@ def _apply_guarantees(
     n_structures: int,
     n_exact: int = 0,
 ) -> dict[str, int]:
-    """Apply minimum guarantees when structures >= options.
-
-    One-of-each template coverage applies only to compact sets (at most half
-    the population and under the non-template floor). Larger catalogs stay on
-    the log-scaled target.
-    """
+    """Apply minimum guarantees and bound total slots via Hamilton apportionment."""
     max_template = _max_template_slots(n_structures, n_templates)
-    targets["template"] = min(targets["template"], max_template)
-
-    min_template = 0
-    min_seed = 0
-    min_exact = 0
+    caps = {
+        "template": max_template,
+        "seed": min(2 * max(0, n_seed_combinations), max(0, n_structures)),
+        "exact": min(2 * max(0, n_exact), max(0, n_structures)),
+    }
+    floors = {
+        "template": 0,
+        "seed": 0,
+        "exact": 1 if (n_exact > 0 and n_structures > 0) else 0,
+    }
 
     full_coverage_fits = (
         n_templates > 0
@@ -145,64 +173,22 @@ def _apply_guarantees(
         and n_structures >= n_templates + n_seed_combinations + n_exact
     )
     if full_coverage_fits:
-        min_template = n_templates
-        min_seed = n_seed_combinations
-        min_exact = n_exact
-        targets["template"] = max(targets["template"], min_template)
-        targets["seed"] = max(targets["seed"], min_seed)
-        targets["exact"] = max(targets["exact"], min_exact)
+        floors["template"] = n_templates
+        floors["seed"] = n_seed_combinations
+        floors["exact"] = max(floors["exact"], n_exact)
     else:
-        non_template_budget = n_structures - targets["template"]
+        non_template_budget = n_structures - min(targets["template"], max_template)
         if n_seed_combinations > 0 and non_template_budget >= n_seed_combinations:
-            min_seed = n_seed_combinations
-            targets["seed"] = max(targets["seed"], min_seed)
+            floors["seed"] = n_seed_combinations
 
-    total_requested = targets["template"] + targets["seed"] + targets["exact"]
-
-    if total_requested > n_structures:
-        guaranteed = min_template + min_seed + min_exact
-        if guaranteed > 0 and guaranteed <= n_structures:
-            excess_template = targets["template"] - min_template
-            excess_seed = targets["seed"] - min_seed
-            excess_exact = targets["exact"] - min_exact
-            excess_total = excess_template + excess_seed + excess_exact
-            if excess_total > 0:
-                available = n_structures - guaranteed
-                scale = available / excess_total
-                targets["template"] = min_template + int(excess_template * scale)
-                targets["seed"] = min_seed + int(excess_seed * scale)
-                targets["exact"] = min_exact + int(excess_exact * scale)
-
-        # Fallback scale-down when there were no (or too many) guaranteed slots.
-        if targets["template"] + targets["seed"] + targets["exact"] > n_structures:
-            scale = n_structures / total_requested
-            targets["template"] = int(targets["template"] * scale)
-            targets["seed"] = int(targets["seed"] * scale)
-            targets["exact"] = int(targets["exact"] * scale)
-
-        current_total = targets["template"] + targets["seed"] + targets["exact"]
-        if current_total < n_structures:
-            targets = _distribute_remaining(
-                targets,
-                n_structures - current_total,
-                n_templates,
-                n_seed_combinations,
-                n_structures,
-                n_exact,
-            )
-
-    # Exact reuse is a bounded enrichment tier; steal one slot if templates/seeds
-    # would otherwise leave it at zero.
-    if n_exact > 0 and targets["exact"] == 0 and n_structures > 0:
-        if targets["template"] + targets["seed"] >= n_structures:
-            if targets["template"] > 0:
-                targets["template"] -= 1
-            elif targets["seed"] > 0:
-                targets["seed"] -= 1
-        targets["exact"] = 1
-
-    targets["template"] = min(targets["template"], max_template)
-    return targets
+    desired = {
+        "template": float(
+            max(min(targets["template"], max_template), floors["template"])
+        ),
+        "seed": float(max(targets["seed"], floors["seed"])),
+        "exact": float(max(targets["exact"], floors["exact"])),
+    }
+    return _apportion_bounded_targets(desired, floors, caps, n_structures)
 
 
 def _allocate_single_structure(
@@ -282,6 +268,7 @@ def _allocate_initialization_strategies(
     rng: np.random.Generator,
     n_atoms: int = 0,
     n_exact: int = 0,
+    verbosity: int = 1,
 ) -> list[tuple[str, int | None]]:
     """Allocate structures across strategies using logarithmic scaling with caps."""
     n_templates = len(templates)
@@ -306,7 +293,8 @@ def _allocate_initialization_strategies(
     exact_count = sum(1 for s, _ in allocations if s == "exact")
     random_count = sum(1 for s, _ in allocations if s == "random_spherical")
 
-    logger.info(
+    log_info_v(
+        logger,
         "Initialization for %d-atom clusters: %d template(s), %d seed formula(s), "
         "%d seed combination(s), %d exact match(es) available",
         n_atoms,
@@ -314,8 +302,10 @@ def _allocate_initialization_strategies(
         n_seed_formulas,
         n_seed_combinations,
         n_exact,
+        verbosity=verbosity,
     )
-    logger.info(
+    log_info_v(
+        logger,
         "Strategy allocation (%d structure(s)): %d template, %d seed+growth, "
         "%d exact, %d random",
         len(allocations),
@@ -323,6 +313,7 @@ def _allocate_initialization_strategies(
         seed_count,
         exact_count,
         random_count,
+        verbosity=verbosity,
     )
 
     return allocations

@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -10,7 +14,9 @@ from ase_ga.utilities import (
     closest_distances_generator,
     get_all_atom_types,
 )
+from numpy.random import Generator, default_rng
 
+import scgo.ase_ga_patches.mutations._common as mutation_common
 from scgo.algorithms.ga_common import (
     _mutation_draw_probabilities,
     create_mutation_operators,
@@ -32,18 +38,31 @@ from scgo.ase_ga_patches.mutations import (
     ShellSwapMutation,
 )
 from scgo.ase_ga_patches.mutations._common import (
+    _mobile_is_connected,
+    _pin_subset_contact_atom,
     _preserves_mobile_connectivity,
     _reconnect_mobile_components,
+    is_blmin_projectable,
+    project_steric_and_connectivity,
 )
 from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
+from scgo.ase_ga_patches.mutations.rattle import _repair_best
+from scgo.cluster_adsorbate import reposition as reposition_mod
+from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin
+from scgo.initialization.atomic_radii import build_blmin, build_blmin_from_zs
+from scgo.initialization.geometry_helpers import validate_cluster_structure
+from scgo.initialization.initialization_config import (
+    CONNECTIVITY_FACTOR,
+    MIN_DISTANCE_FACTOR_DEFAULT,
+)
 from scgo.metadata.atoms import set_tags
+from scgo.system_types import AdsorbateDefinition
 
 PERMISSIVE_BLMIN = {(z1, z2): 0.5 for z1 in (1, 8, 78, 79) for z2 in (1, 8, 78, 79)}
 
 
-def _tagged_core_adsorbate():
+def _tagged_core_adsorbate() -> Atoms:
     """Core (tag 0) plus a frozen four-atom adsorbate (tag 1)."""
     atoms = Atoms(
         symbols=["Pt", "Pt", "Pt", "Pt", "O", "H", "O", "H"],
@@ -63,14 +82,18 @@ def _tagged_core_adsorbate():
     return atoms
 
 
-def test_permutation_mutation_returns_none_when_single_species(pt3_atoms, rng):
+def test_permutation_mutation_returns_none_when_single_species(
+    pt3_atoms: Atoms, rng: Generator
+) -> None:
     mut = PermutationMutation(
         n_top=3, probability=0.5, system_type="gas_cluster", rng=rng
     )
     assert mut.mutate(pt3_atoms.copy()) is None
 
 
-def test_breathing_mutation_succeeds_on_loose_pt3(pt3_atoms, rng):
+def test_breathing_mutation_succeeds_on_loose_pt3(
+    pt3_atoms: Atoms, rng: Generator
+) -> None:
     blmin = closest_distances_generator(
         get_all_atom_types(pt3_atoms, range(3)),
         ratio_of_covalent_radii=0.7,
@@ -95,7 +118,7 @@ def test_breathing_mutation_succeeds_on_loose_pt3(pt3_atoms, rng):
     assert mut.last_attempt_count <= 5, "Should complete within max attempts"
 
 
-def test_shell_swap_mutation_moves_minority_species_outward(rng):
+def test_shell_swap_mutation_moves_minority_species_outward(rng: Generator) -> None:
     atoms = Atoms(
         ["Au", "Pt", "Pt", "Pt"],
         positions=[
@@ -108,7 +131,7 @@ def test_shell_swap_mutation_moves_minority_species_outward(rng):
     atoms.center(vacuum=8.0)
     blmin = {(78, 78): 0.1, (78, 79): 0.1, (79, 79): 0.1}
 
-    def mean_species_radius(atoms_obj, symbol):
+    def mean_species_radius(atoms_obj: Atoms, symbol: str) -> float:
         positions = atoms_obj.get_positions()
         center = np.mean(positions, axis=0)
         radii = np.linalg.norm(positions - center, axis=1)
@@ -132,7 +155,9 @@ def test_shell_swap_mutation_moves_minority_species_outward(rng):
     assert mean_species_radius(out, "Au") > mean_species_radius(atoms, "Au")
 
 
-def test_factory_registers_overlap_relief_and_shell_swap(rng):
+def test_factory_registers_shell_swap_without_retired_overlap_relief(
+    rng: Generator,
+) -> None:
     composition = ["Au", "Pt", "Pt", "Pt"]
     atoms = Atoms("AuPt3")
     blmin = closest_distances_generator(
@@ -149,13 +174,14 @@ def test_factory_registers_overlap_relief_and_shell_swap(rng):
         system_type="gas_cluster",
     )
 
-    assert "overlap_relief" in name_map
+    assert "overlap_relief" not in name_map
     assert "shell_swap" in name_map
-    assert operators[name_map["overlap_relief"]].descriptor == "OverlapReliefMutation"
     assert operators[name_map["shell_swap"]].descriptor == "ShellSwapMutation"
 
 
-def test_anisotropic_rattle_mutation_runs_on_small_cluster(pt3_atoms, rng):
+def test_anisotropic_rattle_mutation_runs_on_small_cluster(
+    pt3_atoms: Atoms, rng: Generator
+) -> None:
     blmin = {(78, 78): 0.5}
     mut = AnisotropicRattleMutation(
         blmin=blmin,
@@ -175,13 +201,13 @@ def test_anisotropic_rattle_mutation_runs_on_small_cluster(pt3_atoms, rng):
     assert displacement > 1e-6, f"Mutation must displace atoms, got {displacement}"
 
 
-def test_breathing_mutation_moves_only_targeted_tag_group(rng):
-    """G1: ``target_tags`` must gate which atoms the breathing mutation scales."""
+def test_breathing_mutation_moves_only_targeted_tag_group(rng: Generator) -> None:
+    """``target_tags`` gates which atoms the breathing mutation scales."""
     atoms = _tagged_core_adsorbate()
     core = slice(0, 4)
     ads = slice(4, 8)
 
-    def build(target_tags):
+    def build(target_tags: list[int]) -> BreathingMutation:
         return BreathingMutation(
             PERMISSIVE_BLMIN,
             len(atoms),
@@ -210,13 +236,13 @@ def test_breathing_mutation_moves_only_targeted_tag_group(rng):
     )
 
 
-def test_flattening_mutation_moves_only_targeted_tag_group(rng):
-    """G1: ``target_tags`` must gate which atoms the flattening mutation projects."""
+def test_flattening_mutation_moves_only_targeted_tag_group(rng: Generator) -> None:
+    """``target_tags`` gates which atoms the flattening mutation projects."""
     atoms = _tagged_core_adsorbate()
     core = slice(0, 4)
     ads = slice(4, 8)
 
-    def build(target_tags):
+    def build(target_tags: list[int]) -> FlatteningMutation:
         return FlatteningMutation(
             PERMISSIVE_BLMIN,
             len(atoms),
@@ -241,8 +267,8 @@ def test_flattening_mutation_moves_only_targeted_tag_group(rng):
     assert not np.allclose(disp_ads[ads] - disp_ads[ads][0], 0.0, atol=1e-6)
 
 
-def test_overlap_relief_final_check_honours_use_tags(rng):
-    """G3: same-tag pairs are not clashes, so a lone fragment is declined."""
+def test_overlap_relief_final_check_honours_use_tags(rng: Generator) -> None:
+    """Same-tag pairs are not clashes, so a lone fragment is declined."""
     fragment = Atoms("O2", positions=[[0.0, 0.0, 0.0], [0.9, 0.0, 0.0]])
     fragment.set_tags([1, 1])
     fragment.center(vacuum=8.0)
@@ -263,21 +289,21 @@ def test_overlap_relief_final_check_honours_use_tags(rng):
     assert out is None
 
 
-def _fail_until_call(n_calls):
+def _fail_until_call(n_calls: int) -> Any:
     """Report "too close" for every attempt but the ``n_calls``-th one."""
     state = {"calls": 0}
 
-    def fake_atoms_too_close(*_args, **_kwargs):
+    def fake_atoms_too_close(*_args: Any, **_kwargs: Any) -> bool:
         state["calls"] += 1
         return state["calls"] < n_calls
 
     return fake_atoms_too_close
 
 
-def test_rattle_accepts_a_later_try(monkeypatch, pt3_atoms, rng):
+def test_rattle_accepts_a_later_try(
+    monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
+) -> None:
     """A valid geometry found after several clashes must still be accepted."""
-    from scgo.ase_ga_patches.mutations import _common as mutation_common
-
     # The tenth try is inside the 16-attempt schedule (half-strength tier).
     monkeypatch.setattr(mutation_common, "_mobile_self_clashes", _fail_until_call(10))
     mut = RattleMutation(
@@ -292,9 +318,9 @@ def test_rattle_accepts_a_later_try(monkeypatch, pt3_atoms, rng):
     assert len(out) == len(pt3_atoms)
 
 
-def test_rattle_returns_none_when_never_valid(monkeypatch, pt3_atoms, rng):
-    from scgo.ase_ga_patches.mutations import _common as mutation_common
-
+def test_rattle_returns_none_when_never_valid(
+    monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
+) -> None:
     monkeypatch.setattr(mutation_common, "_mobile_self_clashes", lambda *a, **k: True)
     mut = RattleMutation(
         {(78, 78): 0.5},
@@ -307,9 +333,9 @@ def test_rattle_returns_none_when_never_valid(monkeypatch, pt3_atoms, rng):
     assert mut.last_attempt_count == 16
 
 
-def test_anisotropic_rattle_accepts_a_later_try(monkeypatch, pt3_atoms, rng):
-    from scgo.ase_ga_patches.mutations import _common as mutation_common
-
+def test_anisotropic_rattle_accepts_a_later_try(
+    monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
+) -> None:
     monkeypatch.setattr(mutation_common, "_mobile_self_clashes", _fail_until_call(10))
     mut = AnisotropicRattleMutation(
         {(78, 78): 0.5},
@@ -323,10 +349,10 @@ def test_anisotropic_rattle_accepts_a_later_try(monkeypatch, pt3_atoms, rng):
     assert len(out) == len(pt3_atoms)
 
 
-def test_permutation_accepts_success_on_final_pair(monkeypatch, au2pt2_atoms, rng):
+def test_permutation_accepts_success_on_final_pair(
+    monkeypatch: pytest.MonkeyPatch, au2pt2_atoms: Atoms, rng: Generator
+) -> None:
     """Incremental application keeps trying candidate pairs after clashes."""
-    from scgo.ase_ga_patches.mutations import _common as mutation_common
-
     # Au2Pt2 yields four valid swap pairs; the first three clash and the
     # last checked pair succeeds, independent of the shuffle order.
     monkeypatch.setattr(mutation_common, "_mobile_self_clashes", _fail_until_call(4))
@@ -343,9 +369,9 @@ def test_permutation_accepts_success_on_final_pair(monkeypatch, au2pt2_atoms, rn
     assert len(out) == len(au2pt2_atoms)
 
 
-def test_permutation_returns_none_when_never_valid(monkeypatch, au2pt2_atoms, rng):
-    from scgo.ase_ga_patches.mutations import _common as mutation_common
-
+def test_permutation_returns_none_when_never_valid(
+    monkeypatch: pytest.MonkeyPatch, au2pt2_atoms: Atoms, rng: Generator
+) -> None:
     monkeypatch.setattr(mutation_common, "_mobile_self_clashes", lambda *a, **k: True)
     mut = PermutationMutation(
         n_top=4,
@@ -374,9 +400,9 @@ _ALL_OPERATOR_NAMES = [
 ]
 
 
-def _make_operator(name, n_top, rng):
+def _make_operator(name: str, n_top: int | None, rng: Generator) -> Any:
     blmin = PERMISSIVE_BLMIN
-    system_type = "gas_cluster"
+    system_type: Literal["gas_cluster"] = "gas_cluster"
     if name == "anisotropic_rattle":
         return AnisotropicRattleMutation(blmin, n_top, system_type=system_type, rng=rng)
     if name == "breathing":
@@ -407,14 +433,18 @@ def _make_operator(name, n_top, rng):
 
 
 @pytest.mark.parametrize("name", _ALL_OPERATOR_NAMES)
-def test_operators_never_duplicate_atoms_with_zero_n_top(name, au2pt2_atoms, rng):
-    """G5: ``n_top=0`` must return None and never duplicate atoms."""
+def test_operators_never_duplicate_atoms_with_zero_n_top(
+    name: str, au2pt2_atoms: Atoms, rng: Generator
+) -> None:
+    """``n_top=0`` returns None without duplicating atoms."""
     mut = _make_operator(name, 0, rng)
     assert mut.mutate(au2pt2_atoms.copy()) is None
 
 
 @pytest.mark.parametrize("name", _ALL_OPERATOR_NAMES)
-def test_operators_accept_none_n_top(name, au2pt2_atoms, rng):
+def test_operators_accept_none_n_top(
+    name: str, au2pt2_atoms: Atoms, rng: Generator
+) -> None:
     """``n_top=None`` selects all atoms cleanly without TypeError."""
     mut = _make_operator(name, None, rng)
     out = mut.mutate(au2pt2_atoms.copy())
@@ -425,8 +455,8 @@ def test_operators_accept_none_n_top(name, au2pt2_atoms, rng):
         assert len(out) == len(au2pt2_atoms)
 
 
-def test_rotational_mutation_twists_untagged_gas_phase_cluster(rng):
-    """G6: an untagged cluster is twisted about a plane instead of returned unchanged."""
+def test_rotational_mutation_twists_untagged_gas_phase_cluster(rng: Generator) -> None:
+    """An untagged gas-phase cluster is twisted about a dividing plane."""
     cluster = Atoms(
         "Pt4",
         positions=[
@@ -451,8 +481,10 @@ def test_rotational_mutation_twists_untagged_gas_phase_cluster(rng):
     )
 
 
-def test_rotational_mutation_twist_ladder_recovers_packed_gas_cluster(rng):
-    """G6: with a realistic blmin, smaller twist rungs succeed after π clashes."""
+def test_rotational_mutation_twist_ladder_recovers_packed_gas_cluster(
+    rng: Generator,
+) -> None:
+    """With a covalent blmin, smaller twist rungs succeed after pi-rotation clashes."""
     # Near-tetrahedral Pt4: π-only twists fail connectivity under a covalent
     # blmin; the descending ladder recovers at a smaller angle.
     cluster = Atoms(
@@ -491,8 +523,8 @@ def test_rotational_mutation_twist_ladder_recovers_packed_gas_cluster(rng):
     )
 
 
-def test_rotational_mutation_rotates_cluster_on_slab(rng):
-    """G6: with a slab present, rotating the whole mobile cluster is a real move."""
+def test_rotational_mutation_rotates_cluster_on_slab(rng: Generator) -> None:
+    """With a slab present, rotating the mobile cluster changes surface orientation."""
     slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
     n_slab = len(slab)
     z_top = float(np.max(slab.positions[:, 2]))
@@ -519,6 +551,7 @@ def test_rotational_mutation_rotates_cluster_on_slab(rng):
     out = mut.mutate(full.copy())
 
     assert out is not None
+    assert mut.last_attempt_count <= 12
     assert len(out) == len(full)
     assert np.allclose(
         out.get_positions()[:n_slab], full.get_positions()[:n_slab], atol=1e-10
@@ -529,8 +562,10 @@ def test_rotational_mutation_rotates_cluster_on_slab(rng):
     )
 
 
-def test_rotational_mutation_still_rotates_tagged_gas_phase_core(rng):
-    """G6: a tagged core inside a gas-phase cluster remains rotatable."""
+def test_rotational_mutation_still_rotates_tagged_gas_phase_core(
+    rng: Generator,
+) -> None:
+    """A tagged core inside a gas-phase cluster remains rotatable."""
     atoms = _tagged_core_adsorbate()
     mut = RotationalMutation(
         PERMISSIVE_BLMIN,
@@ -547,8 +582,8 @@ def test_rotational_mutation_still_rotates_tagged_gas_phase_core(rng):
     assert not np.allclose(displacement - displacement[0], 0.0, atol=1e-6)
 
 
-def test_mirror_mutation_skips_whole_gas_phase_cluster(rng):
-    """G6: mirroring an untagged gas-phase cluster is an isometry, so bail out."""
+def test_mirror_mutation_skips_whole_gas_phase_cluster(rng: Generator) -> None:
+    """Mirroring an untagged gas-phase cluster is an isometry and returns None."""
     cluster = Atoms(
         "Pt4",
         positions=[
@@ -568,8 +603,8 @@ def test_mirror_mutation_skips_whole_gas_phase_cluster(rng):
     assert mut.mutate(cluster.copy()) is None
 
 
-def test_mirror_mutation_mirrors_cluster_on_slab(rng):
-    """G6: with a slab present, mirroring the whole mobile cluster is a real move."""
+def test_mirror_mutation_mirrors_cluster_on_slab(rng: Generator) -> None:
+    """With a slab present, mirroring the mobile cluster reflects it across a ranked plane."""
     slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
     n_slab = len(slab)
     z_top = float(np.max(slab.positions[:, 2]))
@@ -597,6 +632,7 @@ def test_mirror_mutation_mirrors_cluster_on_slab(rng):
     out = mut.mutate(full.copy())
 
     assert out is not None
+    assert mut.last_attempt_count <= 12
     assert len(out) == len(full)
     assert np.allclose(
         out.get_positions()[:n_slab], full.get_positions()[:n_slab], atol=1e-10
@@ -606,8 +642,8 @@ def test_mirror_mutation_mirrors_cluster_on_slab(rng):
     assert np.isclose(float(np.min(mobile[:, 2])), parent_low, atol=1e-8)
 
 
-def test_mirror_mutation_still_mirrors_tagged_gas_phase_core(rng):
-    """G6: a tagged core inside a gas-phase cluster remains mirrorable."""
+def test_mirror_mutation_still_mirrors_tagged_gas_phase_core(rng: Generator) -> None:
+    """A tagged core inside a gas-phase cluster remains mirrorable."""
     atoms = _tagged_core_adsorbate()
     mut = MirrorMutation(
         PERMISSIVE_BLMIN,
@@ -624,7 +660,7 @@ def test_mirror_mutation_still_mirrors_tagged_gas_phase_core(rng):
     assert np.allclose(out.get_positions()[4:], atoms.get_positions()[4:], atol=1e-8)
 
 
-def test_in_plane_slide_steps_are_at_least_one_angstrom():
+def test_in_plane_slide_steps_are_at_least_one_angstrom() -> None:
     slab = Atoms(
         "Pt2", positions=[[0, 0, 0], [2.8, 0, 0]], cell=[12, 12, 16], pbc=[1, 1, 0]
     )
@@ -637,12 +673,12 @@ def test_in_plane_slide_steps_are_at_least_one_angstrom():
         max_displacement=3.0,
         rng=np.random.default_rng(0),
     )
-    shifts = mutation._candidate_shift_vectors(slab, mobile, (0, 1))
+    shifts = mutation._candidate_shift_vectors(slab, mobile, [0, 1])
     assert shifts
     assert min(np.linalg.norm(shift) for shift in shifts) >= 1.0 - 1e-8
 
 
-def test_shell_swap_on_a_slab_lifts_the_buried_heteroatom(rng):
+def test_shell_swap_on_a_slab_lifts_the_buried_heteroatom(rng: Generator) -> None:
     slab = Atoms(
         "Pt2", positions=[[0, 0, 0], [2.8, 0, 0]], cell=[12, 12, 18], pbc=[1, 1, 0]
     )
@@ -664,7 +700,9 @@ def test_shell_swap_on_a_slab_lifts_the_buried_heteroatom(rng):
     assert float(child.positions[child.symbols == "Au"][0, 2]) > 2.2
 
 
-def test_anisotropic_rattle_accepts_after_one_reconnect(monkeypatch, rng):
+def test_anisotropic_rattle_accepts_after_one_reconnect(
+    monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
     atoms = Atoms(
         "Pt2",
         positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]],
@@ -682,7 +720,7 @@ def test_anisotropic_rattle_accepts_after_one_reconnect(monkeypatch, rng):
     reconnects = {"n": 0}
     real_reconnect = _reconnect_mobile_components
 
-    def _count_reconnect(mobile, **kwargs):
+    def _count_reconnect(mobile: Atoms, **kwargs: Any) -> Atoms:
         reconnects["n"] += 1
         return real_reconnect(mobile, **kwargs)
 
@@ -701,7 +739,9 @@ def test_anisotropic_rattle_accepts_after_one_reconnect(monkeypatch, rng):
     assert not np.allclose(out.get_positions(), atoms.get_positions())
 
 
-def test_rattle_of_one_tagged_fragment_changes_internal_distances(rng):
+def test_rattle_of_one_tagged_fragment_changes_internal_distances(
+    rng: Generator,
+) -> None:
     atoms = Atoms(
         "Pt3",
         positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.2, 0.0]],
@@ -725,7 +765,7 @@ def test_rattle_of_one_tagged_fragment_changes_internal_distances(rng):
     out = mut.mutate(atoms)
     assert out is not None
 
-    def _distances(candidate):
+    def _distances(candidate: Atoms) -> np.ndarray:
         positions = candidate.get_positions()
         return np.sort(
             [
@@ -738,7 +778,7 @@ def test_rattle_of_one_tagged_fragment_changes_internal_distances(rng):
     assert not np.allclose(_distances(out), _distances(atoms), atol=1e-6)
 
 
-def test_shell_swap_skips_coincident_centers(rng):
+def test_shell_swap_skips_coincident_centers(rng: Generator) -> None:
     atoms = Atoms(
         "Pt2Au2",
         positions=[
@@ -761,7 +801,7 @@ def test_shell_swap_skips_coincident_centers(rng):
     assert mut.mutate(atoms) is None
 
 
-def test_shell_swap_declines_a_swap_that_splits_the_cluster(rng):
+def test_shell_swap_declines_a_swap_that_splits_the_cluster(rng: Generator) -> None:
     """Fingers that bridge the two groups point away from each other after the swap."""
     atoms = Atoms(
         "Pt3Au3",
@@ -799,7 +839,9 @@ def test_shell_swap_declines_a_swap_that_splits_the_cluster(rng):
     assert mut.mutate(atoms) is None
 
 
-def test_overlap_relief_separates_atoms_across_a_periodic_boundary(rng):
+def test_overlap_relief_separates_atoms_across_a_periodic_boundary(
+    rng: Generator,
+) -> None:
     atoms = Atoms(
         "Pt2",
         positions=[[0.2, 5.0, 8.0], [9.7, 5.0, 8.0]],
@@ -817,7 +859,7 @@ def test_overlap_relief_separates_atoms_across_a_periodic_boundary(rng):
         rng=rng,
     )
 
-    def _mic_distance(candidate):
+    def _mic_distance(candidate: Atoms) -> float:
         delta = candidate.positions[1] - candidate.positions[0]
         _vectors, distances = find_mic(
             delta.reshape(1, 3), candidate.cell, candidate.pbc
@@ -830,7 +872,7 @@ def test_overlap_relief_separates_atoms_across_a_periodic_boundary(rng):
     assert _mic_distance(out) > parent_distance + 1.0
 
 
-def test_few_atom_kick_moves_a_packed_cluster(rng):
+def test_few_atom_kick_moves_a_packed_cluster(rng: Generator) -> None:
     atoms = Atoms(
         "Pt4", positions=[[0, 0, 0], [2.7, 0, 0], [1.3, 2.4, 0], [1.3, 0.8, 2.2]]
     )
@@ -841,13 +883,13 @@ def test_few_atom_kick_moves_a_packed_cluster(rng):
     assert not np.allclose(kicked.positions, atoms.positions)
 
 
-def test_reconnect_pulls_the_smaller_fragment_closer():
+def test_reconnect_pulls_the_smaller_fragment_closer() -> None:
     separated = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]])
     joined = _reconnect_mobile_components(separated, use_mic=False)
     assert joined.get_distance(0, 1) < separated.get_distance(0, 1)
 
 
-def test_reconnect_follows_the_near_periodic_image():
+def test_reconnect_follows_the_near_periodic_image() -> None:
     separated = Atoms(
         "Pt2",
         positions=[[0.0, 0.0, 0.0], [22.0, 0.0, 0.0]],
@@ -858,7 +900,7 @@ def test_reconnect_follows_the_near_periodic_image():
     shift = joined.get_positions() - separated.get_positions()
     assert float(np.linalg.norm(shift)) < 10.0
 
-    def _mic_distance(atoms):
+    def _mic_distance(atoms: Atoms) -> float:
         delta = atoms.positions[1] - atoms.positions[0]
         _vectors, distances = find_mic(delta.reshape(1, 3), atoms.cell, atoms.pbc)
         return float(distances[0])
@@ -866,17 +908,19 @@ def test_reconnect_follows_the_near_periodic_image():
     assert _mic_distance(joined) < _mic_distance(separated)
 
 
-def test_draw_successful_mutation_retries_after_none():
+def test_draw_successful_mutation_retries_after_none() -> None:
     class _FirstRemaining:
-        def choice(self, n, p=None):
+        def choice(self, n: int, p: Any = None) -> int:
+            _ = (n, p)
             return 0
 
     class _Op:
-        def __init__(self, result):
+        def __init__(self, result: Atoms | None) -> None:
             self.result = result
             self.calls = 0
 
-        def mutate(self, atoms):
+        def mutate(self, atoms: Atoms) -> Atoms | None:
+            _ = atoms
             self.calls += 1
             return None if self.result is None else self.result.copy()
 
@@ -893,16 +937,17 @@ def test_draw_successful_mutation_retries_after_none():
     assert tried == ["dead", "live"]
 
 
-def test_draw_can_select_a_low_weight_operator():
+def test_draw_can_select_a_low_weight_operator() -> None:
     class _LastRemaining:
-        def choice(self, n, p=None):
+        def choice(self, n: int, p: Any = None) -> int:
+            _ = p
             return n - 1
 
     class _Op:
-        def __init__(self):
+        def __init__(self) -> None:
             self.calls = 0
 
-        def mutate(self, atoms):
+        def mutate(self, atoms: Atoms) -> Atoms:
             self.calls += 1
             moved = atoms.copy()
             moved.positions[0, 0] += 1.0
@@ -920,7 +965,7 @@ def test_draw_can_select_a_low_weight_operator():
     assert heavy.calls == 0
 
 
-def test_mutation_draw_probabilities_keep_a_uniform_floor():
+def test_mutation_draw_probabilities_keep_a_uniform_floor() -> None:
     probabilities = _mutation_draw_probabilities(np.array([1.0, 0.0, 0.0, 0.0]))
     assert probabilities[0] == pytest.approx(1.0)
     assert probabilities[1:] == pytest.approx(0.0)
@@ -931,7 +976,7 @@ def test_mutation_draw_probabilities_keep_a_uniform_floor():
     assert active_probs[2] == pytest.approx(0.0)
 
 
-def test_validation_failure_is_not_an_operator_trial():
+def test_validation_failure_is_not_an_operator_trial() -> None:
     atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
     set_tags(atoms, mutation_operator="rotational")
     assert _eligible_mutation_operator(atoms, "connectivity") is None
@@ -940,9 +985,9 @@ def test_validation_failure_is_not_an_operator_trial():
     assert _eligible_mutation_operator(untagged) is None
 
 
-def test_draw_successful_mutation_rejects_an_unchanged_copy():
+def test_draw_successful_mutation_rejects_an_unchanged_copy() -> None:
     class _Op:
-        def mutate(self, atoms):
+        def mutate(self, atoms: Atoms) -> Atoms:
             return atoms.copy()
 
     parent = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
@@ -952,7 +997,9 @@ def test_draw_successful_mutation_rejects_an_unchanged_copy():
     assert tried == ["rattle"]
 
 
-def test_in_plane_rotate_mutation_rotates_in_plane_and_preserves_slab(rng):
+def test_in_plane_rotate_mutation_rotates_in_plane_and_preserves_slab(
+    rng: Generator,
+) -> None:
     slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
     n_slab = len(slab)
     z_top = float(np.max(slab.positions[:, 2]))
@@ -978,6 +1025,7 @@ def test_in_plane_rotate_mutation_rotates_in_plane_and_preserves_slab(rng):
     )
     out = mut.mutate(full.copy())
     assert out is not None
+    assert mut.last_attempt_count <= 12
     assert len(out) == len(full)
     assert np.allclose(out.positions[:n_slab], slab.positions)
     # Normal coordinate unchanged; in-plane coordinates rotated.
@@ -990,7 +1038,9 @@ def test_in_plane_rotate_mutation_rotates_in_plane_and_preserves_slab(rng):
     assert empty_mut.mutate(full.copy()) is None
 
 
-def test_use_tags_false_preserves_tags_and_filters_target_tags(rng):
+def test_use_tags_false_preserves_tags_and_filters_target_tags(
+    rng: Generator,
+) -> None:
     """use_tags=False keeps original tags and filters target_tags against them."""
     atoms = Atoms(
         "AuPtAuPt",
@@ -1082,7 +1132,9 @@ def test_use_tags_false_preserves_tags_and_filters_target_tags(rng):
     assert np.allclose(out_shell.positions, atoms.positions[[1, 0, 2, 3]], atol=1e-10)
 
 
-def test_overlap_relief_use_tags_preserves_rigid_moiety_bonds(rng):
+def test_overlap_relief_use_tags_preserves_rigid_moiety_bonds(
+    rng: Generator,
+) -> None:
     """Mobile-mobile clash relief shifts whole tag groups when use_tags=True."""
     atoms = Atoms(
         "Pt2OH",
@@ -1121,7 +1173,7 @@ def test_overlap_relief_use_tags_preserves_rigid_moiety_bonds(rng):
     assert out.get_distance(1, 2) >= 1.8 - 1e-6
 
 
-def test_rotational_twist_respects_target_tags_and_use_tags(rng):
+def test_rotational_twist_respects_target_tags_and_use_tags(rng: Generator) -> None:
     """_twist_mobile must not move non-target atoms or split same-tag moieties."""
     # Single-atom target tag must NOT fall back to whole-mobile twist.
     atoms = Atoms(
@@ -1222,7 +1274,9 @@ def test_rotational_twist_respects_target_tags_and_use_tags(rng):
     assert all(np.all(np.isfinite(ax)) for ax in axes)
 
 
-def test_breathing_coincident_atoms_returns_none_and_finalize_rejects_nan(rng):
+def test_breathing_coincident_atoms_returns_none_and_finalize_rejects_nan(
+    rng: Generator,
+) -> None:
     coincident = Atoms(
         "Pt3",
         positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
@@ -1250,7 +1304,7 @@ def test_breathing_coincident_atoms_returns_none_and_finalize_rejects_nan(rng):
     assert out is None
 
 
-def test_fix_bond_lengths_pbc_scratch_copy_safety(rng):
+def test_fix_bond_lengths_pbc_scratch_copy_safety(rng: Generator) -> None:
     """Scratch-copy operators preserve slab and MIC O-H bond on FixBondLengths + PBC."""
     slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
     n_slab = len(slab)
@@ -1273,7 +1327,7 @@ def test_fix_bond_lengths_pbc_scratch_copy_safety(rng):
     full.set_constraint(FixBondLengths([(n_slab + 2, n_slab + 3)]))
     blmin = PERMISSIVE_BLMIN
 
-    for op in (
+    ops: tuple[Any, ...] = (
         FlatteningMutation(
             blmin,
             n_top=4,
@@ -1298,7 +1352,8 @@ def test_fix_bond_lengths_pbc_scratch_copy_safety(rng):
             blmin=blmin,
             rng=rng,
         ),
-    ):
+    )
+    for op in ops:
         result = op.mutate(full.copy())
         assert result is not None
         assert len(result) == len(full)
@@ -1308,7 +1363,9 @@ def test_fix_bond_lengths_pbc_scratch_copy_safety(rng):
         )
 
 
-def test_in_plane_rotate_non_pi_preserves_pbc_straddling_oh_and_cluster(rng):
+def test_in_plane_rotate_non_pi_preserves_pbc_straddling_oh_and_cluster(
+    rng: Generator,
+) -> None:
     """Non-pi InPlaneRotate must unwrap PBC-straddling OH moieties and clusters."""
     slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
     n_slab = len(slab)
@@ -1379,7 +1436,7 @@ def test_in_plane_rotate_non_pi_preserves_pbc_straddling_oh_and_cluster(rng):
     )
 
 
-def test_in_plane_slide_and_shell_swap_edge_guards(rng):
+def test_in_plane_slide_and_shell_swap_edge_guards(rng: Generator) -> None:
     with pytest.raises(SCGOValidationError, match="max_displacement"):
         InPlaneSlideMutation(
             PERMISSIVE_BLMIN,
@@ -1406,7 +1463,7 @@ def test_in_plane_slide_and_shell_swap_edge_guards(rng):
     assert shell_zero.mutate(atoms) is None
 
 
-def test_reconnect_mobile_components_respects_movable_mask():
+def test_reconnect_mobile_components_respects_movable_mask() -> None:
     """Reconnection moves only atoms inside movable_mask (preserving non-target tags)."""
     atoms = Atoms(
         "Pt3O",
@@ -1427,3 +1484,875 @@ def test_reconnect_mobile_components_respects_movable_mask():
     # Non-target O (index 3) stayed fixed; target Pt3 moved closer to it.
     assert np.allclose(repaired.positions[3], atoms.positions[3])
     assert repaired.get_distance(2, 3) < atoms.get_distance(2, 3)
+
+
+def _blmin_default(atoms: Atoms, ratio: float = 0.7) -> dict[Any, float]:
+    all_types = get_all_atom_types(atoms, range(len(atoms)))
+    return closest_distances_generator(all_types, ratio_of_covalent_radii=ratio)
+
+
+def test_is_blmin_projectable_allows_heavy_alkali_and_rejects_impossible_floors() -> (
+    None
+):
+    """Heavy alkali Cs4 (2*r_cov=4.88 A) projects cleanly while impossible floors reject."""
+    cs_atoms = Atoms(
+        "Cs4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.4, 0.0, 0.0],
+            [1.2, 2.1, 0.0],
+            [1.2, 0.7, 2.0],
+        ],
+    )
+    cs_atoms.center(vacuum=12.0)
+    cs_blmin_full = build_blmin_from_zs(cs_atoms.get_atomic_numbers(), ratio=1.0)
+    assert float(max(cs_blmin_full.values())) > 4.5
+    assert is_blmin_projectable(
+        cs_atoms.get_atomic_numbers(),
+        cs_blmin_full,
+        check_connectivity=True,
+    )
+
+    mut = RattleMutation(
+        cs_blmin_full,
+        len(cs_atoms),
+        system_type="gas_cluster",
+        rattle_strength="auto",
+        test_dist_to_slab=False,
+        rng=np.random.default_rng(17),
+    )
+    repaired = mut.mutate(cs_atoms)
+    assert repaired is not None
+
+    # Pt4 with impossible 5.0 A (> 1.2 * 2.72 = 3.264 A connectivity & > 1.5 * 2.72 = 4.08 A) rejects.
+    assert not is_blmin_projectable(
+        np.array([78, 78, 78, 78]),
+        {(78, 78): 5.0},
+        check_connectivity=True,
+    )
+    assert not is_blmin_projectable(
+        np.array([78, 78]),
+        {(78, 78): 50.0},
+        check_connectivity=False,
+    )
+
+
+def test_rattle_tuple_rank_key_reconnects_large_clash_free_gap() -> None:
+    """Clash-free candidate with disconnection_gap >= 10 A still takes single-step reconnect."""
+    parent = Atoms(
+        "Pt2", positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]], cell=[30, 30, 30]
+    )
+    cand = Atoms(
+        "Pt2", positions=[[0.0, 0.0, 0.0], [16.0, 0.0, 0.0]], cell=[30, 30, 30]
+    )
+    blmin = {(78, 78): 1.9}
+    mut = RattleMutation(
+        blmin,
+        2,
+        system_type="gas_cluster",
+        test_dist_to_slab=False,
+        rng=np.random.default_rng(3),
+    )
+    # Rank tuple has clash_flag == 0 even when the disconnection gap exceeds 12 A.
+    repaired = _repair_best(mut, parent, Atoms(), ((0, 12.8), cand))
+    assert repaired is not None
+    dist = float(np.linalg.norm(repaired.positions[1] - repaired.positions[0]))
+    assert 1.9 <= dist <= 1.2 * 2.72 + 1e-6
+
+
+class TestRattleGuaranteedSelection:
+    """RattleMutation always displaces at least one tag group within its attempt budget."""
+
+    def test_low_rattle_prop_still_succeeds(self, pt4_tetrahedron: Atoms) -> None:
+        """With rattle_prop=0.01, guaranteed selection displaces at least one atom."""
+        atoms = pt4_tetrahedron.copy()
+        blmin = _blmin_default(atoms)
+        mut = RattleMutation(
+            blmin,
+            len(atoms),
+            system_type="gas_cluster",
+            rattle_strength=0.3,
+            rattle_prop=0.01,
+            rng=np.random.default_rng(7),
+        )
+        result = mut.mutate(atoms)
+        assert result is not None
+        assert mut.last_attempt_count <= 10
+        assert not np.allclose(result.get_positions(), atoms.get_positions())
+
+    def test_single_atom_always_moved(self, pt3_atoms: Atoms) -> None:
+        """Even with rattle_prop=0, the guaranteed slot ensures one atom is rattled."""
+        atoms = pt3_atoms.copy()
+        blmin = {(78, 78): 0.1}
+        successes = 0
+        for seed in range(20):
+            mut = RattleMutation(
+                blmin,
+                len(atoms),
+                system_type="gas_cluster",
+                rattle_strength=0.3,
+                rattle_prop=0.0,
+                rng=np.random.default_rng(seed),
+            )
+            result = mut.mutate(atoms)
+            if result is not None:
+                successes += 1
+        assert successes == 20
+
+
+class TestAnisotropicRattleGuaranteedSelection:
+    def test_low_rattle_prop_still_succeeds(self, pt4_tetrahedron: Atoms) -> None:
+        atoms = pt4_tetrahedron.copy()
+        blmin = _blmin_default(atoms)
+        mut = AnisotropicRattleMutation(
+            blmin,
+            len(atoms),
+            system_type="gas_cluster",
+            in_plane_strength=0.3,
+            normal_strength=0.05,
+            rattle_prop=0.01,
+            test_dist_to_slab=False,
+            rng=np.random.default_rng(12),
+        )
+        result = mut.mutate(atoms)
+        assert result is not None
+        assert mut.last_attempt_count <= 10
+        assert not np.allclose(result.get_positions(), atoms.get_positions())
+
+
+class TestRattleAttemptCap:
+    def test_hopeless_dense_parent_stops_at_the_schedule(
+        self, pt4_tetrahedron: Atoms
+    ) -> None:
+        atoms = pt4_tetrahedron.copy()
+        # Collapse the tetrahedron so no small rattle can satisfy a 5 A gate.
+        atoms.set_positions(np.tile([0.0, 0.0, 0.0], (len(atoms), 1)))
+        mut = RattleMutation(
+            {(78, 78): 5.0},
+            len(atoms),
+            system_type="gas_cluster",
+            rattle_strength=0.05,
+            test_dist_to_slab=False,
+            rng=np.random.default_rng(5),
+        )
+        assert mut.mutate(atoms) is None
+        assert mut.last_attempt_count == 16
+
+
+class TestAnisotropicRattleAttemptCap:
+    def test_hopeless_dense_parent_stops_at_the_schedule(
+        self, pt4_tetrahedron: Atoms
+    ) -> None:
+        atoms = pt4_tetrahedron.copy()
+        atoms.set_positions(np.tile([0.0, 0.0, 0.0], (len(atoms), 1)))
+        mut = AnisotropicRattleMutation(
+            {(78, 78): 5.0},
+            len(atoms),
+            system_type="gas_cluster",
+            in_plane_strength=0.05,
+            normal_strength=0.02,
+            test_dist_to_slab=False,
+            rng=np.random.default_rng(9),
+        )
+        assert mut.mutate(atoms) is None
+        assert mut.last_attempt_count == 16
+
+
+class TestRotationalMutationAngleRange:
+    def test_mutation_succeeds_on_tagged_cluster(self) -> None:
+        """RotationalMutation rotates multi-atom moieties within its attempt budget."""
+        atoms = Atoms(
+            "Pt4",
+            positions=[[0, 0, 0], [2.5, 0, 0], [5.0, 0, 0], [7.5, 0, 0]],
+            tags=[0, 0, 1, 1],
+        )
+        atoms.center(vacuum=10.0)
+        blmin = {(78, 78): 0.1}
+        mut = RotationalMutation(
+            blmin,
+            system_type="gas_cluster",
+            n_top=4,
+            fraction=1.0,
+            min_angle=np.pi / 2,
+            test_dist_to_slab=False,
+            rng=np.random.default_rng(42),
+            max_inner_attempts=24,
+        )
+        result = mut.mutate(atoms)
+        assert result is not None
+        assert mut.last_attempt_count <= 24
+
+    def test_random_axis_fill_respects_inner_attempt_budget(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import scgo.ase_ga_patches.mutations.rotational as rotational_module
+
+        blmin = {(78, 78): 0.1}
+        mut = RotationalMutation(
+            blmin,
+            system_type="gas_cluster",
+            rng=np.random.default_rng(42),
+            max_inner_attempts=1,
+        )
+        calls = 0
+
+        def _counted_random_unit_vector(_rng: Generator) -> np.ndarray:
+            nonlocal calls
+            calls += 1
+            return np.array([1.0, 0.0, 0.0])
+
+        monkeypatch.setattr(
+            rotational_module,
+            "_random_unit_vector",
+            _counted_random_unit_vector,
+        )
+        mut._candidate_rotation_axes(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
+        assert calls == 1
+
+
+class TestPermutationBoundedPairSelection:
+    def test_bimetallic_permutation_succeeds(self, au2pt2_atoms: Atoms) -> None:
+        """Permutation on a bimetallic cluster precomputes valid heterogeneous pairs."""
+        atoms = au2pt2_atoms.copy()
+        mut = PermutationMutation(
+            len(atoms),
+            system_type="gas_cluster",
+            probability=1.0,
+            rng=np.random.default_rng(5),
+        )
+        result = mut.mutate(atoms)
+        assert result is not None
+        assert not np.allclose(result.get_positions(), atoms.get_positions())
+
+    def test_highly_imbalanced_composition(self) -> None:
+        """Imbalanced N-1 vs 1 compositions select valid heterogeneous swap pairs."""
+        atoms = Atoms(
+            "Pt5Au",
+            positions=[
+                [0, 0, 0],
+                [2.5, 0, 0],
+                [0, 2.5, 0],
+                [2.5, 2.5, 0],
+                [1.25, 1.25, 2.5],
+                [3.75, 1.25, 2.5],
+            ],
+        )
+        atoms.center(vacuum=10.0)
+        mut = PermutationMutation(
+            len(atoms),
+            system_type="gas_cluster",
+            probability=1.0,
+            rng=np.random.default_rng(8),
+        )
+        result = mut.mutate(atoms)
+        assert result is not None
+
+    def test_pair_swaps_sampled_without_replacement(self, au2pt2_atoms: Atoms) -> None:
+        atoms = au2pt2_atoms.copy()
+        mut = PermutationMutation(
+            len(atoms),
+            system_type="gas_cluster",
+            probability=1.0,
+            rng=np.random.default_rng(0),
+        )
+        base_rng = mut.rng
+        kwargs_seen: list[dict[str, Any]] = []
+
+        class _Rng:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(base_rng, name)
+
+            def choice(self, *args: Any, **kwargs: Any) -> Any:
+                kwargs_seen.append(kwargs)
+                return base_rng.choice(*args, **kwargs)
+
+        mut.rng = _Rng()  # type: ignore[assignment]
+        mut.mutate(atoms)
+        assert kwargs_seen and kwargs_seen[0].get("replace") is False
+
+
+class TestPermutationIncrementalApplication:
+    def test_all_clashing_pairs_return_none_without_redraw_spins(self) -> None:
+        atoms = Atoms(
+            "Pt5Au",
+            positions=[
+                [0, 0, 0],
+                [2.5, 0, 0],
+                [0, 2.5, 0],
+                [2.5, 2.5, 0],
+                [1.25, 1.25, 2.5],
+                [3.75, 1.25, 2.5],
+            ],
+        )
+        atoms.center(vacuum=10.0)
+        impossible = {(z1, z2): 100.0 for z1 in (78, 79) for z2 in (78, 79)}
+        mut = PermutationMutation(
+            len(atoms),
+            system_type="gas_cluster",
+            probability=1.0,
+            blmin=impossible,
+            rng=np.random.default_rng(8),
+        )
+        assert mut.mutate(atoms) is None
+
+    def test_partial_application_is_clash_free_and_changed(
+        self, au2pt2_atoms: Atoms
+    ) -> None:
+        atoms = au2pt2_atoms.copy()
+        blmin = _blmin_default(atoms)
+        successes = 0
+        for seed in range(10):
+            mut = PermutationMutation(
+                len(atoms),
+                system_type="gas_cluster",
+                probability=1.0,
+                blmin=blmin,
+                rng=np.random.default_rng(seed),
+            )
+            result = mut.mutate(atoms)
+            if result is None:
+                continue
+            successes += 1
+            assert not atoms_too_close(result, blmin)
+            assert not np.allclose(result.get_positions(), atoms.get_positions())
+            assert sorted(result.get_chemical_symbols()) == sorted(
+                atoms.get_chemical_symbols()
+            )
+        assert successes == 10
+
+    def test_same_seed_is_reproducible(self, au2pt2_atoms: Atoms) -> None:
+        atoms = au2pt2_atoms.copy()
+        results = []
+        for _ in range(2):
+            mut = PermutationMutation(
+                len(atoms),
+                system_type="gas_cluster",
+                probability=1.0,
+                blmin=_blmin_default(atoms),
+                rng=np.random.default_rng(123),
+            )
+            results.append(mut.mutate(atoms))
+        assert results[0] is not None and results[1] is not None
+        assert np.allclose(results[0].get_positions(), results[1].get_positions())
+
+
+class TestOverlapReliefBoundedRepair:
+    def test_dense_cluster_is_repaired_without_outer_retry(self) -> None:
+        atoms = Atoms(
+            "Pt4",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [1.2, 0.0, 0.0],
+                [0.0, 1.2, 0.0],
+                [0.0, 0.0, 1.2],
+            ],
+        )
+        atoms.center(vacuum=8.0)
+        blmin = {(78, 78): 2.0}
+
+        mut = OverlapReliefMutation(
+            blmin,
+            len(atoms),
+            system_type="gas_cluster",
+            n_sweeps=4,
+            jitter=0.01,
+            test_dist_to_slab=False,
+            rng=np.random.default_rng(21),
+        )
+        result = mut.mutate(atoms)
+        assert result is not None
+        assert not atoms_too_close(result, blmin)
+
+
+class TestMirrorFactoryUsesReflectedMode:
+    def test_factory_omits_mirror_for_untagged_gas(self, au2pt2_atoms: Atoms) -> None:
+        atoms = au2pt2_atoms.copy()
+        blmin = _blmin_default(atoms)
+        _ops, name_map = create_mutation_operators(
+            atoms.get_chemical_symbols(),
+            len(atoms),
+            blmin,
+            rng=np.random.default_rng(123),
+            use_adaptive=True,
+            system_type="gas_cluster",
+        )
+        assert "mirror" not in name_map
+
+    def test_factory_configures_reflected_mirror_on_surface(
+        self, au2pt2_atoms: Atoms
+    ) -> None:
+        atoms = au2pt2_atoms.copy()
+        blmin = _blmin_default(atoms)
+        ops, name_map = create_mutation_operators(
+            atoms.get_chemical_symbols(),
+            len(atoms),
+            blmin,
+            rng=np.random.default_rng(123),
+            use_adaptive=True,
+            system_type="surface_cluster",
+            n_slab=8,
+        )
+        mirror = ops[name_map["mirror"]]
+        assert mirror.reflect is True
+
+
+class TestFlatteningVectorised:
+    def test_flattening_produces_valid_output(self, pt4_tetrahedron: Atoms) -> None:
+        atoms = pt4_tetrahedron.copy()
+        blmin = _blmin_default(atoms)
+        mut = FlatteningMutation(
+            blmin,
+            len(atoms),
+            system_type="gas_cluster",
+            thickness_factor=1.0,
+            rng=np.random.default_rng(1),
+        )
+        result = mut.mutate(atoms)
+        assert result is not None
+        assert not np.allclose(result.get_positions(), atoms.get_positions())
+        assert len(result) == len(atoms)
+        assert mut.last_attempt_count <= 6
+
+
+class TestBreathingBoundedCandidates:
+    def test_breathing_relief_when_nominal_scale_max_is_too_small(self) -> None:
+        """Tight clusters requiring s > scale_max apply the minimum relieving expansion."""
+        from scgo.initialization import create_initial_cluster
+
+        composition = ["Pt"] * 55
+        atoms = create_initial_cluster(
+            composition,
+            rng=np.random.default_rng(1234),
+            mode="random_spherical",
+            vacuum=10.0,
+        )
+        blmin = _blmin_default(atoms)
+        mut = BreathingMutation(
+            blmin,
+            len(atoms),
+            system_type="gas_cluster",
+            scale_min=0.82,
+            scale_max=1.22,
+            test_dist_to_slab=False,
+            rng=np.random.default_rng(0),
+            max_inner_attempts=5,
+        )
+        pos = atoms.get_positions()
+        num = atoms.get_atomic_numbers()
+        cm = pos.mean(axis=0)
+        compress = 1.0
+        while compress >= 0.5:
+            trial_pos = cm + compress * (pos - cm)
+            if mut._minimum_feasible_scale(trial_pos, num) > mut.scale_max:
+                atoms.set_positions(trial_pos)
+                pos = trial_pos
+                break
+            compress -= 0.02
+        else:
+            pytest.fail("Could not synthesize a cluster requiring relief expansion")
+        feasible_lower = mut._minimum_feasible_scale(pos, num)
+        assert feasible_lower > mut.scale_max
+        scales = mut._candidate_scales(pos, num, atoms[:0])
+        assert len(scales) == 1
+        assert np.isclose(scales[0], feasible_lower)
+        assert mut.mutate(atoms) is not None
+        assert mut.last_attempt_count == 1
+
+
+class TestInPlaneSlideBoundedCandidates:
+    def test_in_plane_slide_uses_ranked_shift_set(self) -> None:
+        slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
+        n_slab = len(slab)
+        z_slab = float(np.max(slab.positions[:, 2]))
+        cell = slab.get_cell()
+        ads = Atoms(
+            "Pt2",
+            positions=[
+                [0.15 * cell[0, 0], 0.2 * cell[1, 1], z_slab + 4.0],
+                [0.65 * cell[0, 0], 0.55 * cell[1, 1], z_slab + 4.0],
+            ],
+            cell=slab.cell,
+            pbc=slab.pbc,
+        )
+        full = slab + ads
+        idx_top = range(n_slab, len(full))
+        blmin = closest_distances_generator(
+            get_all_atom_types(full, idx_top),
+            ratio_of_covalent_radii=0.7,
+        )
+
+        mut = InPlaneSlideMutation(
+            blmin,
+            2,
+            system_type="surface_cluster",
+            surface_normal_axis=2,
+            rng=np.random.default_rng(23),
+            max_inner_attempts=8000,
+        )
+        result = mut.mutate(full)
+
+        assert result is not None
+        assert len(result) == len(full)
+        assert (
+            result.get_atomic_numbers().tolist() == full.get_atomic_numbers().tolist()
+        )
+        assert mut.last_attempt_count <= 12
+
+
+def test_project_steric_and_connectivity_honors_tags_and_reconnects() -> None:
+    # Two overlapping core Pt atoms (tags 0 and 2) + one detached rigid OH moiety (tag 1)
+    atoms = Atoms(
+        symbols=["Pt", "Pt", "O", "H"],
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.9, 0.0, 0.0],
+            [4.1, 0.0, 0.0],
+            [4.1, 0.97, 0.0],
+        ],
+        tags=[0, 2, 1, 1],
+    )
+    blmin = {
+        (78, 78): 1.9,
+        (78, 8): 1.4,
+        (78, 1): 1.1,
+        (8, 8): 0.9,
+        (8, 1): 0.7,
+        (1, 1): 0.5,
+    }
+    oh_bond_before = float(np.linalg.norm(atoms.positions[3] - atoms.positions[2]))
+
+    projected = project_steric_and_connectivity(
+        atoms.get_positions(),
+        atoms.get_atomic_numbers(),
+        blmin,
+        tags=atoms.get_tags(),
+        use_tags=True,
+        check_connectivity=True,
+        rng=np.random.default_rng(42),
+    )
+    oh_bond_after = float(np.linalg.norm(projected[3] - projected[2]))
+    assert abs(oh_bond_after - oh_bond_before) < 1e-10
+    assert float(np.linalg.norm(projected[1] - projected[0])) >= 1.9 - 1e-6
+    assert (
+        min(
+            float(np.linalg.norm(projected[2] - projected[0])),
+            float(np.linalg.norm(projected[2] - projected[1])),
+        )
+        <= 1.2 * (1.36 + 0.66) + 1e-6
+    )
+
+
+def test_mutation_operators_use_run_connectivity_factor() -> None:
+    blmin = build_blmin_from_zs([78, 79], ratio=0.7)
+    ops, _ = create_mutation_operators(
+        composition=["Pt", "Au", "Pt"],
+        n_to_optimize=3,
+        blmin=blmin,
+        rng=np.random.default_rng(0),
+        connectivity_factor=1.1,
+    )
+    assert ops and all(op.connectivity_factor == 1.1 for op in ops)
+
+    # Pt-Pt at 3.5 A: connected at an explicit factor of 1.4 (~3.81 A), not at 1.1.
+    dimer = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [3.5, 0.0, 0.0]])
+    assert _mobile_is_connected(dimer, use_mic=False, connectivity_factor=1.4)
+    assert not _mobile_is_connected(dimer, use_mic=False, connectivity_factor=1.1)
+
+
+def test_fragment_reposition_uses_run_connectivity_factor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    comp = ["Pt", "Pt", "Pt", "O", "H"]
+    ads = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    tmpl = Atoms(symbols=comp, positions=np.zeros((5, 3)), pbc=False)
+    blmin = build_blmin_from_zs(tmpl.numbers, ratio=0.7)
+    ops, name_map = create_mutation_operators(
+        composition=comp,
+        n_to_optimize=5,
+        blmin=blmin,
+        rng=default_rng(0),
+        use_adaptive=True,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads,
+        adsorbate_fragment_template=[tmpl[-2:]],
+        connectivity_factor=1.8,
+    )
+    assert ops[name_map["fragment_reposition"]].connectivity_factor == 1.8
+
+    combined = Atoms(
+        symbols=comp,
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.5, 0.0, 0.0],
+            [1.25, 2.165, 0.0],
+            [1.25, 1.0, 2.0],
+            [1.25, 1.0, 2.96],
+        ],
+        pbc=False,
+    )
+    combined.set_tags([0, 0, 0, 1, 1])
+    oh = Atoms("OH", positions=[[1.25, 1.0, 3.5], [1.25, 1.0, 4.46]], pbc=False)
+    factor = {"Pt-C": 1.8}
+    op = FragmentRepositionMutation(
+        blmin,
+        len(combined),
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads,
+        fragment_templates=[oh],
+        rng=default_rng(0),
+    )
+    op.connectivity_factor = factor
+    seen: dict[str, object] = {}
+
+    def _spy_preserves(parent: Atoms, mutant: Atoms, **kwargs: Any) -> bool:
+        _ = (parent, mutant)
+        seen.update(kwargs)
+        return True
+
+    monkeypatch.setattr(
+        reposition_mod,
+        "_preserves_mobile_connectivity",
+        _spy_preserves,
+    )
+    monkeypatch.setattr(
+        reposition_mod,
+        "place_fragment_on_cluster",
+        lambda *args, **kwargs: oh.copy(),
+    )
+    assert op.mutate(combined) is not None
+    assert seen.get("connectivity_factor") == factor
+
+
+def _pt4_valid() -> tuple[Atoms, dict[Any, float]]:
+    atoms = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.12],
+        ],
+    )
+    atoms.center(vacuum=8.0)
+    blmin = closest_distances_generator(get_all_atom_types(atoms, range(4)), 0.7)
+    assert not atoms_too_close(atoms, blmin)
+    return atoms, blmin
+
+
+def _tight_pt3_oh_on_slab() -> tuple[Atoms, dict[Any, float], int]:
+    """Pt3-OH with Pt-O inside the 1.2 covalent cutoff and above the steric floor."""
+    slab = fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
+    n_slab = len(slab)
+    z_top = float(np.max(slab.positions[:, 2]))
+    xy = np.mean(slab.positions[:, :2], axis=0)
+    r_pt_o = 2.10
+    cluster = Atoms(
+        symbols=["Pt", "Pt", "Pt", "O", "H"],
+        positions=[
+            [xy[0], xy[1], z_top + 2.2],
+            [xy[0] + 2.6, xy[1], z_top + 2.2],
+            [xy[0] + 1.3, xy[1] + 2.25, z_top + 2.2],
+            [xy[0] + 1.3, xy[1] + 2.25, z_top + 2.2 + r_pt_o],
+            [xy[0] + 1.3, xy[1] + 2.25, z_top + 2.2 + r_pt_o + 0.96],
+        ],
+        cell=slab.get_cell(),
+        pbc=slab.get_pbc(),
+    )
+    cluster.set_tags([0, 0, 0, 1, 1])
+    full = slab + cluster
+    blmin = closest_distances_generator(get_all_atom_types(full, range(5)), 0.7)
+    return full, blmin, n_slab
+
+
+def test_overlap_relief_does_not_return_unchanged_valid_parent(rng: Generator) -> None:
+    atoms, blmin = _pt4_valid()
+    mut = OverlapReliefMutation(
+        blmin,
+        len(atoms),
+        n_sweeps=4,
+        jitter=0.02,
+        test_dist_to_slab=False,
+        system_type="gas_cluster",
+        rng=rng,
+    )
+    out = mut.mutate(atoms.copy())
+    assert out is None
+
+
+def test_flattening_skips_identity_and_changes_geometry(rng: Generator) -> None:
+    atoms, blmin = _pt4_valid()
+    mut = FlatteningMutation(
+        blmin,
+        len(atoms),
+        system_type="gas_cluster",
+        thickness_factor=0.5,
+        test_dist_to_slab=False,
+        rng=rng,
+        max_inner_attempts=12,
+    )
+    out = mut.mutate(atoms.copy())
+    assert out is not None
+    rms = np.linalg.norm(out.get_positions() - atoms.get_positions()) / 2.0
+    assert rms > 1e-6
+    assert not atoms_too_close(out, blmin)
+
+
+def test_surface_rattle_returns_connected_mobile(rng: Generator) -> None:
+    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
+    n_slab = len(slab)
+    z_top = float(np.max(slab.positions[:, 2]))
+    center = np.mean(slab.positions[:, :2], axis=0)
+    cluster = Atoms(
+        "Pt4",
+        positions=[
+            [center[0], center[1], z_top + 2.4],
+            [center[0] + 2.6, center[1], z_top + 2.4],
+            [center[0] + 1.3, center[1] + 2.25, z_top + 2.4],
+            [center[0] + 1.3, center[1] + 0.75, z_top + 4.5],
+        ],
+        cell=slab.get_cell(),
+        pbc=slab.get_pbc(),
+    )
+    full = slab + cluster
+    blmin = closest_distances_generator(get_all_atom_types(full, range(4)), 0.7)
+    mut = RattleMutation(
+        blmin,
+        n_top=4,
+        system_type="surface_cluster",
+        rattle_strength=0.8,
+        rattle_prop=0.4,
+        rng=rng,
+    )
+    out = mut.mutate(full.copy())
+    assert out is not None
+    mobile = out[n_slab:]
+    ok, msg = validate_cluster_structure(
+        mobile,
+        MIN_DISTANCE_FACTOR_DEFAULT,
+        CONNECTIVITY_FACTOR,
+        check_clashes=False,
+        check_connectivity=True,
+        use_mic=True,
+    )
+    assert ok, msg
+
+
+def test_pin_subset_contact_atom_holds_binding_atom() -> None:
+    parent = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=float)
+    new = np.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [2.4, 0.0, 0.0]], dtype=float)
+    out = _pin_subset_contact_atom(parent, new, np.array([False, True, True]))
+    np.testing.assert_allclose(out[0], parent[0])
+    np.testing.assert_allclose(out[1], parent[1])
+    np.testing.assert_allclose(out[2], [2.2, 0.0, 0.0])
+
+
+def test_flattening_ads_keeps_barely_connected_core_contact(rng: Generator) -> None:
+    full, blmin, n_slab = _tight_pt3_oh_on_slab()
+    mut = FlatteningMutation(
+        blmin,
+        n_top=5,
+        system_type="surface_cluster_adsorbate",
+        thickness_factor=0.5,
+        target_tags=[1],
+        rng=rng,
+        max_inner_attempts=12,
+    )
+    out = mut.mutate(full.copy())
+    assert out is not None
+    ok, msg = validate_cluster_structure(
+        out[n_slab:],
+        MIN_DISTANCE_FACTOR_DEFAULT,
+        CONNECTIVITY_FACTOR,
+        check_clashes=False,
+        check_connectivity=True,
+        use_mic=True,
+    )
+    assert ok, msg
+    assert not np.allclose(
+        out.get_positions()[n_slab + 3 :],
+        full.get_positions()[n_slab + 3 :],
+        atol=1e-8,
+    )
+
+
+def test_mirror_rescue_reanchors_to_slab(
+    monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    full, blmin, n_slab = _tight_pt3_oh_on_slab()
+    parent_low = float(np.min(full[n_slab:].get_positions()[:, 2]))
+    mut_kwargs: dict[str, Any] = {
+        "blmin": blmin,
+        "n_top": 5,
+        "system_type": "surface_cluster_adsorbate",
+        "target_tags": [0],
+        "rng": rng,
+        "max_tries": 12,
+    }
+
+    monkeypatch.setattr(
+        mutation_common,
+        "_mobile_clashes",
+        lambda *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        mutation_common,
+        "_preserves_mobile_connectivity",
+        lambda *args, **kwargs: False,
+    )
+    probe = MirrorMutation(**mut_kwargs)
+    assert probe.mutate(full.copy()) is None
+    # Both main and rescue phases are capped to max_tries and counted.
+    assert probe.last_attempt_count <= 2 * mut_kwargs["max_tries"]
+
+    main_limit = int(mut_kwargs["max_tries"])
+    attempt = {"n": 0}
+
+    def _preserves_in_rescue(parent: Atoms, mutant: Atoms, **kwargs: Any) -> bool:
+        _ = (parent, mutant, kwargs)
+        attempt["n"] += 1
+        return attempt["n"] > main_limit
+
+    monkeypatch.setattr(
+        mutation_common,
+        "_preserves_mobile_connectivity",
+        _preserves_in_rescue,
+    )
+
+    mut = MirrorMutation(**mut_kwargs)
+    out = mut.mutate(full.copy())
+    assert out is not None
+    assert mut.last_attempt_count > main_limit
+    out_low = float(np.min(out[n_slab:].get_positions()[:, 2]))
+    assert abs(out_low - parent_low) < 1e-6
+
+
+def test_mirror_core_keeps_adsorbate_contact(rng: Generator) -> None:
+    full, blmin, n_slab = _tight_pt3_oh_on_slab()
+    mut = MirrorMutation(
+        blmin,
+        n_top=5,
+        system_type="surface_cluster_adsorbate",
+        target_tags=[0],
+        rng=rng,
+        max_tries=12,
+    )
+    out = mut.mutate(full.copy())
+    assert out is not None
+    ok, msg = validate_cluster_structure(
+        out[n_slab:],
+        MIN_DISTANCE_FACTOR_DEFAULT,
+        CONNECTIVITY_FACTOR,
+        check_clashes=False,
+        check_connectivity=True,
+        use_mic=True,
+    )
+    assert ok, msg
+    assert not np.allclose(
+        out.get_positions()[n_slab : n_slab + 3],
+        full.get_positions()[n_slab : n_slab + 3],
+        atol=1e-8,
+    )

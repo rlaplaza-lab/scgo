@@ -235,8 +235,23 @@ def test_log_mutation_structure_yield_scales_with_verbosity(caplog):
         "rotational: 8 new of 10 relaxed (80% new); picked more often (weight x"
     ) in caplog.text
     assert (
-        "matched: 11 new of 21 relaxed (52% new); picked about as often (weight x1.00)"
+        "matched: 11 new of 21 relaxed (52% new); picked more often (weight x1.08)"
     ) in caplog.text
+
+    # Decayed float bandit credits must not truncate cumulative raw_trials / raw_unique
+    caplog.clear()
+    decayed_stats = {
+        "rattle": {
+            "trials": 0.42,
+            "unique": 0.21,
+            "improved": 0.0,
+            "raw_trials": 5,
+            "raw_unique": 3,
+        }
+    }
+    with caplog.at_level(logging.INFO):
+        log_mutation_structure_yield(logger, decayed_stats, verbosity=1)
+    assert "rattle 3 new of 5 relaxed" in caplog.text
 
 
 def test_format_offspring_outcome_line():

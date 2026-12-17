@@ -520,7 +520,9 @@ def test_run_transition_state_search_records_minima_provenance(monkeypatch, tmp_
     assert get_tag(ts_atoms, "ts_connects_minima") == "0_1"
 
 
-def test_run_transition_state_search_resolves_neb_steps_auto(monkeypatch, tmp_path):
+def test_run_transition_state_search_resolves_neb_steps_auto(
+    monkeypatch, tmp_path
+) -> None:
     """When neb_steps is 'auto' the runner resolves it using the helper."""
     from ase import Atoms
 
@@ -590,7 +592,7 @@ def test_run_transition_state_search_resolves_neb_steps_auto(monkeypatch, tmp_pa
 
 def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(
     monkeypatch, tmp_path
-):
+) -> None:
     """Ensure torchsim_params['max_steps']='auto' is resolved before NEB/TorchSim use."""
     from ase import Atoms
 

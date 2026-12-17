@@ -15,10 +15,12 @@ from ase import Atom, Atoms
 from ase.data import atomic_masses, atomic_numbers
 from scipy.spatial import KDTree
 
+from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    bond_threshold_matrix,
     bond_thresholds_to_atom,
     effective_clash_factor,
     format_connectivity_factor,
@@ -57,13 +59,9 @@ from .initialization_config import (
     KDTREE_THRESHOLD,
     MASS_FIRST_PLACEMENT_PROB,
     MAX_CONNECTIVITY_RETRIES,
-    MAX_CONSECUTIVE_FAILURES,
     MAX_PLACEMENT_ATTEMPTS_PER_ATOM,
     MIN_DISTANCE_FACTOR_DEFAULT,
-    MIN_DISTANCE_THRESHOLD_HIGH,
-    MIN_DISTANCE_THRESHOLD_LOW,
     PLACEMENT_RADIUS_SCALING_DEFAULT,
-    PLACEMENT_RELAXATION_FACTOR,
 )
 
 logger = get_logger(__name__)
@@ -261,20 +259,20 @@ def _growth_order_element_clustering(
             reverse=True,
         )
         return [atom for element in element_order for atom in element_groups[element]]
-    else:
-        # Minimize clustering: maximize interleaving
-        max_len = max(len(group) for group in element_groups.values())
-        result: list[str] = []
-        for i in range(max_len):
-            # Shuffle element order each iteration for more dispersion
-            element_order = list(element_groups.keys())
-            rng.shuffle(element_order)
-            result.extend(
-                element_groups[element][i]
-                for element in element_order
-                if i < len(element_groups[element])
-            )
-        return result
+
+    # Minimize clustering: maximize interleaving
+    max_len = max(len(group) for group in element_groups.values())
+    result: list[str] = []
+    for i in range(max_len):
+        # Shuffle element order each iteration for more dispersion
+        element_order = list(element_groups.keys())
+        rng.shuffle(element_order)
+        result.extend(
+            element_groups[element][i]
+            for element in element_order
+            if i < len(element_groups[element])
+        )
+    return result
 
 
 def _growth_order_by_composition_balance(
@@ -340,58 +338,14 @@ _GROWTH_ORDER_STRATEGIES: dict[int, Callable[..., list[str]]] = {
 }
 
 
-def _compute_effective_placement_params(
-    attempt_ratio: float,
-    min_distance_factor: float,
-    placement_radius_scaling: float,
-    *,
-    steric_floor: float | None = None,
-) -> tuple[float, float]:
-    """Compute effective placement parameters with progressive relaxation.
-
-    Args:
-        attempt_ratio: Ratio of current attempt to max attempts (0.0 to 1.0)
-        min_distance_factor: Base minimum distance factor
-        placement_radius_scaling: Base placement radius scaling
-        steric_floor: Never relax clash checks below this value (e.g. GA blmin).
-
-    Returns:
-        Tuple of (effective_scaling, effective_min_distance)
-    """
-    scale_growth = min(1.0, min_distance_factor)
-    if placement_radius_scaling < PLACEMENT_RELAXATION_FACTOR:
-        effective_scaling = placement_radius_scaling
-    else:
-        effective_scaling = placement_radius_scaling * (
-            1.0 + scale_growth * attempt_ratio
-        )
-
-    relaxed_factor = min_distance_factor * (
-        1.0 - PLACEMENT_RELAXATION_FACTOR * attempt_ratio
-    )
-
-    if steric_floor is not None:
-        absolute_floor = steric_floor
-    elif min_distance_factor >= MIN_DISTANCE_THRESHOLD_LOW:
-        absolute_floor = MIN_DISTANCE_THRESHOLD_LOW
-    else:
-        absolute_floor = 0.0
-
-    if min_distance_factor >= MIN_DISTANCE_THRESHOLD_HIGH:
-        effective_min_distance = min_distance_factor
-    else:
-        effective_min_distance = max(absolute_floor, relaxed_factor)
-
-    return effective_scaling, effective_min_distance
-
-
 def _raise_if_connectivity_below_steric_floor(
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     steric_floor: float,
+    symbols: list[str] | None = None,
 ) -> None:
     """Reject parameter combinations that cannot yield a connected, clash-free cluster."""
     cf = normalize_connectivity_factor(connectivity_factor)
-    cf_min = min_connectivity_scale(cf)
+    cf_min = min_connectivity_scale(cf, symbols)
     if cf_min + 1e-9 < steric_floor:
         raise SCGOValidationError(
             f"connectivity_factor ({format_connectivity_factor(cf)}) must be >= steric floor "
@@ -402,31 +356,214 @@ def _raise_if_connectivity_below_steric_floor(
         )
 
 
-def _effective_placement_scaling_for_retry(
-    placement_radius_scaling: float,
-    retry_attempt: int,
-    max_retries: int,
+def _mst_edges_from_ratios(ratio_matrix: np.ndarray) -> list[tuple[int, int]]:
+    """Prim's Minimum Spanning Tree over normalized bond-ratio weights in O(N^2)."""
+    n = ratio_matrix.shape[0]
+    if n <= 1:
+        return []
+    in_tree = np.zeros(n, dtype=bool)
+    in_tree[0] = True
+    best_cost = ratio_matrix[0].copy()
+    best_parent = np.zeros(n, dtype=int)
+    best_cost[0] = np.inf
+    edges: list[tuple[int, int]] = []
+    for _ in range(n - 1):
+        v = int(np.argmin(best_cost))
+        u = int(best_parent[v])
+        edges.append((u, v))
+        in_tree[v] = True
+        best_cost[v] = np.inf
+        row = ratio_matrix[v]
+        improve = (~in_tree) & (row < best_cost)
+        best_cost[improve] = row[improve]
+        best_parent[improve] = v
+    return edges
+
+
+def _pack_spherical_soft_spheres(
+    ordered_symbols: list[str],
+    cell_side: float,
+    rng: np.random.Generator,
     *,
     steric_floor: float,
-) -> float:
-    """Widen the placement shell on outer retries using the inner-attempt curve."""
-    retry_ratio = retry_attempt / max(1, max_retries - 1)
-    effective_scaling, _ = _compute_effective_placement_params(
-        retry_ratio,
-        steric_floor,
-        placement_radius_scaling,
-        steric_floor=steric_floor,
+    placement_radius_scaling: float,
+    cf: NormalizedConnectivityFactor,
+) -> Atoms | None:
+    """Constructive spherical packing + vectorized soft-sphere & MST projection."""
+    n = len(ordered_symbols)
+    zs = [atomic_numbers[s] for s in ordered_symbols]
+    radii = np.array([get_covalent_radius_by_z(z) for z in zs], dtype=float)
+    clash_scale = effective_clash_factor(steric_floor)
+
+    if n == 1:
+        atoms = Atoms(ordered_symbols, positions=[[0.0, 0.0, 0.0]])
+        _set_cubic_cell_and_center(atoms, cell_side)
+        return atoms
+
+    d_min = (radii[:, None] + radii[None, :]) * clash_scale
+    d_bond = bond_threshold_matrix(radii, ordered_symbols, cf)
+    np.fill_diagonal(d_min, 0.0)
+    np.fill_diagonal(d_bond, np.inf)
+
+    if n == 2:
+        if d_min[0, 1] > d_bond[0, 1] + 1e-9:
+            return None
+        target = float(
+            np.clip(
+                (radii[0] + radii[1]) * placement_radius_scaling,
+                d_min[0, 1],
+                d_bond[0, 1],
+            )
+        )
+        pos = np.vstack([np.zeros(3), random_unit_vector(rng) * target])
+        atoms = Atoms(ordered_symbols, positions=pos)
+        _set_cubic_cell_and_center(atoms, cell_side)
+        return atoms
+
+    # For >2 atoms, placement_radius_scaling bounds the target interatomic
+    # spacing; if even a 20% slack stays below the steric clash floor, packing
+    # cannot satisfy both the requested radius scale and non-clashing bounds.
+    max_scale_reach = placement_radius_scaling * (1.0 + min(1.0, clash_scale))
+    if max_scale_reach < clash_scale:
+        return None
+
+    # If connectivity equals steric floor within <2%, exact tree growth handles 1D chains better.
+    if float(np.min(d_bond / np.maximum(d_min, 1e-9))) <= 1.02:
+        return None
+
+    r_rms = float(np.sqrt(np.mean(radii * radii)))
+    scale_eff = min(
+        float(placement_radius_scaling), max_connectivity_scale(cf, ordered_symbols)
     )
-    return effective_scaling
+    sphere_r = max(
+        r_rms * max(scale_eff, clash_scale) * ((n / 0.52) ** (1.0 / 3.0)), r_rms
+    )
+
+    dirs = rng.standard_normal((n, 3))
+    norms = np.linalg.norm(dirs, axis=1, keepdims=True)
+    norms = np.where(norms > 1e-12, norms, 1.0)
+    dirs /= norms
+    # Ordered radial shells preserve the caller's chosen element ordering (e.g. heavy core).
+    u_rad = np.sort(rng.uniform(0.05, 1.0, size=n)) ** (1.0 / 3.0)
+    pos = dirs * (sphere_r * u_rad[:, None])
+
+    d_target = np.clip(
+        (radii[:, None] + radii[None, :]) * scale_eff,
+        d_min * 1.02,
+        d_bond * 0.96,
+    )
+    iu, ju = np.triu_indices(n, k=1)
+    min_upper = d_min[iu, ju]
+    desired_floor = np.maximum(min_upper * 1.18, d_target[iu, ju] * 0.92)
+    safe_min_upper = np.maximum(
+        min_upper * 1.01,
+        np.minimum(desired_floor, np.minimum(d_target[iu, ju], d_bond[iu, ju] * 0.94)),
+    )
+
+    for step_i in range(28):
+        diff = pos[:, None, :] - pos[None, :, :]
+        dist = np.linalg.norm(diff, axis=2)
+        dist_upper = dist[iu, ju]
+
+        clash_mask = dist_upper < safe_min_upper
+        ratio_mat = dist / d_bond
+        np.fill_diagonal(ratio_mat, np.inf)
+        mst_edges = _mst_edges_from_ratios(ratio_mat)
+        broken_edges = [
+            (u, v) for u, v in mst_edges if dist[u, v] > d_bond[u, v] * 0.98
+        ]
+
+        min_satisfied = (
+            not np.any(clash_mask)
+            if step_i < 22
+            else not np.any(dist_upper < min_upper)
+        )
+        if min_satisfied and not any(dist[u, v] > d_bond[u, v] for u, v in mst_edges):
+            atoms = Atoms(ordered_symbols, positions=pos)
+            _set_cubic_cell_and_center(atoms, cell_side)
+            return atoms
+
+        disp = np.zeros_like(pos)
+        if np.any(clash_mask):
+            ci = iu[clash_mask]
+            cj = ju[clash_mask]
+            vecs = pos[ci] - pos[cj]
+            d_vals = dist_upper[clash_mask]
+            u_vecs = np.zeros_like(vecs)
+            nz = d_vals > 1e-12
+            if np.any(nz):
+                u_vecs[nz] = vecs[nz] / d_vals[nz, None]
+            for idx_zero in np.flatnonzero(~nz):
+                u_vecs[idx_zero] = random_unit_vector(rng)
+            pushes = (0.52 * (safe_min_upper[clash_mask] - d_vals))[:, None] * u_vecs
+            np.add.at(disp, ci, pushes)
+            np.add.at(disp, cj, -pushes)
+
+        for u_i, v_i in broken_edges:
+            vec = pos[v_i] - pos[u_i]
+            d_val = float(dist[u_i, v_i])
+            if d_val > 1e-12:
+                pull = 0.48 * (d_val - float(d_target[u_i, v_i])) * (vec / d_val)
+                disp[u_i] += pull
+                disp[v_i] -= pull
+
+        pos += disp
+        pos -= np.mean(pos, axis=0)
+
+    return None
+
+
+def _select_outward_surface_anchor_and_direction(
+    current_positions: np.ndarray,
+    current_radii: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[int, np.ndarray]:
+    """Pick an under-coordinated surface atom and an outward-hemisphere unit ray."""
+    n_curr = len(current_positions)
+    if n_curr <= 1:
+        return 0, random_unit_vector(rng)
+
+    diff = current_positions[:, None, :] - current_positions[None, :, :]
+    dist = np.linalg.norm(diff, axis=2)
+    cutoff = (current_radii[:, None] + current_radii[None, :]) * 1.30
+    adj = (dist <= cutoff) & (dist > 1e-12)
+    coord_nums = np.sum(adj, axis=1)
+
+    min_cn = int(np.min(coord_nums))
+    surface_pool = np.flatnonzero(coord_nums <= min_cn + 2)
+    if surface_pool.size == 0:
+        surface_pool = np.arange(n_curr)
+    anchor_idx = int(rng.choice(surface_pool))
+
+    nbrs = np.flatnonzero(adj[anchor_idx])
+    if nbrs.size == 0:
+        com = np.mean(current_positions, axis=0)
+        outward = current_positions[anchor_idx] - com
+    else:
+        nbr_vecs = current_positions[nbrs] - current_positions[anchor_idx]
+        nbr_norms = np.maximum(np.linalg.norm(nbr_vecs, axis=1, keepdims=True), 1e-12)
+        outward = -np.sum(nbr_vecs / nbr_norms, axis=0)
+
+    out_norm = float(np.linalg.norm(outward))
+    ray = random_unit_vector(rng)
+    if out_norm > 1e-8:
+        out_hat = outward / out_norm
+        if float(np.dot(ray, out_hat)) < 0.0:
+            ray = ray - 2.0 * float(np.dot(ray, out_hat)) * out_hat
+        ray = 0.65 * ray + 0.35 * out_hat
+        ray /= max(float(np.linalg.norm(ray)), 1e-12)
+    return anchor_idx, ray
 
 
 def _sample_connectivity_anchored_position(
     anchor_pos: np.ndarray,
     bond_distance: float,
     rng: np.random.Generator,
+    direction: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return a uniform random point on the sphere of radius ``bond_distance``."""
-    return anchor_pos + random_unit_vector(rng) * bond_distance
+    """Return a point at ``bond_distance`` from ``anchor_pos`` along ``direction``."""
+    ray = random_unit_vector(rng) if direction is None else direction
+    return anchor_pos + ray * bond_distance
 
 
 def _apply_growth_order_strategy(
@@ -473,23 +610,20 @@ def random_spherical(
     blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
     *,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> Atoms:
     """Place atoms randomly within a compact sphere, ensuring minimum distances.
 
-    Atoms are added iteratively with covalent-radii-based clash checks and
-    connectivity enforcement. For each retry attempt the algorithm slightly
-    relaxes the effective placement radius and distance thresholds within the
-    user-specified bounds to improve the chance of finding a valid connected
-    configuration. Placement order is sampled on each attempt (mass-biased by
-    default, exploratory otherwise); see
+    Atoms are added iteratively (via convex-hull and surface-anchored growth,
+    with a soft-sphere packing fallback) under covalent-radii-based clash
+    checks and connectivity enforcement. Placement order is sampled on each
+    retry attempt (mass-biased by default, exploratory otherwise); see
     :mod:`scgo.initialization.initialization_config`.
 
     When ``blmin_ratio`` is set (default: ``BLMIN_RATIO_DEFAULT``), placement
     and final validation enforce the same steric floor used by GA operators
-    (``ratio_of_covalent_radii`` / ``build_blmin``). Progressive placement
-    relaxation never drops below that floor. Pass ``blmin_ratio=None`` to
-    disable the GA floor and rely only on ``min_distance_factor``.
+    (``ratio_of_covalent_radii`` / ``build_blmin``). Pass ``blmin_ratio=None``
+    to disable the GA floor and rely only on ``min_distance_factor``.
 
     Args:
         composition: List of element symbols for the atoms.
@@ -540,7 +674,9 @@ def random_spherical(
     n_atoms = len(composition)
 
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
-    _raise_if_connectivity_below_steric_floor(connectivity_factor, steric_floor)
+    _raise_if_connectivity_below_steric_floor(
+        connectivity_factor, steric_floor, list(composition)
+    )
 
     if target_point_group is not None:
         # Lazy: assembly → analyze imports composition while this package
@@ -573,28 +709,30 @@ def random_spherical(
         result.info["scgo_validation_complete"] = True
         return result
 
-    # Retry logic for connectivity validation
+    cf_norm = normalize_connectivity_factor(connectivity_factor)
+
     for retry_attempt in range(max_connectivity_retries):
-        effective_prs = _effective_placement_scaling_for_retry(
-            placement_radius_scaling,
-            retry_attempt,
-            max_connectivity_retries,
+        ordered_symbols = _sample_atoms_to_add_order(list(composition), rng)
+        final_atoms = _pack_spherical_soft_spheres(
+            ordered_symbols,
+            cell_side,
+            rng,
             steric_floor=steric_floor,
+            placement_radius_scaling=placement_radius_scaling,
+            cf=cf_norm,
         )
-
-        new_atoms = Atoms()
-        new_atoms.set_cell([cell_side, cell_side, cell_side])
-
-        atoms_to_add = _sample_atoms_to_add_order(list(composition), rng)
-        final_atoms = _add_atoms_to_cluster_iteratively(
-            base_atoms=new_atoms,
-            atoms_to_add=atoms_to_add,
-            min_distance_factor=steric_floor,
-            placement_radius_scaling=effective_prs,
-            rng=rng,
-            connectivity_factor=connectivity_factor,
-            steric_floor=steric_floor,
-        )
+        if final_atoms is None:
+            new_atoms = Atoms()
+            new_atoms.set_cell([cell_side, cell_side, cell_side])
+            final_atoms = _add_atoms_to_cluster_iteratively(
+                base_atoms=new_atoms,
+                atoms_to_add=ordered_symbols,
+                min_distance_factor=steric_floor,
+                placement_radius_scaling=placement_radius_scaling,
+                rng=rng,
+                connectivity_factor=cf_norm,
+                steric_floor=steric_floor,
+            )
 
         if final_atoms is None:
             if retry_attempt == max_connectivity_retries - 1:
@@ -614,7 +752,12 @@ def random_spherical(
                 raise SCGOValidationError(error_msg)
             continue  # Try again with different random placement
 
-        final_atoms.center()
+        final_atoms.set_cell([cell_side, cell_side, cell_side])
+        if len(final_atoms) > 0:
+            final_atoms.translate(
+                np.full(3, 0.5 * float(cell_side), dtype=float)
+                - final_atoms.get_center_of_mass()
+            )
 
         validated_atoms, is_valid, _ = validate_cluster(
             final_atoms,
@@ -804,8 +947,8 @@ def _add_atoms_to_cluster_iteratively(
         placement_radius_scaling: Scaling for placement radius.
         rng: Random number generator.
         connectivity_factor: Factor for connectivity threshold.
-        steric_floor: Optional lower bound that progressive relaxation of the
-            clash threshold must never cross (e.g. the GA blmin ratio).
+        steric_floor: Optional covalent-radius steric floor enforced during
+            placement (e.g. the GA ``blmin`` ratio).
 
     Returns:
         A new Atoms object with all atoms added, or None if addition failed
@@ -824,6 +967,11 @@ def _add_atoms_to_cluster_iteratively(
     # Determine if we're creating a 2-atom cluster
     total_atoms = len(base_atoms) + len(atoms_to_add)
     is_two_atom_cluster = total_atoms == 2
+    steric_reference = steric_floor if steric_floor is not None else min_distance_factor
+    if not is_two_atom_cluster and total_atoms > 2:
+        clash_ref = effective_clash_factor(steric_reference)
+        if placement_radius_scaling * (1.0 + min(1.0, clash_ref)) < clash_ref:
+            return None
 
     # Handle first atom placement (always at origin)
     if not new_atoms:
@@ -867,6 +1015,33 @@ def _add_atoms_to_cluster_iteratively(
     )
 
 
+def _passes_existing_distance_gates(
+    candidate_pos: np.ndarray,
+    current_positions: np.ndarray,
+    min_allowed_dists: np.ndarray,
+    max_connectivity_dists: np.ndarray,
+    max_conn_r: float,
+    tree: KDTree | None,
+) -> bool:
+    """Return True when ``candidate_pos`` avoids clashes and bonds to existing atoms."""
+    if tree is not None:
+        query_r = max(float(np.max(min_allowed_dists)), max_conn_r)
+        neighbor_idx = np.asarray(
+            tree.query_ball_point(candidate_pos, query_r), dtype=int
+        )
+        if neighbor_idx.size == 0:
+            return False
+        dists = np.linalg.norm(current_positions[neighbor_idx] - candidate_pos, axis=1)
+        if np.any(dists < min_allowed_dists[neighbor_idx]):
+            return False
+        return bool(np.any(dists <= max_connectivity_dists[neighbor_idx]))
+
+    dists = np.linalg.norm(current_positions - candidate_pos, axis=1)
+    if np.any(dists < min_allowed_dists):
+        return False
+    return bool(np.any(dists <= max_connectivity_dists))
+
+
 def _add_atoms_single_mode(
     new_atoms: Atoms,
     atoms_to_add: list[str],
@@ -891,7 +1066,6 @@ def _add_atoms_single_mode(
     for atom_idx, atom_symbol in enumerate(atoms_to_add):
         atom_radius = radii_to_add[atom_symbol]
         new_pos = None
-        consecutive_failures = 0
 
         # Cache geometry across failed attempts; rebuild only after a successful append.
         n_current = len(new_atoms)
@@ -921,22 +1095,14 @@ def _add_atoms_single_mode(
             max_conn_r = 0.0
 
         tree = _connectivity_kdtree(current_positions)
-        use_kdtree = tree is not None
 
-        for attempt in range(max_attempts_per_atom):
-            attempt_ratio = (attempt + 1) / max_attempts_per_atom
-            effective_scaling, effective_min_distance = (
-                _compute_effective_placement_params(
-                    attempt_ratio,
-                    min_distance_factor,
-                    placement_radius_scaling,
-                    steric_floor=steric_floor,
-                )
-            )
+        effective_min_distance = (
+            steric_floor if steric_floor is not None else min_distance_factor
+        )
+        clash_scale = effective_clash_factor(effective_min_distance)
 
+        for _ in range(max_attempts_per_atom):
             if n_current > 0:
-                # Special handling for 2-atom clusters: bond length must respect
-                # both the steric floor and connectivity_factor (not raw r_i+r_j).
                 if is_two_atom_cluster and n_current == 1:
                     existing_radius = float(current_radii[0])
                     bond_distance, _, _ = compute_bond_distance_params(
@@ -946,7 +1112,6 @@ def _add_atoms_single_mode(
                         min_distance_factor,
                         placement_radius_scaling,
                         effective_min_distance=effective_min_distance,
-                        effective_scaling=effective_scaling,
                         existing_symbol=current_symbols[0],
                         new_symbol=atom_symbol,
                     )
@@ -955,9 +1120,6 @@ def _add_atoms_single_mode(
                         anchor_pos, bond_distance, rng
                     )
                 else:
-                    if effective_scaling < effective_min_distance:
-                        continue
-
                     bond_distance, min_dist, max_connectivity_dist = (
                         compute_bond_distance_params(
                             max_existing_radius,
@@ -966,11 +1128,9 @@ def _add_atoms_single_mode(
                             min_distance_factor,
                             placement_radius_scaling,
                             effective_min_distance=effective_min_distance,
-                            effective_scaling=effective_scaling,
                         )
                     )
 
-                    # Hull needs >=4 atoms; otherwise use the anchored fallback.
                     if n_current >= 4:
                         candidates = _generate_batch_positions_on_convex_hull(
                             new_atoms,
@@ -980,14 +1140,18 @@ def _add_atoms_single_mode(
                             min_connectivity_dist=min_dist,
                             max_connectivity_dist=max_connectivity_dist,
                             use_all_facets=False,
+                            min_distance_factor=effective_min_distance,
+                            new_atom_symbol=atom_symbol,
                             connectivity_factor=connectivity_factor,
                         )
                     else:
                         candidates = []
                     if not candidates:
-                        # Anchor on an existing atom so bond_distance is measured
-                        # from a real neighbor, not the COM.
-                        anchor_idx = int(rng.integers(n_current))
+                        anchor_idx, out_ray = (
+                            _select_outward_surface_anchor_and_direction(
+                                current_positions, current_radii, rng
+                            )
+                        )
                         anchor_pos = current_positions[anchor_idx]
                         anchor_radius = float(current_radii[anchor_idx])
                         anchor_bond_distance, _, _ = compute_bond_distance_params(
@@ -997,67 +1161,35 @@ def _add_atoms_single_mode(
                             min_distance_factor,
                             placement_radius_scaling,
                             effective_min_distance=effective_min_distance,
-                            effective_scaling=effective_scaling,
                             existing_symbol=current_symbols[anchor_idx],
                             new_symbol=atom_symbol,
                         )
                         candidate_pos = _sample_connectivity_anchored_position(
-                            anchor_pos, anchor_bond_distance, rng
+                            anchor_pos, anchor_bond_distance, rng, direction=out_ray
                         )
                     else:
                         candidate_pos = candidates[0]
 
-                clash_scale = effective_clash_factor(effective_min_distance)
                 min_allowed_dists = (current_radii + atom_radius) * clash_scale
-
-                if use_kdtree and tree is not None:
-                    query_r = max(float(np.max(min_allowed_dists)), max_conn_r)
-                    neighbor_idx = np.asarray(
-                        tree.query_ball_point(candidate_pos, query_r), dtype=int
-                    )
-                    if neighbor_idx.size == 0:
-                        consecutive_failures += 1
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                            break
-                        continue
-                    dists = np.linalg.norm(
-                        current_positions[neighbor_idx] - candidate_pos, axis=1
-                    )
-                    if np.any(dists < min_allowed_dists[neighbor_idx]):
-                        consecutive_failures += 1
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                            break
-                        continue
-                    if not np.any(dists <= max_connectivity_dists[neighbor_idx]):
-                        consecutive_failures += 1
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                            break
-                        continue
-                else:
-                    dists = np.linalg.norm(current_positions - candidate_pos, axis=1)
-                    if np.any(dists < min_allowed_dists):
-                        consecutive_failures += 1
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                            break
-                        continue
-                    if not np.any(dists <= max_connectivity_dists):
-                        consecutive_failures += 1
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                            break
-                        continue
+                if not _passes_existing_distance_gates(
+                    candidate_pos,
+                    current_positions,
+                    min_allowed_dists,
+                    max_connectivity_dists,
+                    max_conn_r,
+                    tree,
+                ):
+                    continue
             else:
                 candidate_pos = np.array([0.0, 0.0, 0.0])
 
             new_pos = candidate_pos
-            consecutive_failures = 0  # Reset on success
             break
 
         if new_pos is None:
             current_count = len(new_atoms)
             total_target = len(base_atoms) + len(atoms_to_add)
-            attempts_made = min(attempt + 1, max_attempts_per_atom)
-            early_term = consecutive_failures >= MAX_CONSECUTIVE_FAILURES
-            reason = "early termination" if early_term else f"{attempts_made} attempts"
+            reason = f"{max_attempts_per_atom} attempts"
 
             # Get current composition state
             remaining_atoms = atoms_to_add[atom_idx:]
@@ -1183,14 +1315,10 @@ def _add_atoms_batch_mode(
             _record_placement_failure(error_msg)
             return None
 
-        # Progressive relaxation for batch attempts
-        attempt_ratio = batch_attempt / max_batch_attempts
-        effective_scaling, effective_min_distance = _compute_effective_placement_params(
-            attempt_ratio,
-            min_distance_factor,
-            placement_radius_scaling,
-            steric_floor=steric_floor,
+        effective_min_distance = (
+            steric_floor if steric_floor is not None else min_distance_factor
         )
+        effective_scaling = max(placement_radius_scaling, effective_min_distance)
 
         current_positions = new_atoms.get_positions()
 
@@ -1257,7 +1385,6 @@ def _add_atoms_batch_mode(
                 conn_by_symbol[sym] = (thresholds, float(np.max(thresholds)))
 
         tree = _connectivity_kdtree(current_positions)
-        use_kdtree = tree is not None
 
         accepted_positions = np.empty((len(atoms_to_place), 3), dtype=float)
         accepted_radii = np.empty(len(atoms_to_place), dtype=float)
@@ -1270,30 +1397,15 @@ def _add_atoms_batch_mode(
             if len(current_positions) > 0:
                 min_allowed_dists = (current_radii + atom_radius) * clash_scale
                 max_connectivity_dists, max_conn_r = conn_by_symbol[atom_symbol]
-                if use_kdtree and tree is not None:
-                    query_r = max(float(np.max(min_allowed_dists)), max_conn_r)
-                    neighbor_idx = np.asarray(
-                        tree.query_ball_point(candidate_pos, query_r), dtype=int
-                    )
-                    if neighbor_idx.size == 0:
-                        continue
-                    dists_to_existing = np.linalg.norm(
-                        current_positions[neighbor_idx] - candidate_pos, axis=1
-                    )
-                    if np.any(dists_to_existing < min_allowed_dists[neighbor_idx]):
-                        continue
-                    if not np.any(
-                        dists_to_existing <= max_connectivity_dists[neighbor_idx]
-                    ):
-                        continue
-                else:
-                    dists_to_existing = np.linalg.norm(
-                        current_positions - candidate_pos, axis=1
-                    )
-                    if np.any(dists_to_existing < min_allowed_dists):
-                        continue  # Clash with existing atoms
-                    if not np.any(dists_to_existing <= max_connectivity_dists):
-                        continue  # Too far for connectivity
+                if not _passes_existing_distance_gates(
+                    candidate_pos,
+                    current_positions,
+                    min_allowed_dists,
+                    max_connectivity_dists,
+                    max_conn_r,
+                    tree,
+                ):
+                    continue
 
             # Greedily check clashes against already-accepted candidates in this batch
             if n_accepted > 0:

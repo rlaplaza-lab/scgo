@@ -1,22 +1,32 @@
+"""Tests for shared GA helpers, storage validation, metadata, and result collection."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
 from ase_ga.utilities import get_all_atom_types
+from numpy.random import Generator
 
 from scgo.algorithms.ga_common import (
     setup_diversity_scorer,
+    slab_ga_metadata_extras,
     validate_structure_for_ga_storage,
 )
+from scgo.algorithms.result_collection import collect_run_minima
 from scgo.database import close_data_connection, setup_database
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin_from_zs
+from scgo.initialization.atomic_radii import build_blmin_from_zs, pair_vdw_threshold
+from scgo.metadata.atoms import get_tag, set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import create_deposited_cluster_batch
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.surface.presets import make_n_doped_graphite_surface_config
 from scgo.surface.validation import (
-    _STACKING_GAP_RUMPLE_FACTOR,
+    _DISPERSION_STACKING_VDW_SCALE,
     layer_stacking_cutoff_from_template,
 )
 from scgo.system_types import (
@@ -24,10 +34,13 @@ from scgo.system_types import (
     StructureValidationPolicy,
     validate_structure_for_system_type,
 )
+from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import get_logger
 
 
-def test_setup_diversity_scorer_uses_base_dir(tmp_path, rng, monkeypatch):
+def test_setup_diversity_scorer_uses_base_dir(
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Ensure setup_diversity_scorer resolves reference DBs from base_dir."""
     searches = tmp_path / "Pt3_searches"
     run_dir = searches / "run_001"
@@ -270,7 +283,13 @@ def test_layer_stacking_cutoff_follows_template_physics() -> None:
         np.min(graphite.slab.positions[n_fixed:, axis])
         - np.max(graphite.slab.positions[:n_fixed, axis])
     )
-    assert g_cut == pytest.approx(gap * _STACKING_GAP_RUMPLE_FACTOR, rel=0.05)
+    syms = graphite.slab.get_chemical_symbols()
+    expected_vdw = max(
+        pair_vdw_threshold(sa, sb, scale=_DISPERSION_STACKING_VDW_SCALE)
+        for sa in set(syms[:n_fixed])
+        for sb in set(syms[n_fixed:])
+    )
+    assert g_cut == pytest.approx(max(expected_vdw, gap * 1.15), rel=1e-6)
 
     pt = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
     pt.pbc = [True, True, False]
@@ -401,3 +420,92 @@ def test_extract_constraint_index_lists_empty_and_deduplicates_bonds() -> None:
     dimer.set_constraint([FixBondLengths([(0, 1), (1, 0), (0, -1)])])
     extracted = extract_constraint_index_lists(dimer)
     assert extracted["fix_bond_lengths_pairs"] == [[0, 1]]
+
+
+class _FakeDA:
+    def __init__(self, candidates: list[Atoms]) -> None:
+        self._candidates = candidates
+
+    def get_all_relaxed_candidates(self) -> list[Atoms]:
+        return list(self._candidates)
+
+
+def _cand(
+    energy: float,
+    *,
+    run_id: str | None = None,
+    ga_eligible: bool | None = None,
+) -> Atoms:
+    atoms = Atoms("Pt2", positions=[[0, 0, 0], [1.0, 0, 0]])
+    set_tags(atoms, raw_score=-energy, potential_energy=energy)
+    if run_id is not None:
+        set_tags(atoms, run_id=run_id)
+    if ga_eligible is not None:
+        set_tags(atoms, ga_eligible=ga_eligible)
+    return atoms
+
+
+def test_collect_run_minima_filters_run_id_and_ga_eligible() -> None:
+    cands = [
+        _cand(-1.0, run_id="run_a", ga_eligible=True),
+        _cand(-2.0, run_id="run_b", ga_eligible=True),
+        _cand(-0.5, run_id="run_a", ga_eligible=False),
+        _cand(-3.0, run_id="run_a"),
+    ]
+    minima = collect_run_minima(
+        _FakeDA(cands),  # type: ignore[arg-type]
+        run_id="run_a",
+        ga_eligible_default=True,
+    )
+    assert len(minima) == 2
+    energies = {e for e, _ in minima}
+    assert energies == {
+        extract_energy_from_atoms(cands[0]),
+        extract_energy_from_atoms(cands[3]),
+    }
+
+
+def test_collect_run_minima_ga_default_excludes_untagged() -> None:
+    cands = [
+        _cand(-1.0, run_id="run_a", ga_eligible=True),
+        _cand(-2.0, run_id="run_a"),
+    ]
+    minima = collect_run_minima(
+        _FakeDA(cands),  # type: ignore[arg-type]
+        run_id="run_a",
+        ga_eligible_default=False,
+    )
+    assert len(minima) == 1
+    assert minima[0][0] == extract_energy_from_atoms(cands[0])
+
+
+def test_slab_ga_metadata_extras_empty_without_surface() -> None:
+    assert slab_ga_metadata_extras(None, 4, "gas_cluster") == {
+        "system_type": "gas_cluster"
+    }
+    slab = Atoms("Pt2", positions=[[0, 0, 0], [2.0, 0, 0]], cell=[20, 20, 20], pbc=True)
+    cfg = SurfaceSystemConfig(slab=slab)
+    assert slab_ga_metadata_extras(cfg, 0, "surface_cluster") == {
+        "system_type": "surface_cluster"
+    }
+
+
+def test_slab_ga_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
+    slab = pt_slab_small
+    cfg = SurfaceSystemConfig(slab=slab)
+    n_slab = len(slab)
+    ads = Atoms(
+        "Pt",
+        positions=[[0, 0, 3.0]],
+        cell=slab.get_cell(),
+        pbc=slab.get_pbc(),
+    )
+    combined = slab + ads
+    extra = slab_ga_metadata_extras(cfg, n_slab, "surface_cluster_adsorbate")
+    set_tags(combined, run_id="run_test", **extra)
+    assert get_tag(combined, "n_slab_atoms") == n_slab
+    assert get_tag(combined, "system_type") == "surface_cluster_adsorbate"
+    assert (
+        get_tag(combined, "slab_chemical_symbols_json") == slab.get_chemical_symbols()
+    )
+    assert get_tag(combined, "run_id") == "run_test"

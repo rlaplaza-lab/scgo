@@ -16,11 +16,18 @@ ROTATION_AXIS_TOLERANCE: float = 1e-10
 DEGENERATE_AXIS: np.ndarray = np.array([0.0, 0.0, 1.0])
 
 
-def normalize_or(v: np.ndarray, *, tol: float = 1e-12) -> np.ndarray:
-    """Return ``v / ||v||``, or ``[0, 0, 1]`` when ``||v|| < tol``."""
+def normalize_or(
+    v: np.ndarray,
+    *,
+    tol: float = 1e-12,
+    fallback: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return ``v / ||v||``, or ``fallback`` (default ``[0, 0, 1]``) when ``||v|| < tol``."""
     arr = np.asarray(v, dtype=float)
     norm = float(np.linalg.norm(arr))
     if norm < tol:
+        if fallback is not None:
+            return np.array(fallback, dtype=float, copy=True)
         return DEGENERATE_AXIS.copy()
     return arr / norm
 
@@ -241,10 +248,78 @@ def unwrap_fragment_positions(
     return unwrapped
 
 
+def in_plane_mic_distance_sq(
+    pos_a: np.ndarray,
+    pos_b: np.ndarray,
+    cell: Any = None,
+    pbc: Any = None,
+    *,
+    surface_normal_axis: int = 2,
+) -> np.ndarray:
+    """Pairwise squared in-plane distances ``(len(pos_a), len(pos_b))`` honoring 2D PBC MIC.
+
+    First folds fractional coordinates into ``[-0.5, 0.5]^2`` (handling unwrapped
+    inputs arbitrary cells away) and, when the in-plane lattice vectors are
+    non-orthogonal (e.g. 60°/120° hexagonal slabs), evaluates integer Voronoi
+    neighbor shifts so diagonal periodic minimum images are never missed.
+    """
+    validate_surface_normal_axis(surface_normal_axis)
+    axis = int(surface_normal_axis)
+    in_plane = [ax for ax in range(3) if ax != axis]
+    a_arr = np.asarray(pos_a, dtype=float)
+    b_arr = np.asarray(pos_b, dtype=float)
+    a_2d = a_arr[:, in_plane] if a_arr.shape[1] == 3 else a_arr
+    b_2d = b_arr[:, in_plane] if b_arr.shape[1] == 3 else b_arr
+    if len(a_2d) == 0 or len(b_2d) == 0:
+        return np.zeros((len(a_2d), len(b_2d)), dtype=float)
+
+    if cell is not None and pbc is not None:
+        cell_arr = np.asarray(cell, dtype=float)
+        pbc_arr = np.asarray(pbc, dtype=bool)
+        cell_2d = (
+            cell_arr[np.ix_(in_plane, in_plane)]
+            if cell_arr.shape == (3, 3)
+            else cell_arr
+        )
+        pbc_2d = pbc_arr[in_plane] if pbc_arr.size == 3 else pbc_arr
+        det_2d = abs(float(np.linalg.det(cell_2d))) if cell_2d.shape == (2, 2) else 0.0
+        if det_2d > 1e-8 and bool(np.any(pbc_2d)):
+            inv_2d = np.linalg.inv(cell_2d)
+            df = (a_2d @ inv_2d)[:, None, :] - (b_2d @ inv_2d)[None, :, :]
+            for k_ax in range(2):
+                if pbc_2d[k_ax]:
+                    df[..., k_ax] -= np.round(df[..., k_ax])
+            best_sq = np.sum((df @ cell_2d) ** 2, axis=2)
+            # Orthogonal or single-periodic-axis cells are already exact after fractional rounding.
+            if abs(float(np.dot(cell_2d[0], cell_2d[1]))) <= 1e-8 or not bool(
+                np.all(pbc_2d)
+            ):
+                return best_sq
+            recip_2d = inv_2d.T
+            altitudes = 1.0 / np.maximum(np.linalg.norm(recip_2d, axis=1), 1e-12)
+            diag_bound = 0.5 * float(
+                np.linalg.norm(cell_2d[0]) + np.linalg.norm(cell_2d[1])
+            )
+            s_max_0 = max(1, min(3, int(np.ceil(diag_bound / float(altitudes[0])))))
+            s_max_1 = max(1, min(3, int(np.ceil(diag_bound / float(altitudes[1])))))
+            for s0 in range(-s_max_0, s_max_0 + 1):
+                for s1 in range(-s_max_1, s_max_1 + 1):
+                    if s0 == 0 and s1 == 0:
+                        continue
+                    shift_cart = s0 * cell_2d[0] + s1 * cell_2d[1]
+                    cand_sq = np.sum((df @ cell_2d + shift_cart) ** 2, axis=2)
+                    best_sq = np.minimum(best_sq, cand_sq)
+            return best_sq
+
+    diff_xy = a_2d[:, None, :] - b_2d[None, :, :]
+    return np.sum(diff_xy * diff_xy, axis=2)
+
+
 __all__ = [
     "DEGENERATE_AXIS",
     "ROTATION_AXIS_TOLERANCE",
     "append_unique_unit_vector",
+    "in_plane_mic_distance_sq",
     "kabsch_rotation",
     "kabsch_rotation_in_plane",
     "mic_displacement",

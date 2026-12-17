@@ -1,11 +1,19 @@
-"""Symmetry hooks used by GA mutations and basin hopping."""
+"""Symmetry operators, constraints, and GA hooks used by GA and basin hopping."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.emt import EMT
+from ase.db import connect
+from numpy.random import Generator
 
+from scgo.algorithms import ga_go
 from scgo.algorithms.ga_common import (
     apply_unary_exploration,
     create_ga_pairing,
@@ -26,8 +34,11 @@ from scgo.symmetry.constraints import (
     attach_point_group_constraint,
     strip_point_group_constraints,
 )
+from scgo.symmetry.fragment_moves import mutate_core_fragment
+from scgo.symmetry.metadata import read_symmetry_tags
 from scgo.symmetry.operators import (
     DualSymmetricPairing,
+    FragmentThenStructuralPairing,
     SymmetricCoreMutation,
     SymmetryFragmentMutation,
     SymmetryFragmentPairing,
@@ -36,12 +47,15 @@ from scgo.symmetry.operators import (
     operator_symmetry_active,
     preserve_mutant_symmetry,
     stamp_operator_symmetry,
+    stamp_pairing_symmetry,
 )
 from scgo.symmetry.policy import contains_required_point_group, normalize_point_group
 from scgo.symmetry.representatives import (
+    _match_reps_by_element_and_shell,
     displace_core_representatives_along_free_axes,
 )
 from scgo.utils.mutation_weights import get_adaptive_mutation_config
+from scgo.utils.rng_helpers import ensure_rng
 from tests.helpers import water_c2v_atoms
 from tests.symmetry_fixtures import (
     SYMMETRY_BREATHING_PARENT_RMSD_MIN,
@@ -51,6 +65,8 @@ from tests.symmetry_fixtures import (
     SYMMETRY_FRAGMENT_MUTATION_CASES,
     SYMMETRY_FRAGMENT_MUTATION_MIN_SUCCESS,
     SYMMETRY_FRAGMENT_MUTATION_PARENT_RMSD_MIN,
+    SYMMETRY_GA_SMOKE_CASES,
+    SYMMETRY_INIT_MEAN_RMSD_MIN,
     SYMMETRY_LARGE_CASES,
     SYMMETRY_MUTATION_ALLOY_CASES,
     SYMMETRY_MUTATION_CHILD_PAIR_RMSD_MIN,
@@ -100,12 +116,12 @@ def _prepare_parent(atoms: Atoms, confid: int = 1) -> Atoms:
     return parent
 
 
-def _permissive_blmin(symbols: list[str]) -> dict:
-    zs = sorted({Atoms(s).numbers[0] for s in set(symbols)})
+def _permissive_blmin(symbols: list[str]) -> dict[tuple[int, int], float]:
+    zs = sorted({int(Atoms(s).numbers[0]) for s in set(symbols)})
     return {(z1, z2): 0.4 for z1 in zs for z2 in zs}
 
 
-def _stamp(op, point_group: str, *, rmsd_max: float = 1.0) -> None:
+def _stamp(op: Any, point_group: str, *, rmsd_max: float = 1.0) -> None:
     stamp_operator_symmetry(
         [op],
         system_type="gas_cluster",
@@ -118,7 +134,9 @@ def _stamp(op, point_group: str, *, rmsd_max: float = 1.0) -> None:
     )
 
 
-def _mutation_success_count(op_factory, parent: Atoms, point_group: str) -> int:
+def _mutation_success_count(
+    op_factory: Callable[[Generator], Any], parent: Atoms, point_group: str
+) -> int:
     ok = 0
     for attempt in range(_MUTATION_TRIALS):
         op = op_factory(np.random.default_rng(1000 + attempt * 17))
@@ -171,8 +189,9 @@ def test_bh_representative_moves_only_for_exact_gas() -> None:
     )
 
 
-def test_exact_gas_broken_tag_does_not_accept_cartesian_kick(rng) -> None:
+def test_exact_gas_broken_tag_does_not_accept_cartesian_kick(rng: Generator) -> None:
     """preserve_mutant_symmetry must snap or reject, not return a broken kick."""
+    _ = rng
     atoms = water_c2v_atoms()
     set_tags(atoms, point_group_broken=True, target_point_group="C2v")
     kick = atoms.copy()
@@ -190,7 +209,7 @@ def test_exact_gas_broken_tag_does_not_accept_cartesian_kick(rng) -> None:
     assert preserved is None
 
 
-def test_move_core_representatives_preserves_c2v(rng) -> None:
+def test_move_core_representatives_preserves_c2v(rng: Generator) -> None:
     atoms = water_c2v_atoms()
 
     moved = displace_core_representatives_along_free_axes(
@@ -213,7 +232,7 @@ def test_move_core_representatives_preserves_c2v(rng) -> None:
     _assert_pg_contains(preserved, "C2v")
 
 
-def test_free_axis_move_rejects_cartesian_off_axis_kick(rng) -> None:
+def test_free_axis_move_rejects_cartesian_off_axis_kick(rng: Generator) -> None:
     """A free-axis move must change geometry and keep O on the C2 axis."""
     atoms = water_c2v_atoms()
     before = atoms.get_positions().copy()
@@ -260,7 +279,7 @@ def test_free_axis_move_rejects_cartesian_off_axis_kick(rng) -> None:
     ids=case_ids(SYMMETRY_CLUSTER_CASES),
 )
 def test_move_core_representatives_preserves_matrix_pg(
-    case: SymmetryClusterCase, rng
+    case: SymmetryClusterCase, rng: Generator
 ) -> None:
     atoms = build_case_cluster(case, rng)
     _assert_pg_contains(atoms, case.point_group)
@@ -290,14 +309,16 @@ def test_move_core_representatives_preserves_matrix_pg(
     SYMMETRY_MUTATION_GA_CASES,
     ids=case_ids(SYMMETRY_MUTATION_GA_CASES),
 )
-def test_breathing_preserves_pg_high_success(case: SymmetryClusterCase, rng) -> None:
+def test_breathing_preserves_pg_high_success(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     """Isotropic breathing should keep the target PG on most trials."""
     composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
     n_top = len(parent)
     blmin = _permissive_blmin(composition)
 
-    def _factory(op_rng):
+    def _factory(op_rng: Generator) -> BreathingMutation:
         return BreathingMutation(
             blmin,
             n_top,
@@ -320,7 +341,7 @@ def test_breathing_preserves_pg_high_success(case: SymmetryClusterCase, rng) -> 
     ids=case_ids(SYMMETRY_RATTLE_SUCCESS_CASES),
 )
 def test_rattle_preserves_pg_on_low_order_groups(
-    case: SymmetryClusterCase, rng
+    case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """Full-atom rattle re-symmetrizes for Cs/C2v often enough to require success."""
     composition = composition_list(case)
@@ -328,7 +349,7 @@ def test_rattle_preserves_pg_on_low_order_groups(
     n_top = len(parent)
     blmin = _permissive_blmin(composition)
 
-    def _factory(op_rng):
+    def _factory(op_rng: Generator) -> RattleMutation:
         return RattleMutation(
             blmin,
             n_top,
@@ -352,7 +373,7 @@ def test_rattle_preserves_pg_on_low_order_groups(
     ),
 )
 def test_rattle_on_high_order_pg_never_reduces_symmetry(
-    case: SymmetryClusterCase, rng
+    case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """Oh/Td full-atom rattle usually declines; accepted children must keep PG.
 
@@ -403,12 +424,13 @@ def test_rattle_on_high_order_pg_never_reduces_symmetry(
 )
 @pytest.mark.parametrize("op_name", ["permutation", "shell_swap"])
 def test_stamped_alloy_mutations_do_not_reduce_pg(
-    case: SymmetryClusterCase, op_name: str, rng
+    case: SymmetryClusterCase, op_name: str, rng: Generator
 ) -> None:
     composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
     n_top = len(parent)
     blmin = build_blmin(composition, ratio=0.5)
+    op: Any
     if op_name == "permutation":
         op = CustomPermutationMutation(
             n_top,
@@ -459,7 +481,7 @@ def test_stamped_alloy_mutations_do_not_reduce_pg(
     ids=case_ids(SYMMETRY_LARGE_CASES),
 )
 def test_large_cluster_breathing_and_representatives(
-    case: SymmetryClusterCase, rng
+    case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """~100-atom Oh: representative moves + breathing must keep the point group."""
     atoms = build_case_cluster(case, rng, max_attempts=40)
@@ -488,7 +510,7 @@ def test_large_cluster_breathing_and_representatives(
     parent = _prepare_parent(atoms)
     blmin = _permissive_blmin(composition_list(case))
 
-    def _factory(op_rng):
+    def _factory(op_rng: Generator) -> BreathingMutation:
         # Wider than default min_scale_delta so candidates are not identity-declined.
         return BreathingMutation(
             blmin,
@@ -511,11 +533,14 @@ class _DummyFinalizeOp:
     n_top = 3
     allow_disconnected_mobile = True
 
-    def initialize_individual(self, parent, mutant):
+    def initialize_individual(self, parent: Atoms, mutant: Atoms) -> Atoms:
+        _ = (parent, mutant)
         raise AssertionError("identity after preserve must not initialize")
 
 
-def test_finalize_rejects_identity_after_preserve(monkeypatch) -> None:
+def test_finalize_rejects_identity_after_preserve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     parent = _prepare_parent(water_c2v_atoms())
     mutant = parent.copy()
     mutant.positions[0] += 0.2
@@ -528,10 +553,10 @@ def test_finalize_rejects_identity_after_preserve(monkeypatch) -> None:
     assert child is None
 
 
-def test_unary_exploration_calls_preserve(monkeypatch) -> None:
+def test_unary_exploration_calls_preserve(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
-    def _fake_preserve(mutant, creator=None, **_k):
+    def _fake_preserve(mutant: Atoms, creator: Any = None, **_k: Any) -> Atoms:
         seen.append(creator)
         return mutant
 
@@ -540,12 +565,13 @@ def test_unary_exploration_calls_preserve(monkeypatch) -> None:
     )
 
     class _KickOp:
-        def mutate_few_atom_kick(self, atoms):
+        def mutate_few_atom_kick(self, atoms: Atoms) -> Atoms:
             out = atoms.copy()
             out.positions[0] += 0.2
             return out
 
-        def mutate_twist(self, atoms):
+        def mutate_twist(self, atoms: Atoms) -> Atoms | None:
+            _ = atoms
             return None
 
     op = _KickOp()
@@ -572,7 +598,7 @@ _EXACT_GAS_OPERATOR_CASES: tuple[SymmetryClusterCase, ...] = (
     ids=case_ids(_EXACT_GAS_OPERATOR_CASES),
 )
 def test_exact_gas_operators_preserve_point_group(
-    case: SymmetryClusterCase, rng
+    case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """Exact-gas GA uses dual AU pairing + AU/fragment mutations and keeps the PG.
 
@@ -638,7 +664,7 @@ def test_exact_gas_operators_preserve_point_group(
     assert sorted(mutant.get_chemical_symbols()) == sorted(composition)
 
 
-def test_surface_with_target_keeps_cartesian_operators(rng) -> None:
+def test_surface_with_target_keeps_cartesian_operators(rng: Generator) -> None:
     """Soft surface modes must not install SymmetricCore* / fragment operators."""
     from scgo.symmetry.policy import enforce_exact_symmetry
 
@@ -693,7 +719,7 @@ def test_surface_with_target_keeps_cartesian_operators(rng) -> None:
     assert len(ops) > 1
 
 
-def test_unconstrained_gas_registers_symmetry_fragment_ops(rng) -> None:
+def test_unconstrained_gas_registers_symmetry_fragment_ops(rng: Generator) -> None:
     """Bare gas without a target registers fragment and operator mutations."""
     composition = ["Pt", "Pt", "Pt"]
     blmin = build_blmin(composition)
@@ -732,7 +758,9 @@ def test_exact_gas_adaptive_weights_are_two_key_table() -> None:
         assert weights == {"rattle": 0.6, "symmetry_fragment": 0.4}
 
 
-def test_dual_symmetric_pairing_falls_back_when_fragment_unavailable(rng) -> None:
+def test_dual_symmetric_pairing_falls_back_when_fragment_unavailable(
+    rng: Generator,
+) -> None:
     """Single-orbit cores cannot fragment-exchange; mixer must still blend."""
     from scgo.symmetry.operators import SymmetricCorePairing
 
@@ -784,7 +812,9 @@ def test_dual_symmetric_pairing_falls_back_when_fragment_unavailable(rng) -> Non
     SYMMETRY_FRAGMENT_EXCHANGE_CASES,
     ids=case_ids(SYMMETRY_FRAGMENT_EXCHANGE_CASES),
 )
-def test_fragment_exchange_preserves_target_pg(case: SymmetryClusterCase, rng) -> None:
+def test_fragment_exchange_preserves_target_pg(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     """Fragment exchange keeps the target PG and stays off either parent clone."""
     composition = composition_list(case)
     parent_a = _prepare_parent(build_case_cluster(case, rng))
@@ -851,7 +881,9 @@ def test_fragment_exchange_preserves_target_pg(case: SymmetryClusterCase, rng) -
     SYMMETRY_FRAGMENT_MUTATION_CASES,
     ids=case_ids(SYMMETRY_FRAGMENT_MUTATION_CASES),
 )
-def test_fragment_mutation_preserves_target_pg(case: SymmetryClusterCase, rng) -> None:
+def test_fragment_mutation_preserves_target_pg(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     """Fragment mutation keeps the target group and clears a geometry-scale floor."""
     composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
@@ -892,7 +924,7 @@ def test_fragment_mutation_preserves_target_pg(case: SymmetryClusterCase, rng) -
         )
 
 
-def test_operator_mutation_rejects_when_target_set(rng) -> None:
+def test_operator_mutation_rejects_when_target_set(rng: Generator) -> None:
     """Operator-drop mutation is disabled under an exact target point group."""
     case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "Pt6_Oh")
     parent = _prepare_parent(build_case_cluster(case, rng))
@@ -913,7 +945,9 @@ def test_operator_mutation_rejects_when_target_set(rng) -> None:
     SYMMETRY_OPERATOR_DROP_CASES,
     ids=case_ids(SYMMETRY_OPERATOR_DROP_CASES),
 )
-def test_operator_mutation_drops_to_subgroup(case: SymmetryClusterCase, rng) -> None:
+def test_operator_mutation_drops_to_subgroup(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     """Without a target, operator mutation rebuilds under a listed subgroup."""
     composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
@@ -966,7 +1000,7 @@ def test_operator_mutation_drops_to_subgroup(case: SymmetryClusterCase, rng) -> 
     ids=case_ids(SYMMETRY_OPERATOR_DIVERSITY_CASES),
 )
 def test_symmetric_core_mutation_diverse_and_preserves_pg(
-    case: SymmetryClusterCase, rng
+    case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """AU free-axis mutation must change geometry while keeping the target PG."""
     composition = composition_list(case)
@@ -1100,7 +1134,9 @@ def _ensure_pairing_parents(
     SYMMETRY_PAIRING_BLEND_CASES,
     ids=case_ids(SYMMETRY_PAIRING_BLEND_CASES),
 )
-def test_blend_core_representatives_succeeds(case: SymmetryClusterCase, rng) -> None:
+def test_blend_core_representatives_succeeds(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     """Multi-orbit AU blend must return a child (no silent None / unary kick)."""
     from scgo.symmetry.representatives import blend_core_representatives
 
@@ -1132,7 +1168,7 @@ def test_blend_core_representatives_succeeds(case: SymmetryClusterCase, rng) -> 
     ids=case_ids(SYMMETRY_PAIRING_BLEND_CASES),
 )
 def test_symmetric_core_pairing_diverse_and_preserves_pg(
-    case: SymmetryClusterCase, rng
+    case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """AU blend pairing must keep PG, change both parents, and not count unary kicks."""
     from scgo.symmetry.operators import SymmetricCorePairing
@@ -1196,7 +1232,9 @@ def test_symmetric_core_pairing_diverse_and_preserves_pg(
     SYMMETRY_OPERATOR_DIVERSITY_CASES,
     ids=case_ids(SYMMETRY_OPERATOR_DIVERSITY_CASES),
 )
-def test_breathing_diverse_and_preserves_pg(case: SymmetryClusterCase, rng) -> None:
+def test_breathing_diverse_and_preserves_pg(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     """Breathing must change scale (non-zero RMSD) on accepted children."""
     composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
@@ -1234,7 +1272,7 @@ def test_breathing_diverse_and_preserves_pg(case: SymmetryClusterCase, rng) -> N
     # child↔child diversity is not expected for a fixed parent.
 
 
-def test_strip_point_group_constraints(rng) -> None:
+def test_strip_point_group_constraints(rng: Generator) -> None:
     case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "Pt6_Oh")
     atoms = build_case_cluster(case, rng)
     assert attach_point_group_constraint(atoms, point_group="Oh", tol=SYMMETRY_TEST_TOL)
@@ -1243,10 +1281,8 @@ def test_strip_point_group_constraints(rng) -> None:
     assert not any(isinstance(c, PointGroupProjection) for c in atoms.constraints)
 
 
-def test_ase_batch_relaxer_strips_pg_constraint(rng) -> None:
+def test_ase_batch_relaxer_strips_pg_constraint(rng: Generator) -> None:
     """ASE DB cannot deserialize PointGroupProjection; relaxer must strip it."""
-    from ase.calculators.emt import EMT
-
     from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
 
     case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "Pt6_Oh")
@@ -1264,8 +1300,7 @@ def test_ase_batch_relaxer_strips_pg_constraint(rng) -> None:
     _assert_pg_contains(relaxed, "Oh")
 
 
-def test_point_group_projection_keeps_oh_during_ase_relax(rng) -> None:
-    from ase.calculators.emt import EMT
+def test_point_group_projection_keeps_oh_during_ase_relax(rng: Generator) -> None:
     from ase.optimize import FIRE
 
     from scgo.utils.helpers import perform_local_relaxation
@@ -1287,7 +1322,9 @@ def test_point_group_projection_keeps_oh_during_ase_relax(rng) -> None:
     _assert_pg_contains(atoms, "Oh", tol=SYMMETRY_TEST_TOL)
 
 
-def test_point_group_projection_repairs_and_restores_broken_step(rng) -> None:
+def test_point_group_projection_repairs_and_restores_broken_step(
+    rng: Generator,
+) -> None:
     """Constraint snaps a mild break at attach and restores an unselectable step."""
     case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "PtAu4_Td")
     atoms = build_case_cluster(case, rng)
@@ -1311,9 +1348,8 @@ def test_point_group_projection_repairs_and_restores_broken_step(rng) -> None:
     assert np.allclose(proposed, before, atol=1e-8)
 
 
-def test_projection_keeps_pg_on_perturbed_alloy_emt_relax(rng) -> None:
+def test_projection_keeps_pg_on_perturbed_alloy_emt_relax(rng: Generator) -> None:
     """With constraint, EMT FIRE stays in Td; without it a hard break leaves Td."""
-    from ase.calculators.emt import EMT
     from ase.optimize import FIRE
 
     from scgo.utils.helpers import perform_local_relaxation
@@ -1408,7 +1444,7 @@ def test_reseed_dual_symmetric_pairing_rng() -> None:
     assert after_b != seed0
 
 
-def test_dinfh_blend_keeps_distinct_shells(monkeypatch) -> None:
+def test_dinfh_blend_keeps_distinct_shells(monkeypatch: pytest.MonkeyPatch) -> None:
     """Dinfh AU blend must zip unique axial shells, not collapse onto one radius."""
     import scgo.symmetry.representatives as reps
 
@@ -1456,13 +1492,12 @@ def test_dinfh_blend_keeps_distinct_shells(monkeypatch) -> None:
         {round(abs(float(z) - com_z), 6) for z in zs if abs(z - com_z) > 1e-8}
     )
     # Unique match: shells {1,3} with {1.2,5} at weight 0.5 -> {1.1, 4.0}.
-    # The buggy nearest-radius reuse collapsed both onto ~{1.1, 2.1}.
     assert len(radii) == 2
     assert radii[0] == pytest.approx(1.1, abs=0.05)
     assert radii[1] == pytest.approx(4.0, abs=0.05)
 
 
-def test_write_core_positions_bypasses_point_group_constraint(rng) -> None:
+def test_write_core_positions_bypasses_point_group_constraint(rng: Generator) -> None:
     """Core rewrites must not be silently restored by PointGroupProjection."""
     from scgo.symmetry.representatives import _write_core_positions
 
@@ -1475,10 +1510,8 @@ def test_write_core_positions_bypasses_point_group_constraint(rng) -> None:
     assert np.allclose(out.get_positions(), requested, atol=1e-8)
 
 
-def test_ase_batch_relaxer_survives_off_group_structure(rng) -> None:
+def test_ase_batch_relaxer_survives_off_group_structure(rng: Generator) -> None:
     """One attach failure must not abort the whole ASE batch."""
-    from ase.calculators.emt import EMT
-
     from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
 
     case = next(c for c in SYMMETRY_CLUSTER_CASES if c.label == "Pt6_Oh")
@@ -1501,7 +1534,9 @@ def test_ase_batch_relaxer_survives_off_group_structure(rng) -> None:
         assert not any(isinstance(c, PointGroupProjection) for c in relaxed.constraints)
 
 
-def test_blend_tries_next_weight_on_geometry_miss(monkeypatch, rng) -> None:
+def test_blend_tries_next_weight_on_geometry_miss(
+    monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
     import scgo.symmetry.representatives as reps
 
     case = next(c for c in SYMMETRY_PAIRING_BLEND_CASES)
@@ -1510,7 +1545,8 @@ def test_blend_tries_next_weight_on_geometry_miss(monkeypatch, rng) -> None:
     parent_a, parent_b, _sep = _ensure_pairing_parents(case, parent_a, parent_b)
     calls = {"n": 0}
 
-    def _ok(atoms, *, start, end):
+    def _ok(atoms: Atoms, *, start: int, end: int) -> bool:
+        _ = (atoms, start, end)
         calls["n"] += 1
         return calls["n"] > 1
 
@@ -1528,7 +1564,9 @@ def test_blend_tries_next_weight_on_geometry_miss(monkeypatch, rng) -> None:
     assert n_tried >= 2
 
 
-def test_blend_all_weights_fail_returns_none(monkeypatch, rng) -> None:
+def test_blend_all_weights_fail_returns_none(
+    monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
     import scgo.symmetry.representatives as reps
 
     case = next(c for c in SYMMETRY_PAIRING_BLEND_CASES)
@@ -1549,7 +1587,7 @@ def test_blend_all_weights_fail_returns_none(monkeypatch, rng) -> None:
     assert n_tried == len(reps._BLEND_WEIGHTS)
 
 
-def _stamp_dummy_arm(arm) -> None:
+def _stamp_dummy_arm(arm: Any) -> None:
     arm.symmetry_system_type = "gas_cluster"
     arm.target_point_group = "C2v"
     arm.symmetry_tol = 1e-3
@@ -1559,17 +1597,20 @@ def _stamp_dummy_arm(arm) -> None:
     arm.symmetry_adsorbate_definition = None
 
 
-def test_dual_falls_back_on_primary_geometry_miss(monkeypatch) -> None:
+def test_dual_falls_back_on_primary_geometry_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import scgo.symmetry.operators as op_mod
 
     class _Arm:
-        def __init__(self, child, attempts: int, label: str) -> None:
+        def __init__(self, child: Atoms | None, attempts: int, label: str) -> None:
             self._child = child
             self.last_attempt_count = attempts
             self.descriptor = label
             _stamp_dummy_arm(self)
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[Atoms | None, str]:
+            _ = parents
             return self._child, self.descriptor
 
     good = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -1593,7 +1634,7 @@ def test_dual_falls_back_on_primary_geometry_miss(monkeypatch) -> None:
     assert dual.last_attempt_count == 5
 
 
-def test_dual_keeps_valid_primary(monkeypatch) -> None:
+def test_dual_keeps_valid_primary(monkeypatch: pytest.MonkeyPatch) -> None:
     import scgo.symmetry.operators as op_mod
 
     good = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -1606,7 +1647,8 @@ def test_dual_keeps_valid_primary(monkeypatch) -> None:
         def __init__(self) -> None:
             _stamp_dummy_arm(self)
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[Atoms, str]:
+            _ = parents
             return good, self.descriptor
 
     class _Secondary:
@@ -1616,7 +1658,8 @@ def test_dual_keeps_valid_primary(monkeypatch) -> None:
         def __init__(self) -> None:
             _stamp_dummy_arm(self)
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[None, str]:
+            _ = parents
             called["secondary"] = True
             return None, self.descriptor
 
@@ -1634,7 +1677,7 @@ def test_dual_keeps_valid_primary(monkeypatch) -> None:
     assert dual.last_attempt_count == 1
 
 
-def test_dual_both_fail_returns_none(monkeypatch) -> None:
+def test_dual_both_fail_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
     import scgo.symmetry.operators as op_mod
 
     pair = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -1646,7 +1689,8 @@ def test_dual_both_fail_returns_none(monkeypatch) -> None:
         def __init__(self) -> None:
             _stamp_dummy_arm(self)
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[Atoms, str]:
+            _ = parents
             return pair, self.descriptor
 
     dual = DualSymmetricPairing(
@@ -1661,7 +1705,9 @@ def test_dual_both_fail_returns_none(monkeypatch) -> None:
     assert dual.last_attempt_count == 4
 
 
-def test_draw_successful_mutation_skips_geometry_miss(monkeypatch) -> None:
+def test_draw_successful_mutation_skips_geometry_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from ase_ga.offspring_creator import OperationSelector
 
     import scgo.algorithms.ga_common as ga_mod
@@ -1674,7 +1720,7 @@ def test_draw_successful_mutation_skips_geometry_miss(monkeypatch) -> None:
     bad.positions[1, 0] += 0.1
 
     class _Op:
-        def __init__(self, child) -> None:
+        def __init__(self, child: Atoms) -> None:
             self._child = child
             self.symmetry_system_type = "gas_cluster"
             self.target_point_group = "C2v"
@@ -1682,7 +1728,8 @@ def test_draw_successful_mutation_skips_geometry_miss(monkeypatch) -> None:
             self.symmetry_n_core = None
             self.symmetry_adsorbate_definition = None
 
-        def mutate(self, atoms):
+        def mutate(self, atoms: Atoms) -> Atoms:
+            _ = atoms
             return self._child.copy()
 
     ops = [_Op(bad), _Op(good)]
@@ -1707,7 +1754,6 @@ def test_draw_successful_mutation_skips_geometry_miss(monkeypatch) -> None:
 
 def test_fragment_then_structural_skips_c1_and_uses_structural() -> None:
     from scgo.symmetry.metadata import TAG_POINT_GROUP, TAG_POINT_GROUP_ORDER
-    from scgo.symmetry.operators import FragmentThenStructuralPairing
 
     parent_a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
     parent_b = parent_a.copy()
@@ -1725,7 +1771,8 @@ def test_fragment_then_structural_skips_c1_and_uses_structural() -> None:
         last_attempt_count = 1
         target_point_group = None
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[Atoms, str]:
+            _ = parents
             called["fragment"] = True
             return Atoms("Pt"), "pairing: symmetry_fragment detected"
 
@@ -1733,7 +1780,7 @@ def test_fragment_then_structural_skips_c1_and_uses_structural() -> None:
         last_attempt_count = 2
         descriptor = "structural"
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[Atoms, str]:
             called["structural"] = True
             return parents[0].copy(), "pairing: cut_and_splice"
 
@@ -1747,7 +1794,6 @@ def test_fragment_then_structural_skips_c1_and_uses_structural() -> None:
 
 def test_fragment_then_structural_uses_fragment_for_high_symmetry() -> None:
     from scgo.symmetry.metadata import TAG_POINT_GROUP, TAG_POINT_GROUP_ORDER
-    from scgo.symmetry.operators import FragmentThenStructuralPairing
 
     parent_a = Atoms("Pt4", positions=np.zeros((4, 3)))
     parent_b = parent_a.copy()
@@ -1766,13 +1812,15 @@ def test_fragment_then_structural_uses_fragment_for_high_symmetry() -> None:
         last_attempt_count = 1
         target_point_group = None
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[Atoms, str]:
+            _ = parents
             return frag_child, "pairing: symmetry_fragment detected"
 
     class _Struct:
         last_attempt_count = 2
 
-        def get_new_individual(self, parents):
+        def get_new_individual(self, parents: list[Atoms]) -> tuple[None, str]:
+            _ = parents
             called["structural"] = True
             return None, "pairing: cut_and_splice"
 
@@ -1782,3 +1830,197 @@ def test_fragment_then_structural_uses_fragment_for_high_symmetry() -> None:
     assert called["structural"] is False
     assert desc.startswith("pairing: symmetry_fragment")
     assert wrap.fragment.target_point_group is None
+
+
+def _pt4_td_atoms() -> Atoms:
+    a = 2.7 / (2.0 * np.sqrt(2.0))
+    return Atoms(
+        "Pt4",
+        positions=[
+            [a, a, a],
+            [a, -a, -a],
+            [-a, a, -a],
+            [-a, -a, a],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def test_orbit_multiplicity_matching_and_swap_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Representative matching requires identical orbit multiplicities to prevent swaps into lower orbits."""
+    pos = np.array([[0.0, 0.0, 1.0], [2.0, 0.0, 0.0], [-2.0, 0.0, 0.0]])
+    zs = [78, 78, 78]
+    assert _match_reps_by_element_and_shell(
+        pos, zs, [0, 1], pos, zs, [0, 1], mults_a=[1, 2], mults_b=[1, 2]
+    ) == [0, 1]
+    assert (
+        _match_reps_by_element_and_shell(
+            pos, zs, [0, 1], pos, zs, [0, 1], mults_a=[1, 2], mults_b=[2, 2]
+        )
+        is None
+    )
+
+    atoms = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 1.5], [0.0, 1.4, -0.8], [0.0, -1.4, -0.8]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    monkeypatch.setattr(
+        "scgo.symmetry.fragment_moves._site_freedom",
+        lambda _free_axes, _n_reps: [],
+    )
+    result = mutate_core_fragment(
+        atoms,
+        np.random.default_rng(0),
+        point_group="C2v",
+        tol=1e-2,
+        rmsd_max=0.5,
+    )
+    assert result is None
+
+
+def test_point_group_projection_empty_core_force_failure_and_todict() -> None:
+    """PointGroupProjection handles empty cores, zeroes forces on broken steps, and rejects todict."""
+    slab = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    empty_proj = PointGroupProjection(slab, "C2v", tol=1e-2, n_slab=2, n_core=0)
+    pos_copy = slab.get_positions().copy()
+    forces_copy = np.ones((2, 3), dtype=np.float64)
+    empty_proj.adjust_positions(slab, pos_copy)
+    empty_proj.adjust_forces(slab, forces_copy)
+    assert np.allclose(forces_copy, 1.0)
+
+    td = _pt4_td_atoms()
+    assert attach_point_group_constraint(td, point_group="Td", tol=1e-2)
+    assert attach_point_group_constraint(td, point_group="Td", tol=1e-2)
+    pg_constraints = [c for c in td.constraints if isinstance(c, PointGroupProjection)]
+    assert len(pg_constraints) == 1
+    proj = pg_constraints[0]
+    with pytest.raises(NotImplementedError, match="does not support todict"):
+        proj.todict()
+
+    td.set_positions(
+        td.get_positions()
+        + np.array([[0.6, 0.0, 0.0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]),
+        apply_constraint=False,
+    )
+    forces = np.array(
+        [[1.0, 2.0, 3.0], [-1.0, 0.5, 0.2], [0.3, -0.4, 0.1], [0.2, 0.1, -0.3]],
+        dtype=np.float64,
+    )
+    proj.adjust_forces(td, forces)
+    assert np.allclose(forces, 0.0)
+
+
+def test_stamp_pairing_symmetry_and_operator_bookkeeping() -> None:
+    """stamp_pairing_symmetry propagates symmetry attributes and SymmetricCoreMutation records attempts."""
+
+    class _DummyOp:
+        target_point_group: str | None = None
+        symmetry_system_type: str | None = None
+
+    frag = _DummyOp()
+    struct = _DummyOp()
+    combo = FragmentThenStructuralPairing(frag, struct)
+    stamp_pairing_symmetry(
+        combo,
+        system_type="gas_cluster",
+        target_point_group="Td",
+        symmetry_tol=1e-3,
+        symmetry_rmsd_max=0.05,
+        n_slab=0,
+        n_core=None,
+        adsorbate_definition=None,
+    )
+
+    ops: tuple[Any, ...] = (combo, frag, struct)
+    for op in ops:
+        assert op.target_point_group == "Td"
+        assert op.symmetry_system_type == "gas_cluster"
+
+    mut = SymmetricCoreMutation(
+        system_type="gas_cluster",
+        target_point_group="Td",
+        symmetry_tol=1e-2,
+        symmetry_rmsd_max=0.5,
+        rng=np.random.default_rng(3),
+    )
+    assert mut.last_attempt_count == 0
+    child = mut.mutate_few_atom_kick(_pt4_td_atoms())
+    assert mut.last_attempt_count == 1
+    assert child is not None
+    assert analyze_cluster_symmetry(child, tol=1e-2).point_group == "Td"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "case",
+    SYMMETRY_GA_SMOKE_CASES,
+    ids=case_ids(SYMMETRY_GA_SMOKE_CASES),
+)
+def test_exact_gas_ga_retains_point_group(
+    case: SymmetryClusterCase, tmp_path: Path
+) -> None:
+    """Short EMT GA keeps the target PG and strips PointGroupProjection before DB storage."""
+    composition = composition_list(case)
+    out = tmp_path / case.label
+    out.mkdir()
+    minima = ga_go(
+        composition=composition,
+        output_dir=str(out),
+        rng=ensure_rng(20251129 + sum(ord(c) for c in case.label)),
+        calculator=EMT(),
+        niter=3,
+        fmax=0.25,
+        niter_local_relaxation=25,
+        population_size=4,
+        offspring_fraction=0.5,
+        mutation_probability=0.5,
+        n_jobs_population_init=1,
+        n_jobs_offspring=1,
+        vacuum=8.0,
+        early_stopping_niter=0,
+        verbosity=0,
+        clean=True,
+        system_type="gas_cluster",
+        target_point_group=case.point_group,
+        symmetry_tol=SYMMETRY_TEST_TOL,
+        use_adaptive_mutations=False,
+    )
+    assert minima, f"{case.label}: GA returned no minima"
+    for _energy, atoms in minima:
+        assert not any(isinstance(c, PointGroupProjection) for c in atoms.constraints)
+        sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
+        assert contains_required_point_group(
+            sym.point_group,
+            case.point_group,
+            detected_subgroups=sym.subgroups,
+        ), f"{case.label}: detected {sym.point_group!r} missing {case.point_group!r}"
+        tags = read_symmetry_tags(atoms)
+        assert tags.get("target_point_group") == case.point_group
+        assert not tags.get("point_group_broken", False)
+
+    if len(minima) >= 2:
+        mean_rmsd = mean_pairwise_kabsch_rmsd([atoms for _e, atoms in minima])
+        floor = (
+            SYMMETRY_MUTATION_CHILD_PAIR_RMSD_MIN
+            if len(minima) < 4
+            else min(SYMMETRY_INIT_MEAN_RMSD_MIN, 0.05)
+        )
+        assert mean_rmsd >= floor, (
+            f"{case.label}: minima mean Kabsch RMSD {mean_rmsd:.4f} Å < {floor}; "
+            "PG search lost geometric diversity"
+        )
+
+    db_path = next(out.glob("*.db"))
+    with connect(str(db_path)) as db:
+        rows = list(db.select(relaxed=1))
+        assert len(rows) >= 4
+        for row in rows:
+            atoms = row.toatoms()
+            assert not any(
+                isinstance(c, PointGroupProjection) for c in atoms.constraints
+            )

@@ -12,7 +12,6 @@ from ase.build import fcc111
 
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_PAIR_COR_MAX,
     DEFAULT_SUPPORTED_SLAB_WEIGHT,
     SUPPORTED_CLUSTER_PAIR_COR_MAX,
 )
@@ -68,10 +67,13 @@ def test_surface_adsorbate_full_slab_weight_and_generic_gates() -> None:
     roles = [b.role for b in geo.blocks.blocks]
     assert roles == ["mobile_slab", "adsorbate"]
     assert len(geo.blocks.blocks[0].indices) == part.n_mobile_slab
-    # Top layers are the region of interest: full weight, generic gates.
+    # Top layers are the region of interest: full weight, C/O radii-scaled generic gate.
     assert geo.component_weights["mobile_slab"] == 1.0
     assert geo.settings.comparator_tol == DEFAULT_COMPARATOR_TOL
-    assert geo.settings.comparator_pair_cor_max == DEFAULT_PAIR_COR_MAX
+    assert geo.settings.comparator_pair_cor_max is not None
+    assert float(geo.settings.comparator_pair_cor_max) == pytest.approx(
+        (0.7 / 2.72) * 1.42
+    )
 
 
 def test_bare_surface_type_has_single_role_no_blocks() -> None:
@@ -167,9 +169,26 @@ def test_supported_deposit_includes_relaxed_support_at_low_weight() -> None:
     assert geo.component_weights["mobile_slab"] == pytest.approx(
         DEFAULT_SUPPORTED_SLAB_WEIGHT
     )
-    # Shared cumulative tolerance; tighter max-distance gate for supported clusters.
+    # Shared cumulative tolerance; tighter radii-scaled max-distance gate for supported clusters.
+    # Without explicit symbols or core_symbols, reference diameter 2.72 A applies cleanly.
     assert geo.settings.comparator_tol == DEFAULT_COMPARATOR_TOL
-    assert geo.settings.comparator_pair_cor_max == SUPPORTED_CLUSTER_PAIR_COR_MAX
+    assert geo.settings.comparator_pair_cor_max is not None
+    assert float(geo.settings.comparator_pair_cor_max) == pytest.approx(
+        SUPPORTED_CLUSTER_PAIR_COR_MAX
+    )
+
+    geo_explicit = resolve_uniqueness_geometry(
+        system_type="surface_cluster_adsorbate",
+        n_atoms=n_total,
+        surface_config=cfg,
+        adsorbate_definition=_ads(2),
+        symbols=list(cfg.slab.get_chemical_symbols()) + ["Pt"] * 4 + ["O", "H"],
+    )
+    expected_d_cov = (4 * 2.72 + 1.32 + 0.62) / 6.0
+    assert geo_explicit.settings.comparator_pair_cor_max is not None
+    assert float(geo_explicit.settings.comparator_pair_cor_max) == pytest.approx(
+        (SUPPORTED_CLUSTER_PAIR_COR_MAX / 2.72) * expected_d_cov
+    )
 
 
 def test_frozen_support_included_for_registry_and_pair_cor_tightens() -> None:
@@ -180,16 +199,22 @@ def test_frozen_support_included_for_registry_and_pair_cor_tightens() -> None:
         n_atoms=n_total,
         surface_config=cfg,
         adsorbate_definition=_ads(2),
+        symbols=list(cfg.slab.get_chemical_symbols()) + ["Pt"] * 4 + ["H", "H"],
     )
     assert geo.blocks is not None
     roles = [b.role for b in geo.blocks.blocks]
     assert roles == ["mobile_slab", "deposit", "adsorbate"]
-    assert len(geo.blocks.blocks[0].indices) == len(cfg.slab)
+    # Top 2 crystallographic layers (4 atoms) of the 3-layer slab suffice for registry.
+    assert len(geo.blocks.blocks[0].indices) == 4
     assert geo.component_weights["mobile_slab"] == pytest.approx(
         DEFAULT_SUPPORTED_SLAB_WEIGHT
     )
     assert geo.settings.comparator_tol == DEFAULT_COMPARATOR_TOL
-    assert geo.settings.comparator_pair_cor_max == SUPPORTED_CLUSTER_PAIR_COR_MAX
+    expected_d_cov = (4 * 2.72 + 2 * 0.62) / 6.0
+    assert geo.settings.comparator_pair_cor_max is not None
+    assert float(geo.settings.comparator_pair_cor_max) == pytest.approx(
+        (SUPPORTED_CLUSTER_PAIR_COR_MAX / 2.72) * expected_d_cov
+    )
 
 
 def test_frozen_slab_matches_lattice_shift_and_rejects_other_sites() -> None:

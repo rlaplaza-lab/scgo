@@ -10,6 +10,7 @@ from ase import Atoms
 from numpy.random import default_rng
 
 from scgo.cluster_adsorbate.feasibility import (
+    estimate_core_site_capacity,
     estimate_fragment_footprint_radius,
     validate_adsorbate_placement_feasibility,
 )
@@ -144,19 +145,27 @@ def test_hierarchical_site_core_stays_metal_core(monkeypatch) -> None:
 
 
 def test_feasibility_rejects_too_many_fragments_on_tiny_core() -> None:
+    cap_pt1_oh = estimate_core_site_capacity(["Pt"], [oh_template()])
     with pytest.raises(SCGOValidationError, match="heuristic site capacity"):
         validate_adsorbate_placement_feasibility(
             ["Pt"],
-            [2, 2, 2],
-            [oh_template(), oh_template(), oh_template()],
+            [2] * (cap_pt1_oh + 1),
+            [oh_template()] * (cap_pt1_oh + 1),
         )
 
 
 def test_feasibility_capacity_is_monotonic_and_supports_anchor_index() -> None:
-    """Heuristic core capacity never decreases as core size grows, and footprint uses anchor_index."""
+    """Solid-angle core capacity never decreases with core size and accepts Pt(CO)4 / Pt4H6."""
+    co = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.13]], pbc=False)
+    h_atom = Atoms("H", positions=[[0.0, 0.0, 0.0]], pbc=False)
+    validate_adsorbate_placement_feasibility(["Pt"], [2] * 4, [co] * 4)
+    validate_adsorbate_placement_feasibility(["Pt"] * 4, [1] * 6, [h_atom] * 6)
+
     capacities: list[int] = []
     for n_core in range(1, 10):
-        expected_cap = max(min(n_core, 2), (n_core + 1) // 2)
+        expected_cap = estimate_core_site_capacity(
+            ["Pt"] * n_core, adsorbate_fragment_lengths=[1]
+        )
         validate_adsorbate_placement_feasibility(["Pt"] * n_core, [1] * expected_cap)
         with pytest.raises(SCGOValidationError, match="heuristic site capacity"):
             validate_adsorbate_placement_feasibility(
@@ -212,10 +221,11 @@ def test_adsorbate_only_single_call_forwards_counts_and_metadata() -> None:
 
 
 def test_build_adsorbate_definition_runs_feasibility() -> None:
+    over_cap = estimate_core_site_capacity(["Pt"], [oh_template()]) + 1
     with pytest.raises(SCGOValidationError, match="heuristic site capacity"):
         build_adsorbate_definition_from_inputs(
             system_type="gas_cluster_adsorbate",
             composition=["Pt"],
-            adsorbates=[oh_template(), oh_template(), oh_template()],
+            adsorbates=[oh_template() for _ in range(over_cap)],
             context="test",
         )

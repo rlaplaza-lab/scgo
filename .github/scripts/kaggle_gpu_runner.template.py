@@ -424,7 +424,7 @@ def main() -> int:
         # e3nn (pulled by scgo[mace]) unpickles constants.pt via torch.load;
         # PyTorch >=2.6 defaults weights_only=True and rejects it. Force the
         # legacy default off so MACE imports regardless of the torch version the
-        # cu124 index resolves. Harmless on the UPET suite.
+        # cu126 index resolves. Harmless on the UPET suite.
         env.setdefault("TORCH_FORCE_WEIGHTS_ONLY_LOAD", "0")
 
         pytest_timeout = "1800" if "gpu_smoke" in PYTEST_MARKER else "3600"

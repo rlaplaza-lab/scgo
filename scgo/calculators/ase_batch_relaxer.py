@@ -9,6 +9,11 @@ from ase import Atoms
 from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 
+from scgo.constants import (
+    DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_LOCAL_RELAX_STEPS,
+    DEFAULT_SYMMETRY_TOL,
+)
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.constraints import (
     attach_point_group_constraint,
@@ -49,12 +54,12 @@ class AseBatchRelaxer:
         calculator: Any,
         *,
         optimizer: type[Optimizer] = FIRE,
-        force_tol: float = 0.05,
-        max_steps: int = 250,
+        force_tol: float = DEFAULT_FMAX_THRESHOLD,
+        max_steps: int = DEFAULT_LOCAL_RELAX_STEPS,
         surface_mode: bool = False,
         n_slab: int = 0,
         target_point_group: str | None = None,
-        symmetry_tol: float = 1e-3,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
         adsorbate_definition: AdsorbateDefinition | None = None,
         preserve_frame: bool = False,
     ) -> None:

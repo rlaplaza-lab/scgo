@@ -16,7 +16,7 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
@@ -24,15 +24,17 @@ from ase.calculators.calculator import Calculator
 from ase.data import atomic_numbers
 
 from scgo.algorithms import bh_go, ga_go, simple_go
+from scgo.algorithms.ga_common import rattle_mobile_slab_positions
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.hierarchical import (
     build_hierarchical_core_fragment_cluster,
 )
 from scgo.constants import (
     DEFAULT_CROSS_WEIGHT,
-    DEFAULT_ENERGY_TOLERANCE,
     DEFAULT_FMAX_THRESHOLD,
-    DEFAULT_IMAG_FREQ_THRESHOLD,
+    DEFAULT_REFERENCE_BOND_DIAMETER_A,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
 )
 from scgo.database import SCGODatabaseManager
 from scgo.database.constants import DEFAULT_DB_GLOB
@@ -43,7 +45,10 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.initialization import create_initial_cluster
-from scgo.initialization.atomic_radii import build_blmin_from_zs
+from scgo.initialization.atomic_radii import (
+    build_blmin_from_zs,
+    mean_covalent_bond_length,
+)
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import ensure_final_id, get_tag, get_tags, set_tags
 from scgo.metadata.persist import mark_final_minima_in_db
@@ -61,7 +66,6 @@ from scgo.surface.validation import (
     validate_stored_slab_adsorbate_metadata,
 )
 from scgo.system_types import (
-    SYSTEM_TYPE_POLICIES,
     StructureValidationPolicy,
     SystemType,
     as_adsorbate_definition,
@@ -86,6 +90,7 @@ from scgo.utils.helpers import (
     get_cluster_formula,
     is_true_minimum,
     prepare_atoms_for_xyz_export,
+    resolve_energy_tolerance,
 )
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v, validate_verbosity
 from scgo.utils.parallel_workers import resolve_n_jobs_for_tasks
@@ -97,18 +102,9 @@ from scgo.utils.phase_logging import (
     with_detail,
 )
 from scgo.utils.rng_helpers import create_child_rng
-from scgo.utils.validation import validate_composition
+from scgo.utils.validation import validate_composition, validate_safe_path_segment
 
 logger = get_logger(__name__)
-
-_SURFACE_SYSTEM_TYPES = frozenset(
-    {
-        "surface_cluster",
-        "surface_cluster_adsorbate",
-        "surface",
-        "surface_adsorbate",
-    }
-)
 
 _VALIDATION_CALCULATOR: Calculator | None = None
 _MIN_PARALLEL_VALIDATION_CANDIDATES = 4
@@ -121,46 +117,41 @@ _SYSTEM_TYPE_REQUIRED_MSG = (
 def _require_system_type(system_type: object) -> SystemType:
     if not isinstance(system_type, str):
         raise SCGOValidationError(_SYSTEM_TYPE_REQUIRED_MSG)
-    for valid_type in SYSTEM_TYPE_POLICIES:
-        if system_type == valid_type:
-            return valid_type
-    raise SCGOValidationError(
-        f"Unknown system_type: {system_type!r}. Expected one of "
-        f"{sorted(SYSTEM_TYPE_POLICIES)!r}."
-    )
-
-
-def _is_safe_path_segment(value: object) -> bool:
-    """Return True if ``value`` is a single safe path segment without traversal."""
-    if not isinstance(value, str):
-        return False
-    stripped = value.strip()
-    if not stripped or stripped in {".", ".."}:
-        return False
-    if "\x00" in value or "/" in value or "\\" in value:
-        return False
-    return Path(value).name == value
+    return get_system_policy(cast(SystemType, system_type)).system_type
 
 
 def _validate_run_id(run_id: str) -> str:
     """Reject ``run_id`` values that could escape ``output_dir``."""
-    if not _is_safe_path_segment(run_id):
+    if isinstance(run_id, str) and run_id.strip() in {".", ".."}:
         raise SCGOValidationError(
-            f"Invalid run_id {run_id!r}: must be a single safe path segment "
-            "(non-empty, no '/', '\\\\', NUL, '.', or '..')."
+            f"Invalid run_id {run_id!r}: must be a single safe path segment."
         )
-    return run_id
+    validated = validate_safe_path_segment(run_id, "run_id")
+    if Path(validated).name != validated:
+        raise SCGOValidationError(
+            f"Invalid run_id {run_id!r}: must be a single safe path segment."
+        )
+    return validated
 
 
 def _sanitize_atoms_run_id(raw: object) -> str:
     """Sanitize a DB-sourced ``atoms_run_id`` into a single safe filename segment."""
-    if _is_safe_path_segment(raw):
-        return str(raw)
+    if isinstance(raw, str) and raw.strip() not in {".", ".."}:
+        try:
+            validated = validate_safe_path_segment(raw, "atoms_run_id")
+            if Path(validated).name == validated:
+                return validated
+        except SCGOValidationError:
+            pass
     text = str(raw or "")
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("._")
-    if not cleaned or not _is_safe_path_segment(cleaned):
+    if not cleaned or cleaned.strip() in {".", ".."}:
         return "unknown"
-    return cleaned
+    try:
+        validated = validate_safe_path_segment(cleaned, "atoms_run_id")
+    except SCGOValidationError:
+        return "unknown"
+    return validated if Path(validated).name == validated else "unknown"
 
 
 def _prune_stale_final_xyz(
@@ -182,7 +173,7 @@ def _init_validation_worker(calculator: Calculator) -> None:
 
 
 def _validate_minimum_worker(
-    payload: tuple[float, Atoms, float, bool, float],
+    payload: tuple[float, Atoms, float, bool, float | str],
 ) -> tuple[float, Atoms] | None:
     energy, atoms, fmax_threshold, check_hessian, imag_freq_threshold = payload
     if _VALIDATION_CALCULATOR is None:
@@ -200,7 +191,7 @@ def _validate_minimum_worker(
 
 def _validate_candidates_parallel(
     calculator: Calculator,
-    payloads: list[tuple[float, Atoms, float, bool, float]],
+    payloads: list[tuple[float, Atoms, float, bool, float | str]],
     n_workers: int,
 ) -> tuple[bool, list[tuple[float, Atoms]]]:
     """Validate candidates in a process pool; return ``(ok, minima)``.
@@ -268,20 +259,24 @@ def _create_surface_initialized_atoms(
     cluster_adsorbate_config: Any = None,
     system_type: SystemType | None = None,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> Atoms:
     working_config = surface_config
     policy = get_system_policy(system_type) if system_type is not None else None
     n_fixed = 0
+    partition = None
     if policy is not None and policy.slab_is_search_target:
         working_config, partition = prepare_slab_search_surface_config(surface_config)
         n_fixed = partition.n_fixed
         if not policy.has_adsorbate:
-            atoms = working_config.slab.copy()
-            pos = atoms.get_positions()
-            pos[n_fixed:] += rng.normal(0.0, 0.35, size=pos[n_fixed:].shape)
-            atoms.set_positions(pos)
-            return atoms
+            d_cov = mean_covalent_bond_length(partition.mobile_slab_symbols)
+            rattle_scale = d_cov / DEFAULT_REFERENCE_BOND_DIAMETER_A
+            return rattle_mobile_slab_positions(
+                working_config.slab,
+                n_fixed=n_fixed,
+                rattle_strength=0.35 * rattle_scale,
+                rng=rng,
+            )
         # Adsorbate-only deposit onto the reordered slab.
         ads_def = as_adsorbate_definition(adsorbate_definition)
         deposit_composition = (
@@ -293,10 +288,19 @@ def _create_surface_initialized_atoms(
     slab = working_config.slab
     n_slab = len(slab)
     if policy is not None and policy.slab_is_search_target and n_fixed < n_slab:
-        slab = slab.copy()
-        pos = slab.get_positions()
-        pos[n_fixed:n_slab] += rng.normal(0.0, 0.25, size=pos[n_fixed:n_slab].shape)
-        slab.set_positions(pos)
+        mobile_syms = (
+            list(partition.mobile_slab_symbols)
+            if partition is not None
+            else slab.get_chemical_symbols()[n_fixed:]
+        ) + list(deposit_composition)
+        d_cov = mean_covalent_bond_length(mobile_syms)
+        rattle_scale = d_cov / DEFAULT_REFERENCE_BOND_DIAMETER_A
+        slab = rattle_mobile_slab_positions(
+            slab,
+            n_fixed=n_fixed,
+            rattle_strength=0.25 * rattle_scale,
+            rng=rng,
+        )
         working_config = replace(working_config, slab=slab)
     n_top = len(deposit_composition)
     if n_top == 0 and policy is not None and policy.slab_is_search_target:
@@ -337,7 +341,7 @@ def _create_gas_cluster_adsorbate_initial_atoms(
     previous_search_glob: str = DEFAULT_DB_GLOB,
     verbosity: int = 1,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> Atoms:
     """Build hierarchical gas-phase core+fragment seed for adsorbate runs."""
     atoms = build_hierarchical_core_fragment_cluster(
@@ -363,10 +367,17 @@ def _create_gas_cluster_adsorbate_initial_atoms(
 
 def _is_slab_surface_minimum(atoms: Atoms) -> tuple[bool, int]:
     """Return whether ``atoms`` is a slab surface minimum and its ``n_slab_atoms``."""
-    system_type = get_tag(atoms, "system_type")
+    raw_system_type = get_tag(atoms, "system_type")
     n_slab = int(get_tag(atoms, "n_slab_atoms", 0) or 0)
-    if system_type in _SURFACE_SYSTEM_TYPES and n_slab > 0:
-        return True, n_slab
+    if isinstance(raw_system_type, str) and n_slab > 0:
+        try:
+            uses_surf = get_system_policy(
+                cast(SystemType, raw_system_type)
+            ).uses_surface
+        except SCGOValidationError:
+            uses_surf = False
+        if uses_surf:
+            return True, n_slab
     return False, n_slab
 
 
@@ -569,10 +580,12 @@ def _validate_common_run_inputs(
     raw_system_type = global_optimizer_kwargs.get("system_type")
     allow_empty = False
     if isinstance(raw_system_type, str):
-        for valid_type, policy in SYSTEM_TYPE_POLICIES.items():
-            if raw_system_type == valid_type:
-                allow_empty = policy.slab_is_search_target and not policy.has_adsorbate
-                break
+        try:
+            policy = get_system_policy(cast(SystemType, raw_system_type))
+        except SCGOValidationError:
+            pass
+        else:
+            allow_empty = policy.slab_is_search_target and not policy.has_adsorbate
     validate_composition(composition, allow_empty=allow_empty, allow_tuple=False)
 
     if require_system_type:
@@ -629,8 +642,12 @@ def _gate_structurally_valid_candidates(
         ),
         n_slab_deposit=n_slab_deposit,
         target_point_group=global_optimizer_kwargs.get("target_point_group"),
-        symmetry_tol=float(global_optimizer_kwargs.get("symmetry_tol", 1e-3)),
-        symmetry_rmsd_max=float(global_optimizer_kwargs.get("symmetry_rmsd_max", 0.05)),
+        symmetry_tol=float(
+            global_optimizer_kwargs.get("symmetry_tol", DEFAULT_SYMMETRY_TOL)
+        ),
+        symmetry_rmsd_max=float(
+            global_optimizer_kwargs.get("symmetry_rmsd_max", DEFAULT_SYMMETRY_RMSD_MAX)
+        ),
     )
     for energy, atoms in candidates:
         resolved_n_slab = (
@@ -825,7 +842,9 @@ def scgo(
                 ),
                 system_type=system_type,
                 target_point_group=optimizer_kwargs.get("target_point_group"),
-                symmetry_tol=float(optimizer_kwargs.get("symmetry_tol", 1e-3)),
+                symmetry_tol=float(
+                    optimizer_kwargs.get("symmetry_tol", DEFAULT_SYMMETRY_TOL)
+                ),
             )
             if policy.slab_is_search_target:
                 prepared, _part = prepare_slab_search_surface_config(surface_config)
@@ -867,7 +886,9 @@ def scgo(
                 previous_search_glob=glb,
                 verbosity=verbosity,
                 target_point_group=optimizer_kwargs.get("target_point_group"),
-                symmetry_tol=float(optimizer_kwargs.get("symmetry_tol", 1e-3)),
+                symmetry_tol=float(
+                    optimizer_kwargs.get("symmetry_tol", DEFAULT_SYMMETRY_TOL)
+                ),
             )
         else:
             atoms = create_initial_cluster(
@@ -875,7 +896,9 @@ def scgo(
                 rng=rng,
                 verbosity=verbosity,
                 target_point_group=optimizer_kwargs.get("target_point_group"),
-                symmetry_tol=float(optimizer_kwargs.get("symmetry_tol", 1e-3)),
+                symmetry_tol=float(
+                    optimizer_kwargs.get("symmetry_tol", DEFAULT_SYMMETRY_TOL)
+                ),
             )
         atoms.calc = calculator_for_global_optimization
         algo_kwargs = _optimizer_kwargs_for_algorithm_call(
@@ -910,10 +933,10 @@ def run_trials(
     output_dir: str,
     rng: np.random.Generator,
     calculator_for_global_optimization: Calculator | None = None,
-    validate_with_hessian: bool = True,
+    validate_with_hessian: bool = False,
     fmax_threshold: float = DEFAULT_FMAX_THRESHOLD,
     check_hessian: bool = True,
-    imag_freq_threshold: float = DEFAULT_IMAG_FREQ_THRESHOLD,
+    imag_freq_threshold: float | str = "auto",
     validation_n_jobs: int | None = None,
     tag_final_minima: bool = True,
     verbosity: int = 1,
@@ -1112,9 +1135,8 @@ def run_trials(
     surface_cfg = global_optimizer_kwargs.get("surface_config")
     dedupe_mic = resolve_structure_mic(system_type, surface_cfg)
     uniqueness = uniqueness_settings_from_mapping(global_optimizer_kwargs)
-    energy_tol = global_optimizer_kwargs.get("energy_tolerance")
-    if energy_tol is None:
-        energy_tol = DEFAULT_ENERGY_TOLERANCE
+    raw_energy_tol = global_optimizer_kwargs.get("energy_tolerance")
+    algo_fmax = float(global_optimizer_kwargs.get("fmax") or fmax_threshold)
     comparator_n_top = global_optimizer_kwargs.get("comparator_n_top")
     if comparator_n_top is not None:
         if search_mobile_count is not None and int(comparator_n_top) != int(
@@ -1131,6 +1153,11 @@ def run_trials(
         dedupe_n_top = int(search_mobile_count)
     else:
         dedupe_n_top = len(composition)
+    energy_tol = resolve_energy_tolerance(
+        raw_energy_tol,
+        fmax=algo_fmax,
+        n_mobile=max(1, dedupe_n_top),
+    )
 
     # Block-aware geometry mirrors the GA/BH in-search comparators; an explicit
     # comparator_n_top forces the legacy trailing-window comparison instead.
@@ -1145,12 +1172,14 @@ def run_trials(
         or ads_def_for_dedupe is not None
     )
     if comparator_n_top is None and ads_info_available:
+        sample_min_atoms = all_minima_for_filtering[0][1]
         resolved_geo = resolve_uniqueness_geometry(
             system_type=system_type,
-            n_atoms=len(all_minima_for_filtering[0][1]),
+            n_atoms=len(sample_min_atoms),
             surface_config=surface_cfg,
             adsorbate_definition=ads_def_for_dedupe,
             settings=uniqueness,
+            symbols=sample_min_atoms.get_chemical_symbols(),
         )
         dedupe_blocks = resolved_geo.blocks
         dedupe_settings = resolved_geo.settings
@@ -1165,6 +1194,9 @@ def run_trials(
         mic=dedupe_mic,
         comparator_tol=dedupe_settings.comparator_tol,
         comparator_pair_cor_max=dedupe_settings.comparator_pair_cor_max,
+        supported_deposit=(
+            system_type in {"surface_cluster", "surface_cluster_adsorbate"}
+        ),
         blocks=dedupe_blocks,
         component_weights=dedupe_weights,
         cross_weight=dedupe_cross_weight,
@@ -1410,8 +1442,6 @@ def run_trials(
 
         atoms_clean = atoms.copy()
         atoms_clean.calc = None
-        n_slab_meta = get_tag(atoms_clean, "n_slab_atoms", 0) or 0
-        atoms_system_type = get_tag(atoms_clean, "system_type")
         try:
             validate_stored_slab_adsorbate_metadata(atoms_clean)
             validate_stored_mobile_partition_metadata(atoms_clean)
@@ -1422,31 +1452,32 @@ def run_trials(
                 raise SCGOValidationError(
                     f"Refusing to write minimum with invalid metadata: {e}"
                 ) from e
+        is_slab_candidate, n_slab_meta = _is_slab_surface_minimum(atoms_clean)
         aligned_to_surface_reference = False
-        if reference_atoms is not None and surface_align_kwargs is not None:
-            is_slab_candidate, _ = _is_slab_surface_minimum(atoms_clean)
-            if is_slab_candidate:
-                n_core_mobile = _resolve_n_core_mobile_for_alignment(
-                    atoms_clean, align_kwargs_source
-                )
-                _align_slab_minimum_to_reference(
-                    reference_atoms,
-                    atoms_clean,
-                    n_slab=reference_n_slab,
-                    enable_cell_remap=surface_align_kwargs["enable_cell_remap"],
-                    enable_lattice_rotation=surface_align_kwargs[
-                        "enable_lattice_rotation"
-                    ],
-                    max_lattice_shift=surface_align_kwargs["max_lattice_shift"],
-                    n_core_mobile=n_core_mobile,
-                )
-                aligned_to_surface_reference = True
-                if reference_primary_cell_shift is not None and np.any(
-                    reference_primary_cell_shift != 0
-                ):
-                    apply_primary_cell_shift(atoms_clean, reference_primary_cell_shift)
+        if (
+            reference_atoms is not None
+            and surface_align_kwargs is not None
+            and is_slab_candidate
+        ):
+            n_core_mobile = _resolve_n_core_mobile_for_alignment(
+                atoms_clean, align_kwargs_source
+            )
+            _align_slab_minimum_to_reference(
+                reference_atoms,
+                atoms_clean,
+                n_slab=reference_n_slab,
+                enable_cell_remap=surface_align_kwargs["enable_cell_remap"],
+                enable_lattice_rotation=surface_align_kwargs["enable_lattice_rotation"],
+                max_lattice_shift=surface_align_kwargs["max_lattice_shift"],
+                n_core_mobile=n_core_mobile,
+            )
+            aligned_to_surface_reference = True
+            if reference_primary_cell_shift is not None and np.any(
+                reference_primary_cell_shift != 0
+            ):
+                apply_primary_cell_shift(atoms_clean, reference_primary_cell_shift)
         if not aligned_to_surface_reference:
-            if atoms_system_type in _SURFACE_SYSTEM_TYPES and n_slab_meta:
+            if is_slab_candidate:
                 canonicalize_storage_frame(
                     atoms_clean,
                     pbc_aware=True,

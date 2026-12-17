@@ -13,10 +13,9 @@ https://doye.chem.ox.ac.uk/jon/structures/Morse/paper/node5.html
 Polyhedra scaling:
 ------------------
 ``a`` is twice the covalent radius of the most abundant element. Custom
-templates build edges from ``a`` (some also multiply by the connectivity
-factor). ASE icosahedra, decahedra, and octahedra are rescaled so nearest
-neighbors match ``a``. ``validate_cluster`` then applies the connectivity
-cutoff and the steric floor.
+templates build edges directly from ``a``, and ASE icosahedra, decahedra, and
+octahedra are rescaled so nearest neighbors match ``a``. ``validate_cluster``
+then applies the connectivity cutoff and the steric floor.
 """
 
 from __future__ import annotations
@@ -36,6 +35,7 @@ from ase.data import atomic_numbers, reference_states
 from numpy.random import Generator
 from scipy.spatial.distance import cdist
 
+from scgo.constants import is_auto_sentinel
 from scgo.database.cache import get_global_cache
 from scgo.exceptions import (
     SCGORuntimeError,
@@ -48,7 +48,6 @@ from scgo.system_types.connectivity_factor import (
     bond_thresholds_to_atom,
     connectivity_factor_cache_key,
     effective_clash_factor,
-    max_connectivity_scale,
     normalize_connectivity_factor,
 )
 from scgo.utils.geometry_math import (
@@ -642,7 +641,6 @@ def grow_template_via_facets(
 
         # Smallest remaining radius: hull clash pre-filter stays permissive.
         new_atom_symbol: str = min(to_add, key=lambda s: radii_to_add[s])
-        use_smart_filtering: bool = template_name == "cuboctahedron"
 
         candidates: list[np.ndarray[tuple[Any, ...], np.dtype[Any]]] = (
             _generate_batch_positions_on_convex_hull(
@@ -655,7 +653,7 @@ def grow_template_via_facets(
                 use_all_facets=True,
                 min_distance_factor=min_distance_factor,
                 new_atom_symbol=new_atom_symbol,
-                smart_facet_filtering=use_smart_filtering,
+                smart_facet_filtering=False,
                 connectivity_factor=cf,
             )
         )
@@ -764,54 +762,80 @@ def grow_template_via_facets(
     return current
 
 
-def _create_balanced_base_composition(
-    composition: list[str], base_n_atoms: int
-) -> list[str]:
-    """Create a balanced base composition by cycling through elements.
-
-    For multi-element compositions, this ensures the base template has
-    a balanced distribution of elements, making it easier to adjust to
-    the target composition by adding, removing, or switching labels.
-
-    Args:
-        composition: Target composition list
-        base_n_atoms: Number of atoms in the base template
-
-    Returns:
-        List of element symbols with balanced distribution
-
-    Raises:
-        SCGOValidationError: If composition is empty
-    """
-    if not composition:
-        raise SCGOValidationError(
-            f"Cannot create balanced base composition from empty composition "
-            f"for {base_n_atoms} atoms"
-        )
-
-    if len(composition) == 1:
-        return composition * base_n_atoms
-
-    return [composition[i % len(composition)] for i in range(base_n_atoms)]
-
-
 def _assign_balanced_composition_if_multi(
-    cluster: Atoms, composition: list[str]
+    cluster: Atoms,
+    composition: list[str],
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
 ) -> None:
-    """Assign balanced composition to cluster if composition has multiple elements.
+    """Assign multi-element species by coordination number and rescale to feasible interval.
 
-    For multi-element compositions, assigns a balanced distribution of elements
-    to the cluster. Single-element compositions are left unchanged.
-
-    Args:
-        cluster: The Atoms object to assign composition to
-        composition: Target composition list
+    Larger covalent-radius species are placed on lower-coordination (surface)
+    template vertices first, then the template coordinates are scaled into the
+    intersection ``[s_min, s_max]`` of all-pair steric clash bounds and
+    nearest-neighbor/MST bond thresholds. Single-element compositions are
+    unchanged.
     """
-    if len(composition) > 1:
-        base_symbols: list[str] = _create_balanced_base_composition(
-            composition, len(cluster)
-        )
+    if len(set(composition)) <= 1 or len(cluster) == 0:
+        return
+    base_symbols: list[str] = _cycle_composition_to_length(composition, len(cluster))
+    n = len(cluster)
+    if n < 2:
         cluster.set_chemical_symbols(base_symbols)
+        return
+
+    positions = cluster.get_positions()
+    dist = cdist(positions, positions)
+    np.fill_diagonal(dist, np.inf)
+    nn_dist = float(np.min(dist))
+    if not np.isfinite(nn_dist) or nn_dist <= 1e-12:
+        cluster.set_chemical_symbols(base_symbols)
+        return
+
+    adj = dist <= nn_dist * 1.22
+    coord_nums = np.sum(adj, axis=1)
+    com = np.mean(positions, axis=0)
+    radial_dist = np.linalg.norm(positions - com, axis=1)
+    vertex_order = np.lexsort((-radial_dist, coord_nums))
+    sorted_syms = sorted(base_symbols, key=lambda s: (-get_covalent_radius(s), s))
+    assigned = [""] * n
+    for rank_idx, v_idx in enumerate(vertex_order):
+        assigned[int(v_idx)] = sorted_syms[rank_idx]
+    cluster.set_chemical_symbols(assigned)
+
+    radii = np.array([get_covalent_radius(s) for s in assigned], dtype=float)
+    clash_scale = effective_clash_factor(min_distance_factor)
+    cf_norm = normalize_connectivity_factor(connectivity_factor)
+    d_min = (radii[:, None] + radii[None, :]) * clash_scale
+    d_bond = bond_threshold_matrix(radii, assigned, cf_norm)
+    iu, ju = np.triu_indices(n, k=1)
+    s_min = float(np.max(d_min[iu, ju] / np.maximum(dist[iu, ju], 1e-12)))
+
+    # Prim MST over normalized bond ratios determines the connectivity upper bound s_max
+    ratio_mat = dist / np.maximum(d_bond, 1e-12)
+    np.fill_diagonal(ratio_mat, np.inf)
+    in_tree = np.zeros(n, dtype=bool)
+    in_tree[0] = True
+    best_cost = ratio_mat[0].copy()
+    best_src = np.zeros(n, dtype=int)
+    mst_scales: list[float] = []
+    for _ in range(n - 1):
+        masked = np.where(in_tree, np.inf, best_cost)
+        v = int(np.argmin(masked))
+        u = int(best_src[v])
+        mst_scales.append(float(d_bond[u, v] / max(float(dist[u, v]), 1e-12)))
+        in_tree[v] = True
+        better = (~in_tree) & (ratio_mat[v] < best_cost)
+        best_cost[better] = ratio_mat[v, better]
+        best_src[better] = v
+    s_max = min(mst_scales) if mst_scales else s_min
+    if s_min <= s_max and np.isfinite(s_min) and np.isfinite(s_max):
+        s_star = float(np.clip(1.0, s_min * 1.01, s_max * 0.99))
+        if s_min * 1.01 > s_max * 0.99:
+            s_star = 0.5 * (s_min + s_max)
+        if abs(s_star - 1.0) > 1e-6:
+            cluster.set_positions(com + (positions - com) * s_star)
 
 
 def _deduplicate_positions(
@@ -860,7 +884,7 @@ def _generate_custom_template(
     composition: list[str],
     n_atoms: int,
     position_generator: Callable[
-        [list[str], int, float, float], list[np.ndarray] | list[list[float]]
+        [list[str], int, float], list[np.ndarray] | list[list[float]]
     ],
     rng: np.random.Generator | None = None,
     connectivity_factor: ConnectivityFactorInput
@@ -878,7 +902,7 @@ def _generate_custom_template(
         template_name: Name of template type (e.g., "tetrahedron")
         composition: List of element symbols
         n_atoms: Target number of atoms
-        position_generator: Function that takes (composition, n_atoms, bond_length, connectivity_factor)
+        position_generator: Function that takes (composition, n_atoms, bond_length)
             and returns list of positions
         rng: Optional random number generator
         connectivity_factor: Factor for connectivity threshold
@@ -905,11 +929,8 @@ def _generate_custom_template(
     try:
         base_element: str = _get_base_element(composition)
         a: float = _get_typical_bond_length(composition)
-        cf_scale = max_connectivity_scale(
-            normalize_connectivity_factor(connectivity_factor)
-        )
         positions: list[np.ndarray] | list[list[float]] = position_generator(
-            composition, n_atoms, a, cf_scale
+            composition, n_atoms, a
         )
 
         cluster = Atoms([base_element] * len(positions), positions=positions)
@@ -917,7 +938,9 @@ def _generate_custom_template(
         if post_process is not None:
             cluster = post_process(cluster, composition, n_atoms)
 
-        _assign_balanced_composition_if_multi(cluster, composition)
+        _assign_balanced_composition_if_multi(
+            cluster, composition, connectivity_factor, BLMIN_RATIO_DEFAULT
+        )
 
         adjusted = _adjust_template_to_target(
             cluster,
@@ -932,7 +955,7 @@ def _generate_custom_template(
             return None
         return adjusted
 
-    except (ValueError, RuntimeError, SCGOValidationError) as e:
+    except (ValueError, SCGOValidationError) as e:
         logger.debug(
             "Template builder failed for %s (n_atoms=%s): %s: %s",
             template_name,
@@ -1075,7 +1098,9 @@ def _generate_ase_template_with_common_pattern(
         cluster: Atoms = generate_base_func(base_element, params)
 
         _rescale_cluster_to_bond_length(cluster, composition)
-        _assign_balanced_composition_if_multi(cluster, composition)
+        _assign_balanced_composition_if_multi(
+            cluster, composition, connectivity_factor, BLMIN_RATIO_DEFAULT
+        )
 
         adjusted = _adjust_template_to_target(
             cluster,
@@ -1090,7 +1115,7 @@ def _generate_ase_template_with_common_pattern(
             return None
         return adjusted
 
-    except (ValueError, RuntimeError, SCGOValidationError) as e:
+    except (ValueError, SCGOValidationError) as e:
         logger.debug(
             "Template atom adjustment failed for %s: %s: %s",
             template_name,
@@ -1309,8 +1334,9 @@ def _generate_ase_template_from_registry(
 
 
 def _generate_tetrahedron_positions(
-    comp: list[str], n: int, bond_length: float, cf: float
+    comp: list[str], n: int, bond_length: float
 ) -> list[np.ndarray]:
+    _ = (comp, n)
     return [
         np.array([0.0, 0.0, 0.0]),
         np.array([bond_length, 0.0, 0.0]),
@@ -1336,8 +1362,9 @@ def _validate_cube(n: int) -> tuple[bool, str | None]:
 
 
 def _generate_cube_positions(
-    comp: list[str], n: int, bond_length: float, cf: float
+    comp: list[str], n: int, bond_length: float
 ) -> list[np.ndarray]:
+    _ = comp
     cube_root = round(n ** (1 / 3))
     return [
         np.array([i * bond_length, j * bond_length, k * bond_length])
@@ -1351,10 +1378,9 @@ def _generate_cuboctahedron_positions(
     comp: list[str],
     n: int,
     bond_length: float,
-    cf: ConnectivityFactorInput | NormalizedConnectivityFactor,
 ) -> list[np.ndarray]:
-    cf_scale = max_connectivity_scale(normalize_connectivity_factor(cf))
-    s: float = bond_length * cf_scale / 2.0
+    _ = (comp, n)
+    s: float = float(bond_length / np.sqrt(2.0))
     positions = []
     for sign1 in [-1, 1]:
         for sign2 in [-1, 1]:
@@ -1376,10 +1402,9 @@ def _generate_truncated_octahedron_positions(
     comp: list[str],
     n: int,
     bond_length: float,
-    cf: ConnectivityFactorInput | NormalizedConnectivityFactor,
 ) -> list[np.ndarray]:
-    cf_scale = max_connectivity_scale(normalize_connectivity_factor(cf))
-    s: float = bond_length * cf_scale / 2.0
+    _ = (comp, n)
+    s: float = float(bond_length / np.sqrt(2.0))
     positions: list[list[float]] = []
     for x_sign in [-1, 1]:
         for y_sign in [-1, 1]:
@@ -1411,14 +1436,14 @@ class _CustomTemplateSpec:
 
     Attributes:
         position_generator: Function producing unscaled positions for the
-            template given (composition, n_atoms, bond_length, connectivity_factor).
+            template given (composition, n_atoms, bond_length).
         expected_n_atoms: Optional exact atom count the template must produce.
         n_atoms_validator: Optional validator returning (is_valid, error_message).
         post_process: Optional hook run after composition assignment.
     """
 
     position_generator: Callable[
-        [list[str], int, float, float], list[np.ndarray] | list[list[float]]
+        [list[str], int, float], list[np.ndarray] | list[list[float]]
     ]
     expected_n_atoms: int | None = None
     n_atoms_validator: Callable[[int], tuple[bool, str | None]] | None = None
@@ -1524,7 +1549,7 @@ def generate_template_structure(
     Returns:
         Atoms object with template structure, or None if generation fails
     """
-    if template_type == "auto":
+    if is_auto_sentinel(template_type):
         preferred_order: list[str] = [
             "icosahedron",
             "decahedron",
@@ -1629,7 +1654,7 @@ def _find_valid_template_types(
                 )
                 if result is not None and len(result) == n_atoms:
                     valid_types.append(template_type)
-            except (ValueError, RuntimeError, TypeError) as exc:
+            except (ValueError, TypeError, SCGOValidationError) as exc:
                 logger.debug(
                     "Template type %s probe failed for n_atoms=%s "
                     "(connectivity_factor=%s): %s",
@@ -1876,7 +1901,7 @@ def generate_template_matches(
 
     exact_failures = 0
     near_failures = 0
-    _template_errors = (ValueError, RuntimeError, SCGOValidationError)
+    _template_errors = (ValueError, SCGOValidationError)
 
     if include_exact and is_exact_match:
         valid_types = _find_valid_template_types(

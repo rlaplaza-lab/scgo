@@ -274,7 +274,6 @@ _TARGET_MODE_ALIASES: dict[str, ClusterAdsorbateTargetMode] = {
     "any": "any",
     "adsorbate_repositioning": "adsorbate_repositioning",
     "nanoparticle_restructuring": "nanoparticle_restructuring",
-    "core_restructuring": "nanoparticle_restructuring",
 }
 
 
@@ -295,8 +294,7 @@ def normalize_cluster_adsorbate_target_mode(
     if resolved is None:
         raise SCGOValidationError(
             f"Unsupported {param_name}={mode!r}. Expected one of "
-            "['any', 'adsorbate_repositioning', 'nanoparticle_restructuring'] "
-            "(or alias 'core_restructuring')."
+            "['any', 'adsorbate_repositioning', 'nanoparticle_restructuring']."
         )
     return resolved
 

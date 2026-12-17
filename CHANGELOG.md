@@ -10,22 +10,44 @@
   through `TorchSimBatchRelaxer.get_hessian` with an unconstrained `0.002` Å
   central-FD fallback.
 - Constrained TS vibrational characterization (`constrained_vibrational_spectrum`,
-  `IMAGINARY_CUTOFF_CM = -15.0` cm⁻¹) projecting `FixAtoms`, Riemannian
+  mass-scaled `effective_imag_freq_threshold`) projecting `FixAtoms`, Riemannian
   `FixBondLengths` curvature, and free-gas Eckart modes (`n_imaginary_modes`,
   `ts_imaginary_freq_cm`, `ts_mode_tangent_overlap`).
 - Native multi-band TorchSim CI-NEB (`TorchSimBatchRelaxer.relax_neb_bands`) using
   `torch_sim.workflows.neb.neb_forces`, `SimState.group_idx`, static endpoint
-  caching, and two-stage valley pre-relaxation.
+  caching, two-stage valley pre-relaxation, and runtime live-VRAM batch
+  auto-calibration (`parallel_neb_max_batch_atoms="auto"`).
 - Advanced nanoparticle+adsorbate mechanism targeting (`go_target_mode` /
   `ts_target_mode`: `"adsorbate_repositioning"` vs. `"nanoparticle_restructuring"`,
   Cartesian saddle-mode block weights, and `ts_mechanism` classification) plus
   rigid-core GO/NEB (`freeze_core_geometry=True`, `reference_core`) on
   `gas_cluster_adsorbate` and `surface_cluster_adsorbate`.
+- Exact 2D periodic Voronoi minimum-image distance helper
+  (`in_plane_mic_distance_sq`), adaptive bimodal crystallographic slab-layer
+  clustering (`resolve_layer_cluster_threshold("auto")`), covalent-radius-relative
+  steric projectability checks (`is_blmin_projectable`), and cached GPU Reynolds
+  point-group projection (`TorchSimPointGroupProjection`) with zero per-step CPU
+  `molsymm` round-trips.
 
 ### Fixed
 
 - Periodic NEB consecutive-image minimum-image unwrapping and percolating 2D
-  periodic slab-layer MIC atom matching (`surface`, `surface_adsorbate`).
+  periodic slab-layer MIC atom matching (`surface`, `surface_adsorbate`), plus
+  exact 2D Voronoi lateral MIC in slab clash lifting/seating and deposition on
+  skewed hexagonal cells.
+- Cluster-adsorbate TS pair selection and IDPP hop bucketing: `"any"` target-mode
+  endpoint-mismatch and core-RMS `"auto"` gates cover elementary single-bond core
+  isomerizations while damping multi-site antipodal adsorbate sweeps, and
+  `_prioritize_adsorbate_pairs_by_idpp` honors `scgo_moiety_breaks_mic` and
+  frozen-slab `surface_adsorbate` (`n_core_mobile == 0`) support references.
+- Post-loop GA unrelaxed-candidate flush forwards `freeze_core_geometry`,
+  caller-supplied `AseBatchRelaxer` instances restore `preserve_frame`, rattle
+  candidate ranking separates steric clashes from disconnection gaps via a tuple
+  key, and mutation yield logging tracks undecayed integer `raw_trials` /
+  `raw_unique` alongside discounted UCB bandit weights.
+- `database_retry` propagates permanent `FileNotFoundError` / `PermissionError`
+  immediately even under `HPC_DATABASE_EXCEPTIONS`, and `run_ts_campaign` derives
+  distinct deterministic per-composition child seeds.
 - Fixed-cell TorchSim NEB FIRE `init_kwargs` filtering and raw unconstrained ASE
   force evaluation (`apply_constraint=False`) during finite-difference Hessians.
 - Scoped `nvidia-nccl-cu12>=2.28` in `[mace]` to `sys_platform == 'linux'` so
@@ -39,15 +61,26 @@
   `metatomic-ase>=0.1.4`, `metatomic-torchsim>=0.1.7`), migrated TorchSim
   constraints onto `SystemConstraint` and `torch_sim.transforms`, removed the
   `vesin==0.6.0` pin, and added self-disabling `(n_systems, 3)` `SimState.pbc`
-  compatibility shims.
-- Unified 6-type TS presets (`TS_NEB_FMAX = 0.05` eV/Å, `neb_climb = True`,
-  `min_saddle_prominence = 0.05` eV, `neb_surface_lattice_rotation = False`,
-  two-tier interior IDPP priority ranking, and mismatch-gated oversampling).
+  compatibility patches.
+- Standardized GO, BH, uniqueness, slab-layering, and TS presets and direct helper
+  defaults onto covalent-radii- and composition-scaled `"auto"` sentinels
+  (`energy_tolerance`, `comparator_pair_cor_max`, `similarity_pair_cor_max`,
+  `imag_freq_threshold`, `layer_cluster_threshold_ang`, `max_endpoint_mismatch`,
+  `neb_n_images`, `neb_spring_constant`, `neb_steps`, `dr`, `temperature`, and
+  rattle amplitudes), unified OOM chunk backoff (`_run_items_recovering_oom`) and
+  GPU cache release (`release_gpu_memory`), and bounded nested initialization,
+  deposition, and mutation retry loops.
+- Consolidated the test suite into 131 domain test modules with full static
+  `mypy` parameter/return annotations and expanded `tests/test_marker_contract.py`
+  to enforce repo-wide orphan-bytecode checks.
 
 ### Removed
 
 - Legacy batch-NEB / FIRE modules (`scgo/ts_search/force_batch.py`,
-  `ParallelNEBBatch`, `TorchSimNEB`, and `variable_spring_constants`).
+  `ParallelNEBBatch`, `TorchSimNEB`, and `variable_spring_constants`),
+  deprecation shims and aliases (`cleanup_torch_cuda`, `_filter_torchsim_params`,
+  `run_ts_search(cluster_adsorbate_config=...)`, `"core_restructuring"`,
+  `adsorbate_pair_select_cap`), and standalone `scripts/check_orphan_pyc.py`.
 
 ## 0.9.6
 

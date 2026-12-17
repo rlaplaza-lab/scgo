@@ -7,12 +7,20 @@ from ase import Atoms
 from scipy.spatial.distance import pdist
 
 from scgo.initialization.atomic_radii import get_covalent_radius_by_z
+from scgo.initialization.geometry_helpers import _union_find_components
 from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
 from scgo.symmetry.analyze import _atomic_numbers_from_atoms, resolve_core_bounds
 from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
+from scgo.system_types.connectivity_factor import (
+    ConnectivityFactorInput,
+    NormalizedConnectivityFactor,
+    bond_thresholds_for_pairs,
+    effective_clash_factor,
+    normalize_connectivity_factor,
+)
 
 
 def _is_graph_connected(n: int, edge_i: np.ndarray, edge_j: np.ndarray) -> bool:
@@ -21,33 +29,25 @@ def _is_graph_connected(n: int, edge_i: np.ndarray, edge_j: np.ndarray) -> bool:
         return True
     if len(edge_i) < n - 1:
         return False
-    parent = list(range(n))
-    components = n
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for i_raw, j_raw in zip(edge_i.tolist(), edge_j.tolist(), strict=True):
-        ri = find(i_raw)
-        rj = find(j_raw)
-        if ri != rj:
-            parent[rj] = ri
-            components -= 1
-            if components == 1:
-                return True
-    return components == 1
+    return len(_union_find_components(n, edge_i, edge_j)) <= 1
 
 
-def child_geometry_ok(atoms: Atoms, *, start: int, end: int) -> bool:
+def child_geometry_ok(
+    atoms: Atoms,
+    *,
+    start: int,
+    end: int,
+    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+) -> bool:
     """True when the core slice has no hard clash and is covalently connected."""
     n = end - start
     if n < 2:
         return True
     core = atoms[start:end]
     zs = _atomic_numbers_from_atoms(core)
+    symbols = core.get_chemical_symbols()
     pos = np.asarray(core.get_positions(), dtype=np.float64)
     if not np.all(np.isfinite(pos)):
         return False
@@ -55,9 +55,12 @@ def child_geometry_ok(atoms: Atoms, *, start: int, end: int) -> bool:
     iu, ju = np.triu_indices(n, k=1)
     dists = pdist(pos)
     r_sum = radii[iu] + radii[ju]
-    if bool(np.any(dists < r_sum * CLASH_HARD_CAP_FACTOR)):
+    clash_scale = effective_clash_factor(float(clash_factor))
+    if bool(np.any(dists < r_sum * clash_scale)):
         return False
-    bonded = dists <= r_sum * CONNECTIVITY_FACTOR
+    cf_norm = normalize_connectivity_factor(connectivity_factor)
+    bond_limits = bond_thresholds_for_pairs(radii, symbols, iu, ju, cf_norm)
+    bonded = dists <= bond_limits
     return _is_graph_connected(n, iu[bonded], ju[bonded])
 
 
@@ -73,4 +76,16 @@ def exact_operator_child_ok(operator: object, atoms: Atoms) -> bool:
         n_core=getattr(operator, "symmetry_n_core", None),
         adsorbate_definition=getattr(operator, "symmetry_adsorbate_definition", None),
     )
-    return child_geometry_ok(atoms, start=start, end=end)
+    clash_factor = float(
+        getattr(operator, "symmetry_clash_factor", CLASH_HARD_CAP_FACTOR)
+    )
+    cf = getattr(operator, "connectivity_factor", CONNECTIVITY_FACTOR)
+    if cf is None:
+        cf = CONNECTIVITY_FACTOR
+    return child_geometry_ok(
+        atoms,
+        start=start,
+        end=end,
+        clash_factor=clash_factor,
+        connectivity_factor=cf,
+    )

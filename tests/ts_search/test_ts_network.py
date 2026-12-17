@@ -1,17 +1,20 @@
-"""Tests for transition state network metadata output."""
+"""Tests for transition-state network metadata and statistics helpers."""
 
 from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from scgo.ts_search.ts_network import save_ts_network_metadata
+from scgo.ts_search.ts_statistics import compute_ts_statistics
 
 
 @pytest.fixture
-def sample_ts_results():
+def sample_ts_results() -> list[dict[str, Any]]:
     """Create sample TS results for testing."""
     return [
         {
@@ -58,7 +61,9 @@ def sample_ts_results():
     ]
 
 
-def test_save_ts_network_metadata(sample_ts_results, tmp_path):
+def test_save_ts_network_metadata(
+    sample_ts_results: list[dict[str, Any]], tmp_path: Path
+) -> None:
     """Test saving TS network metadata."""
     output_path = save_ts_network_metadata(
         sample_ts_results,
@@ -70,7 +75,7 @@ def test_save_ts_network_metadata(sample_ts_results, tmp_path):
     assert os.path.exists(output_path)
     assert "ts_network_metadata.json" in output_path
 
-    with open(output_path) as f:
+    with open(output_path, encoding="utf-8") as f:
         metadata = json.load(f)
 
     assert metadata["formula"] == "Cu3"
@@ -80,7 +85,7 @@ def test_save_ts_network_metadata(sample_ts_results, tmp_path):
     assert metadata["statistics"]["converged_ts"] == 2
 
 
-def test_network_with_no_connections(tmp_path):
+def test_network_with_no_connections(tmp_path: Path) -> None:
     """Test network metadata with no successful TS found."""
     ts_results = [
         {
@@ -97,14 +102,16 @@ def test_network_with_no_connections(tmp_path):
         minima_count=2,
     )
 
-    with open(network_file) as f:
+    with open(network_file, encoding="utf-8") as f:
         metadata = json.load(f)
 
     assert len(metadata["ts_connections"]) == 0
     assert metadata["statistics"]["successful_ts"] == 0
 
 
-def test_network_statistics(sample_ts_results, tmp_path):
+def test_network_statistics(
+    sample_ts_results: list[dict[str, Any]], tmp_path: Path
+) -> None:
     """Test network statistics calculation."""
     network_file = save_ts_network_metadata(
         sample_ts_results,
@@ -113,23 +120,21 @@ def test_network_statistics(sample_ts_results, tmp_path):
         minima_count=4,
     )
 
-    with open(network_file) as f:
+    with open(network_file, encoding="utf-8") as f:
         metadata = json.load(f)
 
     stats = metadata["statistics"]
 
-    # Should have: 3 successful, 2 converged
     assert stats["total_ts_found"] == 3
     assert stats["successful_ts"] == 3
     assert stats["converged_ts"] == 2
 
-    # Barrier stats
     assert stats["min_barrier"] == pytest.approx(0.5, rel=1e-6)
     assert stats["max_barrier"] == pytest.approx(0.8, rel=1e-6)
     assert stats["avg_barrier"] == pytest.approx((0.5 + 0.5 + 0.8) / 3, rel=1e-6)
 
 
-def test_save_ts_network_metadata_guards_nonfinite_floats(tmp_path):
+def test_save_ts_network_metadata_guards_nonfinite_floats(tmp_path: Path) -> None:
     """Non-finite required fields skip the edge; non-finite optional fields become null."""
     ts_results = [
         {
@@ -173,3 +178,48 @@ def test_save_ts_network_metadata_guards_nonfinite_floats(tmp_path):
     assert conn["pair_id"] == "1_2"
     assert conn["barrier_forward"] is None
     assert conn["barrier_reverse"] is None
+
+
+def test_compute_ts_statistics_requires_explicit_success_status() -> None:
+    """Rows missing ``status`` must not be treated as successful."""
+    stats = compute_ts_statistics(
+        [
+            {"barrier_height": 0.5, "neb_converged": True},
+            {"status": "failed", "barrier_height": 0.1},
+            {"status": "success", "barrier_height": 0.2, "neb_converged": True},
+        ]
+    )
+    assert stats["successful_ts"] == 1
+    assert stats["converged_ts"] == 1
+    assert stats["min_barrier"] == 0.2
+    assert stats["max_barrier"] == 0.2
+    assert stats["avg_barrier"] == 0.2
+
+
+def test_compute_ts_statistics_filters_non_finite_barriers() -> None:
+    """Non-finite (NaN / Inf) barriers must not corrupt min/max/avg stats."""
+    stats = compute_ts_statistics(
+        [
+            {
+                "status": "success",
+                "barrier_height": float("nan"),
+                "neb_converged": True,
+            },
+            {
+                "status": "success",
+                "barrier_height": float("inf"),
+                "neb_converged": True,
+            },
+            {
+                "status": "success",
+                "barrier_height": float("-inf"),
+                "neb_converged": True,
+            },
+            {"status": "success", "barrier_height": 0.4, "neb_converged": True},
+            {"status": "success", "barrier_height": 0.6, "neb_converged": True},
+        ]
+    )
+    assert stats["successful_ts"] == 5
+    assert stats["min_barrier"] == 0.4
+    assert stats["max_barrier"] == 0.6
+    assert stats["avg_barrier"] == 0.5

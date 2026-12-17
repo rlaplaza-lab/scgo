@@ -28,14 +28,19 @@ from scgo.initialization.steric_scoring import steric_deficit_two_sets
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    bond_threshold_cross_matrix,
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
 from scgo.utils.geometry_math import (
+    normalize_or,
     random_rotation_matrix,
     random_unit_vector,
     rotation_matrix_a_to_b,
     rotation_matrix_axis_angle,
+)
+from scgo.utils.geometry_math import (
+    pairwise_distances as _geom_pairwise_distances,
 )
 from scgo.utils.logging import get_logger
 
@@ -163,19 +168,30 @@ def _build_fragment_positions(
     bond_axis: tuple[int, int] | None,
     rng: Generator,
     random_spin: bool,
+    *,
+    outward_vec: np.ndarray | None = None,
+    spin_angle: float | None = None,
 ) -> np.ndarray | None:
     pos = base_frag_pos.copy()
     if n_frag > 1:
+        align_vec: np.ndarray | None = None
         if bond_axis is not None:
             ia, ja = bond_axis
             v = pos[ja] - pos[ia]
             vn = float(np.linalg.norm(v))
             if vn < 1e-10:
                 return None
-            v = v / vn
-            r_align = rotation_matrix_a_to_b(v, n_dir)
+            align_vec = v / vn
+        elif outward_vec is not None:
+            align_vec = outward_vec
+
+        if align_vec is not None:
+            r_align = rotation_matrix_a_to_b(align_vec, n_dir)
             pos = (r_align @ pos.T).T
-            if random_spin and float(np.linalg.norm(n_dir)) >= 1e-14:
+            if spin_angle is not None and float(np.linalg.norm(n_dir)) >= 1e-14:
+                r_spin = rotation_matrix_axis_angle(n_dir, float(spin_angle))
+                pos = (r_spin @ pos.T).T
+            elif random_spin and float(np.linalg.norm(n_dir)) >= 1e-14:
                 r_spin = rotation_matrix_axis_angle(
                     n_dir, float(rng.uniform(0.0, 2.0 * np.pi))
                 )
@@ -219,6 +235,44 @@ def _precompute_atom_height_bounds(
     return out
 
 
+def _pythagorean_site_height_bounds(
+    cand: SurfaceSiteCandidate,
+    site_pos: np.ndarray,
+    pair_bounds: tuple[float, float],
+    cfg_min: float | None,
+    cfg_max: float | None,
+) -> tuple[float, float]:
+    """Convert 3D atom-pair distance window ``[d_min, d_max]`` to perpendicular site height.
+
+    For bridge (``edge``) and hollow (``facet``) sites at lateral offset ``R_site``
+    from the coordinating vertex atoms, true 3D vertex distances satisfy
+    ``h_perp = sqrt(max(0, d_3d^2 - R_site^2))``. Explicit user ``cfg_min``/``cfg_max``
+    perpendicular height bounds are honored within the pair ceiling ``d_max``.
+    """
+    d_min, d_max = pair_bounds
+    if cand.site_type == "vertex" or len(site_pos) == 0:
+        return _intersect_height_window(d_min, d_max, cfg_min, cfg_max)
+    r_site = float(np.min(np.linalg.norm(site_pos - cand.anchor, axis=1)))
+    d_ceil_3d = max(d_min, 0.95 * d_max)
+    if r_site <= 1e-6 or r_site >= d_ceil_3d * 0.98:
+        return _intersect_height_window(d_min, d_max, cfg_min, cfg_max)
+    perp_floor = float(
+        np.sqrt(max((0.35 * d_min) ** 2, d_min * d_min - r_site * r_site))
+    )
+    perp_ceil = float(
+        np.sqrt(max(perp_floor * perp_floor, d_ceil_3d * d_ceil_3d - r_site * r_site))
+    )
+    low = perp_floor if cfg_min is None else min(d_max, max(perp_floor, float(cfg_min)))
+    high = (
+        perp_ceil
+        if cfg_max is None
+        else max(perp_floor, min(perp_ceil, float(cfg_max)))
+    )
+    if high < low:
+        high = low
+    return low, high
+
+
 def _generate_placement_trials(
     rng: Generator,
     available_types: list[SiteType],
@@ -231,8 +285,14 @@ def _generate_placement_trials(
     within_structure_site_counts: dict[str, int] | None,
     batch_site_counts: dict[str, int] | None,
     n_trials: int,
+    occupied_anchors: Sequence[np.ndarray] | None = None,
 ) -> list[_PlacementTrial]:
     trials: list[_PlacementTrial] = []
+    occ_arr = (
+        np.vstack(occupied_anchors)
+        if occupied_anchors and len(occupied_anchors) > 0
+        else None
+    )
     for _ in range(n_trials):
         site_type: str
         selected_type: SiteType | None
@@ -245,9 +305,22 @@ def _generate_placement_trials(
             )
             selected_type = picked
             entries = prepared_candidates[picked]
-            chosen, (height_min, height_max) = entries[
-                int(rng.integers(0, len(entries)))
-            ]
+            if occ_arr is not None and len(entries) > 1:
+                anchors = np.array([e[0].anchor for e in entries], dtype=float)
+                min_d = np.min(
+                    np.linalg.norm(anchors[:, None, :] - occ_arr[None, :, :], axis=2),
+                    axis=1,
+                )
+                w = np.square(np.maximum(min_d, 0.05))
+                w_sum = float(np.sum(w))
+                chosen_idx = (
+                    int(rng.choice(len(entries), p=w / w_sum))
+                    if w_sum > 0.0
+                    else int(rng.integers(0, len(entries)))
+                )
+            else:
+                chosen_idx = int(rng.integers(0, len(entries)))
+            chosen, (height_min, height_max) = entries[chosen_idx]
             n_dir = chosen.normal
             anchor_surf = chosen.anchor
             site_type = picked
@@ -275,25 +348,20 @@ def _generate_placement_trials(
     return trials
 
 
-def infer_fragment_bond_axis(
+def _bonded_substituents(
     fragment: Atoms,
     anchor_index: int,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
     | None = None,
-) -> tuple[int, int] | None:
-    """Return ``(anchor, neighbor)`` when the anchor has exactly one bonded neighbor.
-
-    OH, CO, and the O-O bond of OOH qualify. Water and other multi-coordinate
-    anchors return ``None``.
-    """
+) -> list[int]:
     if not (0 <= anchor_index < len(fragment)):
         raise SCGOValidationError(
             f"anchor_index={anchor_index} invalid for fragment with "
             f"{len(fragment)} atoms"
         )
     if len(fragment) < 2:
-        return None
+        return []
     spec = normalize_connectivity_factor(connectivity_factor)
     symbols = fragment.get_chemical_symbols()
     positions = fragment.get_positions()
@@ -314,9 +382,58 @@ def infer_fragment_bond_axis(
         )
         if distance <= threshold:
             neighbors.append(index)
+    return neighbors
+
+
+def infer_fragment_bond_axis(
+    fragment: Atoms,
+    anchor_index: int,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+) -> tuple[int, int] | None:
+    """Return ``(anchor, neighbor)`` when the anchor has exactly one bonded neighbor.
+
+    OH, CO, and the O-O bond of OOH qualify. Water and other multi-coordinate
+    anchors return ``None`` (handled by :func:`infer_fragment_outward_vector`).
+    """
+    neighbors = _bonded_substituents(fragment, anchor_index, connectivity_factor)
     if len(neighbors) != 1:
         return None
     return anchor_index, neighbors[0]
+
+
+def infer_fragment_outward_vector(
+    fragment: Atoms,
+    anchor_index: int,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+) -> np.ndarray | None:
+    """Outward substituent vector from ``anchor_index`` for polyatomic anchors (H2O, NH3, CH3)."""
+    neighbors = _bonded_substituents(fragment, anchor_index, connectivity_factor)
+    if not neighbors:
+        return None
+    pos = fragment.get_positions()
+    anchor_pos = pos[anchor_index]
+    unit_vecs: list[np.ndarray] = []
+    for idx in neighbors:
+        v = pos[idx] - anchor_pos
+        vn = float(np.linalg.norm(v))
+        if vn > 1e-10:
+            unit_vecs.append(v / vn)
+    if not unit_vecs:
+        return None
+    mean_sub = np.sum(unit_vecs, axis=0)
+    mean_norm = float(np.linalg.norm(mean_sub))
+    if mean_norm > 1e-3:
+        return mean_sub / mean_norm
+    # Planar symmetric coordination around anchor (e.g. sp2 CH3): use plane normal
+    if len(unit_vecs) >= 2:
+        cross = np.cross(unit_vecs[0], unit_vecs[1])
+        if float(np.linalg.norm(cross)) > 1e-6:
+            return normalize_or(cross)
+    return unit_vecs[0]
 
 
 def place_fragment_on_cluster(
@@ -334,6 +451,8 @@ def place_fragment_on_cluster(
     clash_atoms: Atoms | None = None,
     site_candidates: dict[SiteType, list[SurfaceSiteCandidate]] | None = None,
     uses_surface: bool = False,
+    must_not_bond_atoms: Atoms | None = None,
+    occupied_anchors: Sequence[np.ndarray] | None = None,
 ) -> Atoms | None:
     """Rigidly place a fragment at a ranked adsorption site near the cluster.
 
@@ -374,6 +493,15 @@ def place_fragment_on_cluster(
             anchor_index,
             config.structure_connectivity_factor,
         )
+    outward_vec = (
+        infer_fragment_outward_vector(
+            fragment_template,
+            anchor_index,
+            config.structure_connectivity_factor,
+        )
+        if bond_axis is None and n_frag > 1
+        else None
+    )
 
     site_atoms = site_core if site_core is not None else core
     clash_target = clash_atoms if clash_atoms is not None else core
@@ -392,6 +520,14 @@ def place_fragment_on_cluster(
     cf = normalize_connectivity_factor(config.structure_connectivity_factor)
     anchor_sym = symbols[anchor_index]
     r_anchor = get_covalent_radius(anchor_sym)
+    raw_pair_bounds = _precompute_atom_height_bounds(
+        anchor_sym,
+        r_anchor,
+        site_atoms.get_chemical_symbols(),
+        cf,
+        None,
+        None,
+    )
     atom_height_bounds = _precompute_atom_height_bounds(
         anchor_sym,
         r_anchor,
@@ -413,7 +549,14 @@ def place_fragment_on_cluster(
                 if known is not None
                 else int(np.argmin(np.linalg.norm(site_pos - cand.anchor, axis=1)))
             )
-            entries.append((cand, atom_height_bounds[sidx]))
+            h_bounds = _pythagorean_site_height_bounds(
+                cand,
+                site_pos,
+                raw_pair_bounds[sidx],
+                config.height_min,
+                config.height_max,
+            )
+            entries.append((cand, h_bounds))
         prepared_candidates[st] = entries
 
     base_frag_pos = fragment_template.get_positions().astype(float).copy()
@@ -442,6 +585,33 @@ def place_fragment_on_cluster(
     pbc = core.get_pbc()
     use_mic = bool(uses_surface or np.any(pbc))
 
+    forbid_pos: np.ndarray | None = None
+    forbid_thresholds: np.ndarray | None = None
+    if must_not_bond_atoms is not None and len(must_not_bond_atoms) > 0:
+        forbid_pos = must_not_bond_atoms.get_positions()
+        forbid_syms = must_not_bond_atoms.get_chemical_symbols()
+        forbid_radii = np.array(
+            [get_covalent_radius(s) for s in forbid_syms], dtype=float
+        )
+        frag_radii = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
+        # 1.03x margin keeps distinct fragments strictly outside covalent bonding
+        forbid_thresholds = (
+            bond_threshold_cross_matrix(
+                frag_radii, symbols, forbid_radii, forbid_syms, cf
+            )
+            * 1.03
+        )
+
+    def _violates_nonbonding(cand_pos: np.ndarray) -> bool:
+        if forbid_pos is None or forbid_thresholds is None:
+            return False
+        d_mat = _geom_pairwise_distances(
+            cand_pos, forbid_pos, cell=cell, pbc=pbc, use_mic=use_mic
+        )
+        return bool(np.any(d_mat <= forbid_thresholds))
+
+    has_axis_spin = n_frag > 1 and (bond_axis is not None or outward_vec is not None)
+
     for _attempt in range(config.max_placement_attempts):
         trials = _generate_placement_trials(
             rng,
@@ -453,46 +623,77 @@ def place_fragment_on_cluster(
             within_structure_site_counts,
             batch_site_counts,
             _RANKED_CANDIDATES_PER_ATTEMPT,
+            occupied_anchors=occupied_anchors,
         )
 
         ranked: list[tuple[float, _PlacementTrial, np.ndarray]] = []
         for trial in trials:
             target = trial.anchor_surf + trial.height * trial.n_dir
-            pos = _build_fragment_positions(
-                base_frag_pos,
-                n_frag,
-                trial.n_dir,
-                target,
-                bond_axis,
-                rng,
-                config.random_spin_about_normal,
+            base_spin = (
+                float(rng.uniform(0.0, 2.0 * np.pi))
+                if config.random_spin_about_normal
+                else 0.0
             )
-            if pos is None:
-                continue
-            _, is_hard_clash = steric_deficit_two_sets(
-                pos,
-                frag_numbers,
-                clash_positions,
-                clash_numbers,
-                blmin,
-                cell=cell,
-                pbc=pbc,
+            spin_offsets = (
+                (
+                    0.0,
+                    0.25 * np.pi,
+                    0.5 * np.pi,
+                    0.75 * np.pi,
+                    np.pi,
+                    1.25 * np.pi,
+                    1.5 * np.pi,
+                    1.75 * np.pi,
+                )
+                if (has_axis_spin and config.random_spin_about_normal)
+                else (0.0,)
             )
-            if is_hard_clash:
-                continue
-            if blmin is blmin_base:
-                score = 0.0
-            else:
-                score, _ = steric_deficit_two_sets(
+            best_spin_entry: tuple[float, np.ndarray] | None = None
+            for d_phi in spin_offsets:
+                pos = _build_fragment_positions(
+                    base_frag_pos,
+                    n_frag,
+                    trial.n_dir,
+                    target,
+                    bond_axis,
+                    rng,
+                    config.random_spin_about_normal,
+                    outward_vec=outward_vec,
+                    spin_angle=(base_spin + d_phi) if has_axis_spin else None,
+                )
+                if pos is None:
+                    break
+                if _violates_nonbonding(pos):
+                    continue
+                _, is_hard_clash = steric_deficit_two_sets(
                     pos,
                     frag_numbers,
                     clash_positions,
                     clash_numbers,
-                    blmin_base,
+                    blmin,
                     cell=cell,
                     pbc=pbc,
                 )
-            ranked.append((score, trial, pos))
+                if is_hard_clash:
+                    continue
+                if blmin is blmin_base:
+                    score = 0.0
+                else:
+                    score, _ = steric_deficit_two_sets(
+                        pos,
+                        frag_numbers,
+                        clash_positions,
+                        clash_numbers,
+                        blmin_base,
+                        cell=cell,
+                        pbc=pbc,
+                    )
+                if best_spin_entry is None or score < best_spin_entry[0]:
+                    best_spin_entry = (score, pos)
+                if score <= 0.0:
+                    break
+            if best_spin_entry is not None:
+                ranked.append((best_spin_entry[0], trial, best_spin_entry[1]))
 
         ranked.sort(key=lambda item: item[0])
         for _score, trial, pos in ranked:
@@ -568,21 +769,27 @@ def place_fragments_on_core(
     uses_surface: bool = False,
     within_structure_site_counts: dict[str, int] | None = None,
     batch_site_counts: dict[str, int] | None = None,
+    must_not_bond_atoms: Atoms | None = None,
 ) -> tuple[Atoms, list[str]] | None:
-    """Place each fragment. ``None`` if one cannot be placed."""
+    """Place each fragment with farthest-point dispersion and non-recombination."""
     mobile = initial_mobile
     counts = (
         within_structure_site_counts if within_structure_site_counts is not None else {}
     )
     site_types: list[str] = []
+    placed_ads = Atoms(cell=site_core.get_cell(), pbc=site_core.get_pbc())
+    if must_not_bond_atoms is not None and len(must_not_bond_atoms) > 0:
+        placed_ads.extend(must_not_bond_atoms)
+    occupied_anchors: list[np.ndarray] = []
     for frag_tmpl in fragments:
         frag_metadata: dict[str, str] = {}
+        eff_anchor = anchor_index if 0 <= anchor_index < len(frag_tmpl) else 0
         placed = place_fragment_on_cluster(
             site_core,
             frag_tmpl,
             rng,
             config,
-            anchor_index=anchor_index,
+            anchor_index=eff_anchor,
             bond_axis=None if len(frag_tmpl) == 1 else bond_axis,
             within_structure_site_counts=counts,
             batch_site_counts=batch_site_counts,
@@ -591,9 +798,13 @@ def place_fragments_on_core(
             clash_atoms=clash_atoms_for(mobile),
             site_candidates=site_candidates,
             uses_surface=uses_surface,
+            must_not_bond_atoms=placed_ads if len(placed_ads) > 0 else None,
+            occupied_anchors=occupied_anchors if occupied_anchors else None,
         )
         if placed is None:
             return None
         site_types.append(frag_metadata.get("site_type", "directional_fallback"))
+        occupied_anchors.append(placed.get_positions()[eff_anchor].copy())
+        placed_ads.extend(placed)
         mobile = combine_mobile(mobile, placed)
     return mobile, site_types

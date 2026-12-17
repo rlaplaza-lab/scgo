@@ -4,9 +4,14 @@ This module tests functions that combine multiple seed structures and grow
 them to target compositions in genetic algorithm workflows.
 """
 
+from __future__ import annotations
+
+from typing import Any
+
 import numpy as np
 import pytest
 from ase import Atoms
+from numpy.random import Generator
 
 from scgo.initialization import combine_and_grow, combine_seeds
 from scgo.initialization import seed_combiners as seed_combiners_module
@@ -20,7 +25,7 @@ from scgo.utils.helpers import get_composition_counts
 from tests.helpers import create_paired_rngs
 
 
-def test_combine_seeds_empty_list(rng):
+def test_combine_seeds_empty_list(rng: Generator) -> None:
     """Test combining empty seed list."""
     combined = combine_seeds(seeds=[], cell_side=10.0, rng=rng)
     assert combined is not None
@@ -28,7 +33,7 @@ def test_combine_seeds_empty_list(rng):
     assert np.allclose(combined.get_cell(), [[10, 0, 0], [0, 10, 0], [0, 0, 10]])
 
 
-def test_combine_seeds(rng):
+def test_combine_seeds(rng: Generator) -> None:
     """Test combining seeds."""
     seed1 = Atoms("Pt", positions=[[0, 0, 0]])
     seed2 = Atoms("Au", positions=[[0, 0, 0]])  # Will be translated by combine_seeds
@@ -59,7 +64,7 @@ def test_combine_seeds(rng):
     assert distance < 10.0  # Should not be excessively far apart
 
 
-def test_combine_seeds_multiple(rng):
+def test_combine_seeds_multiple(rng: Generator) -> None:
     """Test combining multiple seeds."""
     seed1 = Atoms("Pt", positions=[[0.1, 0.1, 0.1]])
     seed2 = Atoms("Au", positions=[[0.2, 0.2, 0.2]])
@@ -96,7 +101,7 @@ def test_combine_seeds_multiple(rng):
     assert not np.allclose(combined_opt.positions[0], combined_opt.positions[1])
 
 
-def test_combine_and_grow(rng):
+def test_combine_and_grow(rng: Generator) -> None:
     """Test combining seeds and growing to target composition."""
     seed1 = Atoms("Pt", positions=[[0, 0, 0]])
     seed2 = Atoms("Au", positions=[[0, 0, 0]])
@@ -118,10 +123,8 @@ def test_combine_and_grow(rng):
     ) == get_composition_counts(target_comp)
 
 
-def test_combine_seeds_bond_distance_fix(rng):
-    """Test that seed combination no longer produces 6+ Angstrom separations."""
-
-    # Create seeds that would previously cause disconnection
+def test_combine_seeds_bond_distance_fix(rng: Generator) -> None:
+    """Seed combination places a dimer and monomer within connected bond distance."""
     seed1 = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])  # Pt dimer
     seed2 = Atoms("Pt", positions=[[0, 0, 0]])  # Single Pt atom
 
@@ -146,15 +149,15 @@ def test_combine_seeds_bond_distance_fix(rng):
     max_distance = 0.0
     for i in range(len(positions)):
         for j in range(i + 1, len(positions)):
-            distance = np.linalg.norm(positions[i] - positions[j])
+            distance = float(np.linalg.norm(positions[i] - positions[j]))
             max_distance = max(max_distance, distance)
 
-    # Should be much less than 6+ Angstroms that was causing the original issue
+    # Maximum interatomic distance stays within compact connected bounds
     assert max_distance < 5.0, f"Maximum distance {max_distance:.3f} Å is too large"
     assert max_distance > 1.0, f"Maximum distance {max_distance:.3f} Å is too small"
 
 
-def test_combine_seeds_connectivity_validation(rng):
+def test_combine_seeds_connectivity_validation(rng: Generator) -> None:
     """Test that seed combination rejects impossible connectivity below steric floor."""
     seed1 = Atoms("Pt", positions=[[0, 0, 0]])
     seed2 = Atoms("Pt", positions=[[0, 0, 0]])
@@ -172,7 +175,7 @@ def test_combine_seeds_connectivity_validation(rng):
     assert combined is None
 
 
-def test_combine_seeds_multi_atom_seeds(rng):
+def test_combine_seeds_multi_atom_seeds(rng: Generator) -> None:
     """Test combining multi-atom seeds with proper facet placement."""
 
     # Create larger seeds
@@ -205,13 +208,13 @@ def test_combine_seeds_multi_atom_seeds(rng):
     max_distance = 0.0
     for i in range(len(positions)):
         for j in range(i + 1, len(positions)):
-            distance = np.linalg.norm(positions[i] - positions[j])
+            distance = float(np.linalg.norm(positions[i] - positions[j]))
             max_distance = max(max_distance, distance)
 
     assert max_distance < 6.0, f"Maximum distance {max_distance:.3f} Å is too large"
 
 
-def test_combine_seeds_different_elements(rng):
+def test_combine_seeds_different_elements(rng: Generator) -> None:
     """Test combining seeds with different elements."""
 
     # Create seeds with different elements
@@ -238,7 +241,7 @@ def test_combine_seeds_different_elements(rng):
     )
 
 
-def test_combine_seeds_separation_scaling():
+def test_combine_seeds_separation_scaling() -> None:
     """Test that separation_scaling parameter affects placement distance."""
     seed1 = Atoms("Pt", positions=[[0, 0, 0]])
     seed2 = Atoms("Pt", positions=[[0, 0, 0]])
@@ -273,7 +276,7 @@ def test_combine_seeds_separation_scaling():
     assert distance_far > distance_close
 
 
-def test_combine_seeds_connectivity_factor(rng):
+def test_combine_seeds_connectivity_factor(rng: Generator) -> None:
     """Test that connectivity_factor parameter affects validation."""
     # Test with different connectivity factors to verify parameter effect
     STRICT_FACTOR = 1.2  # Very strict connectivity requirement
@@ -308,7 +311,7 @@ def test_combine_seeds_connectivity_factor(rng):
 
 
 @pytest.mark.reproducibility
-def test_combine_seeds_reproducibility():
+def test_combine_seeds_reproducibility() -> None:
     """Test that seed combination is reproducible with same RNG seed."""
     seed1 = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])
     seed2 = Atoms("Pt", positions=[[0, 0, 0]])
@@ -337,7 +340,7 @@ def test_combine_seeds_reproducibility():
     assert combined1.get_chemical_symbols() == combined2.get_chemical_symbols()
 
 
-def test_combine_seeds_edge_cases(rng):
+def test_combine_seeds_edge_cases(rng: Generator) -> None:
     """Test edge cases for seed combination."""
     # Single seed (should just return the rotated/re-celled seed)
     single_seed = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])
@@ -375,12 +378,13 @@ def test_combine_seeds_edge_cases(rng):
 
 
 def test_combine_and_grow_rejects_infeasible_composition_before_combining(
-    monkeypatch, rng
-):
+    monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
     """combine_and_grow must check feasibility upfront without invoking combine_seeds."""
     called = False
 
-    def _fail_if_called(*args, **kwargs):
+    def _fail_if_called(*args: Any, **kwargs: Any) -> None:
+        _ = (args, kwargs)
         nonlocal called
         called = True
         raise AssertionError("combine_seeds should not be called when infeasible")
@@ -399,7 +403,7 @@ def test_combine_and_grow_rejects_infeasible_composition_before_combining(
     assert called is False
 
 
-def test_growth_order_by_composition_balance_prioritizes_real_deficits():
+def test_growth_order_by_composition_balance_prioritizes_real_deficits() -> None:
     """Elements with larger deficits relative to base_composition must be placed first."""
     base = ["Pt", "Pt", "Pt"]
     target = ["Pt", "Pt", "Pt", "Pt", "Au", "Au", "Au", "Au", "Cu", "Cu"]

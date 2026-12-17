@@ -3,16 +3,24 @@
 This module tests various utility functions used throughout the SCGO package.
 """
 
+from __future__ import annotations
+
+import logging
+from typing import Any
+
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.build import fcc111
+from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
 
 from scgo.constants import PENALTY_ENERGY
-from scgo.exceptions import SCGORuntimeError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.metadata.atoms import compute_final_id, ensure_final_id, get_tag, get_tags
 from scgo.utils.helpers import (
     _assign_penalty_energy,
+    adsorbate_primary_cell_shift,
     auto_niter,
     auto_niter_local_relaxation,
     auto_niter_ts,
@@ -20,19 +28,27 @@ from scgo.utils.helpers import (
     canonicalize_relaxed_for_storage,
     canonicalize_storage_frame,
     deep_merge_dicts,
+    energy_bin_index,
     ensure_float64_forces,
     filter_unique_minima,
     get_cluster_formula,
     get_ordered_formula,
     get_system_path_key,
     perform_local_relaxation,
+    prepare_atoms_for_xyz_export,
+    validate_pair_id,
+)
+from scgo.utils.logging import (
+    configure_logging,
+    suppress_matching_stdout,
+    validate_verbosity,
 )
 from tests.helpers import _make_minima_atoms
 
 
 class TestDeepMergeDicts:
-    def test_empty_override_returns_independent_copy(self):
-        base = {"a": 1, "nested": {"b": 2}}
+    def test_empty_override_returns_independent_copy(self) -> None:
+        base: dict[str, Any] = {"a": 1, "nested": {"b": 2}}
         merged = deep_merge_dicts(base, {})
         assert merged == base
         assert merged is not base
@@ -40,19 +56,26 @@ class TestDeepMergeDicts:
         merged["nested"]["b"] = 99
         assert base["nested"]["b"] == 2
 
-    def test_empty_override_copy_base_false_returns_same_object(self):
+    def test_empty_override_copy_base_false_returns_same_object(self) -> None:
         base = {"a": 1}
         merged = deep_merge_dicts(base, {}, copy_base=False)
         assert merged is base
 
-    def test_nested_override_wins(self):
-        base = {"a": 1, "nested": {"b": 2, "c": 3}}
+    def test_nested_override_wins(self) -> None:
+        base: dict[str, Any] = {"a": 1, "nested": {"b": 2, "c": 3}}
         merged = deep_merge_dicts(base, {"nested": {"b": 20}})
         assert merged == {"a": 1, "nested": {"b": 20, "c": 3}}
         assert base["nested"]["b"] == 2
 
 
-def _reference_auto_scale(composition, *, base, scaling, min_val, max_val):
+def _reference_auto_scale(
+    composition: list[str],
+    *,
+    base: float,
+    scaling: float,
+    min_val: float,
+    max_val: float,
+) -> int:
     """Compute the deterministic auto-scale reference from the live formula.
 
     Mirrors ``scgo.utils.helpers._auto_scale_parameter`` exactly so the tightened
@@ -62,30 +85,44 @@ def _reference_auto_scale(composition, *, base, scaling, min_val, max_val):
     return int(np.clip(base + scaling * np.log1p(n_atoms), min_val, max_val))
 
 
-def test_get_tags_reads_key_value_pairs():
+def test_get_tags_reads_key_value_pairs() -> None:
     atoms = Atoms("Pt", positions=[[0, 0, 0]])
     atoms.info = {"key_value_pairs": {"run_id": "run_test_abc"}}
     assert get_tags(atoms)["run_id"] == "run_test_abc"
 
 
+@pytest.mark.parametrize(
+    ("energy", "width", "round_nearest", "expected"),
+    [
+        (1.4, 0.5, False, 2),
+        (1.4, 0.5, True, 3),
+        (1.2, 0.5, True, 2),
+        (10.0, 0.0, False, 0),
+    ],
+)
+def test_energy_bin_index(
+    energy: float, width: float, round_nearest: bool, expected: int
+) -> None:
+    assert energy_bin_index(energy, width, round_nearest=round_nearest) == expected
+
+
 class TestFilterUniqueMinima:
     """Tests for filter_unique_minima function."""
 
-    def test_filter_unique_minima_empty(self):
+    def test_filter_unique_minima_empty(self) -> None:
         """Test filtering of empty minima list."""
         result = filter_unique_minima([], n_top=1)
         assert len(result) == 0
 
-    def test_filter_unique_minima_single(self):
+    def test_filter_unique_minima_single(self) -> None:
         """Test filtering of single minimum."""
         atoms = _make_minima_atoms(1.0, "run_test_1")
 
         result = filter_unique_minima([(1.0, atoms)], n_top=1)
         assert len(result) == 1
 
-    def test_filter_unique_minima_basic(self):
+    def test_filter_unique_minima_basic(self) -> None:
         """Test basic filtering functionality."""
-        # Create atoms with required metadata
         atoms1 = _make_minima_atoms(1.0, "run_test_1")
 
         atoms2 = Atoms("Pt", positions=[[1, 1, 1]])  # Different position
@@ -93,11 +130,10 @@ class TestFilterUniqueMinima:
             "key_value_pairs": {"raw_score": 2.0, "run_id": "run_test_1"},
         }
 
-        # Should return both since they have different positions
         result = filter_unique_minima([(1.0, atoms1), (2.0, atoms2)], n_top=1)
         assert len(result) == 2
 
-    def test_filter_unique_minima_tags_only_returned_uniques(self):
+    def test_filter_unique_minima_tags_only_returned_uniques(self) -> None:
         kept = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
         discarded = Atoms("Pt", positions=[[1e-4, 0.0, 0.0]])
         result = filter_unique_minima([(1.0, kept), (1.001, discarded)], n_top=1)
@@ -105,7 +141,7 @@ class TestFilterUniqueMinima:
         assert get_tag(kept, "raw_score") == pytest.approx(-1.0)
         assert get_tag(discarded, "raw_score") is None
 
-    def test_filter_unique_minima_ignores_fixed_slab_atom_differences(self):
+    def test_filter_unique_minima_ignores_fixed_slab_atom_differences(self) -> None:
         """Minima dedup should ignore changes confined to fixed slab atoms."""
         base = Atoms(
             "Pt4",
@@ -128,7 +164,7 @@ class TestFilterUniqueMinima:
         )
         assert len(result) == 1
 
-    def test_filter_unique_minima_n_top_trailing_only(self):
+    def test_filter_unique_minima_n_top_trailing_only(self) -> None:
         """When n_top=1, only the trailing atom is compared (GA-style surface tail)."""
         tail = [0.6, 0.4, 1.8]
         base = Atoms(
@@ -152,7 +188,7 @@ class TestFilterUniqueMinima:
         out = filter_unique_minima([(0.0, base), (0.001, shifted)], n_top=1, mic=False)
         assert len(out) == 1
 
-    def test_filter_unique_minima_mic_keyword_smoke(self):
+    def test_filter_unique_minima_mic_keyword_smoke(self) -> None:
         """mic=True is accepted and runs for a small gas-phase duplicate pair."""
         atoms1 = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
         atoms1.center(vacuum=5.0)
@@ -160,12 +196,11 @@ class TestFilterUniqueMinima:
         out = filter_unique_minima([(1.0, atoms1), (1.0001, atoms2)], n_top=2, mic=True)
         assert len(out) == 1
 
-    def test_filter_unique_minima_preserves_energy_order(self):
+    def test_filter_unique_minima_preserves_energy_order(self) -> None:
         """Output is energy-ascending even when input order is non-monotonic.
 
-        Locks the invariant relied on by T1: ``_find_unique_minima_with_binning``
-        appends in the order of the already energy-sorted input, so the result is
-        energy-ascending by construction (no trailing re-sort).
+        ``_find_unique_minima_with_binning`` appends in the order of the already
+        energy-sorted input, so the result is energy-ascending by construction.
         """
         a0 = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
         a1 = Atoms("Pt", positions=[[1.0, 0.0, 0.0]])
@@ -177,14 +212,14 @@ class TestFilterUniqueMinima:
 
 
 class TestEnsureFinalId:
-    def test_ensure_final_id_is_idempotent(self):
+    def test_ensure_final_id_is_idempotent(self) -> None:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
         fid1 = ensure_final_id(atoms, -1.0)
         fid2 = ensure_final_id(atoms, -2.0)
         assert fid1 == fid2
         assert atoms.info["key_value_pairs"]["final_id"] == fid1
 
-    def test_ensure_final_id_matches_compute(self):
+    def test_ensure_final_id_matches_compute(self) -> None:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
         energy = -0.42
         assert ensure_final_id(atoms, energy) == compute_final_id(atoms, energy)
@@ -204,7 +239,7 @@ class TestAutoNiter:
             (["Pt"] * 50, 140),
         ],
     )
-    def test_auto_niter_scaling(self, composition, expected):
+    def test_auto_niter_scaling(self, composition: list[str], expected: int) -> None:
         """auto_niter must match the deterministic log1p scaling exactly."""
         result = auto_niter(composition)
         assert result == expected
@@ -212,11 +247,11 @@ class TestAutoNiter:
             composition, base=3, scaling=35, min_val=3, max_val=1000
         )
 
-    def test_auto_niter_empty_composition(self):
+    def test_auto_niter_empty_composition(self) -> None:
         """Empty composition yields n_atoms=1 (not 0), so the base offset applies."""
         assert auto_niter([]) == 27
 
-    def test_auto_niter_monotonic(self):
+    def test_auto_niter_monotonic(self) -> None:
         """Scaling must be non-decreasing with cluster size."""
         prev = -1
         for k in [1, 2, 5, 10, 20, 50]:
@@ -224,14 +259,13 @@ class TestAutoNiter:
             assert val >= prev
             prev = val
 
-    def test_auto_niter_clipped(self):
+    def test_auto_niter_clipped(self) -> None:
         """Result stays within [min, max] for extreme compositions."""
         assert auto_niter(["Pt"]) >= 3
         assert auto_niter(["Pt"] * 5000) <= 1000
 
-    def test_auto_niter_different_elements(self):
+    def test_auto_niter_different_elements(self) -> None:
         """Test auto_niter with different element types."""
-        # Should work with any composition
         compositions = [
             ["H", "H"],
             ["Pt", "Au"],
@@ -259,7 +293,9 @@ class TestAutoPopulationSize:
             (["Pt"] * 50, 140),
         ],
     )
-    def test_auto_population_size_scaling(self, composition, expected):
+    def test_auto_population_size_scaling(
+        self, composition: list[str], expected: int
+    ) -> None:
         """auto_population_size shares the same deterministic scaling as auto_niter."""
         result = auto_population_size(composition)
         assert result == expected
@@ -267,7 +303,7 @@ class TestAutoPopulationSize:
             composition, base=3, scaling=35, min_val=3, max_val=1000
         )
 
-    def test_auto_population_size_monotonic(self):
+    def test_auto_population_size_monotonic(self) -> None:
         """Scaling must be non-decreasing with cluster size."""
         prev = -1
         for k in [1, 2, 5, 10, 20, 50]:
@@ -275,12 +311,12 @@ class TestAutoPopulationSize:
             assert val >= prev
             prev = val
 
-    def test_auto_population_size_clipped(self):
+    def test_auto_population_size_clipped(self) -> None:
         """Result stays within [min, max] for extreme compositions."""
         assert auto_population_size(["Pt"]) >= 3
         assert auto_population_size(["Pt"] * 5000) <= 1000
 
-    def test_auto_population_size_different_elements(self):
+    def test_auto_population_size_different_elements(self) -> None:
         """Test auto_population_size with different element types."""
         compositions = [
             ["H", "H"],
@@ -309,7 +345,9 @@ class TestAutoNiterLocalRelaxation:
             (["Pt"] * 50, 246),
         ],
     )
-    def test_auto_niter_local_relaxation_scaling(self, composition, expected):
+    def test_auto_niter_local_relaxation_scaling(
+        self, composition: list[str], expected: int
+    ) -> None:
         """auto_niter_local_relaxation must match the deterministic scaling exactly."""
         result = auto_niter_local_relaxation(composition)
         assert result == expected
@@ -317,7 +355,7 @@ class TestAutoNiterLocalRelaxation:
             composition, base=50, scaling=50, min_val=50, max_val=2000
         )
 
-    def test_auto_niter_local_relaxation_different_elements(self):
+    def test_auto_niter_local_relaxation_different_elements(self) -> None:
         """Test auto_niter_local_relaxation with different element types."""
         compositions = [
             ["H", "H"],
@@ -331,7 +369,7 @@ class TestAutoNiterLocalRelaxation:
             assert isinstance(result, int)
             assert result >= 50  # Minimum is 50
 
-    def test_auto_niter_local_relaxation_monotonic(self):
+    def test_auto_niter_local_relaxation_monotonic(self) -> None:
         """Scaling must be non-decreasing with cluster size."""
         prev = -1
         for k in [1, 2, 5, 10, 20, 50]:
@@ -339,7 +377,7 @@ class TestAutoNiterLocalRelaxation:
             assert val >= prev
             prev = val
 
-    def test_auto_niter_local_relaxation_clipped(self):
+    def test_auto_niter_local_relaxation_clipped(self) -> None:
         """Result stays within [min, max] for extreme compositions."""
         assert auto_niter_local_relaxation(["Pt"]) >= 50
         assert auto_niter_local_relaxation(["Pt"] * 5000) <= 2000
@@ -360,7 +398,7 @@ class TestAutoNiterTS:
             (["Pt"] * 50, 757),
         ],
     )
-    def test_auto_niter_ts_exact(self, composition, expected):
+    def test_auto_niter_ts_exact(self, composition: list[str], expected: int) -> None:
         """auto_niter_ts must match the deterministic scaling exactly."""
         result = auto_niter_ts(composition)
         assert result == expected
@@ -368,12 +406,12 @@ class TestAutoNiterTS:
             composition, base=50, scaling=180, min_val=150, max_val=5000
         )
 
-    def test_auto_niter_ts_clipped(self):
+    def test_auto_niter_ts_clipped(self) -> None:
         """Result stays within [min, max] for extreme compositions."""
         assert auto_niter_ts(["Pt"]) >= 150
         assert auto_niter_ts(["Pt"] * 5000) <= 5000
 
-    def test_auto_niter_ts_different_elements(self):
+    def test_auto_niter_ts_different_elements(self) -> None:
         compositions = [
             ["H", "H"],
             ["Pt", "Au"],
@@ -386,7 +424,7 @@ class TestAutoNiterTS:
             assert isinstance(result, int)
             assert result >= 150  # minimum is 150
 
-    def test_auto_niter_ts_increases_with_size(self):
+    def test_auto_niter_ts_increases_with_size(self) -> None:
         sizes = [1, 6, 10, 20]
         results = [auto_niter_ts(["Pt"] * n) for n in sizes]
         assert results[-1] >= results[0]
@@ -405,22 +443,19 @@ class TestGetClusterFormula:
             (["Pt", "Au", "Pd"], "AuPdPt"),
         ],
     )
-    def test_get_cluster_formula(self, composition, expected):
+    def test_get_cluster_formula(self, composition: list[str], expected: str) -> None:
         """Test get_cluster_formula with various compositions."""
         result = get_cluster_formula(composition)
         assert result == expected
 
-    def test_get_cluster_formula_empty(self):
+    def test_get_cluster_formula_empty(self) -> None:
         """Test get_cluster_formula with empty composition."""
         result = get_cluster_formula([])
         assert result == ""
 
-    def test_get_cluster_formula_performance(self):
+    def test_get_cluster_formula_performance(self) -> None:
         """Test get_cluster_formula performance with large clusters."""
-        # Create a large composition
         composition = ["Pt"] * 50
-
-        # Should complete quickly
         result = get_cluster_formula(composition)
         assert result == "Pt50"
 
@@ -428,15 +463,15 @@ class TestGetClusterFormula:
 class TestGetSystemPathKey:
     """Tests for component-aware path keys."""
 
-    def test_ordered_formula_preserves_input_order(self):
+    def test_ordered_formula_preserves_input_order(self) -> None:
         assert get_ordered_formula(["O", "H"]) == "OH"
         assert get_ordered_formula(["H", "O", "H"]) == "H2O"
 
-    def test_gas_cluster_only(self):
+    def test_gas_cluster_only(self) -> None:
         assert get_system_path_key(["Pt"] * 5) == "Pt5"
 
-    def test_gas_with_adsorbates(self):
-        ads_def = {
+    def test_gas_with_adsorbates(self) -> None:
+        ads_def: Any = {
             "core_symbols": ["Pt"] * 5,
             "adsorbate_symbols": ["O", "H", "O", "H"],
             "adsorbate_fragment_lengths": [2, 2],
@@ -449,8 +484,8 @@ class TestGetSystemPathKey:
             == "Pt5_OH_OH"
         )
 
-    def test_surface_with_adsorbates(self):
-        ads_def = {
+    def test_surface_with_adsorbates(self) -> None:
+        ads_def: Any = {
             "core_symbols": ["Pt"] * 5,
             "adsorbate_symbols": ["O", "H", "O", "H"],
             "adsorbate_fragment_lengths": [2, 2],
@@ -464,15 +499,15 @@ class TestGetSystemPathKey:
             == "Pt5_OH_OH_graphite"
         )
 
-    def test_surface_default_slab_name(self):
+    def test_surface_default_slab_name(self) -> None:
         assert get_system_path_key(["Pt"] * 5, surface_name="slab") == "Pt5_slab"
 
-    def test_go_ts_alignment_matches_expected_keys(self):
+    def test_go_ts_alignment_matches_expected_keys(self) -> None:
         """GO resolve_run_path_key and TS get_system_path_key must agree."""
         from scgo.runner_params import resolve_run_path_key
         from scgo.surface.presets import make_graphite_surface_config
 
-        ads_def = {
+        ads_def: Any = {
             "core_symbols": ["Pt"] * 5,
             "adsorbate_symbols": ["O", "H", "O", "H"],
             "adsorbate_fragment_lengths": [2, 2],
@@ -496,75 +531,56 @@ class TestGetSystemPathKey:
 class TestEnsureFloat64Forces:
     """Tests for ensure_float64_forces utility function."""
 
-    def test_ensure_float64_forces_converts_float32(self):
+    def test_ensure_float64_forces_converts_float32(self) -> None:
         """Test that float32 forces are converted to float64."""
-        from ase.calculators.emt import EMT
-
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
         atoms.calc = EMT()
 
-        # Simulate float32 forces
         forces_f32 = atoms.get_forces().astype(np.float32)
         atoms.arrays["forces"] = forces_f32
 
-        # Apply conversion
         ensure_float64_forces(atoms)
 
-        # Verify forces are now float64
         assert atoms.arrays["forces"].dtype == np.float64
 
-    def test_ensure_float64_forces_updates_calc_results(self):
+    def test_ensure_float64_forces_updates_calc_results(self) -> None:
         """Test that calculator results are also updated."""
-        from ase.calculators.emt import EMT
-
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
         atoms.calc = EMT()
 
-        # Get forces and convert to float32
         forces_f32 = atoms.get_forces().astype(np.float32)
         atoms.arrays["forces"] = forces_f32
         atoms.calc.results["forces"] = forces_f32
 
-        # Apply conversion
         ensure_float64_forces(atoms)
 
-        # Verify both locations updated
         assert atoms.arrays["forces"].dtype == np.float64
         assert atoms.calc.results["forces"].dtype == np.float64
 
-    def test_ensure_float64_forces_no_forces(self):
+    def test_ensure_float64_forces_no_forces(self) -> None:
         """Test handling when no forces are available."""
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
-        # No calculator attached
 
-        # Should raise RuntimeError when no calculator is attached
         with pytest.raises(SCGORuntimeError, match="no calculator"):
             ensure_float64_forces(atoms)
 
-    def test_ensure_float64_forces_preserves_values(self):
+    def test_ensure_float64_forces_preserves_values(self) -> None:
         """Test that force values are preserved during conversion."""
-        from ase.calculators.emt import EMT
-
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [1, 0, 0]])
         atoms.calc = EMT()
 
-        # Get original forces
         original_forces = atoms.get_forces().copy()
-
-        # Convert to float32
         atoms.arrays["forces"] = original_forces.astype(np.float32)
 
-        # Apply conversion
         ensure_float64_forces(atoms)
 
-        # Values should be approximately equal (allowing for float32 precision loss)
         np.testing.assert_allclose(atoms.arrays["forces"], original_forces, rtol=1e-5)
 
 
 class TestCanonicalizeStorageFrame:
     """Tests for translation-only canonicalization before persistence."""
 
-    def test_non_pbc_recenter_to_cell_midpoint(self):
+    def test_non_pbc_recenter_to_cell_midpoint(self) -> None:
         atoms = Atoms(
             "Pt2",
             positions=[[1.0, 2.0, 3.0], [2.5, 2.0, 3.0]],
@@ -575,7 +591,7 @@ class TestCanonicalizeStorageFrame:
         com = atoms.get_center_of_mass()
         np.testing.assert_allclose(com, [5.0, 5.0, 5.0], atol=1e-8)
 
-    def test_pbc_wraps_before_centering(self):
+    def test_pbc_wraps_before_centering(self) -> None:
         atoms = Atoms(
             "Pt2",
             positions=[[-0.2, 0.1, 0.1], [9.8, 0.1, 0.1]],
@@ -587,7 +603,7 @@ class TestCanonicalizeStorageFrame:
         assert np.all(positions >= -1e-8)
         assert np.all(positions <= 10.0 + 1e-8)
 
-    def test_can_skip_centering_for_surface_frames(self):
+    def test_can_skip_centering_for_surface_frames(self) -> None:
         atoms = Atoms(
             "Pt2",
             positions=[[0.5, 0.5, 0.5], [1.0, 1.0, 1.0]],
@@ -603,7 +619,7 @@ class TestCanonicalizeStorageFrame:
 class TestCanonicalizeRelaxedForStorage:
     """Post-relaxation frame used by GA persistence and ASE local relaxation."""
 
-    def test_gas_cluster_bbox_centered_in_cell(self):
+    def test_gas_cluster_bbox_centered_in_cell(self) -> None:
         atoms = Atoms(
             "Pt3",
             positions=[[7.0, 7.2, 8.0], [8.5, 7.5, 7.3], [7.8, 8.1, 7.9]],
@@ -620,7 +636,7 @@ class TestCanonicalizeRelaxedForStorage:
             atol=1e-8,
         )
 
-    def test_slab_adsorbate_uses_primary_cell_shift_not_centering(self):
+    def test_slab_adsorbate_uses_primary_cell_shift_not_centering(self) -> None:
         cell = [[10.0, 0, 0], [0, 10.0, 0], [0, 0, 15.0]]
         atoms = Atoms(
             ["Pt", "Pt"],
@@ -640,7 +656,7 @@ class TestCanonicalizeRelaxedForStorage:
 class TestCanonicalizeSlabAdsorbateFrame:
     """Rigid lattice shift for slab+adsorbate under in-plane PBC."""
 
-    def test_adsorbate_com_fractional_in_unit_cell_after_canonicalize(self):
+    def test_adsorbate_com_fractional_in_unit_cell_after_canonicalize(self) -> None:
         cell = [[10.0, 0, 0], [0, 10.0, 0], [0, 0, 15.0]]
         pbc = [True, True, False]
         atoms = Atoms(
@@ -655,7 +671,7 @@ class TestCanonicalizeSlabAdsorbateFrame:
         assert 0 <= com[0] < 1
         assert 0 <= com[1] < 1
 
-    def test_lattice_translated_pairs_match_after_canonicalize(self):
+    def test_lattice_translated_pairs_match_after_canonicalize(self) -> None:
         cell = [[10.0, 0, 0], [0, 10.0, 0], [0, 0, 15.0]]
         pbc = [True, True, False]
         a = Atoms(
@@ -670,8 +686,8 @@ class TestCanonicalizeSlabAdsorbateFrame:
         canonicalize_storage_frame(b, pbc_aware=True, center=False, n_slab=1)
         np.testing.assert_allclose(a.get_positions(), b.get_positions(), atol=1e-10)
 
-    def test_n_slab_zero_still_wraps_and_centers_pbc_cluster(self):
-        """Regression: gas-style PBC dimer path unchanged when n_slab is 0."""
+    def test_n_slab_zero_still_wraps_and_centers_pbc_cluster(self) -> None:
+        """Gas-style PBC dimer path remains unchanged when n_slab is 0."""
         atoms = Atoms(
             "Pt2",
             positions=[[-0.2, 0.1, 0.1], [9.8, 0.1, 0.1]],
@@ -684,11 +700,8 @@ class TestCanonicalizeSlabAdsorbateFrame:
         assert np.all(positions <= 10.0 + 1e-8)
 
 
-def test_perform_local_relaxation_surface_mode_skips_com_center():
+def test_perform_local_relaxation_surface_mode_skips_com_center() -> None:
     """Surface-mode post-relax canonicalize leaves slab COM unshifted."""
-    from ase.build import fcc111
-    from ase.calculators.emt import EMT
-
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
@@ -697,16 +710,17 @@ def test_perform_local_relaxation_surface_mode_skips_com_center():
     slab_com_before = atoms.get_positions()[:n_slab].mean(axis=0).copy()
 
     class _NoOpOpt:
-        def __init__(self, atoms, **kwargs):
+        def __init__(self, atoms: Atoms, **kwargs: Any) -> None:
             self.atoms = atoms
 
-        def run(self, fmax=0.05, steps=1):
+        def run(self, fmax: float = 0.05, steps: int = 1) -> bool:
             return True
 
+    opt_cls: Any = _NoOpOpt
     perform_local_relaxation(
         atoms,
         EMT(),
-        _NoOpOpt,
+        opt_cls,
         fmax=1.0,
         steps=1,
         center_after_relax=False,
@@ -717,14 +731,16 @@ def test_perform_local_relaxation_surface_mode_skips_com_center():
     np.testing.assert_allclose(slab_com_after, slab_com_before, atol=1e-8)
 
 
-def test_assign_penalty_energy_attaches_single_point_calculator():
+def test_assign_penalty_energy_attaches_single_point_calculator() -> None:
     """Penalty path must serve energy/forces via SPC without the old calc."""
 
     class _RaisingCalc:
-        def get_potential_energy(self, atoms=None, _force_consistent=False):
+        def get_potential_energy(
+            self, atoms: Atoms | None = None, force_consistent: bool = False
+        ) -> float:
             raise RuntimeError("broken calculator")
 
-        def get_forces(self, atoms=None):
+        def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
             raise RuntimeError("broken calculator")
 
     atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -740,8 +756,11 @@ def test_assign_penalty_energy_attaches_single_point_calculator():
     np.testing.assert_allclose(forces, 0.0)
 
 
-def test_deep_merge_dicts_does_not_mutate_override():
-    override = {"nested": {"items": [1, 2], "tags": {"a"}}, "new_dict": {"x": 1}}
+def test_deep_merge_dicts_does_not_mutate_override() -> None:
+    override: dict[str, Any] = {
+        "nested": {"items": [1, 2], "tags": {"a"}},
+        "new_dict": {"x": 1},
+    }
     merged = deep_merge_dicts({"nested": {"k": 0}}, override)
     merged["nested"]["items"].append(3)
     merged["nested"]["tags"].add("b")
@@ -752,9 +771,7 @@ def test_deep_merge_dicts_does_not_mutate_override():
     }
 
 
-def test_prepare_atoms_for_xyz_export_preserves_numpy_scalars():
-    from scgo.utils.helpers import prepare_atoms_for_xyz_export
-
+def test_prepare_atoms_for_xyz_export_preserves_numpy_scalars() -> None:
     atoms = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
     atoms.info["np_int"] = np.int64(5)
     atoms.info["np_float"] = np.float64(1.25)
@@ -768,38 +785,38 @@ def test_prepare_atoms_for_xyz_export_preserves_numpy_scalars():
     assert "bad" not in exported.info
 
 
-def test_perform_local_relaxation_closes_optimizer_and_reraises_cuda_oom(monkeypatch):
-    from ase.calculators.emt import EMT
-
+def test_perform_local_relaxation_closes_optimizer_and_reraises_cuda_oom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     closed = {"count": 0}
     released = {"count": 0}
 
     class _ClosingOpt:
-        def __init__(self, atoms, **kwargs):
+        def __init__(self, atoms: Atoms, **kwargs: Any) -> None:
             self.atoms = atoms
 
-        def run(self, fmax=0.05, steps=1):
+        def run(self, fmax: float = 0.05, steps: int = 1) -> bool:
             raise RuntimeError("CUDA out of memory. Tried to allocate 1 GiB")
 
-        def close(self):
+        def close(self) -> None:
             closed["count"] += 1
 
-    monkeypatch.setattr(
-        "scgo.utils.helpers.release_gpu_memory",
-        lambda logger=None: released.__setitem__("count", released["count"] + 1) or "",
-    )
+    def _fake_release(logger: Any = None) -> str:
+        released["count"] += 1
+        return ""
+
+    monkeypatch.setattr("scgo.utils.helpers.release_gpu_memory", _fake_release)
 
     atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    opt_cls: Any = _ClosingOpt
     with pytest.raises(RuntimeError, match="CUDA out of memory"):
-        perform_local_relaxation(atoms, EMT(), _ClosingOpt, fmax=0.05, steps=5)
+        perform_local_relaxation(atoms, EMT(), opt_cls, fmax=0.05, steps=5)
 
     assert closed["count"] == 1
     assert released["count"] == 1
 
 
-def test_adsorbate_primary_cell_shift_guards_and_straddling_adsorbate():
-    from scgo.utils.helpers import adsorbate_primary_cell_shift
-
+def test_adsorbate_primary_cell_shift_guards_and_straddling_adsorbate() -> None:
     # Non-PBC with zero cell must return zeros without LinAlgError.
     gas = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]], pbc=False)
     np.testing.assert_array_equal(
@@ -825,32 +842,20 @@ def test_adsorbate_primary_cell_shift_guards_and_straddling_adsorbate():
 
 
 @pytest.mark.parametrize("bad_surface", ["../escape", "a/b", r"a\b", "bad\x00name"])
-def test_get_system_path_key_rejects_unsafe_surface_name(bad_surface):
-    from scgo.exceptions import SCGOValidationError
-
+def test_get_system_path_key_rejects_unsafe_surface_name(bad_surface: str) -> None:
     with pytest.raises(SCGOValidationError, match="Invalid surface_name"):
         get_system_path_key(["Pt", "Pt"], surface_name=bad_surface)
 
 
-def test_validate_pair_id_ascii_digits_only():
-    from scgo.exceptions import SCGOValidationError
-    from scgo.utils.helpers import validate_pair_id
-
+def test_validate_pair_id_ascii_digits_only() -> None:
     assert validate_pair_id("0_12") == (0, 12)
     with pytest.raises(SCGOValidationError, match="Invalid pair_id format"):
         validate_pair_id("\u0661_\u0662")
 
 
-def test_logging_fixes_bool_verbosity_filelock_warnings_and_stdout_filter(capfd):
-    import logging
-
-    from scgo.exceptions import SCGOValidationError
-    from scgo.utils.logging import (
-        configure_logging,
-        suppress_matching_stdout,
-        validate_verbosity,
-    )
-
+def test_logging_fixes_bool_verbosity_filelock_warnings_and_stdout_filter(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
     for bad in (True, False):
         with pytest.raises(SCGOValidationError, match="Invalid verbosity level"):
             validate_verbosity(bad)

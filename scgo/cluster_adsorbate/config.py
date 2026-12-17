@@ -28,7 +28,7 @@ class ClusterAdsorbateConfig:
     height_min: float | None = None
     height_max: float | None = None
     max_placement_attempts: int = 80
-    blmin_ratio: float = 0.7
+    blmin_ratio: float = BLMIN_RATIO_DEFAULT
     cell_margin: float = 6.0
     random_spin_about_normal: bool = True
     validate_combined_structure: bool = True

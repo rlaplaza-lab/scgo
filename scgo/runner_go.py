@@ -36,6 +36,7 @@ from scgo.system_types import (
     resolve_search_mobile_composition,
     select_scgo_minima_algorithm,
 )
+from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.helpers import get_cluster_formula
 from scgo.utils.logging import (
     configure_logging,
@@ -52,7 +53,6 @@ from scgo.utils.path_keys import resolve_run_path_key
 from scgo.utils.phase_logging import format_count_of, log_phase_header
 from scgo.utils.rng_helpers import ensure_rng
 from scgo.utils.run_helpers import (
-    cleanup_torch_cuda,
     get_calculator_class,
     log_configuration,
     prepare_algorithm_kwargs,
@@ -243,7 +243,7 @@ def _run_go_trials(
             search_mobile_count=len(search_comp),
         )
     finally:
-        cleanup_torch_cuda(logger=logger)
+        release_gpu_memory(logger=logger)
 
     return final_unique_minima
 
@@ -421,6 +421,6 @@ def _run_go_campaign_compositions(
         # the campaign built it; a caller-supplied calculator is left intact for reuse.
         if owns_calculator:
             del calculator_for_global_optimization
-        cleanup_torch_cuda(logger=logger)
+        release_gpu_memory(logger=logger)
 
     return all_results

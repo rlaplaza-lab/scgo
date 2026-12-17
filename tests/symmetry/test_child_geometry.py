@@ -1,6 +1,9 @@
-"""Geometry gates for exact-gas crossover and mutation children."""
+"""Geometry gates and import hygiene for symmetry crossover and mutation operators."""
 
 from __future__ import annotations
+
+import ast
+from pathlib import Path
 
 from ase import Atoms
 from ase.data import atomic_numbers
@@ -12,6 +15,7 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
 )
 from scgo.symmetry.child_geometry import child_geometry_ok, exact_operator_child_ok
+from scgo.symmetry.fragment_moves import _mobile_region_clashes
 
 
 def _pt_pair(distance: float) -> Atoms:
@@ -66,3 +70,33 @@ def test_exact_operator_child_ok_gates_exact_gas() -> None:
     mild = _pt_pair(bond * 0.5 * (CLASH_HARD_CAP_FACTOR + BLMIN_RATIO_DEFAULT))
     assert not exact_operator_child_ok(_Op(), hard)
     assert exact_operator_child_ok(_Op(), mild)
+
+
+def test_mobile_region_clashes_uses_atomic_numbers() -> None:
+    clashing = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
+    separated = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+    assert _mobile_region_clashes(clashing, start=0, end=2) is True
+    assert _mobile_region_clashes(separated, start=0, end=2) is False
+
+
+def test_operators_module_has_no_eager_molsymm_imports() -> None:
+    import scgo.symmetry.operators as operators_mod
+
+    source = Path(operators_mod.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    eager_modules: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            eager_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            eager_modules.add(node.module)
+
+    forbidden = {
+        "molsymm",
+        "scgo.symmetry.analyze",
+        "scgo.symmetry.assembly",
+        "scgo.symmetry.child_geometry",
+        "scgo.symmetry.fragment_moves",
+        "scgo.symmetry.representatives",
+    }
+    assert eager_modules.isdisjoint(forbidden), eager_modules & forbidden

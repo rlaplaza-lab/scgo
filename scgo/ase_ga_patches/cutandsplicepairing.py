@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -19,7 +21,11 @@ from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
     periodic_sheet_tag_to_skip,
 )
-from scgo.system_types import uses_surface
+from scgo.ase_ga_patches.mutations._common import (
+    is_blmin_projectable,
+    project_steric_and_connectivity,
+)
+from scgo.system_types import SystemType, uses_surface
 from scgo.utils.geometry_math import (
     append_unique_unit_vector as _append_unique_unit_vector,
     random_unit_vector as _random_unit_vector,
@@ -120,14 +126,14 @@ class Positions:
 
     def __init__(
         self,
-        scaled_positions,
-        cop,
-        symbols,
-        distance,
-        origin,
+        scaled_positions: np.ndarray,
+        cop: np.ndarray,
+        symbols: str,
+        distance: float,
+        origin: int,
         *,
-        n_atoms=None,
-    ):
+        n_atoms: int | None = None,
+    ) -> None:
         self.scaled_positions = scaled_positions
         self.cop = cop
         self.symbols = symbols
@@ -135,7 +141,7 @@ class Positions:
         self.origin = origin
         self.n_atoms = len(scaled_positions) if n_atoms is None else int(n_atoms)
 
-    def to_use(self):
+    def to_use(self) -> bool:
         """Tells whether this position is at the right side."""
         return bool(
             (self.distance > 0.0 and self.origin == 0)
@@ -247,27 +253,27 @@ class CutAndSplicePairing(OffspringCreator):
 
     def __init__(
         self,
-        slab,
-        n_top,
-        blmin,
-        number_of_variable_cell_vectors=0,
-        p1=1,
-        p2=0.05,
-        minfrac=None,
-        cellbounds=None,
-        test_dist_to_slab=True,
-        use_tags=False,
-        target_tags=None,
-        rng=None,
-        verbose=False,
-        system_type="gas_cluster",
+        slab: Atoms,
+        n_top: int,
+        blmin: Any,
+        number_of_variable_cell_vectors: int = 0,
+        p1: float = 1,
+        p2: float = 0.05,
+        minfrac: float | None = None,
+        cellbounds: Any = None,
+        test_dist_to_slab: bool = True,
+        use_tags: bool = False,
+        target_tags: Any = None,
+        rng: Any = None,
+        verbose: bool = False,
+        system_type: SystemType = "gas_cluster",
         max_pairing_attempts: int | None = None,
         fixed_cell_max_passes: int = 3,
         variable_cell_max_passes: int = 3,
         prefer_unbalanced: bool = False,
         surface_normal_axis: int = 2,
         split_core_tag: bool = False,
-    ):
+    ) -> None:
         rng = _ensure_rng(rng)
         OffspringCreator.__init__(self, verbose, rng=rng)
         self.slab = slab
@@ -294,7 +300,7 @@ class CutAndSplicePairing(OffspringCreator):
             )
         self.system_type = system_type
         if max_pairing_attempts is None:
-            max_pairing_attempts = 150 if not uses_surface(system_type) else 1000
+            max_pairing_attempts = 36
         self.max_pairing_attempts = int(max_pairing_attempts)
         # Both cell modes walk a short chain of ranked cuts. Fixed-cell passes
         # jitter then reorient; variable-cell passes translate and re-rank.
@@ -321,14 +327,16 @@ class CutAndSplicePairing(OffspringCreator):
         else:
             self._slab_clash_checker = None
 
-    def _cut_unit_index_groups(self, tags, tag_value: int) -> list[np.ndarray]:
+    def _cut_unit_index_groups(
+        self, tags: np.ndarray, tag_value: int
+    ) -> list[np.ndarray]:
         """Per-atom units for split core tag 0; otherwise one rigid group."""
         indices = np.where(tags == tag_value)[0]
         if self.split_core_tag and int(tag_value) == 0:
             return [indices[i : i + 1] for i in range(len(indices))]
         return [indices]
 
-    def _group_centers_and_weights(self, atoms):
+    def _group_centers_and_weights(self, atoms: Atoms) -> tuple[np.ndarray, np.ndarray]:
         orig_tags = atoms.get_tags()
         group_tags = orig_tags if self.use_tags else np.arange(len(atoms))
         target_tags_set = None if self.target_tags is None else set(self.target_tags)
@@ -345,7 +353,7 @@ class CutAndSplicePairing(OffspringCreator):
                 weights.append(len(indices))
         return np.asarray(centers, dtype=float), np.asarray(weights, dtype=int)
 
-    def _candidate_cut_normals(self, a1, a2):
+    def _candidate_cut_normals(self, a1: Atoms, a2: Atoms) -> list[np.ndarray]:
         combined = np.vstack([a1.get_positions(), a2.get_positions()])
         centered = combined - np.mean(combined, axis=0)
         candidates: list[np.ndarray] = []
@@ -372,21 +380,33 @@ class CutAndSplicePairing(OffspringCreator):
                 parent_delta[int(np.argmax(np.linalg.norm(parent_delta, axis=1)))],
             )
 
-        attempts = 0
-        while len(candidates) < 6 and attempts < 100:
-            _append_unique_unit_vector(candidates, _random_unit_vector(self.rng))
-            attempts += 1
+        if len(candidates) < 6:
+            for basis_axis in (
+                _random_unit_vector(self.rng),
+                np.array([1.0, 0.0, 0.0]),
+                np.array([0.0, 1.0, 0.0]),
+                np.array([0.0, 0.0, 1.0]),
+            ):
+                if len(candidates) >= 6:
+                    break
+                vec = basis_axis.copy()
+                if candidates:
+                    orth = vec - float(np.dot(vec, candidates[0])) * candidates[0]
+                    if float(np.linalg.norm(orth)) > 1e-6:
+                        _append_unique_unit_vector(candidates, orth)
+                if len(candidates) < 6:
+                    _append_unique_unit_vector(candidates, vec)
 
         return candidates[:6]
 
     def _estimate_cut_balance(
         self,
-        centers_a1,
-        centers_a2,
-        weights,
-        cut_point_cart,
-        cut_normal_cart,
-    ):
+        centers_a1: np.ndarray,
+        centers_a2: np.ndarray,
+        weights: np.ndarray,
+        cut_point_cart: np.ndarray,
+        cut_normal_cart: np.ndarray,
+    ) -> tuple[int, float]:
         distances_a1 = np.dot(centers_a1 - cut_point_cart, cut_normal_cart)
         distances_a2 = np.dot(centers_a2 - cut_point_cart, cut_normal_cart)
 
@@ -405,7 +425,7 @@ class CutAndSplicePairing(OffspringCreator):
             return (deficit, -balance)
         return (deficit, balance)
 
-    def _break_score_ties(self, configs):
+    def _break_score_ties(self, configs: list[Any]) -> list[Any]:
         """Shuffle equal scores. A legal cut still stays ahead of an illegal one."""
         if len(configs) < 2:
             return configs
@@ -428,7 +448,7 @@ class CutAndSplicePairing(OffspringCreator):
             ordered.extend(group[int(index)] for index in order)
         return ordered
 
-    def _axis_cut_normal(self, cell_array, axis):
+    def _axis_cut_normal(self, cell_array: np.ndarray, axis: int) -> np.ndarray | None:
         """Unit normal of the constant-fraction plane along ``axis``, or None."""
         other = [index for index in range(3) if index != axis]
         normal = np.cross(cell_array[other[0]], cell_array[other[1]])
@@ -437,7 +457,9 @@ class CutAndSplicePairing(OffspringCreator):
             return None
         return normal / norm
 
-    def _variable_cell_cut_configurations(self, a1, a2, cell):
+    def _variable_cell_cut_configurations(
+        self, a1: Atoms, a2: Atoms, cell: Any
+    ) -> list[Any]:
         """Up to 12 axis-aligned cuts, best balance first.
 
         Only the fractional coordinate along the cut axis matters: the plane
@@ -496,7 +518,9 @@ class CutAndSplicePairing(OffspringCreator):
         candidates.sort(key=lambda item: item[0])
         return self._break_score_ties(candidates[:12])
 
-    def _candidate_cut_configurations(self, a1, a2, cell):
+    def _candidate_cut_configurations(
+        self, a1: Atoms, a2: Atoms, cell: Any
+    ) -> list[Any]:
         if self.number_of_variable_cell_vectors != 0:
             return self._variable_cell_cut_configurations(a1, a2, cell)
 
@@ -560,7 +584,9 @@ class CutAndSplicePairing(OffspringCreator):
         cut_candidates.sort(key=lambda item: item[0])
         return self._break_score_ties(cut_candidates[:12])
 
-    def _jittered_cut_configurations(self, configs, a1, a2, cell):
+    def _jittered_cut_configurations(
+        self, configs: list[Any], a1: Atoms, a2: Atoms, cell: Any
+    ) -> list[Any]:
         """Randomly offset cached cut points along their normals and re-rank.
 
         Each cut point is displaced along its own normal by an offset drawn
@@ -616,7 +642,7 @@ class CutAndSplicePairing(OffspringCreator):
         jittered.sort(key=lambda item: item[0])
         return self._break_score_ties(jittered)
 
-    def _align_moving_to_reference(self, reference, moving):
+    def _align_moving_to_reference(self, reference: Atoms, moving: Atoms) -> None:
         """Align the moving parent's principal-axis frame to the reference.
 
         Principal axes define the candidate rotations; among the right-handed
@@ -661,6 +687,7 @@ class CutAndSplicePairing(OffspringCreator):
             if best_error is None or error < best_error:
                 best_error = error
                 best_aligned = aligned
+        assert best_aligned is not None
         if plane is None:
             moving.set_positions(best_aligned + reference_center)
             return
@@ -669,7 +696,7 @@ class CutAndSplicePairing(OffspringCreator):
         shift[self.surface_normal_axis] = 0.0
         moving.set_positions(placed + shift)
 
-    def _random_relative_rotation(self, moving):
+    def _random_relative_rotation(self, moving: Atoms) -> None:
         """One large relative orientation. Surfaces rotate about the slab normal."""
         positions = np.asarray(moving.get_positions(), dtype=float)
         if len(positions) < 2:
@@ -684,7 +711,7 @@ class CutAndSplicePairing(OffspringCreator):
         rotation = rotation_matrix_axis_angle(axis, angle)
         moving.set_positions((positions - center) @ rotation.T + center)
 
-    def get_new_individual(self, parents):
+    def get_new_individual(self, parents: Any) -> tuple[Atoms | None, str]:
         """The method called by the user that
         returns the paired structure.
         """
@@ -702,7 +729,7 @@ class CutAndSplicePairing(OffspringCreator):
 
         return self.finalize_individual(indi), desc
 
-    def cross(self, a1, a2):
+    def cross(self, a1: Atoms, a2: Atoms) -> Atoms | None:
         """Crosses the two atoms objects and returns one"""
         parent_full = a1
         if len(a1) != len(self.slab) + self.n_top:
@@ -827,6 +854,48 @@ class CutAndSplicePairing(OffspringCreator):
                     a1_copy, a2_copy, newcell
                 )
 
+            can_project_seam = (not preserve_periodic_sheet) and is_blmin_projectable(
+                a1_copy.get_atomic_numbers(),
+                self.blmin,
+                slab_numbers=self.slab.get_atomic_numbers()
+                if self.test_dist_to_slab and len(self.slab) > 0
+                else None,
+            )
+            use_mic_seam = uses_surface(self.system_type) and bool(
+                np.any(parent_full.get_pbc())
+            )
+
+            def _child_clashes(cand_atoms: Atoms) -> bool:
+                if self.use_tags:
+                    if mobile_too_close_tagged(
+                        cand_atoms, self.blmin, system_type=self.system_type
+                    ):
+                        return True
+                elif mobile_too_close_no_copy(
+                    cand_atoms.get_atomic_numbers(),
+                    cand_atoms.get_positions(),
+                    cand_atoms.get_pbc(),
+                    cand_atoms.get_cell(),
+                    self.blmin,
+                ):
+                    return True
+                return bool(
+                    self._slab_clash_checker is not None
+                    and self._slab_clash_checker.is_too_close(
+                        cand_atoms.get_atomic_numbers(), cand_atoms.get_positions()
+                    )
+                )
+
+            def _finalize_child(cand_atoms: Atoms) -> Atoms:
+                out_child = self.slab + cand_atoms
+                _assert_offspring_integrity(out_child, parent_full)
+                out_child.set_cell(newcell, scale_atoms=False)
+                out_child.set_pbc(parent_full.get_pbc())
+                if not uses_surface(self.system_type):
+                    out_child.center()
+                return out_child
+
+            fallback_clashing_child: Atoms | None = None
             for _score, cut_p, cut_normal in cut_configurations:
                 self.last_attempt_count += 1
 
@@ -834,86 +903,134 @@ class CutAndSplicePairing(OffspringCreator):
                 if child is None:
                     continue
 
-                if self.use_tags:
-                    if mobile_too_close_tagged(
-                        child, self.blmin, system_type=self.system_type
-                    ):
-                        continue
-                else:
-                    if mobile_too_close_no_copy(
-                        child.get_atomic_numbers(),
-                        child.get_positions(),
-                        child.get_pbc(),
-                        child.get_cell(),
-                        self.blmin,
-                    ):
-                        continue
+                if not _child_clashes(child):
+                    return _finalize_child(child)
+                if can_project_seam and fallback_clashing_child is None:
+                    fallback_clashing_child = child
 
-                if (
-                    self._slab_clash_checker is not None
-                    and self._slab_clash_checker.is_too_close(
-                        child.get_atomic_numbers(), child.get_positions()
+            if fallback_clashing_child is not None:
+                raw_tags = fallback_clashing_child.get_tags()
+                proj_tags = (
+                    np.where(
+                        raw_tags == 0,
+                        -np.arange(1, len(fallback_clashing_child) + 1),
+                        raw_tags,
                     )
-                ):
-                    continue
-
-                child = self.slab + child
-                _assert_offspring_integrity(child, parent_full)
-                child.set_cell(newcell, scale_atoms=False)
-                child.set_pbc(parent_full.get_pbc())
-                if not uses_surface(self.system_type):
-                    child.center()
-                return child
+                    if (self.use_tags and self.split_core_tag)
+                    else raw_tags
+                )
+                repaired_pos = project_steric_and_connectivity(
+                    fallback_clashing_child.get_positions(),
+                    fallback_clashing_child.get_atomic_numbers(),
+                    self.blmin,
+                    cell=fallback_clashing_child.get_cell(),
+                    pbc=fallback_clashing_child.get_pbc(),
+                    tags=proj_tags,
+                    use_tags=self.use_tags,
+                    slab=self.slab
+                    if self.test_dist_to_slab and len(self.slab) > 0
+                    else None,
+                    test_dist_to_slab=self.test_dist_to_slab,
+                    use_mic=use_mic_seam,
+                    check_connectivity=False,
+                    surface_normal_axis=self.surface_normal_axis,
+                    max_steps=6,
+                    margin=0.02,
+                    rng=self.rng,
+                )
+                fallback_clashing_child.set_positions(
+                    repaired_pos, apply_constraint=False
+                )
+                if not _child_clashes(fallback_clashing_child):
+                    return _finalize_child(fallback_clashing_child)
 
         return None
 
-    def generate_unit_cell(self, cell1, cell2, maxcount=10000):
-        """Generates a new unit cell by a random linear combination
-        of the parent cells. The new cell must satisfy the
-        self.cellbounds constraints. Returns None if no such cell
-        was generated within a given number of attempts.
+    def generate_unit_cell(
+        self, cell1: Any, cell2: Any, maxcount: int = 32
+    ) -> np.ndarray | None:
+        """Generate a child unit cell by clamped cellpar/vector interpolation.
 
-        Parameters
-        ----------
-        maxcount: int
-            The maximal number of attempts.
-
+        Interpolates crystallographic parameters directly for 3D variable cells
+        (clamping to ``self.cellbounds`` when configured) and otherwise evaluates
+        a small shuffled grid of interpolation fractions over ``(0.1, 0.9)``.
         """
-        # Now the cell vectors
         if self.number_of_variable_cell_vectors == 0:
             if not np.allclose(cell1, cell2):
                 raise SCGOValidationError("Parent cells are not the same")
             return np.copy(cell1)
 
-        v1 = abs(float(np.linalg.det(cell1)))
-        v2 = abs(float(np.linalg.det(cell2)))
-        r = self.rng.random()
-        v_ref = r * v1 + (1.0 - r) * v2
+        c1_arr = np.asarray(cell1, dtype=float)
+        c2_arr = np.asarray(cell2, dtype=float)
+        v1 = abs(float(np.linalg.det(c1_arr)))
+        v2 = abs(float(np.linalg.det(c2_arr)))
+        r_vol = float(self.rng.random())
+        v_ref = r_vol * v1 + (1.0 - r_vol) * v2
         if not np.isfinite(v_ref) or v_ref <= 1e-12:
             return None
 
-        count = 0
-        while count < maxcount:
-            r = self.rng.random()
-            newcell = r * cell1 + (1.0 - r) * cell2
+        nv = int(self.number_of_variable_cell_vectors)
+        if nv == 3:
+            from ase.geometry import cell_to_cellpar, cellpar_to_cell
 
+            par1 = np.asarray(cell_to_cellpar(c1_arr), dtype=float)
+            par2 = np.asarray(cell_to_cellpar(c2_arr), dtype=float)
+            if np.all(np.isfinite(par1)) and np.all(np.isfinite(par2)):
+                r_par = float(self.rng.random())
+                par = r_par * par1 + (1.0 - r_par) * par2
+                bounds_dict = getattr(self.cellbounds, "bounds", None)
+                if isinstance(bounds_dict, dict):
+                    key_map = (
+                        ("a", 0),
+                        ("b", 1),
+                        ("c", 2),
+                        ("alpha", 3),
+                        ("beta", 4),
+                        ("gamma", 5),
+                    )
+                    angle_alias = (("phi", 3), ("chi", 4), ("psi", 5))
+                    for key, idx in key_map + angle_alias:
+                        lim = bounds_dict.get(key)
+                        if lim is not None and len(lim) == 2:
+                            par[idx] = float(
+                                np.clip(par[idx], float(lim[0]), float(lim[1]))
+                            )
+                cand_cell = np.asarray(cellpar_to_cell(par), dtype=float)
+                vol = abs(float(np.linalg.det(cand_cell)))
+                if np.isfinite(vol) and vol > 1e-12:
+                    cand_cell *= (v_ref / vol) ** (1.0 / 3.0)
+                    if self.cellbounds is None or self.cellbounds.is_within_bounds(
+                        cand_cell
+                    ):
+                        return cand_cell
+
+        cap = max(1, min(int(maxcount), 9))
+        base_grid = (
+            np.array([0.5], dtype=float) if cap == 1 else np.linspace(0.15, 0.85, cap)
+        )
+        jitter = self.rng.uniform(-0.03, 0.03, size=cap)
+        fractions = np.clip(base_grid + jitter, 0.1, 0.9)
+        self.rng.shuffle(fractions)
+        for r_val in fractions:
+            r = float(r_val)
+            newcell = r * c1_arr + (1.0 - r) * c2_arr
             vol = abs(float(np.linalg.det(newcell)))
             if not np.isfinite(vol) or vol <= 1e-12:
-                count += 1
                 continue
-            scaling = (v_ref / vol) ** (1.0 / self.number_of_variable_cell_vectors)
-            newcell[: self.number_of_variable_cell_vectors] *= scaling
-
-            found = True
-            if self.cellbounds is not None:
-                found = self.cellbounds.is_within_bounds(newcell)
-            if found:
+            scaling = (v_ref / vol) ** (1.0 / nv)
+            newcell[:nv] *= scaling
+            if self.cellbounds is None or self.cellbounds.is_within_bounds(newcell):
                 return newcell
-
-            count += 1
         return None
 
-    def _get_pairing(self, a1, a2, cutting_point, cutting_normal, cell):
+    def _get_pairing(
+        self,
+        a1: Atoms,
+        a2: Atoms,
+        cutting_point: Any,
+        cutting_normal: Any,
+        cell: Any,
+    ) -> Atoms | None:
         """Creates a child from two parents using the given cut.
 
         Returns None if the generated structure does not contain
@@ -1116,15 +1233,15 @@ class DualCutAndSplicePairing:
         exploratory: CutAndSplicePairing,
         exploratory_probability: float = 0.2,
         *,
-        rng=None,
-    ):
+        rng: Any = None,
+    ) -> None:
         self.primary = primary
         self.exploratory = exploratory
         self.exploratory_probability = exploratory_probability
         self.rng = _ensure_rng(rng)
         self.last_attempt_count = 0
 
-    def get_new_individual(self, parents):
+    def get_new_individual(self, parents: Any) -> tuple[Atoms | None, str]:
         f, _ = parents
         use_exploratory = self.rng.random() < self.exploratory_probability
         first, second = (

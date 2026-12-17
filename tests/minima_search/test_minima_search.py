@@ -2,6 +2,8 @@
 
 import json
 import os
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -9,6 +11,7 @@ from ase import Atoms
 from ase.build import fcc111
 from ase.calculators.emt import EMT
 from ase.io import read
+from numpy.random import Generator
 
 import scgo.minima_search.core as main_mod
 from scgo.exceptions import SCGOValidationError
@@ -27,14 +30,14 @@ from tests.helpers import (
 class TestRequireCalculator:
     """Tests for _require_calculator function."""
 
-    def test_require_calculator_with_none(self):
+    def test_require_calculator_with_none(self) -> None:
         """Test that None calculator raises SCGOValidationError."""
         with pytest.raises(
             SCGOValidationError, match="calculator_for_global_optimization is required"
         ):
             main_mod._require_calculator(None)
 
-    def test_require_calculator_with_calculator(self):
+    def test_require_calculator_with_calculator(self) -> None:
         """Test that provided calculator is returned unchanged."""
         provided_calc = EMT()
         calc = main_mod._require_calculator(provided_calc)
@@ -44,7 +47,7 @@ class TestRequireCalculator:
 class TestScgoFunction:
     """Tests for scgo() function - single GO run orchestration."""
 
-    def test_scgo_with_bh_optimizer(self, tmp_path, rng):
+    def test_scgo_with_bh_optimizer(self, tmp_path: Path, rng: Generator) -> None:
         """Test scgo() with basin hopping optimizer."""
         composition = ["Pt", "Pt", "Pt"]
         output_dir = str(tmp_path / "test_bh")
@@ -69,7 +72,7 @@ class TestScgoFunction:
         # Should create output directory
         assert os.path.exists(output_dir)
 
-    def test_scgo_with_ga_optimizer(self, tmp_path, rng):
+    def test_scgo_with_ga_optimizer(self, tmp_path: Path, rng: Generator) -> None:
         """Test scgo() with genetic algorithm optimizer."""
         composition = ["Pt", "Pt", "Pt"]
         output_dir = str(tmp_path / "test_ga")
@@ -94,7 +97,7 @@ class TestScgoFunction:
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
         assert os.path.exists(output_dir)
 
-    def test_scgo_with_simple_optimizer(self, tmp_path, rng):
+    def test_scgo_with_simple_optimizer(self, tmp_path: Path, rng: Generator) -> None:
         """Test scgo() with simple optimizer."""
         composition = ["Pt", "Pt"]
         output_dir = str(tmp_path / "test_simple")
@@ -113,7 +116,7 @@ class TestScgoFunction:
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
 
-    def test_scgo_requires_system_type(self, tmp_path, rng):
+    def test_scgo_requires_system_type(self, tmp_path: Path, rng: Generator) -> None:
         with pytest.raises(SCGOValidationError, match="system_type must be set"):
             scgo(
                 composition=["Pt", "Pt"],
@@ -125,7 +128,9 @@ class TestScgoFunction:
                 verbosity=0,
             )
 
-    def test_scgo_surface_bh_is_supported(self, tmp_path, rng, monkeypatch):
+    def test_scgo_surface_bh_is_supported(
+        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
         surface_config = main_mod.SurfaceSystemConfig(
             slab=slab,
@@ -133,9 +138,9 @@ class TestScgoFunction:
             adsorption_height_max=2.5,
         )
 
-        captured: dict[str, object] = {}
+        captured: dict[str, Any] = {}
 
-        def _fake_bh_go(*, atoms, **kwargs):
+        def _fake_bh_go(*, atoms: Atoms, **kwargs: Any) -> list[tuple[float, Atoms]]:
             captured["atoms"] = atoms
             captured["kwargs"] = kwargs
             return []
@@ -168,11 +173,11 @@ class TestScgoFunction:
         assert len(captured["atoms"]) > len(slab)
 
     def test_scgo_gas_adsorbate_bh_strips_init_only_kwargs(
-        self, tmp_path, rng, monkeypatch
-    ):
-        captured: dict[str, object] = {}
+        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured: dict[str, Any] = {}
 
-        def _fake_bh_go(*, atoms, **kwargs):
+        def _fake_bh_go(*, atoms: Atoms, **kwargs: Any) -> list[tuple[float, Atoms]]:
             captured["atoms"] = atoms
             captured["kwargs"] = kwargs
             return []
@@ -216,7 +221,9 @@ class TestScgoFunction:
         assert "max_hierarchical_attempts" not in bh_kwargs
         assert "previous_search_glob" not in bh_kwargs
 
-    def test_scgo_gas_adsorbate_empty_core_is_noop(self, tmp_path, rng):
+    def test_scgo_gas_adsorbate_empty_core_is_noop(
+        self, tmp_path: Path, rng: Generator
+    ) -> None:
         results = scgo(
             composition=["O", "H"],
             global_optimizer="ga",
@@ -240,7 +247,7 @@ class TestScgoFunction:
         )
         assert results == []
 
-    def test_scgo_unknown_optimizer(self, tmp_path, rng):
+    def test_scgo_unknown_optimizer(self, tmp_path: Path, rng: Generator) -> None:
         """Test scgo() raises error for unknown optimizer."""
         composition = ["Pt", "Pt"]
         output_dir = str(tmp_path / "test_unknown")
@@ -248,7 +255,7 @@ class TestScgoFunction:
         with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
             scgo(
                 composition=composition,
-                global_optimizer="unknown",
+                global_optimizer="unknown",  # type: ignore[arg-type]
                 global_optimizer_kwargs={"system_type": "gas_cluster"},
                 output_dir=output_dir,
                 rng=rng,
@@ -256,7 +263,9 @@ class TestScgoFunction:
                 verbosity=0,
             )
 
-    def test_scgo_creates_output_directory(self, tmp_path, rng):
+    def test_scgo_creates_output_directory(
+        self, tmp_path: Path, rng: Generator
+    ) -> None:
         """Test scgo() creates output directory if it doesn't exist."""
         composition = ["Pt", "Pt"]
         output_dir = str(tmp_path / "new_dir" / "subdir")
@@ -273,7 +282,7 @@ class TestScgoFunction:
 
         assert os.path.exists(output_dir)
 
-    def test_scgo_adds_provenance(self, tmp_path, rng):
+    def test_scgo_adds_provenance(self, tmp_path: Path, rng: Generator) -> None:
         """Test scgo() adds provenance metadata to results."""
         composition = ["Pt", "Pt"]
         output_dir = str(tmp_path / "test_provenance")
@@ -297,9 +306,9 @@ class TestScgoFunction:
         for _, atoms in results:
             assert get_tag(atoms, "run_id") == run_id
 
-    def test_scgo_empty_composition(self, tmp_path, rng):
+    def test_scgo_empty_composition(self, tmp_path: Path, rng: Generator) -> None:
         """Test scgo() raises error for empty composition."""
-        composition = []
+        composition: list[str] = []
         output_dir = str(tmp_path / "test_empty")
 
         with pytest.raises(SCGOValidationError, match="Composition cannot be empty"):
@@ -316,7 +325,7 @@ class TestScgoFunction:
 class TestRunTrials:
     """Tests for run_trials() function - single run orchestration."""
 
-    def test_run_trials_single_run(self, tmp_path, rng):
+    def test_run_trials_single_run(self, tmp_path: Path, rng: Generator) -> None:
         """Test run_trials() with a single datetime-tagged run."""
         composition = ["Pt", "Pt", "Pt"]
         output_dir = str(tmp_path / "trials_test")
@@ -340,7 +349,9 @@ class TestRunTrials:
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
         assert os.path.exists(output_dir)
 
-    def test_run_trials_creates_db_at_run_root(self, tmp_path, rng):
+    def test_run_trials_creates_db_at_run_root(
+        self, tmp_path: Path, rng: Generator
+    ) -> None:
         """Test run_trials() places database directly under run_*/."""
         composition = ["Pt", "Pt", "Pt"]
         output_dir = str(tmp_path / "trials_multi")
@@ -366,7 +377,9 @@ class TestRunTrials:
         assert os.path.exists(os.path.join(run_dir, "bh_go.db"))
         assert not os.path.exists(os.path.join(run_dir, "trial_1"))
 
-    def test_run_trials_missing_system_type_raises(self, tmp_path, rng):
+    def test_run_trials_missing_system_type_raises(
+        self, tmp_path: Path, rng: Generator
+    ) -> None:
         """Test run_trials() requires system_type in global_optimizer_kwargs."""
         composition = ["Pt", "Pt"]
         output_dir = str(tmp_path / "trials_missing_st")
@@ -381,7 +394,9 @@ class TestRunTrials:
                 verbosity=0,
             )
 
-    def test_run_trials_creates_run_directory(self, tmp_path, rng):
+    def test_run_trials_creates_run_directory(
+        self, tmp_path: Path, rng: Generator
+    ) -> None:
         """Test run_trials() creates run-specific directory."""
         composition = ["Pt", "Pt"]
         output_dir = str(tmp_path / "trials_run_dir")
@@ -401,7 +416,7 @@ class TestRunTrials:
         run_dirs = [d for d in os.listdir(output_dir) if d.startswith("run_")]
         assert len(run_dirs) == 1
 
-    def test_run_trials_with_run_id(self, tmp_path, rng):
+    def test_run_trials_with_run_id(self, tmp_path: Path, rng: Generator) -> None:
         """Test run_trials() uses provided run_id."""
         composition = ["Pt", "Pt"]
         output_dir = str(tmp_path / "trials_custom_id")
@@ -423,7 +438,7 @@ class TestRunTrials:
         run_dir = os.path.join(output_dir, custom_run_id)
         assert os.path.exists(run_dir)
 
-    def test_run_trials_with_ga(self, tmp_path, rng):
+    def test_run_trials_with_ga(self, tmp_path: Path, rng: Generator) -> None:
         """Test run_trials() with genetic algorithm."""
         composition = ["Pt", "Pt", "Pt"]
         output_dir = str(tmp_path / "trials_ga")
@@ -448,7 +463,9 @@ class TestRunTrials:
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
 
-    def test_run_trials_no_minima_found(self, tmp_path, rng, monkeypatch):
+    def test_run_trials_no_minima_found(
+        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """Test run_trials() returns empty list when no minima found."""
         composition = ["Pt"]
         output_dir = str(tmp_path / "trials_no_minima")
@@ -468,12 +485,14 @@ class TestRunTrials:
         assert results == []
 
 
-def _slab_pt_adsorbate_pair(*, mobile_xy=(0.1, 0.1), wrap_x=False):
+def _slab_pt_adsorbate_pair(
+    *, mobile_xy: tuple[float, float] = (0.1, 0.1), wrap_x: bool = False
+) -> tuple[Atoms, Atoms, int]:
     """Build reference and x-wrapped slab+Pt adsorbate minima with surface metadata."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
+    z0 = float(slab.get_positions()[:, 2].max()) + 2.1
     ref = slab.copy() + Atoms("Pt", positions=[[mobile_xy[0], mobile_xy[1], z0]])
     x_mob = slab.cell[0, 0] - mobile_xy[0] if wrap_x else mobile_xy[0]
     wrapped = slab.copy() + Atoms("Pt", positions=[[x_mob, mobile_xy[1], z0]])
@@ -492,7 +511,7 @@ def _slab_pt_adsorbate_pair(*, mobile_xy=(0.1, 0.1), wrap_x=False):
 class TestRunTrialsSurfaceAlignment:
     """Slab final minima are aligned to the lowest-energy minimum before write."""
 
-    def test_resolve_surface_alignment_defaults(self):
+    def test_resolve_surface_alignment_defaults(self) -> None:
         kwargs = main_mod._resolve_surface_alignment_kwargs(
             {"system_type": "surface_cluster", "surface_config": object()}
         )
@@ -502,13 +521,13 @@ class TestRunTrialsSurfaceAlignment:
         assert kwargs["enable_lattice_rotation"] is False
         assert kwargs["max_lattice_shift"] == 1
 
-    def test_resolve_surface_alignment_gas_returns_none(self):
+    def test_resolve_surface_alignment_gas_returns_none(self) -> None:
         assert (
             main_mod._resolve_surface_alignment_kwargs({"system_type": "gas_cluster"})
             is None
         )
 
-    def test_resolve_surface_alignment_reads_params(self):
+    def test_resolve_surface_alignment_reads_params(self) -> None:
         from scgo.surface.config import SurfaceSystemConfig
 
         slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
@@ -528,7 +547,7 @@ class TestRunTrialsSurfaceAlignment:
         assert kwargs["enable_lattice_rotation"] is False
         assert kwargs["max_lattice_shift"] == 3
 
-    def test_resolve_n_core_mobile_from_metadata_and_definition(self):
+    def test_resolve_n_core_mobile_from_metadata_and_definition(self) -> None:
         atoms = Atoms("Pt2OH", positions=[[0, 0, 0], [2, 0, 0], [1, 0, 1], [1, 0, 2]])
         set_tags(atoms, n_core_atoms=2)
         assert main_mod._resolve_n_core_mobile_for_alignment(atoms, {}) == 2
@@ -547,10 +566,14 @@ class TestRunTrialsSurfaceAlignment:
             == 2
         )
 
-    def test_align_slab_forwards_n_core_mobile(self, monkeypatch):
-        captured: dict[str, object] = {}
+    def test_align_slab_forwards_n_core_mobile(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured: dict[str, Any] = {}
 
-        def _fake_align(_reactant, product_positions, **kwargs):
+        def _fake_align(
+            _reactant: Atoms, product_positions: Any, **kwargs: Any
+        ) -> tuple[np.ndarray, bool]:
             captured.update(kwargs)
             return np.asarray(product_positions, dtype=float), False
 
@@ -573,7 +596,7 @@ class TestRunTrialsSurfaceAlignment:
         assert captured.get("allow_symmetry_copies") is False
         assert np.allclose(cand.get_positions(), ref.get_positions())
 
-    def test_align_slab_does_not_apply_symmetry_copies(self):
+    def test_align_slab_does_not_apply_symmetry_copies(self) -> None:
         """GO write-out must not apply discrete symmetry copies."""
         from scgo.ts_search.neb_surface import (
             apply_inplane_symmetry,
@@ -584,7 +607,7 @@ class TestRunTrialsSurfaceAlignment:
         slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
         slab.pbc = [True, True, False]
         n_slab = len(slab)
-        z0 = float(slab.get_positions()[:, 2].max()) + 1.5
+        z0 = float(slab.get_positions()[:, 2].max()) + 2.1
         ref = slab.copy() + Atoms(
             "PtPt",
             positions=[[1.0, 1.0, z0], [2.5, 1.0, z0]],
@@ -622,19 +645,19 @@ class TestRunTrialsSurfaceAlignment:
         assert float(np.max(disp)) > 0.5
 
     def test_run_trials_aligns_slab_final_minima_to_best(
-        self, tmp_path, rng, monkeypatch
-    ):
+        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         ref, wrapped, _n_slab = _slab_pt_adsorbate_pair(wrap_x=True)
         align_calls = 0
 
-        def _fake_scgo(**_kwargs):
+        def _fake_scgo(**_kwargs: Any) -> list[tuple[float, Atoms]]:
             return [(-1.0, ref), (-0.5, wrapped)]
 
         monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
 
         orig_align = main_mod._align_slab_minimum_to_reference
 
-        def _spy_align(reference, candidate, **kwargs):
+        def _spy_align(reference: Atoms, candidate: Atoms, **kwargs: Any) -> None:
             nonlocal align_calls
             align_calls += 1
             orig_align(reference, candidate, **kwargs)
@@ -669,14 +692,18 @@ class TestRunTrialsSurfaceAlignment:
         assert len(written) == 2
         best_written = read(os.path.join(xyz_dir, written[0]))
         second_written = read(os.path.join(xyz_dir, written[1]))
+        assert isinstance(best_written, Atoms)
+        assert isinstance(second_written, Atoms)
         disp = second_written.get_positions() - best_written.get_positions()
         assert abs(float(disp[-1, 0])) < 0.5
 
-    def test_run_trials_forwards_alignment_knobs(self, tmp_path, rng, monkeypatch):
+    def test_run_trials_forwards_alignment_knobs(
+        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         ref, wrapped, n_slab = _slab_pt_adsorbate_pair(wrap_x=True)
         captured: dict[str, int] = {}
 
-        def _fake_scgo(**_kwargs):
+        def _fake_scgo(**_kwargs: Any) -> list[tuple[float, Atoms]]:
             return [(-1.0, ref), (-0.5, wrapped)]
 
         monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
@@ -685,7 +712,7 @@ class TestRunTrialsSurfaceAlignment:
 
         orig_pbc = ts_mod._align_product_surface_pbc
 
-        def _spy_pbc(reactant, product_positions, **kwargs):
+        def _spy_pbc(reactant: Atoms, product_positions: Any, **kwargs: Any) -> Any:
             captured["max_lattice_shift"] = kwargs.get("max_lattice_shift", -1)
             return orig_pbc(reactant, product_positions, **kwargs)
 
@@ -716,17 +743,19 @@ class TestRunTrialsSurfaceAlignment:
         assert captured["max_lattice_shift"] == 2
         assert n_slab > 0
 
-    def test_run_trials_gas_skips_slab_alignment(self, tmp_path, rng, monkeypatch):
+    def test_run_trials_gas_skips_slab_alignment(
+        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         atoms = create_test_atoms(["Pt", "Pt"])
         set_tags(atoms, run_id="run_test", system_type="gas_cluster")
         align_calls = 0
 
-        def _fake_scgo(**_kwargs):
+        def _fake_scgo(**_kwargs: Any) -> list[tuple[float, Atoms]]:
             return [(-1.0, atoms)]
 
         monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
 
-        def _spy_align(*_args, **_kwargs):
+        def _spy_align(*_args: Any, **_kwargs: Any) -> None:
             nonlocal align_calls
             align_calls += 1
 
@@ -750,7 +779,7 @@ class TestRunTrialsSurfaceAlignment:
 class TestWriteResultsSummary:
     """Tests for _write_results_summary function."""
 
-    def test_write_results_summary_creates_file(self, tmp_path):
+    def test_write_results_summary_creates_file(self, tmp_path: Path) -> None:
         """Test _write_results_summary creates summary file."""
         output_dir = str(tmp_path / "summary_test")
         ensure_directory_exists(output_dir)
@@ -790,7 +819,7 @@ class TestWriteResultsSummary:
         assert isinstance(summary.get("python_version"), str)
         assert isinstance(summary.get("created_at"), str)
 
-    def test_write_results_summary_empty_results(self, tmp_path):
+    def test_write_results_summary_empty_results(self, tmp_path: Path) -> None:
         """Test _write_results_summary handles empty results."""
         output_dir = str(tmp_path / "summary_empty")
         ensure_directory_exists(output_dir)
@@ -816,12 +845,15 @@ class TestWriteResultsSummary:
         assert isinstance(summary.get("scgo_version"), str) and summary["scgo_version"]
 
 
-def test_scgo_ga_delegates_to_ga_go(monkeypatch, rng, tmp_path):
+def test_scgo_ga_delegates_to_ga_go(
+    monkeypatch: pytest.MonkeyPatch, rng: Generator, tmp_path: Path
+) -> None:
     """Unified GA path in scgo() calls ga_go."""
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
     called = {"ga": False}
 
-    def fake_ga_go(**kwargs):
+    def fake_ga_go(**kwargs: Any) -> list[tuple[float, Atoms]]:
+        _ = kwargs
         called["ga"] = True
         return [(-1.0, atoms.copy())]
 
@@ -845,7 +877,7 @@ def test_scgo_ga_delegates_to_ga_go(monkeypatch, rng, tmp_path):
     assert isinstance(results, list)
 
 
-def test_sanitize_global_optimizer_kwargs_for_metadata_surface_config():
+def test_sanitize_global_optimizer_kwargs_for_metadata_surface_config() -> None:
     """surface_config must not embed ASE Atoms in JSON metadata."""
     from ase.build import fcc111
 
@@ -879,20 +911,19 @@ def test_sanitize_global_optimizer_kwargs_for_metadata_surface_config():
 
 
 def test_run_trials_passes_hessian_params_to_is_true_minimum(
-    tmp_path, monkeypatch, rng
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
     """Preset Hessian knobs must reach is_true_minimum when validation is enabled."""
-    from ase.calculators.emt import EMT
-
     captured: dict[str, object] = {}
 
-    def _fake_is_true_minimum(*, atoms, calculator, **kwargs):
+    def _fake_is_true_minimum(*, atoms: Atoms, calculator: Any, **kwargs: Any) -> bool:
+        _ = (atoms, calculator)
         captured.update(kwargs)
         return True
 
     monkeypatch.setattr(main_mod, "is_true_minimum", _fake_is_true_minimum)
 
-    def _fake_scgo(*_args, **_kwargs):
+    def _fake_scgo(*_args: Any, **_kwargs: Any) -> list[tuple[float, Atoms]]:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
         atoms.calc = EMT()
         energy = float(atoms.get_potential_energy())
@@ -926,10 +957,12 @@ def test_run_trials_passes_hessian_params_to_is_true_minimum(
     assert captured.get("imag_freq_threshold") == 25.0
 
 
-def test_run_trials_dedupe(tmp_path, monkeypatch, rng):
-    captured: dict[str, object] = {}
+def test_run_trials_dedupe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    captured: dict[str, Any] = {}
 
-    def _fake_scgo(*_args, **_kwargs):
+    def _fake_scgo(*_args: Any, **_kwargs: Any) -> list[tuple[float, Atoms]]:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
         atoms.calc = EMT()
         return [(float(atoms.get_potential_energy()), atoms)]
@@ -937,14 +970,15 @@ def test_run_trials_dedupe(tmp_path, monkeypatch, rng):
     monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
 
     def _spy_filter(
-        candidates,
-        energy_tolerance=None,
+        candidates: list[tuple[float, Atoms]],
+        energy_tolerance: Any = None,
         *,
-        n_top,
-        comparator_tol=None,
-        comparator_pair_cor_max=None,
-        **kwargs,
-    ):
+        n_top: int,
+        comparator_tol: Any = None,
+        comparator_pair_cor_max: Any = None,
+        **kwargs: Any,
+    ) -> list[tuple[float, Atoms]]:
+        _ = kwargs
         captured["energy_tolerance"] = energy_tolerance
         captured["comparator_tol"] = comparator_tol
         captured["comparator_pair_cor_max"] = comparator_pair_cor_max
@@ -979,18 +1013,25 @@ def test_run_trials_dedupe(tmp_path, monkeypatch, rng):
 
 
 def test_run_trials_dedupe_n_top_without_comparator_override(
-    tmp_path, monkeypatch, rng
-):
-    captured: dict[str, object] = {}
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    captured: dict[str, Any] = {}
 
-    def _fake_scgo(*_args, **_kwargs):
+    def _fake_scgo(*_args: Any, **_kwargs: Any) -> list[tuple[float, Atoms]]:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
         atoms.calc = EMT()
         return [(float(atoms.get_potential_energy()), atoms)]
 
     monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
 
-    def _spy_filter(candidates, _energy_tolerance=None, *, n_top, **kwargs):
+    def _spy_filter(
+        candidates: list[tuple[float, Atoms]],
+        _energy_tolerance: Any = None,
+        *,
+        n_top: int,
+        **kwargs: Any,
+    ) -> list[tuple[float, Atoms]]:
+        _ = kwargs
         captured["n_top"] = n_top
         return candidates
 
@@ -1011,17 +1052,26 @@ def test_run_trials_dedupe_n_top_without_comparator_override(
     assert captured["n_top"] == 3
 
 
-def test_run_trials_dedupe_n_top_falls_back_to_composition(tmp_path, monkeypatch, rng):
-    captured: dict[str, object] = {}
+def test_run_trials_dedupe_n_top_falls_back_to_composition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    captured: dict[str, Any] = {}
 
-    def _fake_scgo(*_args, **_kwargs):
+    def _fake_scgo(*_args: Any, **_kwargs: Any) -> list[tuple[float, Atoms]]:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
         atoms.calc = EMT()
         return [(float(atoms.get_potential_energy()), atoms)]
 
     monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
 
-    def _spy_filter(candidates, _energy_tolerance=None, *, n_top, **kwargs):
+    def _spy_filter(
+        candidates: list[tuple[float, Atoms]],
+        _energy_tolerance: Any = None,
+        *,
+        n_top: int,
+        **kwargs: Any,
+    ) -> list[tuple[float, Atoms]]:
+        _ = kwargs
         captured["n_top"] = n_top
         return candidates
 
@@ -1042,29 +1092,29 @@ def test_run_trials_dedupe_n_top_falls_back_to_composition(tmp_path, monkeypatch
 
 
 class TestValidateCandidatesParallel:
-    """Tests for 4.3: cheap, robust parallel-validation startup.
+    """Tests for parallel candidate validation and sequential fallback."""
 
-    The deep-copy picklability probe was removed; instead, parallel startup
-    failures (e.g. a non-picklable calculator) are caught and downgraded to a
-    clean sequential fallback rather than crashing.
-    """
-
-    def _payloads(self, n=4):
+    def _payloads(
+        self, n: int = 4
+    ) -> list[tuple[float, Atoms, float, bool, float | str]]:
         return [(float(i), Atoms("Pt2"), 0.1, False, 0.0) for i in range(n)]
 
-    def test_single_worker_skips_parallel(self, monkeypatch):
+    def test_single_worker_skips_parallel(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """With <=1 worker the helper defers to the sequential caller path."""
         called = {"submit": False}
 
         class _Tracked:
-            def __init__(self, *a, **k):
+            def __init__(self, *a: Any, **k: Any) -> None:
+                _ = (a, k)
                 called["submit"] = True
 
-            def __enter__(self):
+            def __enter__(self) -> "_Tracked":
                 return self
 
-            def __exit__(self, *a):
-                return False
+            def __exit__(self, *a: Any) -> None:
+                _ = a
 
         monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _Tracked)
         ok, minima = main_mod._validate_candidates_parallel(EMT(), self._payloads(), 1)
@@ -1072,66 +1122,70 @@ class TestValidateCandidatesParallel:
         assert minima == []
         assert called["submit"] is False
 
-    def test_fallback_on_pickling_error(self, monkeypatch):
+    def test_fallback_on_pickling_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A non-picklable calculator must fall back, not crash."""
         import pickle
 
         class _Boom:
-            def __init__(self, *a, **k):
+            def __init__(self, *a: Any, **k: Any) -> None:
+                _ = (a, k)
                 raise pickle.PicklingError("calculator is not picklable")
 
-            def __enter__(self):
+            def __enter__(self) -> "_Boom":
                 return self
 
-            def __exit__(self, *a):
-                return False
+            def __exit__(self, *a: Any) -> None:
+                _ = a
 
         monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _Boom)
         ok, minima = main_mod._validate_candidates_parallel(EMT(), self._payloads(), 2)
         assert ok is False
         assert minima == []
 
-    def test_fallback_on_broken_process_pool(self, monkeypatch):
+    def test_fallback_on_broken_process_pool(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """A broken worker pool at startup must fall back, not crash."""
 
         class _Boom:
-            def __init__(self, *a, **k):
+            def __init__(self, *a: Any, **k: Any) -> None:
+                _ = (a, k)
                 from concurrent.futures.process import BrokenProcessPool
 
                 raise BrokenProcessPool("worker died")
 
-            def __enter__(self):
+            def __enter__(self) -> "_Boom":
                 return self
 
-            def __exit__(self, *a):
-                return False
+            def __exit__(self, *a: Any) -> None:
+                _ = a
 
         monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _Boom)
         ok, minima = main_mod._validate_candidates_parallel(EMT(), self._payloads(), 2)
         assert ok is False
         assert minima == []
 
-    def test_parallel_success(self, monkeypatch):
+    def test_parallel_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A working executor returns validated minima with parallel_ok=True."""
 
         class _FakeFuture:
-            def __init__(self, value):
+            def __init__(self, value: Any) -> None:
                 self._value = value
 
-            def result(self):
+            def result(self) -> Any:
                 return self._value
 
         class _SyncExecutor:
-            def __init__(self, *a, **k):
-                pass
+            def __init__(self, *a: Any, **k: Any) -> None:
+                _ = (a, k)
 
-            def __enter__(self):
+            def __enter__(self) -> "_SyncExecutor":
                 return self
 
-            def __exit__(self, *a):
-                return False
+            def __exit__(self, *a: Any) -> None:
+                _ = a
 
-            def submit(self, fn, payload):
+            def submit(self, fn: Any, payload: Any) -> _FakeFuture:
                 return _FakeFuture(fn(payload))
 
         monkeypatch.setattr(main_mod, "ProcessPoolExecutor", _SyncExecutor)
@@ -1145,7 +1199,7 @@ class TestValidateCandidatesParallel:
         assert {e for e, _ in minima} == {0.0, 1.0, 2.0, 3.0}
 
 
-def _prepared_slab_search_config():
+def _prepared_slab_search_config() -> tuple[Any, int, int]:
     """Return a prepared slab-search config plus (n_fixed, n_full)."""
     from scgo.surface.partition import prepare_slab_search_surface_config
 
@@ -1161,10 +1215,10 @@ def _prepared_slab_search_config():
     return cfg, int(part.n_fixed), len(cfg.slab)
 
 
-def _slab_adsorbate_candidate(cfg, n_fixed: int, n_full: int, *, migrate_sheet: bool):
+def _slab_adsorbate_candidate(
+    cfg: Any, n_fixed: int, n_full: int, *, migrate_sheet: bool
+) -> Atoms:
     """Build a slab + OH candidate; optionally sink part of the mobile sheet."""
-    from ase import Atoms
-
     atoms = cfg.slab.copy()
     pos = atoms.get_positions()
     if migrate_sheet:
@@ -1181,13 +1235,13 @@ def _slab_adsorbate_candidate(cfg, n_fixed: int, n_full: int, *, migrate_sheet: 
     return atoms
 
 
-def test_final_structural_gate_honors_n_slab_deposit():
-    """Backstop gate drops a migrated search-mobile sheet (G1) like GA storage.
+def test_final_structural_gate_honors_n_slab_deposit() -> None:
+    """Backstop gate drops a migrated search-mobile sheet like GA storage.
 
     With the frozen-prefix ``n_slab_deposit`` supplied, sheet atoms sinking
     below the fixed-stack top violate the penetration boundary and the
-    candidate is dropped. Without it (the old behavior) those atoms sit inside
-    the unchecked full-slab prefix and the candidate is kept.
+    candidate is dropped. Without it those atoms sit inside the unchecked
+    full-slab prefix and the candidate is kept.
     """
     cfg, n_fixed, n_full = _prepared_slab_search_config()
 
@@ -1226,7 +1280,9 @@ def test_final_structural_gate_honors_n_slab_deposit():
     assert sorted(e for e, _ in kept_without_deposit) == [-0.1, 0.1]
 
 
-def test_bh_surface_gates_accept_conforming_trials(tmp_path, rng):
+def test_bh_surface_gates_accept_conforming_trials(
+    tmp_path: Path, rng: Generator
+) -> None:
     """BH smoke on a slab-search surface: conforming trials pass the gates."""
     from ase.calculators.emt import EMT
 
@@ -1257,8 +1313,8 @@ def test_bh_surface_gates_accept_conforming_trials(tmp_path, rng):
     ["", "   ", ".", "..", "../escape", "a/b", r"a\b", "bad\x00id"],
 )
 def test_run_trials_rejects_traversal_run_id_without_creating_dirs(
-    tmp_path, rng, bad_run_id
-):
+    tmp_path: Path, rng: Generator, bad_run_id: str
+) -> None:
     """run_trials rejects unsafe run_id values before creating any directory."""
     output_dir = tmp_path / "Pt2_searches"
     with pytest.raises(SCGOValidationError, match="Invalid run_id"):
@@ -1277,7 +1333,9 @@ def test_run_trials_rejects_traversal_run_id_without_creating_dirs(
     assert not output_dir.exists()
 
 
-def test_run_trials_sanitizes_db_sourced_atoms_run_id(tmp_path, rng, monkeypatch):
+def test_run_trials_sanitizes_db_sourced_atoms_run_id(
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """DB-sourced provenance run_id with path traversal cannot escape final_unique_minima."""
     from scgo.metadata.atoms import set_tags
 
@@ -1309,13 +1367,15 @@ def test_run_trials_sanitizes_db_sourced_atoms_run_id(tmp_path, rng, monkeypatch
     assert not (tmp_path / "escape").exists()
 
 
-def test_run_trials_invalid_global_optimizer_leaves_no_orphan_dir(tmp_path, rng):
+def test_run_trials_invalid_global_optimizer_leaves_no_orphan_dir(
+    tmp_path: Path, rng: Generator
+) -> None:
     """Unknown global_optimizer fails before creating run_output_dir or metadata.json."""
     output_dir = tmp_path / "Pt2_searches"
     with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
         run_trials(
             composition=["Pt", "Pt"],
-            global_optimizer="not_an_optimizer",
+            global_optimizer="not_an_optimizer",  # type: ignore[arg-type]
             global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
             output_dir=str(output_dir),
             calculator_for_global_optimization=EMT(),
@@ -1329,8 +1389,8 @@ def test_run_trials_invalid_global_optimizer_leaves_no_orphan_dir(tmp_path, rng)
 
 
 def test_run_trials_zero_minima_prunes_stale_xyz_and_uses_metadata_formula(
-    tmp_path, rng, monkeypatch
-):
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """0-minima runs remove stale final_unique_minima/*.xyz and record non-empty formula."""
     import json
 
@@ -1372,7 +1432,9 @@ def test_run_trials_zero_minima_prunes_stale_xyz_and_uses_metadata_formula(
     assert summary["composition"] == "defected_graphite"
 
 
-def test_create_surface_initialized_atoms_large_hopg_slab_over_118_atoms(rng):
+def test_create_surface_initialized_atoms_large_hopg_slab_over_118_atoms(
+    rng: Generator,
+) -> None:
     """_create_surface_initialized_atoms must use atomic numbers (not atom indices) for blmin."""
     from scgo.surface import make_hopg_5x5_graphite_surface_config
 
@@ -1390,3 +1452,114 @@ def test_create_surface_initialized_atoms_large_hopg_slab_over_118_atoms(rng):
     assert atoms.get_chemical_symbols()[:n_slab] == ["C"] * n_slab
     assert atoms.get_chemical_symbols()[n_slab:] == ["Pt", "Pt"]
     assert np.all(np.isfinite(atoms.get_positions()))
+
+
+def _disconnected_gas_cluster() -> Atoms:
+    """Two isolated Pt atoms far apart — not a single connected component."""
+    return Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def _connected_cu3() -> Atoms:
+    """Cu3 triangle — stable and connected under EMT relaxation."""
+    return Atoms(
+        "Cu3",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.165, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def test_run_trials_final_gate_drops_fragmented_candidate(
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connected = _connected_cu3()
+    disconnected = _disconnected_gas_cluster()
+
+    monkeypatch.setitem(
+        main_mod._ALGORITHM_REGISTRY,
+        "bh",
+        lambda *_args, **_kwargs: [(0.0, connected.copy())],
+    )
+
+    injected = [(0.0, connected), (5.0, disconnected)]
+
+    def _fake_filter(
+        unfiltered: Any, *_args: Any, **kwargs: Any
+    ) -> list[tuple[float, Atoms]]:
+        _ = (unfiltered, kwargs)
+        return list(injected)
+
+    monkeypatch.setattr("scgo.minima_search.core.filter_unique_minima", _fake_filter)
+
+    results = run_trials(
+        composition=["Cu", "Cu", "Cu"],
+        global_optimizer="bh",
+        global_optimizer_kwargs={
+            "niter": 1,
+            "niter_local_relaxation": 3,
+            "system_type": "gas_cluster",
+        },
+        output_dir=str(tmp_path / "trials_gate"),
+        rng=rng,
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=False,
+        verbosity=0,
+    )
+
+    assert len(results) == 1
+    surviving = results[0][1]
+    assert len(surviving) == 3
+
+
+def test_final_gate_honors_top_level_connectivity_factor() -> None:
+    """``connectivity_factor`` applies at the dump-time structural gate."""
+    from scgo.initialization.atomic_radii import get_covalent_radius
+    from scgo.minima_search.core import _gate_structurally_valid_candidates
+
+    r = get_covalent_radius("Pt")
+    d = (r + r) * 1.7
+    loose = Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [d, 0.0, 0.0]],
+        cell=[30.0, 30.0, 30.0],
+        pbc=False,
+    )
+    candidates = [(0.0, loose)]
+
+    dropped = _gate_structurally_valid_candidates(
+        candidates,
+        "gas_cluster",
+        None,
+        None,
+        {},
+        None,
+        verbosity=0,
+    )
+    assert dropped == []
+
+    kept = _gate_structurally_valid_candidates(
+        candidates,
+        "gas_cluster",
+        None,
+        None,
+        {"connectivity_factor": 2.0},
+        None,
+        verbosity=0,
+    )
+    assert len(kept) == 1
+
+    kept_dict = _gate_structurally_valid_candidates(
+        candidates,
+        "gas_cluster",
+        None,
+        None,
+        {"connectivity_factor": {"Pt": 2.0}},
+        None,
+        verbosity=0,
+    )
+    assert len(kept_dict) == 1

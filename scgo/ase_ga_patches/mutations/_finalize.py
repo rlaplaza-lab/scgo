@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from ase import Atoms
 
@@ -17,7 +19,12 @@ from scgo.utils.helpers import get_composition_counts
 __all__ = ["_finalize_mutant"]
 
 
-def _finalize_mutant(creator, parent, mutant, description):
+def _finalize_mutant(
+    creator: Any,
+    parent: Atoms,
+    mutant: Any,
+    description: str,
+) -> tuple[Atoms | None, str]:
     """Finalize a mutated ``Atoms`` object into a new individual.
 
     ``MutationOperator.get_new_individual`` calls this after ``mutate``.

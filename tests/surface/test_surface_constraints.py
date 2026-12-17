@@ -16,6 +16,7 @@ from scgo.surface.constraints import (
     attach_slab_constraints_from_surface_config,
     surface_slab_constraint_summary,
 )
+from scgo.surface.partition import resolve_slab_search_partition
 from scgo.system_types import AdsorbateDefinition
 from tests.helpers import oh_template
 
@@ -342,3 +343,42 @@ def test_attach_slab_constraints_rejects_invalid_counts_and_handles_single_atom(
         surface_normal_axis=2,
     )
     assert single.constraints == []
+
+
+def test_adaptive_layer_cluster_threshold_auto_handles_rumpled_slab() -> None:
+    """Adaptive 'auto' layer clustering keeps a 0.45 A rumpled top layer intact across constraints & partition."""
+    # 3 layers at z ~ 0.0, 2.3, 4.6, with top layer rumpled by 0.46 A.
+    positions = [
+        [0.0, 0.0, 0.00],
+        [2.7, 0.0, 0.02],
+        [0.0, 2.7, 2.30],
+        [2.7, 2.7, 2.33],
+        [0.0, 0.0, 4.60],
+        [2.7, 0.0, 5.06],
+    ]
+    slab = Atoms(
+        "Pt6",
+        positions=positions,
+        cell=[5.4, 5.4, 18.0],
+        pbc=[True, True, False],
+    )
+    cfg = SurfaceSystemConfig(
+        slab=slab,
+        fix_all_slab_atoms=False,
+        n_relax_top_slab_layers=1,
+    )
+    part = resolve_slab_search_partition(cfg)
+    assert part.mobile_slab_indices == (4, 5)
+    assert part.fixed_indices == (0, 1, 2, 3)
+
+    work = slab.copy()
+    attach_slab_constraints(
+        work,
+        len(slab),
+        fix_all_slab_atoms=False,
+        n_fix_bottom_slab_layers=None,
+        n_relax_top_slab_layers=1,
+        surface_normal_axis=2,
+    )
+    fixed = next(c for c in work.constraints if isinstance(c, FixAtoms))
+    assert sorted(int(i) for i in fixed.index) == [0, 1, 2, 3]

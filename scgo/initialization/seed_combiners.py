@@ -9,6 +9,7 @@ from scipy.spatial.distance import cdist
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    bond_threshold_cross_matrix,
     effective_clash_factor,
     format_connectivity_factor,
     normalize_connectivity_factor,
@@ -23,15 +24,14 @@ from scgo.utils.logging import get_logger
 from .geometry_helpers import (
     _check_composition_feasibility,
     _set_cubic_cell_and_center,
-    compute_bond_distance_params,
     get_covalent_radius,
     get_largest_facets,
     is_cluster_connected,
-    place_multi_atom_seed_on_facet,
     validate_cluster,
 )
 from .initialization_config import (
     CONNECTIVITY_FACTOR,
+    PLACEMENT_RADIUS_SCALING_DEFAULT,
     SEED_CLASH_FACTOR,
 )
 from .random_spherical import grow_from_seed
@@ -87,109 +87,145 @@ def _is_valid_placement(
     return is_cluster_connected(temp_combined, connectivity_factor, use_mic=False)
 
 
+def _ray_cast_dock_seed(
+    seed_to_add: Atoms,
+    combined_atoms: Atoms,
+    anchor_point: np.ndarray,
+    direction: np.ndarray,
+    *,
+    separation_scaling: float,
+    cf: NormalizedConnectivityFactor,
+    min_distance_factor: float,
+) -> Atoms | None:
+    """Solve closed-form rigid-body ray-cast contact translation along ``direction``."""
+    norm_d = float(np.linalg.norm(direction))
+    if norm_d <= 1e-12:
+        return None
+    n_hat = np.asarray(direction, dtype=float) / norm_d
+
+    pos_a = np.asarray(combined_atoms.get_positions(), dtype=float)
+    syms_a = combined_atoms.get_chemical_symbols()
+    radii_a = np.array([get_covalent_radius(s) for s in syms_a], dtype=float)
+
+    cand = seed_to_add.copy()
+    seed_com = cand.get_center_of_mass()
+    # Center seed laterally on anchor_point before solving axial shift t along n_hat.
+    cand.translate(anchor_point - seed_com)
+    pos_b0 = np.asarray(cand.get_positions(), dtype=float)
+    syms_b = cand.get_chemical_symbols()
+    radii_b = np.array([get_covalent_radius(s) for s in syms_b], dtype=float)
+
+    clash_factor = effective_clash_factor(min_distance_factor)
+    d_min = (radii_a[:, None] + radii_b[None, :]) * clash_factor
+    d_bond = bond_threshold_cross_matrix(radii_a, syms_a, radii_b, syms_b, cf)
+    d_target = np.clip(
+        (radii_a[:, None] + radii_b[None, :]) * float(separation_scaling),
+        d_min,
+        d_bond,
+    )
+
+    # delta[i, j] = a_i - b_{0, j}; distance^2(t) = ||delta - t n_hat||^2 = perp^2 + (u - t)^2
+    delta = pos_a[:, None, :] - pos_b0[None, :, :]
+    u = np.einsum("ijk,k->ij", delta, n_hat)
+    perp_sq = np.maximum(0.0, np.sum(delta * delta, axis=2) - u * u)
+
+    bond_mask = perp_sq <= d_bond * d_bond
+    if not np.any(bond_mask):
+        return None
+
+    t_ceil = float(
+        np.max(
+            u[bond_mask]
+            + np.sqrt(np.maximum(0.0, d_bond[bond_mask] ** 2 - perp_sq[bond_mask]))
+        )
+    )
+    clash_mask = perp_sq < d_min * d_min
+    if np.any(clash_mask):
+        t_floor = float(
+            np.max(
+                u[clash_mask]
+                + np.sqrt(np.maximum(0.0, d_min[clash_mask] ** 2 - perp_sq[clash_mask]))
+            )
+        )
+    else:
+        t_floor = -float("inf")
+
+    if t_floor > t_ceil + 1e-9:
+        return None
+
+    target_mask = perp_sq <= d_target * d_target
+    if np.any(target_mask):
+        t_eq = float(
+            np.max(
+                u[target_mask]
+                + np.sqrt(
+                    np.maximum(0.0, d_target[target_mask] ** 2 - perp_sq[target_mask])
+                )
+            )
+        )
+    else:
+        t_eq = 0.5 * (max(t_floor, t_ceil - 0.25) + t_ceil)
+
+    if np.isfinite(t_floor):
+        margin = min(1e-4, 0.25 * max(0.0, t_ceil - t_floor))
+        t_star = float(np.clip(t_eq, t_floor + margin, t_ceil - margin))
+    else:
+        t_star = min(t_eq, t_ceil - 1e-4)
+
+    cand.translate(t_star * n_hat)
+    if _is_valid_placement(cand, combined_atoms, cf, min_distance_factor):
+        return cand
+    return None
+
+
 def combine_seeds(
     seeds: list[Atoms],
     cell_side: float,
     rng: np.random.Generator,
-    separation_scaling: float = 1.0,
+    separation_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     min_distance_factor: float = SEED_CLASH_FACTOR,
 ) -> Atoms | None:
-    """Combine seed clusters into one structure using facet-to-facet placement.
-
-    The first seed is used as the base; each further seed is randomly rotated
-    and placed against one of the three largest facets of the growing cluster,
-    with a random-direction offset as a last resort.
-
-    Args:
-        seeds: Seed clusters to combine.
-        cell_side: Cubic cell side length applied to the combined structure.
-        rng: Random number generator for rotations and fallback directions.
-        separation_scaling: Placement radius scaling used for seed separation.
-        connectivity_factor: Factor for the connectivity threshold.
-        min_distance_factor: Factor for minimum-distance (clash) checks.
-
-    Returns:
-        The combined :class:`ase.Atoms` object, or ``None`` if a seed could
-        not be placed without clashes or if a placement left the cluster
-        disconnected. For an empty ``seeds`` list, returns an empty ``Atoms``
-        object with the requested cubic cell.
-
-    Raises:
-        SCGOValidationError: If the combined cluster fails final validation.
-    """
+    """Combine seed clusters using closed-form rigid-body ray-cast contact docking."""
     non_empty_seeds = [seed for seed in seeds if len(seed) > 0]
     if not non_empty_seeds:
         return Atoms(cell=[cell_side, cell_side, cell_side])
 
-    # Apply random rotation to first seed for diversity (reproducible with same seed)
+    cf = normalize_connectivity_factor(connectivity_factor)
     combined_atoms = _apply_random_rotation(non_empty_seeds[0], rng)
 
     for i in range(1, len(non_empty_seeds)):
-        # Apply random rotation to seed before placement for diversity
         base_seed_to_add = _apply_random_rotation(non_empty_seeds[i], rng)
+        com = combined_atoms.get_center_of_mass()
 
-        seed_symbols = base_seed_to_add.get_chemical_symbols()
-        existing_symbols = combined_atoms.get_chemical_symbols()
+        rays: list[tuple[np.ndarray, np.ndarray]] = []
+        for facet_centroid, facet_normal, _ in get_largest_facets(
+            combined_atoms, n_facets=3
+        ):
+            rays.append((facet_centroid, facet_normal))
+        rays.append((com, random_unit_vector(rng)))
 
-        seed_avg_radius = float(
-            np.mean([get_covalent_radius(sym) for sym in seed_symbols])
-        )
-        existing_avg_radius = float(
-            np.mean([get_covalent_radius(sym) for sym in existing_symbols])
-        )
-        # Use shared bond distance calculation for consistency
-        bond_distance, _, _ = compute_bond_distance_params(
-            max_existing_radius=existing_avg_radius,
-            avg_new_radius=seed_avg_radius,
-            connectivity_factor=connectivity_factor,
-            min_distance_factor=min_distance_factor,
-            placement_radius_scaling=separation_scaling,
-        )
-
-        placement_success = False
-        seed_to_add = None
-        existing_facets = get_largest_facets(combined_atoms, n_facets=3)
-
-        for facet_centroid, facet_normal, _ in existing_facets:
-            candidate = place_multi_atom_seed_on_facet(
+        seed_to_add: Atoms | None = None
+        for anchor_pt, ray_dir in rays:
+            seed_to_add = _ray_cast_dock_seed(
                 base_seed_to_add,
-                facet_centroid,
-                facet_normal,
-                bond_distance,
+                combined_atoms,
+                anchor_pt,
+                ray_dir,
+                separation_scaling=separation_scaling,
+                cf=cf,
+                min_distance_factor=min_distance_factor,
             )
-
-            if _is_valid_placement(
-                candidate, combined_atoms, connectivity_factor, min_distance_factor
-            ):
-                seed_to_add = candidate
-                placement_success = True
+            if seed_to_add is not None:
                 break
 
-        if not placement_success:
-            candidate = base_seed_to_add.copy()
-            center = combined_atoms.get_center_of_mass()
-            direction = random_unit_vector(rng)
-            candidate.translate(
-                center + direction * bond_distance - candidate.get_center_of_mass()
-            )
-            if _is_valid_placement(
-                candidate, combined_atoms, connectivity_factor, min_distance_factor
-            ):
-                seed_to_add = candidate
-                placement_success = True
-
-        if not placement_success:
-            cf_txt = format_connectivity_factor(
-                normalize_connectivity_factor(connectivity_factor)
-            )
+        if seed_to_add is None:
+            cf_txt = format_connectivity_factor(cf)
             logger.warning(
-                "Failed to place seed %d on the largest facets or at a random "
-                "offset; discarding this seed combination "
-                "(connectivity_factor=%s, separation_scaling=%.3f, "
-                "min_distance_factor=%.3f). Try raising connectivity_factor if "
-                "seeds stay disconnected.",
+                "Failed to dock seed %d via ray-cast contact; discarding this seed "
+                "combination (connectivity_factor=%s, separation_scaling=%.3f, "
+                "min_distance_factor=%.3f).",
                 i + 1,
                 cf_txt,
                 separation_scaling,
@@ -220,7 +256,7 @@ def combine_and_grow(
     target_composition: list[str],
     cell_side: float,
     rng: np.random.Generator,
-    vdw_scaling: float = 1.0,
+    vdw_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
     min_distance_factor: float = SEED_CLASH_FACTOR,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,

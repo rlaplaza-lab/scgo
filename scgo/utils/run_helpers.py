@@ -15,7 +15,13 @@ from ase.calculators.emt import EMT
 
 from scgo.calculators.dispersion import drop_mace_dispersion_unless_matpes
 from scgo.cluster_adsorbate.config import resolve_cluster_adsorbate_config
-from scgo.constants import SURFACE_GA_MIN_LOCAL_RELAX_STEPS
+from scgo.constants import (
+    DEFAULT_DIVERSITY_MAX_REFERENCES,
+    DEFAULT_DIVERSITY_UPDATE_INTERVAL,
+    DEFAULT_FMAX_THRESHOLD,
+    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+    is_auto_sentinel,
+)
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -35,10 +41,8 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.utils.calculator_names import normalize_calculator_name
-from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.fitness_strategies import resolve_fitness_strategy
 from scgo.utils.helpers import (
-    auto_niter,
     auto_niter_local_relaxation,
     deep_merge_dicts,
     get_cluster_formula,
@@ -468,10 +472,6 @@ def validate_algorithm_params(
         )
 
 
-def _is_auto(value: Any) -> bool:
-    return value in ("auto", None)
-
-
 def resolve_auto_params(
     algo_params: dict[str, Any],
     composition: list[str],
@@ -484,8 +484,8 @@ def resolve_auto_params(
     """Resolve 'auto' parameter values.
 
     Genetic algorithm and basin hopping automatic budgets come from
-    :mod:`scgo.utils.search_budget`. Local-relaxation and simple-optimizer
-    iteration counts follow how many atoms move.
+    :mod:`scgo.utils.search_budget`. Local-relaxation iteration counts follow
+    how many atoms move and ``fmax``.
 
     Args:
         algo_params: Dictionary of algorithm-specific parameters.
@@ -518,7 +518,9 @@ def resolve_auto_params(
         pop_size_val = algo_params.get("population_size")
         auto_pop: int | None = None
         auto_gen: int | None = None
-        if _is_auto(niter_val) or _is_auto(pop_size_val):
+        if is_auto_sentinel(niter_val, include_none=True) or is_auto_sentinel(
+            pop_size_val, include_none=True
+        ):
             auto_pop, auto_gen = ga_auto_budget(
                 composition,
                 system_type=system_type,
@@ -526,11 +528,13 @@ def resolve_auto_params(
                 adsorbate_definition=adsorbate_definition,
             )
         resolved: dict[str, Any] = {
-            "niter": auto_gen if _is_auto(niter_val) else niter_val
+            "niter": auto_gen
+            if is_auto_sentinel(niter_val, include_none=True)
+            else niter_val
         }
-        if _is_auto(pop_size_val):
+        if is_auto_sentinel(pop_size_val, include_none=True):
             resolved["population_size"] = auto_pop
-        elif pop_size_val is not None:
+        else:
             resolved["population_size"] = pop_size_val
     elif chosen_go == "bh":
         resolved = {
@@ -541,21 +545,24 @@ def resolve_auto_params(
                     surface_config=surface_config,
                     adsorbate_definition=adsorbate_definition,
                 )
-                if _is_auto(niter_val)
+                if is_auto_sentinel(niter_val, include_none=True)
                 else niter_val
             )
         }
     else:
-        resolved = {
-            "niter": (
-                auto_niter(_mobile_composition()) if _is_auto(niter_val) else niter_val
-            )
-        }
+        resolved = {}
 
-    # Resolve niter_local_relaxation for all algorithms using mobile atoms.
+    # Resolve niter_local_relaxation for all algorithms using mobile DOFs and fmax.
+    raw_fmax = algo_params.get("fmax")
+    fmax_val = DEFAULT_FMAX_THRESHOLD if raw_fmax is None else float(raw_fmax)
     resolved["niter_local_relaxation"] = (
-        auto_niter_local_relaxation(_mobile_composition())
-        if _is_auto(niter_local_val)
+        auto_niter_local_relaxation(
+            _mobile_composition(),
+            system_type=system_type,
+            fmax=fmax_val,
+            adsorbate_definition=adsorbate_definition,
+        )
+        if is_auto_sentinel(niter_local_val, include_none=True)
         else niter_local_val
     )
     return resolved
@@ -646,13 +653,13 @@ def resolve_diversity_params(
     diversity_params["diversity_max_references"] = (
         max_refs
         if max_refs is not None
-        else params.get("diversity_max_references", 100)
+        else params.get("diversity_max_references", DEFAULT_DIVERSITY_MAX_REFERENCES)
     )
     update_interval = algo_params.get("diversity_update_interval")
     diversity_params["diversity_update_interval"] = (
         update_interval
         if update_interval is not None
-        else params.get("diversity_update_interval", 5)
+        else params.get("diversity_update_interval", DEFAULT_DIVERSITY_UPDATE_INTERVAL)
     )
 
     return diversity_params
@@ -688,11 +695,6 @@ def prepare_algorithm_kwargs(
     """
     surface_config = params.get("surface_config")
     policy = get_system_policy(system_type)
-    if system_type == "gas_cluster" and surface_config is not None:
-        raise SCGOValidationError(
-            "system_type='gas_cluster' does not allow surface_config. "
-            "Use surface_cluster or surface_cluster_adsorbate."
-        )
     validate_system_type_settings(
         system_type=system_type,
         surface_config=surface_config,
@@ -926,8 +928,3 @@ def log_configuration(
             logger.info("SCGO optimizer: %s=%0.6f", key, value)
         else:
             logger.info("SCGO optimizer: %s=%s", key, value)
-
-
-def cleanup_torch_cuda(logger: Any | None = None) -> None:
-    """Release the Warp pool and the PyTorch CUDA cache, then run GC."""
-    release_gpu_memory(logger=logger)

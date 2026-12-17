@@ -12,10 +12,7 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import (
-    _LAYER_CLUSTER_THRESHOLD_ANG,
-    resolve_slab_mobile_or_fixed_indices,
-)
+from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
 from scgo.surface.validation import validate_surface_config_slab_prefix
 
 
@@ -35,7 +32,7 @@ def attach_slab_constraints(
     n_fix_bottom_slab_layers: int | None,
     n_relax_top_slab_layers: int | None = None,
     surface_normal_axis: int,
-    layer_cluster_threshold_ang: float = _LAYER_CLUSTER_THRESHOLD_ANG,
+    layer_cluster_threshold_ang: float | str | None = "auto",
     reference_slab_positions: np.ndarray | None = None,
 ) -> None:
     """Attach ``FixAtoms`` for slab atoms; preserve non-``FixAtoms`` constraints.
@@ -130,7 +127,7 @@ def attach_slab_constraints(
 def attach_slab_constraints_from_surface_config(
     atoms: Atoms,
     config: SurfaceSystemConfig,
-    layer_cluster_threshold_ang: float = _LAYER_CLUSTER_THRESHOLD_ANG,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> None:
     """Apply the ``config`` slab ``FixAtoms`` policy to ``atoms``.
 

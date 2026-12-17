@@ -1123,9 +1123,11 @@ class TestSeedGrowthDiversity:
 
 
 class TestSeedGrowthFallbackChain:
-    """Regression tests for coherent seed+growth fallback behaviour."""
+    """Tests for coherent seed+growth fallback behaviour."""
 
-    def test_partial_combo_does_not_call_combine_and_grow(self, monkeypatch, rng):
+    def test_partial_combo_does_not_call_combine_and_grow(
+        self, monkeypatch: pytest.MonkeyPatch, rng: np.random.Generator
+    ) -> None:
         """If any formula in a combo fails sampling, discard the whole attempt."""
         from scgo.initialization import initializers as init_mod
 
@@ -1137,37 +1139,29 @@ class TestSeedGrowthFallbackChain:
             "Pt2": [(0.0, seed_a)],
             "Pt3": [(0.0, seed_b)],
         }
-        valid_combinations = [("Pt2", "Pt3")]
+        valid_combinations: list[tuple[str, ...]] = [("Pt2", "Pt3")]
         call_sizes: list[int] = []
 
         def fake_sample(
-            candidates,
-            _strategy,
-            _tried_positions,
-            _existing_geometries,
-            _rng,
-            _max_attempts=10,
-        ):
-            # First formula succeeds; second fails → previously caused a partial combine.
+            candidates: list[tuple[float, Atoms]],
+            _strategy: str,
+            _tried_positions: set[tuple[str, int]],
+            _existing_geometries: list[Atoms],
+            _rng: np.random.Generator,
+            _max_attempts: int = 10,
+        ) -> tuple[Atoms | None, str | None]:
+            # First formula succeeds; second fails so the whole combo is discarded.
             if len(candidates) == 1 and len(candidates[0][1]) == 2:
                 return seed_a.copy(), None
             return None, "forced failure"
 
-        def fake_combine_and_grow(*, seeds, **kwargs):
+        def fake_combine_and_grow(*, seeds: list[Atoms], **kwargs: object) -> None:
+            _ = kwargs
             call_sizes.append(len(seeds))
             return None
 
-        random_calls = {"n": 0}
-
-        def fake_grow_from_random_seed(**kwargs):
-            random_calls["n"] += 1
-            return Atoms("Pt5", positions=[[i * 2.5, 0.0, 0.0] for i in range(5)])
-
         monkeypatch.setattr(init_mod, "_sample_suitable_seed", fake_sample)
         monkeypatch.setattr(init_mod, "combine_and_grow", fake_combine_and_grow)
-        monkeypatch.setattr(
-            init_mod, "_grow_from_random_seed", fake_grow_from_random_seed
-        )
 
         out = init_mod._try_seed_growth(
             composition=["Pt"] * 5,
@@ -1181,17 +1175,16 @@ class TestSeedGrowthFallbackChain:
         )
 
         assert call_sizes == []
-        assert random_calls["n"] == 1
-        assert out is not None
-        assert len(out) == 5
+        assert out is None
 
-    def test_db_combo_exhaustion_tries_random_seed_growth(
+    def test_db_combo_exhaustion_defers_single_fallback_to_strategy_chain(
         self, monkeypatch, rng, caplog
     ):
-        """When DB combos exist but all fail, still attempt random-seed growth."""
+        """When DB combos fail, _try_seed_growth returns None so strategy chain falls back once."""
         import logging
 
         from scgo.initialization import initializers as init_mod
+        from scgo.utils.phase_logging import InitDiagnosticsCollector
 
         seed = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
         candidates_by_formula = {"Pt2": [(0.0, seed)]}
@@ -1204,16 +1197,6 @@ class TestSeedGrowthFallbackChain:
         )
         monkeypatch.setattr(init_mod, "combine_and_grow", lambda **kwargs: None)
 
-        random_calls = {"n": 0}
-
-        def fake_grow_from_random_seed(**kwargs):
-            random_calls["n"] += 1
-            return Atoms("Pt5", positions=[[i * 2.5, 0.0, 0.0] for i in range(5)])
-
-        monkeypatch.setattr(
-            init_mod, "_grow_from_random_seed", fake_grow_from_random_seed
-        )
-
         caplog.set_level(logging.INFO, logger="scgo.initialization.initializers")
         out = init_mod._try_seed_growth(
             composition=["Pt"] * 5,
@@ -1225,10 +1208,43 @@ class TestSeedGrowthFallbackChain:
             candidates_by_formula=candidates_by_formula,
             valid_combinations=valid_combinations,
         )
+        assert out is None
 
+        random_calls = {"n": 0}
+
+        def fake_random_spherical(*args, **kwargs):
+            random_calls["n"] += 1
+            return Atoms("Pt5", positions=[[i * 2.5, 0.0, 0.0] for i in range(5)])
+
+        monkeypatch.setattr(init_mod, "random_spherical", fake_random_spherical)
+        InitDiagnosticsCollector.reset()
+        built, used_strategy, fallback_from = (
+            init_mod._generate_single_structure_internal(
+                composition=["Pt"] * 5,
+                strategy="seed+growth",
+                structure_rng=rng,
+                precomputed_candidates_by_formula=candidates_by_formula,
+                valid_seed_combinations=valid_combinations,
+            )
+        )
+        assert built is not None
+        assert len(built) == 5
+        assert used_strategy == "random_spherical"
+        assert fallback_from == "seed+growth"
         assert random_calls["n"] == 1
-        assert out is not None
-        assert "DB combinations exhausted; trying random-seed growth" in caplog.text
+
+        InitDiagnosticsCollector.reset()
+        init_mod.create_initial_cluster(
+            ["Pt"] * 5,
+            rng=rng,
+            mode="seed+growth",
+            emit_diagnostics=False,
+            verbosity=0,
+        )
+        assert ("random_spherical", "seed+growth") in (
+            InitDiagnosticsCollector._fallback_records
+        )
+        InitDiagnosticsCollector.reset()
 
 
 class TestTemplateModeInitialization:
@@ -1636,7 +1652,7 @@ def test_sample_suitable_seed_reports_specific_failure_reason(rng):
     assert "linear" in reason
 
 
-def test_sample_suitable_seed_uses_stable_sha256_position_digest(rng):
+def test_sample_suitable_seed_uses_stable_sha256_position_digest(rng) -> None:
     atoms = Atoms(
         "Pt4",
         positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
@@ -1653,7 +1669,9 @@ def test_sample_suitable_seed_uses_stable_sha256_position_digest(rng):
     assert tried == {_get_positions_hash(atoms.get_positions())}
 
 
-def test_sample_suitable_seed_prefers_diversity_but_falls_back_to_same_geometry(rng):
+def test_sample_suitable_seed_prefers_diversity_but_falls_back_to_same_geometry(
+    rng,
+) -> None:
     """Same-geometry 3D seeds succeed via fallback instead of hard-rejecting."""
     tet_3d = Atoms(
         "Pt4",
@@ -1731,17 +1749,6 @@ def test_try_seed_growth_succeeds_with_multi_seed_3d_db_combinations(
     candidates_by_formula = {"Pt4": [(-10.0, pt4_3d)], "Pt5": [(-15.0, pt5_3d)]}
     valid_combinations = [("Pt4", "Pt5")]
 
-    fallback_called = False
-
-    def _forbid_random_seed_fallback(**_kwargs):
-        nonlocal fallback_called
-        fallback_called = True
-        raise AssertionError("Should combine 3D DB seeds instead of falling back")
-
-    monkeypatch.setattr(
-        init_mod, "_grow_from_random_seed", _forbid_random_seed_fallback
-    )
-
     out = init_mod._try_seed_growth(
         composition=["Pt"] * 9,
         cell_side=compute_cell_side(["Pt"] * 9),
@@ -1752,7 +1759,6 @@ def test_try_seed_growth_succeeds_with_multi_seed_3d_db_combinations(
         candidates_by_formula=candidates_by_formula,
         valid_combinations=valid_combinations,
     )
-    assert not fallback_called
     assert out is not None
     assert_cluster_valid(out, ["Pt"] * 9)
 

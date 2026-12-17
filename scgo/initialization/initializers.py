@@ -13,11 +13,12 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 from ase import Atoms
 
+from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.exceptions import (
     SCGORuntimeError,
@@ -32,7 +33,7 @@ from scgo.utils.helpers import (
     get_cluster_formula,
     get_composition_counts,
 )
-from scgo.utils.logging import TRACE, get_logger
+from scgo.utils.logging import TRACE, get_logger, log_info_v
 from scgo.utils.parallel_workers import resolve_n_jobs_for_tasks
 from scgo.utils.phase_logging import InitDiagnosticsCollector, format_count_summary
 from scgo.utils.validation import validate_composition
@@ -70,7 +71,7 @@ from .initialization_config import (
     TEMPLATE_DIVERSITY_BOOST_FACTOR,
     VACUUM_DEFAULT,
 )
-from .random_spherical import grow_from_seed, random_spherical
+from .random_spherical import random_spherical
 from .seed_combiners import combine_and_grow
 from .strategy_allocation import _allocate_initialization_strategies
 from .templates import (
@@ -102,7 +103,7 @@ class _SeedSamplingLogCollector:
     """Thread-safe accumulator for seed-sampling failures across batch workers."""
 
     _lock = threading.Lock()
-    _records: list[tuple[str, str]] = []
+    _records: ClassVar[list[tuple[str, str]]] = []
 
     @classmethod
     def reset(cls) -> None:
@@ -115,7 +116,7 @@ class _SeedSamplingLogCollector:
             cls._records.append((formula, reason))
 
     @classmethod
-    def emit_summary_if_any(cls) -> None:
+    def emit_summary_if_any(cls, *, verbosity: int = 1) -> None:
         with cls._lock:
             if not cls._records:
                 return
@@ -139,22 +140,23 @@ class _SeedSamplingLogCollector:
             else:
                 parts.append(f"{formula}: {total} ({format_count_summary(counter)})")
 
-        logger.info(
+        log_info_v(
+            logger,
             "Seed+growth: no suitable seed (%d failures): %s",
             len(records),
             ", ".join(parts),
+            verbosity=verbosity,
         )
 
 
 def compute_cell_side(composition: list[str], vacuum: float = VACUUM_DEFAULT) -> float:
     """Estimate a cubic cell side from atomic van-der-Waals volumes.
 
-    The estimate computes atomic volumes using ASE's van-der-Waals radii,
-    converts that to an effective spherical radius and returns a cubic
-    side that contains the cluster plus the requested ``vacuum`` padding.
-
-    For elements where ASE's vdw_radii is NaN (e.g., Co, Fe, Ru), uses
-    interpolated values from neighboring elements (cached per element).
+    The estimate computes atomic volumes using van-der-Waals radii from
+    :func:`get_vdw_radius` (Alvarez ``vdw_alvarez`` table, then ASE
+    ``vdw_radii``, with a ``1.3 * r_cov`` fallback when neither is tabulated),
+    converts that to an effective spherical radius, and returns a cubic side
+    that contains the cluster plus the requested ``vacuum`` padding.
 
     Args:
         composition: Sequence of element symbols (e.g. ["Pt", "Pt"])
@@ -227,9 +229,14 @@ def _boltzmann_sample_index(
         if energy_spread < ENERGY_SPREAD_TOLERANCE:
             return finite_indices[int(rng.integers(0, len(finite_indices)))]
 
+        q75 = float(np.percentile(energies, 75.0))
+        robust_spread = q75 - min_energy
+        eff_spread = (
+            robust_spread if robust_spread >= ENERGY_SPREAD_TOLERANCE else energy_spread
+        )
         temperature = float(
             np.clip(
-                energy_spread / ENERGY_SPREAD_DIVISOR,
+                eff_spread / max(2.0, 0.5 * ENERGY_SPREAD_DIVISOR),
                 BOLTZMANN_TEMPERATURE_MIN,
                 BOLTZMANN_TEMPERATURE_MAX,
             )
@@ -670,116 +677,12 @@ def _sample_seed_index_with_strategy(
     )
 
 
-def _grow_from_random_seed(
-    composition: list[str],
-    cell_side: float,
-    rng: np.random.Generator,
-    placement_radius_scaling: float,
-    min_distance_factor: float,
-    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-) -> Atoms | None:
-    """Generate a small random seed and grow it to the target composition.
-
-    This function is used when no usable database seeds are available, or when
-    every database seed combination failed. It creates a small random cluster
-    (about 1/4 of the target size, clamped to 3-15 atoms, and never exceeding
-    the per-element counts of the target) and grows it to the target
-    composition using convex-hull-based placement.
-
-    The growth approach provides different structural characteristics than pure
-    random_spherical, as the initial seed geometry influences the final structure.
-
-    Args:
-        composition: Target composition list
-        cell_side: Cell side length
-        rng: Random number generator
-        placement_radius_scaling: Scaling for placement radius
-        min_distance_factor: Factor for minimum distance checks
-        connectivity_factor: Factor for connectivity threshold
-
-    Returns:
-        Atoms object if successful, None otherwise (empty composition, seed
-        generation failure, or growth failure)
-    """
-    n_atoms = len(composition)
-
-    # Determine seed size: about 1/4 of target, minimum 3 atoms, maximum 15
-    seed_size = max(3, min(15, n_atoms // 4))
-
-    # Create seed composition by sampling from target composition without
-    # exceeding per-element counts (so growth can reach the target).
-    if not composition:
-        # Empty composition - return None early
-        return None
-    remaining = get_composition_counts(composition)
-    seed_composition: list[str] = []
-    for _ in range(seed_size):
-        available = [elem for elem, count in remaining.items() if count > 0]
-        if not available:
-            break
-        elem = str(rng.choice(available))
-        seed_composition.append(elem)
-        remaining[elem] -= 1
-    if not seed_composition:
-        return None
-
-    # Generate small random seed cluster
-    seed_cell_side = compute_cell_side(seed_composition)
-    try:
-        seed_atoms = random_spherical(
-            composition=seed_composition,
-            cell_side=seed_cell_side,
-            rng=rng,
-            placement_radius_scaling=placement_radius_scaling,
-            min_distance_factor=min_distance_factor,
-            connectivity_factor=connectivity_factor,
-        )
-    except (ValueError, SCGOValidationError):
-        logger.debug(
-            "Seed cluster generation failed for composition %s",
-            seed_composition,
-        )
-        return None
-
-    try:
-        return grow_from_seed(
-            seed_atoms=seed_atoms,
-            target_composition=composition,
-            placement_radius_scaling=placement_radius_scaling,
-            cell_side=cell_side,
-            rng=rng,
-            min_distance_factor=min_distance_factor,
-            connectivity_factor=connectivity_factor,
-        )
-    except (ValueError, SCGOValidationError):
-        logger.debug(
-            "Growth from random seed failed for composition %s",
-            composition,
-        )
-        return None
-
-
 def _find_valid_seed_combinations(
     candidates_by_formula: dict[str, list[tuple[float, Atoms]]],
     target_counts: dict[str, int],
     max_combinations: int = _MAX_VALID_SEED_COMBINATIONS,
 ) -> list[tuple[str, ...]]:
-    """Find valid seed formula combinations that are sub-compositions of target.
-
-    Combinations contain between one and three distinct formulas (each formula
-    is used at most once) and are kept only when their summed element counts
-    fit within ``target_counts``. Empty candidate lists are skipped, and 2- and
-    3-seed combinations are capped at ``max_combinations`` total combinations.
-
-    Args:
-        candidates_by_formula: Dictionary mapping formulas to candidate lists
-        target_counts: Target composition counts
-        max_combinations: Upper bound on total combinations returned once
-            multi-seed (2- and 3-seed) combinations are enumerated.
-
-    Returns:
-        List of valid formula combinations (as tuples)
-    """
+    """Find valid seed formula combinations (including homodimers) fitting ``target_counts``."""
     seed_compositions = {
         formula: get_composition_counts(candidates[0][1].get_chemical_symbols())
         for formula, candidates in candidates_by_formula.items()
@@ -798,12 +701,11 @@ def _find_valid_seed_combinations(
     formula_sizes = {f: sum(seed_compositions[f].values()) for f in eligible_formulas}
 
     for n_seeds in (2, 3):
-        if (
-            len(eligible_formulas) < n_seeds
-            or len(valid_combinations) >= max_combinations
-        ):
+        if len(valid_combinations) >= max_combinations:
             break
-        for combo in itertools.combinations(eligible_formulas, n_seeds):
+        for combo in itertools.combinations_with_replacement(
+            eligible_formulas, n_seeds
+        ):
             if sum(formula_sizes[f] for f in combo) > target_total:
                 continue
             combo_counts: Counter[str] = Counter()
@@ -824,14 +726,15 @@ def _sample_suitable_seed(
     tried_positions: set[str],
     existing_geometries: list[str],
     rng: np.random.Generator,
-    max_attempts: int = 10,
 ) -> tuple[Atoms | None, str | None]:
     """Sample a suitable seed from candidates with geometry diversity preference.
 
     Geometry diversity is treated as a preference rather than a hard rejection:
-    the first valid same-geometry candidate is saved as a fallback (without
-    marking it tried) and returned if no different-geometry candidate is found
-    within ``max_attempts``.
+    the primary candidate selected by ``strategy`` is tried first and any
+    remaining untried candidates are visited once in ``rng.permutation`` order
+    without replacement. The first valid same-geometry candidate is saved as a
+    fallback (without marking it tried) and returned if no different-geometry
+    candidate exists.
 
     Args:
         candidates: List of (energy, atoms) tuples
@@ -839,7 +742,6 @@ def _sample_suitable_seed(
         tried_positions: Set of position hashes already tried
         existing_geometries: List of geometries of already-selected seeds
         rng: Random number generator
-        max_attempts: Maximum attempts to find suitable seed
 
     Returns:
         Tuple of (suitable seed Atoms object or None, failure reason if None)
@@ -868,26 +770,27 @@ def _sample_suitable_seed(
     if not available_indices:
         return None, "all candidates already tried"
 
+    pool = [candidates[idx] for idx in available_indices]
+    first_local = _sample_seed_index_with_strategy(
+        pool,
+        strategy=strategy % SEED_COMBINATION_STRATEGY_COUNT,
+        rng=rng,
+    )
+    if first_local is None:
+        return None, "candidates exhausted after sampling"
+
+    perm = rng.permutation(len(available_indices))
+    visit_order = [available_indices[first_local]] + [
+        available_indices[int(k)] for k in perm if int(k) != first_local
+    ]
+
     rejection_counts: Counter[str] = Counter()
     same_geometry_fallback: tuple[Atoms, str] | None = None
     prefer_different = bool(existing_geometries) and all(
         g == existing_geometries[0] for g in existing_geometries
     )
 
-    for attempt in range(max_attempts):
-        if not available_indices:
-            break
-
-        pool = [candidates[idx] for idx in available_indices]
-        local_idx = _sample_seed_index_with_strategy(
-            pool,
-            strategy=(strategy + attempt) % SEED_COMBINATION_STRATEGY_COUNT,
-            rng=rng,
-        )
-        if local_idx is None:
-            break
-
-        cand_idx = available_indices.pop(local_idx)
+    for cand_idx in visit_order:
         sampled_seed = candidates[cand_idx][1]
         pos_hash = _hash_for(cand_idx)
         geometry = _classify_seed_geometry(sampled_seed)
@@ -930,11 +833,11 @@ def _try_seed_growth(
 ) -> Atoms | None:
     """Try to generate a cluster using seed+growth strategy.
 
-    This helper function encapsulates seed+growth logic for the smart mode.
-    It combines seeds found in previous runs and grows them to the target
-    composition. When no database seeds or no valid seed combinations are
-    available, and also when every combination strategy fails, it falls back
-    to growing from a freshly generated random seed.
+    Combines seeds found in previous runs and grows them to the target
+    composition. Returns ``None`` when no database seeds or valid combinations
+    are available, or when all combination strategies fail, allowing the caller
+    (:func:`_try_strategies_in_order`) to fall back to ``random_spherical`` once
+    and record the fallback cleanly.
 
     Args:
         composition: Target composition list
@@ -950,28 +853,8 @@ def _try_seed_growth(
         Atoms object if successful, None otherwise (including compositions
         with two atoms or fewer, which are left to other strategies)
     """
-    if len(composition) <= 2:
+    if len(composition) <= 2 or not candidates_by_formula or not valid_combinations:
         return None
-
-    def _fallback_random_seed() -> Atoms | None:
-        return _grow_from_random_seed(
-            composition=composition,
-            cell_side=cell_side,
-            rng=rng,
-            placement_radius_scaling=placement_radius_scaling,
-            min_distance_factor=min_distance_factor,
-            connectivity_factor=connectivity_factor,
-        )
-
-    if not candidates_by_formula:
-        logger.info("Seed+growth: no database seeds found; using random seed growth")
-        return _fallback_random_seed()
-
-    if not valid_combinations:
-        logger.info(
-            "Seed+growth: no valid DB seed combinations; using random seed growth"
-        )
-        return _fallback_random_seed()
 
     tried_positions: set[str] = set()
 
@@ -1024,14 +907,11 @@ def _try_seed_growth(
         if out is not None:
             return out
 
-    # All DB combination strategies failed; still try random-seed growth before
-    # yielding None (outer chain may then fall back to random_spherical).
-    logger.info(
-        "Seed+growth: all %d combination strategies failed; "
-        "DB combinations exhausted; trying random-seed growth",
+    logger.debug(
+        "Seed+growth: all %d combination strategies failed; returning None",
         SEED_COMBINATION_STRATEGY_COUNT,
     )
-    return _fallback_random_seed()
+    return None
 
 
 def _discover_available_strategies(
@@ -1165,7 +1045,7 @@ def _try_strategies_in_order(
                     strategy_name,
                     next_strategy,
                 )
-        except (ValueError, RuntimeError, SCGOValidationError) as e:
+        except (ValueError, SCGOValidationError) as e:
             if is_last_strategy:
                 raise
             next_strategy = strategies[idx + 1][0]
@@ -1209,7 +1089,7 @@ def create_initial_cluster(
     reuse_exact_matches: bool = True,
     verbosity: int = 1,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> Atoms:
     """Create an initial cluster using several strategies.
 
@@ -1230,9 +1110,8 @@ def create_initial_cluster(
         composition: target list of element symbols.
         rng: numpy ``Generator`` providing all randomness for this call.
         placement_radius_scaling: scale factor for radii in random placement.
-        min_distance_factor: scale factor for minimum distance
-            checks; the placement loop relaxes it slightly if repeated
-            attempts fail.
+        min_distance_factor: scale factor for covalent-radii minimum distance
+            (clash) checks.
         vacuum: extra padding for the generated simulation cell.
         previous_search_glob: glob pattern to find database files.
         mode: Initialization strategy: ``smart`` (default adaptive mix of
@@ -1359,7 +1238,7 @@ def _try_exact_match(
             raise_on_failure=True,
             source="exact",
         )
-    except (ValueError, RuntimeError, SCGOValidationError):
+    except (ValueError, SCGOValidationError):
         logger.debug(
             "Exact-match reuse candidate for %s failed validation; skipping",
             formula,
@@ -1385,7 +1264,7 @@ def _generate_single_structure_internal(
     valid_seed_combinations: list[tuple[str, ...]] | None = None,
     exact_candidates: dict[str, list[tuple[float, Atoms]]] | None = None,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> tuple[Atoms, str, str | None]:
     """Internal helper to generate a single structure using a specific strategy."""
     cell_side = compute_cell_side(composition, vacuum=vacuum)
@@ -1489,7 +1368,7 @@ def _generate_structure_batch_item(
     valid_seed_combinations: list[tuple[str, ...]] | None = None,
     exact_candidates: dict[str, list[tuple[float, Atoms]]] | None = None,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> tuple[int, Atoms, str, str | None]:
     """Helper for batch processing an individual structure assignment."""
     idx, strategy, template_index, structure_seed = assignment
@@ -1532,7 +1411,7 @@ def emit_init_diagnostics(
     extra: str = "",
 ) -> None:
     """Emit the aggregated initialization summaries collected for one batch."""
-    _SeedSamplingLogCollector.emit_summary_if_any()
+    _SeedSamplingLogCollector.emit_summary_if_any(verbosity=verbosity)
     InitDiagnosticsCollector.emit_summary(
         logger,
         verbosity=verbosity,
@@ -1586,6 +1465,7 @@ def plan_batch_initialization(
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     reuse_exact_matches: bool = True,
     target_point_group: str | None = None,
+    verbosity: int = 1,
 ) -> BatchInitPlan:
     """Run discovery + strategy allocation once for a whole batch.
 
@@ -1628,10 +1508,12 @@ def plan_batch_initialization(
         # allocate exact matches, so we keep using the cheaper sub-only scan.
         if mode == "smart" and reuse_exact_matches:
             sub, exact_candidates = _discover_all_candidates(
-                composition, previous_search_glob
+                composition, previous_search_glob, verbosity=verbosity
             )
         else:
-            sub = _find_smaller_candidates(composition, previous_search_glob)
+            sub = _find_smaller_candidates(
+                composition, previous_search_glob, verbosity=verbosity
+            )
             exact_candidates = {}
         precomputed_candidates_by_formula = _filter_candidates_by_geometry(sub)
         if precomputed_candidates_by_formula:
@@ -1664,6 +1546,7 @@ def plan_batch_initialization(
             rng=rng,
             n_atoms=n_atoms,
             n_exact=n_exact,
+            verbosity=verbosity,
         )
         discovery_templates = discovery["templates"]
     elif mode == "template":
@@ -1708,15 +1591,15 @@ def create_initial_cluster_batch(
     reuse_exact_matches: bool = True,
     verbosity: int = 1,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> list[Atoms]:
     """Create multiple initial clusters with deterministic per-structure RNG.
 
-    For ``smart`` mode, uses Metropolis allocation across templates,
-    seed+growth, and random_spherical. Each structure receives an independent
-    seed derived from ``rng`` (``batch_base_seed + index * 7919``), so batch
-    results are reproducible and identical for ``n_jobs=1`` vs parallel workers
-    when the parent ``rng`` state matches.
+    For ``smart`` mode, allocates slots across templates, seed+growth, exact
+    reuse, and ``random_spherical``. Each structure receives an independent
+    seed drawn from child streams created via ``rng.spawn(n_structures)``, so
+    batch results are reproducible and identical for ``n_jobs=1`` vs parallel
+    workers when the parent ``rng`` state matches.
 
     Validated structures are reordered to match ``composition`` for GA pairing.
 
@@ -1791,6 +1674,7 @@ def create_initial_cluster_batch(
             connectivity_factor=connectivity_factor,
             reuse_exact_matches=reuse_exact_matches,
             target_point_group=target_point_group,
+            verbosity=verbosity,
         )
 
     if allocation is not None:
@@ -1803,16 +1687,20 @@ def create_initial_cluster_batch(
     valid_seed_combinations = plan.valid_seed_combinations
     exact_candidates = plan.exact_candidates
 
-    batch_base_seed = rng.integers(0, 2**31)
+    spawned = rng.spawn(n_structures)
     structure_assignments = []
-    for i, (strategy, template_index) in enumerate(allocations):
-        structure_seed = (batch_base_seed + i * 7919) % (2**31)
+    for i, ((strategy, template_index), child_rng) in enumerate(
+        zip(allocations, spawned, strict=True)
+    ):
+        structure_seed = int(child_rng.integers(0, 2**31))
         structure_assignments.append((i, strategy, template_index, structure_seed))
 
     if emit_diagnostics:
         reset_init_diagnostics()
 
-    def _worker_wrapper(assignment):
+    def _worker_wrapper(
+        assignment: tuple[int, str, int | None, int],
+    ) -> tuple[int, Atoms, str, str | None]:
         return _generate_structure_batch_item(
             assignment=assignment,
             composition=composition,
@@ -1832,27 +1720,32 @@ def create_initial_cluster_batch(
     results: list[Atoms | None] = [None] * n_structures
     fallback_info: dict[int, tuple[str, str | None]] = {}
 
-    if max_workers == 1:
-        for assignment in structure_assignments:
-            idx, atoms, used_strat, fallback = _worker_wrapper(assignment)
-            results[idx] = atoms
-            fallback_info[idx] = (used_strat, fallback)
-    else:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(_worker_wrapper, a) for a in structure_assignments
-            ]
-            for future in as_completed(futures):
-                idx, atoms, used_strat, fallback = future.result()
+    try:
+        if max_workers == 1:
+            for assignment in structure_assignments:
+                idx, atoms, used_strat, fallback = _worker_wrapper(assignment)
                 results[idx] = atoms
                 fallback_info[idx] = (used_strat, fallback)
+        else:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [
+                    executor.submit(_worker_wrapper, a) for a in structure_assignments
+                ]
+                for future in as_completed(futures):
+                    idx, atoms, used_strat, fallback = future.result()
+                    results[idx] = atoms
+                    fallback_info[idx] = (used_strat, fallback)
+    except Exception:
+        if emit_diagnostics:
+            reset_init_diagnostics()
+        raise
 
     for used_strat, fallback in fallback_info.values():
         if fallback is not None:
             InitDiagnosticsCollector.record_fallback(used_strat, fallback)
 
     if emit_diagnostics:
-        _SeedSamplingLogCollector.emit_summary_if_any()
+        _SeedSamplingLogCollector.emit_summary_if_any(verbosity=verbosity)
 
         if n_structures > 1:
             InitDiagnosticsCollector.emit_summary(

@@ -5,15 +5,17 @@ Global optimization will find the same isomer more than once. SCGO keeps a
 structure only if it is **new in energy and in shape**. Both must match before
 two results are treated as duplicates:
 
-1. Energies differ by at most ``0.1`` eV (``energy_tolerance``).
+1. Energies differ by at most ``"auto"`` (``energy_tolerance``, coupled to
+   ``(fmax, N_mobile)`` within ``[0.015, 0.12]`` eV; explicit floats win).
 2. The **moving** atoms have the same geometry: sorted interatomic distances
-   agree closely (no single distance off by more than ``0.7`` Å; tighter gates
-   apply to supported clusters — see below).
+   agree closely (``comparator_pair_cor_max="auto"`` scales with mean covalent
+   bond diameter ``~0.257 * d_cov``, or ``~0.165 * d_cov`` for supported
+   clusters — see below).
 
 A high-energy copy of a known isomer is dropped. Two different shapes at almost
 the same energy are both kept. Atoms the search cannot move stay out of the
-comparison, except a fully frozen support under a deposit: that slab is kept
-at low weight so the adsorption site counts.
+comparison, except a fully frozen support under a deposit: its top two
+crystallographic layers are kept at low weight so the adsorption site counts.
 
 What is compared
 ----------------
@@ -30,7 +32,7 @@ Only the atoms that the search is allowed to move go into the comparison:
      - The whole cluster, including adsorbates
    * - ``surface_cluster`` / ``surface_cluster_adsorbate``
      - Deposit and adsorbates, plus the support at weight ``0.2`` (mobile
-       layers, or the full slab when every slab atom is frozen)
+       layers, or the top two crystallographic layers when every slab atom is frozen)
    * - ``surface`` / ``surface_adsorbate``
      - Mobile top slab layers (and adsorbates); fixed bottom layers are ignored
 
@@ -57,10 +59,11 @@ Type-aware defaults:
 - ``surface`` / ``surface_adsorbate``: mobile top layers are the region of
   interest → weight ``1.0``.
 - ``surface_cluster*``: the support joins at weight ``0.2``. Relaxed runs use
-  the mobile layers. A frozen slab is included in full, so identical intra-slab
-  pairs add nothing while slab–deposit distances keep the site. A copy shifted
-  by a lattice vector still matches when distances wrap through the cell.
-  Set ``{"mobile_slab": 0.0}`` to exclude the support.
+  the mobile layers. On a frozen slab, the top two crystallographic layers are
+  included, so identical intra-slab pairs add nothing while slab–deposit
+  distances keep the site without diluting fingerprints with deep frozen bulk.
+  A copy shifted by a lattice vector still matches when distances wrap through
+  the cell. Set ``{"mobile_slab": 0.0}`` to exclude the support.
 - Gas-phase types: plain deposit/adsorbate blocks at weight ``1.0``.
 
 Tighter max-distance gate for supported clusters
@@ -68,9 +71,10 @@ Tighter max-distance gate for supported clusters
 
 Because block normalization keeps deposit/adsorbate differences undiluted,
 ``surface_cluster`` and ``surface_cluster_adsorbate`` use a tighter default
-max single-distance gate: ``comparator_pair_cor_max=0.45 Å`` instead of
-``0.7 Å``. Cumulative tolerance stays at the shared ``0.05``. Explicit
-non-default user values always win.
+max single-distance gate: ``comparator_pair_cor_max="auto"`` resolves to
+``~0.165 * d_cov`` (``0.45 Å`` at the Pt ``2.72 Å`` reference diameter) instead
+of ``~0.257 * d_cov`` (``0.70 Å`` at Pt scale). Cumulative tolerance stays at
+the shared ``0.05``. Explicit numeric user values always win.
 
 When it runs
 ------------
@@ -107,11 +111,11 @@ runs trivial gas clusters and always uses the plain window):
      - Default
      - Meaning
    * - ``energy_tolerance``
-     - ``0.1`` eV
-     - How close two energies must be to even compare shapes
+     - ``"auto"``
+     - How close two energies must be to even compare shapes (coupled to ``fmax`` and ``N_mobile`` within ``[0.015, 0.12]`` eV; explicit float overrides)
    * - ``comparator_pair_cor_max``
-     - ``0.7`` Å (``0.45`` for supported clusters)
-     - Largest allowed difference in any one interatomic distance
+     - ``"auto"``
+     - Largest allowed difference in any one interatomic distance (``~0.257 * d_cov``, or ``~0.165 * d_cov`` on supported clusters)
    * - ``comparator_tol``
      - ``0.05``
      - How much overall mismatch is still "the same shape"
@@ -152,8 +156,9 @@ On slabs, distance wrapping is on by default. Turn it off with
 Transition states
 -----------------
 
-TS search uses the **same energy-and-shape idea**, with a tighter distance
-cutoff (``0.1`` Å instead of ``0.7`` Å):
+TS search uses the **same energy-and-shape idea**, with a tighter covalent-scaled
+distance cutoff (``similarity_pair_cor_max="auto"``, ``~0.0368 * d_cov`` — ``0.1`` Å
+at Pt reference scale instead of ``0.7`` Å):
 
 - Minima loaded for pairing are first filtered with the **GO** rule
   (``minima_energy_tolerance`` plus the GO geometry cutoffs, including the
@@ -168,7 +173,8 @@ checks, and so on) is a different step, documented under **Pair selection** in
 :doc:`/parameters`.
 
 The geometry test follows Vilhelmsen and Hammer, *Phys. Rev. Lett.* **108**,
-126101 (2012). The cumulative score is divided by the smaller of the two
-distance sums, so it does not depend on which structure is passed first. A
+126101 (2012). Pairwise comparisons divide the cumulative score by the smaller
+of the two distance sums (while batch ``DiversityScorer`` comparisons normalize
+by each reference structure's distance sum for consistent reference scale). A
 structure collapsed to one point does not match a real cluster. Knob tables
 for every optimizer live in :doc:`/parameters`.

@@ -28,7 +28,13 @@ from torch_sim.constraints import (
 )
 from torch_sim.transforms import complete_cell, minimum_image_displacement
 
+from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
+from scgo.symmetry.constraints import (
+    MAX_ASYMMETRIC_STEP_A,
+    MIN_ORBIT_SEPARATION_A,
+    ORBIT_OFF_DIAG_MIN_A,
+)
 from scgo.system_types.composition import AdsorbateDefinition
 
 __all__ = [
@@ -728,12 +734,45 @@ class TorchSimFixBondLengths(SystemConstraint):
         )
 
 
-class TorchSimPointGroupProjection(SystemConstraint):
-    """Project each system onto a molecular point group via libmolsymm.
+class _GpuGroupRepEntry:
+    """Cached device tensors for one system's linear Reynolds projector."""
 
-    Used for exact bare-gas searches. Proposed steps that leave the group are
-    rejected (previous positions restored). Forces are projected when analysis
-    still succeeds.
+    __slots__ = ("center", "n_atoms", "ops", "perms", "removed_dof")
+
+    def __init__(
+        self,
+        ops: torch.Tensor,
+        perms: torch.Tensor,
+        center: torch.Tensor,
+        n_atoms: int,
+        removed_dof: int,
+    ) -> None:
+        self.ops = ops
+        self.perms = perms
+        self.center = center
+        self.n_atoms = n_atoms
+        self.removed_dof = removed_dof
+
+    def to(
+        self,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> _GpuGroupRepEntry:
+        return _GpuGroupRepEntry(
+            ops=self.ops.to(device=device, dtype=dtype),
+            perms=self.perms.to(device=device),
+            center=self.center.to(device=device, dtype=dtype),
+            n_atoms=self.n_atoms,
+            removed_dof=self.removed_dof,
+        )
+
+
+class TorchSimPointGroupProjection(SystemConstraint):
+    """Project each system onto a molecular point group natively on GPU.
+
+    Caches the finite/compact orthogonal representation ``{(R_g, pi_g)}`` once per
+    system and executes batched Reynolds averaging via index-gather + ``torch.einsum``
+    with zero per-step ``molsymm`` calls or CPU round-trips.
     """
 
     def __init__(
@@ -741,11 +780,12 @@ class TorchSimPointGroupProjection(SystemConstraint):
         atomic_numbers: Sequence[Sequence[int]],
         point_group: str,
         *,
-        tol: float = 1e-3,
+        tol: float = DEFAULT_SYMMETRY_TOL,
         system_offsets: Sequence[int] | None = None,
         system_idx: torch.Tensor | Sequence[int] | None = None,
         local_offsets: Sequence[int] | None = None,
         device: torch.device | None = None,
+        _representations: Sequence[_GpuGroupRepEntry | None] | None = None,
     ) -> None:
         from scgo.symmetry.policy import normalize_point_group
 
@@ -792,6 +832,12 @@ class TorchSimPointGroupProjection(SystemConstraint):
         else:
             self._local_offsets = [0] * len(self.atomic_numbers)
         self._device = device
+        if _representations is not None and len(_representations) == len(
+            self.atomic_numbers
+        ):
+            self._reps: list[_GpuGroupRepEntry | None] = list(_representations)
+        else:
+            self._reps = [None] * len(self.atomic_numbers)
 
     def _entry_start(self, entry_idx: int, sys_atom_starts: list[int] | None) -> int:
         if sys_atom_starts is not None:
@@ -806,70 +852,177 @@ class TorchSimPointGroupProjection(SystemConstraint):
             return None
         return [int(v) for v in _cumsum_with_zero(n_per_sys).detach().cpu().tolist()]
 
+    def _ensure_entry_rep(
+        self,
+        entry_idx: int,
+        ref_positions: torch.Tensor,
+        start: int,
+        end: int,
+    ) -> _GpuGroupRepEntry | None:
+        rep = self._reps[entry_idx]
+        target_dev = ref_positions.device
+        target_dt = ref_positions.dtype
+        if rep is not None:
+            if rep.ops.device != target_dev or rep.ops.dtype != target_dt:
+                rep = rep.to(device=target_dev, dtype=target_dt)
+                self._reps[entry_idx] = rep
+            return rep
+        zs = self.atomic_numbers[entry_idx]
+        if not zs:
+            return None
+        from scgo.symmetry.constraints import build_point_group_representation
+
+        pos_np = (
+            ref_positions[start:end]
+            .detach()
+            .cpu()
+            .numpy()
+            .astype(np.float64, copy=False)
+        )
+        built = build_point_group_representation(
+            zs, pos_np, self.point_group, tol=self.tol
+        )
+        if built is None:
+            return None
+        cpu_rep, _ = built
+        gpu_rep = _GpuGroupRepEntry(
+            ops=torch.as_tensor(cpu_rep.ops, dtype=target_dt, device=target_dev),
+            perms=torch.as_tensor(cpu_rep.perms, dtype=torch.long, device=target_dev),
+            center=torch.as_tensor(cpu_rep.center, dtype=target_dt, device=target_dev),
+            n_atoms=cpu_rep.n_atoms,
+            removed_dof=cpu_rep.removed_dof,
+        )
+        self._reps[entry_idx] = gpu_rep
+        return gpu_rep
+
     def get_removed_dof(self, state: Any) -> torch.Tensor:
-        return torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
+        removed = torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
+        if not self.atomic_numbers:
+            return removed
+        sys_starts = self._system_atom_starts(state)
+        ref_pos = getattr(state, "positions", None)
+        sys_ids = [int(s) for s in self.system_idx.detach().cpu().tolist()]
+        for entry_idx, zs in enumerate(self.atomic_numbers):
+            if not zs:
+                continue
+            sys_id = sys_ids[entry_idx]
+            if sys_id < 0 or sys_id >= state.n_systems:
+                continue
+            rep = self._reps[entry_idx]
+            if rep is None and isinstance(ref_pos, torch.Tensor):
+                start = self._entry_start(entry_idx, sys_starts)
+                rep = self._ensure_entry_rep(entry_idx, ref_pos, start, start + len(zs))
+            if rep is not None:
+                removed[sys_id] += int(rep.removed_dof)
+        return removed
 
     def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
         if not self.atomic_numbers:
             return
-        from scgo.symmetry.constraints import _project_core_positions_and_forces
-
         sys_starts = self._system_atom_starts(state)
-        pos_np = new_positions.detach().cpu().numpy().astype(np.float64, copy=True)
-        prev_np: np.ndarray | None = None
+        buckets: dict[tuple[int, int], list[tuple[int, int, _GpuGroupRepEntry]]] = {}
         for entry_idx, zs in enumerate(self.atomic_numbers):
             if not zs:
                 continue
             start = self._entry_start(entry_idx, sys_starts)
             end = start + len(zs)
-            projected = _project_core_positions_and_forces(
-                zs, pos_np[start:end], self.point_group, tol=self.tol
+            rep = self._ensure_entry_rep(entry_idx, state.positions, start, end)
+            if rep is None:
+                rep = self._ensure_entry_rep(entry_idx, new_positions, start, end)
+            if rep is None:
+                new_positions[start:end] = state.positions[start:end]
+                continue
+            key = (int(rep.ops.shape[0]), rep.n_atoms)
+            buckets.setdefault(key, []).append((start, end, rep))
+
+        for (_g_order, n_atoms), items in buckets.items():
+            idx_slices = torch.cat(
+                [
+                    torch.arange(s, e, dtype=torch.long, device=new_positions.device)
+                    for s, e, _ in items
+                ]
             )
-            if projected is None:
-                if prev_np is None:
-                    prev_np = (
-                        state.positions.detach()
-                        .cpu()
-                        .numpy()
-                        .astype(np.float64, copy=False)
-                    )
-                pos_np[start:end] = prev_np[start:end]
-            else:
-                pos_np[start:end] = projected[0]
-        new_positions.copy_(
-            torch.as_tensor(
-                pos_np, dtype=new_positions.dtype, device=new_positions.device
-            )
-        )
+            pos_b = new_positions[idx_slices].view(len(items), n_atoms, 3)  # (B, N, 3)
+            centers = torch.stack([it[2].center for it in items], dim=0)  # (B, 3)
+            ops_b = torch.stack([it[2].ops for it in items], dim=0)  # (B, G, 3, 3)
+            perms_b = torch.stack([it[2].perms for it in items], dim=0)  # (B, G, N)
+
+            rel = pos_b - centers[:, None, :]  # (B, N, 3)
+            b_idx = torch.arange(len(items), device=new_positions.device)[:, None, None]
+            gathered = rel[b_idx, perms_b]  # (B, G, N, 3)
+            proj = centers[:, None, :] + torch.einsum(
+                "bgni,bgji->bgnj", gathered, ops_b
+            ).mean(dim=1)
+
+            finite_ok = torch.isfinite(pos_b).all(dim=(1, 2))
+            max_asym = torch.linalg.norm(pos_b - proj, dim=-1).amax(dim=1)
+            valid = finite_ok & (max_asym <= MAX_ASYMMETRIC_STEP_A)
+            if n_atoms >= 2:
+                pdiff = proj[:, :, None, :] - proj[:, None, :, :]
+                dist_sq = (pdiff * pdiff).sum(dim=-1)
+                eye_mask = torch.eye(
+                    n_atoms, dtype=torch.bool, device=new_positions.device
+                )[None, :, :]
+                dist_sq = dist_sq.masked_fill(eye_mask, float("inf"))
+                min_d2 = dist_sq.amin(dim=(1, 2))
+                valid = valid & (min_d2 >= MIN_ORBIT_SEPARATION_A**2)
+
+            prev_b = state.positions[idx_slices].view(len(items), n_atoms, 3)
+            final_b = torch.where(valid[:, None, None], proj, prev_b)
+            new_positions[idx_slices] = final_b.reshape(-1, 3)
 
     def adjust_forces(self, state: Any, forces: torch.Tensor) -> None:
         if not self.atomic_numbers:
             return
-        from scgo.symmetry.constraints import _project_core_positions_and_forces
-
         sys_starts = self._system_atom_starts(state)
-        pos_np = state.positions.detach().cpu().numpy().astype(np.float64, copy=False)
-        forces_np = forces.detach().cpu().numpy().astype(np.float64, copy=True)
-        modified = False
+        buckets: dict[tuple[int, int], list[tuple[int, int, _GpuGroupRepEntry]]] = {}
         for entry_idx, zs in enumerate(self.atomic_numbers):
             if not zs:
                 continue
             start = self._entry_start(entry_idx, sys_starts)
             end = start + len(zs)
-            projected = _project_core_positions_and_forces(
-                zs,
-                pos_np[start:end],
-                self.point_group,
-                tol=self.tol,
-                forces=forces_np[start:end],
+            rep = self._ensure_entry_rep(entry_idx, state.positions, start, end)
+            if rep is None:
+                forces[start:end] = 0.0
+                continue
+            key = (int(rep.ops.shape[0]), rep.n_atoms)
+            buckets.setdefault(key, []).append((start, end, rep))
+
+        off_thresh = max(10.0 * self.tol, ORBIT_OFF_DIAG_MIN_A)
+        for (_g_order, n_atoms), items in buckets.items():
+            idx_slices = torch.cat(
+                [
+                    torch.arange(s, e, dtype=torch.long, device=forces.device)
+                    for s, e, _ in items
+                ]
             )
-            if projected is not None and projected[1] is not None:
-                forces_np[start:end] = projected[1]
-                modified = True
-        if modified:
-            forces.copy_(
-                torch.as_tensor(forces_np, dtype=forces.dtype, device=forces.device)
+            pos_b = state.positions[idx_slices].view(len(items), n_atoms, 3)
+            f_b = forces[idx_slices].view(len(items), n_atoms, 3)
+            centers = torch.stack([it[2].center for it in items], dim=0)
+            ops_b = torch.stack([it[2].ops for it in items], dim=0)
+            perms_b = torch.stack([it[2].perms for it in items], dim=0)
+
+            b_idx = torch.arange(len(items), device=forces.device)[:, None, None]
+            rel_pos = pos_b - centers[:, None, :]
+            pos_proj = centers[:, None, :] + torch.einsum(
+                "bgni,bgji->bgnj", rel_pos[b_idx, perms_b], ops_b
+            ).mean(dim=1)
+            on_manifold = (
+                torch.isfinite(pos_b).all(dim=(1, 2))
+                & torch.isfinite(f_b).all(dim=(1, 2))
+                & (
+                    torch.linalg.norm(pos_b - pos_proj, dim=-1).amax(dim=1)
+                    <= off_thresh
+                )
             )
+
+            f_proj = torch.einsum("bgni,bgji->bgnj", f_b[b_idx, perms_b], ops_b).mean(
+                dim=1
+            )
+            zeros = torch.zeros_like(f_proj)
+            forces[idx_slices] = torch.where(
+                on_manifold[:, None, None], f_proj, zeros
+            ).reshape(-1, 3)
 
     def select_constraint(
         self,
@@ -889,6 +1042,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
         kept_offsets: list[int] = []
         kept_local_offsets: list[int] = []
         kept_sys_idx: list[int] = []
+        kept_reps: list[_GpuGroupRepEntry | None] = []
         n_sys = int(sys_mask.numel())
         sys_ids_list = [int(s) for s in self.system_idx.detach().cpu().tolist()]
         for entry_idx, zs in enumerate(self.atomic_numbers):
@@ -911,6 +1065,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
             kept_offsets.append(new_start)
             kept_local_offsets.append(self._local_offsets[entry_idx])
             kept_sys_idx.append(new_sys_id)
+            kept_reps.append(self._reps[entry_idx])
         if not kept_zs:
             return None
         return type(self)(
@@ -921,6 +1076,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
             system_idx=kept_sys_idx,
             local_offsets=kept_local_offsets,
             device=self._device,
+            _representations=kept_reps,
         )
 
     def select_sub_constraint(
@@ -948,6 +1104,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
             system_idx=[0],
             local_offsets=[local_start],
             device=self._device,
+            _representations=[self._reps[entry_idx]],
         )
 
     def reindex(
@@ -961,6 +1118,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
             system_idx=self.system_idx + int(system_offset),
             local_offsets=self._local_offsets,
             device=self._device,
+            _representations=self._reps,
         )
 
     @classmethod
@@ -975,6 +1133,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
         offsets: list[int] = []
         local_offsets: list[int] = []
         sys_ids: list[torch.Tensor] = []
+        reps_all: list[_GpuGroupRepEntry | None] = []
         for c in pg_constraints:
             if c.point_group != first.point_group or c.tol != first.tol:
                 raise SCGOValidationError(
@@ -986,6 +1145,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
             offsets.extend(c.system_offsets)
             local_offsets.extend(c._local_offsets)
             sys_ids.append(c.system_idx.to(device=first.system_idx.device))
+            reps_all.extend(c._reps)
         return cls(
             zs_all,
             first.point_group,
@@ -994,13 +1154,18 @@ class TorchSimPointGroupProjection(SystemConstraint):
             system_idx=torch.cat(sys_ids),
             local_offsets=local_offsets,
             device=first._device,
+            _representations=reps_all,
         )
 
     def to(
         self,
         device: torch.device | None = None,
-        dtype: torch.dtype | None = None,  # noqa: ARG002
+        dtype: torch.dtype | None = None,
     ) -> TorchSimPointGroupProjection:
+        moved_reps = [
+            rep.to(device=device, dtype=dtype) if rep is not None else None
+            for rep in self._reps
+        ]
         return type(self)(
             self.atomic_numbers,
             self.point_group,
@@ -1009,6 +1174,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
             system_idx=self.system_idx.to(device=device),
             local_offsets=self._local_offsets,
             device=device,
+            _representations=moved_reps,
         )
 
 
@@ -1016,22 +1182,26 @@ def build_torchsim_point_group_from_ase_batch(
     atoms_list: Sequence[Atoms],
     point_group: str | None,
     *,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     device: torch.device | None = None,
+    dtype: torch.dtype | None = None,
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
 ) -> TorchSimPointGroupProjection | None:
     """Build a batch point-group projection from ASE structures (core slice)."""
     from scgo.symmetry.analyze import resolve_core_bounds
+    from scgo.symmetry.constraints import build_point_group_representation
     from scgo.symmetry.policy import normalize_point_group
 
     pg = normalize_point_group(point_group)
     if pg is None or not atoms_list:
         return None
+    target_dtype = torch.float64 if dtype is None else dtype
     zs_all: list[list[int]] = []
     offsets: list[int] = []
     local_offsets: list[int] = []
+    reps_all: list[_GpuGroupRepEntry | None] = []
     batch_offset = 0
     for atoms in atoms_list:
         start, end = resolve_core_bounds(
@@ -1045,6 +1215,34 @@ def build_torchsim_point_group_from_ase_batch(
         offsets.append(batch_offset + start)
         local_offsets.append(start)
         batch_offset += len(atoms)
+        if core_zs:
+            built = build_point_group_representation(
+                core_zs,
+                atoms.get_positions()[start:end],
+                pg,
+                tol=tol,
+            )
+            if built is not None:
+                cpu_rep, _ = built
+                reps_all.append(
+                    _GpuGroupRepEntry(
+                        ops=torch.as_tensor(
+                            cpu_rep.ops, dtype=target_dtype, device=device
+                        ),
+                        perms=torch.as_tensor(
+                            cpu_rep.perms, dtype=torch.long, device=device
+                        ),
+                        center=torch.as_tensor(
+                            cpu_rep.center, dtype=target_dtype, device=device
+                        ),
+                        n_atoms=cpu_rep.n_atoms,
+                        removed_dof=cpu_rep.removed_dof,
+                    )
+                )
+            else:
+                reps_all.append(None)
+        else:
+            reps_all.append(None)
     return TorchSimPointGroupProjection(
         zs_all,
         pg,
@@ -1053,6 +1251,7 @@ def build_torchsim_point_group_from_ase_batch(
         system_idx=list(range(len(zs_all))),
         local_offsets=local_offsets,
         device=device,
+        _representations=reps_all,
     )
 
 

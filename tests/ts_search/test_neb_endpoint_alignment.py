@@ -30,7 +30,7 @@ from scgo.ts_search.transition_state import (
     interpolate_path,
     validate_initial_neb_path,
 )
-from scgo.ts_search.transition_state_io import adsorbate_pair_select_cap
+from scgo.ts_search.transition_state_io import ts_pair_select_cap
 from scgo.utils.helpers import get_cluster_formula
 
 
@@ -373,7 +373,7 @@ def test_align_product_for_neb_routes_mic_alias_to_surface():
     np.testing.assert_allclose(via_for_neb, via_surface, atol=1e-8)
 
 
-def test_interpolate_path_endpoints_unchanged_by_ase_interpolate(monkeypatch):
+def test_interpolate_path_endpoints_unchanged_by_ase_interpolate(monkeypatch) -> None:
     """ASE ``NEB.interpolate`` must not move aligned endpoint images before optimization."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, False]
@@ -408,7 +408,9 @@ def test_interpolate_path_endpoints_unchanged_by_ase_interpolate(monkeypatch):
     np.testing.assert_allclose(captured["product"], images[-1].get_positions())
 
 
-def test_run_transition_state_search_forwards_alignment_kwargs(monkeypatch, tmp_path):
+def test_run_transition_state_search_forwards_alignment_kwargs(
+    monkeypatch, tmp_path
+) -> None:
     """Runner should pass slab/block dims and max lattice shift into interpolation."""
     from scgo.surface.config import SurfaceSystemConfig
     from scgo.ts_search import transition_state_run as ts_run_mod
@@ -416,9 +418,9 @@ def test_run_transition_state_search_forwards_alignment_kwargs(monkeypatch, tmp_
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
-    z0 = slab.get_positions()[:, 2].max() + 1.5
-    react = slab.copy() + Atoms("Pt", positions=[[0.1, 0.1, z0]])
-    prod = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
+    z0 = slab.get_positions()[:, 2].max() + 2.2
+    react = slab.copy() + Atoms("Pt", positions=[[0.0, 0.0, z0]])
+    prod = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] + 0.70, 0.40, z0]])
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
     from typing import Any
 
@@ -438,7 +440,7 @@ def test_run_transition_state_search_forwards_alignment_kwargs(monkeypatch, tmp_
     def _fake_select_pairs(minima, **kwargs):
         pair_kwargs.update(kwargs)
         # Excess survivors: bare surface must still truncate to max_pairs.
-        return [(0, 1)] * adsorbate_pair_select_cap(max_pairs)
+        return [(0, 1)] * ts_pair_select_cap(max_pairs)
 
     monkeypatch.setattr(
         ts_run_mod, "find_transition_state", _fake_find_transition_state
@@ -461,7 +463,7 @@ def test_run_transition_state_search_forwards_alignment_kwargs(monkeypatch, tmp_
     )
     monkeypatch.setattr(ts_run_mod, "select_structure_pairs", _fake_select_pairs)
     monkeypatch.setattr(ts_run_mod, "get_calculator_class", lambda _n: object)
-    monkeypatch.setattr(ts_run_mod, "auto_niter_ts", lambda _c: 10)
+    monkeypatch.setattr("scgo.ts_search.transition_state.auto_niter_ts", lambda _c: 10)
 
     results = ts_run_mod.run_transition_state_search(
         composition=["Pt"],
@@ -479,7 +481,7 @@ def test_run_transition_state_search_forwards_alignment_kwargs(monkeypatch, tmp_
     )
     assert captured["neb_cfg"].n_slab == n_slab
     assert captured["neb_cfg"].neb_surface_max_lattice_shift == 3
-    assert pair_kwargs["max_pairs"] == adsorbate_pair_select_cap(max_pairs)
+    assert pair_kwargs["max_pairs"] == ts_pair_select_cap(max_pairs)
     assert len(results) == max_pairs
 
 
@@ -539,7 +541,7 @@ def test_run_transition_state_search_empty_core_sets_block_dims(
     )
     monkeypatch.setattr(ts_run_mod, "select_structure_pairs", _fake_select_pairs)
     monkeypatch.setattr(ts_run_mod, "get_calculator_class", lambda _n: object)
-    monkeypatch.setattr(ts_run_mod, "auto_niter_ts", lambda _c: 10)
+    monkeypatch.setattr("scgo.ts_search.transition_state.auto_niter_ts", lambda _c: 10)
 
     ts_run_mod.run_transition_state_search(
         composition=["O", "H"],
@@ -559,7 +561,7 @@ def test_run_transition_state_search_empty_core_sets_block_dims(
     assert pair_kwargs["use_mic"] is True
     assert pair_kwargs["adsorbate_aware"] is True
     assert pair_kwargs["n_core_mobile"] == 0
-    assert pair_kwargs["max_pairs"] == adsorbate_pair_select_cap(max_pairs)
+    assert pair_kwargs["max_pairs"] == ts_pair_select_cap(max_pairs)
     assert captured["neb_cfg"].n_slab == n_slab
     assert captured["neb_cfg"].n_core_mobile == 0
     assert captured["neb_cfg"].n_adsorbate_mobile == 2
@@ -751,7 +753,7 @@ def test_surface_alignment_rotation_reduces_rms_on_rotated_cluster():
     assert rms_yes < 0.15
 
 
-def test_interpolate_path_forwards_max_lattice_shift(monkeypatch):
+def test_interpolate_path_forwards_max_lattice_shift(monkeypatch) -> None:
     slab, a, n_slab, z0 = _slab_with_mobile_pt()
     b = slab.copy() + Atoms("Pt", positions=[[0.1 + 2.0 * slab.cell[0, 0], 0.1, z0]])
     captured: dict[str, int] = {}

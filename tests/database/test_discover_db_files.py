@@ -169,7 +169,7 @@ def test_discovery_falls_back_on_corrupt_metadata_and_surface_slab_formula(tmp_p
 
 def test_discover_db_files_applies_explicit_composition_filter_to_registry_entries(
     tmp_path,
-):
+) -> None:
     """Explicit composition_filter must also filter registry hits when merge_registry=True."""
     kept = _create_relaxed_scgo_db(tmp_path / "run_keep", "Pt2")
     dropped = _create_relaxed_scgo_db(tmp_path / "run_drop", "Pt2")

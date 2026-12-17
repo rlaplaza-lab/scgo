@@ -35,6 +35,7 @@ from scgo.algorithms.ga_common import (
     ClusterStartGenerator,
     SurfaceClusterStartGenerator,
     SurfaceSlabStartGenerator,
+    _extract_cached_forces,
     apply_adaptive_operator_params,
     apply_unary_exploration,
     compute_mutation_weights,
@@ -83,9 +84,13 @@ from scgo.cluster_adsorbate.constraints import (
 from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_ENERGY_TOLERANCE,
+    DEFAULT_CROSS_WEIGHT,
+    DEFAULT_DIVERSITY_MAX_REFERENCES,
+    DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     DEFAULT_FMAX_THRESHOLD,
-    DEFAULT_PAIR_COR_MAX,
+    DEFAULT_LOCAL_RELAX_STEPS,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
 )
 from scgo.database import (
     close_data_connection,
@@ -98,7 +103,10 @@ from scgo.exceptions import SCGOError, SCGORuntimeError, SCGOValidationError
 from scgo.initialization import compute_cell_side, create_initial_cluster
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
-from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    VACUUM_DEFAULT,
+)
 from scgo.metadata.atoms import get_tag, get_tags, set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import create_deposited_cluster
@@ -135,6 +143,7 @@ from scgo.utils.geometric_prefilter import (
     clear_blmin_threshold_cache,
     fails_fast_geometric_prefilter,
 )
+from scgo.utils.helpers import resolve_energy_tolerance
 from scgo.utils.logging import (
     drain_inductor_filelock_summary,
     get_logger,
@@ -787,15 +796,7 @@ def _write_relaxed_candidate(
     original.set_pbc(relaxed.get_pbc())
     original.set_positions(relaxed.get_positions())
 
-    forces: np.ndarray | None = None
-    if "forces" in relaxed.arrays:
-        forces = np.asarray(relaxed.arrays["forces"], dtype=float).copy()
-    elif relaxed.calc is not None:
-        calc_results = getattr(relaxed.calc, "results", None)
-        if isinstance(calc_results, dict) and "forces" in calc_results:
-            raw_forces = calc_results["forces"]
-            if raw_forces is not None:
-                forces = np.asarray(raw_forces, dtype=float).copy()
+    forces = _extract_cached_forces(relaxed)
     if forces is not None:
         original.arrays["forces"] = forces
 
@@ -987,22 +988,41 @@ def _eligible_mutation_operator(
 def _credit_unique_operators(
     eligible: list[Atoms],
     population: Population,
-    stats: dict[str, dict[str, int]],
+    stats: dict[str, dict[str, float | int]],
 ) -> None:
-    """Count relaxed mutants that entered the population as a new geometry."""
+    """Credit relaxed mutants that entered the population (novel isomers + energy improvements)."""
     pop_members = {
         member.info.get("confid"): member
         for member in population.pop
         if member.info.get("confid") is not None
     }
+    best_confid = (
+        population.pop[0].info.get("confid") if len(population.pop) > 0 else None
+    )
     for atoms in eligible:
         name = get_tag(atoms, "mutation_operator", default=None)
         if not isinstance(name, str) or not name:
             continue
-        bucket = stats.setdefault(name, {"trials": 0, "unique": 0})
-        member = pop_members.get(atoms.info.get("confid"))
-        if member is not None and int(member.info.get("looks_like", 0)) == 0:
-            bucket["unique"] += 1
+        bucket = stats.setdefault(
+            name,
+            {
+                "trials": 0.0,
+                "unique": 0.0,
+                "improved": 0.0,
+                "raw_trials": 0,
+                "raw_unique": 0,
+            },
+        )
+        cid = atoms.info.get("confid")
+        member = pop_members.get(cid)
+        if member is not None:
+            if int(member.info.get("looks_like", 0)) == 0:
+                bucket["unique"] = float(bucket.get("unique", 0.0)) + 1.0
+                bucket["raw_unique"] = int(bucket.get("raw_unique", 0)) + 1
+            else:
+                bonus = 1.5 if (cid is not None and cid == best_confid) else 1.0
+                bucket["improved"] = float(bucket.get("improved", 0.0)) + bonus
+                bucket["unique"] = float(bucket.get("unique", 0.0)) + 0.5
 
 
 def _prepare_candidates_for_relax(
@@ -1052,7 +1072,7 @@ def _commit_relaxed_batch(
     freeze_adsorbate_internal_geometry: bool = False,
     freeze_core_geometry: bool = False,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
-    operator_credit: dict[str, dict[str, int]] | None = None,
+    operator_credit: dict[str, dict[str, float | int]] | None = None,
     fitness_strategy: str = "low_energy",
     diversity_scorer: Any | None = None,
     write_ctx: GAWriteContext | None = None,
@@ -1153,9 +1173,17 @@ def _commit_relaxed_batch(
     if operator_credit is not None:
         for operator_name in relaxed_operator_names:
             bucket = operator_credit.setdefault(
-                operator_name, {"trials": 0, "unique": 0}
+                operator_name,
+                {
+                    "trials": 0.0,
+                    "unique": 0.0,
+                    "improved": 0.0,
+                    "raw_trials": 0,
+                    "raw_unique": 0,
+                },
             )
-            bucket["trials"] += 1
+            bucket["trials"] = float(bucket.get("trials", 0.0)) + 1.0
+            bucket["raw_trials"] = int(bucket.get("raw_trials", 0)) + 1
     if eligible_out is not None:
         eligible_out.extend(eligible_relaxed)
     if population is not None:
@@ -1191,7 +1219,7 @@ def _relax_unrelaxed_candidates(
     freeze_adsorbate_internal_geometry: bool = False,
     freeze_core_geometry: bool = False,
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
-    operator_credit: dict[str, dict[str, int]] | None = None,
+    operator_credit: dict[str, dict[str, float | int]] | None = None,
     fitness_strategy: str = "low_energy",
     diversity_scorer: Any | None = None,
     write_ctx: GAWriteContext | None = None,
@@ -1281,6 +1309,7 @@ def _relax_unrelaxed_candidates(
             adsorbate_definition=adsorbate_definition,
             validation=validation,
             freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
             adsorbate_fragment_templates=adsorbate_fragment_templates,
             operator_credit=operator_credit,
             fitness_strategy=fitness_strategy,
@@ -1751,20 +1780,20 @@ def ga_go(
     *,
     niter: int = 10,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = 250,
+    niter_local_relaxation: int = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = FIRE,
-    energy_tolerance: float = DEFAULT_ENERGY_TOLERANCE,
+    energy_tolerance: float | str = "auto",
     comparator_tol: float = DEFAULT_COMPARATOR_TOL,
-    comparator_pair_cor_max: float = DEFAULT_PAIR_COR_MAX,
+    comparator_pair_cor_max: float | str | None = "auto",
     comparator_n_top: int | None = None,
     comparator_component_weights: dict[str, float] | None = None,
-    comparator_cross_weight: float = 1.0,
+    comparator_cross_weight: float = DEFAULT_CROSS_WEIGHT,
     mutation_probability: float = 0.4,
     population_size: int = 10,
     offspring_fraction: float = 0.5,
     n_jobs_population_init: int | None = None,
     n_jobs_offspring: int | None = None,
-    vacuum: float = 10.0,
+    vacuum: float = VACUUM_DEFAULT,
     previous_search_glob: str = DEFAULT_DB_GLOB,
     use_adaptive_mutations: bool = True,
     stagnation_trigger: int = 4,
@@ -1780,8 +1809,8 @@ def ga_go(
     clean: bool = False,
     fitness_strategy: str = "low_energy",
     diversity_reference_db: str | None = None,
-    diversity_max_references: int = 100,
-    diversity_update_interval: int = 5,
+    diversity_max_references: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
+    diversity_update_interval: int = DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     surface_config: SurfaceSystemConfig | None = None,
     system_type: SystemType = "gas_cluster",
     write_timing_json: bool = False,
@@ -1802,8 +1831,8 @@ def ga_go(
     go_target_mode: str = "any",
     reference_core: Atoms | None = None,
     target_point_group: str | None = None,
-    symmetry_tol: float = 1e-3,
-    symmetry_rmsd_max: float = 0.05,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     ga_adaptive_retry_enabled: bool = True,
     ga_retry_floor_multiplier: int = 4,
     ga_retry_ceiling_multiplier: int = 15,
@@ -2067,6 +2096,7 @@ def ga_go(
         active_relaxer = relaxer
 
     if isinstance(active_relaxer, TorchSimBatchRelaxer):
+        active_relaxer.ensure_workload_probe_cap(expected_max_atoms)
         atoms_template.calc = None
     else:
         atoms_template.calc = calculator
@@ -2094,6 +2124,7 @@ def ga_go(
         freeze_core_geometry=freeze_core_geometry,
         go_target_mode=resolved_go_target,
         target_point_group=target_point_group,
+        base_mutation_probability=mutation_probability,
     )
 
     idx_top = (
@@ -2166,6 +2197,7 @@ def ga_go(
             comparator_n_top=comparator_n_top,
             effective_n_top=uniqueness_n_top,
             mic=comp_mic,
+            symbols=search_composition,
         )
     )
     diversity_scorer = setup_diversity_scorer(
@@ -2181,7 +2213,12 @@ def ga_go(
         blocks=uniqueness_blocks,
         verbosity=verbosity,
     )
-    comp = EnergyAndStructureComparator(energy_tolerance, structure_comparator)
+    resolved_ga_energy_tol = resolve_energy_tolerance(
+        energy_tolerance,
+        fmax=fmax,
+        n_mobile=n_to_optimize,
+    )
+    comp = EnergyAndStructureComparator(resolved_ga_energy_tol, structure_comparator)
 
     fixed_core_for_init: Atoms | None = None
     reference_core_positions: np.ndarray | None = None
@@ -2299,6 +2336,8 @@ def ga_go(
     relaxer_saved_attrs: dict[str, Any] = {}
     if caller_supplied_relaxer:
         saved_names = ["max_steps", "target_point_group", "symmetry_tol"]
+        if hasattr(active_relaxer, "preserve_frame"):
+            saved_names.append("preserve_frame")
         if isinstance(active_relaxer, AseBatchRelaxer):
             saved_names.extend(["n_slab", "adsorbate_definition", "surface_mode"])
         for attr_name in saved_names:
@@ -2340,6 +2379,8 @@ def ga_go(
     try:
         if caller_supplied_relaxer:
             active_relaxer.max_steps = niter_local_relaxation
+            if hasattr(active_relaxer, "preserve_frame"):
+                active_relaxer.preserve_frame = freeze_core_geometry
         if exact_pg is not None or hasattr(active_relaxer, "target_point_group"):
             active_relaxer.target_point_group = exact_pg
         if exact_pg is not None:
@@ -2616,7 +2657,24 @@ def ga_go(
         best_value = None  # Energy for low_energy, fitness for others
         generations_without_improvement = 0
         recent_acceptance_ratios: list[float] = []
-        operator_credit: dict[str, dict[str, int]] = {}
+        operator_credit: dict[str, dict[str, float | int]] = {}
+        relax_commit_kwargs: dict[str, Any] = {
+            "run_id": run_id,
+            "surface_config": surface_config,
+            "n_slab": n_slab,
+            "n_frozen_prefix": n_fixed,
+            "system_type": system_type,
+            "composition": composition,
+            "adsorbate_definition": adsorbate_definition,
+            "validation": validation,
+            "freeze_adsorbate_internal_geometry": (freeze_adsorbate_internal_geometry),
+            "freeze_core_geometry": freeze_core_geometry,
+            "adsorbate_fragment_templates": adsorbate_fragment_template,
+            "operator_credit": operator_credit,
+            "fitness_strategy": fitness_strategy,
+            "diversity_scorer": diversity_scorer,
+            "write_ctx": ga_write_ctx,
+        }
 
         # The offspring ProcessPoolExecutor is hoisted above the `try` and created
         # lazily below, so it is forked + pickled once instead of every generation.
@@ -2661,6 +2719,7 @@ def ga_go(
                     freeze_core_geometry=freeze_core_geometry,
                     go_target_mode=resolved_go_target,
                     target_point_group=target_point_group,
+                    base_mutation_probability=mutation_probability,
                 )
                 current_mutation_probability = adaptive_config["mutation_probability"]
             decay_operator_credit(operator_credit)
@@ -2748,25 +2807,6 @@ def ga_go(
             pre_relax = float(profile_timings.get("relax_batch_s", 0.0))
             pre_db_write = float(profile_timings.get("db_write_s", 0.0))
             pre_pop_update = float(profile_timings.get("population_update_s", 0.0))
-            relax_commit_kwargs: dict[str, Any] = {
-                "run_id": run_id,
-                "surface_config": surface_config,
-                "n_slab": n_slab,
-                "n_frozen_prefix": n_fixed,
-                "system_type": system_type,
-                "composition": composition,
-                "adsorbate_definition": adsorbate_definition,
-                "validation": validation,
-                "freeze_adsorbate_internal_geometry": (
-                    freeze_adsorbate_internal_geometry
-                ),
-                "freeze_core_geometry": freeze_core_geometry,
-                "adsorbate_fragment_templates": adsorbate_fragment_template,
-                "operator_credit": operator_credit,
-                "fitness_strategy": fitness_strategy,
-                "diversity_scorer": diversity_scorer,
-                "write_ctx": ga_write_ctx,
-            }
             eligible_count = 0
             ineligible_count = 0
             ineligible_reasons: dict[str, int] = {}
@@ -2979,6 +3019,11 @@ def ga_go(
                 )
 
             if early_stopping_niter > 0:
+                min_stop_delta = (
+                    max(1e-3, 0.05 * resolved_ga_energy_tol)
+                    if fitness_strategy == FitnessStrategy.LOW_ENERGY
+                    else 1e-4
+                )
                 best_value, generations_without_improvement, should_stop = (
                     update_early_stopping_state_unified(
                         population=population,
@@ -2986,6 +3031,7 @@ def ga_go(
                         best_value=best_value,
                         generations_without_improvement=generations_without_improvement,
                         early_stopping_niter=early_stopping_niter,
+                        min_delta=min_stop_delta,
                     )
                 )
                 if should_stop:
@@ -3010,22 +3056,9 @@ def ga_go(
             active_relaxer,
             population=population,
             max_batch=batch_size,
-            run_id=run_id,
-            surface_config=surface_config,
-            n_slab=n_slab,
-            n_frozen_prefix=n_fixed,
-            system_type=system_type,
             profiling=profile_timings,
             counters=profile_counters,
-            composition=composition,
-            adsorbate_definition=adsorbate_definition,
-            validation=validation,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            adsorbate_fragment_templates=adsorbate_fragment_template,
-            operator_credit=operator_credit,
-            fitness_strategy=fitness_strategy,
-            diversity_scorer=diversity_scorer,
-            write_ctx=ga_write_ctx,
+            **relax_commit_kwargs,
         )
         if flush_eligible > 0:
             profile_counters["offspring_relaxed"] += int(flush_eligible)

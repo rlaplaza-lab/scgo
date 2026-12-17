@@ -310,29 +310,23 @@ def test_filter_spillover_sites_handles_pbc_wrapped_core_and_large_fragment() ->
         slab=slab,
         fragment=large_frag,
         anchor_index=0,
-        axis=2,
         connectivity_factor=1.2,
     )
     assert 0 < count_site_candidates(kept) < count_site_candidates(raw_sites)
-    length = detach_mod._max_pair_threshold(
-        large_frag.get_chemical_symbols(),
-        core.get_chemical_symbols(),
-        1.2,
+    est_height, minimum, maximum = detach_mod._spillover_3d_bounds(
+        large_frag, core, slab, 0, 1.2
     )
-    minimum = (
-        length
-        + detach_mod._fragment_extent(large_frag, 0)
-        + detach_mod._DETACH_CLEARANCE_A
-    )
-    maximum = max(detach_mod._NEIGHBORHOOD_LENGTHS * length, minimum + length)
     unwrapped_core = unwrap_fragment_positions(
         core.get_positions(), slab.cell, slab.pbc
     )
     for candidates in kept.values():
         for cand in candidates:
+            est_anchor = cand.anchor + est_height * cand.normal
             nearest = min(
-                detach_mod._in_plane_distance(
-                    mic_displacement(cp, cand.anchor, slab.cell, slab.pbc), 2
+                float(
+                    np.linalg.norm(
+                        mic_displacement(cp, est_anchor, slab.cell, slab.pbc)
+                    )
                 )
                 for cp in unwrapped_core
             )

@@ -29,7 +29,7 @@ from scgo.utils.helpers import (
     get_cluster_formula,
     get_composition_counts,
 )
-from scgo.utils.logging import get_logger
+from scgo.utils.logging import get_logger, log_info_v
 
 from .initialization_config import (
     _COMPOSITION_CACHE_NS,
@@ -289,9 +289,16 @@ def deduplicate_seed_candidates(
         return entries
 
     if energy_bin is None:
-        energies = [energy for energy, _ in entries]
-        energy_range = max(energies) - min(energies)
-        energy_bin = energy_range / 100.0 if energy_range > 0 else 0.0
+        e_arr = np.asarray([energy for energy, _ in entries], dtype=float)
+        finite_e = e_arr[np.isfinite(e_arr)]
+        if finite_e.size >= 2:
+            e_min = float(np.min(finite_e))
+            robust_span = float(np.quantile(finite_e, 0.75)) - e_min
+            if robust_span <= 0.0:
+                robust_span = float(np.max(finite_e)) - e_min
+            energy_bin = robust_span / 100.0 if robust_span > 0.0 else 0.0
+        else:
+            energy_bin = 0.0
     elif energy_bin <= 0:
         energy_bin = 0.0
 
@@ -372,6 +379,7 @@ def _copy_candidate_buckets(
 def _discover_all_candidates(
     target_composition: list[str],
     db_glob_pattern: str,
+    verbosity: int = 1,
 ) -> tuple[
     dict[str, list[tuple[float, Atoms]]],
     dict[str, list[tuple[float, Atoms]]],
@@ -430,13 +438,15 @@ def _discover_all_candidates(
             filtered_matches.append(db_file)
 
     if matches:
-        logger.info(
+        log_info_v(
+            logger,
             "Candidate discovery: %d DB path(s) matched glob, "
             "%d relevant after composition filter, "
             "%d skipped (unparseable *_searches path)",
             len(matches),
             len(filtered_matches),
             skipped_unparseable,
+            verbosity=verbosity,
         )
 
     signature_tuple = _compute_files_signature(filtered_matches)
@@ -492,6 +502,7 @@ def _discover_all_candidates(
 def _find_smaller_candidates(
     target_composition: list[str],
     db_glob_pattern: str,
+    verbosity: int = 1,
 ) -> dict[str, list[tuple[float, Atoms]]]:
     """Find all relaxed database candidates that are sub-compositions of target.
 
@@ -507,10 +518,13 @@ def _find_smaller_candidates(
         target_composition: Target composition as a list of element symbols.
         db_glob_pattern: Glob pattern (relative to the current working
             directory) used to locate database files.
+        verbosity: Verbosity level (0 suppresses INFO discovery logs).
 
     Returns:
         Mapping of cluster formula to ``(energy, atoms)`` candidates, with the
         atoms objects copied so callers can mutate them safely.
     """
-    sub, _exact = _discover_all_candidates(target_composition, db_glob_pattern)
+    sub, _exact = _discover_all_candidates(
+        target_composition, db_glob_pattern, verbosity=verbosity
+    )
     return sub

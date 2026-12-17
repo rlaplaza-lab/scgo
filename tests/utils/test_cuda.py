@@ -6,7 +6,6 @@ import pytest
 
 from scgo.exceptions import SCGORuntimeError
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
-from scgo.utils.run_helpers import cleanup_torch_cuda
 
 
 class OutOfMemoryError(RuntimeError):
@@ -238,24 +237,18 @@ def test_release_gpu_memory_survives_a_failing_snapshot(monkeypatch):
     assert report == "cuda memory stats unavailable -> cuda memory stats unavailable"
 
 
-def test_cleanup_torch_cuda_delegates_to_release_gpu_memory(monkeypatch):
-    seen: list[object] = []
-
-    def _release(logger=None):
-        seen.append(logger)
-        return "before -> after"
-
-    monkeypatch.setattr("scgo.utils.run_helpers.release_gpu_memory", _release)
-    sentinel = object()
-    cleanup_torch_cuda(logger=sentinel)
-    assert seen == [sentinel]
-
-
-def test_release_gpu_memory_runs_gc_before_pool_and_torch_release(monkeypatch):
+def test_release_gpu_memory_runs_gc_before_pool_and_torch_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import scgo.utils.cuda as cuda_mod
 
     order: list[str] = []
-    monkeypatch.setattr(cuda_mod.gc, "collect", lambda: order.append("gc") or 0)
+
+    def _fake_gc() -> int:
+        order.append("gc")
+        return 0
+
+    monkeypatch.setattr(cuda_mod.gc, "collect", _fake_gc)
     monkeypatch.setattr(cuda_mod, "_release_warp_mempool", lambda: order.append("warp"))
     monkeypatch.setattr(
         cuda_mod, "_release_torch_cache", lambda _logger: order.append("torch")

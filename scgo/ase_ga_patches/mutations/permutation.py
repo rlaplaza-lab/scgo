@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 
+from typing import Any
+
 import numpy as np
 from ase import Atoms
 from scgo.ase_ga_patches._tag_gather import (
@@ -13,9 +15,12 @@ from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _accept_connected_candidate,
     _accept_connected_kwargs,
+    _mobile_clashes,
     _preserves_mobile_connectivity,
     _resolve_op_connectivity_factor,
     _select_target_group_tags,
+    is_blmin_projectable,
+    project_steric_and_connectivity,
     split_slab_and_mobile,
     swap_tag_group_centroids,
 )
@@ -58,16 +63,16 @@ class PermutationMutation(MutationOperator):
 
     def __init__(
         self,
-        n_top,
+        n_top: int | None,
         system_type: SystemType,
-        probability=0.33,
-        test_dist_to_slab=True,
-        use_tags=False,
-        target_tags=None,
-        blmin=None,
-        rng=None,
-        verbose=False,
-    ):
+        probability: float = 0.33,
+        test_dist_to_slab: bool = True,
+        use_tags: bool = False,
+        target_tags: Any = None,
+        blmin: Any = None,
+        rng: Any = None,
+        verbose: bool = False,
+    ) -> None:
         self._init_operator(
             verbose,
             rng,
@@ -80,7 +85,7 @@ class PermutationMutation(MutationOperator):
         )
         self.probability = probability
 
-    def mutate(self, atoms):
+    def mutate(self, atoms: Atoms) -> Atoms | None:
         """Does the actual mutation.
 
         Candidate swap pairs are shuffled once and applied incrementally:
@@ -168,15 +173,24 @@ class PermutationMutation(MutationOperator):
                 return None
         else:
             # Incremental application over a single shuffled pass of the
-            # candidate pairs; clashing or disconnecting swaps are reverted.
+            # candidate pairs; dissimilar-radius swaps get a local radial
+            # relief pass before reverting if infeasible.
             n_swaps = min(swaps, len(valid_pairs))
             accept_kwargs = _accept_connected_kwargs(self, slab)
+            can_local_relax = is_blmin_projectable(
+                num,
+                self.blmin,
+                slab_numbers=slab.get_atomic_numbers()
+                if self.test_dist_to_slab and len(slab) > 0
+                else None,
+            )
             applied = 0
             for pi_idx in self.rng.permutation(len(valid_pairs)):
                 if applied >= n_swaps:
                     break
                 i, j = valid_pairs[int(pi_idx)]
-                ind1, ind2, shift1, shift2 = swap_tag_group_centroids(
+                pos_before = pos.copy()
+                ind1, ind2, _shift1, _shift2 = swap_tag_group_centroids(
                     pos, group_tags, unique_tags, i, j
                 )
 
@@ -185,8 +199,54 @@ class PermutationMutation(MutationOperator):
                     _accept_connected_candidate(mobile_work, top, **accept_kwargs)
                     is None
                 ):
-                    pos[ind1] -= shift1
-                    pos[ind2] -= shift2
+                    if can_local_relax and _mobile_clashes(
+                        top,
+                        blmin=self.blmin,
+                        slab=slab,
+                        test_dist_to_slab=self.test_dist_to_slab,
+                        use_tags=self.use_tags,
+                        system_type=self.system_type,
+                    ):
+                        swap_mask = np.zeros(len(pos), dtype=bool)
+                        swap_mask[ind1] = True
+                        swap_mask[ind2] = True
+                        relaxed_pos = project_steric_and_connectivity(
+                            pos,
+                            num,
+                            self.blmin,
+                            cell=cell,
+                            pbc=pbc,
+                            tags=orig_tags,
+                            use_tags=self.use_tags,
+                            movable_mask=swap_mask,
+                            slab=slab
+                            if self.test_dist_to_slab and len(slab) > 0
+                            else None,
+                            test_dist_to_slab=self.test_dist_to_slab,
+                            use_mic=use_mic,
+                            check_connectivity=False,
+                            connectivity_factor=conn_factor,
+                            max_steps=6,
+                            margin=0.015,
+                            rng=self.rng,
+                        )
+                        top_rel = Atoms(
+                            num,
+                            positions=relaxed_pos,
+                            cell=cell,
+                            pbc=pbc,
+                            tags=orig_tags,
+                        )
+                        if (
+                            _accept_connected_candidate(
+                                mobile_work, top_rel, **accept_kwargs
+                            )
+                            is not None
+                        ):
+                            pos = relaxed_pos
+                            applied += 1
+                            continue
+                    pos = pos_before
                     continue
                 applied += 1
 
@@ -207,16 +267,16 @@ class CustomPermutationMutation(PermutationMutation):
 
     def __init__(
         self,
-        n_top,
+        n_top: int | None,
         system_type: SystemType,
-        probability=0.4,
-        test_dist_to_slab=False,
-        use_tags=False,
-        target_tags=None,
-        blmin=None,
-        rng=None,
-        verbose=False,
-    ):
+        probability: float = 0.4,
+        test_dist_to_slab: bool = False,
+        use_tags: bool = False,
+        target_tags: Any = None,
+        blmin: Any = None,
+        rng: Any = None,
+        verbose: bool = False,
+    ) -> None:
         super().__init__(
             n_top,
             probability=probability,

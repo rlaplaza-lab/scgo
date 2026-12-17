@@ -1,7 +1,14 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase_ga.data import DataConnection
+from numpy.random import Generator
 
 import scgo.algorithms.geneticalgorithm_go_torchsim as ga_mod
 from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
@@ -16,24 +23,26 @@ from tests.helpers import create_paired_rngs, create_preparedb
 class SymbolsComparator:
     """Minimal comparator: candidates with the same formula look alike."""
 
-    def looks_like(self, a, b):
-        return a.get_chemical_symbols() == b.get_chemical_symbols()
+    def looks_like(self, a: Atoms, b: Atoms) -> bool:
+        return bool(a.get_chemical_symbols() == b.get_chemical_symbols())
 
 
 class FakeDC:
-    def __init__(self, candidates):
+    def __init__(self, candidates: list[Atoms]) -> None:
         self._cands = candidates
-        self.already_returned: set = set()
+        self.already_returned: set[Any] = set()
 
-    def get_all_relaxed_candidates(self, **_kwargs):
+    def get_all_relaxed_candidates(self, **_kwargs: Any) -> list[Atoms]:
         return list(self._cands)
 
-    def get_participation_in_pairing(self):
+    def get_participation_in_pairing(self) -> tuple[dict[Any, Any], set[Any]]:
         # No history for this simple fake
         return ({}, set())
 
 
-def _make_candidate(symbols, raw_score, confid, relax_id):
+def _make_candidate(
+    symbols: list[str], raw_score: float, confid: Any, relax_id: int
+) -> Atoms:
     a = Atoms(symbols)
     a.set_cell([10.0, 10.0, 10.0])
     a.set_pbc(False)
@@ -43,7 +52,7 @@ def _make_candidate(symbols, raw_score, confid, relax_id):
     return a
 
 
-def test_get_two_candidates_is_deterministic_with_seeded_rng():
+def test_get_two_candidates_is_deterministic_with_seeded_rng() -> None:
     # Create three candidates with different raw scores
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="c1", relax_id=1)
     c2 = _make_candidate(["Pt", "Pt", "Pt"], raw_score=-10.0, confid="c2", relax_id=2)
@@ -66,17 +75,17 @@ def test_get_two_candidates_is_deterministic_with_seeded_rng():
     assert ids1 == ids2
 
 
-def test_population_constructor_rejects_legacy_randomstate():
+def test_population_constructor_rejects_legacy_randomstate() -> None:
     import numpy as _np
 
     dc = FakeDC([])
     with pytest.raises(
         SCGOValidationError, match="rng must be an instance of numpy.random.Generator"
     ):
-        Population(dc, population_size=2, rng=_np.random.RandomState(1))
+        Population(dc, population_size=2, rng=_np.random.RandomState(1))  # type: ignore[arg-type]
 
 
-def test_population_update_stable_tie_order():
+def test_population_update_stable_tie_order() -> None:
     """Tied raw_score candidates are processed in relax_id/confid order."""
     from scgo.ase_ga_patches.population import _population_candidate_sort_key
 
@@ -89,8 +98,8 @@ def test_population_update_stable_tie_order():
         assert [a.info["relax_id"] for a in ordered] == [1, 2]
 
 
-def test_add_candidate_on_empty_population_does_not_raise(rng):
-    """G7.1: adding to an empty population must not index ``self.pop[-1]``."""
+def test_add_candidate_on_empty_population_does_not_raise(rng: Generator) -> None:
+    """Adding to an empty population must not index ``self.pop[-1]``."""
     pop = Population(FakeDC([]), population_size=3, rng=rng)
     assert pop.pop == []
 
@@ -100,8 +109,8 @@ def test_add_candidate_on_empty_population_does_not_raise(rng):
     assert [a.info["confid"] for a in pop.pop] == ["c1"]
 
 
-def test_strictly_better_duplicate_replaces_top_elite(rng):
-    """G7.2: elitism must not block a strictly better copy of the best candidate."""
+def test_strictly_better_duplicate_replaces_top_elite(rng: Generator) -> None:
+    """Elitism must not block a strictly better copy of the best candidate."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="c1", relax_id=1)
     c2 = _make_candidate(["Pt", "Pt", "Pt"], raw_score=-10.0, confid="c2", relax_id=2)
     c3 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid="c3", relax_id=3)
@@ -122,7 +131,7 @@ def test_strictly_better_duplicate_replaces_top_elite(rng):
     assert len(pop.pop) == 3
 
 
-def test_add_candidate_evicts_worst_tie_by_relax_id(rng):
+def test_add_candidate_evicts_worst_tie_by_relax_id(rng: Generator) -> None:
     """Equal raw scores evict the higher relax_id, matching init/update ordering."""
     pop = Population(
         FakeDC([]),
@@ -140,8 +149,8 @@ def test_add_candidate_evicts_worst_tie_by_relax_id(rng):
     assert {a.info["confid"] for a in pop.pop} == {"better", "new"}
 
 
-def test_tied_duplicate_keeps_incumbent_elite(rng):
-    """G7.2: a tie must not evict the incumbent."""
+def test_tied_duplicate_keeps_incumbent_elite(rng: Generator) -> None:
+    """A tie must not evict the incumbent."""
     c1 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid="c1", relax_id=1)
     c2 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="c2", relax_id=2)
 
@@ -157,8 +166,10 @@ def test_tied_duplicate_keeps_incumbent_elite(rng):
     assert [a.info["confid"] for a in pop.pop] == ["c1", "c2"]
 
 
-def test_get_two_candidates_returns_distinct_confids_for_two_candidate_pool(rng):
-    """G7.3: sampling without replacement rules out confid collisions."""
+def test_get_two_candidates_returns_distinct_confids_for_two_candidate_pool(
+    rng: Generator,
+) -> None:
+    """Sampling without replacement rules out confid collisions."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid="c1", relax_id=1)
     c2 = _make_candidate(["Pt", "Pt", "Pt"], raw_score=-10.0, confid="c2", relax_id=2)
 
@@ -174,7 +185,9 @@ def test_get_two_candidates_returns_distinct_confids_for_two_candidate_pool(rng)
 # ---------------------------------------------------------------------------
 
 
-def test_update_with_new_cand_does_not_call_get_all_relaxed_candidates(rng):
+def test_update_with_new_cand_does_not_call_get_all_relaxed_candidates(
+    rng: Generator,
+) -> None:
     """Passing new_cand=... must not trigger a DB read."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     dc = FakeDC([c1])
@@ -184,11 +197,11 @@ def test_update_with_new_cand_does_not_call_get_all_relaxed_candidates(rng):
     call_log: list[str] = []
     original_fn = dc.get_all_relaxed_candidates
 
-    def _fail(*args, **kwargs):
+    def _fail(*args: Any, **kwargs: Any) -> list[Atoms]:
         call_log.append("called")
         return original_fn(*args, **kwargs)
 
-    dc.get_all_relaxed_candidates = _fail
+    dc.get_all_relaxed_candidates = _fail  # type: ignore[method-assign]
 
     c2 = _make_candidate(["Pt", "Pt"], raw_score=-3.0, confid=2, relax_id=2)
     pop.update(new_cand=[c2])
@@ -199,7 +212,9 @@ def test_update_with_new_cand_does_not_call_get_all_relaxed_candidates(rng):
     assert any(a.info["confid"] == 2 for a in pop.all_cand)
 
 
-def test_update_with_empty_new_cand_skips_db_and_adds_nothing(rng):
+def test_update_with_empty_new_cand_skips_db_and_adds_nothing(
+    rng: Generator,
+) -> None:
     """update(new_cand=[]) is valid: no DB call and all_cand unchanged."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     dc = FakeDC([c1])
@@ -208,18 +223,18 @@ def test_update_with_empty_new_cand_skips_db_and_adds_nothing(rng):
 
     call_log: list[str] = []
 
-    def _fail(*args, **kwargs):
+    def _fail(*args: Any, **kwargs: Any) -> list[Atoms]:
         call_log.append("called")
         return list(dc._cands)
 
-    dc.get_all_relaxed_candidates = _fail
+    dc.get_all_relaxed_candidates = _fail  # type: ignore[method-assign]
     pop.update(new_cand=[])
 
     assert not call_log
     assert len(pop.all_cand) == initial_len
 
 
-def test_update_with_new_cand_syncs_already_returned(rng):
+def test_update_with_new_cand_syncs_already_returned(rng: Generator) -> None:
     """Gaids from new_cand must be registered so a later update() does not reload them."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     c2 = _make_candidate(["Pt", "Pt"], raw_score=-4.0, confid=2, relax_id=2)
@@ -233,7 +248,9 @@ def test_update_with_new_cand_syncs_already_returned(rng):
     assert 2 in dc.already_returned
 
 
-def test_update_with_new_cand_syncs_already_returned_prevents_db_refetch(tmp_path, rng):
+def test_update_with_new_cand_syncs_already_returned_prevents_db_refetch(
+    tmp_path: Path, rng: Generator
+) -> None:
     """After update(new_cand=[...]), a fallback update() must not re-fetch the same gaids.
 
     Uses a real DataConnection so that ``already_returned`` and ``only_new=True``
@@ -266,7 +283,7 @@ def test_update_with_new_cand_syncs_already_returned_prevents_db_refetch(tmp_pat
     assert len(pop.all_cand) == len_before_fallback
 
 
-def test_update_with_new_cand_ineligible_excluded(rng):
+def test_update_with_new_cand_ineligible_excluded(rng: Generator) -> None:
     """Candidates tagged ga_eligible=False must be filtered out by update(new_cand=...)."""
     c_good = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     c_bad = _make_candidate(["Pt", "Pt"], raw_score=-3.0, confid=2, relax_id=2)
@@ -280,7 +297,9 @@ def test_update_with_new_cand_ineligible_excluded(rng):
     assert 2 not in confids, "ga_eligible=False candidate must not enter all_cand"
 
 
-def test_fitness_strategy_population_update_accepts_new_cand(rng):
+def test_fitness_strategy_population_update_accepts_new_cand(
+    rng: Generator,
+) -> None:
     """FitnessStrategyPopulation.update must accept new_cand without TypeError."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     dc = FakeDC([c1])
@@ -295,7 +314,9 @@ def test_fitness_strategy_population_update_accepts_new_cand(rng):
     assert any(a.info["confid"] == 2 for a in pop.all_cand)
 
 
-def test_fitness_strategy_population_diversity_update_with_new_cand(rng):
+def test_fitness_strategy_population_diversity_update_with_new_cand(
+    rng: Generator,
+) -> None:
     """FitnessStrategyPopulation with DIVERSITY strategy increments generation count."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     c1.set_positions([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -326,7 +347,9 @@ def test_fitness_strategy_population_diversity_update_with_new_cand(rng):
     assert len(scorer.reference_structures) == 1
 
 
-def test_relax_unrelaxed_candidates_ineligible_not_in_pop(tmp_path, rng):
+def test_relax_unrelaxed_candidates_ineligible_not_in_pop(
+    tmp_path: Path, rng: Generator
+) -> None:
     """Ineligible structures written to DB must stay out of the population."""
     pt3 = Atoms(
         "Pt3",
@@ -342,7 +365,7 @@ def test_relax_unrelaxed_candidates_ineligible_not_in_pop(tmp_path, rng):
     da = DataConnection(str(db_path))
 
     class _DisconnectedRelaxer:
-        def relax_batch(self, batch):
+        def relax_batch(self, batch: list[Atoms]) -> list[tuple[float, Atoms]]:
             return [
                 (
                     -999.0,
@@ -362,7 +385,7 @@ def test_relax_unrelaxed_candidates_ineligible_not_in_pop(tmp_path, rng):
     called_db_read: list[str] = []
     original_garc = da.get_all_relaxed_candidates
 
-    def _track_garc(*args, **kwargs):
+    def _track_garc(*args: Any, **kwargs: Any) -> Any:
         called_db_read.append("garc")
         return original_garc(*args, **kwargs)
 
@@ -370,7 +393,7 @@ def test_relax_unrelaxed_candidates_ineligible_not_in_pop(tmp_path, rng):
 
     ga_mod._relax_unrelaxed_candidates(
         da,
-        _DisconnectedRelaxer(),
+        _DisconnectedRelaxer(),  # type: ignore[arg-type]
         population=pop,
         composition=["Pt", "Pt", "Pt"],
         system_type="gas_cluster",
@@ -389,15 +412,15 @@ def test_relax_unrelaxed_candidates_ineligible_not_in_pop(tmp_path, rng):
 class CountingComparator:
     """Comparator that tracks call count and delegates to SymbolsComparator."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.call_count = 0
 
-    def looks_like(self, a, b):
+    def looks_like(self, a: Atoms, b: Atoms) -> bool:
         self.call_count += 1
-        return a.get_chemical_symbols() == b.get_chemical_symbols()
+        return bool(a.get_chemical_symbols() == b.get_chemical_symbols())
 
 
-def test_looks_like_counter_rules_for_unique_reject_replace(rng):
+def test_looks_like_counter_rules_for_unique_reject_replace(rng: Generator) -> None:
     """Unique starts at 0; reject increments incumbent; replacement carries L+1."""
     comp = SymbolsComparator()
     base = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid=1, relax_id=1)
@@ -418,7 +441,7 @@ def test_looks_like_counter_rules_for_unique_reject_replace(rng):
     assert pop.pop[0].info["looks_like"] == 4
 
 
-def test_count_looks_like_not_called_on_all_cand(rng):
+def test_count_looks_like_not_called_on_all_cand(rng: Generator) -> None:
     """__add_candidate__ must not compare against all_cand (O(pop) only)."""
     comp = CountingComparator()
     # Build a population of size 2
@@ -444,7 +467,7 @@ def test_count_looks_like_not_called_on_all_cand(rng):
     )
 
 
-def test_init_pop_looks_like_counts_duplicates_in_remaining(rng):
+def test_init_pop_looks_like_counts_duplicates_in_remaining(rng: Generator) -> None:
     """__initialize_pop__: duplicates beyond pop_size must still increment incumbent."""
     comp = SymbolsComparator()
     # pop_size=1, two identical candidates beyond that
@@ -464,7 +487,9 @@ def test_init_pop_looks_like_counts_duplicates_in_remaining(rng):
 
 
 @pytest.mark.parametrize("strategy", ["high_energy", "diversity"])
-def test_fitness_strategy_get_two_candidates_two_member_and_tied_pools(strategy, rng):
+def test_fitness_strategy_get_two_candidates_two_member_and_tied_pools(
+    strategy: str, rng: Generator
+) -> None:
     """get_two_candidates must not fail on 2-member or tied-min fitness pools."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     c1.set_positions([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -482,7 +507,7 @@ def test_fitness_strategy_get_two_candidates_two_member_and_tied_pools(strategy,
         else None
     )
 
-    # 2-candidate pool with distinct scores (previously normalized to [1.0, 0.0])
+    # 2-candidate pool with distinct scores
     pop2 = FitnessStrategyPopulation(
         data_connection=FakeDC([c1, c2]),
         population_size=2,
@@ -494,7 +519,7 @@ def test_fitness_strategy_get_two_candidates_two_member_and_tied_pools(strategy,
     assert pair2 is not None
     assert pair2[0].info["confid"] != pair2[1].info["confid"]
 
-    # 3-candidate pool with tied minimum fitness (previously [1.0, 0.0, 0.0])
+    # 3-candidate pool with tied minimum fitness
     pop3 = FitnessStrategyPopulation(
         data_connection=FakeDC([c1, c2, c3]),
         population_size=3,
@@ -522,7 +547,9 @@ def test_fitness_strategy_get_two_candidates_two_member_and_tied_pools(strategy,
 
 
 @pytest.mark.parametrize("bad_interval", [0, -1, False])
-def test_fitness_strategy_rejects_invalid_diversity_update_interval(bad_interval, rng):
+def test_fitness_strategy_rejects_invalid_diversity_update_interval(
+    bad_interval: int, rng: Generator
+) -> None:
     with pytest.raises(SCGOValidationError, match="diversity_update_interval"):
         FitnessStrategyPopulation(
             data_connection=FakeDC([]),
@@ -533,7 +560,7 @@ def test_fitness_strategy_rejects_invalid_diversity_update_interval(bad_interval
         )
 
 
-def test_add_candidate_does_not_evict_better_tied_incumbent(rng):
+def test_add_candidate_does_not_evict_better_tied_incumbent(rng: Generator) -> None:
     """Equal raw_score newcomer with worse relax_id must not evict incumbent."""
     pop = Population(
         FakeDC([]),
@@ -553,7 +580,9 @@ def test_add_candidate_does_not_evict_better_tied_incumbent(rng):
     assert [a.info["confid"] for a in pop.pop] == ["first", "second"]
 
 
-def test_add_candidate_matches_init_looks_like_for_worse_duplicates(rng):
+def test_add_candidate_matches_init_looks_like_for_worse_duplicates(
+    rng: Generator,
+) -> None:
     """Worse duplicates arriving after pop is full still increment looks_like."""
     comp = SymbolsComparator()
     c1 = _make_candidate(["Au", "Pt"], raw_score=-1.0, confid=1, relax_id=1)
@@ -571,7 +600,9 @@ def test_add_candidate_matches_init_looks_like_for_worse_duplicates(rng):
     assert pop_inc.pop[0].info["looks_like"] == pop_init.pop[0].info["looks_like"] == 2
 
 
-def test_get_two_candidates_and_write_log_handle_missing_ids(tmp_path, rng):
+def test_get_two_candidates_and_write_log_handle_missing_ids(
+    tmp_path: Path, rng: Generator
+) -> None:
     """Missing confid and relax_id must not raise TypeError or KeyError."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=None, relax_id=1)
     c2 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid=2, relax_id=2)
@@ -587,7 +618,9 @@ def test_get_two_candidates_and_write_log_handle_missing_ids(tmp_path, rng):
     assert {pair[0].info.get("confid"), pair[1].info.get("confid")} == {None, 2}
 
 
-def test_fitness_strategy_high_energy_eviction_and_duplicate_replacement(rng):
+def test_fitness_strategy_high_energy_eviction_and_duplicate_replacement(
+    rng: Generator,
+) -> None:
     """high_energy keeps the highest-energy structures and replaces worse duplicates."""
     # raw_score = -energy, so raw_score=-9 => E=+9 (highest energy).
     c_e1 = _make_candidate(["Pt", "Pt"], raw_score=-1.0, confid=1, relax_id=1)
@@ -624,7 +657,9 @@ def test_fitness_strategy_high_energy_eviction_and_duplicate_replacement(rng):
     assert pop.pop[0].info["looks_like"] == 1
 
 
-def test_fitness_strategy_diversity_eviction_duplicate_and_reference_refresh(rng):
+def test_fitness_strategy_diversity_eviction_duplicate_and_reference_refresh(
+    rng: Generator,
+) -> None:
     """diversity ranks/evicts by diversity and refreshes fitness + order on ref update."""
 
     def _pt2(bond: float, raw_score: float, confid: int, relax_id: int) -> Atoms:
@@ -683,3 +718,40 @@ def test_fitness_strategy_diversity_eviction_duplicate_and_reference_refresh(rng
     assert pop.pop[0].info["fitness"] == pytest.approx(scorer.score(pop.pop[0]))
     assert pop.pop[1].info["fitness"] == pytest.approx(scorer.score(pop.pop[1]))
     assert pop.pop[1].info["fitness"] < fit_d4_before
+
+
+def test_population_outlier_invariance_and_unused_pair_mask() -> None:
+    class _StubDC:
+        def __init__(self, cands: list[Atoms], pairs: set[tuple[int, int]]) -> None:
+            self._cands = cands
+            self._pairs = pairs
+            self.already_returned: set[Any] = set()
+
+        def get_all_relaxed_candidates(self, **_kw: Any) -> list[Atoms]:
+            return list(self._cands)
+
+        def get_participation_in_pairing(
+            self,
+        ) -> tuple[dict[Any, Any], set[tuple[int, int]]]:
+            return ({}, set(self._pairs))
+
+    cands = []
+    for idx, score in enumerate([-10.0, -10.1, -10.2, -5000.0], start=1):
+        a = Atoms(f"Pt{idx + 1}")
+        a.set_cell([10.0, 10.0, 10.0])
+        set_tags(a, raw_score=score, ga_eligible=True)
+        a.info["confid"] = idx
+        a.info["relax_id"] = idx
+        cands.append(a)
+
+    # Mark all pairs except (1, 3) as already used -> O(1) masked draw must pick {1, 3}
+    used = {(1, 2), (1, 4), (2, 3), (2, 4), (3, 4)}
+    pop = Population(
+        _StubDC(cands, used), population_size=4, rng=np.random.default_rng(9)
+    )
+    fits = pop.__get_fitness__(list(range(4)), with_history=False)
+    # Top 3 candidates stay clearly discriminated despite -5000 outlier
+    assert fits[0] > fits[1] > fits[2] > fits[3]
+    assert fits[0] - fits[2] > 0.25
+    p1, p2 = pop.get_two_candidates()
+    assert {p1.info["confid"], p2.info["confid"]} == {1, 3}

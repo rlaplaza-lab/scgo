@@ -29,7 +29,6 @@ extensions = [
     "sphinx.ext.napoleon",
     "sphinx.ext.viewcode",
     "sphinx.ext.intersphinx",
-    "sphinx.ext.todo",
     "sphinx.ext.mathjax",
     "sphinx_copybutton",
     "sphinx_autodoc_typehints",
@@ -149,11 +148,6 @@ intersphinx_mapping = {
 }
 # Avoid indefinite hangs when inventory hosts are slow or unreachable.
 intersphinx_timeout = 30
-
-# -- Options for todo extension -----------------------------------------------
-# https://www.sphinx-doc.org/en/master/usage/extensions/todo.html
-
-todo_include_todos = False
 
 
 # -- Custom roles ------------------------------------------------------------

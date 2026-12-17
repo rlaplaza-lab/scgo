@@ -117,7 +117,7 @@ def test_bh_extreme_temperature_zero(tmp_path, rng):
 
 
 @pytest.mark.slow
-def test_bh_extreme_temperature_high(tmp_path, rng):
+def test_bh_extreme_temperature_high(tmp_path, rng) -> None:
     """Test Basin Hopping with very high temperature accepts uphill moves."""
     comp = ["Pt", "Pt"]
     atoms = create_initial_cluster(comp, rng=rng)

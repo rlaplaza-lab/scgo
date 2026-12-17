@@ -201,6 +201,11 @@ def test_min_max_scale() -> None:
     assert min_connectivity_scale(n) == pytest.approx(1.2)
     assert max_connectivity_scale(n) == pytest.approx(2.5)
 
+    all_mapped = normalize_connectivity_factor({"Pt": 1.35, "C": 1.45})
+    assert min_connectivity_scale(all_mapped, ["Pt", "C"]) == pytest.approx(1.35)
+    assert max_connectivity_scale(all_mapped, ["Pt", "C"]) == pytest.approx(1.45)
+    assert min_connectivity_scale(all_mapped, ["Pt", "O"]) == pytest.approx(1.2)
+
 
 def test_bonded_pairs_honor_pair_override() -> None:
     """Pt–C distance bonded only under a pair override, not under the 1.2 default."""
@@ -217,3 +222,11 @@ def test_bonded_pairs_honor_pair_override() -> None:
     assert is_cluster_connected(atoms, {"Pt-C": 1.8})
     i_idx, j_idx = _bonded_pairs(atoms, {"Pt-C": 1.8}, use_mic=False)
     assert len(i_idx) == 1
+
+
+def test_is_dispersion_contact() -> None:
+    """Alvarez vdW dispersion contact helper discriminates interlayer vs vacuum separation."""
+    from scgo.system_types.connectivity_factor import is_dispersion_contact
+
+    assert is_dispersion_contact("C", "C", 3.40) is True
+    assert is_dispersion_contact("C", "C", 6.00) is False

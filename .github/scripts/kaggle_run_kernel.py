@@ -108,7 +108,7 @@ def main() -> int:
     parser.add_argument(
         "--machine-shape",
         default="NvidiaTeslaT4",
-        help="Kaggle GPU type (T4 required; P100 sm_60 is incompatible with cu124 torch)",
+        help="Kaggle GPU type (T4 required; P100 sm_60 is incompatible with cu126 torch)",
     )
     args = parser.parse_args()
 

@@ -228,11 +228,17 @@ def _all_cases() -> list[GpuExampleCase]:
     out: list[GpuExampleCase] = []
     for base in GPU_EXAMPLE_CASES:
         for calc, kwargs in _CALCULATOR_VARIANTS:
+            connectivity_factor = base.connectivity_factor
+            if calc == "UMA" and base.system_type == "surface_adsorbate":
+                # UMA relaxes graphite-bound OH to longer C-O contacts; 1.8
+                # leaves only one eligible start, preventing the TS search.
+                connectivity_factor = 1.9
             out.append(
                 replace(
                     base,
                     calculator=calc,
                     calculator_kwargs=dict(kwargs),
+                    connectivity_factor=connectivity_factor,
                 )
             )
     return out

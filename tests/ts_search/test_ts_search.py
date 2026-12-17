@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -15,12 +18,9 @@ from ase.constraints import FixAtoms, FixBondLengths
 from scgo.constants import NEB_RIGID_FRAGMENT_TOLERANCE_A
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
-from scgo.pair_selection_defaults import (
-    DEFAULT_PAIR_CORE_RMS_MAX_GAS,
-    DEFAULT_PAIR_CORE_RMS_MAX_SURFACE,
-)
+from scgo.pair_selection_defaults import resolve_pair_selection_gates
 from scgo.param_presets import get_ts_defaults
-from scgo.system_types import SYSTEM_TYPE_POLICIES, get_system_policy
+from scgo.system_types import SYSTEM_TYPE_POLICIES, SystemType
 from scgo.ts_search import transition_state_run as ts_run_mod
 from scgo.ts_search.transition_state import (
     _overlay_product_core,
@@ -34,14 +34,14 @@ from scgo.ts_search.transition_state import (
 )
 from scgo.ts_search.transition_state_io import (
     _pair_overlay_metrics,
-    adsorbate_pair_select_cap,
     resolve_ts_pair_select_cap,
     select_structure_pairs,
+    ts_pair_select_cap,
 )
 from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
 
-def test_neb_max_atom_force_uses_per_atom_norm():
+def test_neb_max_atom_force_uses_per_atom_norm() -> None:
     """Component-wise abs max can falsely converge; ASE uses max atom ||f||."""
     # |f|_inf = 0.04 < 0.05, but ||f|| ≈ 0.069 > 0.05
     forces = np.array([[0.04, 0.04, 0.04], [0.01, 0.0, 0.0]])
@@ -51,7 +51,7 @@ def test_neb_max_atom_force_uses_per_atom_norm():
     assert float(np.max(np.abs(forces))) < 0.05
 
 
-def test_image_potential_energy_falls_back_to_metadata():
+def test_image_potential_energy_falls_back_to_metadata() -> None:
     """Finalize helper reads cached potential_energy when SinglePoint is stale."""
     from ase.calculators.singlepoint import SinglePointCalculator
 
@@ -65,7 +65,9 @@ def test_image_potential_energy_falls_back_to_metadata():
     assert _image_potential_energy(atoms) == pytest.approx(-1.5)
 
 
-def test_torchsim_neb_forces_match_ase_neb_with_same_pes(cu3_triangle, cu3_linear):
+def test_torchsim_neb_forces_match_ase_neb_with_same_pes(
+    cu3_triangle: Atoms, cu3_linear: Atoms
+) -> None:
     """Native TorchSim neb_forces match ASE improvedtangent CI-NEB on the same PES."""
     import torch
     from ase.calculators.singlepoint import SinglePointCalculator
@@ -92,7 +94,8 @@ def test_torchsim_neb_forces_match_ase_neb_with_same_pes(cu3_triangle, cu3_linea
             self._compute_forces = True
             self._compute_stress = False
 
-        def forward(self, state, **_kwargs):
+        def forward(self, state: Any, **_kwargs: Any) -> dict[str, torch.Tensor]:
+            _ = state
             e_t = torch.tensor(pes_energies, dtype=torch.float64)
             f_t = torch.tensor(np.vstack(pes_forces), dtype=torch.float64)
             return {"energy": e_t, "forces": f_t}
@@ -111,7 +114,7 @@ def test_torchsim_neb_forces_match_ase_neb_with_same_pes(cu3_triangle, cu3_linea
     assert out.final_fmax == pytest.approx(ase_fmax, abs=1e-12)
 
 
-def test_interpolate_path_basic(h2_reactant, h2_product):
+def test_interpolate_path_basic(h2_reactant: Atoms, h2_product: Atoms) -> None:
     """Test basic geodesic interpolation between two structures."""
     n_images = 5
     # Explicitly disable endpoint alignment for this test so endpoints remain
@@ -137,7 +140,7 @@ def test_interpolate_path_basic(h2_reactant, h2_product):
         assert d2 >= d1
 
 
-def test_interpolate_path_idpp(li2_isomer1, li2_isomer2):
+def test_interpolate_path_idpp(li2_isomer1: Atoms, li2_isomer2: Atoms) -> None:
     """Test IDPP interpolation (default)."""
     n_images = 3
     images = interpolate_path(
@@ -152,7 +155,9 @@ def test_interpolate_path_idpp(li2_isomer1, li2_isomer2):
         assert d > 1.0  # Atoms shouldn't overlap
 
 
-def test_interpolate_path_align_reduces_max_displacement(pt4_tetrahedron):
+def test_interpolate_path_align_reduces_max_displacement(
+    pt4_tetrahedron: Atoms,
+) -> None:
     """Endpoint alignment should reduce per-atom displacements for permuted endpoints."""
     a = pt4_tetrahedron.copy()
     b = a.copy()
@@ -185,8 +190,8 @@ def test_interpolate_path_align_reduces_max_displacement(pt4_tetrahedron):
 
 
 def test_interpolate_path_perturb_keeps_endpoints_changes_interior(
-    h2_reactant, h2_product
-):
+    h2_reactant: Atoms, h2_product: Atoms
+) -> None:
     """Perturbation should not change endpoints but should perturb interior images."""
     rng = np.random.default_rng(12345)
     imgs_clean = interpolate_path(h2_reactant, h2_product, n_images=3, method="idpp")
@@ -202,7 +207,9 @@ def test_interpolate_path_perturb_keeps_endpoints_changes_interior(
     assert not np.allclose(imgs_clean[1].get_positions(), imgs_pert[1].get_positions())
 
 
-def test_interpolate_path_perturb_deterministic_with_rng(h2_reactant, h2_product):
+def test_interpolate_path_perturb_deterministic_with_rng(
+    h2_reactant: Atoms, h2_product: Atoms
+) -> None:
     """Seeded RNG should produce deterministic perturbations."""
     rng1 = np.random.default_rng(123)
     rng2 = np.random.default_rng(123)
@@ -219,8 +226,8 @@ def test_interpolate_path_perturb_deterministic_with_rng(h2_reactant, h2_product
 
 @pytest.mark.slow
 def test_find_transition_state_records_align_and_perturb(
-    tmp_path, h2_reactant, h2_product
-):
+    tmp_path: Path, h2_reactant: Atoms, h2_product: Atoms
+) -> None:
     """`find_transition_state` should record `align_endpoints` and `perturb_sigma` in the result metadata."""
     result = find_transition_state(
         h2_reactant,
@@ -269,7 +276,9 @@ def test_find_transition_state_records_align_and_perturb(
         assert ts_cfg.calc is None
 
 
-def test_find_ts_endpoint_marked_not_converged(tmp_path, h2_reactant):
+def test_find_ts_endpoint_marked_not_converged(
+    tmp_path: Path, h2_reactant: Atoms
+) -> None:
     """Identical endpoints raise a structured failure (no interior saddle)."""
     a = h2_reactant.copy()
     b = h2_reactant.copy()
@@ -295,7 +304,7 @@ def test_find_ts_endpoint_marked_not_converged(tmp_path, h2_reactant):
     assert "endpoint" in error.lower() or "identical" in error.lower()
 
 
-def test_interpolate_path_different_lengths_fails():
+def test_interpolate_path_different_lengths_fails() -> None:
     """Test that interpolation fails with different atom counts."""
     atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
     atoms2 = Atoms("H3", positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0]])
@@ -306,7 +315,7 @@ def test_interpolate_path_different_lengths_fails():
         interpolate_path(atoms1, atoms2, n_images=3)
 
 
-def test_calculate_similarity_basic():
+def test_calculate_similarity_basic() -> None:
     """Test similarity comparison wrapper (comparator logic tested elsewhere)."""
     # Identical structures
     atoms1 = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
@@ -331,7 +340,7 @@ def test_calculate_similarity_basic():
     # are_similar may be implementation-dependent; ensure the difference is large enough to indicate dissimilarity
 
 
-def test_calculate_similarity_ignores_fixed_slab_atoms():
+def test_calculate_similarity_ignores_fixed_slab_atoms() -> None:
     """Fixed slab atoms should not affect similarity metrics."""
     slab_mobile = [[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.6, 1.0, 0.0], [0.6, 0.4, 1.8]]
     atoms1 = Atoms("Pt4", positions=slab_mobile)
@@ -348,7 +357,7 @@ def test_calculate_similarity_ignores_fixed_slab_atoms():
     assert are_similar is True
 
 
-def test_calculate_similarity_uses_mic_for_periodic_surfaces():
+def test_calculate_similarity_uses_mic_for_periodic_surfaces() -> None:
     """MIC-aware similarity should treat periodic translations as equivalent.
 
     ``PureInteratomicDistanceComparator`` honors ``mic`` literally even when the
@@ -373,7 +382,9 @@ def test_calculate_similarity_uses_mic_for_periodic_surfaces():
     assert bool(mic_similar) is True
 
 
-def test_calculate_similarity_uses_adsorbate_slice_when_n_slab_from_surface_config():
+def test_calculate_similarity_uses_adsorbate_slice_when_n_slab_from_surface_config() -> (
+    None
+):
     """Explicit n_slab (from SurfaceSystemConfig) scopes comparison without metadata."""
     atoms1 = Atoms(
         "Pt4OH",
@@ -396,7 +407,9 @@ def test_calculate_similarity_uses_adsorbate_slice_when_n_slab_from_surface_conf
     assert are_similar is True
 
 
-def test_calculate_similarity_uses_adsorbate_slice_when_surface_metadata_present():
+def test_calculate_similarity_uses_adsorbate_slice_when_surface_metadata_present() -> (
+    None
+):
     """When slab constraints are absent, n_slab metadata should scope comparison."""
     atoms1 = Atoms(
         "Pt4OH",
@@ -421,7 +434,7 @@ def test_calculate_similarity_uses_adsorbate_slice_when_surface_metadata_present
     assert are_similar is True
 
 
-def test_select_structure_pairs_ignores_slab_when_n_slab_from_surface_config():
+def test_select_structure_pairs_ignores_slab_when_n_slab_from_surface_config() -> None:
     """Pair selection uses n_slab from surface_config, not FixAtoms on loaded minima."""
     base = Atoms(
         "Pt5",
@@ -456,7 +469,7 @@ def test_select_structure_pairs_ignores_slab_when_n_slab_from_surface_config():
     assert (0, 2) in pairs
 
 
-def test_select_structure_pairs_ignores_fixed_slab_atom_differences():
+def test_select_structure_pairs_ignores_fixed_slab_atom_differences() -> None:
     """Pair filtering should reject endpoint pairs that differ only in frozen slab atoms."""
     base = Atoms(
         "Pt5",
@@ -493,7 +506,7 @@ def test_select_structure_pairs_ignores_fixed_slab_atom_differences():
 
 
 @pytest.mark.slow
-def test_find_ts_simple(h2_reactant, h2_product, tmp_path):
+def test_find_ts_simple(h2_reactant: Atoms, h2_product: Atoms, tmp_path: Path) -> None:
     """Test basic TS finding with EMT calculator."""
     result = find_transition_state(
         h2_reactant,
@@ -518,14 +531,16 @@ def test_find_ts_simple(h2_reactant, h2_product, tmp_path):
         # NEB may report the endpoint as the highest-energy image and be
         # intentionally rejected by the endpoint-detection safeguard.
         assert result["neb_converged"] is False
-        assert result.get("error") and "endpoint" in result.get("error").lower()
+        assert result.get("error") and "endpoint" in str(result.get("error")).lower()
 
     assert result["pair_id"] == "test_h2"
     assert result["n_images"] == 3
 
 
 @pytest.mark.slow
-def test_find_ts_with_climb(cu3_triangle, cu3_linear, tmp_path):
+def test_find_ts_with_climb(
+    cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
+) -> None:
     """Test TS finding with climbing image NEB."""
     result = find_transition_state(
         cu3_triangle,
@@ -547,7 +562,9 @@ def test_find_ts_with_climb(cu3_triangle, cu3_linear, tmp_path):
     assert result["neb_converged"] is True
 
 
-def test_find_transition_state_endpoint_failure_cu3(cu3_triangle, cu3_linear, tmp_path):
+def test_find_transition_state_endpoint_failure_cu3(
+    cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
+) -> None:
     """NEB with conservative settings may report an endpoint TS; verify graceful failure."""
     result = find_transition_state(
         cu3_triangle,
@@ -567,13 +584,15 @@ def test_find_transition_state_endpoint_failure_cu3(cu3_triangle, cu3_linear, tm
     assert result["status"] in ("success", "failed")
     if result["status"] == "success":
         assert result["neb_converged"] is True
-        assert result.get("ts_image_index") not in (0, result.get("n_images") + 1)
+        assert result.get("ts_image_index") not in (0, int(result["n_images"]) + 1)
     else:
         assert result.get("error") is not None
 
 
 @pytest.mark.slow
-def test_find_ts_linear_interpolation(cu3_triangle, cu3_linear, tmp_path):
+def test_find_ts_linear_interpolation(
+    cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
+) -> None:
     """Test TS finding with linear interpolation instead of IDPP converges to an interior TS."""
     result = find_transition_state(
         cu3_triangle,
@@ -596,7 +615,9 @@ def test_find_ts_linear_interpolation(cu3_triangle, cu3_linear, tmp_path):
 
 
 @pytest.mark.slow
-def test_find_ts_saves_trajectory(h2_reactant, h2_product, tmp_path):
+def test_find_ts_saves_trajectory(
+    h2_reactant: Atoms, h2_product: Atoms, tmp_path: Path
+) -> None:
     """Test that NEB trajectory is saved."""
     traj_path = os.path.join(str(tmp_path), "custom_neb.traj")
 
@@ -619,14 +640,14 @@ def test_find_ts_saves_trajectory(h2_reactant, h2_product, tmp_path):
         assert result["neb_converged"] is True
     else:
         assert result["neb_converged"] is False
-        assert result.get("error") and "endpoint" in result.get("error").lower()
+        assert result.get("error") and "endpoint" in str(result.get("error")).lower()
 
     assert os.path.exists(traj_path)
 
 
 def test_find_transition_state_defaults_reflect_promoted_retry(
-    h2_reactant, h2_product, tmp_path
-):
+    h2_reactant: Atoms, h2_product: Atoms, tmp_path: Path
+) -> None:
     """Defaults align with tuned TS presets (spring k=0.1, climb False, etc.)."""
     result = find_transition_state(
         h2_reactant,
@@ -647,7 +668,7 @@ def test_find_transition_state_defaults_reflect_promoted_retry(
     assert result.get("perturb_sigma") == pytest.approx(0.0)
 
 
-def test_find_ts_different_lengths_fails(tmp_path):
+def test_find_ts_different_lengths_fails(tmp_path: Path) -> None:
     """Test TS finding fails with different atom counts."""
     atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
     atoms2 = Atoms("H3", positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0]])
@@ -666,7 +687,9 @@ def test_find_ts_different_lengths_fails(tmp_path):
         )
 
 
-def test_find_ts_no_calculator_fails(h2_reactant, h2_product, tmp_path):
+def test_find_ts_no_calculator_fails(
+    h2_reactant: Atoms, h2_product: Atoms, tmp_path: Path
+) -> None:
     """Test that TS finding fails without calculator when use_torchsim=False."""
     # Remove calculators
     h2_reactant.calc = None
@@ -685,7 +708,7 @@ def test_find_ts_no_calculator_fails(h2_reactant, h2_product, tmp_path):
         )
 
 
-def test_save_neb_result_success(tmp_path, default_rel_tol):
+def test_save_neb_result_success(tmp_path: Path, default_rel_tol: float) -> None:
     """Test saving successful NEB result."""
     outdir = str(tmp_path)
     ts_atoms = Atoms("H2", positions=[[0, 0, 0], [1.2, 0, 0]])
@@ -744,7 +767,7 @@ def test_save_neb_result_success(tmp_path, default_rel_tol):
     assert not any(name.startswith(".tmp_neb_") for name in os.listdir(outdir))
 
 
-def test_save_neb_result_failed(tmp_path):
+def test_save_neb_result_failed(tmp_path: Path) -> None:
     """Test saving failed NEB result."""
     outdir = str(tmp_path)
     result = {
@@ -779,7 +802,9 @@ def test_save_neb_result_failed(tmp_path):
     assert load_completed_neb_result(outdir, "3_4") is None
 
 
-def test_load_completed_neb_result_requires_converged_and_ts_xyz(tmp_path):
+def test_load_completed_neb_result_requires_converged_and_ts_xyz(
+    tmp_path: Path,
+) -> None:
     """Resume rejects success-without-convergence or missing TS geometry."""
     outdir = str(tmp_path)
     ts_atoms = Atoms("H2", positions=[[0, 0, 0], [1.2, 0, 0]])
@@ -823,7 +848,9 @@ def test_load_completed_neb_result_requires_converged_and_ts_xyz(tmp_path):
     assert load_completed_neb_result(outdir, "5_6") is None
 
 
-def test_serial_resume_skips_completed_pair(tmp_path, monkeypatch):
+def test_serial_resume_skips_completed_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Completed success metadata under run_dir skips find_transition_state."""
     atoms_a = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
     atoms_a.center(vacuum=5.0)
@@ -863,7 +890,7 @@ def test_serial_resume_skips_completed_pair(tmp_path, monkeypatch):
 
     calls = {"n": 0}
 
-    def _boom(*_args, **_kwargs):
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
         calls["n"] += 1
         raise AssertionError("find_transition_state should not run on resume")
 
@@ -895,30 +922,28 @@ def test_serial_resume_skips_completed_pair(tmp_path, monkeypatch):
     assert calls["n"] == 0
 
 
-def test_adsorbate_pair_select_cap_bounds_oversample() -> None:
-    assert adsorbate_pair_select_cap(3) == 30
-    assert adsorbate_pair_select_cap(10) == 50
-    assert adsorbate_pair_select_cap(60) == 60
+def test_ts_pair_select_cap_bounds_oversample() -> None:
+    assert ts_pair_select_cap(3) == 30
+    assert ts_pair_select_cap(10) == 50
+    assert ts_pair_select_cap(60) == 60
 
 
 @pytest.mark.parametrize("system_type", sorted(SYSTEM_TYPE_POLICIES))
-def test_resolve_ts_pair_select_cap_for_all_system_types(system_type) -> None:
+def test_resolve_ts_pair_select_cap_for_all_system_types(
+    system_type: SystemType,
+) -> None:
     """Every system type with an endpoint-mismatch gate oversamples before screening."""
-    policy = get_system_policy(system_type)
     mismatch = get_ts_defaults(system_type)["max_endpoint_mismatch"]
     max_pairs = 6
     cap = resolve_ts_pair_select_cap(
         max_pairs,
-        has_adsorbate=policy.has_adsorbate,
         max_endpoint_mismatch=mismatch,
     )
-    expected = (
-        adsorbate_pair_select_cap(max_pairs) if mismatch is not None else max_pairs
-    )
+    expected = ts_pair_select_cap(max_pairs) if mismatch is not None else max_pairs
     assert cap == expected
 
 
-def test_select_structure_pairs_basic():
+def test_select_structure_pairs_basic() -> None:
     """Test basic pair selection."""
     # Create mock minima
     atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
@@ -942,7 +967,7 @@ def test_select_structure_pairs_basic():
     assert (1, 2) in pairs
 
 
-def test_select_structure_pairs_max_limit():
+def test_select_structure_pairs_max_limit() -> None:
     """Test pair selection with max_pairs limit."""
     atoms = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
     minima = [(float(-i), atoms.copy()) for i in range(10)]
@@ -954,7 +979,7 @@ def test_select_structure_pairs_max_limit():
     assert len(pairs) <= 5
 
 
-def test_select_structure_pairs_energy_gap():
+def test_select_structure_pairs_energy_gap() -> None:
     """Test pair selection with energy gap threshold."""
     atoms1 = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]])
     atoms2 = Atoms("H2", positions=[[0, 0, 0], [2, 0, 0]])
@@ -977,7 +1002,9 @@ def test_select_structure_pairs_energy_gap():
     assert (1, 2) not in pairs
 
 
-def test_select_structure_pairs_physics_ranking_when_capped(monkeypatch):
+def test_select_structure_pairs_physics_ranking_when_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Capped pair lists use physics-guided ranking (score + stable tie-break)."""
     atoms0 = Atoms("H2", positions=[[0.0, 0, 0], [1.0, 0, 0]])
     atoms1 = Atoms("H2", positions=[[1.0, 0, 0], [1.5, 0, 0]])
@@ -989,8 +1016,8 @@ def test_select_structure_pairs_physics_ranking_when_capped(monkeypatch):
         a_j: Atoms,
         **_kwargs: object,
     ) -> tuple[float, float, bool]:
-        i0 = int(round(a_i.get_positions()[0, 0]))
-        j0 = int(round(a_j.get_positions()[0, 0]))
+        i0 = round(a_i.get_positions()[0, 0])
+        j0 = round(a_j.get_positions()[0, 0])
         pair = (min(i0, j0), max(i0, j0))
         table = {
             (0, 1): (0.02, 0.10, False),
@@ -1008,7 +1035,7 @@ def test_select_structure_pairs_physics_ranking_when_capped(monkeypatch):
     assert ranked == [(1, 2), (0, 2)]
 
 
-def test_select_structure_pairs_adsorbate_prefers_site_hop_over_slide():
+def test_select_structure_pairs_adsorbate_prefers_site_hop_over_slide() -> None:
     """Identical cores: prefer a real OH site hop over a near-duplicate slide."""
     core = [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]
     atoms0 = Atoms(
@@ -1036,7 +1063,9 @@ def test_select_structure_pairs_adsorbate_prefers_site_hop_over_slide():
     assert ranked == [(0, 2)]
 
 
-def test_select_structure_pairs_max_endpoint_mismatch_hard_gate(monkeypatch):
+def test_select_structure_pairs_max_endpoint_mismatch_hard_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Pairs with comparator max_diff above the gate are dropped."""
     atoms0 = Atoms("H2", positions=[[0.0, 0, 0], [1.0, 0, 0]])
     atoms1 = Atoms("H2", positions=[[0.2, 0, 0], [1.2, 0, 0]])
@@ -1237,7 +1266,9 @@ def test_pair_overlay_two_cell_core_translation_follows_lattice_window(
     placed: dict[str, np.ndarray] = {}
     real = _overlay_product_core
 
-    def _spy(atoms, pos_j, nums_j, **kwargs):
+    def _spy(
+        atoms: Atoms, pos_j: np.ndarray, nums_j: np.ndarray, **kwargs: Any
+    ) -> tuple[np.ndarray, np.ndarray]:
         pos, nums = real(atoms, pos_j, nums_j, **kwargs)
         placed["core"] = np.asarray(pos[n_slab : n_slab + 2], dtype=float)
         return pos, nums
@@ -1367,8 +1398,16 @@ def test_reflected_tbp_labels_pass_gas_pair_gate_and_match_neb_overlay() -> None
         _attach_oh(core.copy(), core.positions[2] + np.array([1.8, 0.0, 0.0]))
     )
     rms, _ = _pair_overlay_metrics(axial, equatorial, n_slab=0, n_core=5, use_mic=False)
+    _, gas_core_rms_max, _, _ = resolve_pair_selection_gates(
+        surface_aware=False,
+        adsorbate_aware=True,
+        core_symbols=["Pt"] * 5,
+        adsorbate_symbols=["O", "H"],
+        pair_core_rms_max="auto",
+    )
+    assert gas_core_rms_max is not None
     assert rms < 0.05
-    assert rms < DEFAULT_PAIR_CORE_RMS_MAX_GAS
+    assert rms < gas_core_rms_max
     pairs = select_structure_pairs(
         [(-260.0, axial), (-259.7, equatorial)],
         max_pairs=1,
@@ -1377,7 +1416,7 @@ def test_reflected_tbp_labels_pass_gas_pair_gate_and_match_neb_overlay() -> None
         adsorbate_aware=True,
         n_core_mobile=5,
         max_endpoint_mismatch=1.25,
-        pair_core_rms_max=DEFAULT_PAIR_CORE_RMS_MAX_GAS,
+        pair_core_rms_max="auto",
     )
     assert pairs == [(0, 1)]
 
@@ -1449,10 +1488,10 @@ def test_overlay_product_core_is_noop_without_core() -> None:
 @pytest.mark.parametrize(
     ("surface", "scale", "limit", "expect_pair"),
     [
-        (False, 1.4, DEFAULT_PAIR_CORE_RMS_MAX_GAS, True),
-        (False, 1.8, DEFAULT_PAIR_CORE_RMS_MAX_GAS, False),
-        (True, 1.4, DEFAULT_PAIR_CORE_RMS_MAX_SURFACE, True),
-        (True, 1.8, DEFAULT_PAIR_CORE_RMS_MAX_SURFACE, False),
+        (False, 1.4, 1.5, True),
+        (False, 1.8, 1.5, False),
+        (True, 1.4, 2.0, True),
+        (True, 1.8, 2.0, False),
     ],
 )
 def test_pair_core_rms_max_defaults_are_hard_gates(
@@ -1536,7 +1575,7 @@ def test_select_structure_pairs_skips_distinct_core_isomers() -> None:
         adsorbate_aware=True,
         n_core_mobile=5,
         max_endpoint_mismatch=1.25,
-        pair_core_rms_max=DEFAULT_PAIR_CORE_RMS_MAX_GAS,
+        pair_core_rms_max=1.5,
     )
     assert pairs == []
 
@@ -1683,7 +1722,9 @@ def test_select_structure_pairs_surface_cluster_adsorbate_skips_core_isomer() ->
 
 
 @pytest.mark.slow
-def test_find_ts_emt_basic(cu3_triangle, cu3_linear, tmp_path):
+def test_find_ts_emt_basic(
+    cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
+) -> None:
     """Test TS finding with EMT calculator on CPU converges to an interior saddle."""
     result = find_transition_state(
         cu3_triangle,
@@ -1708,7 +1749,7 @@ def test_find_ts_emt_basic(cu3_triangle, cu3_linear, tmp_path):
 
 @pytest.mark.slow
 @pytest.mark.requires_mace
-def test_find_ts_mace_cpu(tmp_path, monkeypatch):
+def test_find_ts_mace_cpu(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test TS finding with MACE on CPU (no TorchSim) converges to an interior saddle."""
     from ase.optimize import LBFGS
 
@@ -1731,7 +1772,7 @@ def test_find_ts_mace_cpu(tmp_path, monkeypatch):
     trans.center(vacuum=6.0)
     for struct in (cis, trans):
         struct.calc = calc
-        LBFGS(struct, logfile=None).run(fmax=0.05, steps=60)
+        LBFGS(struct, logfile=None).run(fmax=0.05, steps=60)  # type: ignore[arg-type]
 
     result = find_transition_state(
         cis,
@@ -1758,7 +1799,7 @@ def test_find_ts_mace_cpu(tmp_path, monkeypatch):
 @pytest.mark.slow
 @pytest.mark.requires_mace
 @pytest.mark.requires_cuda
-def test_find_ts_mace_gpu_torchsim(tmp_path):
+def test_find_ts_mace_gpu_torchsim(tmp_path: Path) -> None:
     """End-to-end chiral CuAgAuPt TS finding with MACE on GPU using TorchSim batching."""
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
@@ -1818,7 +1859,9 @@ def test_find_ts_mace_gpu_torchsim(tmp_path):
 class TestTorchSimNativeNEB:
     """TorchSim native batched NEB with MACE (small clusters for fast tests)."""
 
-    def test_torchsim_relax_neb_bands_with_mace(self, cu3_triangle, cu3_linear):
+    def test_torchsim_relax_neb_bands_with_mace(
+        self, cu3_triangle: Atoms, cu3_linear: Atoms
+    ) -> None:
         """TorchSimBatchRelaxer.relax_neb_bands optimizes a Cu3 band with MACE."""
         from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
@@ -1843,8 +1886,11 @@ class TestTorchSimNativeNEB:
 
 
 def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
-    monkeypatch, tmp_path, cu3_triangle, cu3_linear
-):
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cu3_triangle: Atoms,
+    cu3_linear: Atoms,
+) -> None:
     """When `use_torchsim=True` missing endpoint energies on Atoms are allowed
     and the relaxer provides single-point endpoint energies instead.
     """
@@ -1859,10 +1905,13 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
     prod.calc = None
 
     class FakeRelaxer:
-        def __init__(self, **kw):
-            pass
+        def __init__(self, **kw: Any) -> None:
+            _ = kw
 
-        def relax_batch(self, atoms_list, steps=0):
+        def relax_batch(
+            self, atoms_list: list[Atoms], steps: int = 0
+        ) -> list[tuple[float, Atoms]]:
+            _ = steps
             results = []
             for a in atoms_list:
                 ra = a.copy()
@@ -1870,7 +1919,7 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
                 results.append((-4.1234, ra))
             return results
 
-        def relax_neb_bands(self, bands, **_kw):
+        def relax_neb_bands(self, bands: list[list[Atoms]], **_kw: Any) -> list[Any]:
             outs = []
             for band in bands:
                 imgs = []
@@ -1919,8 +1968,11 @@ def test_find_ts_allows_missing_endpoint_energies_when_use_torchsim(
 
 @pytest.mark.slow
 def test_find_ts_high_spring_constant(
-    h2_reactant, h2_product, tmp_path, default_rel_tol
-):
+    h2_reactant: Atoms,
+    h2_product: Atoms,
+    tmp_path: Path,
+    default_rel_tol: float,
+) -> None:
     """Test with very high spring constant."""
     result = find_transition_state(
         h2_reactant,
@@ -1938,7 +1990,7 @@ def test_find_ts_high_spring_constant(
     assert result["spring_constant"] == pytest.approx(10.0, rel=default_rel_tol)
 
 
-def test_interpolate_path_many_images(h2_reactant, h2_product):
+def test_interpolate_path_many_images(h2_reactant: Atoms, h2_product: Atoms) -> None:
     """Test interpolation with many images."""
     n_images = 50
     images = interpolate_path(
@@ -1949,13 +2001,13 @@ def test_interpolate_path_many_images(h2_reactant, h2_product):
 
 
 # ---------------------------------------------------------------------------
-# T1: interior NEB images must not share the reactant's key_value_pairs dict
+# Interior NEB images do not share the reactant's key_value_pairs dict
 # ---------------------------------------------------------------------------
 
 
 def test_interpolate_path_interior_images_have_isolated_key_value_pairs(
-    cu3_triangle, cu3_linear
-):
+    cu3_triangle: Atoms, cu3_linear: Atoms
+) -> None:
     """Each band image owns its ``info['key_value_pairs']`` dict.
 
     ``Atoms.copy()`` shallow-copies ``info``, so the nested ``key_value_pairs``
@@ -1984,7 +2036,7 @@ def test_interpolate_path_interior_images_have_isolated_key_value_pairs(
 
     # Interior images must not alias each other's tag dict.
     interior = images[1:-1]
-    for a, b in zip(interior, interior[1:], strict=False):
+    for a, b in itertools.pairwise(interior):
         assert a.info["key_value_pairs"] is not b.info["key_value_pairs"]
     # ...nor the endpoint band image's dict.
     assert images[1].info["key_value_pairs"] is not images[0].info["key_value_pairs"]
@@ -1997,13 +2049,13 @@ def test_interpolate_path_interior_images_have_isolated_key_value_pairs(
 
 
 # ---------------------------------------------------------------------------
-# T3: serial NEB fallback with a non-deepcopyable calculator must not raise
+# Serial NEB fallback with a non-deepcopyable calculator
 # ---------------------------------------------------------------------------
 
 
 def test_serial_neb_shared_calculator_fallback_reaches_neb(
-    cu3_triangle, cu3_linear, tmp_path
-):
+    cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
+) -> None:
     """A calculator that cannot be deep-copied falls back to a shared instance.
 
     ASE ``NEB.get_forces`` raises ``ValueError`` when images share one
@@ -2018,7 +2070,7 @@ def test_serial_neb_shared_calculator_fallback_reaches_neb(
     from unittest.mock import patch
 
     class _NoDeepcopyEMT(EMT):
-        def __deepcopy__(self, _memo):
+        def __deepcopy__(self, _memo: Any) -> Any:
             raise TypeError("this calculator cannot be deep-copied")
 
     reactant = cu3_triangle.copy()
@@ -2050,8 +2102,8 @@ def test_serial_neb_shared_calculator_fallback_reaches_neb(
 
 
 def test_idpp_priority_screen_forwards_clash_distance(
-    h2_reactant, h2_product, monkeypatch
-):
+    h2_reactant: Atoms, h2_product: Atoms, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The IDPP ranking must gate paths with the resolved ``neb_prescreen_clash_distance``
     (the value the real NEB prescreen uses), not fall back to the 0.7 default.
     """
@@ -2062,9 +2114,11 @@ def test_idpp_priority_screen_forwards_clash_distance(
 
     captured: dict[str, object] = {}
 
-    def _spy_validate(images, *, clash_distance, **_unused):
+    def _spy_validate(
+        images: list[Atoms], *, clash_distance: float, **_unused: Any
+    ) -> None:
+        _ = images
         captured["clash_distance"] = clash_distance
-        return None
 
     monkeypatch.setattr(
         ts_run, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
@@ -2103,8 +2157,11 @@ def test_idpp_priority_screen_forwards_clash_distance(
 
 
 def test_serial_ts_search_geometry_backfill_caps_pairs(
-    tmp_path, cu3_triangle, cu3_linear, monkeypatch
-):
+    tmp_path: Path,
+    cu3_triangle: Atoms,
+    cu3_linear: Atoms,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Non-TorchSim TS runs with max_endpoint_mismatch backfill up to max_pairs valid IDPP bands."""
     captured: dict[str, object] = {}
 
@@ -2123,7 +2180,13 @@ def test_serial_ts_search_geometry_backfill_caps_pairs(
         ts_run_mod, "select_structure_pairs", lambda *_a, **_k: [(0, 1), (1, 2)]
     )
 
-    def _fake_serial(pairs, _minima, *, prebuilt_bands=None, **_kw):
+    def _fake_serial(
+        pairs: list[tuple[int, int]],
+        _minima: Any,
+        *,
+        prebuilt_bands: dict[tuple[int, int], list[Atoms]] | None = None,
+        **_kw: Any,
+    ) -> list[dict[str, Any]]:
         captured["pairs"] = list(pairs)
         captured["prebuilt"] = dict(prebuilt_bands or {})
         return []
@@ -2146,14 +2209,17 @@ def test_serial_ts_search_geometry_backfill_caps_pairs(
 
 
 def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
-    tmp_path, h2_reactant, h2_product, monkeypatch
-):
+    tmp_path: Path,
+    h2_reactant: Atoms,
+    h2_product: Atoms,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Serial ASE path must not call the energy-profile screen when mismatch is None."""
     import scgo.ts_search.transition_state as ts_mod
 
     calls: list[object] = []
 
-    def _spy(*args, **kwargs):
+    def _spy(*args: Any, **kwargs: Any) -> None:
         calls.append((args, kwargs))
 
     monkeypatch.setattr(ts_mod, "validate_initial_neb_energy_profile", _spy)
@@ -2189,7 +2255,7 @@ def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
     assert len(calls) >= 1
 
 
-def test_neb_run_config_carries_promoted_thresholds():
+def test_neb_run_config_carries_promoted_thresholds() -> None:
     from scgo.param_presets import TS_DEFAULTS_BY_SYSTEM_TYPE
 
     for system_type in TS_DEFAULTS_BY_SYSTEM_TYPE:
@@ -2204,7 +2270,9 @@ def _bonded_dimer(positions: np.ndarray) -> Atoms:
     return atoms
 
 
-def test_interpolate_path_bond_check_passes_when_preserved(caplog):
+def test_interpolate_path_bond_check_passes_when_preserved(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     a1 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]]))
     a2 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]]))
     with caplog.at_level("WARNING", logger="scgo.ts_search.transition_state"):
@@ -2237,7 +2305,9 @@ def test_interpolate_path_restores_rotated_fixbondlengths() -> None:
         assert img.get_distance(0, 1) == pytest.approx(length, abs=1e-6)
 
 
-def test_interpolate_path_bond_check_warns_when_stretched(caplog):
+def test_interpolate_path_bond_check_warns_when_stretched(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     a1 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
     a2 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]]))
     with caplog.at_level("WARNING", logger="scgo.ts_search.transition_state"):
@@ -2452,7 +2522,9 @@ def test_interpolate_path_rigid_pose_bent_fragment_halfway_orientation() -> None
     assert np.linalg.norm(hydrogen - expected) < 0.05
 
 
-def test_interpolate_path_nonrigid_fragment_stays_cartesian_and_warns(caplog) -> None:
+def test_interpolate_path_nonrigid_fragment_stays_cartesian_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     core = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
     a1 = core.copy() + Atoms("OH", positions=[[1.25, 0.0, 2.0], [1.25, 0.0, 2.97]])
     a2 = core.copy() + Atoms("OH", positions=[[1.25, 0.0, 2.0], [1.25, 0.0, 3.5]])
@@ -2609,7 +2681,7 @@ def test_fixbondlengths_restore_uses_anchor_pose_when_support_exists() -> None:
 
 
 def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Serial TorchSim must evaluate a symmetry copy fresh and veto drifted energy."""
     from ase.build import fcc111
@@ -2632,7 +2704,7 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
 
     orig_interp = ts_mod.interpolate_path
 
-    def _spy_interp(*args, **kwargs):
+    def _spy_interp(*args: Any, **kwargs: Any) -> list[Atoms]:
         imgs = orig_interp(*args, **kwargs)
         imgs[-1].info["scgo_symmetry_copy"] = True
         return imgs
@@ -2640,7 +2712,10 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
     sp_calls: list[int] = []
 
     class _DriftedRelaxer:
-        def relax_batch(self, atoms_list, steps=0):
+        def relax_batch(
+            self, atoms_list: list[Atoms], steps: int = 0
+        ) -> list[tuple[float, Atoms]]:
+            _ = steps
             sp_calls.append(len(atoms_list))
             out = []
             for img in atoms_list:
@@ -2682,7 +2757,9 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
     assert "symmetry copy" in str(result.get("error", "")).lower()
 
 
-def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
+def test_nan_barrier_and_nonfinite_fmax_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Non-finite band energies fail finalize; non-finite final_fmax skips finalize."""
     from ase.calculators.singlepoint import SinglePointCalculator
 
@@ -2711,7 +2788,10 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
     from scgo.ts_search import transition_state as ts_mod
 
     class _NanForceRelaxer:
-        def relax_batch(self, atoms_list, steps=0):
+        def relax_batch(
+            self, atoms_list: list[Atoms], steps: int = 0
+        ) -> list[tuple[float, Atoms]]:
+            _ = steps
             out = []
             for img in atoms_list:
                 c = img.copy()
@@ -2719,7 +2799,7 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
                 out.append((-1.0, c))
             return out
 
-        def relax_neb_bands(self, bands, **_kw):
+        def relax_neb_bands(self, bands: list[list[Atoms]], **_kw: Any) -> list[Any]:
             return [
                 NebBandRelaxOutput(
                     images=[img.copy() for img in band],
@@ -2738,7 +2818,7 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
     p_atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.8]])
     finalize_called = {"n": 0}
 
-    def _spy_finalize(*_a, **_k):
+    def _spy_finalize(*_a: Any, **_k: Any) -> None:
         finalize_called["n"] += 1
 
     monkeypatch.setattr(ts_mod, "_require_torchsim", lambda: None)
@@ -2761,7 +2841,9 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(tmp_path, monkeypatch) -> None:
     assert result["neb_converged"] is False
 
 
-def test_save_and_load_neb_result_roundtrips_barriers_and_fidelity(tmp_path) -> None:
+def test_save_and_load_neb_result_roundtrips_barriers_and_fidelity(
+    tmp_path: Path,
+) -> None:
     """save_neb_result and load_completed_neb_result preserve directional barriers & fidelity."""
     import json
 
@@ -2816,7 +2898,7 @@ def test_save_and_load_neb_result_roundtrips_barriers_and_fidelity(tmp_path) -> 
     ["../escape", "a/b", "a\\b", "0_1\x00bad", "", "   ", "..", "a..b"],
 )
 def test_path_traversal_rejected_for_pair_id_path_key_and_run_id(
-    tmp_path, bad_id: str, monkeypatch
+    tmp_path: Path, bad_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Path traversal values must be rejected for pair_id, path_key, and run_id."""
     from scgo.ts_search.transition_state import (
@@ -2888,14 +2970,14 @@ def test_select_structure_pairs_handles_unsorted_and_nonfinite_energies() -> Non
 
 
 def test_run_transition_state_campaign_isolates_per_composition_failure(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A failure in one composition must not abort remaining compositions."""
     from scgo.ts_search.transition_state_run import run_transition_state_campaign
 
     calls: list[list[str]] = []
 
-    def _fake_run(composition, **_kwargs):
+    def _fake_run(composition: list[str], **_kwargs: Any) -> list[dict[str, Any]]:
         calls.append(list(composition))
         if composition == ["Cu", "Cu"]:
             raise RuntimeError("boom on Cu2")
@@ -2918,7 +3000,7 @@ def test_run_transition_state_campaign_isolates_per_composition_failure(
 
 
 def test_serial_torchsim_reuses_shared_relaxer_without_double_load(
-    tmp_path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Serial TorchSim with IDPP screen must reuse shared_relaxer (single load)."""
     from scgo.ts_search.transition_state_run import run_transition_state_search
@@ -2926,10 +3008,13 @@ def test_serial_torchsim_reuses_shared_relaxer_without_double_load(
     created: list[object] = []
 
     class _CountingRelaxer:
-        def __init__(self, **_kwargs):
+        def __init__(self, **_kwargs: Any) -> None:
             created.append(self)
 
-        def relax_batch(self, atoms_list, steps=0):
+        def relax_batch(
+            self, atoms_list: list[Atoms], steps: int = 0
+        ) -> list[tuple[float, Atoms]]:
+            _ = steps
             return [(0.0, a.copy()) for a in atoms_list]
 
     a0 = Atoms(
@@ -2981,7 +3066,7 @@ def test_serial_torchsim_reuses_shared_relaxer_without_double_load(
     )
     seen_relaxers: list[object] = []
 
-    def _fake_find_ts(*_a, **kwargs):
+    def _fake_find_ts(*_a: Any, **kwargs: Any) -> dict[str, Any]:
         seen_relaxers.append(kwargs.get("relaxer"))
         return {"pair_id": "0_1", "status": "failed", "neb_converged": False}
 
@@ -3045,7 +3130,10 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
             self.calls = 0
             self.batch_sizes: list[int] = []
 
-        def relax_batch(self, atoms_list, steps=0):
+        def relax_batch(
+            self, atoms_list: list[Atoms], steps: int = 0
+        ) -> list[tuple[float, Atoms]]:
+            _ = steps
             self.calls += 1
             self.batch_sizes.append(len(atoms_list))
             out = []
@@ -3065,7 +3153,7 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
 
 
 def test_write_final_unique_ts_prunes_stale_xyz_and_sanitizes_nonfinite_json(
-    tmp_path,
+    tmp_path: Path,
 ) -> None:
     """write_final_unique_ts prunes stale {formula}_ts_*.xyz and replaces NaN/Inf with null."""
     from scgo.ts_search.transition_state_io import write_final_unique_ts
@@ -3145,33 +3233,34 @@ def test_cluster_adsorbate_targeting_validation_and_default_invariance() -> None
     )
     assert kw_any["ts_target_mode"] == "any"
     assert kw_any["freeze_core_geometry"] is False
-    assert kw_any["max_endpoint_mismatch"] == pytest.approx(1.25)
+    assert kw_any["max_endpoint_mismatch"] == "auto"
     assert kw_any.get("pair_core_rms_max") is None
 
     kw_rep = coerce_ts_params_to_runner_kwargs(
         {"calculator": "EMT", "ts_target_mode": "adsorbate_repositioning"},
         system_type="gas_cluster_adsorbate",
     )
-    assert kw_rep["max_endpoint_mismatch"] == pytest.approx(0.55)
-    assert kw_rep["pair_core_rms_max"] == pytest.approx(0.45)
-    assert kw_rep["pair_ads_hop_min"] == pytest.approx(0.65)
+    assert kw_rep["max_endpoint_mismatch"] == "auto"
+    assert kw_rep["pair_core_rms_max"] == "auto"
+    assert kw_rep["pair_ads_hop_min"] == "auto"
 
     kw_res = coerce_ts_params_to_runner_kwargs(
         {
             "calculator": "EMT",
-            "ts_target_mode": "core_restructuring",
+            "ts_target_mode": "nanoparticle_restructuring",
             "pair_core_rms_min": 0.62,
         },
         system_type="gas_cluster_adsorbate",
     )
     assert kw_res["ts_target_mode"] == "nanoparticle_restructuring"
-    assert kw_res["max_endpoint_mismatch"] == pytest.approx(1.8)
+    assert kw_res["max_endpoint_mismatch"] == "auto"
     assert kw_res["pair_core_rms_min"] == pytest.approx(0.62)
 
     for bad_kwargs in (
         {"system_type": "gas_cluster", "target_mode": "adsorbate_repositioning"},
         {"system_type": "surface_adsorbate", "freeze_core_geometry": True},
         {"system_type": "gas_cluster_adsorbate", "target_mode": "bogus"},
+        {"system_type": "gas_cluster_adsorbate", "target_mode": "core_restructuring"},
         {"system_type": "gas_cluster_adsorbate", "freeze_core_geometry": "yes"},
         {
             "system_type": "gas_cluster_adsorbate",
@@ -3348,7 +3437,9 @@ def test_select_structure_pairs_and_classify_mechanism_discriminate_hop_vs_restr
     assert "nanoparticle_restructuring" in str(res["error"])
 
 
-def test_surface_frozen_core_deposition_and_targeted_mutation_weights(tmp_path) -> None:
+def test_surface_frozen_core_deposition_and_targeted_mutation_weights(
+    tmp_path: Path,
+) -> None:
     """Focused CPU checks for surface frozen-core auto-seed, multi-site deposition, and targeted weights."""
     from types import SimpleNamespace
     from typing import cast

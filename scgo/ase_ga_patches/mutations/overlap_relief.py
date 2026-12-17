@@ -1,81 +1,46 @@
-"""Mutation that resolves steric clashes with bounded geometric sweeps."""
+"""Mutation that resolves steric clashes via the shared soft-sphere projector."""
 
 from __future__ import annotations
 
+from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
-from ase_ga.utilities import atoms_too_close_two_sets
 
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _IDENTITY_ATOL,
     _accept_connected_candidate,
     _accept_connected_kwargs,
-    _mobile_self_clashes,
-    _random_unit_vector,
+    _mobile_clashes,
+    _mobile_is_connected,
+    project_steric_and_connectivity,
     split_slab_and_mobile,
 )
-from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
 
 __all__ = ["OverlapReliefMutation"]
 
 
-def _separation_vectors(vectors, cell, pbc, use_mic):
-    """Pair vectors and distances. Surface cells use the nearest image."""
-    shape = vectors.shape
-    flat = np.reshape(np.asarray(vectors, dtype=float), (-1, 3))
-    if flat.size == 0:
-        return flat.reshape(shape), np.zeros(shape[:-1], dtype=float)
-    if use_mic:
-        mic, distances = find_mic(flat, cell, pbc)
-        return (
-            np.asarray(mic, dtype=float).reshape(shape),
-            np.asarray(distances, dtype=float).reshape(shape[:-1]),
-        )
-    return flat.reshape(shape), np.linalg.norm(flat, axis=1).reshape(shape[:-1])
-
-
-def _clash_unit_directions(vectors, distances, fallback):
-    directions = np.zeros_like(vectors)
-    nonzero = distances > 1e-12
-    if np.any(nonzero):
-        directions[nonzero] = vectors[nonzero] / distances[nonzero, None]
-    missing = np.flatnonzero(~nonzero)
-    if callable(fallback):
-        for flat_k in missing:
-            directions[flat_k] = fallback()
-    elif missing.size:
-        directions[missing] = fallback
-    return directions
-
-
 class OverlapReliefMutation(MutationOperator):
-    descriptor = "OverlapReliefMutation"
-    """Resolve steric clashes with bounded geometric sweeps.
+    """Resolve steric clashes using ``project_steric_and_connectivity``."""
 
-    The operator accumulates pairwise displacements for atoms that violate
-    ``blmin``. The repaired geometry is tried with exploratory jitter; a
-    jitter-free repaired geometry is accepted only when the repair actually
-    moved atoms. An unchanged parent is never returned.
-    """
+    descriptor = "OverlapReliefMutation"
 
     def __init__(
         self,
-        blmin,
-        n_top,
+        blmin: Any,
+        n_top: int | None,
         system_type: SystemType,
-        n_sweeps=4,
-        jitter=0.02,
-        n_jitter_tries=32,
-        margin=0.04,
-        test_dist_to_slab=True,
-        use_tags=False,
-        rng=None,
-        verbose=False,
-    ):
+        n_sweeps: int = 4,
+        jitter: float = 0.02,
+        n_jitter_tries: int = 4,
+        margin: float = 0.04,
+        test_dist_to_slab: bool = True,
+        use_tags: bool = False,
+        rng: Any = None,
+        verbose: bool = False,
+    ) -> None:
         self._init_operator(
             verbose,
             rng,
@@ -90,116 +55,56 @@ class OverlapReliefMutation(MutationOperator):
         self.n_jitter_tries = n_jitter_tries
         self.margin = margin
 
-    def mutate(self, atoms):
+    def mutate(self, atoms: Atoms) -> Atoms | None:
         slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
         if n_mobile == 0:
             return None
-        positions = top.get_positions().copy()
+        original_positions = top.get_positions()
         numbers = top.get_atomic_numbers()
         cell = top.get_cell()
         pbc = top.get_pbc()
         tags = top.get_tags()
 
-        # Precompute the pairwise blmin threshold matrices once (constant across
-        # sweeps): within-set (symmetric) and optional slab cross-set.
-        req_matrix = _blmin_matrix(numbers, self.blmin)
         check_slab = bool(self.test_dist_to_slab and len(slab) > 0)
-        if check_slab:
-            slab_numbers = slab.get_atomic_numbers()
-            req_cross = _blmin_matrix(numbers, self.blmin, slab_numbers)
-            slab_positions = slab.get_positions()
-            slab_clash = atoms_too_close_two_sets(slab, top, self.blmin)
-        else:
-            req_cross = np.zeros((len(numbers), 0), dtype=float)
-            slab_positions = np.zeros((0, 3), dtype=float)
-            slab_clash = False
-        if (
-            not _mobile_self_clashes(
-                top,
-                blmin=self.blmin,
-                use_tags=self.use_tags,
-                system_type=self.system_type,
-            )
-            and not slab_clash
+        if not _mobile_clashes(
+            top,
+            blmin=self.blmin,
+            slab=slab,
+            test_dist_to_slab=check_slab,
+            use_tags=self.use_tags,
+            system_type=self.system_type,
         ):
             return None
+
         use_mic = bool(self._policy.uses_surface) and bool(np.any(pbc))
-
-        for _ in range(self.n_sweeps):
-            displacements = np.zeros_like(positions)
-            moved = False
-
-            if n_mobile >= 2:
-                iu, ju = np.triu_indices(n_mobile, k=1)
-                if self.use_tags:
-                    keep = tags[iu] != tags[ju]
-                    iu = iu[keep]
-                    ju = ju[keep]
-                if iu.size > 0:
-                    vectors, distances = _separation_vectors(
-                        positions[ju] - positions[iu],
-                        cell,
-                        pbc,
-                        use_mic,
-                    )
-                    required = req_matrix[iu, ju]
-                    clash = distances + 1e-12 < required
-                    if np.any(clash):
-                        moved = True
-                        clash_i = iu[clash]
-                        clash_j = ju[clash]
-                        clash_d = distances[clash]
-                        clash_req = required[clash]
-                        directions = _clash_unit_directions(
-                            vectors[clash],
-                            clash_d,
-                            lambda: _random_unit_vector(self.rng),
-                        )
-                        shifts = (0.5 * (clash_req - clash_d + self.margin))[
-                            :, None
-                        ] * directions
-                        if self.use_tags:
-                            for atom_i, atom_j, shift in zip(
-                                clash_i, clash_j, shifts, strict=True
-                            ):
-                                displacements[tags == tags[atom_i]] -= shift
-                                displacements[tags == tags[atom_j]] += shift
-                        else:
-                            np.add.at(displacements, clash_i, -shifts)
-                            np.add.at(displacements, clash_j, shifts)
-
-            if check_slab:
-                vectors, distances = _separation_vectors(
-                    positions[:, None, :] - slab_positions[None, :, :],
-                    cell,
-                    pbc,
-                    use_mic,
-                )
-                clash = distances + 1e-12 < req_cross
-                if np.any(clash):
-                    moved = True
-                    ii, jj = np.nonzero(clash)
-                    clash_d = distances[ii, jj]
-                    clash_req = req_cross[ii, jj]
-                    directions = _clash_unit_directions(
-                        vectors[ii, jj],
-                        clash_d,
-                        np.array([0.0, 0.0, 1.0]),
-                    )
-                    shifts = (clash_req - clash_d + self.margin)[:, None] * directions
-                    if self.use_tags:
-                        for atom_i, shift in zip(ii, shifts, strict=True):
-                            select = np.where(tags == tags[atom_i])[0]
-                            displacements[select] += shift
-                    else:
-                        np.add.at(displacements, ii, shifts)
-
-            positions += displacements
-            if not moved:
-                break
-
-        original_positions = top.get_positions()
-        repaired_positions = positions.copy()
+        accept_kwargs = _accept_connected_kwargs(self, slab)
+        accept_kwargs["use_mic"] = use_mic
+        check_conn = bool(
+            accept_kwargs["check_connectivity"]
+            and _mobile_is_connected(
+                top,
+                use_mic=use_mic,
+                connectivity_factor=accept_kwargs["connectivity_factor"],
+            )
+        )
+        repaired_positions = project_steric_and_connectivity(
+            original_positions,
+            numbers,
+            self.blmin,
+            cell=cell,
+            pbc=pbc,
+            tags=tags,
+            use_tags=self.use_tags,
+            slab=slab if check_slab else None,
+            test_dist_to_slab=check_slab,
+            use_mic=use_mic,
+            check_connectivity=check_conn,
+            connectivity_factor=accept_kwargs["connectivity_factor"],
+            max_steps=max(4, int(self.n_sweeps)),
+            margin=float(self.margin),
+            max_displacement=1e6,
+            rng=self.rng,
+        )
         repair_changed = not np.allclose(
             repaired_positions,
             original_positions,
@@ -208,7 +113,7 @@ class OverlapReliefMutation(MutationOperator):
         )
         n_jitter_tries = max(0, int(self.n_jitter_tries)) if self.jitter > 0.0 else 0
 
-        def _accept(trial_positions):
+        def _accept(trial_positions: np.ndarray) -> Atoms | None:
             if np.allclose(
                 trial_positions, original_positions, rtol=0.0, atol=_IDENTITY_ATOL
             ):
@@ -222,8 +127,6 @@ class OverlapReliefMutation(MutationOperator):
             )
             if not self._policy.uses_surface:
                 candidate.center()
-            accept_kwargs = _accept_connected_kwargs(self, slab)
-            accept_kwargs["use_mic"] = use_mic
             accepted = _accept_connected_candidate(top, candidate, **accept_kwargs)
             if accepted is None:
                 return None
@@ -248,16 +151,6 @@ class OverlapReliefMutation(MutationOperator):
             accepted = _accept(trial_positions)
             if accepted is not None:
                 return accepted
-
-        # Packed untagged clusters often reject all-atom jitter; displace one atom.
-        if n_jitter_tries > 0 and not self.use_tags and len(repaired_positions) > 0:
-            for _ in range(n_jitter_tries):
-                trial_positions = repaired_positions.copy()
-                idx = int(self.rng.integers(len(trial_positions)))
-                trial_positions[idx] += self.rng.normal(0.0, self.jitter, size=3)
-                accepted = _accept(trial_positions)
-                if accepted is not None:
-                    return accepted
 
         if repair_changed:
             accepted = _accept(repaired_positions)

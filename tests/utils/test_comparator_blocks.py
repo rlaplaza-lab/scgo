@@ -19,8 +19,8 @@ from scgo.utils.comparators import (
 )
 
 
-def _blocks_for(n_slab: int, n_ads: int, *, n_support: int = 0):
-    ranges = []
+def _blocks_for(n_slab: int, n_ads: int, *, n_support: int = 0) -> ComparatorBlocks:
+    ranges: list[tuple[str, int, int]] = []
     if n_support:
         ranges.append(("mobile_slab", 0, n_support))
     if n_ads:
@@ -70,6 +70,15 @@ def test_negative_weight_rejected_at_comparator() -> None:
     with pytest.raises(SCGOValidationError, match="non-negative"):
         PureInteratomicDistanceComparator(
             blocks=blocks, component_weights={"deposit": -0.5}
+        )
+
+
+def test_boolean_weight_rejected_at_comparator() -> None:
+    blocks = ComparatorBlocks.from_ranges([("deposit", 0, 2)])
+    with pytest.raises(SCGOValidationError):
+        PureInteratomicDistanceComparator(
+            blocks=blocks,
+            component_weights={"deposit": True},  # type: ignore[dict-item]
         )
 
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, get_args
 
 from scgo.calculators.torchsim_params import build_torchsim_params
+from scgo.constants import is_auto_sentinel
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -16,6 +17,7 @@ from scgo.pair_selection_defaults import (
 )
 from scgo.param_presets import TS_POSTPROCESS_DEFAULTS, get_ts_defaults
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.layers import resolve_layer_cluster_threshold
 from scgo.system_types import (
     ClusterAdsorbateTargetMode,
     ConnectivityFactorInput,
@@ -25,15 +27,35 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.utils.calculator_names import normalize_calculator_name
+from scgo.utils.comparators import resolve_pair_cor_max
 from scgo.utils.torchsim_policy import resolve_ts_torchsim_flags
+
+
+def resolve_parallel_neb_batch_atoms(
+    raw_val: int | str | None,
+) -> int | None:
+    """Resolve ``parallel_neb_max_batch_atoms`` (``None`` / ``'auto'`` -> live VRAM calibration, or positive int)."""
+    if is_auto_sentinel(raw_val, include_none=True):
+        return None
+    if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Integral):
+        raise SCGOValidationError(
+            "parallel_neb_max_batch_atoms must be a non-bool integer, 'auto', or None, "
+            f"got {raw_val!r}."
+        )
+    resolved = int(raw_val)
+    if resolved <= 0:
+        raise SCGOValidationError(
+            f"parallel_neb_max_batch_atoms must be positive when set as an integer, got {raw_val!r}."
+        )
+    return resolved
 
 
 @dataclass(frozen=True)
 class NebRunConfig:
     """Shared NEB geometry knobs. ``neb_prescreen_clash_distance`` is a covalent scale."""
 
-    neb_n_images: int
-    neb_spring_constant: float
+    neb_n_images: int | str
+    neb_spring_constant: float | str
     neb_fmax: float
     neb_steps: int | str
     neb_climb: bool
@@ -49,11 +71,11 @@ class NebRunConfig:
     n_core_mobile: int | None
     n_adsorbate_mobile: int | None
     adsorbate_fragment_lengths: list[int] | None
-    max_endpoint_mismatch: float | None
+    max_endpoint_mismatch: float | str | None
     neb_prescreen_clash_distance: float
     min_saddle_prominence: float
     neb_max_spurious_barrier: float
-    layer_cluster_threshold_ang: float
+    layer_cluster_threshold_ang: float | str | None
     neb_interpolation_bond_tolerance_a: float | None
     adsorbate_definition: Any | None
     connectivity_factor: ConnectivityFactorInput | None
@@ -63,21 +85,14 @@ class NebRunConfig:
     system_type: SystemType
     surface_config: SurfaceSystemConfig | None
     torchsim_params: dict[str, Any] | None
-    # Per-config connectivity factor source (ClusterAdsorbateConfig). When a
-    # NebRunConfig is built with connectivity_factor=None, this is honored by the
-    # validation gateway (precedence: explicit value → cluster_adsorbate_config →
-    # surface_config → module default). Optional for parity with the GO gate.
     cluster_adsorbate_config: Any | None = None
-    # Atom budget (sum of n_images * n_atoms) for one fused parallel-NEB force
-    # batch. Applied together with ``parallel_neb_max_bands`` (both bounds hold);
-    # ``None`` means "no atom budget" (all bands in one batch).
     parallel_neb_max_batch_atoms: int | None = None
     ts_target_mode: ClusterAdsorbateTargetMode = "any"
     freeze_core_geometry: bool = False
-    pair_core_rms_min: float | None = None
-    pair_core_rms_max: float | None = None
-    pair_ads_hop_min: float | None = None
-    pair_ads_hop_max: float | None = None
+    pair_core_rms_min: float | str | None = None
+    pair_core_rms_max: float | str | None = None
+    pair_ads_hop_min: float | str | None = None
+    pair_ads_hop_max: float | str | None = None
 
 
 # Keys without per-system defaults: pass through as-is (None when missing is
@@ -242,19 +257,11 @@ def coerce_ts_params_to_runner_kwargs(
         surface_config=resolved_surface_config,
     )
 
-    ts_batch_atoms = ts_params.get(
+    raw_batch_atoms = ts_params.get(
         "parallel_neb_max_batch_atoms",
         ts_defaults.get("parallel_neb_max_batch_atoms"),
     )
-    if ts_batch_atoms is not None:
-        if isinstance(ts_batch_atoms, bool) or not isinstance(
-            ts_batch_atoms, numbers.Integral
-        ):
-            raise SCGOValidationError(
-                "parallel_neb_max_batch_atoms must be a non-bool integer or None, "
-                f"got {ts_batch_atoms!r}."
-            )
-        ts_batch_atoms = int(ts_batch_atoms)
+    ts_batch_atoms = resolve_parallel_neb_batch_atoms(raw_batch_atoms)
     kwargs: dict[str, Any] = {
         "params": {
             "calculator": ts_params["calculator"],
@@ -309,11 +316,24 @@ def coerce_ts_params_to_runner_kwargs(
     # is fine for the runner).
     for key in _TS_PARAM_PASSTHROUGH_KEYS:
         kwargs[key] = ts_params.get(key)
+    raw_sim_pair_cor = kwargs.get("similarity_pair_cor_max")
+    if is_auto_sentinel(raw_sim_pair_cor, include_none=True):
+        kwargs["similarity_pair_cor_max"] = "auto"
+    else:
+        kwargs["similarity_pair_cor_max"] = resolve_pair_cor_max(
+            raw_sim_pair_cor, ts_mode=True
+        )
     kwargs["surface_config"] = resolved_surface_config
 
     # NEB knobs that vary per system_type: fall back to the defaults table.
     for key in _TS_PARAM_NEB_KEYS:
         kwargs[key] = ts_params.get(key, ts_defaults[key])
+    resolved_layer_thresh = resolve_layer_cluster_threshold(
+        kwargs.get("layer_cluster_threshold_ang")
+    )
+    kwargs["layer_cluster_threshold_ang"] = (
+        "auto" if resolved_layer_thresh is None else resolved_layer_thresh
+    )
     kwargs["parallel_neb_max_batch_atoms"] = ts_batch_atoms
 
     # Generic (system-type-agnostic) defaults.
@@ -345,13 +365,11 @@ def coerce_ts_params_to_runner_kwargs(
     if resolved_target_mode != "any" or freeze_core:
         policy = get_system_policy(system_type)
         any_pair_defaults = pair_selection_param_defaults(
-            surface_aware=policy.uses_surface,
             adsorbate_aware=policy.has_adsorbate,
             target_mode="any",
             freeze_core_geometry=False,
         )
         targeted_pair_defaults = pair_selection_param_defaults(
-            surface_aware=policy.uses_surface,
             adsorbate_aware=policy.has_adsorbate,
             target_mode=resolved_target_mode,
             freeze_core_geometry=freeze_core,
@@ -364,7 +382,6 @@ def coerce_ts_params_to_runner_kwargs(
             "max_endpoint_mismatch"
         ):
             targ_mismatch = targeted_max_endpoint_mismatch_default(
-                surface_aware=policy.uses_surface,
                 target_mode=resolved_target_mode,
                 freeze_core_geometry=freeze_core,
             )

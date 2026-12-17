@@ -9,6 +9,7 @@ import molsymm
 import numpy as np
 from ase import Atoms
 
+from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.policy import _INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.system_types.composition import AdsorbateDefinition
@@ -23,7 +24,7 @@ class ClusterSymmetry:
     symmetry_number: int
     subgroups: list[str] = field(default_factory=list)
     representative_indices: list[int] = field(default_factory=list)
-    tol: float = 1e-3
+    tol: float = DEFAULT_SYMMETRY_TOL
     n_core: int = 0
     core_start: int = 0
     atomic_numbers: list[int] = field(default_factory=list)
@@ -119,7 +120,7 @@ def analyze_positions(
     atomic_numbers: list[int],
     positions: np.ndarray,
     *,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> ClusterSymmetry:
     """Analyze a bare Cartesian geometry (no slab/adsorbate context)."""
     tol_f = _validate_tol(tol)
@@ -177,7 +178,7 @@ def analyze_cluster_symmetry(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> ClusterSymmetry:
     """Run molsymm on the nanoparticle/core slice of ``atoms``."""
     start, end = resolve_core_bounds(
@@ -200,7 +201,7 @@ def molsymm_analysis_for_core(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> tuple[Any, int, int]:
     """Return ``(molsymm.Analysis, core_start, core_end)`` for core fragmentation paths."""
     start, end = resolve_core_bounds(

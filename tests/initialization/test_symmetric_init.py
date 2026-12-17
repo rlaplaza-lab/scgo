@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import numpy as np
 import pytest
 from ase import Atoms
+from numpy.random import Generator
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import validate_cluster
@@ -40,7 +44,7 @@ from tests.symmetry_fixtures import (
 pytestmark = pytest.mark.requires_molsymm
 
 
-def _validate_assembled(atoms, composition: list[str]) -> bool:
+def _validate_assembled(atoms: Atoms, composition: list[str]) -> bool:
     try:
         validate_cluster(
             atoms,
@@ -68,7 +72,7 @@ def test_incompatible_atom_count_fails_fast() -> None:
     check_composition_compatible_with_point_group(1, "C1")
 
 
-def test_impossible_oh_multiplicity_fails_build(rng) -> None:
+def test_impossible_oh_multiplicity_fails_build(rng: Generator) -> None:
     """5 Pt atoms cannot occupy Oh orbits; assembly must raise, not return C1."""
     with pytest.raises(
         SCGOValidationError, match="Failed to assemble a valid 'Oh' cluster"
@@ -83,7 +87,7 @@ def test_impossible_oh_multiplicity_fails_build(rng) -> None:
         )
 
 
-def test_subgroup_assembly_random_init(rng) -> None:
+def test_subgroup_assembly_random_init(rng: Generator) -> None:
     atoms = build_symmetric_cluster(
         ["O", "H", "H"],
         "C2v",
@@ -98,7 +102,7 @@ def test_subgroup_assembly_random_init(rng) -> None:
     )
 
 
-def test_random_spherical_honors_target_point_group(rng) -> None:
+def test_random_spherical_honors_target_point_group(rng: Generator) -> None:
     atoms = random_spherical(
         ["O", "H", "H"],
         cell_side=12.0,
@@ -113,7 +117,7 @@ def test_random_spherical_honors_target_point_group(rng) -> None:
     )
 
 
-def test_random_spherical_metal_oh(rng) -> None:
+def test_random_spherical_metal_oh(rng: Generator) -> None:
     composition = ["Pt"] * 6
     atoms = random_spherical(
         composition,
@@ -130,7 +134,9 @@ def test_random_spherical_metal_oh(rng) -> None:
     )
 
 
-def test_random_spherical_target_point_group_enforces_blmin_ratio(rng) -> None:
+def test_random_spherical_target_point_group_enforces_blmin_ratio(
+    rng: Generator,
+) -> None:
     """target_point_group path must enforce blmin_ratio / steric_floor."""
     from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
 
@@ -165,7 +171,7 @@ def test_random_spherical_target_point_group_enforces_blmin_ratio(rng) -> None:
         )
 
 
-def _assembled_validator(composition: list[str]):
+def _assembled_validator(composition: list[str]) -> Callable[[Atoms], bool]:
     def _check(atoms: Atoms) -> bool:
         return _validate_assembled(atoms, composition)
 
@@ -177,7 +183,9 @@ def _assembled_validator(composition: list[str]):
     SYMMETRY_CLUSTER_CASES,
     ids=case_ids(SYMMETRY_CLUSTER_CASES),
 )
-def test_build_symmetric_cluster_matrix(case: SymmetryClusterCase, rng) -> None:
+def test_build_symmetric_cluster_matrix(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     composition = composition_list(case)
     atoms = build_symmetric_cluster(
         composition,
@@ -203,7 +211,9 @@ def test_build_symmetric_cluster_matrix(case: SymmetryClusterCase, rng) -> None:
     SYMMETRY_LARGE_CASES,
     ids=case_ids(SYMMETRY_LARGE_CASES),
 )
-def test_build_symmetric_cluster_large(case: SymmetryClusterCase, rng) -> None:
+def test_build_symmetric_cluster_large(
+    case: SymmetryClusterCase, rng: Generator
+) -> None:
     """~100-atom mono-metal Oh via Wyckoff plans (ASE scaffold fallback)."""
     composition = composition_list(case)
     atoms = build_case_cluster(case, rng, max_attempts=40)
@@ -218,7 +228,7 @@ def test_build_symmetric_cluster_large(case: SymmetryClusterCase, rng) -> None:
 
 
 @pytest.mark.slow
-def test_random_spherical_large_oh(rng) -> None:
+def test_random_spherical_large_oh(rng: Generator) -> None:
     composition = ["Pt"] * 85
     atoms = random_spherical(
         composition,
@@ -241,7 +251,7 @@ def test_choose_au_subgroup_prefers_parent() -> None:
     assert choose_au_subgroup(subgroups, parent="C2v") == "C2v"
 
 
-def test_td_ax4_seed_is_order_independent(rng) -> None:
+def test_td_ax4_seed_is_order_independent(rng: Generator) -> None:
     """AX₄ Td ideal seed must work with the unique atom in any list slot."""
     for composition in (
         ["Pt", "Au", "Au", "Au", "Au"],
@@ -401,8 +411,8 @@ def test_create_initial_cluster_diverse_with_target(case: SymmetryClusterCase) -
     SYMMETRY_PACKING_CASES,
     ids=case_ids(SYMMETRY_PACKING_CASES),
 )
-def test_packing_regression_builds(case: SymmetryClusterCase, rng) -> None:
-    """Challenging multi-shell / alloy sizes that previously failed connectivity."""
+def test_packing_regression_builds(case: SymmetryClusterCase, rng: Generator) -> None:
+    """Challenging multi-shell and alloy sizes assemble connected symmetric clusters."""
     composition = composition_list(case)
     atoms = build_case_cluster(case, rng, max_attempts=48)
     assert atoms.get_chemical_symbols() == composition
@@ -455,11 +465,11 @@ def test_packing_regression_success_rate() -> None:
     ids=case_ids(SYMMETRY_CLUSTER_CASES),
 )
 def test_wyckoff_init_without_scaffold(
-    case: SymmetryClusterCase, rng, monkeypatch
+    case: SymmetryClusterCase, rng: Generator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Matrix cases must succeed on the Wyckoff path alone (no scaffold fallback)."""
 
-    def _scaffold_disabled(*_args, **_kwargs):
+    def _scaffold_disabled(*_args: Any, **_kwargs: Any) -> None:
         raise SCGOValidationError("scaffold disabled for Wyckoff-path test")
 
     monkeypatch.setattr(assembly_mod, "_scaffold_analysis", _scaffold_disabled)
@@ -483,10 +493,12 @@ def test_wyckoff_init_without_scaffold(
 
 
 @pytest.mark.slow
-def test_wyckoff_init_large_oh_without_scaffold(rng, monkeypatch) -> None:
+def test_wyckoff_init_large_oh_without_scaffold(
+    rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Pt85 Oh must assemble via Wyckoff without ASE/scaffold fallback."""
 
-    def _scaffold_disabled(*_args, **_kwargs):
+    def _scaffold_disabled(*_args: Any, **_kwargs: Any) -> None:
         raise SCGOValidationError("scaffold disabled for Wyckoff-path test")
 
     monkeypatch.setattr(assembly_mod, "_scaffold_analysis", _scaffold_disabled)
@@ -510,7 +522,9 @@ def test_wyckoff_init_large_oh_without_scaffold(rng, monkeypatch) -> None:
     )
 
 
-def test_scaffold_fallback_when_wyckoff_plans_empty(rng, monkeypatch) -> None:
+def test_scaffold_fallback_when_wyckoff_plans_empty(
+    rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Ideal-seed SubgroupAssembly path still works if Wyckoff returns no plans."""
     monkeypatch.setattr(
         assembly_mod.molsymm,
@@ -533,7 +547,9 @@ def test_scaffold_fallback_when_wyckoff_plans_empty(rng, monkeypatch) -> None:
     )
 
 
-def test_smart_mode_with_target_never_uses_asymmetric_template(rng) -> None:
+def test_smart_mode_with_target_never_uses_asymmetric_template(
+    rng: Generator,
+) -> None:
     """Even when the plan allocates a template slot, a target forces assembly."""
     composition = ["Pt"] * 6
     atoms = create_initial_cluster(
@@ -550,7 +566,7 @@ def test_smart_mode_with_target_never_uses_asymmetric_template(rng) -> None:
     )
 
 
-def test_template_mode_with_target_still_assembles(rng) -> None:
+def test_template_mode_with_target_still_assembles(rng: Generator) -> None:
     composition = ["Pt"] * 6
     atoms = create_initial_cluster(
         composition,
@@ -566,10 +582,12 @@ def test_template_mode_with_target_still_assembles(rng) -> None:
     )
 
 
-def test_gas_adsorbate_init_forwards_target_point_group(monkeypatch) -> None:
+def test_gas_adsorbate_init_forwards_target_point_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured: dict[str, object] = {}
 
-    def _fake_hierarchical(*_args, **kwargs):
+    def _fake_hierarchical(*_args: Any, **kwargs: Any) -> Atoms:
         captured["pg"] = kwargs.get("target_point_group")
         captured["tol"] = kwargs.get("symmetry_tol")
         return water_c2v_atoms()
@@ -705,3 +723,41 @@ def test_wyckoff_initial_scales_stagger_collinear_spine_and_deterministic_sort()
     assert z_axis_scales[0] >= 2.2
     assert z_axis_scales[1] - z_axis_scales[0] >= 1.5
     assert z_axis_scales[2] - z_axis_scales[1] >= 1.5
+
+
+def test_linear_axial_builder_and_high_mismatch_wyckoff_packing() -> None:
+    """Linear axial builder and high-mismatch Wyckoff plans assemble valid clusters."""
+    local_rng = np.random.default_rng(2026)
+    for pg, comp in (
+        ("Cinfv", ["C", "O", "S"]),
+        ("Cinfv", ["Pt"] * 4),
+        ("Dinfh", ["Pt", "C", "O", "C", "Pt"]),
+        ("Dinfh", ["Pt"] * 6),
+        ("D2h", ["La"] * 2 + ["Ni"] * 6),
+        ("Td", ["Pt"] * 4 + ["H"] * 4),
+    ):
+
+        def _check_valid(a: Atoms, c: list[str] = comp) -> bool:
+            return bool(
+                validate_cluster(
+                    a, composition=c, sort_atoms=False, raise_on_failure=False
+                )[1]
+            )
+
+        atoms = build_symmetric_cluster(
+            comp,
+            pg,
+            local_rng,
+            cell_side=24.0,
+            tol=1e-2,
+            validate_fn=_check_valid,
+        )
+        sym = analyze_cluster_symmetry(atoms, tol=1e-2)
+        assert contains_required_point_group(
+            sym.point_group, pg, detected_subgroups=sym.subgroups
+        )
+
+    with pytest.raises(SCGOValidationError, match="Dinfh inversion parity"):
+        build_symmetric_cluster(
+            ["C", "N", "O", "O"], "Dinfh", local_rng, cell_side=20.0
+        )

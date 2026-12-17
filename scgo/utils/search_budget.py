@@ -16,7 +16,6 @@ from math import ceil, exp, isfinite, lgamma, log
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.partition import resolve_slab_search_partition
 from scgo.system_types.composition import (
     AdsorbateDefinition,
     resolve_search_mobile_composition,
@@ -167,27 +166,24 @@ def _mobile_and_slab_counts(
     adsorbate_definition: AdsorbateDefinition | None,
 ) -> tuple[list[str], int]:
     """Return ``(mobile_symbols, n_mobile_slab)`` with at most one slab partition call."""
+    comp_list = [str(symbol) for symbol in composition]
+    mobile = resolve_search_mobile_composition(
+        system_type=system_type,
+        composition=comp_list,
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+    )
     policy = get_system_policy(system_type)
     if not policy.slab_is_search_target:
-        return [str(symbol) for symbol in composition], 0
-    if surface_config is None:
-        # Delegate to resolve_search_mobile_composition for canonical error message.
-        mobile = resolve_search_mobile_composition(
-            system_type=system_type,
-            composition=[str(symbol) for symbol in composition],
-            surface_config=None,
-            adsorbate_definition=adsorbate_definition,
-        )
         return mobile, 0
-    part = resolve_slab_search_partition(surface_config)
-    mobile = list(part.mobile_slab_symbols)
-    n_mobile_slab = len(mobile)
+    n_ads = 0
     if policy.has_adsorbate:
-        if adsorbate_definition is not None:
-            mobile.extend(str(s) for s in adsorbate_definition.adsorbate_symbols)
-        elif composition:
-            mobile.extend(str(s) for s in composition)
-    return mobile, n_mobile_slab
+        n_ads = (
+            len(adsorbate_definition.adsorbate_symbols)
+            if adsorbate_definition is not None
+            else len(comp_list)
+        )
+    return mobile, max(0, len(mobile) - n_ads)
 
 
 def _site_count(

@@ -13,6 +13,8 @@ Coverage:
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -38,6 +40,7 @@ from scgo.algorithms.geneticalgorithm_go_torchsim import (
 )
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
+    _pbc_neighbour_ranges,
     mobile_too_close_no_copy,
     mobile_too_close_tagged,
 )
@@ -69,13 +72,13 @@ def _graphite_slab(layers: int = 3, repeat_xy: int = 3) -> Atoms:
     return Atoms(symbols=all_sym, positions=all_pos, cell=cell, pbc=[True, True, False])
 
 
-def _blmin_for(slab: Atoms, mobile: Atoms) -> dict:
+def _blmin_for(slab: Atoms, mobile: Atoms) -> dict[Any, float]:
     combined = slab + mobile
     types = get_all_atom_types(combined, list(range(len(slab), len(combined))))
     return closest_distances_generator(types, ratio_of_covalent_radii=0.7)
 
 
-def _make_checker(slab: Atoms, bl: dict) -> SlabClashChecker:
+def _make_checker(slab: Atoms, bl: dict[Any, float]) -> SlabClashChecker:
     return SlabClashChecker(
         slab_numbers=slab.get_atomic_numbers(),
         slab_positions=slab.get_positions(),
@@ -95,7 +98,7 @@ class TestSlabCheckerEquivalence:
     assert the *direction* of the result so equivalence checks aren't vacuous."""
 
     def _assert_equiv(
-        self, slab: Atoms, mobile: Atoms, bl: dict, *, expect: bool
+        self, slab: Atoms, mobile: Atoms, bl: dict[Any, float], *, expect: bool
     ) -> None:
         ase_result = atoms_too_close_two_sets(slab, mobile, bl)
         checker_result = _make_checker(slab, bl).is_too_close(
@@ -108,7 +111,7 @@ class TestSlabCheckerEquivalence:
             f"SlabClashChecker returned {checker_result}, ASE-GA returned {ase_result}"
         )
 
-    def test_clear_above_graphite(self):
+    def test_clear_above_graphite(self) -> None:
         """Mobile cluster 3+ Å above slab – no clash."""
         slab = _graphite_slab(layers=3, repeat_xy=3)
         slab_top = slab.positions[:, 2].max()
@@ -125,7 +128,7 @@ class TestSlabCheckerEquivalence:
         bl = _blmin_for(slab, mobile)
         self._assert_equiv(slab, mobile, bl, expect=False)
 
-    def test_clash_top_layer_graphite(self):
+    def test_clash_top_layer_graphite(self) -> None:
         """Mobile Pt placed 0.5 Å above top C – within blmin, clash guaranteed."""
         slab = _graphite_slab(layers=3, repeat_xy=3)
         slab_top = slab.positions[:, 2].max()
@@ -140,7 +143,7 @@ class TestSlabCheckerEquivalence:
         bl = _blmin_for(slab, mobile)
         self._assert_equiv(slab, mobile, bl, expect=True)
 
-    def test_clash_buried_layer_graphite(self):
+    def test_clash_buried_layer_graphite(self) -> None:
         """Mobile Pt overlapping an interior graphite layer – clash expected."""
         slab = _graphite_slab(layers=3, repeat_xy=3)
         z_layers = np.sort(np.unique(np.round(slab.positions[:, 2], 2)))
@@ -155,7 +158,7 @@ class TestSlabCheckerEquivalence:
         bl = _blmin_for(slab, mobile)
         self._assert_equiv(slab, mobile, bl, expect=True)
 
-    def test_pbc_clash_across_cell_boundary(self):
+    def test_pbc_clash_across_cell_boundary(self) -> None:
         """Clash detectable only via a PBC image; mobile sits at opposite edge from slab atom."""
         slab = _graphite_slab(layers=1, repeat_xy=2)
         slab_top = slab.positions[:, 2].max()
@@ -176,7 +179,7 @@ class TestSlabCheckerEquivalence:
         self._assert_equiv(slab, mobile, bl, expect=True)
 
     @pytest.mark.parametrize("seed", range(10))
-    def test_random_placements_graphite(self, seed):
+    def test_random_placements_graphite(self, seed: int) -> None:
         """Random placements spanning clear (far) and clash (close) regimes."""
         rng = np.random.default_rng(seed)
         slab = _graphite_slab(layers=2, repeat_xy=2)
@@ -201,7 +204,7 @@ class TestSlabCheckerEquivalence:
         )
         assert checker_result == ase_result
 
-    def test_empty_slab_always_false(self):
+    def test_empty_slab_always_false(self) -> None:
         """Empty slab has no atoms to clash against."""
         slab = Atoms(cell=[[10, 0, 0], [0, 10, 0], [0, 0, 20]], pbc=[True, True, False])
         checker = SlabClashChecker(
@@ -215,7 +218,7 @@ class TestSlabCheckerEquivalence:
             checker.is_too_close(np.array([78]), np.array([[5.0, 5.0, 5.0]])) is False
         )
 
-    def test_fcc111_slab_3d_pbc(self):
+    def test_fcc111_slab_3d_pbc(self) -> None:
         """Equivalence on FCC(111) slab with full 3D PBC."""
         slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
         slab.pbc = True
@@ -245,7 +248,7 @@ class TestSlabCheckerEquivalence:
 # ---------------------------------------------------------------------------
 
 
-def test_buried_layer_missed_by_top_layer_only():
+def test_buried_layer_missed_by_top_layer_only() -> None:
     """A mobile atom inside a buried graphite layer clashes with the full slab
     but would pass a top-layer-only check – verifying SlabClashChecker is necessary.
     """
@@ -293,7 +296,9 @@ class TestMobileTooCloseNoCopy:
     """mobile_too_close_no_copy must return the same bool as
     atoms_too_close(use_tags=False), and each case asserts the expected direction."""
 
-    def _assert_equiv(self, atoms: Atoms, bl: dict, *, expect: bool) -> None:
+    def _assert_equiv(
+        self, atoms: Atoms, bl: dict[Any, float], *, expect: bool
+    ) -> None:
         ase_result = atoms_too_close(atoms, bl, use_tags=False)
         got = mobile_too_close_no_copy(
             atoms.get_atomic_numbers(),
@@ -309,23 +314,23 @@ class TestMobileTooCloseNoCopy:
             f"mobile_too_close_no_copy returned {got}, ASE-GA returned {ase_result}"
         )
 
-    def test_single_atom_clear(self):
+    def test_single_atom_clear(self) -> None:
         a = Atoms("Pt", positions=[[0, 0, 0]], cell=[10, 10, 10], pbc=False)
         self._assert_equiv(a, {(78, 78): 2.5}, expect=False)
 
-    def test_two_atoms_clash_non_pbc(self):
+    def test_two_atoms_clash_non_pbc(self) -> None:
         a = Atoms(
             "Pt2", positions=[[0, 0, 0], [0.5, 0, 0]], cell=[10, 10, 10], pbc=False
         )
         self._assert_equiv(a, {(78, 78): 2.5}, expect=True)
 
-    def test_two_atoms_clear_non_pbc(self):
+    def test_two_atoms_clear_non_pbc(self) -> None:
         a = Atoms(
             "Pt2", positions=[[0, 0, 0], [3.0, 0, 0]], cell=[10, 10, 10], pbc=False
         )
         self._assert_equiv(a, {(78, 78): 2.5}, expect=False)
 
-    def test_pbc_clash_via_image(self):
+    def test_pbc_clash_via_image(self) -> None:
         """Clash only via PBC wrap; non-PBC version of same geometry would be clear."""
         a = Atoms(
             "Pt2", positions=[[0.1, 5, 5], [9.9, 5, 5]], cell=[10, 10, 10], pbc=True
@@ -334,14 +339,14 @@ class TestMobileTooCloseNoCopy:
         # Confirm ASE-GA actually sees this as a clash before asserting equivalence.
         self._assert_equiv(a, bl, expect=True)
 
-    def test_pbc_off_same_geometry_clear(self):
+    def test_pbc_off_same_geometry_clear(self) -> None:
         """Same positions without PBC – no clash, tests the branch separately."""
         a = Atoms(
             "Pt2", positions=[[0.1, 5, 5], [9.9, 5, 5]], cell=[10, 10, 10], pbc=False
         )
         self._assert_equiv(a, {(78, 78): 2.5}, expect=False)
 
-    def test_mixed_species_complete_blmin(self):
+    def test_mixed_species_complete_blmin(self) -> None:
         """Multi-species cluster: all type-pair thresholds present, clear arrangement."""
         a = Atoms(
             "PtCu", positions=[[0, 0, 0], [3.0, 0, 0]], cell=[10, 10, 10], pbc=False
@@ -350,7 +355,7 @@ class TestMobileTooCloseNoCopy:
         self._assert_equiv(a, bl, expect=False)
 
     @pytest.mark.parametrize("seed", range(6))
-    def test_random_cluster_both_outcomes(self, seed):
+    def test_random_cluster_both_outcomes(self, seed: int) -> None:
         """Dense half → clash; sparse half → clear; both outcomes covered."""
         rng = np.random.default_rng(seed)
         n = rng.integers(2, 5)
@@ -374,8 +379,8 @@ class TestMobileTooCloseNoCopy:
 # ---------------------------------------------------------------------------
 
 
-def test_cut_and_splice_surface_children_pass_clash_check():
-    """Children from the new pairing path must not clash with the slab (verified
+def test_cut_and_splice_surface_children_pass_clash_check() -> None:
+    """Children from cut-and-splice pairing must not clash with the slab (verified
     independently using atoms_too_close_two_sets)."""
     slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
     slab.pbc = True
@@ -442,7 +447,7 @@ def test_cut_and_splice_surface_children_pass_clash_check():
 # ---------------------------------------------------------------------------
 
 
-def test_mobile_only_copy_and_reconstruct():
+def test_mobile_only_copy_and_reconstruct() -> None:
     """_mobile_only_copy strips the frozen prefix; _reconstruct_full_frame restores it
     exactly - correct atom count, positions, and info at both ends."""
     slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
@@ -483,7 +488,9 @@ def test_mobile_only_copy_and_reconstruct():
 # ---------------------------------------------------------------------------
 
 
-def _make_offspring_context(*, operators_epoch: int = 0) -> tuple[Atoms, dict]:
+def _make_offspring_context(
+    *, operators_epoch: int = 0
+) -> tuple[Atoms, dict[str, Any]]:
     """Initialize worker state for a 3-atom gas-phase Pt cluster pairing test."""
     composition = ["Pt", "Pt", "Pt"]
     atoms_template = Atoms(
@@ -536,7 +543,7 @@ def _make_offspring_context(*, operators_epoch: int = 0) -> tuple[Atoms, dict]:
     return atoms_template, adaptive_config
 
 
-def test_pairing_attempt_count_in_worker_result():
+def test_pairing_attempt_count_in_worker_result() -> None:
     """_build_offspring_worker returns 'pairing_attempt_count' > 0 when pairing succeeds."""
     atoms_template, adaptive_config = _make_offspring_context(operators_epoch=0)
 
@@ -578,7 +585,9 @@ def test_pairing_attempt_count_in_worker_result():
         )
 
 
-def test_unary_failure_falls_back_to_crossover(monkeypatch):
+def test_unary_failure_falls_back_to_crossover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A missed twist or kick still yields the ordinary cut-and-splice child."""
     atoms_template, adaptive_config = _make_offspring_context(operators_epoch=1)
     monkeypatch.setattr(
@@ -616,8 +625,8 @@ def test_unary_failure_falls_back_to_crossover(monkeypatch):
 
 
 class TestMobileTooCloseTagged:
-    def test_ignores_same_tag_even_with_large_blmin(self):
-        """Same-tag entries are masked with np.inf (not +1e2)."""
+    def test_ignores_same_tag_even_with_large_blmin(self) -> None:
+        """Same-tag entries are masked with np.inf."""
         atoms = Atoms(
             "OH",
             positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]],
@@ -625,11 +634,11 @@ class TestMobileTooCloseTagged:
             pbc=False,
             tags=[1, 1],
         )
-        # Threshold > 100 would falsely trigger under an old +1e2 mask.
+        # Threshold > 100 remains masked when same-tag entries use np.inf.
         blmin = {(8, 8): 150.0, (8, 1): 150.0, (1, 1): 150.0}
         assert not mobile_too_close_tagged(atoms, blmin, system_type="gas_cluster")
 
-    def test_detects_inter_tag_clash(self):
+    def test_detects_inter_tag_clash(self) -> None:
         atoms = Atoms(
             "OHOH",
             positions=[
@@ -645,7 +654,7 @@ class TestMobileTooCloseTagged:
         blmin = {(8, 8): 1.2, (8, 1): 1.1, (1, 1): 1.0}
         assert mobile_too_close_tagged(atoms, blmin, system_type="gas_cluster")
 
-    def test_detects_periodic_image_clash_for_same_tag_across_cell(self):
+    def test_detects_periodic_image_clash_for_same_tag_across_cell(self) -> None:
         atoms = Atoms(
             "Pt2",
             positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]],
@@ -657,7 +666,7 @@ class TestMobileTooCloseTagged:
             atoms, {(78, 78): 2.0}, system_type="surface_cluster"
         )
 
-    def test_fix_bond_lengths_does_not_raise_or_mutate_input(self):
+    def test_fix_bond_lengths_does_not_raise_or_mutate_input(self) -> None:
         atoms = Atoms(
             "OH",
             positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]],
@@ -673,7 +682,7 @@ class TestMobileTooCloseTagged:
         )
         assert np.allclose(atoms.get_positions(), before)
 
-    def test_surface_adsorbate_skips_periodic_sheet_tag_zero(self):
+    def test_surface_adsorbate_skips_periodic_sheet_tag_zero(self) -> None:
         """Tag 0 on surface_adsorbate is a periodic sheet and must not be folded."""
         atoms = Atoms(
             "C2",
@@ -687,7 +696,7 @@ class TestMobileTooCloseTagged:
         )
 
 
-def test_append_unique_unit_vector_does_not_mutate_caller_array():
+def test_append_unique_unit_vector_does_not_mutate_caller_array() -> None:
     vec = np.array([3.0, 4.0, 0.0])
     original = vec.copy()
     candidates: list[np.ndarray] = []
@@ -695,3 +704,11 @@ def test_append_unique_unit_vector_does_not_mutate_caller_array():
     assert np.array_equal(vec, original)
     assert len(candidates) == 1
     assert np.allclose(candidates[0], [0.6, 0.8, 0.0])
+
+
+def test_pbc_neighbour_ranges_widens_for_sub_cutoff_altitude() -> None:
+    narrow_cell = np.diag([1.4, 10.0, 20.0])
+    ranges = _pbc_neighbour_ranges([True, True, False], narrow_cell, max_cutoff=2.2)
+    assert ranges[0] == [-2, -1, 0, 1, 2]
+    assert ranges[1] == [-1, 0, 1]
+    assert ranges[2] == [0]

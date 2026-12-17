@@ -1,4 +1,4 @@
-"""Tests for convex-hull and planar-layer adsorption site discovery."""
+"""Tests for convex-hull, planar-layer, and orbit-deduped adsorption site discovery."""
 
 from __future__ import annotations
 
@@ -6,11 +6,15 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111, graphene
+from ase.cluster import Octahedron
+from ase.data import atomic_numbers, covalent_radii
+from numpy.random import Generator
 
 from scgo.cluster_adsorbate.sites import (
     clear_surface_site_cache,
     compute_surface_site_candidates,
     count_site_candidates,
+    dedupe_sites_by_point_group_orbits,
     filter_sites_to_outward,
     get_or_compute_planar_layer_site_candidates,
     get_or_compute_surface_site_candidates,
@@ -189,3 +193,110 @@ def test_planar_hollow_sites_on_buckled_shifted_periodic_slab() -> None:
         nearest3 = np.argsort(dists[0])[:3]
         expected_z = float(np.mean(pos[nearest3, 2]))
         assert facet.anchor[2] == pytest.approx(expected_z, abs=1e-6)
+
+
+@pytest.mark.requires_cache_isolation
+def test_sites_from_degenerate_linear_and_yz_planar_co4_cores() -> None:
+    """Linear Co4 has 2 vertices, 1 edge, 0 facets; yz-planar Co4 emits +/-x facets."""
+    a = 2.0 * float(covalent_radii[atomic_numbers["Co"]])
+    linear_co4 = Atoms(
+        "Co4", positions=[[0.0, 0.0, i * a] for i in range(4)], pbc=False
+    )
+    linear_sites = compute_surface_site_candidates(linear_co4)
+    assert len(linear_sites["vertex"]) == 2
+    assert len(linear_sites["edge"]) == 1
+    assert len(linear_sites["facet"]) == 0
+
+    s = a / np.sqrt(2.0)
+    planar_co4 = Atoms(
+        "Co4",
+        positions=[
+            [0.0, -s, 0.0],
+            [0.0, 0.0, -s],
+            [0.0, s, 0.0],
+            [0.0, 0.0, s],
+        ],
+        pbc=False,
+    )
+    planar_sites = compute_surface_site_candidates(planar_co4)
+    assert count_site_candidates(planar_sites) > 0
+    assert len(planar_sites["facet"]) == 2
+    normals = [site.normal for site in planar_sites["facet"]]
+    for normal in normals:
+        assert abs(float(np.dot(normal, [1.0, 0.0, 0.0]))) == pytest.approx(
+            1.0, abs=1e-6
+        )
+    assert np.allclose(normals[0], -normals[1], atol=1e-6)
+
+
+def test_surface_site_candidate_counts_for_tetrahedron() -> None:
+    core = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.3, 0.0, 0.0],
+            [1.15, 1.98, 0.0],
+            [1.15, 0.66, 1.86],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    candidates = compute_surface_site_candidates(core)
+    assert len(candidates["vertex"]) == 4
+    assert len(candidates["edge"]) == 6
+    assert len(candidates["facet"]) == 4
+
+
+@pytest.mark.requires_molsymm
+def test_octahedron_site_orbit_dedupe_reduces_count() -> None:
+    atoms = Octahedron("Pt", 2)
+    atoms.center()
+    raw = compute_surface_site_candidates(atoms)
+    raw_n = count_site_candidates(raw)
+    assert raw_n > 0
+    deduped = dedupe_sites_by_point_group_orbits(raw, atoms, tol=1e-2)
+    assert count_site_candidates(deduped) < raw_n
+    assert raw["vertex"], "Octahedron(Pt, 2) must expose vertex sites"
+    assert len(raw["vertex"]) == 6
+    assert len(deduped["vertex"]) == 1
+
+
+@pytest.mark.requires_molsymm
+def test_get_or_compute_skips_dedupe_unless_requested() -> None:
+    atoms = Octahedron("Pt", 2)
+    atoms.center()
+    raw_n = count_site_candidates(compute_surface_site_candidates(atoms))
+    default_n = count_site_candidates(get_or_compute_surface_site_candidates(atoms))
+    assert default_n == raw_n
+    deduped_n = count_site_candidates(
+        get_or_compute_surface_site_candidates(
+            atoms, dedupe_symmetry_orbits=True, symmetry_tol=1e-2
+        )
+    )
+    assert deduped_n < raw_n
+
+
+@pytest.mark.requires_molsymm
+def test_site_cache_distinguishes_heterometallic_species_when_deduping() -> None:
+    """Identical positions with different species must not collide in orbit cache."""
+    homo = Octahedron("Pt", 2)
+    homo.center()
+    hetero = homo.copy()
+    hetero.symbols[0] = "Au"
+
+    homo_sites = get_or_compute_surface_site_candidates(
+        homo, dedupe_symmetry_orbits=True, symmetry_tol=1e-2
+    )
+    hetero_sites = get_or_compute_surface_site_candidates(
+        hetero, dedupe_symmetry_orbits=True, symmetry_tol=1e-2
+    )
+    assert len(homo_sites["vertex"]) == 1
+    assert len(hetero_sites["vertex"]) > len(homo_sites["vertex"])
+
+
+@pytest.mark.requires_molsymm
+def test_asymmetric_core_keeps_all_sites(rng: Generator) -> None:
+    atoms = Atoms("Cu6", positions=rng.normal(size=(6, 3)))
+    raw = compute_surface_site_candidates(atoms)
+    deduped = dedupe_sites_by_point_group_orbits(raw, atoms, tol=1e-3)
+    assert count_site_candidates(deduped) == count_site_candidates(raw)

@@ -455,23 +455,72 @@ def _require_global_factor(spec: NormalizedConnectivityFactor) -> float:
     return float(factor)
 
 
-def _scale_values(spec: NormalizedConnectivityFactor) -> list[float]:
+def _scale_values(
+    spec: NormalizedConnectivityFactor,
+    symbols: Sequence[str] | None = None,
+) -> list[float]:
     if spec.is_global():
         return [_require_global_factor(spec)]
-    values: list[float] = [float(v) for _, v in spec.element_items]
-    values.extend(float(v) for _, v in spec.pair_items)
-    values.append(float(CONNECTIVITY_FACTOR))
-    return values
+    if symbols is None:
+        values: list[float] = [float(v) for _, v in spec.element_items]
+        values.extend(float(v) for _, v in spec.pair_items)
+        values.append(float(CONNECTIVITY_FACTOR))
+        return values
+
+    counts: dict[str, int] = {}
+    for raw in symbols:
+        sym = str(raw)
+        counts[sym] = counts.get(sym, 0) + 1
+    unique = sorted(counts)
+    if not unique:
+        return [float(CONNECTIVITY_FACTOR)]
+
+    scoped: list[float] = []
+    for i, a in enumerate(unique):
+        for b in unique[i:]:
+            if a == b and counts[a] < 2 and len(unique) > 1:
+                continue
+            pair_key = (a, b) if a <= b else (b, a)
+            if pair_key in spec._pair_dict:
+                scoped.append(float(spec._pair_dict[pair_key]))
+            else:
+                scoped.append(
+                    float(spec._element_dict.get(a, float(CONNECTIVITY_FACTOR)))
+                )
+                if b != a:
+                    scoped.append(
+                        float(spec._element_dict.get(b, float(CONNECTIVITY_FACTOR)))
+                    )
+    return scoped or [float(CONNECTIVITY_FACTOR)]
 
 
-def max_connectivity_scale(spec: NormalizedConnectivityFactor) -> float:
-    """Largest multiplier in the spec (KDTree query radius / conservative bounds)."""
-    return max(_scale_values(spec))
+def max_connectivity_scale(
+    spec: NormalizedConnectivityFactor,
+    symbols: Sequence[str] | None = None,
+) -> float:
+    """Largest multiplier in the spec (scoped to ``symbols`` when provided)."""
+    return max(_scale_values(spec, symbols))
 
 
-def min_connectivity_scale(spec: NormalizedConnectivityFactor) -> float:
-    """Smallest multiplier in the spec (steric-floor comparisons)."""
-    return min(_scale_values(spec))
+def min_connectivity_scale(
+    spec: NormalizedConnectivityFactor,
+    symbols: Sequence[str] | None = None,
+) -> float:
+    """Smallest multiplier in the spec (scoped to ``symbols`` when provided)."""
+    return min(_scale_values(spec, symbols))
+
+
+def is_dispersion_contact(
+    sym_a: str,
+    sym_b: str,
+    distance: float,
+    *,
+    vdw_scale: float = 1.25,
+) -> bool:
+    """Return True when ``distance`` is within the Alvarez vdW dispersion window."""
+    from scgo.initialization.atomic_radii import pair_vdw_threshold
+
+    return float(distance) <= pair_vdw_threshold(sym_a, sym_b, scale=vdw_scale)
 
 
 def format_connectivity_factor(spec: NormalizedConnectivityFactor) -> str:

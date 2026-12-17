@@ -11,3 +11,6 @@ SYSTEMS_JSON_COLUMN: str = "key_value_pairs"
 
 # Default filesystem glob for locating ASE ``.db`` files under a search root.
 DEFAULT_DB_GLOB: str = "**/*.db"
+
+# Private attribute tracking nested SCGO transaction depth on ASE SQLite backends.
+_SCGO_TX_DEPTH_ATTR: str = "_scgo_tx_depth"

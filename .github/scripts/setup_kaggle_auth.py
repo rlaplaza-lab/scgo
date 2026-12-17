@@ -76,17 +76,7 @@ def write_credential_files(api_token: str, username: str, key: str) -> None:
     )
 
 
-def emit_github_outputs(api_token: str, username: str, key: str) -> None:
-    output_path = os.environ.get("GITHUB_OUTPUT")
-    if not output_path:
-        return
-    with Path(output_path).open("a", encoding="utf-8") as fh:
-        fh.write(f"api_token={api_token}\n")
-        fh.write(f"username={username}\n")
-        fh.write(f"key={key}\n")
-
-
-def configure_from_env(*, emit_outputs: bool) -> None:
+def configure_from_env() -> None:
     api_token = normalize_token(os.environ.get("KAGGLE_API_TOKEN", ""))
     username = normalize_token(os.environ.get("KAGGLE_USERNAME", ""))
     key = normalize_token(os.environ.get("KAGGLE_KEY", ""))
@@ -108,17 +98,10 @@ def configure_from_env(*, emit_outputs: bool) -> None:
     mask_value(username)
     mask_value(key)
     write_credential_files(api_token, username, key)
-    if emit_outputs:
-        emit_github_outputs(api_token, username, key)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--emit-outputs",
-        action="store_true",
-        help="Write masked api_token/username/key to GITHUB_OUTPUT for kaggle-action",
-    )
     parser.add_argument(
         "--require-existing",
         action="store_true",
@@ -130,7 +113,7 @@ def main() -> None:
     if args.require_existing and credentials_exist(kaggle_dir):
         return
 
-    configure_from_env(emit_outputs=args.emit_outputs)
+    configure_from_env()
 
 
 if __name__ == "__main__":

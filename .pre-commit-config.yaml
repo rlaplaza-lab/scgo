@@ -13,9 +13,9 @@ repos:
         language: system
         pass_filenames: false
         always_run: true
-      - id: check-orphan-pyc
-        name: check orphan test bytecode
-        entry: python scripts/check_orphan_pyc.py
+      - id: repo-contracts
+        name: check test marker, lazy-import, and orphan-bytecode contracts
+        entry: pytest tests/test_marker_contract.py -q
         language: system
         pass_filenames: false
         always_run: true

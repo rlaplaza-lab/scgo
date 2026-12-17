@@ -306,10 +306,15 @@ class TestResolver:
         assert resolved["niter"] == 7
         assert resolved["population_size"] == 9
 
-    def test_simple_optimizer_stays_on_the_size_curve(self):
+    def test_simple_optimizer_resolves_only_local_relaxation_budget(self):
         composition = ["Pt"] * 2
-        resolved = resolve_auto_params({"niter": "auto"}, composition, "simple")
-        assert resolved["niter"] == auto_niter(composition)
+        resolved = resolve_auto_params(
+            {"niter": 1, "niter_local_relaxation": "auto"}, composition, "simple"
+        )
+        assert "niter" not in resolved
+        assert resolved["niter_local_relaxation"] == auto_niter_local_relaxation(
+            composition
+        )
 
     def test_local_relaxation_and_neb_curves_are_unchanged(self):
         assert auto_niter_local_relaxation(["Pt"]) == 84
@@ -349,7 +354,7 @@ def test_split_slots_epsilon_avoids_spurious_generation_bump():
 
 
 def test_estimate_search_complexity_resolves_slab_partition_once(monkeypatch):
-    from scgo.utils import search_budget
+    from scgo.surface import partition as part_mod
 
     slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
     config = SurfaceSystemConfig(
@@ -363,14 +368,14 @@ def test_estimate_search_complexity_resolves_slab_partition_once(monkeypatch):
         adsorbate_fragment_lengths=[1, 1],
     )
     calls = 0
-    real = search_budget.resolve_slab_search_partition
+    real = part_mod.resolve_slab_search_partition
 
-    def counting(cfg):
+    def counting(cfg, **kw):
         nonlocal calls
         calls += 1
-        return real(cfg)
+        return real(cfg, **kw)
 
-    monkeypatch.setattr(search_budget, "resolve_slab_search_partition", counting)
+    monkeypatch.setattr(part_mod, "resolve_slab_search_partition", counting)
     estimate_search_complexity(
         ["H", "H"],
         system_type="surface_adsorbate",

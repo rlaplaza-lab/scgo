@@ -34,7 +34,7 @@ def _setup_pt2_run(formula_dir, run_id: str, positions, energy: float):
     return run_dir / "ga_go.db"
 
 
-def test_ts_search_uses_only_tagged_final_minima(tmp_path):
+def test_ts_search_uses_only_tagged_final_minima(tmp_path) -> None:
     base = tmp_path
 
     # Build run dir structure: Pt2_searches/run_test/

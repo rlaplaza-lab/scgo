@@ -18,6 +18,7 @@ from scgo.exceptions import (
 from scgo.initialization.atomic_radii import (
     covalent_surface_layer_thickness,
     get_covalent_radius,
+    pair_vdw_threshold,
 )
 from scgo.initialization.geometry_helpers import validate_cluster_structure
 from scgo.initialization.initialization_config import (
@@ -39,12 +40,9 @@ from scgo.utils.combine_atoms import (
     slab_surface_extreme,
     top_layer_indices,
 )
+from scgo.utils.geometry_math import in_plane_mic_distance_sq
 
-# When the template's mobile layers are not covalently bound to the frozen
-# prefix (layered crystals), candidates may expand that template gap by this
-# factor before the sheet counts as desorbed. Metallic slabs never take this
-# path: their template layers already satisfy covalent contact.
-_STACKING_GAP_RUMPLE_FACTOR = 1.5
+_DISPERSION_STACKING_VDW_SCALE: float = 1.25
 
 
 def _symbols_tag_list(value: object) -> list[str]:
@@ -334,12 +332,13 @@ def layer_stacking_cutoff_from_template(
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     use_mic: bool,
 ) -> float | None:
-    """Stacking cutoff for slab-as-search-target contact, or ``None``.
+    """Alvarez vdW dispersion stacking cutoff for layered crystals, or ``None``.
 
     If the template mobile layers already covalently touch the frozen prefix
     (metals), candidates keep the covalent gate and this returns ``None``.
-    If they do not (layered crystals), the cutoff is the template's own
-    interlayer times ``_STACKING_GAP_RUMPLE_FACTOR``.
+    If they do not (vdW-layered crystals such as graphite or MoS2), the cutoff
+    is derived from the experimental Alvarez van der Waals radii across the
+    interface species (floored at ``1.15 * min_d`` for strained templates).
     """
     if n_fixed <= 0 or n_fixed >= len(slab):
         return None
@@ -353,7 +352,15 @@ def layer_stacking_cutoff_from_template(
     )
     if touches or not np.isfinite(min_d) or min_d <= 0.0:
         return None
-    return float(min_d) * _STACKING_GAP_RUMPLE_FACTOR
+    symbols = slab.get_chemical_symbols()
+    fixed_syms = set(symbols[:n_fixed])
+    mobile_syms = set(symbols[n_fixed:])
+    max_vdw_pair = max(
+        pair_vdw_threshold(sa, sb, scale=_DISPERSION_STACKING_VDW_SCALE)
+        for sa in fixed_syms
+        for sb in mobile_syms
+    )
+    return float(max(max_vdw_pair, float(min_d) * 1.15))
 
 
 def _adsorbate_subgroup_touches_slab(
@@ -461,18 +468,17 @@ def validate_supported_cluster_deposit(
 
     **Both flags True**: any mobile split is allowed if every subgroup touches the slab.
 
-    Clash screening always uses
-    :func:`~scgo.initialization.validate_cluster_structure` on the
-    **mobile slice only** — it does not screen mobile-atom vs slab-atom clashes
-    (slab<->mobile contact is gated earlier, at placement, by
-    ``atoms_too_close_two_sets`` with the blmin table). Optionally uses MIC for
-    distances when ``use_mic`` is True (match
+    Mobile self-clashes are screened via
+    :func:`~scgo.initialization.validate_cluster_structure` on the mobile slice,
+    and severe mobile-vs-slab clashes are screened against a steric fusion floor
+    ``min(min_distance_factor, 0.50)``. Optionally uses MIC for distances when
+    ``use_mic`` is True (match
     :attr:`~scgo.surface.config.SurfaceSystemConfig.comparator_use_mic`).
 
-    ``binding_penetration_tolerance_a`` guards against mobile atoms straying below the
-    **nominal** slab top along the surface normal (a bookkeeping check on the
-    slab-extreme plane), NOT a contact-distance check between the mobile region and the
-    slab surface.
+    ``binding_penetration_tolerance_a`` guards against mobile atoms penetrating
+    more than the tolerance below the local nearest-neighbor top-layer slab
+    height ``local_z`` along the surface normal (falling back to ``slab_top``
+    when the top layer is empty).
 
     Args:
         combined: Full system with slab atoms first, then the supported mobile cluster.
@@ -487,7 +493,7 @@ def validate_supported_cluster_deposit(
             within the mobile adsorbate suffix.
         validation: Fragmentation, detachment, fragment-integrity, and penetration
             flags. ``None`` uses the policy defaults. Penetration is how far (Å)
-            mobile atoms may sit below the nominal slab top.
+            mobile atoms may sit below the local top-layer slab support height.
         slab_stacking_cutoff_a: Optional nearest-neighbor cutoff (Å) that also
             counts as slab contact. Set from
             :func:`layer_stacking_cutoff_from_template` when the template
@@ -529,13 +535,70 @@ def validate_supported_cluster_deposit(
     positions = combined.get_positions()
     ads_coords = positions[n_slab:]
     axis_coord = ads_coords[:, surface_normal_axis]
-    if np.any(axis_coord < slab_top - binding_penetration_tolerance_a):
-        min_c = float(np.min(axis_coord))
+
+    # Local nearest-neighbor slab surface height z_local(x_i, y_i) + mobile-vs-slab steric clash check
+    top_slab_idx = _slab_surface_layer_indices(
+        combined, n_slab, surface_normal_axis=surface_normal_axis
+    )
+    cell_arr = np.asarray(combined.cell, dtype=float)
+    pbc_arr = np.asarray(combined.pbc, dtype=bool)
+    eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > 1e-12)
+
+    slab_pos = positions[:n_slab]
+    d_xy_all_sq = in_plane_mic_distance_sq(
+        ads_coords,
+        slab_pos,
+        cell=cell_arr if use_mic else None,
+        pbc=eff_pbc if use_mic else None,
+        surface_normal_axis=surface_normal_axis,
+    )
+
+    if top_slab_idx:
+        d_xy_top = d_xy_all_sq[:, top_slab_idx]
+        nearest_k = np.argmin(d_xy_top, axis=1)
+        local_z = slab_pos[np.asarray(top_slab_idx)[nearest_k], surface_normal_axis]
+    else:
+        local_z = np.full(len(axis_coord), slab_top, dtype=float)
+
+    penetration_margins = local_z - axis_coord
+    if np.any(penetration_margins > binding_penetration_tolerance_a):
+        worst_idx = int(np.argmax(penetration_margins))
+        offending_coord = float(axis_coord[worst_idx])
+        offending_local_z = float(local_z[worst_idx])
+        worst_margin = float(penetration_margins[worst_idx])
         return (
             False,
-            "Mobile region penetrates below nominal slab top along surface normal "
-            f"(min coord={min_c:.3f} Å, slab_top={slab_top:.3f} Å)",
+            "Mobile region penetrates below local slab surface along surface normal "
+            f"(atom coord={offending_coord:.3f} Å, local_z={offending_local_z:.3f} Å, "
+            f"penetration={worst_margin:.3f} Å > tol={binding_penetration_tolerance_a:.3f} Å, "
+            f"slab_top={slab_top:.3f} Å)",
         )
+
+    if min_distance_factor > 0.0:
+        all_syms = combined.get_chemical_symbols()
+        r_mob = np.array(
+            [get_covalent_radius(s) for s in all_syms[n_slab:]], dtype=float
+        )
+        r_slb = np.array(
+            [get_covalent_radius(s) for s in all_syms[:n_slab]], dtype=float
+        )
+        dz_all = (
+            ads_coords[:, None, surface_normal_axis]
+            - slab_pos[None, :, surface_normal_axis]
+        )
+        if use_mic and eff_pbc[surface_normal_axis]:
+            c_len = float(np.linalg.norm(cell_arr[surface_normal_axis]))
+            if c_len > 1e-12:
+                dz_all -= np.round(dz_all / c_len) * c_len
+        d_3d_sq = d_xy_all_sq + dz_all * dz_all
+        clash_factor = min(float(min_distance_factor), 0.50)
+        min_allow_sq = ((r_mob[:, None] + r_slb[None, :]) * clash_factor) ** 2
+        if bool(np.any(d_3d_sq < min_allow_sq)):
+            return (
+                False,
+                "Mobile region clashes with slab atoms below steric fusion floor="
+                f"{clash_factor}",
+            )
 
     if enforce_adsorbate_subgraph_integrity and adsorbate_fragment_lengths:
         ok, msg = validate_adsorbate_fragment_integrity(

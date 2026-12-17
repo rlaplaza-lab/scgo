@@ -32,8 +32,8 @@ class OptimizerSlotParams(TypedDict, total=False):
     fmax: float
     niter: int | str
     niter_local_relaxation: int | str
-    temperature: float
-    dr: float
+    temperature: float | str
+    dr: float | str
     move_fraction: float
     move_strategy: str
     deduplicate: bool
@@ -51,9 +51,9 @@ class OptimizerSlotParams(TypedDict, total=False):
     n_jobs_offspring: int | None
     batch_size: int | None
     relaxer: Any
-    energy_tolerance: float
+    energy_tolerance: float | str
     comparator_tol: float
-    comparator_pair_cor_max: float
+    comparator_pair_cor_max: float | str
     comparator_n_top: int | None
     comparator_component_weights: dict[str, float] | None
     comparator_cross_weight: float
@@ -80,7 +80,7 @@ class GLOptimizerParams(TypedDict, total=False):
     validate_with_hessian: bool
     fmax_threshold: float
     check_hessian: bool
-    imag_freq_threshold: float
+    imag_freq_threshold: float | str
     optimizer_params: dict[str, OptimizerSlotParams]
     fitness_strategy: str
     diversity_reference_db: str | None

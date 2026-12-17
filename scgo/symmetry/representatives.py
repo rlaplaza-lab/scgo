@@ -10,6 +10,7 @@ import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
+from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.analyze import (
     ClusterSymmetry,
@@ -28,6 +29,7 @@ from scgo.symmetry.policy import (
     normalize_point_group,
 )
 from scgo.system_types.composition import AdsorbateDefinition
+from scgo.utils.geometry_math import kabsch_rotation
 
 
 def _select_point_group_on_analysis(analysis: Any, point_group: str | None) -> None:
@@ -239,7 +241,7 @@ def _displace_infinite_group_core(
     strength: float,
     move_frac: float = 1.0,
     atomic_numbers: Sequence[int] | None = None,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> np.ndarray | None:
     """Axial-only displace for ``Cinfv`` / ``Dinfh``; ``Kh`` and singles return None."""
     pg = normalize_point_group(point_group)
@@ -255,7 +257,7 @@ def _displace_infinite_group_core(
     com, axis = linear
     out = pos.copy()
     if pg == "Cinfv":
-        n_move = max(1, int(round(n * float(move_frac))))
+        n_move = max(1, round(n * float(move_frac)))
         idxs = list(rng.choice(n, size=min(n_move, n), replace=False))
         for i in idxs:
             out[i] = out[i] + _signed_step(rng, strength) * axis
@@ -264,7 +266,7 @@ def _displace_infinite_group_core(
         pairs = _dinfh_inversion_pairs(out, atomic_numbers, tol=tol)
         if pairs is None or not pairs:
             return None
-        n_move = max(1, int(round(len(pairs) * float(move_frac))))
+        n_move = max(1, round(len(pairs) * float(move_frac)))
         n_move = min(n_move, len(pairs))
         chosen = list(rng.choice(len(pairs), size=n_move, replace=False))
         for pair_i in chosen:
@@ -280,6 +282,26 @@ def _displace_infinite_group_core(
     return None
 
 
+def _rigid_tangent_basis(full_pos: np.ndarray) -> np.ndarray:
+    """Orthonormal columns ``(3N, r)`` spanning rigid translations & rotations of ``full_pos``."""
+    n = len(full_pos)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    rel = np.asarray(full_pos, dtype=np.float64) - np.mean(full_pos, axis=0)
+    cols: list[np.ndarray] = []
+    for a in range(3):
+        t_vec = np.zeros((n, 3), dtype=np.float64)
+        t_vec[:, a] = 1.0
+        cols.append(t_vec.ravel())
+    for e_rot in np.eye(3, dtype=np.float64):
+        r_vec = np.cross(np.broadcast_to(e_rot, (n, 3)), rel)
+        cols.append(r_vec.ravel())
+    mat = np.column_stack(cols)
+    u, s, _vt = np.linalg.svd(mat, full_matrices=False)
+    keep = s > 1e-8
+    return u[:, keep]
+
+
 def _displace_along_free_axes(
     positions: np.ndarray,
     free_axes: Sequence[Sequence[Sequence[float]]],
@@ -287,34 +309,88 @@ def _displace_along_free_axes(
     *,
     strength: float,
     move_frac: float = 1.0,
+    reconstruct_fn: Callable[[np.ndarray], np.ndarray] | None = None,
+    full_core_pos: np.ndarray | None = None,
 ) -> np.ndarray:
     """Displace selected sites only along listed free axes (input frame)."""
     out = np.asarray(positions, dtype=np.float64).copy()
     n = len(out)
     if n == 0:
         return out
-    movable = [
-        i
-        for i in range(n)
-        if i < len(free_axes)
-        and free_axes[i]
-        and any(
-            float(np.linalg.norm(np.asarray(ax, dtype=np.float64))) > 1e-12
-            for ax in free_axes[i]
-        )
-    ]
-    if not movable:
+    site_bases: list[tuple[int, np.ndarray]] = []
+    for i in range(min(n, len(free_axes))):
+        if not free_axes[i]:
+            continue
+        basis_i = _orthonormal_free_basis(free_axes[i])
+        if len(basis_i) > 0:
+            site_bases.append((i, basis_i))
+    if not site_bases:
         return out
-    n_move = max(1, int(round(len(movable) * float(move_frac))))
-    n_move = min(n_move, len(movable))
-    idxs = list(rng.choice(movable, size=n_move, replace=False))
-    for i in idxs:
-        for axis in free_axes[i]:
-            vec = np.asarray(axis, dtype=np.float64)
-            nrm = float(np.linalg.norm(vec))
-            if nrm < 1e-12:
-                continue
-            out[i] = out[i] + _signed_step(rng, strength) * (vec / nrm)
+    n_move = max(1, round(len(site_bases) * float(move_frac)))
+    n_move = min(n_move, len(site_bases))
+    chosen_pos = sorted(
+        rng.choice(len(site_bases), size=n_move, replace=False).tolist()
+    )
+    chosen = [site_bases[k] for k in chosen_pos]
+
+    def _try_internal_step(
+        active_sites: list[tuple[int, np.ndarray]],
+    ) -> np.ndarray | None:
+        if reconstruct_fn is None or full_core_pos is None or len(full_core_pos) < 2:
+            return None
+        q_draws: list[float] = []
+        col_list: list[np.ndarray] = []
+        site_map: list[tuple[int, np.ndarray]] = []
+        for site_idx, basis_i in active_sites:
+            for e_vec in basis_i:
+                q_draws.append(_signed_step(rng, strength))
+                pert = out.copy()
+                pert[site_idx] = pert[site_idx] + e_vec
+                try:
+                    full_pert = np.asarray(reconstruct_fn(pert), dtype=np.float64)
+                except RuntimeError:
+                    return None
+                col_list.append((full_pert - full_core_pos).ravel())
+                site_map.append((site_idx, e_vec))
+        if not col_list:
+            return None
+        j_full = np.column_stack(col_list)
+        u_rig = _rigid_tangent_basis(full_core_pos)
+        j_int = j_full - u_rig @ (u_rig.T @ j_full) if u_rig.shape[1] > 0 else j_full
+        _uj, sj, vjt = np.linalg.svd(j_int, full_matrices=False)
+        keep = sj > 1e-6
+        if not np.any(keep):
+            return None
+        v_act = vjt[keep]  # (d_int, K)
+        q_raw = np.asarray(q_draws, dtype=np.float64)
+        q_norm = float(np.linalg.norm(q_raw))
+        if q_norm < 1e-12:
+            return None
+        q_proj = v_act.T @ (v_act @ q_raw)
+        p_norm = float(np.linalg.norm(q_proj))
+        if p_norm < 1e-8:
+            w = np.asarray(rng.normal(size=(v_act.shape[0],)), dtype=np.float64)
+            w_norm = float(np.linalg.norm(w))
+            if w_norm < 1e-12:
+                w[0] = 1.0
+                w_norm = 1.0
+            q_int = q_norm * (v_act.T @ (w / w_norm))
+        else:
+            q_int = (q_norm / p_norm) * q_proj
+        res = out.copy()
+        for coeff, (site_idx, e_vec) in zip(q_int, site_map, strict=True):
+            res[site_idx] = res[site_idx] + float(coeff) * e_vec
+        return res
+
+    internal_res = _try_internal_step(chosen)
+    if internal_res is None and len(chosen) < len(site_bases):
+        internal_res = _try_internal_step(site_bases)
+    if internal_res is not None:
+        return internal_res
+
+    for site_idx, basis_i in chosen:
+        for e_vec in basis_i:
+            out[site_idx] = out[site_idx] + _signed_step(rng, strength) * e_vec
     return out
 
 
@@ -345,7 +421,7 @@ def mutate_core_representatives(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     point_group: str | None = None,
 ) -> Atoms | None:
     """Extract representative atoms, run ``mutate_fn``, then reconstruct.
@@ -390,10 +466,13 @@ def mutate_core_representatives(
     except RuntimeError:
         return None
 
-    core_pos = atoms.get_positions()[start:end]
+    core_pos = np.asarray(atoms.get_positions()[start:end], dtype=np.float64)
     rep_idx = [int(i) for i in frag.representatives]
     rep_atoms = atoms[start:end][rep_idx].copy()
     rep_atoms.info["symmetry_free_axes"] = list(frag.free_axes)
+    # Keep the transient nanobind callback outside info: ASE 3.30 deep-copies it.
+    setattr(rep_atoms, "_symmetry_reconstruct_fn", frag.reconstruct)  # noqa: B010
+    setattr(rep_atoms, "_symmetry_full_core_pos", core_pos)  # noqa: B010
     mutated_reps = mutate_fn(rep_atoms)
     if mutated_reps is None:
         return None
@@ -424,7 +503,7 @@ def displace_core_representatives_along_free_axes(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     point_group: str | None = None,
 ) -> Atoms | None:
     """Kick asymmetric-unit sites only along ``fragmentation().free_axes``.
@@ -463,7 +542,7 @@ def displace_core_representatives_along_free_axes(
             n = len(pos)
             if n == 0:
                 return rep_atoms
-            n_move = max(1, int(round(n * float(move_frac))))
+            n_move = max(1, round(n * float(move_frac)))
             idxs = list(rng.choice(n, size=min(n_move, n), replace=False))
             pos[idxs] += rng.uniform(-strength, strength, size=(len(idxs), 3))
             out = rep_atoms.copy()
@@ -475,6 +554,16 @@ def displace_core_representatives_along_free_axes(
             rng,
             strength=float(strength),
             move_frac=float(move_frac),
+            reconstruct_fn=(
+                getattr(rep_atoms, "_symmetry_reconstruct_fn", None)
+                if int(n_slab) == 0
+                else None
+            ),
+            full_core_pos=(
+                getattr(rep_atoms, "_symmetry_full_core_pos", None)
+                if int(n_slab) == 0
+                else None
+            ),
         )
         if np.allclose(new_pos, rep_atoms.get_positions()):
             return None
@@ -886,8 +975,8 @@ def blend_core_representatives(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
-    rmsd_max: float | None = 0.05,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rmsd_max: float | None = DEFAULT_SYMMETRY_RMSD_MAX,
 ) -> tuple[Atoms | None, int]:
     """Blend Kabsch-aligned representative coordinates from two parents.
 
@@ -976,7 +1065,12 @@ def blend_core_representatives(
     if matched_b is None:
         return None, 0
 
-    aligned_b_reps = _align_matched_reps(pos_b, matched_b, pos_a, reps_a)
+    aligned_b_reps = _project_aligned_reps_to_free_manifold(
+        pos_a,
+        reps_a,
+        _align_matched_reps(pos_b, matched_b, pos_a, reps_a),
+        list(frag_a.free_axes),
+    )
 
     def _build_finite(weight: float) -> Atoms | None:
         blended = (1.0 - weight) * pos_a[reps_a] + weight * aligned_b_reps
@@ -997,6 +1091,54 @@ def blend_core_representatives(
     return _first_geometry_ok_blend(rng, _build_finite, start=start_a, end=end_a)
 
 
+def _orthonormal_free_basis(raw_axes: Sequence[Sequence[float]]) -> np.ndarray:
+    """Gram-Schmidt orthonormal rows ``(d, 3)`` spanning a site's Wyckoff tangent space."""
+    basis: list[np.ndarray] = []
+    for ax in raw_axes:
+        vec = np.asarray(ax, dtype=np.float64).copy()
+        for prev in basis:
+            vec = vec - float(np.dot(vec, prev)) * prev
+        nrm = float(np.linalg.norm(vec))
+        if nrm > 1e-10:
+            basis.append(vec / nrm)
+    if not basis:
+        return np.zeros((0, 3), dtype=np.float64)
+    return np.vstack(basis)
+
+
+def _project_aligned_reps_to_free_manifold(
+    pos_a: np.ndarray,
+    reps_a: Sequence[int],
+    aligned_b_reps: np.ndarray,
+    free_axes: Sequence[Sequence[Sequence[float]]],
+) -> np.ndarray:
+    """Project matched Parent-B AU targets onto Parent-A's exact Wyckoff free subspace."""
+    com_a = pos_a.mean(axis=0)
+    a_reps = pos_a[list(reps_a)].copy()
+    projected = a_reps.copy()
+    for k in range(len(a_reps)):
+        raw_axes = free_axes[k] if k < len(free_axes) else []
+        basis = _orthonormal_free_basis(raw_axes)
+        if len(basis) == 0:
+            continue
+        if len(basis) == 1:
+            e_hat = basis[0]
+            ra_vec = a_reps[k] - com_a
+            rb_vec = aligned_b_reps[k] - com_a
+            ra_proj = float(np.dot(ra_vec, e_hat))
+            fixed_perp = ra_vec - ra_proj * e_hat
+            if np.linalg.norm(fixed_perp) < 1e-6 and abs(ra_proj) > 1e-8:
+                sgn = 1.0 if ra_proj >= 0.0 else -1.0
+                target_proj = sgn * float(np.linalg.norm(rb_vec))
+            else:
+                target_proj = float(np.dot(rb_vec, e_hat))
+            projected[k] = com_a + fixed_perp + target_proj * e_hat
+        else:
+            delta = aligned_b_reps[k] - a_reps[k]
+            projected[k] = a_reps[k] + (delta @ basis.T) @ basis
+    return projected
+
+
 def _kabsch_align_about_origin(
     mobile_centered: np.ndarray, target_centered: np.ndarray
 ) -> np.ndarray:
@@ -1011,13 +1153,7 @@ def _kabsch_align_about_origin(
         if na < 1e-12 or nb < 1e-12:
             return a0.copy()
         return ((na / nb) * b0[0]).reshape(1, 3)
-    corr = a0.T @ b0
-    u, _s, vt = np.linalg.svd(corr)
-    rot = vt.T @ u.T
-    if np.linalg.det(rot) < 0.0:
-        vt = vt.copy()
-        vt[-1, :] *= -1.0
-        rot = vt.T @ u.T
+    rot = kabsch_rotation(b0, a0)
     return a0 @ rot.T
 
 
@@ -1107,7 +1243,7 @@ def symmetrize_cluster_core(
     n_slab: int = 0,
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    tol: float = 1e-3,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     rmsd_max: float | None = None,
     target_point_group: str | None = None,
     update_tags: bool = True,
