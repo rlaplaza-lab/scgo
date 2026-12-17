@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -469,18 +469,19 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
     shell.model_name = "uma-s-1p2p1"
     shell.task_name = "oc25"
     shell.device = "cpu"
-    shell._inner = SimpleNamespace(task_name="oc25")
+    shell._inner = cast(Any, SimpleNamespace(task_name="oc25"))
     shell._hessian_calcs = {}
     with pytest.raises(SCGOConfigurationError, match="Atoms object must be provided"):
         shell.get_hessian()
     assert shell.get_hessian(Atoms()).shape == (0, 0)
 
     built_dtypes: list[str] = []
-    monkeypatch.setattr(
-        uh,
-        "build_uma_hessian_calculator",
-        lambda *_a, dtype="float32", **_k: (built_dtypes.append(dtype) or fake_hc),
-    )
+
+    def _fake_build_hess_calc(*_a: Any, dtype: str = "float32", **_k: Any) -> Any:
+        built_dtypes.append(dtype)
+        return fake_hc
+
+    monkeypatch.setattr(uh, "build_uma_hessian_calculator", _fake_build_hess_calc)
     out1 = shell.get_hessian(h2, dtype="float64")
     out2 = shell.get_hessian(h2, dtype="float64")
     assert built_dtypes == ["float64"]

@@ -12,8 +12,6 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from ase.calculators.calculator import Calculator
-
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.run_dir import get_run_directories, get_run_id_from_dir
@@ -90,7 +88,6 @@ def _run_go_ts_pipeline(
     verbosity: int = 1,
     output_dir: str | Path | None = None,
     timing_filename: str = GO_TS_TIMING_JSON_FILENAME,
-    calculator_for_global_optimization: Calculator | None = None,
 ) -> dict[str, Any]:
     """Run global optimization then transition-state search; return a compact run summary.
 
@@ -138,14 +135,12 @@ def _run_go_ts_pipeline(
     searches_dir, ts_results_dir = resolve_go_ts_pipeline_paths(output_path, path_key)
 
     pipeline_t0 = perf_counter()
-    owns_calculator = calculator_for_global_optimization is None
-    if owns_calculator:
-        calculator_name = go_params["calculator"]
-        calculator_kwargs = go_params.get("calculator_kwargs", {})
-        calc_cls = get_calculator_class(calculator_name)
-        calculator_for_global_optimization = calc_cls(
-            **calculator_kwargs,
-        )
+    calculator_name = go_params["calculator"]
+    calculator_kwargs = go_params.get("calculator_kwargs", {})
+    calc_cls = get_calculator_class(calculator_name)
+    calculator_for_global_optimization = calc_cls(
+        **calculator_kwargs,
+    )
     go_t0 = perf_counter()
     try:
         minima_list = _run_go_trials(
@@ -159,9 +154,8 @@ def _run_go_ts_pipeline(
         )
     finally:
         go_wall_s = perf_counter() - go_t0
-        if owns_calculator:
-            del calculator_for_global_optimization
-            release_gpu_memory(logger=logger)
+        del calculator_for_global_optimization
+        release_gpu_memory(logger=logger)
 
     minima_by_formula = {formula: minima_list}
 
@@ -420,11 +414,8 @@ def run_go_ts_campaign(
     if output_dir is None and output_root is None:
         logger.info(NO_OUTPUT_DIR_CAMPAIGN_ROOT, campaign_root)
     out: dict[str, dict[str, Any]] = {}
-    shared_calc: Calculator | None = None
     t0 = perf_counter()
     try:
-        calc_cls = get_calculator_class(go_mat["calculator"])
-        shared_calc = calc_cls(**go_mat.get("calculator_kwargs", {}))
         for comp, (ads_def, ads_temp) in zip(
             full_compositions, composition_adsorbate, strict=True
         ):
@@ -464,14 +455,10 @@ def run_go_ts_campaign(
                 verbosity=context.verbosity,
                 output_dir=context.output_dir,
                 timing_filename=f"{path_key}_{GO_TS_TIMING_JSON_FILENAME}",
-                calculator_for_global_optimization=shared_calc,
             )
     except SCGOValidationError as exc:
         _log_validation_error(exc)
         raise
-    finally:
-        del shared_calc
-        release_gpu_memory(logger=logger)
     if log_summary:
         total = sum(int(s.get("ts_total_count") or 0) for s in out.values())
         ok = sum(int(s.get("ts_success_count") or 0) for s in out.values())
