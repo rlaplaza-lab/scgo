@@ -4,6 +4,10 @@
 
 ### Added
 
+- Official Python 3.14 support alongside Python 3.12 and 3.13: PEP 639 SPDX packaging
+  metadata, full CPU CI matrix across Python 3.12/3.13/3.14 for `[mace]`, `[uma]`, and
+  `[upet]`, and out-of-tree universal wheel smoke verification across Python 3.12,
+  3.13, and 3.14 prior to PyPI publishing.
 - Analytical backpropagation Hessians (`get_hessian(atoms)`) for `MACE` (+ chunked
   r²SCAN-D3), `UMA` (non-Nitro FairChem `eSCN`), and `UPET` (live `AtomisticModel`
   under `SDPBackend.MATH`, conservative & `non_conservative=True`), dispatched
@@ -31,29 +35,43 @@
 
 ### Fixed
 
-- Periodic NEB consecutive-image minimum-image unwrapping and percolating 2D
+- Periodic NEB consecutive-image minimum-image unwrapping and symmetric percolating 2D
   periodic slab-layer MIC atom matching (`surface`, `surface_adsorbate`), plus
-  exact 2D Voronoi lateral MIC in slab clash lifting/seating and deposition on
-  skewed hexagonal cells.
-- Cluster-adsorbate TS pair selection and IDPP hop bucketing: `"any"` target-mode
-  endpoint-mismatch and core-RMS `"auto"` gates cover elementary single-bond core
-  isomerizations while damping multi-site antipodal adsorbate sweeps, and
-  `_prioritize_adsorbate_pairs_by_idpp` honors `scgo_moiety_breaks_mic` and
-  frozen-slab `surface_adsorbate` (`n_core_mobile == 0`) support references.
-- Post-loop GA unrelaxed-candidate flush forwards `freeze_core_geometry`,
-  caller-supplied `AseBatchRelaxer` instances restore `preserve_frame`, rattle
-  candidate ranking separates steric clashes from disconnection gaps via a tuple
-  key, and mutation yield logging tracks undecayed integer `raw_trials` /
-  `raw_unique` alongside discounted UCB bandit weights.
-- `database_retry` propagates permanent `FileNotFoundError` / `PermissionError`
-  immediately even under `HPC_DATABASE_EXCEPTIONS`, and `run_ts_campaign` derives
-  distinct deterministic per-composition child seeds.
-- Fixed-cell TorchSim NEB FIRE `init_kwargs` filtering and raw unconstrained ASE
-  force evaluation (`apply_constraint=False`) during finite-difference Hessians.
-- Scoped `nvidia-nccl-cu12>=2.28` in `[mace]` to `sys_platform == 'linux'` so
-  non-Linux installs succeed, aligned `[mace]` `torch>=2.8.0` with
-  `nvalchemi-toolkit-ops[torch]==0.4.1`, and switched Kaggle/Modal CUDA wheel
-  indexes to `cu126`.
+  Gauss-reduced 2D Voronoi lateral MIC (`gauss_reduce_2d_vectors`,
+  `in_plane_mic_distance_sq`) across highly skewed cells, planar site caching,
+  unwrapped periodic fragment placement, slab clash lifting/seating, and deposition.
+- Cluster-adsorbate TS pair selection, pre-NEB path validation, and IDPP hop
+  bucketing: `"any"` target-mode endpoint-mismatch and core-RMS `"auto"` gates cover
+  elementary single-bond core isomerizations while damping multi-site antipodal
+  adsorbate sweeps, `validate_initial_neb_path` splits core vs. adsorbate
+  displacement gates and checks mobile–slab penetration (including single-adatom and
+  rigid-moiety hops), and `_prioritize_adsorbate_pairs_by_idpp` preserves Tier-1
+  backfill behind Tier-2 robust interiors.
+- Constrained vibrational and saddle classification parity across `is_true_minimum`,
+  `AseBatchRelaxer`, `TorchSimBatchRelaxer`, and NEB TS analysis: full 3D principal-axis
+  Eckart rotation projection for arbitrarily oriented linear molecules (`3N - 5`
+  modes), top-layer slab Hessian DOFs when `fix_all_slab_atoms=False`, Riemannian
+  `FixBondLengths` curvature correction, and raw unconstrained central-FD force
+  evaluation.
+- TorchSim batch relaxer and MLIP calculator hardening: monotonic VRAM
+  auto-calibration re-probing when batch sizes grow, scoped GO vs. NEB OOM scaler
+  isolation, permuted `TorchSimPointGroupProjection.select_constraint` alignment,
+  supplied-model `get_hessian` resolution, `InnerDelegatingCalculator` `charge`/`spin`
+  cache invalidation, and `UPET` non-conservative single-point/Hessian compatibility.
+- GA and GO search correctness: multi-fragment adsorbate rigid-CoM breathing,
+  flattening, mirror, and PBC-unwrapped crossover/mutations; mutable-core `(tag=0, tag=0)`
+  clash checking and intra-core rattle/twist/relief (`split_core_tag`);
+  `slab_is_search_target` `n_slab_deposit` propagation across `ga_go`, `bh_go`, and
+  `simple_go`; and unique-entry UCB bandit credit (`_scgo_entered_unique`) alongside
+  undecayed `raw_trials` / `raw_unique` logging.
+- `run_go_ts_campaign` composition-key resolution (`NameError` fix) and independent
+  GO/TS/per-composition child-seed derivation; `mark_final_minima_in_db` updates ASE
+  SQLite key-value index tables via `db.c.update(...)` so `select(final_unique_minimum=True)`
+  queries work; and `database_retry` propagates permanent SQLite and `OSError`
+  failures immediately even under `HPC_DATABASE_EXCEPTIONS`.
+- Fixed-cell TorchSim NEB FIRE `init_kwargs` filtering, `[mace]` `torch>=2.8.0,<2.16`
+  compatibility with `e3nn` and `nvalchemi-toolkit-ops[torch]==0.4.1`, Linux-scoped
+  `nvidia-nccl-cu12>=2.28`, and hardened PyPI/Modal/Kaggle CI workflows.
 
 ### Changed
 
@@ -70,9 +88,9 @@
   rattle amplitudes), unified OOM chunk backoff (`_run_items_recovering_oom`) and
   GPU cache release (`release_gpu_memory`), and bounded nested initialization,
   deposition, and mutation retry loops.
-- Consolidated the test suite into 131 domain test modules with full static
+- Consolidated the test suite into modular domain test modules with full static
   `mypy` parameter/return annotations and expanded `tests/test_marker_contract.py`
-  to enforce repo-wide orphan-bytecode checks.
+  to enforce repo-wide orphan-bytecode and optional-MLIP collection checks.
 
 ### Removed
 

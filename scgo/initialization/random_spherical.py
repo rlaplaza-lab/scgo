@@ -705,6 +705,8 @@ def random_spherical(
             cell_side=cell_side,
             tol=symmetry_tol,
             validate_fn=_validate_assembled,
+            clash_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
         )
         result.info["scgo_validation_complete"] = True
         return result

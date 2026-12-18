@@ -330,17 +330,31 @@ def clear_initialization_caches(request: pytest.FixtureRequest):
         yield
         return
 
+    from scgo.cluster_adsorbate.sites import clear_surface_site_cache
     from scgo.database.cache import get_global_cache
     from scgo.initialization import geometry_helpers
+    from scgo.initialization.atomic_radii import clear_atomic_radii_cache
     from scgo.initialization.initialization_config import _COMPOSITION_CACHE_NS
+    from scgo.initialization.steric_scoring import clear_steric_blmin_cache
     from scgo.initialization.templates import _TEMPLATE_ROTATIONS_CACHE_NS
 
-    get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-    get_global_cache().clear_namespace(_COMPOSITION_CACHE_NS)
-    geometry_helpers.clear_convex_hull_cache()
+    def _clear_all() -> None:
+        cache = get_global_cache()
+        for ns in (
+            _TEMPLATE_ROTATIONS_CACHE_NS,
+            _COMPOSITION_CACHE_NS,
+            "db_candidates",
+            "valid_template_types",
+            "symmetry_templates",
+        ):
+            cache.clear_namespace(ns)
+        geometry_helpers.clear_convex_hull_cache()
+        clear_surface_site_cache()
+        clear_steric_blmin_cache()
+        clear_atomic_radii_cache()
+
+    _clear_all()
 
     yield
 
-    get_global_cache().clear_namespace(_TEMPLATE_ROTATIONS_CACHE_NS)
-    get_global_cache().clear_namespace(_COMPOSITION_CACHE_NS)
-    geometry_helpers.clear_convex_hull_cache()
+    _clear_all()

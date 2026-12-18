@@ -12,8 +12,10 @@ from scgo.ase_ga_patches.mutations._common import (
     _IDENTITY_ATOL,
     _accept_connected_candidate,
     _accept_connected_kwargs,
+    _expand_atomic_tag_zero,
     _mobile_clashes,
     _mobile_is_connected,
+    is_blmin_projectable,
     project_steric_and_connectivity,
     split_slab_and_mobile,
 )
@@ -38,6 +40,7 @@ class OverlapReliefMutation(MutationOperator):
         margin: float = 0.04,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         rng: Any = None,
         verbose: bool = False,
     ) -> None:
@@ -49,6 +52,7 @@ class OverlapReliefMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
         )
         self.n_sweeps = n_sweeps
         self.jitter = jitter
@@ -66,6 +70,7 @@ class OverlapReliefMutation(MutationOperator):
         tags = top.get_tags()
 
         check_slab = bool(self.test_dist_to_slab and len(slab) > 0)
+        accept_kwargs = _accept_connected_kwargs(self, slab)
         if not _mobile_clashes(
             top,
             blmin=self.blmin,
@@ -73,11 +78,11 @@ class OverlapReliefMutation(MutationOperator):
             test_dist_to_slab=check_slab,
             use_tags=self.use_tags,
             system_type=self.system_type,
+            split_tag_zero=accept_kwargs["split_tag_zero"],
         ):
             return None
 
         use_mic = bool(self._policy.uses_surface) and bool(np.any(pbc))
-        accept_kwargs = _accept_connected_kwargs(self, slab)
         accept_kwargs["use_mic"] = use_mic
         check_conn = bool(
             accept_kwargs["check_connectivity"]
@@ -87,6 +92,14 @@ class OverlapReliefMutation(MutationOperator):
                 connectivity_factor=accept_kwargs["connectivity_factor"],
             )
         )
+        if self.blmin and not is_blmin_projectable(
+            numbers,
+            self.blmin,
+            slab_numbers=slab.get_atomic_numbers() if check_slab else None,
+            check_connectivity=check_conn,
+            connectivity_factor=accept_kwargs["connectivity_factor"],
+        ):
+            return None
         repaired_positions = project_steric_and_connectivity(
             original_positions,
             numbers,
@@ -95,6 +108,7 @@ class OverlapReliefMutation(MutationOperator):
             pbc=pbc,
             tags=tags,
             use_tags=self.use_tags,
+            split_tag_zero=accept_kwargs["split_tag_zero"],
             slab=slab if check_slab else None,
             test_dist_to_slab=check_slab,
             use_mic=use_mic,
@@ -135,8 +149,11 @@ class OverlapReliefMutation(MutationOperator):
         for _ in range(n_jitter_tries):
             trial_positions = repaired_positions.copy()
             if self.use_tags:
-                for tag in np.unique(tags):
-                    select = np.where(tags == tag)[0]
+                eff_tags = (
+                    _expand_atomic_tag_zero(tags) if self.split_core_tag else tags
+                )
+                for tag in np.unique(eff_tags):
+                    select = np.where(eff_tags == tag)[0]
                     trial_positions[select] += self.rng.normal(
                         0.0,
                         self.jitter,

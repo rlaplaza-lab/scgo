@@ -93,9 +93,9 @@ def simple_go(
     atoms: Atoms,
     output_dir: str,
     rng: np.random.Generator,
-    niter: int = 1,
+    niter: int | str = 1,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = DEFAULT_LOCAL_RELAX_STEPS,
+    niter_local_relaxation: int | str = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = LBFGS,
     verbosity: int = 1,
     run_id: str | None = None,
@@ -156,7 +156,18 @@ def simple_go(
     validate_atoms(atoms)
     calculator = validate_calculator_attached(atoms, "simple optimization")
     validate_positive("fmax", fmax, strict=True)
+    from scgo.constants import is_auto_sentinel
+    from scgo.utils.helpers import auto_niter_local_relaxation
+
+    if is_auto_sentinel(niter_local_relaxation, include_none=False):
+        niter_local_relaxation = auto_niter_local_relaxation(
+            atoms.get_chemical_symbols(),
+            system_type=system_type,
+            fmax=float(fmax),
+            adsorbate_definition=adsorbate_definition,
+        )
     validate_integer("niter_local_relaxation", niter_local_relaxation)
+    niter_local_relaxation = int(niter_local_relaxation)
     validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     rng = ensure_rng_or_create(rng)
 
@@ -249,6 +260,18 @@ def simple_go(
 
         is_valid = True
         try:
+            n_slab_deposit: int | None = None
+            from scgo.system_types.policy import get_system_policy
+
+            if (
+                get_system_policy(system_type).slab_is_search_target
+                and surface_config is not None
+            ):
+                from scgo.surface.partition import resolve_slab_search_partition
+
+                n_slab_deposit = int(
+                    resolve_slab_search_partition(surface_config).n_fixed
+                )
             validate_minimum_structure(
                 a_optimized,
                 system_type=system_type,
@@ -262,6 +285,7 @@ def simple_go(
                     allow_cluster_fragmentation=allow_cluster_fragmentation,
                     allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
                     enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+                    n_slab_deposit=n_slab_deposit,
                     target_point_group=target_point_group,
                     symmetry_tol=symmetry_tol,
                     symmetry_rmsd_max=symmetry_rmsd_max,

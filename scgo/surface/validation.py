@@ -276,8 +276,16 @@ def _mobile_indices_touch_slab(
     pbc = np.asarray(combined.pbc, dtype=bool)
     effective_pbc = pbc & (np.linalg.norm(cell, axis=1) > 1e-12)
     if use_mic and bool(effective_pbc.any()):
-        slab_query_pos = wrap_positions(slab_pos, cell, pbc=effective_pbc)
-        mob_query_pos = wrap_positions(mob_pos, cell, pbc=effective_pbc)
+        work_cell = cell.copy()
+        pbc_axes = [k for k in range(3) if effective_pbc[k]]
+        if len(pbc_axes) == 2:
+            from scgo.utils.geometry_math import gauss_reduce_2d_vectors
+
+            red_vecs, _ = gauss_reduce_2d_vectors(work_cell[pbc_axes])
+            work_cell[pbc_axes[0]] = red_vecs[0]
+            work_cell[pbc_axes[1]] = red_vecs[1]
+        slab_query_pos = wrap_positions(slab_pos, work_cell, pbc=effective_pbc)
+        mob_query_pos = wrap_positions(mob_pos, work_cell, pbc=effective_pbc)
         shifts = np.asarray(
             list(
                 itertools.product(
@@ -286,7 +294,7 @@ def _mobile_indices_touch_slab(
             ),
             dtype=float,
         )
-        disps = shifts @ cell
+        disps = shifts @ work_cell
         slab_tree_pos = (slab_query_pos[None, :, :] + disps[:, None, :]).reshape(-1, 3)
         slab_tree_j = np.tile(np.arange(len(slab_query_pos), dtype=int), len(shifts))
     else:

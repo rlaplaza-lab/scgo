@@ -416,5 +416,6 @@ def compute_uma_analytical_hessian(
         n,
         device=device,
         results_to_clear=getattr(hess_calc, "results", None),
+        calculator_to_reset=hess_calc,
         modules_to_zero_grad=(pred_model,) if pred_model is not None else (),
     )

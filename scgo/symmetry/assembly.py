@@ -21,6 +21,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius_by_z
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
+    CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
 from scgo.symmetry.analyze import ClusterSymmetry, analyze_positions
@@ -31,6 +32,10 @@ from scgo.symmetry.policy import (
     contains_required_point_group,
     normalize_point_group,
     require_point_group_label,
+)
+from scgo.system_types.connectivity_factor import (
+    ConnectivityFactorInput,
+    NormalizedConnectivityFactor,
 )
 from scgo.utils.logging import get_logger
 
@@ -119,6 +124,9 @@ def _build_linear_axial_cluster(
     tol: float,
     validate_fn: Callable[[Atoms], bool] | None,
     apply_tags: bool = True,
+    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms:
     """Constructive 1D axial builder along z-hat for ``Cinfv`` and ``Dinfh``."""
     pg = require_point_group_label(point_group)
@@ -197,6 +205,8 @@ def _build_linear_axial_cluster(
                 tol=tol,
                 validate_fn=validate_fn,
                 apply_tags=apply_tags,
+                clash_factor=clash_factor,
+                connectivity_factor=connectivity_factor,
             )
         except SCGOValidationError:
             continue
@@ -779,13 +789,22 @@ def _finalize_symmetric_atoms(
     tol: float,
     validate_fn: Callable[[Atoms], bool] | None,
     apply_tags: bool = True,
+    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms:
     """Cell, center, PG check, optional validate, and symmetry tags."""
     atoms = Atoms(symbols=symbols, positions=xyz)
     atoms.set_cell([cell_side, cell_side, cell_side])
     atoms.center()
     sym = _ensure_assembled_point_group(zs, atoms, point_group, tol=tol)
-    if not child_geometry_ok(atoms, start=0, end=len(atoms)):
+    if not child_geometry_ok(
+        atoms,
+        start=0,
+        end=len(atoms),
+        clash_factor=clash_factor,
+        connectivity_factor=connectivity_factor,
+    ):
         raise SCGOValidationError("assembled cluster is not connected")
     if validate_fn is not None and not validate_fn(atoms):
         raise SCGOValidationError("validate_fn rejected assembled cluster")
@@ -851,6 +870,9 @@ def _try_build_via_wyckoff(
     plan_budget_cap: int | None = None,
     apply_tags: bool = True,
     enable_pack_search: bool = True,
+    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms | None:
     """Construct via ``wyckoff_plans`` + AU sampling, or ``None`` if exhausted."""
     pg = require_point_group_label(point_group)
@@ -939,6 +961,8 @@ def _try_build_via_wyckoff(
                     tol=tol,
                     validate_fn=validate_fn,
                     apply_tags=apply_tags,
+                    clash_factor=clash_factor,
+                    connectivity_factor=connectivity_factor,
                 )
                 pool.append(atoms)
                 if len(pool) >= target_pool:
@@ -1005,6 +1029,8 @@ def _try_build_via_wyckoff(
                     tol=tol,
                     validate_fn=validate_fn,
                     apply_tags=apply_tags,
+                    clash_factor=clash_factor,
+                    connectivity_factor=connectivity_factor,
                 )
             except SCGOValidationError:
                 continue
@@ -1133,6 +1159,9 @@ def build_wyckoff_cluster(
     plan_budget_cap: int | None = 8,
     apply_tags: bool = False,
     enable_pack_search: bool = False,
+    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms | None:
     """Build via Wyckoff plans only (no SubgroupAssembly). ``None`` on failure.
 
@@ -1160,6 +1189,8 @@ def build_wyckoff_cluster(
                 tol=tol,
                 validate_fn=validate_fn,
                 apply_tags=apply_tags,
+                clash_factor=clash_factor,
+                connectivity_factor=connectivity_factor,
             )
         except SCGOValidationError:
             return None
@@ -1176,6 +1207,8 @@ def build_wyckoff_cluster(
         plan_budget_cap=plan_budget_cap,
         apply_tags=apply_tags,
         enable_pack_search=enable_pack_search,
+        clash_factor=clash_factor,
+        connectivity_factor=connectivity_factor,
     )
 
 
@@ -1189,6 +1222,9 @@ def build_symmetric_cluster(
     max_attempts: int = 50,
     displace_scale: float | None = None,
     validate_fn: Callable[[Atoms], bool] | None = None,
+    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms:
     """Build a cluster with ``point_group`` via Wyckoff plans or SubgroupAssembly.
 
@@ -1215,11 +1251,19 @@ def build_symmetric_cluster(
             tol=tol,
             validate_fn=validate_fn,
             apply_tags=True,
+            clash_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
         )
     if pg == "C1" or (pg == "Kh" and n == 1):
         from scgo.initialization.random_spherical import random_spherical
 
-        atoms = random_spherical(symbols, cell_side=cell_side, rng=rng)
+        atoms = random_spherical(
+            symbols,
+            cell_side=cell_side,
+            rng=rng,
+            min_distance_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
+        )
         return _finalize_symmetric_atoms(
             zs,
             symbols,
@@ -1228,6 +1272,8 @@ def build_symmetric_cluster(
             cell_side=cell_side,
             tol=tol,
             validate_fn=validate_fn,
+            clash_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
         )
     target_nn = _typical_bond(zs)
     scale = max(1.0, 0.6 * (n ** (1.0 / 3.0)) * target_nn)
@@ -1243,6 +1289,8 @@ def build_symmetric_cluster(
         target_nn=target_nn,
         max_attempts=max(max_attempts, 48),
         validate_fn=validate_fn,
+        clash_factor=clash_factor,
+        connectivity_factor=connectivity_factor,
     )
     if wyckoff_atoms is not None:
         return wyckoff_atoms
@@ -1287,6 +1335,8 @@ def build_symmetric_cluster(
                 cell_side=cell_side,
                 tol=tol,
                 validate_fn=validate_fn,
+                clash_factor=clash_factor,
+                connectivity_factor=connectivity_factor,
             )
         except (SCGOValidationError, ValueError, RuntimeError) as exc:
             last_err = exc

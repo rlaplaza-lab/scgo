@@ -132,13 +132,26 @@ def steric_deficit(
     positions: Any,
     atomic_numbers: Any,
     blmin: Mapping[tuple[int, int], float],
+    *,
+    cell: Any = None,
+    pbc: Any = None,
 ) -> float:
     """Sum of blmin violations within a single structure (lower is better)."""
     n_atoms = len(positions)
     if n_atoms <= 1:
         return 0.0
 
-    distances = pdist(positions)
+    if cell is not None and pbc is not None and bool(np.any(pbc)):
+        d_mat = pairwise_distances(
+            np.asarray(positions, dtype=float),
+            cell=cell,
+            pbc=pbc,
+            use_mic=True,
+            require_any_pbc=True,
+        )
+        distances = d_mat[np.triu_indices(n_atoms, k=1)]
+    else:
+        distances = pdist(positions)
     numbers = np.asarray(atomic_numbers, dtype=int)
     unique = tuple(sorted({int(z) for z in numbers}))
     z_to_i, _, table = _blmin_lookup(unique, unique, blmin, symmetric=True)

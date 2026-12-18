@@ -32,6 +32,7 @@ from scgo.pair_selection_defaults import (
     resolve_max_endpoint_mismatch,
     resolve_pair_selection_gates,
 )
+from scgo.param_presets import default_energy_gap_threshold
 from scgo.surface.validation import (
     validate_stored_mobile_partition_metadata,
     validate_stored_slab_adsorbate_metadata,
@@ -240,7 +241,7 @@ def load_minima_by_composition(
 def select_structure_pairs(
     minima: list[tuple[float, Atoms]],
     max_pairs: int | None = None,
-    energy_gap_threshold: float | None = None,
+    energy_gap_threshold: float | str | None = None,
     similarity_tolerance: float = DEFAULT_COMPARATOR_TOL,
     similarity_pair_cor_max: float | str | None = "auto",
     surface_aware: bool = False,
@@ -391,6 +392,16 @@ def select_structure_pairs(
         )
     )
     eff_sys_type = system_type if system_type is not None else inferred_sys_type
+    resolved_energy_gap_threshold: float | None
+    if is_auto_sentinel(energy_gap_threshold):
+        resolved_energy_gap_threshold = default_energy_gap_threshold(
+            bool(adsorbate_aware),
+            system_type=eff_sys_type,  # type: ignore[arg-type]
+        )
+    elif energy_gap_threshold is None:
+        resolved_energy_gap_threshold = None
+    else:
+        resolved_energy_gap_threshold = float(energy_gap_threshold)
     mismatch_limit = resolve_max_endpoint_mismatch(
         max_endpoint_mismatch,
         system_type=eff_sys_type,  # type: ignore[arg-type]
@@ -514,7 +525,10 @@ def select_structure_pairs(
                 continue
 
             gap = abs(energy_j - energy_i)
-            if energy_gap_threshold is not None and gap > energy_gap_threshold:
+            if (
+                resolved_energy_gap_threshold is not None
+                and gap > resolved_energy_gap_threshold
+            ):
                 if all_finite_sorted:
                     n_skipped_energy += len(minima) - j
                     break
@@ -550,6 +564,23 @@ def select_structure_pairs(
                     j,
                     cum_diff,
                     max_diff,
+                )
+                continue
+
+            if (
+                adsorbate_aware
+                and fingerprint_core
+                and mismatch_limit is not None
+                and float(max_diff) > float(mismatch_limit)
+            ):
+                n_skipped_mismatch += 1
+                logger.debug(
+                    "Skipping pair (%s, %s): endpoint mismatch too large "
+                    "(metric=%.3f Å > %.3f Å)",
+                    i,
+                    j,
+                    float(max_diff),
+                    mismatch_limit,
                 )
                 continue
 

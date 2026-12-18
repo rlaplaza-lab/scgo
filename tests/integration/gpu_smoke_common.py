@@ -12,7 +12,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import torch
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.constraints import FixAtoms, FixBondLengths
@@ -23,20 +22,27 @@ from tests.helpers import assert_e2e_minima_list
 
 
 def build_cuda_relaxer(**relaxer_kwargs: Any) -> TorchSimBatchRelaxer:
+    import torch
+
     assert torch.cuda.is_available()
     return TorchSimBatchRelaxer(**relaxer_kwargs)
 
 
 def assert_cuda_autobatcher(relaxer: TorchSimBatchRelaxer) -> None:
-    """Relaxer landed on CUDA with InFlight autobatching."""
+    """Relaxer landed on CUDA with InFlight + Binning autobatching."""
+    import torch_sim as ts
+
     assert str(relaxer.device).startswith("cuda")
-    assert "autobatcher" in relaxer._runner_kwargs
+    assert isinstance(relaxer._runner_kwargs.get("autobatcher"), ts.InFlightAutoBatcher)
+    assert isinstance(relaxer._static_batcher, ts.BinningAutoBatcher)
     model_device = getattr(relaxer.model, "device", None)
     assert model_device is not None
     assert str(model_device).startswith("cuda")
 
 
 def pt4_cluster(seed: int, *, fix_first: bool = False) -> Atoms:
+    import torch
+
     rng = torch.Generator().manual_seed(seed)
     pos = (torch.rand(4, 3, generator=rng) * 2.5).numpy()
     atoms = Atoms("Pt4", positions=pos)
@@ -252,6 +258,9 @@ def assert_gpu_run_go(
     model_kind: str,
     require_autobatcher: bool = False,
 ) -> None:
+    import torch
+    import torch_sim as ts
+
     assert torch.cuda.is_available()
     ga = params["optimizer_params"]["ga"]
     apply_smoke_ga_budget(ga)
@@ -261,7 +270,10 @@ def assert_gpu_run_go(
     assert getattr(relaxer, "model_kind", None) == model_kind
     assert str(relaxer.device).startswith("cuda")
     if require_autobatcher:
-        assert "autobatcher" in relaxer._runner_kwargs
+        assert isinstance(
+            relaxer._runner_kwargs.get("autobatcher"), ts.InFlightAutoBatcher
+        )
+        assert isinstance(relaxer._static_batcher, ts.BinningAutoBatcher)
 
     results = run_go(
         ["Pt"] * 4,

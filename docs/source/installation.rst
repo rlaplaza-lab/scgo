@@ -1,7 +1,7 @@
 Installation
 ============
 
-SCGO is on `PyPI <https://pypi.org/project/scgo/>`_. Python 3.12 or newer.
+SCGO is on `PyPI <https://pypi.org/project/scgo/>`_. Python 3.12, 3.13, or 3.14.
 SQLite needs the JSON1 extension (``pysqlite3-binary`` if your build lacks it).
 The base install includes ``libmolsymm>=3.1.0`` for point-group search.
 
@@ -18,7 +18,7 @@ machine-learning potential needs exactly one extra. Do not mix ``[mace]``,
 Current pins (see ``pyproject.toml``):
 
 - ``[mace]``: ``mace-torch==0.3.17``, ``torch-sim-atomistic[mace]==0.7.0``,
-  ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.8.0``,
+  ``e3nn==0.4.4``, ``nvalchemi-toolkit-ops[torch]==0.4.1``, ``torch>=2.8.0,<2.16``,
   ``nvidia-nccl-cu12>=2.28`` (Linux only)
 - ``[uma]``: ``fairchem-core>=2.26.0``, ``torch-sim-atomistic[fairchem]==0.7.0``
 - ``[upet]``: ``upet>=0.3.1``, ``metatomic-ase>=0.1.4``,

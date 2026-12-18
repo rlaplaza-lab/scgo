@@ -55,10 +55,9 @@ def _parse_early_mlip_extra() -> str:
 
 
 MLIP_EXTRA = _parse_early_mlip_extra()
-if MLIP_EXTRA not in ("mace", "upet"):
+if MLIP_EXTRA not in ("mace", "upet", "uma"):
     raise SystemExit(
-        f"Unsupported MLIP_EXTRA={MLIP_EXTRA!r}; expected 'mace' or 'upet' "
-        "(UMA is not run on Modal — HuggingFace auth for fairchem weights)."
+        f"Unsupported MLIP_EXTRA={MLIP_EXTRA!r}; expected 'mace', 'upet', or 'uma'."
     )
 
 
@@ -249,5 +248,21 @@ def main(mlip_extra: str = MLIP_EXTRA, marker: str = "") -> None:
         )
     if not marker.strip():
         raise SystemExit("--marker is required (pytest -m expression)")
-    code = run_gpu_tests.remote(mlip_extra, marker)
-    raise SystemExit(code)
+
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if mlip_extra == "uma" and not hf_token:
+        raise SystemExit(
+            "HF_TOKEN environment variable is required for --mlip-extra=uma "
+            "(fairchem gated HuggingFace weights)."
+        )
+
+    runner = run_gpu_tests
+    if hf_token:
+        # Inject HF_TOKEN strictly at container runtime, never into cached image layers.
+        runner = run_gpu_tests.with_options(
+            secrets=[modal.Secret.from_dict({"HF_TOKEN": hf_token})]
+        )
+
+    code = runner.remote(mlip_extra, marker)
+    if code != 0:
+        raise SystemExit(code)

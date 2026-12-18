@@ -761,6 +761,98 @@ def _surface_cluster_adsorbate_setup():
     )
 
 
+def _bare_surface_setup():
+    from scgo.surface.partition import prepare_slab_search_surface_config
+    from scgo.surface.presets import make_defected_graphite_surface_config
+
+    cfg0 = make_defected_graphite_surface_config(
+        slab_layers=2,
+        slab_repeat_xy=3,
+        vacuum=10.0,
+        n_vacancies=1,
+        seed=42,
+        structure_connectivity_factor=1.8,
+    )
+    surface_config, part = prepare_slab_search_surface_config(cfg0)
+    parent0 = _plain_atoms(surface_config.slab)
+    composition = list(part.mobile_slab_symbols)
+    n_slab = int(part.n_fixed)
+    top_z = list({int(z) for z in parent0.numbers[n_slab:]})
+    blmin = closest_distances_generator(
+        get_all_atom_types(parent0, top_z),
+        ratio_of_covalent_radii=0.7,
+    )
+    parent = _prepare_ga_parent(parent0, confid=3)
+    return (
+        parent,
+        composition,
+        len(composition),
+        blmin,
+        "surface",
+        n_slab,
+        surface_config,
+        None,
+    )
+
+
+def _surface_adsorbate_setup():
+    from scgo.algorithms.ga_common import maybe_apply_mobile_core_ads_tags
+    from scgo.surface.partition import prepare_slab_search_surface_config
+    from scgo.surface.presets import make_n_doped_graphite_surface_config
+
+    cfg0 = make_n_doped_graphite_surface_config(
+        slab_layers=2,
+        slab_repeat_xy=3,
+        vacuum=10.0,
+        n_dopants=2,
+        seed=42,
+        structure_connectivity_factor=1.8,
+    )
+    surface_config, part = prepare_slab_search_surface_config(cfg0)
+    slab = surface_config.slab.copy()
+    n_slab = int(part.n_fixed)
+    top_pos = slab.positions[n_slab:]
+    anchor_xy = top_pos[0, :2].copy()
+    top_z_max = float(np.max(top_pos[:, 2]))
+    oh = Atoms(
+        "OH",
+        positions=[
+            [float(anchor_xy[0]), float(anchor_xy[1]), top_z_max + 1.55],
+            [float(anchor_xy[0]) + 0.55, float(anchor_xy[1]), top_z_max + 2.36],
+        ],
+    )
+    combined = _plain_atoms(slab + oh)
+    ads = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    composition = list(part.mobile_slab_symbols) + ["O", "H"]
+    maybe_apply_mobile_core_ads_tags(
+        combined,
+        n_slab,
+        composition,
+        ads,
+        "surface_adsorbate",
+    )
+    top_z = list({int(z) for z in combined.numbers[n_slab:]})
+    blmin = closest_distances_generator(
+        get_all_atom_types(combined, top_z),
+        ratio_of_covalent_radii=0.7,
+    )
+    parent = _prepare_ga_parent(combined, confid=4)
+    return (
+        parent,
+        composition,
+        len(composition),
+        blmin,
+        "surface_adsorbate",
+        n_slab,
+        surface_config,
+        ads,
+    )
+
+
 def _mutation_ten_of_ten(
     op_name: str,
     name_map: dict[str, int],
@@ -808,18 +900,37 @@ def _mutation_ten_of_ten(
         if cand is None:
             failures.append(f"run {run}: operator returned None")
             continue
+        val_n_slab = (
+            len(surface_config.slab)
+            if (
+                surface_config is not None
+                and system_type in {"surface", "surface_adsorbate"}
+            )
+            else n_slab
+        )
+        n_slab_dep = n_slab if system_type in {"surface", "surface_adsorbate"} else None
+        eff_cf = (
+            connectivity_factor
+            if connectivity_factor is not None
+            else (
+                surface_config.structure_connectivity_factor
+                if surface_config is not None
+                else None
+            )
+        )
         try:
             validate_minimum_structure(
                 cand,
                 system_type=system_type,
                 surface_config=surface_config,
-                n_slab=n_slab,
+                n_slab=val_n_slab,
                 adsorbate_definition=adsorbate_definition,
                 validation=StructureValidationPolicy(
-                    connectivity_factor=connectivity_factor,
+                    connectivity_factor=eff_cf,
                     allow_cluster_fragmentation=allow_cluster_fragmentation,
                     allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
                     enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+                    n_slab_deposit=n_slab_dep,
                 ),
             )
         except (ValueError, SCGOValidationError) as exc:
@@ -842,6 +953,8 @@ def _mutation_ten_of_ten(
         (_surface_cluster_setup, frozenset()),
         (_gas_cluster_adsorbate_setup, frozenset()),
         (_surface_cluster_adsorbate_setup, frozenset()),
+        (_bare_surface_setup, frozenset({"in_plane_rotate"})),
+        (_surface_adsorbate_setup, frozenset()),
     ],
 )
 def test_mutation_operators_pass_full_gate_ten_of_ten(setup, excluded) -> None:
@@ -860,8 +973,12 @@ def test_mutation_operators_pass_full_gate_ten_of_ten(setup, excluded) -> None:
         adsorbate_definition=ads,
         flattening_thickness_factor=0.5,
     )
-    assert "permutation" not in name_map
-    if system_type == "gas_cluster":
+    if system_type == "surface_adsorbate":
+        # Heterogeneous mobile block (C + N + O + H) allows alloy permutation.
+        pass
+    else:
+        assert "permutation" not in name_map
+    if system_type in {"gas_cluster", "surface", "surface_adsorbate"}:
         assert "mirror" not in name_map
     else:
         assert "mirror" in name_map

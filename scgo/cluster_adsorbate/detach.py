@@ -283,7 +283,9 @@ class FragmentDetachMutation(_FragmentMutation):
         if len(site_layer) == 0:
             return None
         sites = _filter_spillover_sites(
-            _outward_slab_site_candidates(site_layer, axis),
+            _outward_slab_site_candidates(
+                site_layer, axis, connectivity_factor=connectivity_factor
+            ),
             core=mobile[tags == 0],
             slab=slab,
             fragment=fragment_tmpl,

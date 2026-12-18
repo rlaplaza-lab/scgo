@@ -20,25 +20,41 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  build:
+    name: Build sdist and wheel
     if: github.event.inputs.confirm == 'publish'
     runs-on: ubuntu-latest
-    environment: ${{ github.event.inputs.target }}
-    permissions:
-      id-token: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
 
       - name: Read package version
         id: version
         run: |
           VERSION=$(python -c "import pathlib, re; m=re.search(r'^__version__ = \"([^\"]+)\"', pathlib.Path('scgo/_version.py').read_text(), re.M); assert m, 'scgo._version.__version__ not found'; print(m.group(1))")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Publishing scgo $VERSION to ${{ github.event.inputs.target }}"
+          echo "Preparing scgo $VERSION for ${{ github.event.inputs.target }}"
+
+      - name: Verify release ref for PyPI
+        if: github.event.inputs.target == 'pypi'
+        env:
+          GIT_REF: ${{ github.ref }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          case "${GIT_REF}" in
+            refs/heads/main|"refs/tags/${VERSION}"|"refs/tags/v${VERSION}")
+              echo "Verified PyPI release ref: ${GIT_REF}"
+              ;;
+            *)
+              echo "Refusing PyPI upload from ${GIT_REF}; expected refs/heads/main, refs/tags/${VERSION}, or refs/tags/v${VERSION}." >&2
+              exit 1
+              ;;
+          esac
 
       - name: Require CHANGELOG heading for version
         env:
@@ -58,25 +74,115 @@ jobs:
           print(f"CHANGELOG.md has ## {version}")
           PY
 
-      - name: Build sdist and wheel
-        run: |
-          python -m pip install --upgrade pip build
-          python -m build
-
-      - name: Verify distributions
-        run: |
-          python -m pip install twine
-          twine check dist/*
-
-      - name: Smoke-install wheel
+      - name: Build sdist and universal wheel
         env:
           VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          rm -rf dist build
+          python -m pip install --upgrade pip build twine
+          python -m build
+          test -f "dist/scgo-${VERSION}-py3-none-any.whl"
+          test -f "dist/scgo-${VERSION}.tar.gz"
+          python - <<'PY'
+          import os
+          import zipfile
+
+          version = os.environ["VERSION"]
+          whl = f"dist/scgo-{version}-py3-none-any.whl"
+          with zipfile.ZipFile(whl) as zf:
+              top_level = zf.read(f"scgo-{version}.dist-info/top_level.txt").decode().split()
+              assert top_level == ["scgo"], f"Unexpected wheel top_level.txt: {top_level}"
+              leaked = [
+                  n
+                  for n in zf.namelist()
+                  if not n.startswith(("scgo/", f"scgo-{version}.dist-info/"))
+              ]
+              assert not leaked, f"Non-scgo files leaked into wheel: {leaked[:10]}"
+          PY
+          twine check --strict dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 5
+
+  smoke-test:
+    name: Smoke-test wheel (Python ${{ matrix.python-version }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Install and smoke-verify wheel out of tree
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           python -m venv .publish-smoke
           .publish-smoke/bin/python -m pip install --upgrade pip
           .publish-smoke/bin/python -m pip install dist/*.whl
-          .publish-smoke/bin/python -c "import scgo; assert scgo.__version__ == '${VERSION}', (scgo.__version__, '${VERSION}')"
-          echo "Installed scgo ${VERSION} from wheel"
+          .publish-smoke/bin/python - <<'PY'
+          import os
+          import pathlib
+          import sqlite3
+          import sys
+          import tempfile
+
+          import molsymm  # noqa: F401
+          import scgo
+          from scgo import run_go
+          from scgo.param_presets import get_testing_params
+
+          expected = os.environ["VERSION"]
+          assert scgo.__version__ == expected, (scgo.__version__, expected)
+          scgo_root = pathlib.Path(scgo.__file__).resolve().parent
+          assert "site-packages" in scgo_root.parts, scgo_root
+          d3_ref = scgo_root / "calculators" / "data" / "dftd3_reference.npz"
+          assert d3_ref.is_file(), f"Missing packaged data file: {d3_ref}"
+
+          with sqlite3.connect(":memory:") as conn:
+              val = conn.execute("SELECT json_extract('{\"a\": 42}', '$.a')").fetchone()
+              assert val is not None and val[0] == 42
+
+          with tempfile.TemporaryDirectory() as tmp:
+              res = run_go(
+                  ["Pt", "Pt"],
+                  params=get_testing_params(),
+                  seed=42,
+                  system_type="gas_cluster",
+                  output_dir=tmp,
+              )
+              assert len(res) >= 1
+          print(f"Verified scgo {expected} wheel on Python {sys.version.split()[0]}")
+          PY
+
+  publish:
+    name: Upload to ${{ github.event.inputs.target }}
+    needs: [build, smoke-test]
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.target }}
+    permissions:
+      id-token: write
+    steps:
+      - name: Download verified distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
 
       - name: Publish to PyPI
         if: github.event.inputs.target == 'pypi'

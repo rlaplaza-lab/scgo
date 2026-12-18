@@ -37,6 +37,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.geometry import wrap_positions
 from scipy.spatial.distance import cdist
 
 from scgo.ase_ga_patches._tag_gather import (
@@ -45,6 +46,7 @@ from scgo.ase_ga_patches._tag_gather import (
 )
 from scgo.initialization.steric_scoring import _blmin_matrix
 from scgo.system_types import SystemType
+from scgo.utils.geometry_math import gauss_reduce_2d_vectors
 
 
 def _pbc_neighbour_ranges(
@@ -100,6 +102,56 @@ def _max_blmin_cutoff(blmin: dict) -> float:
     return float(max(blmin.values()))
 
 
+def _prepare_reduced_pbc_cell(
+    cell: Any, pbc: Any
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Return ``(reduced_cell, effective_pbc, has_pbc)`` with 2D Gauss-reduced periodic axes."""
+    cell_arr = np.asarray(cell, dtype=float)
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    if cell_arr.shape != (3, 3) or pbc_arr.size != 3:
+        return cell_arr, pbc_arr, False
+    eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > 1e-12)
+    has_pbc = bool(np.any(eff_pbc))
+    if not has_pbc:
+        return cell_arr, eff_pbc, False
+    work_cell = cell_arr.copy()
+    pbc_axes = [k for k in range(3) if eff_pbc[k]]
+    if len(pbc_axes) == 2:
+        red_vecs, _ = gauss_reduce_2d_vectors(work_cell[pbc_axes])
+        work_cell[pbc_axes[0]] = red_vecs[0]
+        work_cell[pbc_axes[1]] = red_vecs[1]
+    return work_cell, eff_pbc, True
+
+
+def _wrap_periodic_positions(
+    positions: np.ndarray,
+    cell_arr: np.ndarray,
+    eff_pbc: np.ndarray,
+    has_pbc: bool,
+    *,
+    tags: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fold periodic coordinates into ``[0, 1)`` while keeping ``tag != 0`` moieties rigid."""
+    pos = np.asarray(positions, dtype=float)
+    if not has_pbc or len(pos) == 0:
+        return pos
+    if tags is None:
+        return np.asarray(wrap_positions(pos, cell_arr, pbc=eff_pbc), dtype=float)
+    out = pos.copy()
+    tag_arr = np.asarray(tags, dtype=int)
+    zero_mask = tag_arr == 0
+    if bool(np.any(zero_mask)):
+        out[zero_mask] = wrap_positions(out[zero_mask], cell_arr, pbc=eff_pbc)
+    for t_val in np.unique(tag_arr[~zero_mask]):
+        grp = np.flatnonzero(tag_arr == int(t_val))
+        if len(grp) == 0:
+            continue
+        anchor = out[grp[0] : grp[0] + 1]
+        wrapped_anchor = wrap_positions(anchor, cell_arr, pbc=eff_pbc)
+        out[grp] += wrapped_anchor[0] - anchor[0]
+    return out
+
+
 class SlabClashChecker:
     """Pre-computes and caches slab positions (with PBC images) for fast clash screening.
 
@@ -127,13 +179,17 @@ class SlabClashChecker:
     ) -> None:
         self._num_slab = np.asarray(slab_numbers, dtype=int)
 
-        # Build all PBC image displacements once using exact cell-altitude stencil bounds.
-        slab_pos = np.asarray(slab_positions, dtype=float)
-        cell_arr = np.asarray(cell, dtype=float)
-        neighbours = _pbc_neighbour_ranges(pbc, cell_arr, _max_blmin_cutoff(blmin))
+        # Build all PBC image displacements once using Gauss-reduced cell + altitude bounds.
+        slab_pos_raw = np.asarray(slab_positions, dtype=float)
+        work_cell, eff_pbc, has_pbc = _prepare_reduced_pbc_cell(cell, pbc)
+        self._eff_cell = work_cell
+        self._eff_pbc = eff_pbc
+        self._has_pbc = has_pbc
+        slab_pos = _wrap_periodic_positions(slab_pos_raw, work_cell, eff_pbc, has_pbc)
+        neighbours = _pbc_neighbour_ranges(eff_pbc, work_cell, _max_blmin_cutoff(blmin))
         images: list[np.ndarray] = []
         for nx, ny, nz in itertools.product(*neighbours):
-            displacement = cell_arr.T @ np.array([nx, ny, nz], dtype=float)
+            displacement = work_cell.T @ np.array([nx, ny, nz], dtype=float)
             images.append(slab_pos + displacement)
         # Shape: (n_images * N_slab, 3) – pre-expanded for a single cdist call.
         self._slab_expanded = np.vstack(images)  # (n_images * N_slab, 3)
@@ -157,10 +213,14 @@ class SlabClashChecker:
             Cartesian positions of the mobile atoms.
         """
         mob_num = np.asarray(mobile_numbers, dtype=int)
-        mob_pos = np.asarray(mobile_positions, dtype=float)
+        mob_pos_raw = np.asarray(mobile_positions, dtype=float)
 
-        if len(mob_pos) == 0 or len(self._slab_expanded) == 0:
+        if len(mob_pos_raw) == 0 or len(self._slab_expanded) == 0:
             return False
+
+        mob_pos = _wrap_periodic_positions(
+            mob_pos_raw, self._eff_cell, self._eff_pbc, self._has_pbc
+        )
 
         # One cdist over all PBC images of the slab – vectorised, no Python loop
         # over images. Shape: (N_mobile, n_images, N_slab).
@@ -185,19 +245,20 @@ def mobile_too_close_no_copy(
     arrays and avoids the ``atoms.copy()`` inside that function.
     """
     num = np.asarray(numbers, dtype=int)
-    pos = np.asarray(positions, dtype=float)
-    n = len(pos)
+    pos_raw = np.asarray(positions, dtype=float)
+    n = len(pos_raw)
     if n < 2:
         return False
 
-    cell_arr = np.asarray(cell, dtype=float)
+    work_cell, eff_pbc, has_pbc = _prepare_reduced_pbc_cell(cell, pbc)
+    pos = _wrap_periodic_positions(pos_raw, work_cell, eff_pbc, has_pbc)
     req_matrix = _blmin_matrix(num, blmin)
     diag_idx = np.diag_indices(n)
     max_req = float(np.max(req_matrix)) if req_matrix.size else 0.0
-    neighbours = _pbc_neighbour_ranges(pbc, cell_arr, max_req)
+    neighbours = _pbc_neighbour_ranges(eff_pbc, work_cell, max_req)
 
     for nx, ny, nz in itertools.product(*neighbours):
-        displacement = cell_arr.T @ np.array([nx, ny, nz], dtype=float)
+        displacement = work_cell.T @ np.array([nx, ny, nz], dtype=float)
         pos_new = pos + displacement
         dists = cdist(pos, pos_new)
         if nx == 0 and ny == 0 and nz == 0:
@@ -213,13 +274,15 @@ def mobile_too_close_tagged(
     blmin: dict,
     *,
     system_type: SystemType,
+    split_tag_zero: bool = True,
 ) -> bool:
     """Mobile self-clash when use_tags=True.
 
-    Makes a shallow copy so that ``gather_atoms_by_tag`` does not mutate the
-    child that will later be used in ``self.slab + child``. This preserves
-    the semantics of ``atoms_too_close(child, blmin, use_tags=True)`` which
-    also copies before gathering.
+    When ``split_tag_zero=True`` (the default for mutable core / mobile-slab
+    ``tag == 0`` atoms), only intra-moiety ``tag != 0`` pairs and self-pairs are
+    exempted from ``blmin``, so all ``(tag=0, tag=0)`` inter-atom distances are
+    checked. Pass ``split_tag_zero=False`` only when ``tag == 0`` represents a
+    frozen rigid core block.
     """
     gathered = child_atoms.copy()
     gathered.set_constraint()
@@ -230,24 +293,31 @@ def mobile_too_close_tagged(
     pbc = gathered.get_pbc()
     cell = gathered.get_cell()
     numbers = np.asarray(gathered.get_atomic_numbers(), dtype=int)
-    positions = np.asarray(gathered.get_positions(), dtype=float)
+    raw_positions = np.asarray(gathered.get_positions(), dtype=float)
     tags = np.asarray(gathered.get_tags(), dtype=int)
-    n = len(positions)
+    n = len(raw_positions)
     if n < 2:
         return False
 
-    cell_arr = np.asarray(cell, dtype=float)
+    work_cell, eff_pbc, has_pbc = _prepare_reduced_pbc_cell(cell, pbc)
+    positions = _wrap_periodic_positions(
+        raw_positions, work_cell, eff_pbc, has_pbc, tags=tags
+    )
     req_matrix = _blmin_matrix(numbers, blmin)
-    same_tag = tags[:, None] == tags[None, :]
+    if split_tag_zero:
+        same_moiety = (tags[:, None] == tags[None, :]) & (tags[:, None] != 0)
+        np.fill_diagonal(same_moiety, True)
+    else:
+        same_moiety = tags[:, None] == tags[None, :]
     max_req = float(np.max(req_matrix)) if req_matrix.size else 0.0
-    neighbours = _pbc_neighbour_ranges(pbc, cell_arr, max_req)
+    neighbours = _pbc_neighbour_ranges(eff_pbc, work_cell, max_req)
 
     for nx, ny, nz in itertools.product(*neighbours):
-        displacement = cell_arr.T @ np.array([nx, ny, nz], dtype=float)
+        displacement = work_cell.T @ np.array([nx, ny, nz], dtype=float)
         pos_new = positions + displacement
         dists = cdist(positions, pos_new)
         if nx == 0 and ny == 0 and nz == 0:
-            dists[same_tag] = np.inf
+            dists[same_moiety] = np.inf
         if bool(np.any(dists < req_matrix)):
             return True
     return False

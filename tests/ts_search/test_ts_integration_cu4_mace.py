@@ -171,27 +171,11 @@ def test_full_workflow_cu4_mace_database_persistence(tmp_path):
     assert len(ts_results) == 3, (
         f"Expected 3 NEB runs (max_pairs=3), got {len(ts_results)}"
     )
-    # If no successful TS runs were produced, accept environment-dependent
-    # failures such as CUDA OOM or endpoint-detection and skip detailed
-    # barrier/tagging assertions.
-    if not successful_results:
-        errs = [str(r.get("error") or "").lower() for r in ts_results]
-        if all("out of memory" in e or "outofmemory" in e for e in errs if e):
-            pytest.skip(
-                "GPU out-of-memory in this environment; cannot validate MACE TS results"
-            )
-        if any("endpoint" in e for e in errs if e):
-            pytest.skip(
-                "All NEB runs were endpoint-detected; no successful TS to validate"
-            )
-        # vesin-torch API mismatch: periodic expects bool but receives tensor
-        if any("periodic" in e and "bool" in e and "tensor" in e for e in errs if e):
-            pytest.skip(
-                "vesin periodic/tensor type mismatch in this environment; "
-                "use torch-sim with alchemiops (nvalchemi-toolkit-ops) or avoid vesin"
-            )
-        # Otherwise fail because there were unexpected errors
-        assert False, f"No successful TS runs and unexpected failure reasons: {errs}"
+    # Require at least one successful TS run from the 3 Cu4 isomer pairs.
+    assert len(successful_results) >= 1, (
+        "Expected at least 1 successful Cu4 MACE TS run, got 0; errors: "
+        f"{[r.get('error') for r in ts_results]}"
+    )
 
     # If there are successful runs, ensure at least one barrier was calculated
     assert len(barriers) > 0, "Expected at least one energy barrier to be calculated"

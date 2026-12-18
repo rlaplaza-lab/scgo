@@ -28,10 +28,7 @@ from scgo.surface.deposition import (
     _exposed_deposited_core_sites,
     _outward_slab_site_candidates,
 )
-from scgo.surface.validation import (
-    layer_stacking_cutoff_from_template,
-    validate_supported_cluster_deposit,
-)
+from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types.structure_validation import StructureValidationPolicy
 
 
@@ -94,7 +91,9 @@ class FragmentRepositionMutation(_FragmentMutation):
         if is_slab_target:
             site_core_for_sites = metal_core
             precomputed_sites = _outward_slab_site_candidates(
-                metal_core, self.surface_normal_axis
+                metal_core,
+                self.surface_normal_axis,
+                connectivity_factor=connectivity_factor,
             )
         elif len(slab) > 0:
             site_core_for_sites = metal_core.copy()
@@ -161,13 +160,9 @@ class FragmentRepositionMutation(_FragmentMutation):
                 deposit_n_slab = len(slab)
                 deposit_n_core = int(self.adsorbate_definition.n_core)
                 deposit_validation = None
-            stacking_cutoff = layer_stacking_cutoff_from_template(
-                combined[:deposit_n_slab],
-                len(slab),
-                surface_normal_axis=self.surface_normal_axis,
-                connectivity_factor=connectivity_factor,
-                use_mic=use_mic,
-            )
+            # Repositioned adsorbates must form direct covalent contact with
+            # the slab/cluster rather than passing under a vdW interlayer cutoff.
+            stacking_cutoff = None
             ok, _msg = validate_supported_cluster_deposit(
                 combined,
                 deposit_n_slab,

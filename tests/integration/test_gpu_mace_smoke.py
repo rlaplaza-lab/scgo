@@ -6,13 +6,18 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from ase import Atoms
 
 from tests.integration.gpu_smoke_common import (
+    assert_analytical_hessian_matches_fd_and_geodesic,
     assert_cuda_autobatcher,
     assert_fixatoms_and_fixbondlengths_gpu,
     assert_gpu_run_go,
+    assert_parallel_nebbatch_matches_serial_ase_neb,
+    assert_pt_adatom_hop_ts_vibrations_gpu,
     assert_relax_batch,
     build_cuda_relaxer,
+    build_stretched_pt3oh_fixture,
     ethanol_molecule,
     pt4_distorted,
 )
@@ -183,3 +188,75 @@ def test_mace_graphite_stacking_and_defected_relaxation_gpu() -> None:
     assert_graphite_stacking_and_defected_relaxation_gpu(
         calc, relaxer, backend_label="MACE"
     )
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_mace
+def test_mace_parallel_nebbatch_matches_serial_ase_neb_gpu(
+    cu3_triangle: Atoms, cu3_linear: Atoms, cu3_bent: Atoms
+) -> None:
+    """Two distinct Cu3 bands through GPU relax_neb_bands match serial ASE MACE NEB."""
+    from scgo.calculators.mace_helpers import MACE
+    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+
+    relaxer = TorchSimBatchRelaxer(
+        device="cuda",
+        model_kind="mace",
+        mace_model_name="mace_matpes_0",
+        force_tol=0.05,
+        max_steps=100,
+    )
+    assert_parallel_nebbatch_matches_serial_ase_neb(
+        cu3_triangle,
+        cu3_linear,
+        cu3_bent,
+        relaxer=relaxer,
+        calc_factory=lambda: MACE(
+            model_name="mace_matpes_0",
+            device="cuda",
+            default_dtype="float64",
+        ),
+        backend_label="MACE",
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.requires_cuda
+@pytest.mark.requires_mace
+def test_mace_hessian_and_pt_adatom_hop_ts_vibrations_gpu(
+    tmp_path: Path,
+) -> None:
+    """MACE (+ r2SCAN-D3) analytical Hessian matches central FD/geodesic and characterizes Pt adatom hop TS."""
+    from scgo.calculators.mace_helpers import MACE
+    from scgo.utils.cuda import release_gpu_memory
+
+    calc = MACE(
+        model_name="mace_matpes_0",
+        device="cuda",
+        default_dtype="float64",
+        dispersion_xc="r2scan",
+    )
+    h_f64 = assert_analytical_hessian_matches_fd_and_geodesic(
+        calc,
+        fd_delta=1e-4,
+        h_atol=1e-3,
+        geod_atol=1e-3,
+        geod_eps=1e-3,
+    )
+    del calc
+    release_gpu_memory()
+
+    pt3oh = build_stretched_pt3oh_fixture()
+    relaxer = build_cuda_relaxer(
+        **_MACE_RELAXER,
+        force_tol=0.05,
+        max_steps=150,
+        expected_max_atoms=64,
+        max_atoms_to_try=64,
+    )
+    h_rel = relaxer.get_hessian(pt3oh)
+    assert h_rel is not None
+    np.testing.assert_allclose(h_rel, h_f64, atol=1e-3)
+
+    assert_pt_adatom_hop_ts_vibrations_gpu(relaxer, tmp_path / "mace_ts")

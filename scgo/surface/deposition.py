@@ -45,7 +45,10 @@ from scgo.initialization.atomic_radii import (
     covalent_surface_layer_thickness,
     get_covalent_radius,
 )
-from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    CONNECTIVITY_FACTOR,
+)
 from scgo.metadata.atoms import get_tag
 from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types import (
@@ -59,6 +62,7 @@ from scgo.system_types import (
     resolve_connectivity_factor,
 )
 from scgo.system_types.connectivity_factor import (
+    ConnectivityFactorInput,
     bond_threshold_cross_matrix,
     bond_thresholds_to_atom,
 )
@@ -112,7 +116,11 @@ def _slab_surface_layer(
 
 
 def _outward_slab_site_candidates(
-    site_core: Atoms, axis: int
+    site_core: Atoms,
+    axis: int,
+    *,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
     """Outward adsorption sites of a slab top-layer slice.
 
@@ -124,7 +132,9 @@ def _outward_slab_site_candidates(
     has_pbc = any(bool(p) for p in site_core.get_pbc())
     if has_pbc:
         sites = get_or_compute_planar_layer_site_candidates(
-            site_core, surface_normal_axis=axis
+            site_core,
+            surface_normal_axis=axis,
+            connectivity_factor=connectivity_factor,
         )
         if count_site_candidates(sites) > 0:
             return sites
@@ -136,7 +146,9 @@ def _outward_slab_site_candidates(
         )
     if not has_pbc and count_site_candidates(sites) == 0:
         sites = get_or_compute_planar_layer_site_candidates(
-            site_core, surface_normal_axis=axis
+            site_core,
+            surface_normal_axis=axis,
+            connectivity_factor=connectivity_factor,
         )
     return sites
 
@@ -220,7 +232,7 @@ def _place_adsorbates_on_deposited_core(
     )
     if count_site_candidates(exposed_sites) == 0:
         return None
-    outer_trials = 1 if len(fragments) <= 1 else min(max(1, int(max_attempts)), 8)
+    outer_trials = min(max(1, int(max_attempts)), 32)
     for _ in range(outer_trials):
         placed = place_fragments_on_core(
             core_in_cell,
@@ -237,6 +249,8 @@ def _place_adsorbates_on_deposited_core(
             batch_site_counts=batch_site_counts,
         )
         if placed is None:
+            if len(fragments) <= 1:
+                break
             continue
         mobile_full, site_types = placed
         ads_only = mobile_full[len(core_in_cell) :]
@@ -294,7 +308,11 @@ def _build_adsorbate_fragments_on_slab(
     if site_core is None:
         site_core = _slab_surface_layer(slab, axis)
     if precomputed_sites is None:
-        precomputed_sites = _outward_slab_site_candidates(site_core, axis)
+        precomputed_sites = _outward_slab_site_candidates(
+            site_core,
+            axis,
+            connectivity_factor=ca.structure_connectivity_factor,
+        )
     resolved_bond_axis: tuple[int, int] | None
     if anchor is None or isinstance(bond_axis, _UnsetType):
         default_anchor, default_bond_axis = resolve_fragment_anchor_and_bond_axis(
@@ -862,7 +880,11 @@ def create_deposited_cluster(
                 context="create_deposited_cluster",
             )
             empty_core_site_core = _slab_surface_layer(slab, axis)
-            empty_core_sites = _outward_slab_site_candidates(empty_core_site_core, axis)
+            empty_core_sites = _outward_slab_site_candidates(
+                empty_core_site_core,
+                axis,
+                connectivity_factor=connectivity_factor,
+            )
             empty_core_anchor, empty_core_bond_axis = (
                 resolve_fragment_anchor_and_bond_axis(adsorbate_definition)
             )
@@ -967,6 +989,17 @@ def create_deposited_cluster(
                 continue
             if atoms_too_close_two_sets(core_in_cell, slab, blmin):
                 continue
+            ok_core, _ = validate_supported_cluster_deposit(
+                combine_slab_adsorbate(slab, core_in_cell),
+                n_slab,
+                surface_normal_axis=config.surface_normal_axis,
+                use_mic=bool(config.comparator_use_mic),
+                connectivity_factor=connectivity_factor,
+                n_core_mobile=None,
+                adsorbate_fragment_lengths=None,
+            )
+            if not ok_core:
+                continue
             placed_combined = _place_adsorbates_on_deposited_core(
                 core_in_cell,
                 slab,
@@ -989,7 +1022,7 @@ def create_deposited_cluster(
     # Adsorbate-only on invariant slab sites (no metal core).
     if adsorbate_definition is not None:
         assert empty_core_fragments is not None
-        ads_only_trials = min(max(1, int(config.max_placement_attempts)), 8)
+        ads_only_trials = min(max(1, int(config.max_placement_attempts)), 64)
         for _ in range(ads_only_trials):
             combined = _build_adsorbate_fragments_on_slab(
                 slab,

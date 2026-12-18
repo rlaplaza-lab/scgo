@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ dynamic = ["version"]
 description = "Global optimization of atomic clusters using ASE with Basin Hopping and Genetic Algorithms, MLIP calculators (MACE, UMA, UPET), surface/adsorbate workflows, and NEB transition-state search."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
   { name = "R. Laplaza", email = "ruben.laplaza@iiq.csic.es" },
 ]
@@ -16,11 +17,11 @@ keywords = ["computational-chemistry", "structure-optimization", "atomic-cluster
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Scientific/Engineering :: Information Analysis",
@@ -47,7 +48,7 @@ mace = [
     "mace-torch==0.3.17",
     "nvalchemi-toolkit-ops[torch]==0.4.1",
     "nvidia-nccl-cu12>=2.28; sys_platform == 'linux'",
-    "torch>=2.8.0",
+    "torch>=2.8.0,<2.16",
     "torch-sim-atomistic[mace]==0.7.0",
 ]
 uma = [
@@ -72,8 +73,8 @@ dev = [
 ]
 
 
-[tool.setuptools]
-packages = { find = {} }
+[tool.setuptools.packages.find]
+include = ["scgo*"]
 
 [tool.setuptools.package-data]
 "scgo.calculators" = ["data/dftd3_reference.npz"]

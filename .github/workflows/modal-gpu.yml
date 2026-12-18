@@ -2,8 +2,8 @@ name: Modal GPU tests
 
 # Full CUDA suites on Modal H100 (see tests/README.md). Weekly smoke stays on
 # Kaggle (kaggle-gpu.yml). MACE and UPET run in separate containers (mutually
-# exclusive extras). UMA is omitted: HuggingFace auth for fairchem weights is
-# not available here.
+# exclusive extras) by default; UMA can be opted into on manual dispatch when
+# repo secret HF_TOKEN (with gated fairchem model access) is configured.
 #
 # mode=full (default / monthly cron): entire requires_cuda suite per MLIP.
 # mode=smoke: short gpu_smoke markers (manual only; prefer Kaggle for weekly).
@@ -28,11 +28,18 @@ on:
           - smoke
       marker:
         description: >
-          Optional pytest marker override for both suites. Leave empty to use
+          Optional pytest marker override for all suites. Leave empty to use
           suite defaults for the selected mode. Always excludes benchmark.
         required: false
         default: ""
         type: string
+      include_uma:
+        description: >
+          Also run the UMA CUDA suite (requires repo secret HF_TOKEN with
+          gated fairchem model access; runtime-only secret, never cached).
+        required: false
+        default: false
+        type: boolean
   schedule:
     # Monthly full suite (UTC 1st of month). Smoke stays on Kaggle weekly.
     - cron: "0 6 1 * *"
@@ -143,4 +150,92 @@ jobs:
         run: |
           modal run .github/scripts/modal_gpu_ci.py \
             --mlip-extra "${{ matrix.mlip_extra }}" \
+            --marker "${{ steps.cfg.outputs.marker }}"
+
+  modal-gpu-uma:
+    name: Modal H100 (uma, ${{ github.event.inputs.mode || 'full' }}, ${{ github.event.inputs.ref || 'main' }})
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.include_uma == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_API_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      MODAL_IMAGE_BUILDER_VERSION: "2025.06"
+    steps:
+      - name: Resolve mode and ref
+        id: cfg
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+          INPUT_MARKER: ${{ github.event.inputs.marker }}
+        run: |
+          REF="${INPUT_REF:-main}"
+          MODE="${INPUT_MODE:-full}"
+          if [ -n "${INPUT_MARKER}" ]; then
+            MARKER="${INPUT_MARKER}"
+          elif [ "${MODE}" = "smoke" ]; then
+            MARKER="gpu_smoke and requires_uma and not benchmark"
+          else
+            MARKER="requires_cuda and requires_uma and not benchmark"
+          fi
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "marker=${MARKER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ref=${REF} mode=${MODE} marker=${MARKER}"
+
+      - name: Check Modal and HuggingFace secrets
+        run: |
+          TOKEN_ID="$(printf '%s' "${MODAL_TOKEN_ID}" | tr -d '[:space:]')"
+          TOKEN_SECRET="$(printf '%s' "${MODAL_TOKEN_SECRET}" | tr -d '[:space:]')"
+          CLEAN_HF="$(printf '%s' "${HF_TOKEN}" | tr -d '[:space:]')"
+          if [ -z "${TOKEN_ID}" ] || [ -z "${TOKEN_SECRET}" ]; then
+            echo "Missing MODAL_TOKEN_ID or MODAL_API_TOKEN repo secret"
+            exit 1
+          fi
+          if [ -z "${CLEAN_HF}" ]; then
+            echo "Missing repo secret HF_TOKEN (required when include_uma=true for fairchem gated weights)"
+            exit 1
+          fi
+          case "${TOKEN_ID}" in
+            ak-*) ;;
+            *)
+              echo "MODAL_TOKEN_ID must start with ak-"
+              exit 1
+              ;;
+          esac
+          case "${TOKEN_SECRET}" in
+            as-*) ;;
+            *)
+              echo "MODAL_API_TOKEN must start with as-"
+              exit 1
+              ;;
+          esac
+          echo "::add-mask::${CLEAN_HF}"
+          {
+            echo "MODAL_TOKEN_ID=${TOKEN_ID}"
+            echo "MODAL_TOKEN_SECRET=${TOKEN_SECRET}"
+            echo "HF_TOKEN=${CLEAN_HF}"
+          } >> "$GITHUB_ENV"
+          echo "Modal and HuggingFace credentials present (HF_TOKEN length ${#CLEAN_HF})"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Modal
+        run: |
+          python -m pip install --upgrade pip
+          pip install 'modal>=1.7,<1.8'
+
+      - name: Run UMA GPU tests on Modal H100
+        run: |
+          modal run .github/scripts/modal_gpu_ci.py \
+            --mlip-extra "uma" \
             --marker "${{ steps.cfg.outputs.marker }}"

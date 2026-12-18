@@ -219,6 +219,8 @@ def generate_symmetry_template_for_group(
             plan_budget_cap=_PLAN_BUDGET,
             apply_tags=False,
             enable_pack_search=len(set(composition)) > 1,
+            clash_factor=clash_scale,
+            connectivity_factor=connectivity_factor,
         )
         if atoms is None or len(atoms) != len(composition):
             return None

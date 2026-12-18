@@ -9,6 +9,7 @@ from ase.geometry import find_mic, get_distances
 from numpy.random import Generator
 from scipy.spatial.distance import cdist
 
+from scgo.exceptions import SCGOValidationError
 from scgo.utils.validation import validate_surface_normal_axis
 
 ROTATION_AXIS_TOLERANCE: float = 1e-10
@@ -248,6 +249,45 @@ def unwrap_fragment_positions(
     return unwrapped
 
 
+def gauss_reduce_2d_vectors(vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """2D Lagrange/Gauss lattice reduction in ``SL_2(Z)``.
+
+    Given ``vectors`` of shape ``(2, D)`` (``D in {2, 3}``), returns
+    ``(reduced, u_mat)`` with ``reduced = u_mat @ vectors``, ``det(u_mat) == +1``,
+    ``||reduced[0]|| <= ||reduced[1]||``, and
+    ``|dot(reduced[0], reduced[1])| <= 0.5 * ||reduced[0]||^2`` so the 9-image
+    ``{-1, 0, 1}^2`` stencil always contains the exact 2D Voronoi minimum image.
+    """
+    b = np.array(vectors, dtype=float, copy=True)
+    if b.ndim != 2 or b.shape[0] != 2:
+        raise SCGOValidationError(
+            f"gauss_reduce_2d_vectors expects shape (2, D), got {b.shape}"
+        )
+    u_mat = np.eye(2, dtype=int)
+    for _ in range(64):
+        n0 = float(np.dot(b[0], b[0]))
+        n1 = float(np.dot(b[1], b[1]))
+        if n1 < n0:
+            b[[0, 1]] = b[[1, 0]]
+            u_mat[[0, 1]] = u_mat[[1, 0]]
+            n0 = n1
+        if n0 <= 1e-24:
+            break
+        mu = int(np.round(float(np.dot(b[0], b[1])) / n0))
+        if mu != 0:
+            b[1] = b[1] - mu * b[0]
+            u_mat[1] = u_mat[1] - mu * u_mat[0]
+        if (
+            float(np.dot(b[1], b[1])) >= n0 - 1e-12
+            and int(np.round(float(np.dot(b[0], b[1])) / n0)) == 0
+        ):
+            break
+    if int(u_mat[0, 0] * u_mat[1, 1] - u_mat[0, 1] * u_mat[1, 0]) < 0:
+        b[1] = -b[1]
+        u_mat[1] = -u_mat[1]
+    return b, u_mat
+
+
 def in_plane_mic_distance_sq(
     pos_a: np.ndarray,
     pos_b: np.ndarray,
@@ -256,18 +296,28 @@ def in_plane_mic_distance_sq(
     *,
     surface_normal_axis: int = 2,
 ) -> np.ndarray:
-    """Pairwise squared in-plane distances ``(len(pos_a), len(pos_b))`` honoring 2D PBC MIC.
+    """Pairwise squared in-plane distances ``(len(pos_a), len(pos_b))`` honoring 1D/2D PBC MIC.
 
-    First folds fractional coordinates into ``[-0.5, 0.5]^2`` (handling unwrapped
-    inputs arbitrary cells away) and, when the in-plane lattice vectors are
-    non-orthogonal (e.g. 60°/120° hexagonal slabs), evaluates integer Voronoi
-    neighbor shifts so diagonal periodic minimum images are never missed.
+    Handles 1D periodic cells analytically in Cartesian space (even when the
+    non-periodic lattice vector is non-orthogonal or zero) and applies 2D
+    Lagrange/Gauss basis reduction for 2D periodic cells so the ``{-1, 0, 1}^2``
+    Voronoi stencil is exact for arbitrarily skewed cells.
     """
     validate_surface_normal_axis(surface_normal_axis)
     axis = int(surface_normal_axis)
     in_plane = [ax for ax in range(3) if ax != axis]
     a_arr = np.asarray(pos_a, dtype=float)
     b_arr = np.asarray(pos_b, dtype=float)
+    if (
+        a_arr.ndim != 2
+        or b_arr.ndim != 2
+        or a_arr.shape[1] not in (2, 3)
+        or b_arr.shape[1] not in (2, 3)
+    ):
+        raise SCGOValidationError(
+            "in_plane_mic_distance_sq expects 2D coordinate arrays of shape (N, 2) or (N, 3), "
+            f"got {a_arr.shape} and {b_arr.shape}."
+        )
     a_2d = a_arr[:, in_plane] if a_arr.shape[1] == 3 else a_arr
     b_2d = b_arr[:, in_plane] if b_arr.shape[1] == 3 else b_arr
     if len(a_2d) == 0 or len(b_2d) == 0:
@@ -282,34 +332,34 @@ def in_plane_mic_distance_sq(
             else cell_arr
         )
         pbc_2d = pbc_arr[in_plane] if pbc_arr.size == 3 else pbc_arr
-        det_2d = abs(float(np.linalg.det(cell_2d))) if cell_2d.shape == (2, 2) else 0.0
-        if det_2d > 1e-8 and bool(np.any(pbc_2d)):
-            inv_2d = np.linalg.inv(cell_2d)
-            df = (a_2d @ inv_2d)[:, None, :] - (b_2d @ inv_2d)[None, :, :]
-            for k_ax in range(2):
-                if pbc_2d[k_ax]:
-                    df[..., k_ax] -= np.round(df[..., k_ax])
-            best_sq = np.sum((df @ cell_2d) ** 2, axis=2)
-            # Orthogonal or single-periodic-axis cells are already exact after fractional rounding.
-            if abs(float(np.dot(cell_2d[0], cell_2d[1]))) <= 1e-8 or not bool(
-                np.all(pbc_2d)
-            ):
+        if cell_2d.shape == (2, 2) and pbc_2d.size == 2:
+            n_pbc = int(np.count_nonzero(pbc_2d))
+            if n_pbc == 1:
+                k_ax = 0 if bool(pbc_2d[0]) else 1
+                v = cell_2d[k_ax]
+                l_sq = float(np.dot(v, v))
+                if l_sq > 1e-16:
+                    raw = a_2d[:, None, :] - b_2d[None, :, :]
+                    n_shift = np.round((raw @ v) / l_sq)
+                    diff = raw - n_shift[..., None] * v
+                    return np.sum(diff * diff, axis=2)
+            elif n_pbc == 2 and abs(float(np.linalg.det(cell_2d))) > 1e-8:
+                cell_red, _ = gauss_reduce_2d_vectors(cell_2d)
+                inv_red = np.linalg.inv(cell_red)
+                df_red = (a_2d @ inv_red)[:, None, :] - (b_2d @ inv_red)[None, :, :]
+                df_red -= np.round(df_red)
+                base_cart = df_red @ cell_red
+                best_sq = np.sum(base_cart * base_cart, axis=2)
+                if abs(float(np.dot(cell_red[0], cell_red[1]))) <= 1e-8:
+                    return best_sq
+                for s0 in (-1, 0, 1):
+                    for s1 in (-1, 0, 1):
+                        if s0 == 0 and s1 == 0:
+                            continue
+                        shift_cart = s0 * cell_red[0] + s1 * cell_red[1]
+                        cand = base_cart + shift_cart
+                        best_sq = np.minimum(best_sq, np.sum(cand * cand, axis=2))
                 return best_sq
-            recip_2d = inv_2d.T
-            altitudes = 1.0 / np.maximum(np.linalg.norm(recip_2d, axis=1), 1e-12)
-            diag_bound = 0.5 * float(
-                np.linalg.norm(cell_2d[0]) + np.linalg.norm(cell_2d[1])
-            )
-            s_max_0 = max(1, min(3, int(np.ceil(diag_bound / float(altitudes[0])))))
-            s_max_1 = max(1, min(3, int(np.ceil(diag_bound / float(altitudes[1])))))
-            for s0 in range(-s_max_0, s_max_0 + 1):
-                for s1 in range(-s_max_1, s_max_1 + 1):
-                    if s0 == 0 and s1 == 0:
-                        continue
-                    shift_cart = s0 * cell_2d[0] + s1 * cell_2d[1]
-                    cand_sq = np.sum((df @ cell_2d + shift_cart) ** 2, axis=2)
-                    best_sq = np.minimum(best_sq, cand_sq)
-            return best_sq
 
     diff_xy = a_2d[:, None, :] - b_2d[None, :, :]
     return np.sum(diff_xy * diff_xy, axis=2)
@@ -319,6 +369,7 @@ __all__ = [
     "DEGENERATE_AXIS",
     "ROTATION_AXIS_TOLERANCE",
     "append_unique_unit_vector",
+    "gauss_reduce_2d_vectors",
     "in_plane_mic_distance_sq",
     "kabsch_rotation",
     "kabsch_rotation_in_plane",

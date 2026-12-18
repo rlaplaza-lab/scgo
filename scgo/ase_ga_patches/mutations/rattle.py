@@ -104,6 +104,7 @@ def _consider_local_candidate(
         test_dist_to_slab=kwargs["test_dist_to_slab"],
         use_tags=kwargs["use_tags"],
         system_type=kwargs["system_type"],
+        split_tag_zero=kwargs["split_tag_zero"],
     )
     if not has_clash and _mutation_common._preserves_mobile_connectivity(
         parent,
@@ -119,6 +120,8 @@ def _consider_local_candidate(
             candidate.get_atomic_numbers(),
             slab if kwargs["test_dist_to_slab"] else slab[:0],
             kwargs["blmin"],
+            cell=candidate.get_cell() if kwargs["use_mic"] else None,
+            pbc=candidate.get_pbc() if kwargs["use_mic"] else None,
         )
         if kwargs["blmin"]
         else 0.0
@@ -194,6 +197,7 @@ def _repair_best(
         pbc=cand.get_pbc(),
         tags=cand.get_tags(),
         use_tags=kwargs["use_tags"],
+        split_tag_zero=kwargs["split_tag_zero"],
         movable_mask=movable_mask,
         slab=slab if kwargs["test_dist_to_slab"] and len(slab) > 0 else None,
         test_dist_to_slab=kwargs["test_dist_to_slab"],
@@ -281,6 +285,7 @@ class RattleMutation(MutationOperator):
         rattle_prop: float = 0.4,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         verbose: bool = False,
         rng: Any = None,
@@ -294,6 +299,7 @@ class RattleMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
@@ -317,6 +323,7 @@ class RattleMutation(MutationOperator):
             orig_tags,
             use_tags=self.use_tags,
             target_tags=self.target_tags,
+            split_core_tag=self.split_core_tag,
         )
         if unique_tags is None:
             return None
@@ -409,6 +416,7 @@ class RattleMutation(MutationOperator):
             orig_tags,
             use_tags=self.use_tags,
             target_tags=self.target_tags,
+            split_core_tag=self.split_core_tag,
         )
         if unique_tags is None:
             return None
@@ -495,6 +503,7 @@ class AnisotropicRattleMutation(MutationOperator):
         rattle_prop: float = 0.5,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         rng: Any = None,
         verbose: bool = False,
@@ -508,6 +517,7 @@ class AnisotropicRattleMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
@@ -523,6 +533,7 @@ class AnisotropicRattleMutation(MutationOperator):
             orig_tags,
             use_tags=self.use_tags,
             target_tags=self.target_tags,
+            split_core_tag=self.split_core_tag,
         )
         if unique_tags is None:
             return None

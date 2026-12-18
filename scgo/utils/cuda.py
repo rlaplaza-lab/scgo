@@ -47,13 +47,25 @@ def _exception_text_is_cuda_oom(exc: BaseException) -> bool:
     return "failed to allocate" in text and "device 'cuda" in text
 
 
-def _cuda_memory_snapshot() -> str:
+def _resolve_cuda_device_index(device: object | None) -> int | None:
+    if device is None:
+        return None
+    text = str(device).strip().lower()
+    if text == "cuda":
+        return None
+    if text.startswith("cuda:"):
+        with contextlib.suppress(ValueError):
+            return int(text.split(":", 1)[1])
+    return None
+
+
+def _cuda_memory_snapshot(device: object | None = None) -> str:
     """One line of PyTorch and Warp allocator stats, or a short fallback."""
     parts: list[str] = []
-    torch_line = _torch_memory_line()
+    torch_line = _torch_memory_line(device=device)
     if torch_line is not None:
         parts.append(torch_line)
-    warp_line = _warp_memory_line()
+    warp_line = _warp_memory_line(device=device)
     if warp_line is not None:
         parts.append(warp_line)
     if not parts:
@@ -61,40 +73,49 @@ def _cuda_memory_snapshot() -> str:
     return "; ".join(parts)
 
 
-def _torch_memory_line() -> str | None:
+def _torch_memory_line(device: object | None = None) -> str | None:
     torch = sys.modules.get("torch")
     if torch is None:
         return None
     try:
         if not torch.cuda.is_available():
             return None
-        free, total = torch.cuda.mem_get_info()
-        allocated = torch.cuda.memory_allocated()
-        reserved = torch.cuda.memory_reserved()
+        dev_idx = _resolve_cuda_device_index(device)
+        if dev_idx is None:
+            free, total = torch.cuda.mem_get_info()
+            allocated = torch.cuda.memory_allocated()
+            reserved = torch.cuda.memory_reserved()
+        else:
+            free, total = torch.cuda.mem_get_info(dev_idx)
+            allocated = torch.cuda.memory_allocated(dev_idx)
+            reserved = torch.cuda.memory_reserved(dev_idx)
     except Exception:  # noqa: BLE001 - a failed query must not abort the release
         return None
     return f"torch allocated={allocated} reserved={reserved} free={free} total={total}"
 
 
-def _warp_memory_line() -> str | None:
+def _warp_memory_line(device: object | None = None) -> str | None:
     warp = sys.modules.get("warp")
     if warp is None:
         return None
     try:
-        device = warp.get_device()
-        if not device.is_cuda or not warp.is_mempool_enabled(device):
+        dev_idx = _resolve_cuda_device_index(device)
+        wp_dev = (
+            warp.get_device() if dev_idx is None else warp.get_device(f"cuda:{dev_idx}")
+        )
+        if not wp_dev.is_cuda or not warp.is_mempool_enabled(wp_dev):
             return None
         return (
             "warp pool used="
-            f"{warp.get_mempool_used_mem_current(device)} "
-            f"high={warp.get_mempool_used_mem_high(device)} "
-            f"release_threshold={warp.get_mempool_release_threshold(device)}"
+            f"{warp.get_mempool_used_mem_current(wp_dev)} "
+            f"high={warp.get_mempool_used_mem_high(wp_dev)} "
+            f"release_threshold={warp.get_mempool_release_threshold(wp_dev)}"
         )
     except Exception:  # noqa: BLE001 - a failed query must not abort the release
         return None
 
 
-def _release_warp_mempool() -> None:
+def _release_warp_mempool(device: object | None = None) -> None:
     """Return unused Warp CUDA-pool blocks to the driver.
 
     PyTorch's caching allocator and Warp's pool take memory from the same
@@ -107,36 +128,51 @@ def _release_warp_mempool() -> None:
     if warp is None:
         return
     try:
-        device = warp.get_device()
-        if not device.is_cuda or not warp.is_mempool_enabled(device):
+        dev_idx = _resolve_cuda_device_index(device)
+        wp_dev = (
+            warp.get_device() if dev_idx is None else warp.get_device(f"cuda:{dev_idx}")
+        )
+        if not wp_dev.is_cuda or not warp.is_mempool_enabled(wp_dev):
             return
-        previous = warp.get_mempool_release_threshold(device)
+        previous = warp.get_mempool_release_threshold(wp_dev)
     except (AttributeError, RuntimeError, ValueError):
         return
     try:
         if previous != 0:
-            warp.set_mempool_release_threshold(device, 0)
+            warp.set_mempool_release_threshold(wp_dev, 0)
         warp.synchronize()
     except (AttributeError, RuntimeError, ValueError):
         return
     finally:
         if previous != 0:
             with contextlib.suppress(AttributeError, RuntimeError, ValueError):
-                warp.set_mempool_release_threshold(device, previous)
+                warp.set_mempool_release_threshold(wp_dev, previous)
 
 
-def _release_torch_cache(logger: Any | None) -> None:
+def _release_torch_cache(logger: Any | None, device: object | None = None) -> None:
     """Drop PyTorch's caching allocator."""
     torch = sys.modules.get("torch")
     if torch is not None and torch.cuda.is_available():
+        dev_idx = _resolve_cuda_device_index(device)
         with contextlib.suppress(RuntimeError):
-            torch.cuda.synchronize()
+            if dev_idx is None:
+                torch.cuda.synchronize()
+            else:
+                torch.cuda.synchronize(dev_idx)
         with contextlib.suppress(RuntimeError):
             torch.cuda.empty_cache()
         if logger is not None:
             with contextlib.suppress(RuntimeError):
-                allocated = torch.cuda.memory_allocated()
-                reserved = torch.cuda.memory_reserved()
+                allocated = (
+                    torch.cuda.memory_allocated()
+                    if dev_idx is None
+                    else torch.cuda.memory_allocated(dev_idx)
+                )
+                reserved = (
+                    torch.cuda.memory_reserved()
+                    if dev_idx is None
+                    else torch.cuda.memory_reserved(dev_idx)
+                )
                 logger.debug(
                     "Post-cleanup CUDA memory: allocated=%s reserved=%s",
                     allocated,
@@ -149,15 +185,29 @@ def _release_torch_cache(logger: Any | None) -> None:
                     )
 
 
-def release_gpu_memory(logger: Any | None = None) -> str:
+def release_gpu_memory(
+    logger: Any | None = None, *, device: object | None = None
+) -> str:
     """Collect Python garbage, then release the Warp pool and PyTorch cache.
 
     Returns ``before -> after``. The snapshot cannot abort this call. Warp's
     release threshold is restored even when the pool sync fails.
     """
-    before = _cuda_memory_snapshot()
+    before = (
+        _cuda_memory_snapshot()
+        if device is None
+        else _cuda_memory_snapshot(device=device)
+    )
     gc.collect()
-    _release_warp_mempool()
-    _release_torch_cache(logger)
-    after = _cuda_memory_snapshot()
+    if device is None:
+        _release_warp_mempool()
+        _release_torch_cache(logger)
+    else:
+        _release_warp_mempool(device=device)
+        _release_torch_cache(logger, device=device)
+    after = (
+        _cuda_memory_snapshot()
+        if device is None
+        else _cuda_memory_snapshot(device=device)
+    )
     return f"{before} -> {after}"

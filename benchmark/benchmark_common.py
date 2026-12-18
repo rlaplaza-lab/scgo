@@ -248,26 +248,21 @@ def format_ga_profile_lines(
     timings = profile.get("timings_s", {})
     backend = str(profile.get("backend", "ga"))
     total = float(timings.get("total_wall_s", 0.0))
+    from scgo.utils.timing_report import (
+        db_io_seconds_from_timings,
+        ga_relax_seconds_from_timings,
+    )
+
     if "local_relaxation_s" in timings:
         relax = float(timings.get("local_relaxation_s", 0.0))
     elif "relax_batch_s" in timings:
-        from scgo.utils.timing_report import ga_relax_seconds_from_timings
-
         relax = ga_relax_seconds_from_timings(timings)
     else:
         relax = float(timings.get("initial_local_relaxation_s", 0.0)) + float(
             timings.get("offspring_local_relaxation_s", 0.0)
         )
     cpu = float(timings.get("cpu_non_relax_s", max(0.0, total - relax)))
-    db_io = float(
-        timings.get("db_read_s", 0.0)
-        + timings.get("db_write_s", 0.0)
-        + timings.get("offspring_db_io_s", 0.0)
-        + timings.get("initial_unrelaxed_insert_s", 0.0)
-        + timings.get("initial_relaxed_write_s", 0.0)
-        + timings.get("offspring_unrelaxed_insert_s", 0.0)
-        + timings.get("offspring_relaxed_write_s", 0.0)
-    )
+    db_io = db_io_seconds_from_timings(timings)
     lines = [
         (
             f"Profiling ({backend}): total={total:.1f}s, relax={relax:.1f}s, "

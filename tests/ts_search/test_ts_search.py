@@ -10,7 +10,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import torch
 from ase import Atoms
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms, FixBondLengths
@@ -69,7 +68,8 @@ def test_torchsim_neb_forces_match_ase_neb_with_same_pes(
     cu3_triangle: Atoms, cu3_linear: Atoms
 ) -> None:
     """Native TorchSim neb_forces match ASE improvedtangent CI-NEB on the same PES."""
-    import torch
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase.mep import NEB
     from torch_sim.models.interface import ModelInterface
@@ -94,7 +94,7 @@ def test_torchsim_neb_forces_match_ase_neb_with_same_pes(
             self._compute_forces = True
             self._compute_stress = False
 
-        def forward(self, state: Any, **_kwargs: Any) -> dict[str, torch.Tensor]:
+        def forward(self, state: Any, **_kwargs: Any) -> dict[str, Any]:
             _ = state
             e_t = torch.tensor(pes_energies, dtype=torch.float64)
             f_t = torch.tensor(np.vstack(pes_forces), dtype=torch.float64)
@@ -1863,6 +1863,7 @@ class TestTorchSimNativeNEB:
         self, cu3_triangle: Atoms, cu3_linear: Atoms
     ) -> None:
         """TorchSimBatchRelaxer.relax_neb_bands optimizes a Cu3 band with MACE."""
+        torch = pytest.importorskip("torch")
         from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
         device = "cuda" if torch.cuda.is_available() else "cpu"

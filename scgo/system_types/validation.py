@@ -141,6 +141,11 @@ def _validate_surface_connectivity_policy(
 
     mobile = atoms[n_slab:]
     n_ads = len(mobile)
+    single_stack = (
+        None
+        if (n_core_mobile is not None and n_core_mobile <= 0)
+        else slab_stacking_cutoff_a
+    )
     if n_ads < 2:
         return _check_mobile_touches_slab(
             atoms,
@@ -148,7 +153,7 @@ def _validate_surface_connectivity_policy(
             connectivity_factor=connectivity_factor,
             use_mic=use_mic,
             surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
+            stacking_cutoff_a=single_stack,
         )
 
     components = _find_connected_components(mobile, connectivity_factor, use_mic)
@@ -164,7 +169,7 @@ def _validate_surface_connectivity_policy(
             connectivity_factor=connectivity_factor,
             use_mic=use_mic,
             surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
+            stacking_cutoff_a=single_stack,
         )
 
     core_like: list[list[int]] = []
@@ -198,6 +203,11 @@ def _validate_surface_connectivity_policy(
         )
 
     for subgroup in subgroups:
+        sub_stack = (
+            None
+            if _classify_mobile_component(subgroup, n_core_mobile) == "ads_only"
+            else slab_stacking_cutoff_a
+        )
         if not _adsorbate_subgroup_touches_slab(
             atoms,
             n_slab,
@@ -205,7 +215,7 @@ def _validate_surface_connectivity_policy(
             connectivity_factor=connectivity_factor,
             use_mic=use_mic,
             surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
+            stacking_cutoff_a=sub_stack,
         ):
             return (
                 False,
@@ -330,6 +340,21 @@ def validate_structure_for_system_type(
             )
         if policy.requires_slab_prefix_validation:
             validate_surface_config_slab_prefix(atoms, surface_config)
+        if (
+            system_type == "surface"
+            and n_slab_deposit is None
+            and len(atoms) == len(surface_config.slab)
+            and not surface_config.fix_all_slab_atoms
+            and (
+                surface_config.n_relax_top_slab_layers is not None
+                or surface_config.n_fix_bottom_slab_layers is not None
+            )
+        ):
+            from scgo.surface.partition import resolve_slab_search_partition
+
+            part = resolve_slab_search_partition(surface_config)
+            if part.fixed_indices == tuple(range(part.n_fixed)):
+                n_slab_deposit = part.n_fixed
         if policy.needs_supported_deposit_validation or (
             policy.slab_is_search_target and n_slab_deposit is not None
         ):

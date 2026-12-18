@@ -5,19 +5,24 @@ tests across all six SCGO ``system_type`` regimes (CPU TorchSim + CUDA MACE).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pytest
-import torch
 from ase import Atoms
 from ase.build import fcc111
 from ase.constraints import FixAtoms, FixBondLengths
 from ase_ga.data import DataConnection
-from torch_sim.models.interface import ModelInterface
-from torch_sim.workflows.neb import _minimum_image
 
-from scgo import (
+if TYPE_CHECKING:
+    import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_sim")
+from torch_sim.models.interface import ModelInterface  # noqa: E402
+from torch_sim.workflows.neb import _minimum_image  # noqa: E402
+
+from scgo import (  # noqa: E402
     SurfaceSystemConfig,
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
@@ -25,16 +30,20 @@ from scgo import (
     make_n_doped_graphite_surface_config,
     run_go_ts,
 )
-from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-from scgo.metadata.atoms import set_tags
-from scgo.surface.partition import prepare_slab_search_surface_config
-from scgo.surface.pbc import normalize_slab_pbc
-from scgo.system_types import AdsorbateDefinition, SystemType
-from scgo.ts_search.neb_surface import constrained_vibrational_spectrum
-from scgo.ts_search.transition_state import idpp_band_optimization_priority
-from scgo.ts_search.transition_state_run import run_transition_state_search
-from scgo.utils.path_keys import resolve_run_path_key
-from tests.helpers import (
+from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer  # noqa: E402
+from scgo.metadata.atoms import set_tags  # noqa: E402
+from scgo.surface.partition import prepare_slab_search_surface_config  # noqa: E402
+from scgo.surface.pbc import normalize_slab_pbc  # noqa: E402
+from scgo.system_types import AdsorbateDefinition, SystemType  # noqa: E402
+from scgo.ts_search.neb_surface import constrained_vibrational_spectrum  # noqa: E402
+from scgo.ts_search.transition_state import (  # noqa: E402
+    idpp_band_optimization_priority,
+)
+from scgo.ts_search.transition_state_run import (  # noqa: E402
+    run_transition_state_search,
+)
+from scgo.utils.path_keys import resolve_run_path_key  # noqa: E402
+from tests.helpers import (  # noqa: E402
     assert_ts_result_valid,
     create_preparedb,
     mark_test_minima_as_final,
@@ -57,10 +66,10 @@ class _InvariantGasDoubleWellModel(ModelInterface):
       stabilized radially outward at ``d(O, H) = 0.97 Å``.
     """
 
-    def __init__(self, *, dtype: torch.dtype = torch.float64) -> None:
+    def __init__(self, *, dtype: Any = None) -> None:
         super().__init__()
         self._device = torch.device("cpu")
-        self._dtype = dtype
+        self._dtype = torch.float64 if dtype is None else dtype
         self._compute_forces = True
         self._compute_stress = False
         self._memory_scales_with = "n_atoms"
@@ -685,6 +694,7 @@ def test_neb_finds_first_order_ts_across_all_six_system_types_cpu(
     assert float(ts_res["ts_mode_tangent_overlap"]) > 0.85
 
 
+@pytest.mark.slow
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
 def test_mace_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu() -> (

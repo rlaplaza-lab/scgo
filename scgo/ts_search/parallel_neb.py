@@ -10,6 +10,7 @@ import numpy as np
 from ase import Atoms
 
 from scgo.calculators import torchsim_helpers as _tsh
+from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
@@ -74,8 +75,6 @@ def run_parallel_neb_search(
     """
     t_parallel0 = perf_counter()
     torchsim_params = neb_cfg.torchsim_params or {}
-    if relaxer is None:
-        relaxer = _tsh.TorchSimBatchRelaxer(**torchsim_params)
     system_type = neb_cfg.system_type
     sample_mob_syms = (
         minima[0][1].get_chemical_symbols()[max(0, int(neb_cfg.n_slab)) :]
@@ -91,6 +90,21 @@ def run_parallel_neb_search(
         fmax=float(neb_cfg.neb_fmax),
         mobile_symbols=sample_mob_syms,
     )
+    if relaxer is None:
+        tp_clean = dict(torchsim_params)
+        if is_auto_sentinel(tp_clean.get("max_steps")):
+            tp_clean["max_steps"] = int(neb_steps_i)
+        if (
+            neb_cfg.parallel_neb_max_batch_atoms is not None
+            and int(neb_cfg.parallel_neb_max_batch_atoms) > 0
+        ):
+            tp_clean.setdefault(
+                "expected_max_atoms", int(neb_cfg.parallel_neb_max_batch_atoms)
+            )
+            tp_clean.setdefault(
+                "max_atoms_to_try", int(neb_cfg.parallel_neb_max_batch_atoms)
+            )
+        relaxer = _tsh.TorchSimBatchRelaxer(**tp_clean)
 
     active_bands: list[list[Atoms]] = []
     neb_meta: list[tuple[int, int, int]] = []
@@ -184,17 +198,23 @@ def run_parallel_neb_search(
                 images[-1].info.get("scgo_frozen_core_product_energy", prod_e)
             )
         else:
-            react_ep, prod_ep = align_and_polish_frozen_core_pair(
-                react_ep, prod_ep, neb_cfg, relaxer=relaxer
-            )
-            prod_e = float(prod_ep.info.get("scgo_frozen_core_product_energy", prod_e))
-            images = interpolate_path(
-                react_ep,
-                prod_ep,
-                **interpolate_kwargs_from_neb_config(
-                    neb_cfg, rng=rng, verbosity=verbosity
-                ),
-            )
+            try:
+                react_ep, prod_ep = align_and_polish_frozen_core_pair(
+                    react_ep, prod_ep, neb_cfg, relaxer=relaxer
+                )
+                prod_e = float(
+                    prod_ep.info.get("scgo_frozen_core_product_energy", prod_e)
+                )
+                images = interpolate_path(
+                    react_ep,
+                    prod_ep,
+                    **interpolate_kwargs_from_neb_config(
+                        neb_cfg, rng=rng, verbosity=verbosity
+                    ),
+                )
+            except (SCGOValidationError, ValueError, RuntimeError) as e:
+                _record_skipped_pair(pair_ord, pair_id, i, j, react_e, prod_e, str(e))
+                continue
         try:
             validate_initial_neb_path(
                 images,
@@ -203,6 +223,10 @@ def run_parallel_neb_search(
                 max_endpoint_mismatch=neb_cfg.max_endpoint_mismatch,
                 clash_distance=neb_cfg.neb_prescreen_clash_distance,
                 system_type=system_type,
+                n_core_mobile=neb_cfg.n_core_mobile,
+                ts_target_mode=neb_cfg.ts_target_mode,
+                freeze_core_geometry=bool(neb_cfg.freeze_core_geometry),
+                pair_ads_hop_max=neb_cfg.pair_ads_hop_max,
             )
         except SCGOValidationError as e:
             _record_skipped_pair(pair_ord, pair_id, i, j, react_e, prod_e, str(e))

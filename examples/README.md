@@ -12,18 +12,18 @@ converge). The Kaggle GPU matrix in
 same two presets, so CI cannot drift from these scripts. For a full-strength
 campaign, swap in the production presets.
 
-The bond cutoff defaults to `1.2` times the covalent sum (used by bare gas `example_pt5_gas.py`). All surface and adsorbate examples set `connectivity_factor=1.8`, and adsorbate examples also set `freeze_adsorbate_internal_geometry=True`. Adsorbate examples often use
-fewer `max_pairs` because IDPP screening is heavier and their bands run
-two-stage climb over 7 images.
+The bond cutoff defaults to `1.25` times the covalent sum (`CONNECTIVITY_FACTOR=1.25`, used by bare gas `example_pt5_gas.py`). All surface and adsorbate examples set `connectivity_factor=1.8`, and adsorbate examples also set `freeze_adsorbate_internal_geometry=True`. Adsorbate examples often use
+fewer `max_pairs` because IDPP screening is heavier and their bands resolve
+covalent-radii-scaled `"auto"` image counts, spring constants, and endpoint-mismatch gates.
 
 | Script | System type | `max_pairs` | `neb_steps` | TS preset highlights |
 |--------|-------------|-------------|-------------|----------------------|
-| `example_pt5_gas.py` | `gas_cluster` | 6 | 1000 | climb, shared `neb_fmax=0.05`, 5 images, parallel NEB |
-| `example_pt5_oh_gas.py` | `gas_cluster_adsorbate` | 6 | 1000 | climb, shared `neb_fmax=0.05`, 7 images, parallel NEB, `max_endpoint_mismatch=1.25` Å |
+| `example_pt5_gas.py` | `gas_cluster` | 6 | `"auto"` | climb, shared `neb_fmax=0.05`, `"auto"` images & spring constant, parallel NEB |
+| `example_pt5_oh_gas.py` | `gas_cluster_adsorbate` | 6 | `"auto"` | climb, shared `neb_fmax=0.05`, `"auto"` images & `max_endpoint_mismatch="auto"`, parallel NEB |
 | `example_pt5_graphite.py` | `surface_cluster` | 24 | 2000 | climb, production `neb_steps` (example override), shared `neb_fmax=0.05`, MIC + cell remap, no lattice rotation, parallel NEB |
-| `example_pt5_2oh_graphite.py` | `surface_cluster_adsorbate` | 8 | 1000 | climb, shared `neb_fmax=0.05`, parallel NEB, no lattice rotation, `max_endpoint_mismatch=2.2` Å |
-| `example_defected_graphite.py` | `surface` | 16 | 1000 | climb, top-layer slab search on vacancy-defected graphite |
-| `example_n_doped_graphite.py` | `surface_adsorbate` | 4 | 1000 | top-layer + OH on N-doped graphite |
+| `example_pt5_2oh_graphite.py` | `surface_cluster_adsorbate` | 8 | `"auto"` | climb, shared `neb_fmax=0.05`, parallel NEB, no lattice rotation, `max_endpoint_mismatch="auto"` |
+| `example_defected_graphite.py` | `surface` | 16 | `"auto"` | climb, top-layer slab search on vacancy-defected graphite |
+| `example_n_doped_graphite.py` | `surface_adsorbate` | 4 | `"auto"` | top-layer + OH on N-doped graphite |
 
 GO-only:
 

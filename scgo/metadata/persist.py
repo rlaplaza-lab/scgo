@@ -154,40 +154,30 @@ def mark_final_minima_in_db(
                         if row is None:
                             continue
 
-                        row_id, _, kv_col = row
-
-                        try:
-                            existing = json.loads(kv_col) if kv_col else {}
-                        except (json.JSONDecodeError, TypeError):
-                            existing = {}
+                        row_id, _, _kv_col = row
 
                         run_id = update["run_id"]
                         rank = update["rank"]
                         final_written = update["final_written"]
                         fid = update["final_id"]
 
-                        if run_id is not None:
-                            existing["run_id"] = run_id
-
                         fw_val = (
                             os.path.basename(str(final_written))
                             if final_written is not None
                             else None
                         )
-                        final_keys = {
+                        tag_updates: dict[str, Any] = {
                             "final_unique_minimum": True,
-                            "final_rank": int(rank) if rank is not None else None,
-                            "final_written": fw_val,
                             "final_id": fid,
                         }
-                        existing.update(
-                            {k: v for k, v in final_keys.items() if v is not None}
-                        )
+                        if run_id is not None:
+                            tag_updates["run_id"] = run_id
+                        if rank is not None:
+                            tag_updates["final_rank"] = int(rank)
+                        if fw_val is not None:
+                            tag_updates["final_written"] = fw_val
 
-                        conn.execute(
-                            f"UPDATE systems SET {kvp} = ? WHERE id = ?",
-                            (json.dumps(existing), row_id),
-                        )
+                        db.c.update(int(row_id), **tag_updates)
                         rows_updated_this_db += 1
                     return rows_updated_this_db
 

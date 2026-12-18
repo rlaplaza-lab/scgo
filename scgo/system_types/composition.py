@@ -608,6 +608,7 @@ def build_adsorbate_definition_from_inputs(
         core_list,
         ads_def.adsorbate_fragment_lengths,
         fragments,
+        anchor_index=fragment_anchor_index,
         context=context,
     )
     return ads_def, fragments, full_mobile_composition

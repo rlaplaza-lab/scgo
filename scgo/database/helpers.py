@@ -267,7 +267,8 @@ def setup_database(
     if remove_existing and os.path.exists(db_file):
 
         def _remove_db() -> None:
-            os.remove(db_file)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(db_file)
 
         try:
             database_retry(

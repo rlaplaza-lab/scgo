@@ -15,7 +15,7 @@ import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
-from scgo.utils.cuda import release_gpu_memory
+from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 
 # MatPES r²SCAN checkpoint. The only MACE model this correction is valid for.
 MATPES_R2SCAN_MODEL = "mace_matpes_0"
@@ -303,6 +303,8 @@ def r2scan_d3_hessian(
     chunk_size: int = 16,
 ) -> np.ndarray:
     """Return symmetrized ``(3N, 3N)`` DFT-D3(BJ) Hessian (eV/Å²) via chunked central differences."""
+    import traceback
+
     import torch
     import torch_sim as ts
 
@@ -310,35 +312,50 @@ def r2scan_d3_hessian(
     if n == 0:
         return np.zeros((0, 0), dtype=np.float64)
     n_dof = 3 * n
-    pos0 = np.asarray(atoms.get_positions(), dtype=np.float64)
-    displaced: list[Atoms] = []
-    for i in range(n):
-        for c in range(3):
-            for sign in (+1.0, -1.0):
-                img = atoms.copy()
-                img.constraints = []
-                pos = pos0.copy()
-                pos[i, c] += sign * float(delta)
-                img.set_positions(pos)
-                displaced.append(img)
+    clean = atoms.copy()
+    clean.constraints = []
+    base_state = ts.initialize_state(clean, model.device, model.dtype)
+    schedule: list[tuple[int, int, float]] = [
+        (i, c, sign) for i in range(n) for c in range(3) for sign in (+1.0, -1.0)
+    ]
 
+    total = len(schedule)
     step_chunk = max(1, int(chunk_size))
     force_chunks: list[np.ndarray] = []
-    for start in range(0, len(displaced), step_chunk):
-        batch = displaced[start : start + step_chunk]
-        state = ts.initialize_state(batch, model.device, model.dtype)
-        with torch.inference_mode():
-            out = model(state)
-        f_chunk = (
-            out["forces"]
-            .detach()
-            .cpu()
-            .numpy()
-            .astype(np.float64)
-            .reshape(len(batch), n, 3)
-        )
-        force_chunks.append(f_chunk)
-        del state, out
+    start = 0
+    delta_f = float(delta)
+    while start < total:
+        batch_sched = schedule[start : start + step_chunk]
+        b_len = len(batch_sched)
+        try:
+            if b_len == 1:
+                state = ts.initialize_state(clean, model.device, model.dtype)
+            else:
+                state = ts.concatenate_states([base_state] * b_len)
+            state.positions = state.positions.clone()
+            for b_idx, (atom_i, coord_c, sign) in enumerate(batch_sched):
+                state.positions[b_idx * n + atom_i, coord_c] += sign * delta_f
+            with torch.inference_mode():
+                out = model(state)
+            f_chunk = (
+                out["forces"]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.float64)
+                .reshape(b_len, n, 3)
+            )
+            force_chunks.append(f_chunk)
+            del state, out
+            start += b_len
+        except (MemoryError, RuntimeError) as exc:
+            if not is_cuda_oom_error(exc) or step_chunk <= 1:
+                raise
+            if exc.__traceback__ is not None:
+                traceback.clear_frames(exc.__traceback__)
+            release_gpu_memory()
+            step_chunk = max(1, step_chunk // 2)
+    del base_state
     if str(model.device).startswith("cuda"):
         release_gpu_memory()
 

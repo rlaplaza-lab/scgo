@@ -7,7 +7,13 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.geometry import find_mic
 
+from scgo.ase_ga_patches._tag_gather import (
+    gather_atoms_by_tag,
+    periodic_sheet_tag_to_skip,
+    unwrap_mobile_cluster_pbc,
+)
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _IDENTITY_ATOL,
@@ -59,6 +65,7 @@ class FlatteningMutation(MutationOperator):
         system_type: SystemType,
         thickness_factor: float = 0.5,
         test_dist_to_slab: bool = True,
+        use_tags: bool = False,
         target_tags: Any = None,
         rng: Any = None,
         verbose: bool = False,
@@ -72,6 +79,7 @@ class FlatteningMutation(MutationOperator):
             n_top=n_top,
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
+            use_tags=use_tags,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
@@ -191,12 +199,40 @@ class FlatteningMutation(MutationOperator):
         prepared = _prepare_mobile_target(self, atoms)
         if prepared is None:
             return None
-        slab, top, pos, atomic_numbers, _, _, tags, mask = prepared
+        slab, top, pos, atomic_numbers, cell, pbc, tags, mask = prepared
+        if bool(np.any(pbc)):
+            unwrapped = top.copy()
+            unwrapped.set_constraint()
+            gather_atoms_by_tag(
+                unwrapped, skip_tag=periodic_sheet_tag_to_skip(self.system_type)
+            )
+            if not self._policy.slab_is_search_target:
+                unwrap_mobile_cluster_pbc(unwrapped)
+            top = unwrapped
+            pos = top.get_positions()
         mutant = top.copy()
         mutant.set_constraint()
 
-        target_pos = pos[mask]
-        target_numbers = atomic_numbers[mask]
+        target_tag_vals = np.unique(tags[mask])
+        rigid_moiety_groups: list[np.ndarray] | None = None
+        if (
+            self.use_tags
+            and len(target_tag_vals) >= 2
+            and bool(np.all(target_tag_vals != 0))
+        ):
+            rigid_moiety_groups = [
+                np.flatnonzero(mask & (tags == int(t_val))) for t_val in target_tag_vals
+            ]
+        if rigid_moiety_groups is not None:
+            target_pos = np.array(
+                [np.mean(pos[g], axis=0) for g in rigid_moiety_groups], dtype=float
+            )
+            target_numbers = np.array(
+                [int(atomic_numbers[g[0]]) for g in rigid_moiety_groups], dtype=int
+            )
+        else:
+            target_pos = pos[mask]
+            target_numbers = atomic_numbers[mask]
         cm = np.average(target_pos, axis=0)
 
         avg_blmin = np.mean(list(self.blmin.values()))
@@ -213,17 +249,31 @@ class FlatteningMutation(MutationOperator):
                 avg_blmin,
             )
             new_positions = pos.copy()
-            new_positions[mask] = flattened
+            if rigid_moiety_groups is not None:
+                for grp, orig_com, flat_com in zip(
+                    rigid_moiety_groups, target_pos, flattened, strict=True
+                ):
+                    new_positions[grp] += flat_com - orig_com
+            else:
+                new_positions[mask] = flattened
             candidate_positions.append((score, new_positions))
 
         candidate_positions.sort(key=lambda item: item[0])
         self.last_attempt_count = 0
         accept_kwargs = _accept_connected_kwargs(self, slab)
+        use_mic_pin = bool(accept_kwargs["use_mic"]) and bool(np.any(pbc))
         pin_subset = not bool(np.all(mask))
         for _score, new_positions in candidate_positions:
             self.last_attempt_count += 1
             if pin_subset:
-                new_positions = _pin_subset_contact_atom(pos, new_positions, mask)
+                new_positions = _pin_subset_contact_atom(
+                    pos,
+                    new_positions,
+                    mask,
+                    cell=cell,
+                    pbc=pbc,
+                    use_mic=use_mic_pin,
+                )
                 if tags is not None:
                     leftover_mask = ~mask
                     leftover_tags = np.asarray(tags, dtype=int)[leftover_mask]
@@ -234,10 +284,16 @@ class FlatteningMutation(MutationOperator):
                                 leftover_mask
                                 & (np.asarray(tags, dtype=int) == int(frag_tag))
                             )
-                            d2 = np.sum(
-                                (pos[sub_idx, None, :] - pos[None, frag_idx, :]) ** 2,
-                                axis=2,
-                            )
+                            raw_d = pos[sub_idx, None, :] - pos[None, frag_idx, :]
+                            if use_mic_pin:
+                                _, d_flat = find_mic(raw_d.reshape(-1, 3), cell, pbc)
+                                d2 = np.square(
+                                    np.asarray(d_flat, dtype=float).reshape(
+                                        len(sub_idx), len(frag_idx)
+                                    )
+                                )
+                            else:
+                                d2 = np.sum(raw_d * raw_d, axis=2)
                             anchor = int(sub_idx[int(np.argmin(np.min(d2, axis=1)))])
                             new_positions[frag_idx] += (
                                 new_positions[anchor] - pos[anchor]

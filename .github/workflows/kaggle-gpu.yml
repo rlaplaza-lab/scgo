@@ -1,7 +1,8 @@
 name: Kaggle GPU tests
 
 # GPU CI via Kaggle (see tests/README.md). CPU CI in ci.yml excludes requires_cuda.
-# Runs MACE and UPET suites in separate kernels (mutually exclusive extras).
+# Publishes the source bundle once in `publish-source` with a run-specific nonce,
+# then runs MACE and UPET suites in separate kernels (mutually exclusive extras).
 # UMA is intentionally omitted: HuggingFace auth for fairchem weights is not available on Kaggle.
 #
 # mode=smoke (default): short gpu_smoke markers — cheap enough for weekly cron.
@@ -41,8 +42,102 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  publish-source:
+    name: Publish CI source bundle (${{ github.event.inputs.ref || 'main' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      ref: ${{ steps.cfg.outputs.ref }}
+      mode: ${{ steps.cfg.outputs.mode }}
+      run_nonce: ${{ steps.bundle.outputs.run_nonce }}
+    steps:
+      - name: Resolve mode and ref
+        id: cfg
+        env:
+          INPUT_REF: ${{ github.event.inputs.ref }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+        run: |
+          REF="${INPUT_REF:-main}"
+          MODE="${INPUT_MODE:-smoke}"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved ref=${REF} mode=${MODE}"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.cfg.outputs.ref }}
+
+      - name: Configure Kaggle credentials
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python .github/scripts/setup_kaggle_auth.py
+
+      - name: Publish CI source bundle to Kaggle dataset
+        id: bundle
+        env:
+          GIT_REF: ${{ steps.cfg.outputs.ref }}
+        run: |
+          python -m pip install --upgrade kaggle
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          RUN_NONCE="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${SHORT_SHA}"
+          NONCE_TAG_PATH=".github/ci_nonce_${RUN_NONCE}"
+          printf '%s\n' "${RUN_NONCE}" > .scgo_ci_nonce
+          printf '%s\n' "${RUN_NONCE}" > "${NONCE_TAG_PATH}"
+          echo "run_nonce=${RUN_NONCE}" >> "$GITHUB_OUTPUT"
+
+          tar -czf /tmp/scgo-src.tar.gz \
+            --exclude=.git \
+            --exclude=./dist \
+            --exclude='./*_searches' \
+            --exclude='./*_ts_results' \
+            --exclude=./benchmark/results \
+            --exclude=./examples/results \
+            --exclude='**/__pycache__' \
+            --exclude='**/*.pyc' \
+            --exclude='./.pytest_cache' \
+            --exclude='./.kaggle' \
+            --exclude='**/kaggle.json' \
+            --exclude='./.env' \
+            .
+          rm -f .scgo_ci_nonce "${NONCE_TAG_PATH}"
+
+          mkdir -p scgo-dataset
+          cp /tmp/scgo-src.tar.gz scgo-dataset/
+          cat > scgo-dataset/dataset-metadata.json <<'EOF'
+          {
+            "title": "SCGO CI Source",
+            "id": "rlaplaza/scgocisrc",
+            "licenses": [{"name": "MIT"}]
+          }
+          EOF
+          if ! kaggle datasets status rlaplaza/scgocisrc >/dev/null 2>&1; then
+            kaggle datasets create -p scgo-dataset
+          else
+            kaggle datasets version -p scgo-dataset -m "CI bundle for ${GIT_REF} (${RUN_NONCE})"
+          fi
+          echo "Waiting for dataset version (${RUN_NONCE}) to finish indexing..."
+          INDEXED=0
+          for attempt in $(seq 1 72); do
+            status="$(kaggle datasets status rlaplaza/scgocisrc 2>&1 || true)"
+            files_out="$(kaggle datasets files rlaplaza/scgocisrc 2>&1 || true)"
+            echo "[$attempt] status=$status"
+            if echo "$status" | grep -Eqi 'complete|ready|done' && \
+               echo "$files_out" | grep -Fq "ci_nonce_${RUN_NONCE}"; then
+              INDEXED=1
+              break
+            fi
+            sleep 5
+          done
+          kaggle datasets files rlaplaza/scgocisrc
+          if [ "${INDEXED}" != "1" ]; then
+            echo "Timed out waiting for Kaggle dataset rlaplaza/scgocisrc to expose ci_nonce_${RUN_NONCE}" >&2
+            exit 1
+          fi
+
   kaggle-gpu:
-    name: Kaggle GPU (${{ matrix.suite }}, ${{ github.event.inputs.mode || 'smoke' }}, ${{ github.event.inputs.ref || 'main' }})
+    name: Kaggle GPU (${{ matrix.suite }}, ${{ needs.publish-source.outputs.mode }}, ${{ needs.publish-source.outputs.ref }})
+    needs: publish-source
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
@@ -58,17 +153,14 @@ jobs:
             smoke_marker: gpu_smoke and requires_upet and not benchmark
             full_marker: requires_cuda and requires_upet and not benchmark
     steps:
-      - name: Resolve mode and ref
+      - name: Resolve marker
         id: cfg
         env:
-          INPUT_REF: ${{ github.event.inputs.ref }}
-          INPUT_MODE: ${{ github.event.inputs.mode }}
+          MODE: ${{ needs.publish-source.outputs.mode }}
           INPUT_MARKER: ${{ github.event.inputs.marker }}
           SMOKE_MARKER: ${{ matrix.smoke_marker }}
           FULL_MARKER: ${{ matrix.full_marker }}
         run: |
-          REF="${INPUT_REF:-main}"
-          MODE="${INPUT_MODE:-smoke}"
           if [ -n "${INPUT_MARKER}" ]; then
             MARKER="${INPUT_MARKER}"
           elif [ "${MODE}" = "full" ]; then
@@ -76,20 +168,19 @@ jobs:
           else
             MARKER="${SMOKE_MARKER}"
           fi
-          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
-          echo "mode=${MODE}" >> "$GITHUB_OUTPUT"
           echo "marker=${MARKER}" >> "$GITHUB_OUTPUT"
-          echo "Resolved ref=${REF} mode=${MODE} marker=${MARKER}"
+          echo "Resolved mode=${MODE} marker=${MARKER}"
 
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.cfg.outputs.ref }}
+          ref: ${{ needs.publish-source.outputs.ref }}
 
       - name: Render Kaggle runner script
         env:
           MLIP_EXTRA: ${{ matrix.mlip_extra }}
           PYTEST_MARKER: ${{ steps.cfg.outputs.marker }}
+          RUN_NONCE: ${{ needs.publish-source.outputs.run_nonce }}
         run: |
           python - <<'PY'
           from pathlib import Path
@@ -98,11 +189,16 @@ jobs:
           rendered = (
               template.replace("__PYTEST_MARKER__", os.environ["PYTEST_MARKER"])
               .replace("__MLIP_EXTRA__", os.environ["MLIP_EXTRA"])
+              .replace("__EXPECTED_RUN_NONCE__", os.environ["RUN_NONCE"])
           )
           out = Path(".github/scripts/kaggle_gpu_runner.py")
           out.write_text(rendered)
           print(f"Wrote {out} ({len(rendered)} bytes)")
-          print(f"suite={os.environ['MLIP_EXTRA']} marker={os.environ['PYTEST_MARKER']}")
+          print(
+              f"suite={os.environ['MLIP_EXTRA']} "
+              f"marker={os.environ['PYTEST_MARKER']} "
+              f"nonce={os.environ['RUN_NONCE']}"
+          )
           PY
 
       - name: Configure Kaggle credentials
@@ -110,55 +206,13 @@ jobs:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: python .github/scripts/setup_kaggle_auth.py
 
-      - name: Publish CI source bundle to Kaggle dataset
-        env:
-          GIT_REF: ${{ steps.cfg.outputs.ref }}
-        run: |
-          python -m pip install --upgrade kaggle
-          tar -czf /tmp/scgo-src.tar.gz \
-            --exclude=.git \
-            --exclude=./dist \
-            --exclude='./*_searches' \
-            --exclude='./*_ts_results' \
-            --exclude=./benchmark/results \
-            --exclude=./examples/results \
-            --exclude='**/__pycache__' \
-            --exclude='**/*.pyc' \
-            --exclude='./.pytest_cache' \
-            --exclude='./.kaggle' \
-            --exclude='**/kaggle.json' \
-            --exclude='./.env' \
-            .
-          mkdir -p scgo-dataset
-          cp /tmp/scgo-src.tar.gz scgo-dataset/
-          cat > scgo-dataset/dataset-metadata.json <<'EOF'
-          {
-            "title": "SCGO CI Source",
-            "id": "rlaplaza/scgocisrc",
-            "licenses": [{"name": "MIT"}]
-          }
-          EOF
-          if ! kaggle datasets status rlaplaza/scgocisrc >/dev/null 2>&1; then
-            kaggle datasets create -p scgo-dataset
-          else
-            kaggle datasets version -p scgo-dataset -m "CI bundle for ${GIT_REF}"
-          fi
-          echo "Waiting for dataset version to finish processing..."
-          for attempt in $(seq 1 60); do
-            status="$(kaggle datasets status rlaplaza/scgocisrc 2>&1 || true)"
-            echo "[$attempt] $status"
-            if echo "$status" | grep -Eqi 'complete|ready|done'; then
-              break
-            fi
-            sleep 5
-          done
-          kaggle datasets files rlaplaza/scgocisrc
-
       - name: Run tests on Kaggle GPU
+        env:
+          RUN_NONCE: ${{ needs.publish-source.outputs.run_nonce }}
         run: |
           python -m pip install --upgrade kaggle
           # Smoke: 1h kernel cap; full: 3h (still below Kaggle session limits).
-          if [ "${{ steps.cfg.outputs.mode }}" = "full" ]; then
+          if [ "${{ needs.publish-source.outputs.mode }}" = "full" ]; then
             TIMEOUT=10800
           else
             TIMEOUT=3600
@@ -168,7 +222,8 @@ jobs:
             --slug-suffix "${{ matrix.suite }}" \
             --machine-shape NvidiaTeslaT4 \
             --fetch-seconds 15 \
-            --timeout-seconds "${TIMEOUT}"
+            --timeout-seconds "${TIMEOUT}" \
+            --expected-nonce "${RUN_NONCE}"
 
       - name: Dump Kaggle kernel log on failure
         if: failure()

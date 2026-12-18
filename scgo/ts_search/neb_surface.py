@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms, units
-from ase.constraints import FixBondLengths
+from ase.constraints import FixAtoms, FixBondLengths
 from ase.geometry import find_mic
 
 from scgo.constants import is_auto_sentinel
@@ -902,10 +902,13 @@ def classify_band(
 
 
 def _mobile_hessian_indices(atoms: Atoms, *, n_slab: int = 0) -> list[int]:
-    """Mobile indices at or above ``n_slab`` excluding ``FixAtoms`` constraints."""
+    """Unfixed atom indices; falls back to ``>= n_slab`` only when no ``FixAtoms`` is attached."""
+    has_fixatoms = any(isinstance(c, FixAtoms) for c in atoms.constraints)
+    if has_fixatoms:
+        fixed = _extract_fixatoms_indices(atoms)
+        return [i for i in range(len(atoms)) if i not in fixed]
     n_slab_i = max(0, int(n_slab))
-    fixed = _extract_fixatoms_indices(atoms)
-    return [i for i in range(n_slab_i, len(atoms)) if i not in fixed]
+    return list(range(n_slab_i, len(atoms)))
 
 
 def displaced_mobile_images(
@@ -914,7 +917,7 @@ def displaced_mobile_images(
     n_slab: int = 0,
     delta: float = FD_DELTA_A,
 ) -> list[Atoms]:
-    """``6 * n_mobile`` copies for central-difference Hessian (unfixed mobile only)."""
+    """``6 * n_mobile`` unconstrained copies for central-difference Hessian."""
     mobile = _mobile_hessian_indices(atoms, n_slab=n_slab)
     out: list[Atoms] = []
     pos0 = atoms.get_positions()
@@ -922,6 +925,8 @@ def displaced_mobile_images(
         for c in range(3):
             for sign in (+1.0, -1.0):
                 img = atoms.copy()
+                img.set_constraint([])
+                img.info.pop("scgo_target_point_group", None)
                 pos = pos0.copy()
                 pos[idx, c] += sign * float(delta)
                 img.set_positions(pos, apply_constraint=False)
@@ -1152,8 +1157,7 @@ def constrained_vibrational_spectrum(
 
     m_scale = mass_frequency_scale(masses)
     null_vectors_mw: list[np.ndarray] = [im * g for g in grad_constraints_cart]
-    is_free_gas = (len(fixed_set) == 0) and (not has_pbc) and n_mob >= 2
-    if is_free_gas:
+    if len(fixed_set) == 0 and n_mob >= 2:
         # Mass-scaled Eckart gate: 250 cm^-1 for light C/H/O/N/S (m_scale=1.0),
         # ~80 cm^-1 for heavy transition metals (e.g. Pt at ~195 amu -> ~0.32x).
         rigid_gate_cm = 250.0 * m_scale
@@ -1162,15 +1166,31 @@ def constrained_vibrational_spectrum(
         com = np.average(pos_mob, axis=0, weights=masses)
         rel = pos_mob - com
         candidates_mw: list[np.ndarray] = []
+        # Uniform Cartesian translations are zero-modes for any unpinned system
+        # (free gas or unpinned periodic slab).
         for axis in range(3):
             t_vec = np.zeros((n_mob, 3), dtype=float)
             t_vec[:, axis] = masses**0.5
             candidates_mw.append(t_vec.ravel())
-        for axis in range(3):
-            e_ax = np.zeros(3, dtype=float)
-            e_ax[axis] = 1.0
-            rot_cart = np.cross(e_ax[None, :], rel)
-            candidates_mw.append((rot_cart * (masses[:, None] ** 0.5)).ravel())
+        if not has_pbc:
+            # Build rotational generators along the principal axes of the inertia
+            # tensor and skip any vanishing principal moment (collinear /
+            # quasi-collinear axis I_k <= 1e-4 * I_max) so tilted linear molecules
+            # and saddles never lose internal bending / imaginary modes.
+            r2 = np.sum(rel * rel, axis=1)
+            inertia = (
+                float(np.sum(masses * r2)) * np.eye(3, dtype=float)
+                - (rel * masses[:, None]).T @ rel
+            )
+            i_vals, i_vecs = np.linalg.eigh(0.5 * (inertia + inertia.T))
+            i_max = float(np.max(i_vals)) if i_vals.size else 0.0
+            if i_max > 1e-20:
+                for k in range(3):
+                    if float(i_vals[k]) <= 1e-4 * i_max:
+                        continue
+                    p_ax = i_vecs[:, k]
+                    rot_cart = np.cross(p_ax[None, :], rel)
+                    candidates_mw.append((rot_cart * (masses[:, None] ** 0.5)).ravel())
         for vec in candidates_mw:
             nrm = float(np.linalg.norm(vec))
             if nrm > 1e-10:

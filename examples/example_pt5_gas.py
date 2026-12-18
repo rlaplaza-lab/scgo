@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pt5 gas-phase GO + TS (``gas_cluster``).
 
-Presets keep no-climb NEB. This example only sets ``max_pairs``.
+Presets use climbing-image parallel NEB. This example only sets ``max_pairs``.
 """
 
 from __future__ import annotations

@@ -122,6 +122,8 @@ def database_retry(
             else:
                 if not isinstance(e, exception_types):
                     raise
+                if isinstance(e, sqlite3.Error) and not is_retryable_error(e):
+                    raise
                 if (
                     isinstance(e, OSError)
                     and not isinstance(e, sqlite3.Error)

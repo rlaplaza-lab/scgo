@@ -54,6 +54,7 @@ from scgo.initialization.atomic_radii import (
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.surface.partition import resolve_slab_search_partition
 from scgo.symmetry.constraints import (
     attach_point_group_constraint,
@@ -74,6 +75,7 @@ from scgo.system_types import (
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
     SystemType,
+    get_system_policy,
     resolve_structure_mic,
     validate_cluster_adsorbate_targeting,
     validate_minimum_structure,
@@ -307,9 +309,9 @@ def _move_atoms(
 def bh_go(
     atoms: Atoms,
     output_dir: str,
-    niter: int = 100,
+    niter: int | str = 100,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = DEFAULT_LOCAL_RELAX_STEPS,
+    niter_local_relaxation: int | str = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = LBFGS,
     dr: float | str = "auto",
     move_fraction: float = 0.3,
@@ -406,12 +408,47 @@ def bh_go(
             is invalid.
     """
     validate_atoms(atoms)
-    validate_integer("niter", niter)
-    validate_positive("niter", niter, strict=True)
-    validate_integer("niter_local_relaxation", niter_local_relaxation)
-    validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     calculator = validate_calculator_attached(atoms, "basin hopping")
     validate_positive("fmax", fmax, strict=True)
+    if is_auto_sentinel(niter, include_none=False) or is_auto_sentinel(
+        niter_local_relaxation, include_none=False
+    ):
+        from scgo.utils.helpers import auto_niter_local_relaxation
+        from scgo.utils.search_budget import bh_auto_budget
+
+        eff_n_slab_auto = (
+            n_slab
+            if n_slab > 0
+            else (len(surface_config.slab) if surface_config is not None else 0)
+        )
+        auto_comp = (
+            list(atoms.get_chemical_symbols()[eff_n_slab_auto:])
+            if (
+                get_system_policy(system_type).uses_surface
+                and eff_n_slab_auto < len(atoms)
+            )
+            else list(atoms.get_chemical_symbols())
+        )
+        if is_auto_sentinel(niter, include_none=False):
+            niter = bh_auto_budget(
+                auto_comp,
+                system_type=system_type,
+                surface_config=surface_config,
+                adsorbate_definition=adsorbate_definition,
+            )
+        if is_auto_sentinel(niter_local_relaxation, include_none=False):
+            niter_local_relaxation = auto_niter_local_relaxation(
+                auto_comp,
+                system_type=system_type,
+                fmax=float(fmax),
+                adsorbate_definition=adsorbate_definition,
+            )
+    validate_integer("niter", niter)
+    niter = int(niter)
+    validate_positive("niter", niter, strict=True)
+    validate_integer("niter_local_relaxation", niter_local_relaxation)
+    niter_local_relaxation = int(niter_local_relaxation)
+    validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     dr_is_auto = is_auto_sentinel(dr)
     if not dr_is_auto:
         validate_positive("dr", dr, strict=True)  # type: ignore[arg-type]
@@ -507,6 +544,49 @@ def bh_go(
             pos_bh = atoms.get_positions().copy()
             pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = core_bh.get_positions()
             atoms.set_positions(pos_bh)
+        elif n_core_bh >= 2:
+            bare_core_bh = atoms[: eff_slab_bh + n_core_bh].copy()
+            if surface_mode and surface_config is not None and eff_slab_bh > 0:
+                attach_slab_constraints_from_surface_config(
+                    bare_core_bh, surface_config
+                )
+            orig_core_pos = bare_core_bh.get_positions()[
+                eff_slab_bh : eff_slab_bh + n_core_bh
+            ].copy()
+            perform_local_relaxation(
+                bare_core_bh,
+                calculator,
+                optimizer,
+                fmax,
+                niter_local_relaxation,
+                center_after_relax=False,
+                surface_mode=surface_mode,
+                n_slab=eff_slab_bh,
+                preserve_frame=True,
+            )
+            relaxed_core_pos = bare_core_bh.get_positions()[
+                eff_slab_bh : eff_slab_bh + n_core_bh
+            ]
+            if np.all(np.isfinite(relaxed_core_pos)):
+                pos_bh = atoms.get_positions().copy()
+                pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = relaxed_core_pos
+                tags_bh = atoms.get_tags()
+                for t_val in sorted(
+                    {int(t) for t in tags_bh[eff_slab_bh + n_core_bh :] if int(t) > 0}
+                ):
+                    frag_idx = [
+                        idx
+                        for idx in range(eff_slab_bh + n_core_bh, len(atoms))
+                        if int(tags_bh[idx]) == t_val
+                    ]
+                    if not frag_idx:
+                        continue
+                    d_to_core = np.linalg.norm(
+                        orig_core_pos - pos_bh[frag_idx[0]], axis=1
+                    )
+                    near_k = int(np.argmin(d_to_core))
+                    pos_bh[frag_idx] += relaxed_core_pos[near_k] - orig_core_pos[near_k]
+                atoms.set_positions(pos_bh)
         movable_indices = [i for i in movable_indices if i >= eff_slab_bh + n_core_bh]
         if not movable_indices:
             raise SCGOValidationError(
@@ -640,6 +720,7 @@ def bh_go(
         mic=comp_mic,
         uniqueness=geometry,
         blocks=uniqueness_blocks,
+        system_type=system_type,
         verbosity=verbosity,
     )
 

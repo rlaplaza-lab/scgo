@@ -4,31 +4,41 @@ from __future__ import annotations
 
 import itertools
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
-import torch
 from ase import Atoms
 from ase.constraints import FixAtoms, FixBondLengths
-from torch_sim.models.interface import ModelInterface
 
-from scgo.calculators.torchsim_helpers import NebBandRelaxOutput, TorchSimBatchRelaxer
-from scgo.exceptions import SCGORuntimeError, SCGOValidationError
-from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
-from scgo.ts_search.parallel_neb import (
+if TYPE_CHECKING:
+    import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_sim")
+from torch_sim.models.interface import ModelInterface  # noqa: E402
+
+from scgo.calculators.torchsim_helpers import (  # noqa: E402
+    NebBandRelaxOutput,
+    TorchSimBatchRelaxer,
+)
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError  # noqa: E402
+from scgo.initialization.initialization_config import (  # noqa: E402
+    CLASH_HARD_CAP_FACTOR,
+)
+from scgo.ts_search.parallel_neb import (  # noqa: E402
     normalize_parallel_neb_band_cap,
     run_parallel_neb_search,
 )
-from scgo.ts_search.transition_state import (
+from scgo.ts_search.transition_state import (  # noqa: E402
     _forces_from_relaxer,
     _image_has_cached_forces,
     attach_singlepoint_from_relax_output,
     evaluate_bands_single_point,
     neb_stage2_step_budget,
 )
-from tests.ts_search.neb_fixtures import _gas_neb_cfg
+from tests.ts_search.neb_fixtures import _gas_neb_cfg  # noqa: E402
 
 SIMULATED_OOM = (
     "CUDA out of memory [scgo-simulated-failure]. Tried to allocate 6.43 GiB."

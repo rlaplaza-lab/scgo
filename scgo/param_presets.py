@@ -746,9 +746,10 @@ def get_torchsim_ga_params(
         params["seed"] = None
 
     # Keep TorchSim as the explicit relaxer backend, but let campaign scale
-    # iteration budget and population size with composition complexity.
+    # iteration budget, population size, and local relaxation steps with composition complexity.
     params["optimizer_params"]["ga"]["niter"] = "auto"
     params["optimizer_params"]["ga"]["population_size"] = "auto"
+    params["optimizer_params"]["ga"]["niter_local_relaxation"] = "auto"
 
     if validated_surface is not None:
         params["surface_config"] = validated_surface

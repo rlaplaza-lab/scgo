@@ -134,6 +134,14 @@ def _run_go_ts_pipeline(
     output_path.mkdir(parents=True, exist_ok=True)
     searches_dir, ts_results_dir = resolve_go_ts_pipeline_paths(output_path, path_key)
 
+    if seed is not None:
+        stage_rng = ensure_rng(seed)
+        go_seed: int | None = int(stage_rng.integers(0, 2**63 - 1))
+        ts_seed: int | None = int(stage_rng.integers(0, 2**63 - 1))
+    else:
+        go_seed = None
+        ts_seed = None
+
     pipeline_t0 = perf_counter()
     calculator_name = go_params["calculator"]
     calculator_kwargs = go_params.get("calculator_kwargs", {})
@@ -147,7 +155,7 @@ def _run_go_ts_pipeline(
             composition,
             system_type,
             params=go_params,
-            seed=seed,
+            seed=go_seed,
             verbosity=verbosity,
             output_dir=str(searches_dir),
             calculator_for_global_optimization=calculator_for_global_optimization,
@@ -199,7 +207,7 @@ def _run_go_ts_pipeline(
     ts_results = _ts_search(
         composition,
         output_dir=output_path,
-        seed=seed,
+        seed=ts_seed,
         verbosity=verbosity,
         write_timing_json=write_ts_json,
         connectivity_factor=connectivity_factor,

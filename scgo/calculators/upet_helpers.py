@@ -6,6 +6,7 @@ import functools
 import importlib
 import inspect
 import itertools
+import threading
 from typing import Any
 
 import numpy as np
@@ -144,6 +145,21 @@ def _patch_metatomic_torchsim_pbc() -> None:
         model_cls._scgo_pbc_compat = True
         return
 
+    tls = threading.local()
+
+    def _thread_local_system_shim(*args: Any, **kwargs: Any) -> Any:
+        active = getattr(tls, "pbc_state", None)
+        if active is None:
+            return orig_system(*args, **kwargs)
+        pbc_2d, counter = active
+        idx = next(counter)
+        sys_pbc = pbc_2d[idx]
+        kwargs["cell"] = (kwargs["cell"] * sys_pbc.unsqueeze(-1)).contiguous()
+        kwargs["pbc"] = sys_pbc.contiguous()
+        return orig_system(*args, **kwargs)
+
+    mod.System = _thread_local_system_shim
+
     @functools.wraps(orig_forward)
     def _compat_forward(self: Any, state: Any, *args: Any, **kwargs: Any) -> Any:
         import torch
@@ -159,30 +175,12 @@ def _patch_metatomic_torchsim_pbc() -> None:
             pbc_t = torch.as_tensor(pbc, dtype=torch.bool, device=state.cell.device)
         n_systems = int(state.row_vector_cell.shape[0])
         pbc_2d = pbc_t.expand(n_systems, 3) if pbc_t.ndim == 1 else pbc_t
-        counter = itertools.count()
-
-        def _system_with_per_sys_pbc(
-            *,
-            positions: Any,
-            types: Any,
-            cell: Any,
-            pbc: Any,
-        ) -> Any:
-            _ = pbc
-            idx = next(counter)
-            sys_pbc = pbc_2d[idx]
-            return orig_system(
-                positions=positions,
-                types=types,
-                cell=(cell * sys_pbc.unsqueeze(-1)).contiguous(),
-                pbc=sys_pbc.contiguous(),
-            )
-
-        mod.System = _system_with_per_sys_pbc
+        prev_state = getattr(tls, "pbc_state", None)
+        tls.pbc_state = (pbc_2d, itertools.count())
         try:
             return orig_forward(self, state, *args, **kwargs)
         finally:
-            mod.System = orig_system
+            tls.pbc_state = prev_state
 
     model_cls.forward = _compat_forward
     model_cls._scgo_pbc_compat = True
@@ -278,6 +276,24 @@ class UPET(InnerDelegatingCalculator):
         if self._hessian_mm is None:
             self._hessian_mm = try_extract_torchsim_model_from_upet_calculator(self)
             if self._hessian_mm is None:
+                meta_calc = _unwrap_metatomic_ase_calculator(self._inner)
+                atomistic = (
+                    getattr(meta_calc, "model", None) if meta_calc is not None else None
+                )
+                if inspect.ismethod(atomistic):
+                    try:
+                        atomistic = atomistic()
+                    except TypeError:
+                        atomistic = None
+                if atomistic is not None:
+                    req_fn = getattr(atomistic, "requested_inputs", None)
+                    extra_reqs = req_fn() if callable(req_fn) else {}
+                    if extra_reqs:
+                        raise NotImplementedError(
+                            "Analytical UPET Hessian is not supported for models "
+                            f"requesting extra inputs ({list(extra_reqs)}); "
+                            "falling back to central finite differences."
+                        )
                 raise SCGOConfigurationError(
                     "Could not extract MetatomicModel from UPET calculator for get_hessian()."
                 )

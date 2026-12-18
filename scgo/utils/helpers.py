@@ -22,6 +22,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms as ASEFixAtoms
+from ase.constraints import FixBondLengths as ASEFixBondLengths
 from ase.geometry import wrap_positions
 from ase.optimize.optimize import Optimizer
 from ase.vibrations import Vibrations
@@ -37,6 +38,7 @@ from scgo.constants import (
     is_auto_sentinel,
 )
 from scgo.exceptions import (
+    SCGOConfigurationError,
     SCGORuntimeError,
     SCGOValidationError,
 )
@@ -248,11 +250,15 @@ def perform_local_relaxation(
         The potential energy of the relaxed structure. Returns penalty energy if relaxation fails.
     """
     atoms.calc = calculator
-    dyn: Optimizer = optimizer(atoms, trajectory=trajectory, logfile=logfile)
+    dyn: Optimizer | None = (
+        optimizer(atoms, trajectory=trajectory, logfile=logfile)
+        if int(steps) > 0
+        else None
+    )
 
     try:
         positions = atoms.get_positions()
-        if len(positions) > 1:
+        if len(positions) > 1 and int(steps) > 0:
             use_mic = bool(np.any(atoms.get_pbc()))
             dist_mat = pairwise_distances(
                 positions,
@@ -274,7 +280,8 @@ def perform_local_relaxation(
                 logger.warning(
                     "This may cause numerical issues with some calculators (especially EMT)"
                 )
-        dyn.run(fmax=fmax, steps=steps)
+        if dyn is not None:
+            dyn.run(fmax=fmax, steps=steps)
         energy = atoms.get_potential_energy()
         forces = ensure_float64_forces(atoms)
         if center_after_relax and not preserve_frame:
@@ -304,7 +311,7 @@ def perform_local_relaxation(
         logger.warning("Assigning large penalty energy to this structure")
         return _assign_penalty_energy(atoms)
     finally:
-        if hasattr(dyn, "close"):
+        if dyn is not None and hasattr(dyn, "close"):
             with contextlib.suppress(OSError, RuntimeError):
                 dyn.close()
 
@@ -373,8 +380,26 @@ def calculator_detached(atoms: Atoms):
         atoms.calc = calc
 
 
+def _normalize_nested_numpy_scalars(value: object) -> object:
+    """Recursively convert ``np.generic`` scalars inside dicts/lists to Python primitives.
+
+    Nested ``np.ndarray`` values (such as ASE ``adsorbate_info`` matrices) are
+    intentionally left untouched so ``_extxyz_info_value_serializable`` rejects
+    them rather than emitting unhashable-info warnings in ASE ``extxyz``.
+    """
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {k: _normalize_nested_numpy_scalars(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_nested_numpy_scalars(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_nested_numpy_scalars(v) for v in value)
+    return value
+
+
 def _extxyz_info_value_serializable(value: object) -> bool:
-    """True if ASE ``extxyz`` can JSON-encode ``value`` (after ndarray/scalar→Python)."""
+    """True if ASE ``extxyz`` can JSON-encode ``value`` (after ndarray/scalar->Python)."""
     candidate: object = value
     if isinstance(candidate, (np.ndarray, np.generic)):
         candidate = candidate.tolist()
@@ -409,8 +434,15 @@ def prepare_atoms_for_xyz_export(atoms: Atoms) -> Atoms:
         # ASE ``extxyz`` never writes nested ``\"`` escapes that fail ``ase.io.read``.
         out.info["key_value_pairs"] = get_tags(out)
     for key, value in list(out.info.items()):
-        if not _extxyz_info_value_serializable(value):
+        normalized_val = (
+            _normalize_nested_numpy_scalars(value)
+            if isinstance(value, (dict, list, tuple))
+            else value
+        )
+        if not _extxyz_info_value_serializable(normalized_val):
             del out.info[key]
+        elif normalized_val is not value:
+            out.info[key] = normalized_val
     return out
 
 
@@ -616,8 +648,23 @@ def resolve_imag_freq_threshold(
 ) -> float:
     """Resolve explicit numeric ``imag_freq_threshold`` or mass-scaled ``'auto'``."""
     if not is_auto_sentinel(imag_freq_threshold, include_none=True):
-        assert imag_freq_threshold is not None
-        return float(imag_freq_threshold)
+        if isinstance(imag_freq_threshold, bool):
+            raise SCGOValidationError(
+                "imag_freq_threshold must be a non-negative float or 'auto', got bool."
+            )
+        try:
+            val = float(imag_freq_threshold)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise SCGOValidationError(
+                "imag_freq_threshold must be a non-negative float or 'auto', "
+                f"got {imag_freq_threshold!r}."
+            ) from exc
+        if not math.isfinite(val) or val < 0.0:
+            raise SCGOValidationError(
+                "imag_freq_threshold must be a finite non-negative float or 'auto', "
+                f"got {imag_freq_threshold!r}."
+            )
+        return val
     eff_masses = masses
     if eff_masses is None and atoms is not None and len(atoms) > 0:
         all_m = atoms.get_masses()
@@ -633,8 +680,23 @@ def resolve_energy_tolerance(
 ) -> float:
     """Resolve explicit numeric ``energy_tolerance`` or second-order ``(fmax, N_mobile)``-coupled ``'auto'``."""
     if not is_auto_sentinel(energy_tolerance, include_none=True):
-        assert energy_tolerance is not None
-        return float(energy_tolerance)
+        if isinstance(energy_tolerance, bool):
+            raise SCGOValidationError(
+                "energy_tolerance must be a positive float or 'auto', got bool."
+            )
+        try:
+            val = float(energy_tolerance)  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise SCGOValidationError(
+                "energy_tolerance must be a positive float or 'auto', "
+                f"got {energy_tolerance!r}."
+            ) from exc
+        if not math.isfinite(val) or val <= 0.0:
+            raise SCGOValidationError(
+                "energy_tolerance must be a finite positive float or 'auto', "
+                f"got {energy_tolerance!r}."
+            )
+        return val
     n_eff = max(1, int(n_mobile))
     f_eff = max(1e-4, float(fmax))
     # Near a stationary point, residual energy scales quadratically with force
@@ -653,7 +715,12 @@ def _frequencies_from_analytical_hessian(
         return None
     try:
         raw_h = get_hessian_fn(atoms_check)
-    except (AttributeError, NotImplementedError, TypeError):
+    except (
+        AttributeError,
+        NotImplementedError,
+        TypeError,
+        SCGOConfigurationError,
+    ):
         return None
     if raw_h is None:
         return None
@@ -791,6 +858,77 @@ def is_true_minimum(
         atoms=atoms_check,
         vib_indices=vib_indices,
     )
+
+    has_fix_bonds = any(
+        isinstance(con, ASEFixBondLengths) for con in atoms_check.constraints
+    )
+    if has_fix_bonds:
+        from scgo.ts_search.neb_surface import (
+            constrained_vibrational_spectrum,
+            finite_difference_hessian,
+        )
+
+        try:
+            raw_forces = np.asarray(
+                atoms_check.get_forces(apply_constraint=False), dtype=float
+            )
+            hess_for_spec: np.ndarray | None = None
+            get_hessian_fn = getattr(calculator, "get_hessian", None)
+            if callable(get_hessian_fn):
+                with contextlib.suppress(
+                    AttributeError,
+                    NotImplementedError,
+                    TypeError,
+                    SCGOConfigurationError,
+                ):
+                    raw_h = get_hessian_fn(atoms_check)
+                    if raw_h is not None:
+                        h_arr = np.asarray(raw_h, dtype=np.float64)
+                        n_total = len(atoms_check)
+                        if h_arr.size == (3 * n_total) ** 2:
+                            hess_for_spec = h_arr.reshape(3 * n_total, 3 * n_total)
+            if hess_for_spec is None:
+
+                def _eval_raw_fd_forces(displaced: list[Atoms]) -> list[np.ndarray]:
+                    out_f: list[np.ndarray] = []
+                    for disp_img in displaced:
+                        disp_img.calc = calculator
+                        out_f.append(
+                            np.asarray(
+                                disp_img.get_forces(apply_constraint=False),
+                                dtype=float,
+                            )
+                        )
+                    return out_f
+
+                hess_for_spec = finite_difference_hessian(
+                    atoms_check, _eval_raw_fd_forces, n_slab=0
+                )
+            spec = constrained_vibrational_spectrum(
+                atoms_check,
+                hess_for_spec,
+                forces=raw_forces,
+                n_slab=0,
+                cutoff_cm=-float(resolved_imag_threshold),
+            )
+        except (RuntimeError, OSError, ValueError, SCGOValidationError) as e:
+            logger.warning("Constrained vibrational analysis failed with error: %s", e)
+            return False
+
+        signed_freqs = np.asarray(spec["freqs_cm"], dtype=float)
+        if not np.all(np.isfinite(signed_freqs)):
+            logger.debug("Check failed: Non-finite vibrational frequencies detected")
+            return False
+        if int(spec["n_imaginary_modes"]) > 0:
+            bad = signed_freqs[signed_freqs < -float(resolved_imag_threshold)]
+            logger.debug(
+                "Check failed: Found %s constrained imaginary frequencies beyond %.1f cm-1: %s",
+                int(spec["n_imaginary_modes"]),
+                resolved_imag_threshold,
+                np.round(bad, 2),
+            )
+            return False
+        return True
 
     analytical_freqs: np.ndarray | None = None
     try:

@@ -1153,10 +1153,19 @@ def run_trials(
         dedupe_n_top = int(search_mobile_count)
     else:
         dedupe_n_top = len(composition)
+    ads_def_for_dedupe = global_optimizer_kwargs.get("adsorbate_definition")
+    freeze_core_dedupe = bool(
+        global_optimizer_kwargs.get("freeze_core_geometry", False)
+    )
+    n_mobile_for_etol = (
+        max(1, dedupe_n_top - int(ads_def_for_dedupe.n_core))
+        if (freeze_core_dedupe and ads_def_for_dedupe is not None)
+        else max(1, dedupe_n_top)
+    )
     energy_tol = resolve_energy_tolerance(
         raw_energy_tol,
         fmax=algo_fmax,
-        n_mobile=max(1, dedupe_n_top),
+        n_mobile=n_mobile_for_etol,
     )
 
     # Block-aware geometry mirrors the GA/BH in-search comparators; an explicit
@@ -1166,7 +1175,6 @@ def run_trials(
     dedupe_weights: dict[str, float] | None = None
     dedupe_cross_weight = DEFAULT_CROSS_WEIGHT
     dedupe_settings = uniqueness
-    ads_def_for_dedupe = global_optimizer_kwargs.get("adsorbate_definition")
     ads_info_available = (
         not get_system_policy(system_type).has_adsorbate
         or ads_def_for_dedupe is not None
@@ -1195,7 +1203,8 @@ def run_trials(
         comparator_tol=dedupe_settings.comparator_tol,
         comparator_pair_cor_max=dedupe_settings.comparator_pair_cor_max,
         supported_deposit=(
-            system_type in {"surface_cluster", "surface_cluster_adsorbate"}
+            dedupe_blocks is not None
+            and system_type in {"surface_cluster", "surface_cluster_adsorbate"}
         ),
         blocks=dedupe_blocks,
         component_weights=dedupe_weights,

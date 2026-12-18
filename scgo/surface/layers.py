@@ -41,7 +41,7 @@ def _adaptive_interlayer_threshold(sorted_coord: np.ndarray) -> float:
     if len(sorted_coord) <= 1:
         return _LAYER_CLUSTER_THRESHOLD_ANG
     diffs = np.diff(sorted_coord)
-    significant = diffs[diffs > 1e-3]
+    significant = diffs[diffs > 0.05]
     if significant.size == 0:
         return _LAYER_CLUSTER_THRESHOLD_ANG
     if significant.size == 1:
@@ -49,17 +49,21 @@ def _adaptive_interlayer_threshold(sorted_coord: np.ndarray) -> float:
         return max(0.25, 0.5 * val) if val >= 0.6 else _LAYER_CLUSTER_THRESHOLD_ANG
 
     ordered_gaps = np.sort(significant)
-    # Largest relative jump in sorted gaps separates intra-layer rumpling from interlayer gaps
-    ratios = ordered_gaps[1:] / np.maximum(ordered_gaps[:-1], 1e-3)
-    best_split = int(np.argmax(ratios))
-    if float(ratios[best_split]) >= 2.2 and float(ordered_gaps[best_split + 1]) >= 0.55:
+    # Largest relative jump among genuine interlayer candidates (>= 0.55 Å)
+    # separates intra-layer rumpling/buckling from interlayer spacing without
+    # getting fooled by sub-0.05 Å numerical noise.
+    ratios = ordered_gaps[1:] / np.maximum(ordered_gaps[:-1], 0.08)
+    valid_mask = (ratios >= 2.2) & (ordered_gaps[1:] >= 0.55)
+    if bool(np.any(valid_mask)):
+        valid_indices = np.flatnonzero(valid_mask)
+        best_split = int(valid_indices[int(np.argmax(ratios[valid_indices]))])
         intra_max = float(ordered_gaps[best_split])
         inter_min = float(ordered_gaps[best_split + 1])
         return float(np.clip(np.sqrt(intra_max * inter_min), 0.25, 0.85 * inter_min))
 
     max_gap = float(ordered_gaps[-1])
     if max_gap >= 0.75:
-        return float(np.clip(0.45 * max_gap, 0.30, 0.75))
+        return float(np.clip(0.45 * max_gap, 0.30, 1.50))
     return _LAYER_CLUSTER_THRESHOLD_ANG
 
 

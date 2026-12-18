@@ -8,8 +8,13 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from scgo.calculators.torchsim_constraints import TorchSimPointGroupProjection
-from scgo.symmetry.constraints import (
+pytest.importorskip("torch")
+pytest.importorskip("torch_sim")
+
+from scgo.calculators.torchsim_constraints import (  # noqa: E402
+    TorchSimPointGroupProjection,
+)
+from scgo.symmetry.constraints import (  # noqa: E402
     PointGroupProjection,
     attach_point_group_constraint,
 )

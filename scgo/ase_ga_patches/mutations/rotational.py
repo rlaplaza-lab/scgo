@@ -7,10 +7,12 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from ase.geometry import find_mic
 
 from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
     periodic_sheet_tag_to_skip,
+    unwrap_mobile_cluster_pbc,
 )
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
@@ -101,6 +103,7 @@ class RotationalMutation(MutationOperator):
         test_dist_to_slab: bool = True,
         target_tags: Any = None,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         rng: Any = None,
         verbose: bool = False,
         max_inner_attempts: int = 24,
@@ -114,6 +117,7 @@ class RotationalMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
@@ -208,6 +212,9 @@ class RotationalMutation(MutationOperator):
         config: dict[Any, tuple[np.ndarray, float]],
         *,
         slab_positions: np.ndarray | None = None,
+        cell: Any = None,
+        pbc: Any = None,
+        use_mic: bool = False,
     ) -> np.ndarray:
         new_positions = np.copy(positions)
         rotating_indices = np.concatenate([indices[tag] for tag in config])
@@ -226,7 +233,21 @@ class RotationalMutation(MutationOperator):
             moiety = new_positions[moiety_idx]
             if len(ref_points) > 0 and int(tag) > 0:
                 # Pivot bound adsorbate moieties around their binding anchor atom.
-                d2 = np.sum((moiety[:, None, :] - ref_points[None, :, :]) ** 2, axis=2)
+                raw_d = moiety[:, None, :] - ref_points[None, :, :]
+                if (
+                    use_mic
+                    and cell is not None
+                    and pbc is not None
+                    and bool(np.any(pbc))
+                ):
+                    _, dist_flat = find_mic(raw_d.reshape(-1, 3), cell, pbc)
+                    d2 = np.square(
+                        np.asarray(dist_flat, dtype=float).reshape(
+                            len(moiety), len(ref_points)
+                        )
+                    )
+                else:
+                    d2 = np.sum(raw_d * raw_d, axis=2)
                 pivot_local = int(np.argmin(np.min(d2, axis=1)))
                 pivot = moiety[pivot_local]
             else:
@@ -316,6 +337,8 @@ class RotationalMutation(MutationOperator):
                 work,
                 skip_tag=periodic_sheet_tag_to_skip(self.system_type),
             )
+        if bool(np.any(work.pbc)) and not self._policy.slab_is_search_target:
+            unwrap_mobile_cluster_pbc(work)
         positions = work.get_positions()
         numbers = work.get_atomic_numbers()
         orig_tags = work.get_tags()
@@ -329,7 +352,18 @@ class RotationalMutation(MutationOperator):
             return None
 
         if self.use_tags:
-            units = [np.flatnonzero(orig_tags == tag) for tag in unique_tags]
+            if self.split_core_tag:
+                units = []
+                seen_moieties: set[int] = set()
+                for idx in eligible_indices:
+                    t_val = int(orig_tags[int(idx)])
+                    if t_val == 0:
+                        units.append(np.array([int(idx)], dtype=int))
+                    elif t_val not in seen_moieties:
+                        seen_moieties.add(t_val)
+                        units.append(np.flatnonzero(orig_tags == t_val))
+            else:
+                units = [np.flatnonzero(orig_tags == tag) for tag in unique_tags]
             if len(units) < 2:
                 return None
             n_cap_units = min(max(1, len(units) // 2), 4, len(units) - 1)
@@ -417,6 +451,8 @@ class RotationalMutation(MutationOperator):
             mutant,
             skip_tag=periodic_sheet_tag_to_skip(self.system_type),
         )
+        if bool(np.any(mutant.pbc)) and not self._policy.slab_is_search_target:
+            unwrap_mobile_cluster_pbc(mutant)
         pos = mutant.get_positions()
         tags = mutant.get_tags()
         numbers = mutant.get_atomic_numbers()
@@ -444,7 +480,11 @@ class RotationalMutation(MutationOperator):
             }
 
         if not indices:
-            if self.target_tags is not None or self.tags is not None:
+            if self.tags is not None:
+                return None
+            if self.target_tags is not None and not (
+                self.split_core_tag and 0 in {int(t) for t in self.target_tags}
+            ):
                 return None
             return self._twist_mobile(slab, top)
 
@@ -462,10 +502,17 @@ class RotationalMutation(MutationOperator):
             return None
 
         slab_pos = slab.get_positions() if len(slab) > 0 else None
+        use_mic_rot = bool(self._policy.uses_surface) and bool(np.any(mutant.pbc))
         ranked = []
         for config in configs:
             newpos = self._apply_rotation_config(
-                pos, indices, config, slab_positions=slab_pos
+                pos,
+                indices,
+                config,
+                slab_positions=slab_pos,
+                cell=mutant.get_cell(),
+                pbc=mutant.get_pbc(),
+                use_mic=use_mic_rot,
             )
             score = _mutation_steric_score(newpos, numbers, slab, self.blmin)
             ranked.append((score, newpos))

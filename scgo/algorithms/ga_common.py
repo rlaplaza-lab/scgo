@@ -1752,6 +1752,7 @@ def create_mutation_operators(
                 surface_normal_axis=surface_normal_axis,
                 thickness_factor=flattening_thickness_factor,
                 max_inner_attempts=flattening_max_inner_attempts,
+                use_tags=(use_partition_tags and variant == "ads"),
             )
             return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
 
@@ -1840,6 +1841,7 @@ def create_mutation_operators(
                 scale_min=1.0 - (1.0 - breathing_scale_min) * scale,
                 scale_max=1.0 + (breathing_scale_max - 1.0) * scale,
                 max_inner_attempts=breathing_max_inner_attempts,
+                use_tags=(use_partition_tags and variant == "ads"),
             )
             return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
 
@@ -1959,8 +1961,11 @@ def create_mutation_operators(
     resolved_cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
         CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
     )
+    split_core_for_ops = bool(use_partition_tags and not freeze_core_geometry)
     for op in operators:
         op.connectivity_factor = resolved_cf
+        if split_core_for_ops and hasattr(op, "split_core_tag"):
+            op.split_core_tag = True
 
     stamp_operator_symmetry(
         operators,
@@ -2235,6 +2240,7 @@ def setup_diversity_scorer(
     mic: bool = False,
     uniqueness: UniquenessSettings | None = None,
     blocks: ComparatorBlocks | None = None,
+    system_type: SystemType | None = None,
     verbosity: int = 1,
 ) -> DiversityScorer | None:
     """Setup DiversityScorer for diversity fitness strategy.
@@ -2299,6 +2305,11 @@ def setup_diversity_scorer(
         mic=mic,
         settings=uniqueness,
         blocks=blocks,
+        symbols=composition,
+        supported_deposit=(
+            blocks is not None
+            and system_type in {"surface_cluster", "surface_cluster_adsorbate"}
+        ),
     )
     return DiversityScorer(reference_structures, comparator_for_diversity)
 

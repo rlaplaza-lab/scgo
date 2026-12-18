@@ -10,6 +10,11 @@ from ase.data import chemical_symbols
 from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.spatial.distance import pdist, squareform
 
+from scgo.ase_ga_patches._tag_gather import (
+    gather_atoms_by_tag,
+    periodic_sheet_tag_to_skip,
+    unwrap_mobile_cluster_pbc,
+)
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _IDENTITY_ATOL,
@@ -18,6 +23,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _prepare_mobile_target,
     _reanchor_positions_to_slab,
     _resolve_op_connectivity_factor,
+    is_blmin_projectable,
     project_steric_and_connectivity,
     seat_positions_onto_slab,
 )
@@ -44,6 +50,7 @@ class BreathingMutation(MutationOperator):
         scale_min: float = 0.9,
         scale_max: float = 1.1,
         test_dist_to_slab: bool = True,
+        use_tags: bool = False,
         target_tags: Any = None,
         rng: Any = None,
         verbose: bool = False,
@@ -58,6 +65,7 @@ class BreathingMutation(MutationOperator):
             n_top=n_top,
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
+            use_tags=use_tags,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
@@ -179,19 +187,64 @@ class BreathingMutation(MutationOperator):
         if prepared is None:
             return None
         slab, top, pos, num, cell, pbc, tags, mask = prepared
+        if bool(np.any(pbc)):
+            unwrapped = top.copy()
+            unwrapped.set_constraint()
+            gather_atoms_by_tag(
+                unwrapped, skip_tag=periodic_sheet_tag_to_skip(self.system_type)
+            )
+            if not self._policy.slab_is_search_target:
+                unwrap_mobile_cluster_pbc(unwrapped)
+            top = unwrapped
+            pos = top.get_positions()
         if int(np.sum(mask)) <= 1:
             self.last_attempt_count = 0
             return None
 
-        cm = np.average(pos[mask], axis=0)
+        target_tag_vals = np.unique(tags[mask])
+        rigid_moiety_groups: list[np.ndarray] | None = None
+        if (
+            self.use_tags
+            and len(target_tag_vals) >= 2
+            and bool(np.all(target_tag_vals != 0))
+        ):
+            rigid_moiety_groups = [
+                np.flatnonzero(mask & (tags == int(t_val))) for t_val in target_tag_vals
+            ]
+        if rigid_moiety_groups is not None:
+            group_coms = np.array(
+                [np.mean(pos[g], axis=0) for g in rigid_moiety_groups], dtype=float
+            )
+            group_nums = np.array(
+                [int(num[g[0]]) for g in rigid_moiety_groups], dtype=int
+            )
+            cm = np.average(group_coms, axis=0)
+            scale_ref_pos = group_coms
+            scale_ref_num = group_nums
+        else:
+            cm = np.average(pos[mask], axis=0)
+            scale_ref_pos = pos[mask]
+            scale_ref_num = num[mask]
         cf = _resolve_op_connectivity_factor(self)
         accept_kw = _accept_connected_kwargs(self, slab)
 
         self.last_attempt_count = 0
-        scales = self._candidate_scales(pos[mask], num[mask], slab)
+        scales = self._candidate_scales(scale_ref_pos, scale_ref_num, slab)
         needs_proj = False
         if not scales:
-            if not np.isfinite(self._minimum_feasible_scale(pos[mask], num[mask])):
+            if not np.isfinite(
+                self._minimum_feasible_scale(scale_ref_pos, scale_ref_num)
+            ):
+                return None
+            if not is_blmin_projectable(
+                num,
+                self.blmin,
+                slab_numbers=slab.get_atomic_numbers()
+                if self.test_dist_to_slab and len(slab) > 0
+                else None,
+                check_connectivity=accept_kw["check_connectivity"],
+                connectivity_factor=cf,
+            ):
                 return None
             needs_proj = True
             d_s = max(float(self.min_scale_delta), 0.05)
@@ -205,7 +258,11 @@ class BreathingMutation(MutationOperator):
             if abs(float(scale) - 1.0) < self.min_scale_delta:
                 continue
             new_pos = pos.copy()
-            new_pos[mask] = cm + float(scale) * (pos[mask] - cm)
+            if rigid_moiety_groups is not None:
+                for grp, g_com in zip(rigid_moiety_groups, scale_ref_pos, strict=True):
+                    new_pos[grp] += (float(scale) - 1.0) * (g_com - cm)
+            else:
+                new_pos[mask] = cm + float(scale) * (pos[mask] - cm)
             if self._policy.uses_surface:
                 new_pos = _reanchor_positions_to_slab(
                     pos, new_pos, slab, self.surface_normal_axis
@@ -229,6 +286,7 @@ class BreathingMutation(MutationOperator):
                     pbc=pbc,
                     tags=tags,
                     use_tags=self.use_tags,
+                    split_tag_zero=accept_kw["split_tag_zero"],
                     movable_mask=mask,
                     slab=slab
                     if (
@@ -239,7 +297,7 @@ class BreathingMutation(MutationOperator):
                     else None,
                     test_dist_to_slab=self.test_dist_to_slab,
                     use_mic=bool(self._policy.uses_surface),
-                    check_connectivity=True,
+                    check_connectivity=accept_kw["check_connectivity"],
                     connectivity_factor=cf,
                     surface_normal_axis=self.surface_normal_axis,
                     max_steps=10,

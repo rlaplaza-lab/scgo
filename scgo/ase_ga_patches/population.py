@@ -307,6 +307,7 @@ class Population:
         # An empty population accepts the candidate unconditionally.
         if not self.pop:
             a.info["looks_like"] = 0
+            a.info["_scgo_entered_unique"] = True
             self.pop.append(a)
             return
 
@@ -323,6 +324,7 @@ class Population:
                     # Newcomer inherits the incumbent's rediscovery count + 1
                     # so the fitness penalty is not reset on replacement.
                     a.info["looks_like"] = int(b.info.get("looks_like", 0)) + 1
+                    a.info["_scgo_entered_unique"] = False
                     del self.pop[i]
                     self.pop.append(a)
                     self.pop.sort(key=self._candidate_sort_key)
@@ -340,6 +342,7 @@ class Population:
 
         # add the new candidate
         a.info["looks_like"] = 0
+        a.info["_scgo_entered_unique"] = True
         self.pop.append(a)
         self.pop.sort(key=self._candidate_sort_key)
 
@@ -512,6 +515,7 @@ class FitnessStrategyPopulation(Population):
         self.diversity_scorer = diversity_scorer
         self.diversity_update_interval = diversity_update_interval
         self._generation_count = 0
+        self._diversity_epoch = 0
 
         # Call parent constructor
         super().__init__(
@@ -526,6 +530,14 @@ class FitnessStrategyPopulation(Population):
 
     def _candidate_rank_score(self, atoms: Atoms) -> float:
         """Compute and stamp strategy-specific fitness for ``atoms`` (higher is better)."""
+        if self.fitness_strategy == FitnessStrategy.DIVERSITY:
+            cached = atoms.info.get("_scgo_cached_diversity_fitness")
+            if (
+                isinstance(cached, tuple)
+                and len(cached) == 2
+                and cached[0] == self._diversity_epoch
+            ):
+                return float(cached[1])
         fitness = calculate_fitness(
             energy=-_raw_score(atoms),
             atoms=atoms,
@@ -533,6 +545,11 @@ class FitnessStrategyPopulation(Population):
             diversity_scorer=self.diversity_scorer,
         )
         set_fitness_in_atoms(atoms, fitness, self.fitness_strategy)
+        if self.fitness_strategy == FitnessStrategy.DIVERSITY:
+            atoms.info["_scgo_cached_diversity_fitness"] = (
+                self._diversity_epoch,
+                float(fitness),
+            )
         return float(fitness)
 
     def __get_fitness__(self, indecies, with_history=True):
@@ -592,6 +609,7 @@ class FitnessStrategyPopulation(Population):
                 # then refresh fitnesses and population ordering immediately.
                 best = max(self.pop, key=self._candidate_rank_score)
                 self.diversity_scorer.add_reference(best)
+                self._diversity_epoch += 1
                 for atoms in self.pop:
                     self._candidate_rank_score(atoms)
                 self.pop.sort(key=self._candidate_sort_key)

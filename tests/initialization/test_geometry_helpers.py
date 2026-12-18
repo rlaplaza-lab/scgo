@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -13,6 +13,7 @@ from ase.cluster import Octahedron
 from ase.constraints import FixAtoms
 from ase.data import atomic_numbers, covalent_radii
 from numpy.random import Generator
+from scipy.spatial import ConvexHull
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
@@ -760,7 +761,7 @@ class TestZeroAreaFacetsAndGuards:
                 ]
             ),
         )
-        props = _compute_facet_properties(fake_hull, atoms)
+        props = _compute_facet_properties(cast(ConvexHull, fake_hull), atoms)
         assert len(props) == 3
         _centroid0, normal0, area0, _dists0 = props[0]
         assert area0 == 0.0

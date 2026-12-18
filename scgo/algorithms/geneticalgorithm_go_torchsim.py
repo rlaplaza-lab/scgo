@@ -91,6 +91,8 @@ from scgo.constants import (
     DEFAULT_LOCAL_RELAX_STEPS,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
+    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+    is_auto_sentinel,
 )
 from scgo.database import (
     close_data_connection,
@@ -140,7 +142,6 @@ from scgo.utils.fitness_strategies import (
     set_fitness_in_atoms,
 )
 from scgo.utils.geometric_prefilter import (
-    clear_blmin_threshold_cache,
     fails_fast_geometric_prefilter,
 )
 from scgo.utils.helpers import resolve_energy_tolerance
@@ -700,12 +701,16 @@ def _record_relax_batch_steps(
     steps_list = getattr(relaxer, "last_batch_relax_steps", None) or []
     if not steps_list or profiling is None:
         return
-    step_val = steps_list[0]
-    profiling["relax_steps_sum"] = profiling.get("relax_steps_sum", 0.0) + float(
-        step_val * n_structures
-    )
+    if len(steps_list) == n_structures:
+        steps_sum = float(sum(float(s) for s in steps_list))
+        steps_max = float(max(float(s) for s in steps_list))
+    else:
+        step_val = float(steps_list[0])
+        steps_sum = step_val * n_structures
+        steps_max = step_val
+    profiling["relax_steps_sum"] = profiling.get("relax_steps_sum", 0.0) + steps_sum
     profiling["relax_steps_max"] = max(
-        float(profiling.get("relax_steps_max", 0.0)), float(step_val)
+        float(profiling.get("relax_steps_max", 0.0)), steps_max
     )
     if counters is not None:
         counters["relax_batches"] = counters.get("relax_batches", 0) + 1
@@ -888,9 +893,14 @@ def _write_relaxed_candidate(
             fix_atoms_indices=fix_atoms_indices,
             fix_bond_lengths_pairs=fix_bond_lengths_pairs,
         )
+    eff_generation = (
+        generation
+        if generation is not None
+        else get_tag(original, "generation", default=None)
+    )
     set_tags(
         original,
-        generation=generation,
+        generation=eff_generation,
         run_id=run_id,
         **extra,
     )
@@ -917,27 +927,22 @@ _META_COLS = {"include_data": False, "columns": ["id", "mtime", "key_value_pairs
 def _read_candidate_batch(
     da: DataConnection,
     to_take: int | None,
+    *,
+    run_id: str | None = None,
 ) -> list[Atoms]:
     """Read a batch of unrelaxed candidates under a single DB connection.
 
-    Uses metadata-only (no blob) indexed ``relaxed`` / ``queued`` filters to
-    build the exclusion set, then ``get_atoms`` only for the taken gaids. This
-    avoids deserializing position / force blobs for every row on every call.
+    Uses metadata-only (no blob) indexed ``relaxed`` / ``queued`` / ``extinct``
+    filters to build the exclusion set, then ``get_atoms`` only for the taken
+    gaids. This avoids deserializing position / force blobs for every row on
+    every call.
 
     Rows without a ``gaid`` (e.g. the stoichiometry template row written at
     database setup) are skipped. A gaid is excluded when *any* of its rows is
-    relaxed or queued, because ``add_relaxed_step`` appends a new ``relaxed=1``
-    row and leaves the original ``relaxed=0`` row in place. Up to ``to_take``
-    gaids, sorted by gaid, are returned as ``Atoms`` with ``confid`` set.
-
-    Args:
-        da: Active ASE GA ``DataConnection`` instance.
-        to_take: Maximum number of gaids to return, or ``None`` to return all
-            pending gaids.
-
-    Returns:
-        List of unrelaxed ``Atoms`` objects sorted by ``gaid``, each with
-        ``info["confid"]`` and ``info["data"]`` populated.
+    relaxed, queued, or extinct, because ``add_relaxed_step`` appends a new
+    ``relaxed=1`` row and leaves the original ``relaxed=0`` row in place. Up to
+    ``to_take`` gaids, sorted by gaid, are returned as ``Atoms`` with
+    ``confid`` set.
     """
     with da.c:
         excluded_gaids: set[int] = set()
@@ -949,12 +954,25 @@ def _read_candidate_batch(
             gaid = getattr(r, "gaid", None)
             if gaid is not None:
                 excluded_gaids.add(int(gaid))
+        for r in da.c.select(extinct=1, **_META_COLS):
+            gaid = getattr(r, "gaid", None)
+            if gaid is not None:
+                excluded_gaids.add(int(gaid))
 
         rows_by_gaid: dict[int, list] = {}
         for r in da.c.select(relaxed=0, **_META_COLS):
             gaid = getattr(r, "gaid", None)
             if gaid is None:
                 continue
+            if run_id is not None:
+                kvp = getattr(r, "key_value_pairs", None)
+                row_rid = (
+                    kvp.get("run_id")
+                    if isinstance(kvp, dict)
+                    else getattr(r, "run_id", None)
+                )
+                if row_rid is not None and row_rid != run_id:
+                    continue
             gaid_i = int(gaid)
             if gaid_i in excluded_gaids:
                 continue
@@ -1016,7 +1034,13 @@ def _credit_unique_operators(
         cid = atoms.info.get("confid")
         member = pop_members.get(cid)
         if member is not None:
-            if int(member.info.get("looks_like", 0)) == 0:
+            entered_unique = bool(
+                member.info.get(
+                    "_scgo_entered_unique",
+                    int(member.info.get("looks_like", 0)) == 0,
+                )
+            )
+            if entered_unique:
                 bucket["unique"] = float(bucket.get("unique", 0.0)) + 1.0
                 bucket["raw_unique"] = int(bucket.get("raw_unique", 0)) + 1
             else:
@@ -1263,7 +1287,7 @@ def _relax_unrelaxed_candidates(
         # _read_candidate_batch does the same three selects metadata-only.
         t0 = perf_counter()
         batch = database_retry(
-            lambda: _read_candidate_batch(da, max_batch),
+            lambda: _read_candidate_batch(da, max_batch, run_id=run_id),
             config=PRESET_HPC,
             operation_name="read_candidate_batch",
         )
@@ -1778,9 +1802,9 @@ def ga_go(
     rng: np.random.Generator | None,
     calculator: Any,
     *,
-    niter: int = 10,
+    niter: int | str = 10,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
-    niter_local_relaxation: int = DEFAULT_LOCAL_RELAX_STEPS,
+    niter_local_relaxation: int | str = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = FIRE,
     energy_tolerance: float | str = "auto",
     comparator_tol: float = DEFAULT_COMPARATOR_TOL,
@@ -1789,7 +1813,7 @@ def ga_go(
     comparator_component_weights: dict[str, float] | None = None,
     comparator_cross_weight: float = DEFAULT_CROSS_WEIGHT,
     mutation_probability: float = 0.4,
-    population_size: int = 10,
+    population_size: int | str = 10,
     offspring_fraction: float = 0.5,
     n_jobs_population_init: int | None = None,
     n_jobs_offspring: int | None = None,
@@ -1931,6 +1955,54 @@ def ga_go(
         n_jobs_population_init, "n_jobs_population_init"
     )
     n_jobs_offspring = resolve_n_jobs(n_jobs_offspring, "n_jobs_offspring")
+    if (
+        is_auto_sentinel(niter, include_none=False)
+        or is_auto_sentinel(population_size, include_none=False)
+        or is_auto_sentinel(niter_local_relaxation, include_none=False)
+    ):
+        from scgo.utils.helpers import auto_niter_local_relaxation
+        from scgo.utils.search_budget import ga_auto_budget
+
+        slab_cfg_auto = (
+            surface_config if isinstance(surface_config, SurfaceSystemConfig) else None
+        )
+        if is_auto_sentinel(niter, include_none=False) or is_auto_sentinel(
+            population_size, include_none=False
+        ):
+            auto_pop, auto_gen = ga_auto_budget(
+                list(composition),
+                system_type=system_type,
+                surface_config=slab_cfg_auto,
+                adsorbate_definition=adsorbate_definition,
+            )
+            if is_auto_sentinel(niter, include_none=False):
+                niter = auto_gen
+            if is_auto_sentinel(population_size, include_none=False):
+                population_size = auto_pop
+        if is_auto_sentinel(niter_local_relaxation, include_none=False):
+            mob_comp_auto = (
+                resolve_search_mobile_composition(
+                    system_type=system_type,
+                    composition=list(composition),
+                    surface_config=slab_cfg_auto,
+                    adsorbate_definition=adsorbate_definition,
+                )
+                if (slab_cfg_auto is not None or not policy.slab_is_search_target)
+                else list(composition)
+            )
+            nlr_auto = auto_niter_local_relaxation(
+                mob_comp_auto,
+                system_type=system_type,
+                fmax=float(fmax),
+                adsorbate_definition=adsorbate_definition,
+            )
+            if policy.uses_surface:
+                nlr_auto = max(SURFACE_GA_MIN_LOCAL_RELAX_STEPS, nlr_auto)
+            niter_local_relaxation = nlr_auto
+    validate_integer("niter", niter)
+    validate_integer("population_size", population_size)
+    niter = int(niter)
+    population_size = int(population_size)
     validate_ga_common_params(
         niter=niter,
         population_size=population_size,
@@ -1942,6 +2014,7 @@ def ga_go(
         fmax=fmax,
     )
     validate_integer("niter_local_relaxation", niter_local_relaxation)
+    niter_local_relaxation = int(niter_local_relaxation)
     validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     if batch_size is not None:
         validate_integer("batch_size", batch_size)
@@ -2066,6 +2139,8 @@ def ga_go(
         )
 
     expected_max_atoms = (n_to_optimize + n_fixed) * population_size
+    if policy.slab_is_search_target:
+        validation = replace(validation, n_slab_deposit=n_fixed)
 
     exact_pg = target_point_group if enforce_exact_symmetry(system_type) else None
     caller_supplied_relaxer = relaxer is not None
@@ -2211,131 +2286,33 @@ def ga_go(
         mic=comp_mic,
         uniqueness=geometry,
         blocks=uniqueness_blocks,
+        system_type=system_type,
         verbosity=verbosity,
+    )
+    eff_n_mobile_tol = (
+        max(1, n_to_optimize - int(adsorbate_definition.n_core))
+        if (freeze_core_geometry and adsorbate_definition is not None)
+        else n_to_optimize
     )
     resolved_ga_energy_tol = resolve_energy_tolerance(
         energy_tolerance,
         fmax=fmax,
-        n_mobile=n_to_optimize,
+        n_mobile=eff_n_mobile_tol,
     )
     comp = EnergyAndStructureComparator(resolved_ga_energy_tol, structure_comparator)
 
-    fixed_core_for_init: Atoms | None = None
-    reference_core_positions: np.ndarray | None = None
-    if freeze_core_geometry:
-        fixed_core_for_init = _resolve_frozen_core_template(
-            reference_core=reference_core,
-            adsorbate_definition=adsorbate_definition,
-            surface_mode=surface_mode,
-            surface_config=surface_config,
-            slab_ref=slab_ref,
-            n_slab=n_slab,
-            blmin=blmin,
-            vacuum=vacuum,
-            rng=rng,
-            active_relaxer=active_relaxer,
-        )
-        reference_core_positions = fixed_core_for_init.get_positions().copy()
-    init_sites_per_core = (
-        4
-        if (
-            not freeze_core_geometry and resolved_go_target == "adsorbate_repositioning"
-        )
-        else 1
-    )
-
-    t0_batch_build = perf_counter()
-    if surface_mode:
-        assert surface_config is not None
-        assert slab_ref is not None
-        if policy.slab_is_search_target and not policy.has_adsorbate:
-            start_generator: Any = SurfaceSlabStartGenerator(
-                slab_ref,
-                n_fixed=n_fixed,
-                rng=rng,
-                calculator=None,
-                population_size=population_size,
-                verbosity=verbosity,
-            )
-        else:
-            start_generator = SurfaceClusterStartGenerator(
-                deposit_composition,
-                slab_ref,
-                surface_config,
-                blmin,
-                rng=rng,
-                calculator=None,
-                population_size=population_size,
-                previous_search_glob=previous_search_glob,
-                n_jobs=n_jobs_population_init,
-                adsorbate_definition=adsorbate_definition,
-                adsorbate_fragment_template=adsorbate_fragment_template,
-                cluster_adsorbate_config=cluster_adsorbate_config,
-                verbosity=verbosity,
-                target_point_group=target_point_group,
-                symmetry_tol=symmetry_tol,
-                fixed_deposited_core=fixed_core_for_init,
-                sites_per_core=init_sites_per_core,
-            )
-    else:
-        start_generator = ClusterStartGenerator(
-            composition,
-            vacuum,
-            rng=rng,
-            calculator=None,  # Do not attach calculator to initial population to avoid pickling issues
-            population_size=population_size,
-            mode="smart",
-            previous_search_glob=previous_search_glob,
-            n_jobs=n_jobs_population_init,
-            system_type=system_type,
-            adsorbate_definition=adsorbate_definition,
-            adsorbate_fragment_template=adsorbate_fragment_template,
-            cluster_adsorbate_config=cluster_adsorbate_config,
-            verbosity=verbosity,
-            target_point_group=target_point_group,
-            symmetry_tol=symmetry_tol,
-            fixed_core=fixed_core_for_init,
-            sites_per_core=init_sites_per_core,
-        )
-    profile_timings["initial_population_batch_build_s"] = (
-        perf_counter() - t0_batch_build
-    )
-    t0 = perf_counter()
-    initial_population = [
-        start_generator.get_new_candidate() for _ in range(population_size)
-    ]
-    profile_timings["initial_population_generation_s"] = perf_counter() - t0
-
-    log_info_v(
-        logger,
-        "Generated initial population of %d candidates (batched, parallel: %s)",
-        population_size,
-        f"{resolve_n_jobs_for_tasks(n_jobs_population_init, population_size)} workers",
-        verbosity=verbosity,
-    )
-
-    # Do not pass initial_population to setup_database (avoids formula keys in
-    # key_value_pairs). Insert unrelaxed starters via the low-level API, then
-    # batch-relax them and tag generation=0.
-    da = setup_database(
-        output_dir=output_dir,
-        db_filename="ga_go.db",
-        atoms_template=atoms_template,
-        remove_existing=clean,
-        remove_aux_files=clean,
-        enable_expression_indexes=db_enable_expression_indexes,
-        run_id=run_id,
-    )
-
-    # Declared before the `try` so the `finally` cleanup below can never raise
-    # UnboundLocalError (which would mask an earlier failure, e.g. one raised
-    # during the initial population relaxation). Created lazily in the loop.
+    # Save and apply caller-supplied relaxer overrides BEFORE initial frozen-core
+    # template relaxation so reference-less freeze_core_geometry relaxes under fmax
+    # and niter_local_relaxation, and restore cleanly in finally even on early errors.
+    da: DataConnection | None = None
     offspring_executor: ProcessPoolExecutor | None = None
     gpu_relax_worker: GpuRelaxWorker | None = None
     _attr_missing = object()
     relaxer_saved_attrs: dict[str, Any] = {}
     if caller_supplied_relaxer:
         saved_names = ["max_steps", "target_point_group", "symmetry_tol"]
+        if hasattr(active_relaxer, "force_tol"):
+            saved_names.append("force_tol")
         if hasattr(active_relaxer, "preserve_frame"):
             saved_names.append("preserve_frame")
         if isinstance(active_relaxer, AseBatchRelaxer):
@@ -2345,40 +2322,11 @@ def ga_go(
                 active_relaxer, attr_name, _attr_missing
             )
 
-    def _emit_ga_timing() -> None:
-        profile_timings["total_wall_s"] = perf_counter() - profile_t0
-        profile_timings["kind"] = "ga"
-        relax_total = ga_relax_seconds_from_timings(profile_timings)
-        profile_timings["relax_total_s"] = relax_total
-        profile_timings["cpu_non_relax_s"] = cpu_non_relax_seconds_from_timings(
-            profile_timings
-        )
-        log_timing_summary(logger, "torchsim_ga", profile_timings, verbosity=verbosity)
-        extra_payload: dict[str, Any] = {
-            "counters": profile_counters,
-            "retry_failures": profile_retry_failures,
-        }
-        if per_generation is not None:
-            extra_payload["per_generation"] = per_generation
-        timing_dir = timing_output_dir if timing_output_dir is not None else output_dir
-        run_id_for_timing = os.path.basename(str(timing_dir).rstrip(os.sep))
-        out_payload = build_timing_payload(
-            backend="torchsim_ga",
-            timings_s=profile_timings,
-            run_id=run_id_for_timing,
-            extra=extra_payload,
-        )
-        emit_timing_data(
-            out_payload,
-            write_timing_json=write_timing_json,
-            output_dir=output_dir,
-            timing_output_dir=timing_output_dir,
-            timing_collector=timing_collector,
-        )
-
     try:
         if caller_supplied_relaxer:
             active_relaxer.max_steps = niter_local_relaxation
+            if hasattr(active_relaxer, "force_tol"):
+                active_relaxer.force_tol = fmax
             if hasattr(active_relaxer, "preserve_frame"):
                 active_relaxer.preserve_frame = freeze_core_geometry
         if exact_pg is not None or hasattr(active_relaxer, "target_point_group"):
@@ -2389,6 +2337,149 @@ def ga_go(
                 active_relaxer.n_slab = n_fixed
                 active_relaxer.adsorbate_definition = adsorbate_definition
                 active_relaxer.surface_mode = surface_mode
+
+        fixed_core_for_init: Atoms | None = None
+        reference_core_positions: np.ndarray | None = None
+        if freeze_core_geometry:
+            fixed_core_for_init = _resolve_frozen_core_template(
+                reference_core=reference_core,
+                adsorbate_definition=adsorbate_definition,
+                surface_mode=surface_mode,
+                surface_config=surface_config,
+                slab_ref=slab_ref,
+                n_slab=n_slab,
+                blmin=blmin,
+                vacuum=vacuum,
+                rng=rng,
+                active_relaxer=active_relaxer,
+            )
+            reference_core_positions = fixed_core_for_init.get_positions().copy()
+        init_sites_per_core = (
+            4
+            if (
+                not freeze_core_geometry
+                and resolved_go_target == "adsorbate_repositioning"
+            )
+            else 1
+        )
+
+        t0_batch_build = perf_counter()
+        if surface_mode:
+            assert surface_config is not None
+            assert slab_ref is not None
+            if policy.slab_is_search_target and not policy.has_adsorbate:
+                start_generator: Any = SurfaceSlabStartGenerator(
+                    slab_ref,
+                    n_fixed=n_fixed,
+                    rng=rng,
+                    calculator=None,
+                    population_size=population_size,
+                    verbosity=verbosity,
+                )
+            else:
+                start_generator = SurfaceClusterStartGenerator(
+                    deposit_composition,
+                    slab_ref,
+                    surface_config,
+                    blmin,
+                    rng=rng,
+                    calculator=None,
+                    population_size=population_size,
+                    previous_search_glob=previous_search_glob,
+                    n_jobs=n_jobs_population_init,
+                    adsorbate_definition=adsorbate_definition,
+                    adsorbate_fragment_template=adsorbate_fragment_template,
+                    cluster_adsorbate_config=cluster_adsorbate_config,
+                    verbosity=verbosity,
+                    target_point_group=target_point_group,
+                    symmetry_tol=symmetry_tol,
+                    fixed_deposited_core=fixed_core_for_init,
+                    sites_per_core=init_sites_per_core,
+                )
+        else:
+            start_generator = ClusterStartGenerator(
+                composition,
+                vacuum,
+                rng=rng,
+                calculator=None,  # Do not attach calculator to initial population to avoid pickling issues
+                population_size=population_size,
+                mode="smart",
+                previous_search_glob=previous_search_glob,
+                n_jobs=n_jobs_population_init,
+                system_type=system_type,
+                adsorbate_definition=adsorbate_definition,
+                adsorbate_fragment_template=adsorbate_fragment_template,
+                cluster_adsorbate_config=cluster_adsorbate_config,
+                verbosity=verbosity,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+                fixed_core=fixed_core_for_init,
+                sites_per_core=init_sites_per_core,
+            )
+        profile_timings["initial_population_batch_build_s"] = (
+            perf_counter() - t0_batch_build
+        )
+        t0 = perf_counter()
+        initial_population = [
+            start_generator.get_new_candidate() for _ in range(population_size)
+        ]
+        profile_timings["initial_population_generation_s"] = perf_counter() - t0
+
+        log_info_v(
+            logger,
+            "Generated initial population of %d candidates (batched, parallel: %s)",
+            population_size,
+            f"{resolve_n_jobs_for_tasks(n_jobs_population_init, population_size)} workers",
+            verbosity=verbosity,
+        )
+
+        # Do not pass initial_population to setup_database (avoids formula keys in
+        # key_value_pairs). Insert unrelaxed starters via the low-level API, then
+        # batch-relax them and tag generation=0.
+        da = setup_database(
+            output_dir=output_dir,
+            db_filename="ga_go.db",
+            atoms_template=atoms_template,
+            remove_existing=clean,
+            remove_aux_files=clean,
+            enable_expression_indexes=db_enable_expression_indexes,
+            run_id=run_id,
+        )
+
+        def _emit_ga_timing() -> None:
+            profile_timings["total_wall_s"] = perf_counter() - profile_t0
+            profile_timings["kind"] = "ga"
+            relax_total = ga_relax_seconds_from_timings(profile_timings)
+            profile_timings["relax_total_s"] = relax_total
+            profile_timings["cpu_non_relax_s"] = cpu_non_relax_seconds_from_timings(
+                profile_timings
+            )
+            log_timing_summary(
+                logger, "torchsim_ga", profile_timings, verbosity=verbosity
+            )
+            extra_payload: dict[str, Any] = {
+                "counters": profile_counters,
+                "retry_failures": profile_retry_failures,
+            }
+            if per_generation is not None:
+                extra_payload["per_generation"] = per_generation
+            timing_dir = (
+                timing_output_dir if timing_output_dir is not None else output_dir
+            )
+            run_id_for_timing = os.path.basename(str(timing_dir).rstrip(os.sep))
+            out_payload = build_timing_payload(
+                backend="torchsim_ga",
+                timings_s=profile_timings,
+                run_id=run_id_for_timing,
+                extra=extra_payload,
+            )
+            emit_timing_data(
+                out_payload,
+                write_timing_json=write_timing_json,
+                output_dir=output_dir,
+                timing_output_dir=timing_output_dir,
+                timing_collector=timing_collector,
+            )
 
         log_info_v(
             logger,
@@ -2756,7 +2847,6 @@ def ga_go(
                 verbosity=verbosity,
             )
 
-            clear_blmin_threshold_cache()
             offspring_ctx = OffspringBuildContext(
                 atoms_template=_picklable_atoms_copy(atoms_template),
                 n_to_optimize=n_to_optimize,
@@ -3103,4 +3193,5 @@ def ga_go(
                         delattr(active_relaxer, attr_name)
                 else:
                     setattr(active_relaxer, attr_name, saved_val)
-        close_data_connection(da, log_errors=False)
+        if da is not None:
+            close_data_connection(da, log_errors=False)

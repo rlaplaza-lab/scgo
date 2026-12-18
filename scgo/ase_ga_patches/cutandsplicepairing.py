@@ -20,6 +20,7 @@ from scgo.ase_ga_patches._slab_clash import (
 from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
     periodic_sheet_tag_to_skip,
+    unwrap_mobile_cluster_pbc,
 )
 from scgo.ase_ga_patches.mutations._common import (
     is_blmin_projectable,
@@ -814,11 +815,21 @@ class CutAndSplicePairing(OffspringCreator):
                         a_copy,
                         skip_tag=periodic_sheet_tag_to_skip(self.system_type),
                     )
+                    if (
+                        uses_surface(self.system_type)
+                        and periodic_sheet_tag_to_skip(self.system_type) is None
+                        and bool(np.any(a_copy.get_pbc()))
+                    ):
+                        unwrap_mobile_cluster_pbc(a_copy, min_fractional_span=0.65)
                 else:
                     # For clusters, just center without wrapping. For slab+adsorbate
-                    # the top fragment must stay in the parent frame (no global center).
+                    # unwrap finite clusters straddling PBC while keeping the parent frame.
                     if not uses_surface(self.system_type):
                         a_copy.center()
+                    elif periodic_sheet_tag_to_skip(self.system_type) is None and bool(
+                        np.any(a_copy.get_pbc())
+                    ):
+                        unwrap_mobile_cluster_pbc(a_copy, min_fractional_span=0.65)
 
             preserve_periodic_sheet = (
                 periodic_sheet_tag_to_skip(self.system_type) is not None
@@ -868,7 +879,10 @@ class CutAndSplicePairing(OffspringCreator):
             def _child_clashes(cand_atoms: Atoms) -> bool:
                 if self.use_tags:
                     if mobile_too_close_tagged(
-                        cand_atoms, self.blmin, system_type=self.system_type
+                        cand_atoms,
+                        self.blmin,
+                        system_type=self.system_type,
+                        split_tag_zero=self.split_core_tag,
                     ):
                         return True
                 elif mobile_too_close_no_copy(
@@ -909,24 +923,15 @@ class CutAndSplicePairing(OffspringCreator):
                     fallback_clashing_child = child
 
             if fallback_clashing_child is not None:
-                raw_tags = fallback_clashing_child.get_tags()
-                proj_tags = (
-                    np.where(
-                        raw_tags == 0,
-                        -np.arange(1, len(fallback_clashing_child) + 1),
-                        raw_tags,
-                    )
-                    if (self.use_tags and self.split_core_tag)
-                    else raw_tags
-                )
                 repaired_pos = project_steric_and_connectivity(
                     fallback_clashing_child.get_positions(),
                     fallback_clashing_child.get_atomic_numbers(),
                     self.blmin,
                     cell=fallback_clashing_child.get_cell(),
                     pbc=fallback_clashing_child.get_pbc(),
-                    tags=proj_tags,
+                    tags=fallback_clashing_child.get_tags(),
                     use_tags=self.use_tags,
+                    split_tag_zero=self.split_core_tag,
                     slab=self.slab
                     if self.test_dist_to_slab and len(self.slab) > 0
                     else None,

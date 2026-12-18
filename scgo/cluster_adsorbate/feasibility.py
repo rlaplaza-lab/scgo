@@ -65,6 +65,8 @@ def estimate_core_site_capacity(
     core_symbols: Sequence[str],
     adsorbate_fragments: Sequence[Atoms] | None = None,
     adsorbate_fragment_lengths: Sequence[int] | None = None,
+    *,
+    anchor_index: int | None = 0,
 ) -> int:
     """Estimate maximum non-clashing ligand capacity via spherical solid-angle packing."""
     n_core = len(core_symbols)
@@ -74,17 +76,18 @@ def estimate_core_site_capacity(
     r_core_rms = float(np.sqrt(np.mean(np.square(core_radii))))
     r_core_sphere = r_core_rms * ((n_core / _CORE_PACKING_FRACTION) ** (1.0 / 3.0))
 
+    raw_anchor = 0 if anchor_index is None else int(anchor_index)
     if adsorbate_fragments is not None and len(adsorbate_fragments) > 0:
-        anchor_radii = [
-            get_covalent_radius(frag.get_chemical_symbols()[0])
-            for frag in adsorbate_fragments
-            if len(frag) > 0
-        ]
-        lat_radii = [
-            _estimate_lateral_steric_radius(frag, 0)
-            for frag in adsorbate_fragments
-            if len(frag) > 0
-        ]
+        anchor_radii = []
+        lat_radii = []
+        for frag in adsorbate_fragments:
+            if len(frag) <= 0:
+                continue
+            eff_idx = raw_anchor if 0 <= raw_anchor < len(frag) else 0
+            anchor_radii.append(
+                get_covalent_radius(frag.get_chemical_symbols()[eff_idx])
+            )
+            lat_radii.append(_estimate_lateral_steric_radius(frag, eff_idx))
         r_anchor = float(np.mean(anchor_radii)) if anchor_radii else 0.70
         r_lat = float(np.mean(lat_radii)) if lat_radii else 1.20
     else:
@@ -112,6 +115,7 @@ def validate_adsorbate_placement_feasibility(
     adsorbate_fragment_lengths: Sequence[int],
     adsorbate_fragments: Sequence[Atoms] | None = None,
     *,
+    anchor_index: int | None = 0,
     context: str = "",
 ) -> None:
     """Raise :class:`~scgo.exceptions.SCGOValidationError` when fragment solid angle exceeds core surface capacity."""
@@ -122,13 +126,18 @@ def validate_adsorbate_placement_feasibility(
         return
 
     n_core = len(core_symbols)
+    raw_anchor = 0 if anchor_index is None else int(anchor_index)
 
     if n_core == 0:
         if n_frags == 1:
             return
         if adsorbate_fragments is not None and len(adsorbate_fragments) == n_frags:
             lat_radii = [
-                _estimate_lateral_steric_radius(frag, 0) for frag in adsorbate_fragments
+                _estimate_lateral_steric_radius(
+                    frag,
+                    raw_anchor if 0 <= raw_anchor < len(frag) else 0,
+                )
+                for frag in adsorbate_fragments
             ]
             # 2D packing disk diameter needed for n_frags lateral footprints
             total_area = sum(pi * (r**2) for r in lat_radii)
@@ -148,6 +157,7 @@ def validate_adsorbate_placement_feasibility(
             else None
         ),
         adsorbate_fragment_lengths=lengths,
+        anchor_index=anchor_index,
     )
     if n_frags > capacity:
         raise SCGOValidationError(

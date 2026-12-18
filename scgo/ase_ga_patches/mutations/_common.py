@@ -62,6 +62,7 @@ __all__ = [
     "_classify_connected_candidate",
     "_disconnection_gap",
     "_ensure_rng",
+    "_expand_atomic_tag_zero",
     "_filter_unique_tags",
     "_geometry_candidate_directions",
     "_mobile_clashes",
@@ -87,6 +88,66 @@ __all__ = [
 
 _IDENTITY_ATOL = 1e-8
 MAX_PROJECTABLE_BLMIN_COV_MULTIPLE: float = 1.5
+
+_SLAB_CLASH_CHECKER_CACHE: dict[tuple[Any, ...], SlabClashChecker] = {}
+_SLAB_TOP_LAYER_CACHE: dict[
+    tuple[Any, ...], tuple[np.ndarray, list[str], np.ndarray]
+] = {}
+_SLAB_CACHE_MAX = 32
+
+
+def _expand_atomic_tag_zero(tags: np.ndarray) -> np.ndarray:
+    """Expand ``tag == 0`` atoms into distinct negative group IDs while keeping ``tag != 0`` moieties grouped."""
+    arr = np.asarray(tags, dtype=int)
+    return np.where(arr == 0, -np.arange(1, len(arr) + 1, dtype=int), arr)
+
+
+def _get_cached_slab_clash_checker(slab: Atoms, blmin: dict) -> SlabClashChecker:
+    pos = np.ascontiguousarray(slab.get_positions(), dtype=np.float64)
+    nums = np.ascontiguousarray(slab.get_atomic_numbers(), dtype=np.int32)
+    cell = np.ascontiguousarray(slab.cell.array, dtype=np.float64)
+    pbc = tuple(bool(x) for x in slab.get_pbc())
+    blmin_sig = tuple(sorted((tuple(k), float(v)) for k, v in blmin.items()))
+    key = (pos.shape, pos.tobytes(), nums.tobytes(), cell.tobytes(), pbc, blmin_sig)
+    cached = _SLAB_CLASH_CHECKER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    checker = SlabClashChecker(
+        slab.get_atomic_numbers(),
+        slab.get_positions(),
+        slab.get_cell(),
+        slab.get_pbc(),
+        blmin,
+    )
+    if len(_SLAB_CLASH_CHECKER_CACHE) >= _SLAB_CACHE_MAX:
+        _SLAB_CLASH_CHECKER_CACHE.pop(next(iter(_SLAB_CLASH_CHECKER_CACHE)))
+    _SLAB_CLASH_CHECKER_CACHE[key] = checker
+    return checker
+
+
+def _get_cached_slab_top_layer(
+    slab: Atoms, axis: int
+) -> tuple[np.ndarray, list[str], np.ndarray] | None:
+    from scgo.utils.combine_atoms import top_layer_indices
+
+    pos = np.ascontiguousarray(slab.get_positions(), dtype=np.float64)
+    nums = np.ascontiguousarray(slab.get_atomic_numbers(), dtype=np.int32)
+    key = (pos.shape, pos.tobytes(), nums.tobytes(), int(axis))
+    cached = _SLAB_TOP_LAYER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    top_idx = top_layer_indices(slab, axis)
+    if not top_idx:
+        return None
+    slab_syms = slab.get_chemical_symbols()
+    top_pos = pos[top_idx].copy()
+    top_syms = [slab_syms[j] for j in top_idx]
+    r_top = np.array([get_covalent_radius(s) for s in top_syms], dtype=float)
+    entry = (top_pos, top_syms, r_top)
+    if len(_SLAB_TOP_LAYER_CACHE) >= _SLAB_CACHE_MAX:
+        _SLAB_TOP_LAYER_CACHE.pop(next(iter(_SLAB_TOP_LAYER_CACHE)))
+    _SLAB_TOP_LAYER_CACHE[key] = entry
+    return entry
 
 
 def is_blmin_projectable(
@@ -187,6 +248,7 @@ class MutationOperator(OffspringCreator):
     _policy: SystemPolicy
     test_dist_to_slab: bool
     use_tags: bool
+    split_core_tag: bool
     target_tags: Any
     surface_normal_axis: int
     rng: np.random.Generator
@@ -201,6 +263,7 @@ class MutationOperator(OffspringCreator):
         blmin: Any,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         surface_normal_axis: int | None = None,
     ) -> None:
@@ -212,6 +275,7 @@ class MutationOperator(OffspringCreator):
         self._policy = get_system_policy(system_type)
         self.test_dist_to_slab = test_dist_to_slab
         self.use_tags = use_tags
+        self.split_core_tag = bool(split_core_tag)
         self.target_tags = target_tags
         if surface_normal_axis is not None:
             self.surface_normal_axis = surface_normal_axis
@@ -286,25 +350,37 @@ def _select_target_group_tags(
     *,
     use_tags: bool,
     target_tags: Sequence[int] | set[int] | np.ndarray | None,
+    split_core_tag: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Return ``(group_tags, unique_target_groups)`` keeping ``orig_tags`` intact.
 
-    When ``use_tags`` is False, each atom forms its own singleton group
-    (``0..N-1``), while ``target_tags`` still filters against ``orig_tags``.
+    When ``use_tags`` and ``split_core_tag`` are both True, ``tag == 0``
+    core/mobile-slab atoms are expanded into distinct negative singleton IDs so
+    local mutations perturb individual core atoms while displacing ``tag != 0``
+    adsorbate moieties rigidly.
     """
     n = len(orig_tags)
     if n == 0:
         return np.arange(0, dtype=int), None
+    orig_arr = np.asarray(orig_tags, dtype=int)
     if use_tags:
-        group_tags = np.asarray(orig_tags, dtype=int)
-        unique_groups = _filter_unique_tags(np.unique(group_tags), target_tags)
-        return group_tags, unique_groups
+        if split_core_tag:
+            group_tags = _expand_atomic_tag_zero(orig_arr)
+            if target_tags is None:
+                eligible_mask = np.ones(n, dtype=bool)
+            else:
+                eligible_mask = np.isin(orig_arr, list(target_tags))
+            if not bool(np.any(eligible_mask)):
+                return group_tags, None
+            return group_tags, np.unique(group_tags[eligible_mask])
+        unique_groups = _filter_unique_tags(np.unique(orig_arr), target_tags)
+        return orig_arr, unique_groups
     group_tags = np.arange(n, dtype=int)
     if target_tags is None:
         return group_tags, group_tags
     target_set = set(target_tags)
     selected = np.array(
-        [idx for idx in range(n) if int(orig_tags[idx]) in target_set],
+        [idx for idx in range(n) if int(orig_arr[idx]) in target_set],
         dtype=int,
     )
     if len(selected) == 0:
@@ -388,13 +464,16 @@ def _geometry_candidate_directions(
     return candidates[:max_candidates]
 
 
-def _pin_subset_contact_atom(parent_positions, new_positions, subset_mask):
-    """Translate the mutated subset so its parent contact atom stays put.
-
-    The contact atom is the subset atom closest to any leftover atom. Tagged
-    flattening around the subset COM otherwise pulls that binding atom off the
-    remainder (core or adsorbate). No leftover atoms → returned unchanged.
-    """
+def _pin_subset_contact_atom(
+    parent_positions,
+    new_positions,
+    subset_mask,
+    *,
+    cell=None,
+    pbc=None,
+    use_mic: bool = False,
+):
+    """Translate the mutated subset so its parent contact atom stays put."""
     subset_mask = np.asarray(subset_mask, dtype=bool)
     leftover_mask = ~subset_mask
     if not np.any(subset_mask) or not np.any(leftover_mask):
@@ -404,7 +483,13 @@ def _pin_subset_contact_atom(parent_positions, new_positions, subset_mask):
     parent_sub = parent_positions[subset_mask]
     leftover = parent_positions[leftover_mask]
     delta = parent_sub[:, None, :] - leftover[None, :, :]
-    dist2 = np.einsum("ijk,ijk->ij", delta, delta)
+    if use_mic and cell is not None and pbc is not None and bool(np.any(pbc)):
+        _, dist_flat = find_mic(delta.reshape(-1, 3), cell, pbc)
+        dist2 = np.square(
+            np.asarray(dist_flat, dtype=float).reshape(len(parent_sub), len(leftover))
+        )
+    else:
+        dist2 = np.einsum("ijk,ijk->ij", delta, delta)
     bind_local = int(np.argmin(np.min(dist2, axis=1)))
     bind_idx = int(np.flatnonzero(subset_mask)[bind_local])
     new_positions[subset_mask] += parent_positions[bind_idx] - new_positions[bind_idx]
@@ -503,10 +588,16 @@ def _mobile_self_clashes(
     blmin,
     use_tags: bool,
     system_type: SystemType = "gas_cluster",
+    split_tag_zero: bool = True,
 ) -> bool:
     """True when ``mobile`` violates ``blmin`` internally."""
     if use_tags:
-        return mobile_too_close_tagged(mobile, blmin, system_type=system_type)
+        return mobile_too_close_tagged(
+            mobile,
+            blmin,
+            system_type=system_type,
+            split_tag_zero=split_tag_zero,
+        )
     return mobile_too_close_no_copy(
         mobile.get_atomic_numbers(),
         mobile.get_positions(),
@@ -524,23 +615,24 @@ def _mobile_clashes(
     test_dist_to_slab: bool,
     use_tags: bool,
     system_type: SystemType = "gas_cluster",
+    split_tag_zero: bool = True,
 ) -> bool:
     """True when ``mobile`` violates blmin with itself or with ``slab``."""
     if _mobile_self_clashes(
-        mobile, blmin=blmin, use_tags=use_tags, system_type=system_type
+        mobile,
+        blmin=blmin,
+        use_tags=use_tags,
+        system_type=system_type,
+        split_tag_zero=split_tag_zero,
     ):
         return True
     return bool(
         blmin
         and test_dist_to_slab
         and len(slab) > 0
-        and SlabClashChecker(
-            slab.get_atomic_numbers(),
-            slab.get_positions(),
-            slab.get_cell(),
-            slab.get_pbc(),
-            blmin,
-        ).is_too_close(mobile.get_atomic_numbers(), mobile.get_positions())
+        and _get_cached_slab_clash_checker(slab, blmin).is_too_close(
+            mobile.get_atomic_numbers(), mobile.get_positions()
+        )
     )
 
 
@@ -697,10 +789,15 @@ def _classify_connected_candidate(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     system_type: SystemType = "gas_cluster",
+    split_tag_zero: bool = True,
 ) -> Literal["accepted", "slab_clash", "rejected"]:
     """Classify candidate once without repeating clash or connectivity checks."""
     if _mobile_self_clashes(
-        candidate_mobile, blmin=blmin, use_tags=use_tags, system_type=system_type
+        candidate_mobile,
+        blmin=blmin,
+        use_tags=use_tags,
+        system_type=system_type,
+        split_tag_zero=split_tag_zero,
     ):
         return "rejected"
     if check_connectivity and not _preserves_mobile_connectivity(
@@ -714,13 +811,7 @@ def _classify_connected_candidate(
         blmin
         and test_dist_to_slab
         and len(slab) > 0
-        and SlabClashChecker(
-            slab.get_atomic_numbers(),
-            slab.get_positions(),
-            slab.get_cell(),
-            slab.get_pbc(),
-            blmin,
-        ).is_too_close(
+        and _get_cached_slab_clash_checker(slab, blmin).is_too_close(
             candidate_mobile.get_atomic_numbers(), candidate_mobile.get_positions()
         )
     ):
@@ -733,9 +824,18 @@ def _mutation_steric_score(
     numbers: np.ndarray,
     slab: Atoms,
     blmin: dict,
+    *,
+    cell: Any = None,
+    pbc: Any = None,
 ) -> float:
     """Self steric deficit plus optional slab–mobile deficit for ranking trials."""
-    score = float(_steric_deficit(positions, numbers, blmin))
+    eff_cell = (
+        cell if cell is not None else (slab.get_cell() if len(slab) > 0 else None)
+    )
+    eff_pbc = pbc if pbc is not None else (slab.get_pbc() if len(slab) > 0 else None)
+    score = float(
+        _steric_deficit(positions, numbers, blmin, cell=eff_cell, pbc=eff_pbc)
+    )
     if len(slab) > 0:
         score += float(
             _steric_deficit_two_sets(
@@ -753,6 +853,10 @@ def _mutation_steric_score(
 
 def _accept_connected_kwargs(operator: Any, slab: Atoms) -> dict[str, Any]:
     """Clash and connectivity arguments shared by the local operators."""
+    target_tags = getattr(operator, "target_tags", None)
+    split_zero = bool(getattr(operator, "split_core_tag", False)) and (
+        target_tags is None or 0 in {int(t) for t in target_tags}
+    )
     return {
         "blmin": operator.blmin,
         "slab": slab,
@@ -764,6 +868,7 @@ def _accept_connected_kwargs(operator: Any, slab: Atoms) -> dict[str, Any]:
         ),
         "connectivity_factor": _resolve_op_connectivity_factor(operator),
         "system_type": operator.system_type,
+        "split_tag_zero": split_zero,
     }
 
 
@@ -780,6 +885,7 @@ def _accept_connected_candidate(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     system_type: SystemType = "gas_cluster",
+    split_tag_zero: bool = True,
 ) -> Atoms | None:
     """Accept ``candidate_mobile`` when it is clash-free and stays connected.
 
@@ -793,6 +899,7 @@ def _accept_connected_candidate(
         test_dist_to_slab=test_dist_to_slab,
         use_tags=use_tags,
         system_type=system_type,
+        split_tag_zero=split_tag_zero,
     ):
         return None
     if not check_connectivity or _preserves_mobile_connectivity(
@@ -900,7 +1007,6 @@ def seat_positions_onto_slab(
         return out
 
     from scgo.system_types.connectivity_factor import bond_threshold_cross_matrix
-    from scgo.utils.combine_atoms import top_layer_indices
 
     axis = int(surface_normal_axis)
     mask = (
@@ -911,16 +1017,12 @@ def seat_positions_onto_slab(
     if not bool(np.any(mask)):
         return out
 
-    slab_pos = slab.get_positions()
-    slab_syms = slab.get_chemical_symbols()
-    top_idx = top_layer_indices(slab, axis)
-    if top_idx:
-        top_pos = slab_pos[top_idx]
-        top_syms = [slab_syms[j] for j in top_idx]
+    top_layer_info = _get_cached_slab_top_layer(slab, axis)
+    if top_layer_info is not None:
+        top_pos, top_syms, r_top = top_layer_info
         z_all = [int(z) for z in np.asarray(numbers, dtype=int)]
         r_all = np.array([get_covalent_radius_by_z(z) for z in z_all], dtype=float)
         all_syms = [chemical_symbols[z] for z in z_all]
-        r_top = np.array([get_covalent_radius(s) for s in top_syms], dtype=float)
         cf = normalize_connectivity_factor(connectivity_factor)
         b_all = bond_threshold_cross_matrix(r_all, all_syms, r_top, top_syms, cf)
 
@@ -972,6 +1074,7 @@ def project_steric_and_connectivity(
     pbc=None,
     tags: np.ndarray | None = None,
     use_tags: bool = False,
+    split_tag_zero: bool = True,
     movable_mask: np.ndarray | None = None,
     slab: Atoms | None = None,
     test_dist_to_slab: bool = True,
@@ -992,8 +1095,13 @@ def project_steric_and_connectivity(
         return pos
 
     num_arr = np.asarray(numbers, dtype=int)
-    tag_arr = (
+    raw_tag_arr = (
         np.arange(n_mobile, dtype=int) if tags is None else np.asarray(tags, dtype=int)
+    )
+    tag_arr = (
+        _expand_atomic_tag_zero(raw_tag_arr)
+        if (use_tags and split_tag_zero)
+        else raw_tag_arr
     )
     mov_mask = (
         np.ones(n_mobile, dtype=bool)

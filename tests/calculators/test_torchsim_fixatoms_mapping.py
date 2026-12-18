@@ -10,11 +10,14 @@ import pytest
 from ase import Atoms
 from ase.constraints import FixAtoms as ASEFixAtoms
 
-from scgo.calculators.torchsim_constraints import (
+pytest.importorskip("torch")
+pytest.importorskip("torch_sim")
+
+from scgo.calculators.torchsim_constraints import (  # noqa: E402
     build_torchsim_fixbondlengths_from_ase_batch,
     collect_ase_fixbondlengths,
 )
-from scgo.calculators.torchsim_helpers import (
+from scgo.calculators.torchsim_helpers import (  # noqa: E402
     build_torchsim_fixatoms_from_ase_batch,
     collect_ase_fixatoms_indices,
 )

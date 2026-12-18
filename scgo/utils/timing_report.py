@@ -116,6 +116,11 @@ def cpu_non_relax_seconds_from_timings(
     return max(0.0, total - relax)
 
 
+def db_io_seconds_from_timings(timings: Mapping[str, Any]) -> float:
+    """Return total database I/O wall time across all tracked DB timing keys."""
+    return float(sum(float(timings.get(k, 0.0)) for k in _DB_IO_SUM_KEYS))
+
+
 def log_timing_summary(
     logger: logging.Logger,
     backend: str,
@@ -129,7 +134,7 @@ def log_timing_summary(
     total = float(timings_s.get("total_wall_s", 0.0))
     relax = relax_seconds_from_timings(timings_s)
     cpu = cpu_non_relax_seconds_from_timings(timings_s, relax_s=relax)
-    db_io = sum(float(timings_s.get(k, 0.0)) for k in _DB_IO_SUM_KEYS)
+    db_io = db_io_seconds_from_timings(timings_s)
     logger.info(
         "Timing (%s): total=%.1fs, relax=%.1fs, non_relax=%.1fs, db_io=%.1fs",
         backend,

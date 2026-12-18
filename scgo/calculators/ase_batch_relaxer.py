@@ -80,12 +80,22 @@ class AseBatchRelaxer:
         *,
         steps: int | None = None,
     ) -> list[tuple[float, Atoms]]:
-        n_steps = self.max_steps if steps is None else steps
+        n_steps = (
+            0
+            if (steps is None and self.max_steps is None)
+            else (int(self.max_steps) if steps is None else int(steps))
+        )
         results: list[tuple[float, Atoms]] = []
         for atoms in batch:
             relaxed = atoms.copy()
             relaxed.calc = self.calculator
-            if self.target_point_group is not None and not self.surface_mode:
+            attach_pg = (
+                n_steps > 0
+                and self.target_point_group is not None
+                and not self.surface_mode
+            )
+            if attach_pg:
+                assert self.target_point_group is not None
                 try:
                     attach_point_group_constraint(
                         relaxed,
@@ -116,7 +126,7 @@ class AseBatchRelaxer:
                 n_slab=self.n_slab,
                 preserve_frame=self.preserve_frame,
             )
-            if self.target_point_group is not None:
+            if attach_pg:
                 strip_point_group_constraints(relaxed)
             results.append((float(energy), relaxed))
         return results

@@ -22,7 +22,7 @@ For a machine-learning potential, install one extra. Do not mix `[mace]`, `[uma]
 pip install "scgo[mace]"   # or [uma] / [upet]
 ```
 
-Python 3.12+, with SQLite JSON1. Details: [installation guide](https://scgo.readthedocs.io/en/latest/installation.html).
+Python 3.12+ (tested on 3.12, 3.13, and 3.14), with SQLite JSON1. Details: [installation guide](https://scgo.readthedocs.io/en/latest/installation.html).
 
 ## Quick start
 

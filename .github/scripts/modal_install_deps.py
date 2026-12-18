@@ -10,9 +10,9 @@ from pathlib import Path
 
 
 def main() -> int:
-    if len(sys.argv) != 2 or sys.argv[1] not in ("mace", "upet"):
+    if len(sys.argv) != 2 or sys.argv[1] not in ("mace", "upet", "uma"):
         print(
-            f"Usage: {sys.argv[0]} mace|upet",
+            f"Usage: {sys.argv[0]} mace|upet|uma",
             file=sys.stderr,
         )
         return 2

@@ -15,6 +15,8 @@ from pathlib import Path
 
 PYTEST_MARKER = "__PYTEST_MARKER__"
 MLIP_EXTRA = "__MLIP_EXTRA__"
+EXPECTED_RUN_NONCE = "__EXPECTED_RUN_NONCE__"
+NONCE_FILENAME = ".scgo_ci_nonce"
 CONDA_ENV = "scgo-gpu"
 # Use /tmp so pytest/pip artifacts are not saved as Kaggle kernel output.
 WORKDIR = Path("/tmp/scgo")
@@ -137,39 +139,53 @@ def _extract_dataset_archive(archive: Path) -> None:
         _safe_extractall(tar, WORKDIR)
 
 
-def _resolve_dataset_dir() -> Path | None:
-    """Locate the mounted CI source dataset regardless of Kaggle's mount layout.
+def _effective_expected_nonce() -> str:
+    placeholder = "__EXPECTED" + "_RUN_NONCE__"
+    cleaned = EXPECTED_RUN_NONCE.strip()
+    if not cleaned or cleaned == placeholder:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", cleaned):
+        raise ValueError(f"Invalid EXPECTED_RUN_NONCE identifier: {cleaned!r}")
+    return cleaned
 
-    Kaggle exposes dataset inputs at either ``/kaggle/input/<slug>`` or the
-    newer ``/kaggle/input/datasets/<owner>/<slug>``; probe both, then fall back
-    to a recursive search so a path-layout change can't silently break source
-    discovery (the dataset is published and polled to 'complete' by the
-    kaggle-gpu.yml workflow before the kernel launches).
-    """
-    candidates = [
+
+def _candidate_dataset_dirs() -> list[Path]:
+    """Return candidate directories where Kaggle may mount the CI source dataset."""
+    candidates: list[Path] = [
         DATASET_INPUT,
         Path("/kaggle/input/datasets") / DATASET_OWNER / DATASET_SLUG,
     ]
-    for cand in candidates:
-        if cand.is_dir() and (cand / "pyproject.toml").is_file():
-            return cand
     root = Path("/kaggle/input")
     if root.is_dir():
         for match in sorted(root.rglob(DATASET_SLUG)):
-            if match.is_dir() and (match / "pyproject.toml").is_file():
-                return match
+            if match.is_dir() and match not in candidates:
+                candidates.append(match)
+    return [cand for cand in candidates if cand.is_dir()]
+
+
+def _resolve_dataset_dir() -> Path | None:
+    """Locate an unpacked CI source dataset tree containing ``pyproject.toml``."""
+    for cand in _candidate_dataset_dirs():
+        if (cand / "pyproject.toml").is_file():
+            return cand
     return None
 
 
 def _find_dataset_archive() -> Path | None:
-    dataset_dir = _resolve_dataset_dir()
-    if dataset_dir is None:
-        return None
-    direct = dataset_dir / SOURCE_ARCHIVE
-    if direct.is_file():
-        return direct
-    matches = sorted(dataset_dir.rglob(SOURCE_ARCHIVE))
-    return matches[0] if matches else None
+    """Locate ``scgo-src.tar.gz`` whether or not Kaggle unpacked top-level files."""
+    for cand in _candidate_dataset_dirs():
+        direct = cand / SOURCE_ARCHIVE
+        if direct.is_file():
+            return direct
+        matches = sorted(cand.rglob(SOURCE_ARCHIVE))
+        if matches:
+            return matches[0]
+    root = Path("/kaggle/input")
+    if root.is_dir():
+        matches = sorted(root.rglob(SOURCE_ARCHIVE))
+        if matches:
+            return matches[0]
+    return None
 
 
 def _dataset_tree_ready() -> bool:
@@ -202,6 +218,22 @@ def _fetch_repo_from_dataset() -> bool:
     return False
 
 
+def _verify_source_nonce() -> None:
+    expected = _effective_expected_nonce()
+    if not expected:
+        return
+    nonce_path = WORKDIR / NONCE_FILENAME
+    actual = (
+        nonce_path.read_text(encoding="utf-8").strip() if nonce_path.is_file() else ""
+    )
+    if actual != expected:
+        raise RuntimeError(
+            f"Mounted Kaggle dataset nonce mismatch: expected {expected!r}, "
+            f"found {actual!r} at {nonce_path}. Kaggle mounted a stale dataset version."
+        )
+    log(f"Verified dataset bundle nonce: {actual}")
+
+
 def _fetch_repo() -> None:
     if not _fetch_repo_from_dataset():
         raise FileNotFoundError(
@@ -210,6 +242,7 @@ def _fetch_repo() -> None:
             "'complete' before launching the kernel."
         )
     log("Using CI source bundle from Kaggle dataset input")
+    _verify_source_nonce()
 
 
 def _numpy_requirement() -> str:
@@ -399,6 +432,10 @@ def _run_pytest_streaming(cmd: list[str], env: dict[str, str]) -> tuple[int, lis
 
 
 def main() -> int:
+    expected_nonce = _effective_expected_nonce()
+    if expected_nonce:
+        log(f"SCGO_KAGGLE_RUN_NONCE={expected_nonce}")
+    exit_code = 1
     try:
         _log_kaggle_inputs()
         _fetch_repo()
@@ -455,12 +492,17 @@ def main() -> int:
             )
             for line in oom_lines:
                 log(f"  OOM> {line}")
-            return returncode or 1
-        return int(returncode)
+            exit_code = int(returncode or 1)
+        else:
+            exit_code = int(returncode)
+        return exit_code
     except Exception:
         log("SCGO Kaggle runner failed:")
         log(traceback.format_exc())
+        exit_code = 1
         return 1
+    finally:
+        log(f"SCGO_KAGGLE_RUNNER_EXIT={exit_code}")
 
 
 if __name__ == "__main__":

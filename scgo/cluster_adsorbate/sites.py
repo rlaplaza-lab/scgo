@@ -19,10 +19,15 @@ from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    connectivity_factor_cache_key,
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
-from scgo.utils.geometry_math import kabsch_rotation, normalize_or
+from scgo.utils.geometry_math import (
+    gauss_reduce_2d_vectors,
+    kabsch_rotation,
+    normalize_or,
+)
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import validate_surface_normal_axis
 
@@ -45,7 +50,15 @@ _SITE_CANDIDATE_CACHE: dict[object, dict[SiteType, list[SurfaceSiteCandidate]]] 
 # surface normal axis, cell bytes, and PBC so the periodic Voronoi branch is
 # reproducible and reused across placement attempts per structure.
 _PLANAR_SITE_CACHE: dict[
-    tuple[tuple[int, ...], bytes, int, bytes, tuple[bool, ...]],
+    tuple[
+        tuple[int, ...],
+        bytes,
+        tuple[int, ...],
+        int,
+        bytes,
+        tuple[bool, ...],
+        object,
+    ],
     dict[SiteType, list[SurfaceSiteCandidate]],
 ] = {}
 _SITE_CACHE_LOCK = threading.Lock()
@@ -83,13 +96,28 @@ def _empty_sites() -> dict[SiteType, list[SurfaceSiteCandidate]]:
 
 
 def _planar_cache_key(
-    layer: Atoms, axis: int
-) -> tuple[tuple[int, ...], bytes, int, bytes, tuple[bool, ...]]:
-    """Cache key for a planar layer: raw positions, axis, cell bytes, and PBC."""
+    layer: Atoms,
+    axis: int,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+) -> tuple[
+    tuple[int, ...],
+    bytes,
+    tuple[int, ...],
+    int,
+    bytes,
+    tuple[bool, ...],
+    object,
+]:
+    """Cache key for a planar layer: raw positions, atomic numbers, axis, cell, PBC, and connectivity factor."""
     pos = np.ascontiguousarray(layer.get_positions(), dtype=np.float64)
+    zs = tuple(int(z) for z in layer.get_atomic_numbers())
     cell = np.ascontiguousarray(layer.cell.array, dtype=np.float64)
     pbc = tuple(bool(p) for p in layer.get_pbc())
-    return (pos.shape, pos.tobytes(), int(axis), cell.tobytes(), pbc)
+    cf_key = connectivity_factor_cache_key(
+        normalize_connectivity_factor(connectivity_factor)
+    )
+    return (pos.shape, pos.tobytes(), zs, int(axis), cell.tobytes(), pbc, cf_key)
 
 
 def _cached_sites(cache, key, factory):
@@ -391,8 +419,10 @@ class _PlanarPeriodicSetup:
     in_plane: list[int]
     proj: np.ndarray
     in_plane_cell: np.ndarray
+    orig_in_plane_cell: np.ndarray
     periodic: bool
     inv: np.ndarray | None
+    orig_inv: np.ndarray | None
     wrapped_proj: np.ndarray
     tiled: np.ndarray | None
     tree: cKDTree
@@ -404,12 +434,12 @@ def _planar_periodic_setup(
     pos: np.ndarray,
     axis: int,
 ) -> _PlanarPeriodicSetup:
-    """Extract in-plane projection, optional 3x3 periodic tiling, and cKDTree."""
+    """Extract in-plane projection, optional Gauss-reduced 3x3 periodic tiling, and cKDTree."""
     in_plane = [i for i in (0, 1, 2) if i != axis]
     proj = pos[:, in_plane]
     cell = np.asarray(layer.cell.array, dtype=float)
-    in_plane_cell = cell[np.ix_(in_plane, in_plane)]
-    det = float(np.linalg.det(in_plane_cell))
+    orig_in_plane_cell = cell[np.ix_(in_plane, in_plane)]
+    det = float(np.linalg.det(orig_in_plane_cell))
     pbc = np.asarray(layer.get_pbc(), dtype=bool)
     periodic = bool(pbc[in_plane[0]] and pbc[in_plane[1]]) and abs(det) > 1e-8
     if not periodic:
@@ -418,25 +448,31 @@ def _planar_periodic_setup(
         return _PlanarPeriodicSetup(
             in_plane=in_plane,
             proj=proj,
-            in_plane_cell=in_plane_cell,
+            in_plane_cell=orig_in_plane_cell,
+            orig_in_plane_cell=orig_in_plane_cell,
             periodic=False,
             inv=None,
+            orig_inv=None,
             wrapped_proj=proj,
             tiled=None,
             tree=tree,
             nn_dists=np.asarray(nn_dists, dtype=float),
         )
-    inv = np.linalg.inv(in_plane_cell)
-    wrapped_proj = _wrap_fractional_2d(proj @ inv) @ in_plane_cell
-    tiled = np.vstack([wrapped_proj + s @ in_plane_cell for s in _PERIODIC_SHIFTS_2D])
+    orig_inv = np.linalg.inv(orig_in_plane_cell)
+    red_cell, _ = gauss_reduce_2d_vectors(orig_in_plane_cell)
+    inv = np.linalg.inv(red_cell)
+    wrapped_proj = _wrap_fractional_2d(proj @ inv) @ red_cell
+    tiled = np.vstack([wrapped_proj + s @ red_cell for s in _PERIODIC_SHIFTS_2D])
     tree = cKDTree(tiled)
     nn_dists, _ = tree.query(wrapped_proj, k=2)
     return _PlanarPeriodicSetup(
         in_plane=in_plane,
         proj=proj,
-        in_plane_cell=in_plane_cell,
+        in_plane_cell=red_cell,
+        orig_in_plane_cell=orig_in_plane_cell,
         periodic=True,
         inv=inv,
+        orig_inv=orig_inv,
         wrapped_proj=wrapped_proj,
         tiled=tiled,
         tree=tree,
@@ -494,7 +530,12 @@ def _planar_hollow_sites(
             frac = vor.vertices @ inv
             keep = np.all((frac >= -1e-7) & (frac < 1.0 + 1e-7), axis=1)
             kept_frac = _wrap_fractional_2d(frac[keep])
-            vertices = kept_frac @ in_plane_cell
+            vertices_red = kept_frac @ in_plane_cell
+            if setup.orig_inv is not None:
+                orig_frac = _wrap_fractional_2d(vertices_red @ setup.orig_inv)
+                vertices = orig_frac @ setup.orig_in_plane_cell
+            else:
+                vertices = vertices_red
         else:
             vor = Voronoi(proj)
             hull = Delaunay(proj)
@@ -520,10 +561,10 @@ def _planar_hollow_sites(
     normal = np.zeros(3, dtype=float)
     normal[axis] = 1.0
     seen: set[tuple[float, float]] = set()
-    nn3_dists, nn3_idx = tree.query(vertices, k=min(3, n_atoms))
-    if nn3_dists.ndim == 1:
-        nn3_dists = nn3_dists[:, None]
-        nn3_idx = nn3_idx[:, None]
+    k_nn = min(3, n_atoms)
+    raw_d, raw_i = tree.query(vertices if not periodic else vertices_red, k=k_nn)
+    nn3_dists = np.asarray(raw_d, dtype=float).reshape(len(vertices), k_nn)
+    nn3_idx = np.asarray(raw_i, dtype=np.intp).reshape(len(vertices), k_nn)
     for v_i, v in enumerate(vertices):
         if float(nn3_dists[v_i, 0]) < min_dist:
             continue
@@ -580,7 +621,9 @@ def planar_layer_site_candidates(
     symbols = layer.get_chemical_symbols()
     radii = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
     cf = normalize_connectivity_factor(connectivity_factor)
-    max_r = float(np.max(radii))
+    unique_species_radii = {
+        str(sym): float(rad) for sym, rad in zip(symbols, radii, strict=True)
+    }
 
     setup = _planar_periodic_setup(layer, pos, axis)
     in_plane = setup.in_plane
@@ -596,8 +639,9 @@ def planar_layer_site_candidates(
             d_min = float(setup.nn_dists[i, 1])
             if d_min <= 0.0:
                 continue
-            max_i_bond = pair_bond_threshold(
-                float(radii[i]), max_r, symbols[i], symbols[i], cf
+            max_i_bond = max(
+                pair_bond_threshold(float(radii[i]), r_other, symbols[i], sym_other, cf)
+                for sym_other, r_other in unique_species_radii.items()
             )
             query_r = min(max(max_i_bond, d_min * 1.05), d_min * 1.28)
             for tiled_idx in tree.query_ball_point(wrapped_proj[i], r=query_r):
@@ -626,7 +670,13 @@ def planar_layer_site_candidates(
         for i, j, sx, sy in sorted(periodic_edges):
             shift_vec = np.array([sx, sy], dtype=float) @ in_plane_cell
             mid_2d = 0.5 * (wrapped_proj[i] + wrapped_proj[j] + shift_vec)
-            mid_wrapped = _wrap_fractional_2d(mid_2d @ inv) @ in_plane_cell
+            if setup.orig_inv is not None:
+                mid_wrapped = (
+                    _wrap_fractional_2d(mid_2d @ setup.orig_inv)
+                    @ setup.orig_in_plane_cell
+                )
+            else:
+                mid_wrapped = _wrap_fractional_2d(mid_2d @ inv) @ in_plane_cell
             midpoint = np.zeros(3, dtype=float)
             midpoint[in_plane] = mid_wrapped
             midpoint[axis] = 0.5 * (pos[i, axis] + pos[j, axis])
@@ -641,8 +691,9 @@ def planar_layer_site_candidates(
             d_min = float(setup.nn_dists[i, 1])
             if d_min <= 0.0:
                 continue
-            max_i_bond = pair_bond_threshold(
-                float(radii[i]), max_r, symbols[i], symbols[i], cf
+            max_i_bond = max(
+                pair_bond_threshold(float(radii[i]), r_other, symbols[i], sym_other, cf)
+                for sym_other, r_other in unique_species_radii.items()
             )
             query_r = min(max(max_i_bond, d_min * 1.05), d_min * 1.28)
             for j in tree.query_ball_point(proj[i], r=query_r):
@@ -679,20 +730,25 @@ def get_or_compute_planar_layer_site_candidates(
     layer: Atoms,
     *,
     surface_normal_axis: int = 2,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
-    """Return planar-layer sites for ``layer``, caching by geometry + axis + PBC.
+    """Return planar-layer sites for ``layer``, caching by geometry + species + axis + PBC + cf.
 
     Hollow-site computation builds a (possibly tiled) Voronoi diagram, which is
     expensive when called once per placement attempt (up to ~1000/structure). The
-    cache reuses the result for identical layer geometry, axis, in-plane cell and
-    PBC, with the same ``_SITE_CACHE_MAX`` eviction policy as the hull cache.
+    cache reuses the result for identical layer geometry, species, axis, in-plane
+    cell, PBC, and connectivity factor, with the same ``_SITE_CACHE_MAX`` eviction
+    policy as the hull cache.
     """
-    key = _planar_cache_key(layer, surface_normal_axis)
+    key = _planar_cache_key(layer, surface_normal_axis, connectivity_factor)
     return _cached_sites(
         _PLANAR_SITE_CACHE,
         key,
         lambda: planar_layer_site_candidates(
-            layer, surface_normal_axis=surface_normal_axis
+            layer,
+            surface_normal_axis=surface_normal_axis,
+            connectivity_factor=connectivity_factor,
         ),
     )
 

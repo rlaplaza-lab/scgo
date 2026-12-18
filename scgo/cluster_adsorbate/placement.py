@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from ase import Atoms
@@ -241,6 +242,8 @@ def _pythagorean_site_height_bounds(
     pair_bounds: tuple[float, float],
     cfg_min: float | None,
     cfg_max: float | None,
+    *,
+    site_dists: np.ndarray | None = None,
 ) -> tuple[float, float]:
     """Convert 3D atom-pair distance window ``[d_min, d_max]`` to perpendicular site height.
 
@@ -252,7 +255,12 @@ def _pythagorean_site_height_bounds(
     d_min, d_max = pair_bounds
     if cand.site_type == "vertex" or len(site_pos) == 0:
         return _intersect_height_window(d_min, d_max, cfg_min, cfg_max)
-    r_site = float(np.min(np.linalg.norm(site_pos - cand.anchor, axis=1)))
+    dists = (
+        site_dists
+        if site_dists is not None
+        else np.linalg.norm(site_pos - cand.anchor, axis=1)
+    )
+    r_site = float(np.min(dists))
     d_ceil_3d = max(d_min, 0.95 * d_max)
     if r_site <= 1e-6 or r_site >= d_ceil_3d * 0.98:
         return _intersect_height_window(d_min, d_max, cfg_min, cfg_max)
@@ -286,6 +294,10 @@ def _generate_placement_trials(
     batch_site_counts: dict[str, int] | None,
     n_trials: int,
     occupied_anchors: Sequence[np.ndarray] | None = None,
+    *,
+    cell: Any = None,
+    pbc: Any = None,
+    use_mic: bool = False,
 ) -> list[_PlacementTrial]:
     trials: list[_PlacementTrial] = []
     occ_arr = (
@@ -307,10 +319,14 @@ def _generate_placement_trials(
             entries = prepared_candidates[picked]
             if occ_arr is not None and len(entries) > 1:
                 anchors = np.array([e[0].anchor for e in entries], dtype=float)
-                min_d = np.min(
-                    np.linalg.norm(anchors[:, None, :] - occ_arr[None, :, :], axis=2),
-                    axis=1,
+                d_occ = _geom_pairwise_distances(
+                    anchors,
+                    occ_arr,
+                    cell=cell,
+                    pbc=pbc,
+                    use_mic=use_mic,
                 )
+                min_d = np.min(d_occ, axis=1)
                 w = np.square(np.maximum(min_d, 0.05))
                 w_sum = float(np.sum(w))
                 chosen_idx = (
@@ -536,18 +552,37 @@ def place_fragment_on_cluster(
         config.height_min,
         config.height_max,
     )
+    site_cell = site_atoms.get_cell()
+    site_pbc = site_atoms.get_pbc()
+    site_use_mic = bool(np.any(site_pbc))
     available_types: list[SiteType] = [st for st in _SITE_TYPES if site_candidates[st]]
     prepared_candidates: dict[
         SiteType, list[tuple[SurfaceSiteCandidate, tuple[float, float]]]
     ] = {}
     for st in available_types:
         entries: list[tuple[SurfaceSiteCandidate, tuple[float, float]]] = []
-        for cand in site_candidates[st]:
+        cand_list = site_candidates[st]
+        cand_anchors = np.array([c.anchor for c in cand_list], dtype=float)
+        cand_dists_mat = (
+            _geom_pairwise_distances(
+                cand_anchors,
+                site_pos,
+                cell=site_cell,
+                pbc=site_pbc,
+                use_mic=site_use_mic,
+            )
+            if len(cand_list) > 0 and len(site_pos) > 0
+            else np.empty((len(cand_list), len(site_pos)), dtype=float)
+        )
+        for c_i, cand in enumerate(cand_list):
             known = _known_site_index(cand, site_pos)
+            c_dists = cand_dists_mat[c_i] if cand_dists_mat.size > 0 else None
             sidx = (
                 known
                 if known is not None
-                else int(np.argmin(np.linalg.norm(site_pos - cand.anchor, axis=1)))
+                else int(np.argmin(c_dists))
+                if c_dists is not None and len(c_dists) > 0
+                else 0
             )
             h_bounds = _pythagorean_site_height_bounds(
                 cand,
@@ -555,6 +590,7 @@ def place_fragment_on_cluster(
                 raw_pair_bounds[sidx],
                 config.height_min,
                 config.height_max,
+                site_dists=c_dists,
             )
             entries.append((cand, h_bounds))
         prepared_candidates[st] = entries
@@ -624,6 +660,9 @@ def place_fragment_on_cluster(
             batch_site_counts,
             _RANKED_CANDIDATES_PER_ATTEMPT,
             occupied_anchors=occupied_anchors,
+            cell=cell,
+            pbc=pbc,
+            use_mic=use_mic,
         )
 
         ranked: list[tuple[float, _PlacementTrial, np.ndarray]] = []

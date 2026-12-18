@@ -21,19 +21,19 @@
 
 Source of truth: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
 
-**Every PR** (unique coverage, less wall-clock):
+**Every PR** (unique coverage across all three MLIP stacks and Python 3.12–3.14, less wall-clock):
 
 | Suite | Python | Fast | Slow |
 |-------|--------|------|------|
 | mace | 3.13 | yes | yes |
-| uma | 3.13 | yes | no |
-| upet | 3.13 | yes | no |
+| uma | 3.14 | yes | no |
+| upet | 3.12 | yes | no |
 
 Fast markers always include `not requires_cuda` (deselected, not collected-then-skipped).
 Example MACE fast expression:
 `pytest tests/ -m "not slow and not integration and not requires_cuda and not requires_upet and not requires_uma"`.
 
-**Push to `main`, nightly cron, and `workflow_dispatch`:** full matrix — all three suites × Python 3.12 and 3.13, each with fast **and** slow.
+**Push to `main`, nightly cron, and `workflow_dispatch`:** full matrix — all three suites × Python 3.12, 3.13, and 3.14, each with fast **and** slow.
 
 ### Local runs
 
@@ -125,9 +125,12 @@ cover them:
 | [kaggle-gpu.yml](../.github/workflows/kaggle-gpu.yml) | Kaggle Tesla T4 | smoke | Weekly (Sunday 06:00 UTC) |
 | [modal-gpu.yml](../.github/workflows/modal-gpu.yml) | Modal H100 | full | Monthly (1st 06:00 UTC) |
 
-**UMA is omitted** from both (HuggingFace auth for fairchem / UMA weights is
-typically unavailable). MACE and UPET always run as separate jobs (mutually
-exclusive extras).
+**UMA is omitted** from Kaggle and scheduled Modal cron runs (HuggingFace auth
+for fairchem / UMA weights is unavailable on Kaggle); on Modal manual dispatch,
+setting `include_uma=true` runs the UMA CUDA suite when repo secret `HF_TOKEN`
+is configured (injected strictly at container runtime, never cached in images).
+MACE, UPET, and optional UMA always run as separate jobs (mutually exclusive
+extras).
 
 ### Kaggle GPU CI (weekly smoke)
 

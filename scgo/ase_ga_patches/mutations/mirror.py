@@ -7,6 +7,11 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+from scgo.ase_ga_patches._tag_gather import (
+    gather_atoms_by_tag,
+    periodic_sheet_tag_to_skip,
+    unwrap_mobile_cluster_pbc,
+)
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _IDENTITY_ATOL,
@@ -122,6 +127,15 @@ class MirrorMutation(MutationOperator):
         slab, top, n_mobile = split_slab_and_mobile(atoms, self.n_top)
         if n_mobile == 0:
             return None
+        if bool(np.any(top.pbc)):
+            unwrapped = top.copy()
+            unwrapped.set_constraint()
+            gather_atoms_by_tag(
+                unwrapped, skip_tag=periodic_sheet_tag_to_skip(self.system_type)
+            )
+            if not self._policy.slab_is_search_target:
+                unwrap_mobile_cluster_pbc(unwrapped)
+            top = unwrapped
         num = top.numbers
         pos = top.get_positions().copy()
         tags = top.get_tags()
@@ -230,6 +244,7 @@ class MirrorMutation(MutationOperator):
                     pbc=pbc,
                     tags=tags,
                     use_tags=self.use_tags,
+                    split_tag_zero=accept_kwargs["split_tag_zero"],
                     movable_mask=target_mask,
                     slab=slab if self.test_dist_to_slab and len(slab) > 0 else None,
                     test_dist_to_slab=self.test_dist_to_slab,

@@ -674,7 +674,16 @@ class PureInteratomicDistanceComparator:
         index_start: int | None = None,
         index_stop: int | None = None,
     ):
-        self.tol = tol
+        if isinstance(tol, bool) or not isinstance(tol, (int, float)):
+            raise SCGOValidationError(
+                f"comparator_tol must be a positive float, got {tol!r}."
+            )
+        tol_f = float(tol)
+        if not math.isfinite(tol_f) or tol_f <= 0.0:
+            raise SCGOValidationError(
+                f"comparator_tol must be a positive finite float, got {tol!r}."
+            )
+        self.tol = tol_f
         self.pair_cor_max = pair_cor_max
         self.dE = dE  # Not used, but kept for API consistency
         self.n_top = n_top or 0
@@ -970,8 +979,18 @@ def uniqueness_settings_from_mapping(
         resolved_pair_cor = "auto"
     else:
         resolved_pair_cor = resolve_pair_cor_max(pair_cor)
+    resolved_tol = DEFAULT_COMPARATOR_TOL if tol is None else tol
+    if isinstance(resolved_tol, bool) or not isinstance(resolved_tol, (int, float)):
+        raise SCGOValidationError(
+            f"comparator_tol must be a positive float, got {tol!r}."
+        )
+    tol_f = float(resolved_tol)
+    if not math.isfinite(tol_f) or tol_f <= 0.0:
+        raise SCGOValidationError(
+            f"comparator_tol must be a positive finite float, got {tol!r}."
+        )
     return UniquenessSettings(
-        comparator_tol=DEFAULT_COMPARATOR_TOL if tol is None else float(tol),
+        comparator_tol=tol_f,
         comparator_pair_cor_max=resolved_pair_cor,
         component_weights=weights,
         cross_weight=cross_weight,
@@ -985,11 +1004,13 @@ def create_geometry_comparator(
     settings: UniquenessSettings | None = None,
     blocks: ComparatorBlocks | None = None,
     symbols: Iterable[str] | None = None,
+    supported_deposit: bool = False,
 ) -> PureInteratomicDistanceComparator:
     resolved = settings if settings is not None else UniquenessSettings()
     pair_cor = resolve_pair_cor_max(
         resolved.comparator_pair_cor_max,
         symbols=symbols,
+        supported_deposit=supported_deposit,
     )
     return PureInteratomicDistanceComparator(
         n_top=n_top,

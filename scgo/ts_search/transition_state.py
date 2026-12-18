@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 from collections.abc import Callable, Sequence
@@ -639,7 +640,9 @@ def _permute_atoms_block_spatially(
         order, _cost = _hungarian_species_order(pos1, pos2, nums1, nums2, squared=False)
         return pos2[order], nums2[order], no_shift
 
-    if _has_periodic_bonded_component(a2_block, pbc=mic_pbc):
+    if _has_periodic_bonded_component(
+        a1_block, pbc=mic_pbc
+    ) or _has_periodic_bonded_component(a2_block, pbc=mic_pbc):
         # Percolating 2D periodic slab layers cannot be unwrapped into one finite
         # molecule; match each species by squared minimum-image distance and place
         # each matched atom on the nearest periodic image to its reactant site.
@@ -764,8 +767,8 @@ def _match_adsorbate_fragments_by_com(
 
     out_pos = np.empty_like(p_pos)
     out_num = np.empty_like(p_num)
-    for i, j in zip(rows, cols, strict=True):
-        rs, ps = r_slices[i], p_slices[j]
+    for row_i, col_j in zip(rows.tolist(), cols.tolist(), strict=True):
+        rs, ps = r_slices[int(row_i)], p_slices[int(col_j)]
         p_blk, n_blk = _permute_atoms_block_to_match(
             a1_ads[rs], a2_ads[ps], mic_cell=mic_cell, mic_pbc=mic_pbc
         )
@@ -1803,6 +1806,10 @@ def align_and_polish_frozen_core_pair(
     if relaxer is not None:
         _clear_cached_energy_tags(prod_ep)
         [(ep_energy, ep_relaxed)] = relaxer.relax_batch([prod_ep], steps=80)
+        if not math.isfinite(float(ep_energy)):
+            raise SCGOValidationError(
+                f"Frozen-core product relaxation produced non-finite energy ({ep_energy})"
+            )
         _pin_frozen(prod_ep, ep_relaxed.get_positions())
         attach_singlepoint_from_relax_output(
             prod_ep, ep_energy, ep_relaxed, require_forces=False
@@ -1821,6 +1828,10 @@ def align_and_polish_frozen_core_pair(
                 preserve_frame=True,
             )
         )
+        if not math.isfinite(ep_energy):
+            raise SCGOValidationError(
+                f"Frozen-core product relaxation produced non-finite energy ({ep_energy})"
+            )
         _pin_frozen(prod_ep, prod_ep.get_positions())
         prod_ep.info["scgo_frozen_core_product_energy"] = ep_energy
         prod_ep.calc = calculator
@@ -2989,7 +3000,10 @@ def interpolate_path(
             mob_nums = a1_copy.get_atomic_numbers()[n_slab_i:]
             for img in images[1:-1]:
                 dists, ri, rj = _mobile_pair_distances(
-                    img, n_slab=n_slab_i, mic=bool(mic)
+                    img,
+                    n_slab=n_slab_i,
+                    mic=bool(mic),
+                    include_slab=(n_slab_i > 0),
                 )
                 if dists.size > 0 and bool(np.any(dists < (ri + rj) * 0.55)):
                     p_all = img.get_positions().copy()
@@ -3049,26 +3063,68 @@ def _mobile_pair_distances(
     *,
     n_slab: int = 0,
     mic: bool = False,
+    include_slab: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Mobile pair distances and the covalent radii of each endpoint."""
+    """Mobile pair distances (and optional slab-mobile pairs) with covalent radii."""
     start = max(0, int(n_slab))
-    pos = atoms.get_positions()[start:]
+    all_pos = atoms.get_positions()
+    pos = all_pos[start:]
     n = len(pos)
-    if n < 2:
+    use_slab = bool(include_slab and start > 0 and n >= 1)
+    if n < 2 and not use_slab:
         empty = np.empty(0, dtype=float)
         return empty, empty, empty
-    symbols = atoms.get_chemical_symbols()[start:]
+    all_symbols = atoms.get_chemical_symbols()
+    symbols = all_symbols[start:]
     radii = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
-    i_idx, j_idx = np.triu_indices(n, k=1)
-    if mic and bool(np.any(atoms.pbc)):
-        cell = _cell_array(atoms.cell)
-        pbc = _pbc_for_mic_alignment(atoms.pbc)
+    use_mic = bool(mic and np.any(atoms.pbc))
+    cell = _cell_array(atoms.cell) if use_mic else None
+    pbc = _pbc_for_mic_alignment(atoms.pbc) if use_mic else None
+
+    dists_parts: list[np.ndarray] = []
+    ri_parts: list[np.ndarray] = []
+    rj_parts: list[np.ndarray] = []
+
+    if n >= 2:
+        i_idx, j_idx = np.triu_indices(n, k=1)
         dlt = pos[j_idx] - pos[i_idx]
-        dlt_mic, _ = find_mic(dlt, cell, pbc)
-        dists = np.linalg.norm(dlt_mic, axis=1)
-    else:
-        dists = np.linalg.norm(pos[j_idx] - pos[i_idx], axis=1)
-    return dists, radii[i_idx], radii[j_idx]
+        if use_mic and cell is not None and pbc is not None:
+            dlt_mic, _ = find_mic(dlt, cell, pbc)
+            dists_mm = np.linalg.norm(dlt_mic, axis=1)
+        else:
+            dists_mm = np.linalg.norm(dlt, axis=1)
+        dists_parts.append(dists_mm)
+        ri_parts.append(radii[i_idx])
+        rj_parts.append(radii[j_idx])
+
+    if use_slab:
+        slab_pos = all_pos[:start]
+        slab_symbols = all_symbols[:start]
+        slab_radii = np.array(
+            [get_covalent_radius(s) for s in slab_symbols], dtype=float
+        )
+        s_idx, m_idx = np.meshgrid(
+            np.arange(start, dtype=int),
+            np.arange(n, dtype=int),
+            indexing="ij",
+        )
+        s_flat = s_idx.ravel()
+        m_flat = m_idx.ravel()
+        dlt_sm = pos[m_flat] - slab_pos[s_flat]
+        if use_mic and cell is not None and pbc is not None:
+            dlt_sm_mic, _ = find_mic(dlt_sm, cell, pbc)
+            dists_sm = np.linalg.norm(dlt_sm_mic, axis=1)
+        else:
+            dists_sm = np.linalg.norm(dlt_sm, axis=1)
+        dists_parts.append(dists_sm)
+        ri_parts.append(slab_radii[s_flat])
+        rj_parts.append(radii[m_flat])
+
+    return (
+        np.concatenate(dists_parts),
+        np.concatenate(ri_parts),
+        np.concatenate(rj_parts),
+    )
 
 
 def _endpoint_mobile_max_displacement(
@@ -3176,6 +3232,10 @@ def validate_initial_neb_path(
     clash_distance: float = CLASH_HARD_CAP_FACTOR,
     min_endpoint_displacement: float | str | None = "auto",
     system_type: SystemType | None = None,
+    n_core_mobile: int | None = None,
+    ts_target_mode: str | None = None,
+    freeze_core_geometry: bool = False,
+    pair_ads_hop_max: float | str | None = None,
 ) -> None:
     """Reject degenerate/clashing/discontinuous IDPP bands before NEB."""
     if len(images) < 2:
@@ -3203,24 +3263,95 @@ def validate_initial_neb_path(
             f"{min_disp:.3f} Å; the endpoints are the same minimum up to "
             "permutation/symmetry and no transition path exists"
         )
-    resolved_mismatch = resolve_max_endpoint_mismatch(
-        max_endpoint_mismatch,
-        system_type=system_type,
-        symbols=mob_syms,
+    eff_t_mode = effective_cluster_adsorbate_target_mode(
+        ts_target_mode,
+        freeze_core_geometry=bool(freeze_core_geometry),
+        param_name="ts_target_mode",
     )
-    if resolved_mismatch is not None:
-        d_cov = mean_covalent_bond_length(mob_syms)
-        cartesian_limit = max(2.4 * d_cov, 3.0 * float(resolved_mismatch))
-        if max_disp > cartesian_limit:
-            raise SCGOValidationError(
-                "Initial NEB path rejected (clashing/discontinuous interpolation): "
-                f"aligned endpoint mobile max displacement {max_disp:.3f} Å exceeds "
-                f"cartesian limit {cartesian_limit:.3f} Å"
+    has_cluster_ads_split = (
+        system_type in CLUSTER_ADSORBATE_SYSTEM_TYPES
+        and n_core_mobile is not None
+        and int(n_core_mobile) > 0
+        and len(mob_syms) > int(n_core_mobile)
+    )
+    if has_cluster_ads_split:
+        assert n_core_mobile is not None
+        n_c = int(n_core_mobile)
+        core_syms = mob_syms[:n_c]
+        ads_syms = mob_syms[n_c:]
+        resolved_mismatch = resolve_max_endpoint_mismatch(
+            max_endpoint_mismatch,
+            system_type=system_type,
+            symbols=core_syms,
+            target_mode=eff_t_mode,
+            freeze_core_geometry=bool(freeze_core_geometry),
+        )
+        if resolved_mismatch is not None:
+            d_cov_core = mean_covalent_bond_length(core_syms)
+            core_limit = max(2.4 * d_cov_core, 3.0 * float(resolved_mismatch))
+            core_max_disp = _endpoint_mobile_max_displacement(
+                images[0][: i0 + n_c],
+                images[-1][: i0 + n_c],
+                n_slab=n_slab,
+                mic=disp_mic,
             )
+            if core_max_disp > core_limit:
+                raise SCGOValidationError(
+                    "Initial NEB path rejected (clashing/discontinuous interpolation): "
+                    f"aligned endpoint core max displacement {core_max_disp:.3f} Å exceeds "
+                    f"cartesian limit {core_limit:.3f} Å"
+                )
+        surface_aware = system_type == "surface_cluster_adsorbate"
+        _, _, _, ads_hop_limit = resolve_pair_selection_gates(
+            surface_aware=surface_aware,
+            adsorbate_aware=True,
+            target_mode=eff_t_mode,
+            freeze_core_geometry=bool(freeze_core_geometry),
+            core_symbols=core_syms,
+            adsorbate_symbols=ads_syms,
+            pair_ads_hop_max=pair_ads_hop_max,
+        )
+        if ads_hop_limit is not None:
+            d_cov_ads = mean_covalent_bond_length(ads_syms)
+            ads_limit = max(2.4 * d_cov_ads, 3.0 * float(ads_hop_limit))
+            ads_max_disp = _endpoint_mobile_max_displacement(
+                images[0][i0 + n_c :],
+                images[-1][i0 + n_c :],
+                n_slab=0,
+                mic=disp_mic,
+            )
+            if ads_max_disp > ads_limit:
+                raise SCGOValidationError(
+                    "Initial NEB path rejected (clashing/discontinuous interpolation): "
+                    f"aligned endpoint adsorbate max displacement {ads_max_disp:.3f} Å exceeds "
+                    f"cartesian limit {ads_limit:.3f} Å"
+                )
+    else:
+        resolved_mismatch = resolve_max_endpoint_mismatch(
+            max_endpoint_mismatch,
+            system_type=system_type,
+            symbols=mob_syms,
+            target_mode=eff_t_mode,
+            freeze_core_geometry=bool(freeze_core_geometry),
+        )
+        if resolved_mismatch is not None:
+            d_cov = mean_covalent_bond_length(mob_syms)
+            cartesian_limit = max(2.4 * d_cov, 3.0 * float(resolved_mismatch))
+            if max_disp > cartesian_limit:
+                raise SCGOValidationError(
+                    "Initial NEB path rejected (clashing/discontinuous interpolation): "
+                    f"aligned endpoint mobile max displacement {max_disp:.3f} Å exceeds "
+                    f"cartesian limit {cartesian_limit:.3f} Å"
+                )
     interiors = images[1:-1] if len(images) > 2 else images
     factor = float(clash_distance)
     for i, img in enumerate(interiors, start=1):
-        dists, ri, rj = _mobile_pair_distances(img, n_slab=n_slab, mic=mic)
+        dists, ri, rj = _mobile_pair_distances(
+            img,
+            n_slab=n_slab,
+            mic=mic,
+            include_slab=(int(n_slab) > 0),
+        )
         thresh = (ri + rj) * factor
         bad = dists < thresh
         if np.any(bad):
@@ -3313,7 +3444,20 @@ def _forces_from_relaxer(
     """Batched single-point raw PES forces via ``relaxer.relax_batch(..., steps=0)``."""
     if not displaced:
         return []
-    batch = relaxer.relax_batch(list(displaced), steps=0)
+    clean: list[Atoms] = []
+    for img in displaced:
+        c = img.copy()
+        c.set_constraint([])
+        clean.append(c)
+    had_preserve = hasattr(relaxer, "preserve_frame")
+    old_preserve = getattr(relaxer, "preserve_frame", True)
+    if had_preserve:
+        relaxer.preserve_frame = True
+    try:
+        batch = relaxer.relax_batch(clean, steps=0)
+    finally:
+        if had_preserve:
+            relaxer.preserve_frame = old_preserve
     out: list[np.ndarray] = []
     for _energy, evaluated in batch:
         forces = evaluated.arrays.get("forces")
@@ -3959,14 +4103,26 @@ def _finalize_neb_result(
                             pair_id,
                             h_exc,
                         )
+            has_fix_bonds = any(
+                isinstance(c, FixBondLengths) for c in ts_atoms.constraints
+            )
+            base_forces: np.ndarray | None = None
             if hess is None and force_fn is not None and n_mobile <= HESSIAN_MAX_MOBILE:
-                hess = finite_difference_hessian(ts_atoms, force_fn, n_slab=n_slab)
+                if has_fix_bonds:
+
+                    def _fused_force_fn(disp_imgs: list[Atoms]) -> list[np.ndarray]:
+                        nonlocal base_forces
+                        all_forces = force_fn([ts_atoms, *disp_imgs])
+                        base_forces = all_forces[0]
+                        return all_forces[1:]
+
+                    hess = finite_difference_hessian(
+                        ts_atoms, _fused_force_fn, n_slab=n_slab
+                    )
+                else:
+                    hess = finite_difference_hessian(ts_atoms, force_fn, n_slab=n_slab)
             if hess is not None:
-                has_fix_bonds = any(
-                    isinstance(c, FixBondLengths) for c in ts_atoms.constraints
-                )
-                base_forces: np.ndarray | None = None
-                if has_fix_bonds and force_fn is not None:
+                if has_fix_bonds and base_forces is None and force_fn is not None:
                     base_forces = force_fn([ts_atoms])[0]
                 spec = constrained_vibrational_spectrum(
                     ts_atoms,
@@ -4277,6 +4433,10 @@ def find_transition_state(
             max_endpoint_mismatch=max_endpoint_mismatch,
             clash_distance=neb_prescreen_clash_distance,
             system_type=system_type,
+            n_core_mobile=n_core_mobile,
+            ts_target_mode=ts_target_mode,
+            freeze_core_geometry=bool(freeze_core_geometry),
+            pair_ads_hop_max=pair_ads_hop_max,
         )
         resolved_n_imgs, resolved_k, resolved_steps = resolve_neb_band_params(
             images[0],
@@ -4310,7 +4470,10 @@ def find_transition_state(
         if use_torchsim:
             ts_relaxer = relaxer
             if ts_relaxer is None:
-                ts_relaxer = _tsh.TorchSimBatchRelaxer(**(torchsim_params or {}))
+                tp_clean = dict(torchsim_params or {})
+                if is_auto_sentinel(tp_clean.get("max_steps")):
+                    tp_clean["max_steps"] = int(neb_steps)
+                ts_relaxer = _tsh.TorchSimBatchRelaxer(**tp_clean)
 
             used_sym_copy = bool(images[-1].info.get("scgo_symmetry_copy"))
             react_e = extract_energy_from_atoms(images[0])
@@ -4919,17 +5082,24 @@ def resume_completed_pair(
     resumed = load_completed_neb_result(pair_dir, pair_id)
     if resumed is None:
         return None
+    if "freeze_core_geometry" in resumed and bool(
+        resumed.get("freeze_core_geometry")
+    ) != bool(freeze_core_geometry):
+        return None
     eff_target = effective_cluster_adsorbate_target_mode(
         ts_target_mode,
         freeze_core_geometry=freeze_core_geometry,
         param_name="ts_target_mode",
     )
-    if (
-        eff_target != "any"
-        and resumed.get("ts_mechanism") is not None
-        and resumed.get("ts_mechanism") != eff_target
-    ):
-        return None
+    if eff_target != "any":
+        if system_type in CLUSTER_ADSORBATE_SYSTEM_TYPES:
+            if resumed.get("ts_mechanism") != eff_target:
+                return None
+        elif (
+            resumed.get("ts_mechanism") is not None
+            and resumed.get("ts_mechanism") != eff_target
+        ):
+            return None
     resumed["system_type"] = system_type
     if "minima_indices" not in resumed:
         attach_minima_traceability(resumed, minima, i, j)

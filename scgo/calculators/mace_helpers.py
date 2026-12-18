@@ -271,11 +271,17 @@ class MACE(InnerDelegatingCalculator):
         single_mod = getattr(self._inner, "model", None)
         if single_mod is not None:
             modules.append(single_mod)
+        raw_hess = get_hess(atoms=clean)
+        if isinstance(raw_hess, (list, tuple)) and len(raw_hess) > 0:
+            raw_hess = np.mean(
+                [np.asarray(h, dtype=np.float64) for h in raw_hess], axis=0
+            )
         h_mace = finalize_analytical_hessian(
-            get_hess(atoms=clean),
+            raw_hess,
             len(clean),
             device=self.device,
             results_to_clear=getattr(self._inner, "results", None),
+            calculator_to_reset=self._inner,
             modules_to_zero_grad=modules,
         )
         if self.dispersion_xc is None:

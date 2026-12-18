@@ -68,6 +68,13 @@ def _collect_test_items(path: Path) -> list[tuple[str, set[str]]]:
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "pytestmark":
                     module_marks |= _markers_from_expr(node.value)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "pytestmark"
+            and node.value is not None
+        ):
+            module_marks |= _markers_from_expr(node.value)
 
     items: list[tuple[str, set[str]]] = []
     rel = path.relative_to(TESTS_ROOT)
@@ -124,6 +131,19 @@ def test_requires_cuda_tests_pin_an_mlip_suite() -> None:
     )
 
 
+def test_gpu_smoke_tests_require_cuda() -> None:
+    """Every ``gpu_smoke`` test must also carry ``requires_cuda``."""
+    offenders: list[str] = []
+    for path in sorted(TESTS_ROOT.rglob("test_*.py")):
+        for label, marks in _collect_test_items(path):
+            if "gpu_smoke" in marks and "requires_cuda" not in marks:
+                offenders.append(label)
+    assert not offenders, (
+        "gpu_smoke without requires_cuda (runs unskipped on CPU):\n"
+        + "\n".join(f"  - {o}" for o in offenders)
+    )
+
+
 def _module_level_imported_modules(path: Path) -> set[str]:
     """Return modules imported at the top of ``path`` (not inside functions)."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -131,26 +151,33 @@ def _module_level_imported_modules(path: Path) -> set[str]:
     for node in tree.body:
         if isinstance(node, ast.ImportFrom) and node.module:
             names.add(node.module)
+            for alias in node.names:
+                names.add(f"{node.module}.{alias.name}")
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 names.add(alias.name)
     return names
 
 
-_MACE_HELPERS_MODULE = "scgo.calculators.mace_helpers"
+_MLIP_HELPERS_MODULES = (
+    "scgo.calculators.mace_helpers",
+    "scgo.calculators.uma_helpers",
+    "scgo.calculators.upet_helpers",
+)
 _MACE_ROOT_PACKAGE = "mace"
 
 
 def _imports_mace_at_module_level(names: set[str]) -> set[str]:
-    """Return imported module names that pull ``mace`` in at import time.
+    """Return imported module names that pull optional MLIP helpers in at import time.
 
-    Matches both the exact helpers module and any dotted path ending in it,
+    Matches exact helper modules and any dotted path ending in or rooted at them,
     plus direct ``mace`` / ``mace.*`` imports.
     """
     hits: set[str] = set()
     for name in names:
-        is_helpers = name == _MACE_HELPERS_MODULE or name.endswith(
-            "." + _MACE_HELPERS_MODULE
+        is_helpers = any(
+            name == mod or name.endswith("." + mod) or name.startswith(mod + ".")
+            for mod in _MLIP_HELPERS_MODULES
         )
         is_mace = name == _MACE_ROOT_PACKAGE or name.startswith(
             _MACE_ROOT_PACKAGE + "."
@@ -161,11 +188,12 @@ def _imports_mace_at_module_level(names: set[str]) -> set[str]:
 
 
 def test_mace_helpers_not_imported_at_collection_time() -> None:
-    """``mace_helpers`` imports ``mace`` at module load.
+    """MLIP helper modules must not be imported at test collection time.
 
-    A top-level test import fails UMA/UPET collection even when tests are
-    marked ``requires_mace`` (``pytest -m`` still imports the module).
-    Direct ``mace`` / ``mace.*`` imports are equally fatal.
+    A top-level test import of ``mace_helpers``, ``uma_helpers``, or
+    ``upet_helpers`` can break sibling suite collection even when tests are
+    marked ``requires_mace`` / ``requires_uma`` / ``requires_upet`` (``pytest -m``
+    still imports the module). Direct ``mace`` / ``mace.*`` imports are equally fatal.
     """
     offenders: list[str] = []
     for path in sorted(TESTS_ROOT.rglob("test_*.py")):
@@ -173,12 +201,19 @@ def test_mace_helpers_not_imported_at_collection_time() -> None:
         if hits:
             offenders.append(f"{path.relative_to(TESTS_ROOT)}: {sorted(hits)}")
     assert not offenders, (
-        "module-level import of mace machinery "
-        "(breaks UMA/UPET collection):\n" + "\n".join(f"  - {o}" for o in offenders)
+        "module-level import of MLIP helper machinery "
+        "(breaks sibling CI suite collection):\n"
+        + "\n".join(f"  - {o}" for o in offenders)
     )
 
 
-_OPTIONAL_MLIP_ROOTS = ("mace", "fairchem", "upet", "metatomic_torchsim")
+_OPTIONAL_MLIP_ROOTS = (
+    "mace",
+    "fairchem",
+    "upet",
+    "metatomic_torchsim",
+    "metatomic_ase",
+)
 
 
 def _imports_optional_mlip_at_module_level(names: set[str]) -> set[str]:

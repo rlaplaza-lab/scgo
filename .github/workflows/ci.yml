@@ -6,8 +6,8 @@ name: CI
 # are never run on these CPU runners (GPU: kaggle-gpu.yml weekly smoke;
 # modal-gpu.yml monthly full on H100).
 #
-# PR: mace 3.13 fast+slow, uma/upet 3.13 fast-only (unique coverage, less wall-clock).
-# main push / nightly / workflow_dispatch: full 3 suites x 2 Pythons, fast+slow.
+# PR: mace 3.13 fast+slow, uma 3.14 fast-only, upet 3.12 fast-only (all 3 Pythons + 3 MLIPs, lean wall-clock).
+# main push / nightly / workflow_dispatch: full 3 suites x 3 Pythons (3.12, 3.13, 3.14), fast+slow.
 on:
   push:
     branches: [ main ]
@@ -135,15 +135,15 @@ jobs:
           if full:
               include = [
                   cell(py, suite, extras, peers, True)
-                  for py in ("3.12", "3.13")
+                  for py in ("3.12", "3.13", "3.14")
                   for suite, extras, peers in suites
               ]
           else:
-              # PR: unique coverage — mace 3.13 fast+slow; uma/upet 3.13 fast-only.
+              # PR: unique coverage across all 3 MLIP stacks and Python 3.12/3.13/3.14.
               include = [
                   cell("3.13", "mace", "mace,dev", ("upet", "uma"), True),
-                  cell("3.13", "uma", "uma,dev", ("mace", "upet"), False),
-                  cell("3.13", "upet", "upet,dev", ("mace", "uma"), False),
+                  cell("3.14", "uma", "uma,dev", ("mace", "upet"), False),
+                  cell("3.12", "upet", "upet,dev", ("mace", "uma"), False),
               ]
           print(f"Selected {'full' if full else 'PR'} matrix ({len(include)} cells)")
           Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8").write(

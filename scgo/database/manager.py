@@ -23,7 +23,9 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_FileFingerprintEntry = tuple[str, int, int, tuple[int, int] | None]
+_FileFingerprintEntry = tuple[
+    str, int, int, tuple[int, int] | None, tuple[int, int] | None
+]
 _FilesFingerprint = tuple[_FileFingerprintEntry, ...]
 
 
@@ -86,12 +88,23 @@ class SCGODatabaseManager:
                 wal_info = (int(wal_stat.st_mtime_ns), int(wal_stat.st_size))
             except OSError:
                 wal_info = None
+            journal_path = Path(f"{path}-journal")
+            journal_info: tuple[int, int] | None = None
+            try:
+                journal_stat = journal_path.stat()
+                journal_info = (
+                    int(journal_stat.st_mtime_ns),
+                    int(journal_stat.st_size),
+                )
+            except OSError:
+                journal_info = None
             entries.append(
                 (
                     str(path.resolve()),
                     int(stat.st_mtime_ns),
                     int(stat.st_size),
                     wal_info,
+                    journal_info,
                 )
             )
         return tuple(sorted(entries))

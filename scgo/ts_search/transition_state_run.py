@@ -151,6 +151,10 @@ def _build_validated_neb_band_from_cfg(
         max_endpoint_mismatch=neb_cfg.max_endpoint_mismatch,
         clash_distance=neb_cfg.neb_prescreen_clash_distance,
         system_type=neb_cfg.system_type,
+        n_core_mobile=neb_cfg.n_core_mobile,
+        ts_target_mode=neb_cfg.ts_target_mode,
+        freeze_core_geometry=bool(neb_cfg.freeze_core_geometry),
+        pair_ads_hop_max=neb_cfg.pair_ads_hop_max,
     )
     return imgs
 
@@ -311,9 +315,8 @@ def _prioritize_adsorbate_pairs_by_idpp(
         )
     )
     robust = [item for item in ranked if item[0][0] >= 2]
-    chosen = robust if robust else ranked
     kept = [
-        (i, j, images) for _priority, _hop_b, i, j, images in chosen[: int(max_pairs)]
+        (i, j, images) for _priority, _hop_b, i, j, images in ranked[: int(max_pairs)]
     ]
     log_info_v(
         logger,
@@ -395,147 +398,182 @@ def _run_serial_neb_search(
     if use_torchsim and shared_relaxer is None:
         from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-        shared_relaxer = TorchSimBatchRelaxer(**torchsim_params)
+        sample_mob_syms = (
+            minima[0][1].get_chemical_symbols()[max(0, int(neb_cfg.n_slab)) :]
+            if minima
+            else []
+        )
+        _default_imgs, _spring_f, neb_steps_i = resolve_neb_band_params(
+            neb_n_images=neb_cfg.neb_n_images,
+            neb_spring_constant=neb_cfg.neb_spring_constant,
+            neb_steps=neb_cfg.neb_steps,
+            system_type=system_type,
+            n_slab=neb_cfg.n_slab,
+            fmax=float(neb_cfg.neb_fmax),
+            mobile_symbols=sample_mob_syms,
+        )
+        tp_clean = dict(torchsim_params)
+        if is_auto_sentinel(tp_clean.get("max_steps")):
+            tp_clean["max_steps"] = int(neb_steps_i)
+        if (
+            neb_cfg.parallel_neb_max_batch_atoms is not None
+            and int(neb_cfg.parallel_neb_max_batch_atoms) > 0
+        ):
+            tp_clean.setdefault(
+                "expected_max_atoms", int(neb_cfg.parallel_neb_max_batch_atoms)
+            )
+            tp_clean.setdefault(
+                "max_atoms_to_try", int(neb_cfg.parallel_neb_max_batch_atoms)
+            )
+        shared_relaxer = TorchSimBatchRelaxer(**tp_clean)
         owns_relaxer = True
 
-    for idx, (i, j) in enumerate(pairs, 1):
-        if not use_torchsim:
-            release_gpu_memory(logger=logger)
+    shared_ase_calc: Any = None
+    try:
+        for idx, (i, j) in enumerate(pairs, 1):
+            if not use_torchsim:
+                release_gpu_memory(logger=logger)
 
-        energy_i, atoms_i = minima[i]
-        energy_j, atoms_j = minima[j]
-        pair_id = f"{i}_{j}"
-        pair_dir = run_dir / f"pair_{pair_id}"
-        pair_dir.mkdir(parents=True, exist_ok=True)
+            energy_i, atoms_i = minima[i]
+            energy_j, atoms_j = minima[j]
+            pair_id = f"{i}_{j}"
+            pair_dir = run_dir / f"pair_{pair_id}"
+            pair_dir.mkdir(parents=True, exist_ok=True)
 
-        resumed = resume_completed_pair(
-            pair_dir,
-            pair_id,
-            minima,
-            i,
-            j,
-            system_type=system_type,
-            ts_target_mode=neb_cfg.ts_target_mode,
-            freeze_core_geometry=neb_cfg.freeze_core_geometry,
-        )
-        if resumed is not None:
-            log_info_v(
+            resumed = resume_completed_pair(
+                pair_dir,
+                pair_id,
+                minima,
+                i,
+                j,
+                system_type=system_type,
+                ts_target_mode=neb_cfg.ts_target_mode,
+                freeze_core_geometry=neb_cfg.freeze_core_geometry,
+            )
+            if resumed is not None:
+                log_info_v(
+                    logger,
+                    "Pair %s: skipping %s (already completed)",
+                    format_count_of(idx, len(pairs)),
+                    pair_id,
+                    verbosity=verbosity,
+                )
+                ts_results.append(resumed)
+                continue
+
+            log_debug_v(
                 logger,
-                "Pair %s: skipping %s (already completed)",
+                "Pair %s: finding transition state for %s",
                 format_count_of(idx, len(pairs)),
                 pair_id,
                 verbosity=verbosity,
             )
-            ts_results.append(resumed)
-            continue
 
-        log_debug_v(
-            logger,
-            "Pair %s: finding transition state for %s",
-            format_count_of(idx, len(pairs)),
-            pair_id,
-            verbosity=verbosity,
-        )
+            try:
+                react_ep, prod_ep = prepare_neb_endpoints(atoms_i, atoms_j, neb_cfg)
+            except (ValueError, SCGOValidationError) as e:
+                skipped = make_ts_result_from_config(
+                    neb_cfg,
+                    pair_id=pair_id,
+                    use_torchsim=use_torchsim,
+                    reactant_energy=energy_i,
+                    product_energy=energy_j,
+                    error=str(e),
+                )
+                skipped["status"] = "skipped"
+                record_pair_result(
+                    skipped,
+                    minima,
+                    i,
+                    j,
+                    pair_dir=pair_dir,
+                    pair_id=pair_id,
+                    system_type=system_type,
+                    save=False,
+                )
+                ts_results.append(skipped)
+                continue
 
-        try:
-            react_ep, prod_ep = prepare_neb_endpoints(atoms_i, atoms_j, neb_cfg)
-        except (ValueError, SCGOValidationError) as e:
-            skipped = make_ts_result_from_config(
-                neb_cfg,
-                pair_id=pair_id,
-                use_torchsim=use_torchsim,
-                reactant_energy=energy_i,
-                product_energy=energy_j,
-                error=str(e),
+            calculator: Any = None
+            if not use_torchsim:
+                if shared_ase_calc is None:
+                    shared_ase_calc = calculator_class(**calculator_kwargs)
+                calculator = shared_ase_calc
+                react_ep.calc = calculator
+                prod_ep.calc = calculator
+
+            prebuilt_for_pair = (
+                None if prebuilt_bands is None else prebuilt_bands.get((i, j))
             )
-            skipped["status"] = "skipped"
+
+            try:
+                if prebuilt_for_pair is None:
+                    react_ep, prod_ep = align_and_polish_frozen_core_pair(
+                        react_ep,
+                        prod_ep,
+                        neb_cfg,
+                        relaxer=shared_relaxer if use_torchsim else None,
+                        calculator=calculator,
+                    )
+
+                result = find_transition_state(
+                    react_ep,
+                    prod_ep,
+                    calculator if not use_torchsim else None,
+                    output_dir=str(pair_dir),
+                    pair_id=pair_id,
+                    rng=rng,
+                    use_torchsim=use_torchsim,
+                    relaxer=shared_relaxer,
+                    verbosity=verbosity,
+                    write_timing_json=write_timing_json,
+                    neb_cfg=neb_cfg,
+                    prebuilt_images=prebuilt_for_pair,
+                )
+            except (SCGOValidationError, ValueError, RuntimeError) as e:
+                logger.error(
+                    "Unexpected error while finding TS for pair %s: %s: %s",
+                    pair_id,
+                    type(e).__name__,
+                    e,
+                )
+                if is_cuda_oom_error(e):
+                    release_gpu_memory(logger=logger)
+                    logger.warning(
+                        "Detected CUDA OOM for pair %s; freed cached GPU memory",
+                        pair_id,
+                    )
+                result = make_ts_result_from_config(
+                    neb_cfg,
+                    pair_id=pair_id,
+                    use_torchsim=use_torchsim,
+                    reactant_energy=energy_i,
+                    product_energy=energy_j,
+                    error=str(e),
+                )
+            finally:
+                _detach_calc(react_ep)
+                _detach_calc(prod_ep)
+
+            _detach_calc(result.get("transition_state"))
+            _detach_calc(result.get("reactant_structure"))
+            _detach_calc(result.get("product_structure"))
             record_pair_result(
-                skipped,
+                result,
                 minima,
                 i,
                 j,
                 pair_dir=pair_dir,
                 pair_id=pair_id,
                 system_type=system_type,
-                save=False,
-            )
-            ts_results.append(skipped)
-            continue
-
-        calculator: Any = None
-        if not use_torchsim:
-            calculator = calculator_class(**calculator_kwargs)
-            react_ep.calc = calculator
-            prod_ep.calc = calculator
-
-        prebuilt_for_pair = (
-            None if prebuilt_bands is None else prebuilt_bands.get((i, j))
-        )
-        if prebuilt_for_pair is None:
-            react_ep, prod_ep = align_and_polish_frozen_core_pair(
-                react_ep,
-                prod_ep,
-                neb_cfg,
-                relaxer=shared_relaxer if use_torchsim else None,
-                calculator=calculator,
-            )
-
-        try:
-            result = find_transition_state(
-                react_ep,
-                prod_ep,
-                calculator if not use_torchsim else None,
-                output_dir=str(pair_dir),
-                pair_id=pair_id,
-                rng=rng,
-                use_torchsim=use_torchsim,
-                relaxer=shared_relaxer,
                 verbosity=verbosity,
-                write_timing_json=write_timing_json,
-                neb_cfg=neb_cfg,
-                prebuilt_images=prebuilt_for_pair,
+                save_fn=save_neb_result,
             )
-        except (SCGOValidationError, ValueError, RuntimeError) as e:
-            logger.error(
-                "Unexpected error while finding TS for pair %s: %s: %s",
-                pair_id,
-                type(e).__name__,
-                e,
-            )
-            if is_cuda_oom_error(e):
-                release_gpu_memory(logger=logger)
-                logger.warning(
-                    "Detected CUDA OOM for pair %s; freed cached GPU memory",
-                    pair_id,
-                )
-            result = make_ts_result_from_config(
-                neb_cfg,
-                pair_id=pair_id,
-                use_torchsim=use_torchsim,
-                reactant_energy=energy_i,
-                product_energy=energy_j,
-                error=str(e),
-            )
-
-        _detach_calc(result.get("transition_state"))
-        record_pair_result(
-            result,
-            minima,
-            i,
-            j,
-            pair_dir=pair_dir,
-            pair_id=pair_id,
-            system_type=system_type,
-            verbosity=verbosity,
-            save_fn=save_neb_result,
-        )
-        ts_results.append(result)
-
-        if not use_torchsim and calculator is not None:
-            del calculator
-
-    if use_torchsim:
-        if owns_relaxer and shared_relaxer is not None:
+            ts_results.append(result)
+    finally:
+        if shared_ase_calc is not None:
+            del shared_ase_calc
+        if use_torchsim and owns_relaxer and shared_relaxer is not None:
             del shared_relaxer
         release_gpu_memory(logger=logger)
 
@@ -676,7 +714,7 @@ def run_transition_state_search(
     seed: int | None = None,
     verbosity: int = 1,
     max_pairs: int | None = None,
-    energy_gap_threshold: float | None = None,
+    energy_gap_threshold: float | str | None = None,
     similarity_tolerance: float = DEFAULT_COMPARATOR_TOL,
     similarity_pair_cor_max: float | str | None = "auto",
     ts_target_mode: ClusterAdsorbateTargetMode | str | None = "any",
@@ -922,11 +960,14 @@ def run_transition_state_search(
         neb_interpolation_bond_tolerance_a = float(
             ts_defaults["neb_interpolation_bond_tolerance_a"]
         )
-    if energy_gap_threshold is None:
+    if is_auto_sentinel(energy_gap_threshold, include_none=True):
         energy_gap_threshold = default_energy_gap_threshold(
             system_policy.has_adsorbate,
             system_type=system_type,
         )
+    else:
+        assert energy_gap_threshold is not None
+        energy_gap_threshold = float(energy_gap_threshold)
     validate_composition(
         composition,
         allow_empty=system_policy.slab_is_search_target
@@ -1342,6 +1383,22 @@ def run_transition_state_search(
         # these already; this covers direct callers. Native torch-sim estimation
         # runs on the real batches, so no synthetic probe geometry is needed.
         relaxer_params = dict(torchsim_params or {})
+        if is_auto_sentinel(relaxer_params.get("max_steps")):
+            sample_mob_syms = (
+                minima[0][1].get_chemical_symbols()[max(0, int(neb_n_slab)) :]
+                if minima
+                else []
+            )
+            _def_imgs, _def_k, resolved_steps_init = resolve_neb_band_params(
+                neb_n_images=neb_n_images,
+                neb_spring_constant=neb_spring_constant,
+                neb_steps=neb_steps,
+                system_type=system_type,
+                n_slab=neb_n_slab,
+                fmax=float(neb_fmax),
+                mobile_symbols=sample_mob_syms,
+            )
+            relaxer_params["max_steps"] = int(resolved_steps_init)
         if (
             parallel_neb_max_batch_atoms is not None
             and int(parallel_neb_max_batch_atoms) > 0
@@ -1687,7 +1744,17 @@ def run_transition_state_campaign(
         str(Path(output_dir).expanduser().resolve()) if output_dir is not None else None
     )
 
-    for composition in compositions:
+    compositions_list = list(compositions)
+    campaign_rng = (
+        ensure_rng(seed) if (seed is not None and len(compositions_list) > 1) else None
+    )
+
+    for composition in compositions_list:
+        comp_seed = (
+            int(campaign_rng.integers(0, 2**63 - 1))
+            if campaign_rng is not None
+            else seed
+        )
         path_key = resolve_run_path_key(
             composition,
             system_type=system_type,
@@ -1706,7 +1773,7 @@ def run_transition_state_campaign(
                 composition,
                 output_dir=campaign_root,
                 params=params,
-                seed=seed,
+                seed=comp_seed,
                 verbosity=verbosity,
                 system_type=system_type,
                 **ts_kwargs,
