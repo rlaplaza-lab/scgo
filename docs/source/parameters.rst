@@ -786,7 +786,8 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
    * - ``neb_prescreen_clash_distance``
      - ``0.4``
      - Covalent clash scale for interior images, the same for every system type.
-       A mobile pair closer than this times the covalent sum is rejected.
+       Any mobile–mobile or mobile–slab pair closer than this times the covalent
+       sum is rejected.
    * - ``min_saddle_prominence``
      - ``0.05``
      - Minimum interior-max prominence (eV) above both endpoints for a band to pass the pre-NEB energy profile gate.

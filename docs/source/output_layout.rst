@@ -327,8 +327,8 @@ To reload minima from completed searches without re-running GO:
 shared cache entries; call ``manager.clear_cache()`` to evict only entries
 scoped to ``base_dir``. Cache validation combines TTL with a lightweight
 filesystem fingerprint covering each database file's resolved path and
-``(mtime_ns, size)`` plus any companion ``-wal`` file's ``(mtime_ns, size)``, so
-cached reads invalidate immediately when matching databases or their WAL files
-are added, removed, or updated.
+``(mtime_ns, size)`` plus any companion ``-wal`` or ``-journal`` file's
+``(mtime_ns, size)``, so cached reads invalidate immediately when matching
+databases or their SQLite sidecar files are added, removed, or updated.
 
 See :doc:`/api/database` for HPC-oriented database access patterns.

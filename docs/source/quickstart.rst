@@ -14,7 +14,7 @@ Try it
 
    pip install scgo
 
-Python 3.12 or newer. This install is enough for the EMT examples on this
+Python 3.12, 3.13, or 3.14. This install is enough for the EMT examples on this
 page. A machine-learning potential is a separate extra; see
 :doc:`/installation`.
 

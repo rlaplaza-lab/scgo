@@ -5,9 +5,10 @@
 ### Added
 
 - Official Python 3.14 support alongside Python 3.12 and 3.13: PEP 639 SPDX packaging
-  metadata, full CPU CI matrix across Python 3.12/3.13/3.14 for `[mace]`, `[uma]`, and
-  `[upet]`, and out-of-tree universal wheel smoke verification across Python 3.12,
-  3.13, and 3.14 prior to PyPI publishing.
+  metadata, clean `scgo`-only universal wheel discovery (`include = ["scgo*"]`), full
+  CPU CI matrix across Python 3.12/3.13/3.14 for `[mace]`, `[uma]`, and `[upet]`, and
+  out-of-tree universal wheel smoke verification across Python 3.12, 3.13, and 3.14
+  prior to PyPI publishing.
 - Analytical backpropagation Hessians (`get_hessian(atoms)`) for `MACE` (+ chunked
   r²SCAN-D3), `UMA` (non-Nitro FairChem `eSCN`), and `UPET` (live `AtomisticModel`
   under `SDPBackend.MATH`, conservative & `non_conservative=True`), dispatched

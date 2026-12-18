@@ -207,8 +207,8 @@ runs only when ``max_endpoint_mismatch`` is set (bare ``gas_cluster`` leaves it
   :func:`~scgo.ts_search.transition_state.resolve_min_neb_endpoint_displacement`,
   ``~0.11 * d_cov`` clipped to ``[0.15, 0.35]`` Å; a label-swap or symmetry
   image of the same minimum has no transition path) and that interior images do
-  not clash (any mobile pair closer than ``neb_prescreen_clash_distance`` times
-  its covalent sum).
+  not clash (any mobile–mobile or mobile–slab pair closer than
+  ``neb_prescreen_clash_distance`` times its covalent sum).
   An upper aligned endpoint-displacement gate also runs when
   ``max_endpoint_mismatch`` is set.
 - ``validate_initial_neb_energy_profile`` runs only when

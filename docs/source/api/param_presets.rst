@@ -25,7 +25,7 @@ Preset Functions
    * - ``get_low_effort_upet_ga_params(*, system_type, surface_config, seed, model_name, version)``
      - Reduced-budget (~25%) UPET GO. TorchSim relaxer attached after ``model_name`` / ``version`` so the PES matches the ASE calculator; sequential; same surface clamp.
    * - ``get_low_effort_uma_ga_params(*, system_type, surface_config, seed, model_name, uma_task)``
-     - Reduced-budget (~25%) UMA GO. FairChem TorchSim relaxer attached after ``model_name`` / ``uma_task``; sequential; same surface clamp. (UMA is omitted from the Kaggle and Modal GPU CI suites.)
+     - Reduced-budget (~25%) UMA GO. FairChem TorchSim relaxer attached after ``model_name`` / ``uma_task``; sequential; same surface clamp. (UMA is omitted from Kaggle and scheduled Modal GPU CI runs; opt in via ``include_uma=true`` on manual Modal dispatch.)
    * - ``get_default_uma_params()``
      - Default UMA (fairchem) parameters with auto local-step budget
    * - ``get_uma_ga_benchmark_params(seed, *, model_name, uma_task)``
