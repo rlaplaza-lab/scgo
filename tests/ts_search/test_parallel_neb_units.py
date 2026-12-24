@@ -362,6 +362,8 @@ def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
     neb_cfg = _gas_neb_cfg(
         neb_prescreen_clash_distance=1.0,
         neb_interpolation_bond_tolerance_a=0.37,
+        min_saddle_prominence=None,
+        neb_max_spurious_barrier=None,
     )
     captured: dict[str, Any] = {}
 
@@ -422,10 +424,10 @@ def test_parallel_neb_hard_fail_skips_finalize(tmp_path: Path) -> None:
         neb_steps=10,
         neb_climb=True,
         neb_surface_cell_remap=False,
-        neb_surface_lattice_rotation=False,
         neb_surface_max_lattice_shift=0,
         neb_prescreen_clash_distance=0.4,
-        min_saddle_prominence=0.4,
+        min_saddle_prominence=None,
+        neb_max_spurious_barrier=None,
         allow_cluster_fragmentation=True,
     )
 

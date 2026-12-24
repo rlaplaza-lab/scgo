@@ -7,6 +7,7 @@ TorchSim's ``D3DispersionModel`` (nvalchemiops), not ``mace_mp(dispersion=True)`
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,13 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+from scgo.calculators.torch_device import resolve_torch_dtype
 from scgo.exceptions import SCGOValidationError
-from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
+from scgo.utils.cuda import (
+    clear_oom_traceback,
+    is_cuda_oom_error,
+    release_gpu_memory,
+)
 
 # MatPES r²SCAN checkpoint. The only MACE model this correction is valid for.
 MATPES_R2SCAN_MODEL = "mace_matpes_0"
@@ -134,7 +140,12 @@ def dispersion_xc_for_mace_kwargs(
     is checked against ``model_name``.
     """
     ck = calculator_kwargs or {}
-    model_name = str(ck.get("model_name", MATPES_R2SCAN_MODEL))
+    raw_name = ck.get("model_name")
+    model_name = (
+        raw_name.strip()
+        if isinstance(raw_name, str) and raw_name.strip()
+        else MATPES_R2SCAN_MODEL
+    )
     raw = ck.get("dispersion_xc", DISPERSION_UNSET)
     return resolve_mace_dispersion_xc(model_name, raw)
 
@@ -151,25 +162,6 @@ def drop_mace_dispersion_unless_matpes(
     calculator_kwargs.pop("dispersion_xc", None)
 
 
-def _torch_dtype(dtype: object) -> Any:
-    """Map a torch dtype or a ``float32`` / ``float64`` name to a dtype."""
-    import torch
-
-    if isinstance(dtype, torch.dtype):
-        return dtype
-    name = str(dtype).removeprefix("torch.")
-    mapping = {
-        "float64": torch.float64,
-        "float32": torch.float32,
-    }
-    resolved = mapping.get(name)
-    if resolved is None:
-        raise SCGOValidationError(
-            f"Unsupported dispersion dtype {dtype!r}; expected float32 or float64."
-        )
-    return resolved
-
-
 def _torch_device(device: object) -> Any:
     import torch
 
@@ -181,12 +173,14 @@ def _torch_device(device: object) -> Any:
 # Grimme DFT-D3 tables for elements 1-94, in atomic units (Bohr, Hartree·Bohr^6).
 # TorchSim converts positions from Å before the kernel runs.
 _D3_REFERENCE_NPZ = Path(__file__).parent / "data" / "dftd3_reference.npz"
+_d3_parameter_cache_lock = threading.Lock()
 _d3_parameter_cache: dict[tuple[str, str], Any] = {}
 
 
 def clear_d3_parameter_cache() -> None:
     """Release cached DFT-D3 reference parameter tensors."""
-    _d3_parameter_cache.clear()
+    with _d3_parameter_cache_lock:
+        _d3_parameter_cache.clear()
 
 
 def _device_cache_key(resolved_device: Any) -> str:
@@ -207,36 +201,37 @@ def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
     from nvalchemiops.torch.interactions.dispersion import D3Parameters
 
     resolved_device = _torch_device(device)
-    resolved_dtype = _torch_dtype(dtype)
+    resolved_dtype = resolve_torch_dtype(dtype, label="dispersion")
     key = (_device_cache_key(resolved_device), str(resolved_dtype))
-    cached = _d3_parameter_cache.get(key)
-    if cached is not None:
-        return cached
-    with np.load(_D3_REFERENCE_NPZ) as loaded:
-        params = D3Parameters(
-            rcov=torch.as_tensor(
-                np.array(loaded["rcov"]),
-                device=resolved_device,
-                dtype=resolved_dtype,
-            ),
-            r4r2=torch.as_tensor(
-                np.array(loaded["r4r2"]),
-                device=resolved_device,
-                dtype=resolved_dtype,
-            ),
-            c6ab=torch.as_tensor(
-                np.array(loaded["c6ab"]),
-                device=resolved_device,
-                dtype=resolved_dtype,
-            ),
-            cn_ref=torch.as_tensor(
-                np.array(loaded["cn_ref"]),
-                device=resolved_device,
-                dtype=resolved_dtype,
-            ),
-        )
-    _d3_parameter_cache[key] = params
-    return params
+    with _d3_parameter_cache_lock:
+        cached = _d3_parameter_cache.get(key)
+        if cached is not None:
+            return cached
+        with np.load(_D3_REFERENCE_NPZ) as loaded:
+            params = D3Parameters(
+                rcov=torch.as_tensor(
+                    np.array(loaded["rcov"]),
+                    device=resolved_device,
+                    dtype=resolved_dtype,
+                ),
+                r4r2=torch.as_tensor(
+                    np.array(loaded["r4r2"]),
+                    device=resolved_device,
+                    dtype=resolved_dtype,
+                ),
+                c6ab=torch.as_tensor(
+                    np.array(loaded["c6ab"]),
+                    device=resolved_device,
+                    dtype=resolved_dtype,
+                ),
+                cn_ref=torch.as_tensor(
+                    np.array(loaded["cn_ref"]),
+                    device=resolved_device,
+                    dtype=resolved_dtype,
+                ),
+            )
+        _d3_parameter_cache[key] = params
+        return params
 
 
 def make_r2scan_d3_model(
@@ -253,7 +248,7 @@ def make_r2scan_d3_model(
     from torch_sim.models.dispersion import D3DispersionModel
 
     resolved_device = _torch_device(device)
-    resolved_dtype = _torch_dtype(dtype)
+    resolved_dtype = resolve_torch_dtype(dtype, label="dispersion")
     return D3DispersionModel(
         a1=R2SCAN_D3BJ_A1,
         a2=R2SCAN_D3BJ_A2,
@@ -295,16 +290,21 @@ def r2scan_d3_energy_forces(
     return energy, forces
 
 
+# Optimal central-difference displacement (Å) for nvalchemiops==0.4.1 DFT-D3,
+# which computes forces in float32 (eps_f32^(1/3) ~ 5e-3 Å; 1e-4 Å suffers ~1%
+# cancellation error).
+_D3_FD_HESSIAN_DELTA_A: float = 2e-3
+_D3_FD_HESSIAN_CHUNK_SIZE: int = 16
+
+
 def r2scan_d3_hessian(
     atoms: Atoms,
     model: Any,
     *,
-    delta: float = 1e-4,
-    chunk_size: int = 16,
+    delta: float = _D3_FD_HESSIAN_DELTA_A,
+    chunk_size: int = _D3_FD_HESSIAN_CHUNK_SIZE,
 ) -> np.ndarray:
     """Return symmetrized ``(3N, 3N)`` DFT-D3(BJ) Hessian (eV/Å²) via chunked central differences."""
-    import traceback
-
     import torch
     import torch_sim as ts
 
@@ -327,11 +327,11 @@ def r2scan_d3_hessian(
     while start < total:
         batch_sched = schedule[start : start + step_chunk]
         b_len = len(batch_sched)
+        state = None
+        out = None
+        oom = False
         try:
-            if b_len == 1:
-                state = ts.initialize_state(clean, model.device, model.dtype)
-            else:
-                state = ts.concatenate_states([base_state] * b_len)
+            state = ts.concatenate_states([base_state] * b_len)
             state.positions = state.positions.clone()
             for b_idx, (atom_i, coord_c, sign) in enumerate(batch_sched):
                 state.positions[b_idx * n + atom_i, coord_c] += sign * delta_f
@@ -346,18 +346,24 @@ def r2scan_d3_hessian(
                 .reshape(b_len, n, 3)
             )
             force_chunks.append(f_chunk)
-            del state, out
+            state = None
+            out = None
             start += b_len
         except (MemoryError, RuntimeError) as exc:
             if not is_cuda_oom_error(exc) or step_chunk <= 1:
                 raise
-            if exc.__traceback__ is not None:
-                traceback.clear_frames(exc.__traceback__)
-            release_gpu_memory()
+            clear_oom_traceback(exc)
+            state = None
+            out = None
+            oom = True
+        if oom:
+            # Release after exiting the except block so ``exc`` and CUDA tensors
+            # are no longer referenced in this frame before retry allocation.
+            release_gpu_memory(device=model.device)
             step_chunk = max(1, step_chunk // 2)
     del base_state
     if str(model.device).startswith("cuda"):
-        release_gpu_memory()
+        release_gpu_memory(device=model.device)
 
     forces = np.concatenate(force_chunks, axis=0)
     hess = np.zeros((n_dof, n_dof), dtype=np.float64)

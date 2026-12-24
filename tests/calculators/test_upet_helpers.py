@@ -54,19 +54,25 @@ def test_get_calculator_class_upet() -> None:
     assert cls.__name__ == "UPET"
 
 
-def test_get_default_upet_params() -> None:
+@pytest.mark.requires_upet
+def test_get_default_upet_params(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("upet")
+    pytest.importorskip("torch_sim")
+    import torch
+
+    from scgo.calculators import torchsim_helpers as th
     from scgo.param_presets import get_default_upet_params
 
-    try:
-        p = get_default_upet_params()
-    except ImportError as exc:
-        pytest.skip(f"UPET/TorchSim relaxer could not be built in this env: {exc}")
+    monkeypatch.setattr(
+        th, "_load_default_upet_model", lambda **_k: torch.nn.Linear(1, 1)
+    )
+    p = get_default_upet_params()
     assert p["calculator"] == "UPET"
     assert p["calculator_kwargs"]["model_name"] == "pet-mad-s"
     assert p["calculator_kwargs"]["version"] == "1.6.0"
 
 
+@pytest.mark.requires_upet
 def test_get_ts_search_params_upet_default_torchsim_flags() -> None:
     pytest.importorskip("upet")
     from scgo.param_presets import get_ts_search_params

@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from typing import Any
 
 from ase import Atoms
@@ -37,6 +38,37 @@ def _target_file_mode(path: str) -> int:
         return 0o666 & ~_process_umask()
 
 
+def _atomic_write_file(
+    path: str,
+    *,
+    suffix: str,
+    tmp_prefix: str,
+    label: str,
+    writer: Callable[[int, str], None],
+) -> None:
+    """Write ``path`` via a same-directory temp file, fsync, chmod, and ``os.replace``."""
+    directory = os.path.dirname(path) or "."
+    tmp_path: str | None = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        mode = _target_file_mode(path)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=tmp_prefix,
+            suffix=suffix,
+            dir=directory,
+        )
+        writer(fd, tmp_path)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except OSError as exc:
+        raise SCGOFileError(f"Failed to write {label} file {path}: {exc}") from exc
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
 def atomic_write_json(
     path: str,
     payload: dict[str, Any],
@@ -48,16 +80,8 @@ def atomic_write_json(
 
     Raises :class:`~scgo.exceptions.SCGOFileError` on I/O failure.
     """
-    directory = os.path.dirname(path) or "."
-    tmp_path: str | None = None
-    try:
-        os.makedirs(directory, exist_ok=True)
-        mode = _target_file_mode(path)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=tmp_prefix,
-            suffix=".json",
-            dir=directory,
-        )
+
+    def _write_json(fd: int, _tmp_path: str) -> None:
         try:
             handle = os.fdopen(fd, "w", encoding="utf-8")
         except BaseException:
@@ -67,39 +91,29 @@ def atomic_write_json(
             json.dump(payload, handle, indent=2, cls=cls)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    except OSError as exc:
-        raise SCGOFileError(f"Failed to write JSON file {path}: {exc}") from exc
-    finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+
+    _atomic_write_file(
+        path,
+        suffix=".json",
+        tmp_prefix=tmp_prefix,
+        label="JSON",
+        writer=_write_json,
+    )
 
 
 def atomic_write_xyz(path: str, atoms: Atoms, *, tmp_prefix: str = ".tmp_") -> None:
     """Write XYZ via a same-directory temp file then ``os.replace``."""
-    directory = os.path.dirname(path) or "."
-    tmp_path: str | None = None
-    try:
-        os.makedirs(directory, exist_ok=True)
-        mode = _target_file_mode(path)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=tmp_prefix,
-            suffix=".xyz",
-            dir=directory,
-        )
+
+    def _write_xyz(fd: int, tmp_path: str) -> None:
         os.close(fd)
         ase_write(tmp_path, atoms)
         with open(tmp_path, "rb") as handle:
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-        tmp_path = None
-    except OSError as exc:
-        raise SCGOFileError(f"Failed to write XYZ file {path}: {exc}") from exc
-    finally:
-        if tmp_path is not None:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+
+    _atomic_write_file(
+        path,
+        suffix=".xyz",
+        tmp_prefix=tmp_prefix,
+        label="XYZ",
+        writer=_write_xyz,
+    )

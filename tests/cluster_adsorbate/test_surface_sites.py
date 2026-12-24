@@ -126,10 +126,16 @@ def test_linear_cluster_edge_normal_is_perpendicular_to_chain_axis() -> None:
         )
         sites = compute_surface_site_candidates(chain)
         assert len(sites["vertex"]) == 2
-        assert len(sites["edge"]) == 1
-        edge_normal = sites["edge"][0].normal
-        assert np.linalg.norm(edge_normal) == pytest.approx(1.0, abs=1e-10)
-        assert abs(float(np.dot(edge_normal, axis))) < 1e-10
+        # Linear N=4 core emits 2*(N-1) = 6 adjacent-atom bridge sites with +/- normals.
+        assert len(sites["edge"]) == 6
+        for edge in sites["edge"]:
+            assert np.linalg.norm(edge.normal) == pytest.approx(1.0, abs=1e-10)
+            assert abs(float(np.dot(edge.normal, axis))) < 1e-10
+        for idx in range(0, len(sites["edge"]), 2):
+            assert np.allclose(sites["edge"][idx].anchor, sites["edge"][idx + 1].anchor)
+            assert np.allclose(
+                sites["edge"][idx].normal, -sites["edge"][idx + 1].normal
+            )
 
 
 def test_non_periodic_planar_cluster_emits_both_facet_normals() -> None:
@@ -197,14 +203,14 @@ def test_planar_hollow_sites_on_buckled_shifted_periodic_slab() -> None:
 
 @pytest.mark.requires_cache_isolation
 def test_sites_from_degenerate_linear_and_yz_planar_co4_cores() -> None:
-    """Linear Co4 has 2 vertices, 1 edge, 0 facets; yz-planar Co4 emits +/-x facets."""
+    """Linear Co4 has 2 vertices, 6 +/- bridge edges, 0 facets; yz-planar Co4 emits +/-x facets."""
     a = 2.0 * float(covalent_radii[atomic_numbers["Co"]])
     linear_co4 = Atoms(
         "Co4", positions=[[0.0, 0.0, i * a] for i in range(4)], pbc=False
     )
     linear_sites = compute_surface_site_candidates(linear_co4)
     assert len(linear_sites["vertex"]) == 2
-    assert len(linear_sites["edge"]) == 1
+    assert len(linear_sites["edge"]) == 6
     assert len(linear_sites["facet"]) == 0
 
     s = a / np.sqrt(2.0)
@@ -300,3 +306,43 @@ def test_asymmetric_core_keeps_all_sites(rng: Generator) -> None:
     raw = compute_surface_site_candidates(atoms)
     deduped = dedupe_sites_by_point_group_orbits(raw, atoms, tol=1e-3)
     assert count_site_candidates(deduped) == count_site_candidates(raw)
+
+
+def test_fcc111_fcc100_fcc110_and_fcc211_surface_site_discovery() -> None:
+    """Surface site discovery exposes expected top/bridge/hollow sites across Miller facets."""
+    from ase.build import fcc100, fcc110, fcc211
+
+    from scgo.surface.deposition import slab_surface_layer
+
+    # 1) Cu(111): 16 vertices, 48 bridges, 32 3-fold hollows (16 fcc + 16 hcp)
+    cu111 = fcc111("Cu", size=(4, 4, 3), vacuum=10.0)
+    layer111 = slab_surface_layer(cu111, axis=2)
+    sites111 = planar_layer_site_candidates(layer111, surface_normal_axis=2)
+    assert len(sites111["vertex"]) == 16
+    assert len(sites111["edge"]) == 48
+    assert len(sites111["facet"]) == 32
+
+    # 2) Cu(100): 16 vertices, 32 NN bridges (no diagonal bridges!), 16 4-fold hollows
+    cu100 = fcc100("Cu", size=(4, 4, 3), vacuum=10.0)
+    layer100 = slab_surface_layer(cu100, axis=2)
+    sites100 = planar_layer_site_candidates(layer100, surface_normal_axis=2)
+    assert len(sites100["vertex"]) == 16
+    assert len(sites100["edge"]) == 32
+    assert len(sites100["facet"]) == 16
+
+    # 3) Cu(110): 16 vertices, 32 bridges (16 short ~2.55 A + 16 long ~3.61 A), 16 4-fold hollows
+    cu110 = fcc110("Cu", size=(4, 4, 4), vacuum=10.0)
+    layer110 = slab_surface_layer(cu110, axis=2)
+    sites110 = planar_layer_site_candidates(layer110, surface_normal_axis=2)
+    assert len(sites110["vertex"]) == 16
+    assert len(sites110["edge"]) == 32
+    assert len(sites110["facet"]) == 16
+
+    # 4) Cu(211) stepped surface: must expose both step-edge and terrace atoms, yielding hollows
+    cu211 = fcc211("Cu", size=(3, 3, 4), vacuum=10.0)
+    layer211 = slab_surface_layer(cu211, axis=2)
+    assert len(layer211) > 3
+    sites211 = planar_layer_site_candidates(layer211, surface_normal_axis=2)
+    assert len(sites211["vertex"]) == len(layer211)
+    assert len(sites211["edge"]) > 3
+    assert len(sites211["facet"]) > 0

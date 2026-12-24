@@ -8,14 +8,18 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-import threading
-from collections import OrderedDict
 from pathlib import Path
 
+from scgo.database.constants import (
+    DEFAULT_DB_STAMP_CACHE_MAX_SIZE,
+    DEFAULT_SQLITE_TIMEOUT_S,
+)
+from scgo.utils.geometry_math import BoundedLRUCache
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
+_MIN_DB_SCHEMA_VERSION = 1
 CURRENT_DB_SCHEMA_VERSION = 2
 
 SCGO_METADATA_DDL = """
@@ -25,8 +29,7 @@ CREATE TABLE IF NOT EXISTS scgo_metadata (
 )
 """
 
-_RO_CONNECT_TIMEOUT_SECONDS = 5.0
-_MAX_DB_STAMP_CACHE_SIZE = 1024
+_RO_CONNECT_TIMEOUT_SECONDS = DEFAULT_SQLITE_TIMEOUT_S
 
 
 def _upsert_scgo_metadata_keys(
@@ -77,67 +80,88 @@ def get_db_stamp(db_path: str | Path) -> dict[str, str]:
     return meta
 
 
-_WalFingerprint = tuple[int, int] | None
-_StampCacheEntry = tuple[int, int, _WalFingerprint, bool]
+_SidecarStat = tuple[int, int] | None
+_StatSignature = tuple[int, int, _SidecarStat, _SidecarStat]
+_StampCacheEntry = tuple[_StatSignature, bool]
 
-# Bounded LRU cache mapping resolved path -> (mtime_ns, size, wal_stat, is_scgo).
-_scgo_database_cache: OrderedDict[str, _StampCacheEntry] = OrderedDict()
-_scgo_database_cache_lock = threading.Lock()
+# Bounded LRU cache mapping resolved path -> ((mtime_ns, size, wal_stat, journal_stat), is_scgo).
+_scgo_database_cache: BoundedLRUCache[str, _StampCacheEntry] = BoundedLRUCache(
+    DEFAULT_DB_STAMP_CACHE_MAX_SIZE
+)
 
 
 def clear_db_stamp_cache() -> None:
     """Clear the :func:`is_scgo_db` memoization cache."""
-    with _scgo_database_cache_lock:
-        _scgo_database_cache.clear()
+    _scgo_database_cache.clear()
 
 
-def _stat_wal_fingerprint(resolved: Path) -> _WalFingerprint:
-    """Return ``(mtime_ns, size)`` for ``{resolved}-wal`` when present, else ``None``."""
+def _is_valid_db_stamp(meta: dict[str, str], resolved: Path) -> bool:
+    """Return True if ``scgo_metadata`` identifies a supported SCGO schema."""
+    if not meta or meta.get("created_by") != "scgo":
+        return False
+    raw_version = meta.get("schema_version")
+    if raw_version is None:
+        logger.warning(
+            "Rejecting SCGO database %s missing required schema_version",
+            resolved,
+        )
+        return False
     try:
-        wal_st = Path(f"{resolved}-wal").stat()
-        return (int(wal_st.st_mtime_ns), int(wal_st.st_size))
-    except OSError:
-        return None
+        version = int(raw_version)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Rejecting SCGO database %s with non-integer schema_version=%r",
+            resolved,
+            raw_version,
+        )
+        return False
+    if version < _MIN_DB_SCHEMA_VERSION or version > CURRENT_DB_SCHEMA_VERSION:
+        logger.warning(
+            "Rejecting SCGO database %s with unsupported schema_version=%d "
+            "(supported: %d..%d)",
+            resolved,
+            version,
+            _MIN_DB_SCHEMA_VERSION,
+            CURRENT_DB_SCHEMA_VERSION,
+        )
+        return False
+    return True
 
 
 def is_scgo_db(db_path: str | Path) -> bool:
-    """True if ``scgo_metadata.created_by`` is ``scgo``.
+    """True if ``scgo_metadata`` marks a supported SCGO database.
 
-    Results are memoized in a bounded thread-safe LRU cache validated by the
-    main file's ``(mtime_ns, size)`` and any sidecar ``-wal`` ``(mtime_ns, size)``.
+    Validates ``created_by == 'scgo'`` and an integer ``schema_version`` in
+    ``[_MIN_DB_SCHEMA_VERSION, CURRENT_DB_SCHEMA_VERSION]``. Results are
+    memoized in a bounded thread-safe LRU cache validated by the main file's
+    ``(mtime_ns, size)`` and any sidecar ``-wal`` / ``-journal`` stats.
     Transient open/read failures (e.g. lock contention or missing files) are not
     cached.
     """
-    resolved = Path(db_path).resolve()
-    try:
-        st = resolved.stat()
-    except OSError:
+    # Local import avoids scgo.database.__init__ -> helpers -> db_stamp cycle.
+    from scgo.database.connection import stat_sqlite_fingerprint
+
+    fp = stat_sqlite_fingerprint(db_path)
+    if fp is None:
         return False
 
-    mtime_ns = int(st.st_mtime_ns)
-    size = int(st.st_size)
-    wal_fp = _stat_wal_fingerprint(resolved)
-    key = str(resolved)
-    with _scgo_database_cache_lock:
-        cached = _scgo_database_cache.get(key)
-        if (
-            cached is not None
-            and cached[0] == mtime_ns
-            and cached[1] == size
-            and cached[2] == wal_fp
-        ):
-            _scgo_database_cache.move_to_end(key)
-            return cached[3]
+    key = fp[0]
+    stat_sig: _StatSignature = (fp[1], fp[2], fp[3], fp[4])
+    cached = _scgo_database_cache.get(key)
+    if cached is not None and cached[0] == stat_sig:
+        return cached[1]
 
+    resolved = Path(key)
     meta, cacheable = _read_db_stamp(resolved)
-    result = bool(meta) and meta.get("created_by") == "scgo"
+    result = _is_valid_db_stamp(meta, resolved)
     if cacheable:
-        with _scgo_database_cache_lock:
-            _scgo_database_cache[key] = (mtime_ns, size, wal_fp, result)
-            _scgo_database_cache.move_to_end(key)
-            while len(_scgo_database_cache) > _MAX_DB_STAMP_CACHE_SIZE:
-                _scgo_database_cache.popitem(last=False)
+        _scgo_database_cache.put(key, (stat_sig, result))
     return result
+
+
+def invalidate_db_stamp_cache(db_path: str | Path) -> None:
+    """Drop any cached :func:`is_scgo_db` verdict for ``db_path``."""
+    _scgo_database_cache.pop(str(Path(db_path).resolve()), None)
 
 
 def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
@@ -149,15 +173,13 @@ def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
     """
     # Local import: scgo.database.connection pulls in the scgo.database package,
     # which imports scgo.database.helpers, which imports this module.
-    from scgo.database.connection import _run_sqlite
+    from scgo.database.connection import run_sqlite
 
     ver = schema_version if schema_version is not None else CURRENT_DB_SCHEMA_VERSION
-    resolved_key = str(Path(db_path).resolve())
     path = str(db_path)
 
     def _stamp(conn: sqlite3.Connection) -> None:
         _upsert_scgo_metadata_keys(conn, schema_version=ver)
 
-    _run_sqlite(path, _stamp)
-    with _scgo_database_cache_lock:
-        _scgo_database_cache.pop(resolved_key, None)
+    run_sqlite(path, _stamp)
+    invalidate_db_stamp_cache(db_path)

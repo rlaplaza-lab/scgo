@@ -16,7 +16,6 @@ from scgo.ts_search.transition_state import find_transition_state, interpolate_p
 from scgo.utils.helpers import perform_local_relaxation
 from tests.constants import (
     EMT_PT2_BOND_ANG,
-    EMT_PT2_BOND_TOL_ANG,
     PT4_EMT_BARRIER_EV,
 )
 from tests.helpers import (
@@ -41,13 +40,13 @@ def _pt3_triangle() -> Atoms:
 
 
 def test_pt2_bond_length_at_emt_minimum() -> None:
-    atoms = Atoms("Pt2", positions=[[0, 0, 0], [EMT_PT2_BOND_ANG, 0, 0]])
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
     atoms.calc = EMT()
     e0 = atoms.get_potential_energy()
-    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.001, steps=20)
+    energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.001, steps=40)
     final_bond = atoms.get_distance(0, 1)
-    assert final_bond == pytest.approx(EMT_PT2_BOND_ANG, abs=EMT_PT2_BOND_TOL_ANG)
-    assert energy <= e0 + 1e-6
+    assert final_bond == pytest.approx(EMT_PT2_BOND_ANG, abs=0.02)
+    assert energy < e0 - 0.1
     assert np.isfinite(energy)
 
 

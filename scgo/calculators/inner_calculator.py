@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -32,37 +32,93 @@ def prepare_hessian_atoms(calc: Calculator, atoms: Atoms | None) -> Atoms | None
     return clean
 
 
-def finalize_analytical_hessian(
-    raw_hessian: Any,
-    n_atoms: int,
+def clear_non_finite_energy_tags(atoms: Atoms) -> None:
+    """Remove any stale ``non_finite_energy`` tag from ``atoms.info`` and ``key_value_pairs``."""
+    atoms.info.pop("non_finite_energy", None)
+    kvp = atoms.info.get("key_value_pairs")
+    if isinstance(kvp, dict):
+        kvp.pop("non_finite_energy", None)
+
+
+def cleanup_analytical_hessian(
     *,
     device: object | None = None,
-    results_to_clear: Any = None,
     calculator_to_reset: Any = None,
+    results_to_clear: dict[str, Any] | None = None,
     modules_to_zero_grad: Sequence[Any] = (),
-) -> np.ndarray:
-    """Copy ``raw_hessian`` to a symmetrized ``(3N, 3N)`` ``float64`` array and release autograd memory."""
-    arr = np.asarray(raw_hessian, dtype=np.float64)
-    if arr.ndim == 5 and arr.shape[0] > 0:
-        arr = np.mean(arr, axis=0)
-    hess = arr.copy().reshape(3 * n_atoms, 3 * n_atoms)
+) -> None:
+    """Reset calculator caches, clear parameter grads, and release autograd memory."""
+    if results_to_clear is None and calculator_to_reset is not None:
+        results_to_clear = getattr(calculator_to_reset, "results", None)
     if calculator_to_reset is not None and hasattr(calculator_to_reset, "reset"):
         calculator_to_reset.reset()
-    elif isinstance(results_to_clear, dict):
+    if isinstance(results_to_clear, dict):
         results_to_clear.clear()
     for mod in modules_to_zero_grad:
         if mod is not None and hasattr(mod, "parameters"):
             for param in mod.parameters():
                 param.grad = None
     if device is not None and str(device).startswith("cuda"):
-        dev_str = str(device)
-        if dev_str not in ("cuda", "cuda:0"):
-            release_gpu_memory(device=device)
-        else:
-            release_gpu_memory()
+        release_gpu_memory(device=device)
     else:
         gc.collect()
-    return 0.5 * (hess + hess.T)
+
+
+def finalize_analytical_hessian(
+    raw_hessian: Any,
+    n_atoms: int,
+    *,
+    device: object | None = None,
+    calculator_to_reset: Any = None,
+    results_to_clear: dict[str, Any] | None = None,
+    modules_to_zero_grad: Sequence[Any] = (),
+    cleanup: bool = True,
+) -> np.ndarray:
+    """Copy ``raw_hessian`` to a symmetrized ``(3N, 3N)`` ``float64`` array and release autograd memory."""
+    try:
+        raw_np = (
+            raw_hessian.detach().cpu().numpy()
+            if hasattr(raw_hessian, "detach") and callable(raw_hessian.detach)
+            else raw_hessian
+        )
+        arr = np.asarray(raw_np, dtype=np.float64)
+        if arr.ndim == 5 and arr.shape[0] > 0:
+            arr = np.mean(arr, axis=0)
+        hess = arr.copy().reshape(3 * n_atoms, 3 * n_atoms)
+        del raw_np, arr
+        return 0.5 * (hess + hess.T)
+    finally:
+        if cleanup:
+            cleanup_analytical_hessian(
+                device=device,
+                calculator_to_reset=calculator_to_reset,
+                results_to_clear=results_to_clear,
+                modules_to_zero_grad=modules_to_zero_grad,
+            )
+
+
+def evaluate_analytical_hessian(
+    compute_fn: Callable[[], Any],
+    n_atoms: int,
+    *,
+    calculator_to_reset: Any = None,
+    modules_to_zero_grad: Sequence[Any] = (),
+    device: object | None = None,
+) -> np.ndarray:
+    """Compute, copy to ``(3N, 3N)`` ``float64``, drop raw tensors, then clean up."""
+    raw_h: Any = None
+    try:
+        raw_h = compute_fn()
+        result = finalize_analytical_hessian(raw_h, n_atoms, cleanup=False)
+        raw_h = None
+        return result
+    finally:
+        raw_h = None
+        cleanup_analytical_hessian(
+            device=device,
+            calculator_to_reset=calculator_to_reset,
+            modules_to_zero_grad=modules_to_zero_grad,
+        )
 
 
 class InnerDelegatingCalculator(Calculator):

@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 from ase.calculators.emt import EMT
+from ase.optimize import BFGS, FIRE, LBFGS
 
 from scgo.calculators.dispersion import drop_mace_dispersion_unless_matpes
 from scgo.cluster_adsorbate.config import resolve_cluster_adsorbate_config
@@ -21,6 +22,7 @@ from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
     is_auto_sentinel,
+    normalize_calculator_name,
 )
 from scgo.exceptions import (
     SCGOValidationError,
@@ -40,7 +42,6 @@ from scgo.system_types import (
     validate_cluster_adsorbate_targeting,
     validate_system_type_settings,
 )
-from scgo.utils.calculator_names import normalize_calculator_name
 from scgo.utils.fitness_strategies import resolve_fitness_strategy
 from scgo.utils.helpers import (
     auto_niter_local_relaxation,
@@ -48,12 +49,35 @@ from scgo.utils.helpers import (
     get_cluster_formula,
 )
 from scgo.utils.logging import get_logger
-from scgo.utils.optimizer_utils import get_optimizer_class
 from scgo.utils.parallel_workers import inherit_n_jobs
 from scgo.utils.search_budget import bh_auto_budget, ga_auto_budget
 from scgo.utils.ts_runner_kwargs import ts_config_log_keys
 
 logger = get_logger(__name__)
+
+OPTIMIZERS: dict[str, type] = {
+    "FIRE": FIRE,
+    "BFGS": BFGS,
+    "LBFGS": LBFGS,
+}
+
+
+def get_optimizer_class(optimizer_name: str) -> type:
+    """Convert an ASE optimizer name (``FIRE``/``BFGS``/``LBFGS``) to its class."""
+    if optimizer_name is None:
+        raise SCGOValidationError("optimizer_name cannot be None")
+    if not isinstance(optimizer_name, str):
+        raise SCGOValidationError(
+            f"optimizer_name must be a string, got {type(optimizer_name).__name__}"
+        )
+    optimizer_upper = optimizer_name.strip().upper()
+    if optimizer_upper not in OPTIMIZERS:
+        supported = ", ".join(OPTIMIZERS.keys())
+        raise SCGOValidationError(
+            f"Unknown optimizer '{optimizer_name}'. Supported optimizers: {supported}",
+        )
+    return OPTIMIZERS[optimizer_upper]
+
 
 # Allowed per-algorithm parameter keys for :func:`validate_algorithm_params`.
 _VALID_ALGO_PARAMS: dict[str, frozenset[str]] = {
@@ -231,12 +255,6 @@ def _calculator_kwargs_for_change(
     merged = default_calculator_kwargs(calculator)
     if user_kwargs:
         merged.update(dict(user_kwargs))
-    if normalize_calculator_name(calculator) == "MACE":
-        drop_mace_dispersion_unless_matpes(
-            merged,
-            str(merged.get("model_name", "")),
-            explicit=isinstance(user_kwargs, dict) and "dispersion_xc" in user_kwargs,
-        )
     return merged
 
 
@@ -301,7 +319,10 @@ def initialize_ts_params(
             inherited_calc = str(ts_params["calculator"])
         ck = ts_params.get("calculator_kwargs")
         if ck:
-            inherited_kwargs = dict(ck)
+            inherited_kwargs = {
+                **default_calculator_kwargs(inherited_calc),
+                **dict(ck),
+            }
 
     if ts_params is not None and "calculator" in ts_params:
         final_calc = str(ts_params["calculator"])
@@ -502,11 +523,6 @@ def resolve_auto_params(
     niter_local_val = algo_params.get("niter_local_relaxation")
 
     def _mobile_composition() -> list[str]:
-        if (
-            surface_config is None
-            and get_system_policy(system_type).slab_is_search_target
-        ):
-            return list(composition)
         return resolve_search_mobile_composition(
             system_type=system_type,
             composition=composition,
@@ -797,21 +813,24 @@ def prepare_algorithm_kwargs(
         )
 
     if chosen_go == "simple":
-        # simple_go only runs for gas_cluster and accepts only its declared params.
+        # simple_go only runs for gas_cluster. Keep its declared params plus the
+        # deduplication tolerances consumed by run_trials() (stripped before
+        # invoking simple_go() in scgo()).
         _simple_keys = {
             "fmax",
+            "niter",
             "niter_local_relaxation",
             "optimizer",
-            "verbosity",
+            "energy_tolerance",
+            "comparator_tol",
+            "comparator_pair_cor_max",
+            "comparator_n_top",
             "system_type",
             "connectivity_factor",
             "allow_cluster_fragmentation",
             "target_point_group",
             "symmetry_tol",
             "symmetry_rmsd_max",
-            "logfile",
-            "trajectory",
-            "clean",
         }
         base_kwargs = {k: v for k, v in base_kwargs.items() if k in _simple_keys}
 

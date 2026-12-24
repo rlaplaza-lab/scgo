@@ -17,22 +17,18 @@ from scgo.algorithms.ga_common import (
     validate_structure_for_ga_storage,
 )
 from scgo.algorithms.result_collection import collect_run_minima
+from scgo.constants import DEFAULT_VDW_STACKING_SCALE
 from scgo.database import close_data_connection, setup_database
-from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs, pair_vdw_threshold
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import create_deposited_cluster_batch
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.surface.presets import make_n_doped_graphite_surface_config
-from scgo.surface.validation import (
-    _DISPERSION_STACKING_VDW_SCALE,
-    layer_stacking_cutoff_from_template,
-)
+from scgo.surface.validation import layer_stacking_cutoff_from_template
 from scgo.system_types import (
     AdsorbateDefinition,
     StructureValidationPolicy,
-    validate_structure_for_system_type,
 )
 from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import get_logger
@@ -76,52 +72,50 @@ def test_setup_diversity_scorer_uses_base_dir(
 
 
 def test_validate_structure_for_ga_storage_uses_canonical_frame() -> None:
-    """Storage validation must canonicalize before checking eligibility."""
+    """Storage validation canonicalizes periodic mobile COM into [0, 1) and validates with physical slab PBC."""
     slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
     slab.pbc = True
-    surface_config = SurfaceSystemConfig(
-        slab=slab,
-        adsorption_height_min=1.0,
-        adsorption_height_max=2.8,
-        fix_all_slab_atoms=True,
-        comparator_use_mic=False,
-        max_placement_attempts=400,
-    )
     n_slab = len(slab)
     blmin = build_blmin_from_zs(get_all_atom_types(slab, [78]), ratio=0.7)
-    batch = create_deposited_cluster_batch(
-        ["Pt", "Pt"],
-        slab,
-        blmin,
-        12,
-        np.random.default_rng(42),
-        surface_config,
-        n_jobs=1,
-    )
 
-    raw_pass_storage_fail = 0
-    for atoms in batch:
-        raw_ok = True
-        try:
-            validate_structure_for_system_type(
-                atoms,
-                system_type="surface_cluster",
-                surface_config=surface_config,
-                n_slab=n_slab,
-            )
-        except (ValueError, SCGOValidationError):
-            raw_ok = False
-        storage_err = validate_structure_for_ga_storage(
-            atoms.copy(),
-            surface_mode=True,
-            n_slab=n_slab,
-            system_type="surface_cluster",
-            surface_config=surface_config,
+    # Physical PBC validation is decoupled from comparator_use_mic, so both
+    # comparator_use_mic=True and comparator_use_mic=False canonicalize mobile
+    # COM into [0, 1) fractional coordinates and accept every valid deposit.
+    for comp_mic in (True, False):
+        cfg = SurfaceSystemConfig(
+            slab=slab,
+            adsorption_height_min=1.0,
+            adsorption_height_max=2.8,
+            fix_all_slab_atoms=True,
+            comparator_use_mic=comp_mic,
+            max_placement_attempts=400,
         )
-        if raw_ok and storage_err is not None:
-            raw_pass_storage_fail += 1
-
-    assert raw_pass_storage_fail >= 1
+        batch = create_deposited_cluster_batch(
+            ["Pt", "Pt"],
+            slab,
+            blmin,
+            6,
+            np.random.default_rng(42),
+            cfg,
+            n_jobs=1,
+        )
+        for atoms in batch:
+            storage_copy = atoms.copy()
+            storage_copy.positions[n_slab:] += slab.cell.array[0]
+            storage_err = validate_structure_for_ga_storage(
+                storage_copy,
+                surface_mode=True,
+                n_slab=n_slab,
+                system_type="surface_cluster",
+                surface_config=cfg,
+            )
+            assert storage_err is None
+            scaled_mob = storage_copy.get_scaled_positions(wrap=False)[n_slab:]
+            mob_com = np.average(
+                scaled_mob, axis=0, weights=storage_copy.get_masses()[n_slab:]
+            )
+            assert 0.0 <= mob_com[0] < 1.0
+            assert 0.0 <= mob_com[1] < 1.0
 
 
 def test_core_adsorbate_partition_allow_empty_core() -> None:
@@ -262,6 +256,172 @@ def test_ga_storage_slab_search_accepts_graphite_vdw_stacking() -> None:
     assert desorbed_err is not None
 
 
+def test_surface_adsorbate_mobile_top_layer_vdw_contact_and_penetration() -> None:
+    """Mobile top-layer surface_adsorbate uses vdW contact on graphite and blocks burrowing."""
+    cfg, part = prepare_slab_search_surface_config(
+        make_n_doped_graphite_surface_config(
+            slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
+        )
+    )
+    n_fixed = int(part.n_fixed)
+    n_full = len(cfg.slab)
+    top_pos = cfg.slab.positions[n_full - 1].copy()
+    ads = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+
+    def _build_with_oh(z_offset: float) -> Atoms:
+        oh = Atoms(
+            "OH",
+            positions=[
+                top_pos + np.array([0.0, 0.0, z_offset]),
+                top_pos + np.array([0.0, 0.0, z_offset + 0.96]),
+            ],
+            cell=cfg.slab.cell,
+            pbc=cfg.slab.pbc,
+        )
+        comb = cfg.slab.copy() + oh
+        tags = np.zeros(len(comb), dtype=int)
+        tags[n_full:] = 1
+        comb.set_tags(tags)
+        return comb
+
+    # Physisorbed OH at C-O = 2.60 A on vdW graphite passes at default cf=1.2.
+    physisorbed = _build_with_oh(2.60)
+    err = validate_structure_for_ga_storage(
+        physisorbed,
+        surface_mode=True,
+        n_slab=n_full,
+        validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
+        system_type="surface_adsorbate",
+        surface_config=cfg,
+        adsorbate_definition=ads,
+    )
+    assert err is None, err
+
+    # Desorbed OH past Alvarez vdW ceiling (> 4.5 A) is rejected.
+    desorbed_oh = _build_with_oh(5.0)
+    assert (
+        validate_structure_for_ga_storage(
+            desorbed_oh,
+            surface_mode=True,
+            n_slab=n_full,
+            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
+            system_type="surface_adsorbate",
+            surface_config=cfg,
+            adsorbate_definition=ads,
+        )
+        is not None
+    )
+
+    # OH buried below the top graphene sheet (between layer 1 and layer 2) is rejected.
+    buried_oh = _build_with_oh(-2.0)
+    assert (
+        validate_structure_for_ga_storage(
+            buried_oh,
+            surface_mode=True,
+            n_slab=n_full,
+            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
+            system_type="surface_adsorbate",
+            surface_config=cfg,
+            adsorbate_definition=ads,
+        )
+        is not None
+    )
+
+    # Metallic Pt(111) with mobile top layer stays strictly covalent at cf=1.2.
+    pt_slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
+    pt_slab.pbc = [True, True, False]
+    pt_cfg, pt_part = prepare_slab_search_surface_config(
+        SurfaceSystemConfig(
+            slab=pt_slab,
+            fix_all_slab_atoms=False,
+            n_relax_top_slab_layers=1,
+            comparator_use_mic=True,
+        )
+    )
+    pt_top = pt_cfg.slab.positions[len(pt_cfg.slab) - 1].copy()
+    oh_far_pt = Atoms(
+        "OH",
+        positions=[
+            pt_top + np.array([0.0, 0.0, 2.65]),
+            pt_top + np.array([0.0, 0.0, 3.61]),
+        ],
+        cell=pt_cfg.slab.cell,
+        pbc=pt_cfg.slab.pbc,
+    )
+    pt_comb = pt_cfg.slab.copy() + oh_far_pt
+    pt_tags = np.zeros(len(pt_comb), dtype=int)
+    pt_tags[len(pt_cfg.slab) :] = 1
+    pt_comb.set_tags(pt_tags)
+    assert (
+        validate_structure_for_ga_storage(
+            pt_comb,
+            surface_mode=True,
+            n_slab=len(pt_cfg.slab),
+            validation=StructureValidationPolicy(n_slab_deposit=int(pt_part.n_fixed)),
+            system_type="surface_adsorbate",
+            surface_config=pt_cfg,
+            adsorbate_definition=ads,
+        )
+        is not None
+    )
+
+    # Multi-adsorbate (2 OH) on N-doped graphite with mobile top layer passes when
+    # both fragments are intact and contact the top layer, and fails if one desorbs.
+    top_a = cfg.slab.positions[n_full - 1].copy()
+    top_b = cfg.slab.positions[n_fixed].copy()
+    two_oh = Atoms(
+        "OHOH",
+        positions=[
+            top_a + np.array([0.0, 0.0, 1.55]),
+            top_a + np.array([0.0, 0.0, 2.51]),
+            top_b + np.array([0.0, 0.0, 2.50]),
+            top_b + np.array([0.0, 0.0, 3.46]),
+        ],
+        cell=cfg.slab.cell,
+        pbc=cfg.slab.pbc,
+    )
+    comb_two = cfg.slab.copy() + two_oh
+    tags_two = np.zeros(len(comb_two), dtype=int)
+    tags_two[n_full : n_full + 2] = 1
+    tags_two[n_full + 2 :] = 2
+    comb_two.set_tags(tags_two)
+    ads_two = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H", "O", "H"],
+        adsorbate_fragment_lengths=[2, 2],
+    )
+    assert (
+        validate_structure_for_ga_storage(
+            comb_two,
+            surface_mode=True,
+            n_slab=n_full,
+            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
+            system_type="surface_adsorbate",
+            surface_config=cfg,
+            adsorbate_definition=ads_two,
+        )
+        is None
+    )
+    comb_two_desorbed = comb_two.copy()
+    comb_two_desorbed.positions[n_full + 2 :, 2] += 5.0
+    assert (
+        validate_structure_for_ga_storage(
+            comb_two_desorbed,
+            surface_mode=True,
+            n_slab=n_full,
+            validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
+            system_type="surface_adsorbate",
+            surface_config=cfg,
+            adsorbate_definition=ads_two,
+        )
+        is not None
+    )
+
+
 def test_layer_stacking_cutoff_follows_template_physics() -> None:
     """Metals stay covalent; graphite cutoff is the template gap, not a magic length."""
     graphite, gpart = prepare_slab_search_surface_config(
@@ -285,7 +445,7 @@ def test_layer_stacking_cutoff_follows_template_physics() -> None:
     )
     syms = graphite.slab.get_chemical_symbols()
     expected_vdw = max(
-        pair_vdw_threshold(sa, sb, scale=_DISPERSION_STACKING_VDW_SCALE)
+        pair_vdw_threshold(sa, sb, scale=DEFAULT_VDW_STACKING_SCALE)
         for sa in set(syms[:n_fixed])
         for sb in set(syms[n_fixed:])
     )
@@ -377,7 +537,6 @@ def test_apply_adaptive_operator_params_preserves_adsorbate_move_scale() -> None
         n_to_optimize=2,
         blmin={(1, 1): 0.5, (1, 8): 0.7, (8, 8): 0.9},
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type="surface_cluster_adsorbate",
         n_slab=4,
         adsorbate_definition=None,

@@ -1,6 +1,11 @@
 """Shared pytest fixtures for the SCGO test suite."""
 
+import contextlib
+import logging
 import os
+import warnings
+from collections.abc import Iterator
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -27,6 +32,15 @@ def _molsymm_importable() -> bool:
     return True
 
 
+def _available_cpu_count() -> int:
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return len(os.sched_getaffinity(0))
+        except OSError:
+            pass
+    return os.cpu_count() or 1
+
+
 def pytest_runtest_setup(item):
     if item.get_closest_marker("requires_cuda"):
         try:
@@ -36,7 +50,7 @@ def pytest_runtest_setup(item):
 
         if not torch.cuda.is_available():
             pytest.skip("CUDA not available")
-    if item.get_closest_marker("requires_multicore") and (os.cpu_count() or 1) < 2:
+    if item.get_closest_marker("requires_multicore") and _available_cpu_count() < 2:
         pytest.skip("Requires >=2 CPUs")
     if item.get_closest_marker("requires_molsymm") and not _molsymm_importable():
         pytest.skip("libmolsymm (molsymm) is not importable")
@@ -50,6 +64,69 @@ def pytest_runtest_setup(item):
     if item.get_closest_marker("requires_uma"):
         pytest.importorskip("fairchem.core")
         pytest.importorskip("torch_sim")
+
+
+_TRACKED_LOGGERS: tuple[str, ...] = (
+    "ase",
+    "ase.calculators",
+    "ase.optimize",
+    "torch",
+    "torch_sim",
+    "mace",
+    "tqdm",
+    "urllib3",
+    "requests",
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "pandas",
+    "h5py",
+    "netCDF4",
+    "filelock",
+    "py.warnings",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_cwd(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Run every test in an empty per-test cwd so repo DBs never leak into discovery."""
+    cwd_dir = tmp_path_factory.mktemp("scgo_cwd")
+    with contextlib.chdir(cwd_dir):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging_and_warnings_state() -> Iterator[None]:
+    """Restore root/third-party logging and warnings state after every test."""
+    root_logger = logging.getLogger()
+    orig_root_level = root_logger.level
+    orig_root_handlers = list(root_logger.handlers)
+    orig_showwarning = warnings.showwarning
+    orig_filters = list(warnings.filters)
+
+    orig_levels = {name: logging.getLogger(name).level for name in _TRACKED_LOGGERS}
+    orig_logger_filters = {
+        name: list(logging.getLogger(name).filters) for name in _TRACKED_LOGGERS
+    }
+    orig_propagate = {
+        name: logging.getLogger(name).propagate for name in _TRACKED_LOGGERS
+    }
+
+    try:
+        yield
+    finally:
+        for handler in list(root_logger.handlers):
+            if handler not in orig_root_handlers:
+                handler.close()
+        root_logger.setLevel(orig_root_level)
+        root_logger.handlers[:] = orig_root_handlers
+        for name in _TRACKED_LOGGERS:
+            lg = logging.getLogger(name)
+            lg.setLevel(orig_levels[name])
+            lg.filters[:] = orig_logger_filters[name]
+            lg.propagate = orig_propagate[name]
+        warnings.showwarning = orig_showwarning
+        cast(list[Any], warnings.filters)[:] = orig_filters
 
 
 @pytest.fixture(scope="function")
@@ -144,28 +221,19 @@ def h2_reactant():
 @pytest.fixture
 def h2_product():
     """H2 molecule stretched to ~1.5 Å (higher energy)."""
-    atoms = Atoms("H2", positions=[[0, 0, 0], [1.5, 0, 0]])
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("H2", [[0, 0, 0], [1.5, 0, 0]], vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
 def li2_isomer1():
     """Li2 cluster - linear configuration."""
-    atoms = Atoms("Li2", positions=[[0, 0, 0], [3.0, 0, 0]])
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("Li2", [[0, 0, 0], [3.0, 0, 0]], vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
 def li2_isomer2():
     """Li2 cluster - rotated configuration."""
-    atoms = Atoms("Li2", positions=[[0, 0, 0], [2.1, 2.1, 0]])
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("Li2", [[0, 0, 0], [2.1, 2.1, 0]], vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
@@ -177,31 +245,24 @@ def cu3_triangle():
         [d, 0, 0],
         [d / 2, d * np.sqrt(3) / 2, 0],
     ]
-    atoms = Atoms("Cu3", positions=positions)
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms("Cu3", positions, vacuum=TEST_VACUUM_GAS)
 
 
 @pytest.fixture
 def cu3_linear():
     """Cu3 linear chain."""
     d = 2.5
-    positions = [[0, 0, 0], [d, 0, 0], [2 * d, 0, 0]]
-    atoms = Atoms("Cu3", positions=positions)
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms(
+        "Cu3", [[0, 0, 0], [d, 0, 0], [2 * d, 0, 0]], vacuum=TEST_VACUUM_GAS
+    )
 
 
 @pytest.fixture
 def cu3_bent():
     """Cu3 bent chain."""
-    positions = [[0, 0, 0], [2.5, 0, 0], [2.5, 2.5, 0]]
-    atoms = Atoms("Cu3", positions=positions)
-    atoms.center(vacuum=5.0)
-    atoms.calc = EMT()
-    return atoms
+    return gas_fixture_atoms(
+        "Cu3", [[0, 0, 0], [2.5, 0, 0], [2.5, 2.5, 0]], vacuum=TEST_VACUUM_GAS
+    )
 
 
 @pytest.fixture
@@ -214,9 +275,7 @@ def ir4_tetrahedron():
         [d / 2, d * np.sqrt(3) / 2, 0.0],
         [d / 2, d / (2 * np.sqrt(3)), d * np.sqrt(2.0 / 3.0)],
     ]
-    atoms = Atoms("Ir4", positions=positions)
-    atoms.center(vacuum=8.0)
-    return atoms
+    return gas_fixture_atoms("Ir4", positions, vacuum=8.0, attach_emt=False)
 
 
 @pytest.fixture
@@ -236,9 +295,7 @@ def ir4_tetrahedron_atom_swapped():
         [d / 2, d / (2 * np.sqrt(3)), d * np.sqrt(2.0 / 3.0)],
         [d / 2, d * np.sqrt(3) / 2, 0.0],
     ]
-    atoms = Atoms("Ir4", positions=positions)
-    atoms.center(vacuum=8.0)
-    return atoms
+    return gas_fixture_atoms("Ir4", positions, vacuum=8.0, attach_emt=False)
 
 
 @pytest.fixture
@@ -256,19 +313,13 @@ def single_atom():
 @pytest.fixture
 def pt2_with_calc():
     """Create a Pt2 dimer with EMT calculator attached."""
-    atoms = create_test_atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    atoms.calc = EMT()
-    return atoms
+    return create_test_atoms("Pt2", positions=PT2_DIMER_POSITIONS, calc=EMT())
 
 
 @pytest.fixture
 def pt3_with_calc():
     """Create a Pt3 cluster with EMT calculator attached."""
-    atoms = create_test_atoms(
-        "Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]]
-    )
-    atoms.calc = EMT()
-    return atoms
+    return create_test_atoms("Pt3", positions=PT3_TRIANGLE_POSITIONS, calc=EMT())
 
 
 @pytest.fixture
@@ -284,7 +335,7 @@ def test_database(tmp_path):
 
     db_path = tmp_path / "test.db"
     with connect(str(db_path)) as db:
-        pt2 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        pt2 = Atoms("Pt2", positions=PT2_DIMER_POSITIONS)
         db.write(
             pt2,
             relaxed=True,
@@ -292,7 +343,7 @@ def test_database(tmp_path):
             gaid=1,
         )
 
-        pt3 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])
+        pt3 = Atoms("Pt3", positions=PT3_TRIANGLE_POSITIONS)
         db.write(
             pt3,
             relaxed=True,

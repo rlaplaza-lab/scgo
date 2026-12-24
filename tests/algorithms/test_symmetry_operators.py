@@ -21,7 +21,7 @@ from scgo.algorithms.ga_common import (
 )
 from scgo.ase_ga_patches.mutations import (
     BreathingMutation,
-    CustomPermutationMutation,
+    PermutationMutation,
     RattleMutation,
     ShellSwapMutation,
 )
@@ -32,9 +32,13 @@ from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.constraints import (
     PointGroupProjection,
     attach_point_group_constraint,
+    build_point_group_representation,
     strip_point_group_constraints,
 )
-from scgo.symmetry.fragment_moves import mutate_core_fragment
+from scgo.symmetry.fragment_moves import (
+    _solve_clash_free_linear_step,
+    mutate_core_fragment,
+)
 from scgo.symmetry.metadata import read_symmetry_tags
 from scgo.symmetry.operators import (
     DualSymmetricPairing,
@@ -432,7 +436,7 @@ def test_stamped_alloy_mutations_do_not_reduce_pg(
     blmin = build_blmin(composition, ratio=0.5)
     op: Any
     if op_name == "permutation":
-        op = CustomPermutationMutation(
+        op = PermutationMutation(
             n_top,
             system_type="gas_cluster",
             probability=1.0,
@@ -450,12 +454,20 @@ def test_stamped_alloy_mutations_do_not_reduce_pg(
         )
     _stamp(op, case.point_group, rmsd_max=0.5)
 
+    accepted = 0
     for attempt in range(16):
         op.rng = np.random.default_rng(2000 + attempt * 31)
         child, _desc = op.get_new_individual([parent])
         if child is None:
             continue
+        accepted += 1
         _assert_pg_contains(child, case.point_group)
+    if op_name == "permutation" and case.label == "CuAgAu_Cs":
+        # All 3 atoms lie in the Cs mirror plane, so heterogeneous swaps preserve Cs.
+        assert accepted >= 1
+    elif case.label == "PtAu4_Td":
+        # Swapping center Pt with vertex Au always breaks Td; every attempt must reject.
+        assert accepted == 0
     # Positive control: a hand-built same-orbit Au↔Au swap must be accepted.
     if op_name == "permutation" and case.label == "PtAu4_Td":
         swapped = parent.copy()
@@ -648,7 +660,6 @@ def test_exact_gas_operators_preserve_point_group(
         n_to_optimize=len(atoms),
         blmin=blmin,
         rng=rng,
-        use_adaptive=True,
         system_type="gas_cluster",
         target_point_group=case.point_group,
         symmetry_tol=SYMMETRY_TEST_TOL,
@@ -707,7 +718,6 @@ def test_surface_with_target_keeps_cartesian_operators(rng: Generator) -> None:
         n_to_optimize=len(atoms),
         blmin=blmin,
         rng=rng,
-        use_adaptive=False,
         system_type="surface_cluster",
         target_point_group=case.point_group,
         symmetry_tol=SYMMETRY_TEST_TOL,
@@ -728,7 +738,6 @@ def test_unconstrained_gas_registers_symmetry_fragment_ops(rng: Generator) -> No
         n_to_optimize=len(composition),
         blmin=blmin,
         rng=rng,
-        use_adaptive=True,
         system_type="gas_cluster",
         target_point_group=None,
     )
@@ -1545,7 +1554,7 @@ def test_blend_tries_next_weight_on_geometry_miss(
     parent_a, parent_b, _sep = _ensure_pairing_parents(case, parent_a, parent_b)
     calls = {"n": 0}
 
-    def _ok(atoms: Atoms, *, start: int, end: int) -> bool:
+    def _ok(atoms: Atoms, *, start: int, end: int, **_kwargs: Any) -> bool:
         _ = (atoms, start, end)
         calls["n"] += 1
         return calls["n"] > 1
@@ -1738,8 +1747,9 @@ def test_draw_successful_mutation_skips_geometry_miss(
     monkeypatch.setattr(
         ga_mod,
         "exact_operator_child_ok",
-        lambda operator, atoms: abs(atoms.positions[1, 0] - good.positions[1, 0])
-        < 1e-8,
+        lambda operator, atoms: (
+            abs(atoms.positions[1, 0] - good.positions[1, 0]) < 1e-8
+        ),
     )
     monkeypatch.setattr(
         ga_mod,
@@ -1911,8 +1921,10 @@ def test_point_group_projection_empty_core_force_failure_and_todict() -> None:
         [[1.0, 2.0, 3.0], [-1.0, 0.5, 0.2], [0.3, -0.4, 0.1], [0.2, 0.1, -0.3]],
         dtype=np.float64,
     )
+    orig_forces = forces.copy()
     proj.adjust_forces(td, forces)
-    assert np.allclose(forces, 0.0)
+    # Off-manifold geometry must NOT zero forces into false fmax == 0 convergence.
+    assert np.allclose(forces, orig_forces)
 
 
 def test_stamp_pairing_symmetry_and_operator_bookkeeping() -> None:
@@ -2024,3 +2036,267 @@ def test_exact_gas_ga_retains_point_group(
             assert not any(
                 isinstance(c, PointGroupProjection) for c in atoms.constraints
             )
+
+
+def test_finish_individual_and_finalize_mutant_break_metadata_aliasing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Children must not alias parent info dicts or lose symmetry tags."""
+    from ase import Atoms
+
+    import scgo.ase_ga_patches.mutations._finalize as finalize_mod
+    from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
+    from scgo.symmetry.operators import _finish_individual
+
+    parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    parent.info["confid"] = 42
+    parent.info["data"] = {"parents": [1], "marker": "keep"}
+    parent.info["key_value_pairs"] = {"extinct": 0, "point_group": "Dinfh"}
+
+    class _DummyCreator:
+        descriptor = "DummySymOp"
+        symmetry_system_type = "gas_cluster"
+        target_point_group = None
+
+        @staticmethod
+        def initialize_individual(p: Atoms, indi: Atoms) -> Atoms:
+            out = indi.copy()
+            out.info["key_value_pairs"] = {"extinct": 0}
+            out.info["data"] = {}
+            return out
+
+        def finalize_individual(self, indi: Atoms) -> Atoms:
+            indi.info["key_value_pairs"]["origin"] = self.descriptor
+            return indi
+
+    # _finish_individual (both already_preserved=False and True)
+    for already_preserved in (False, True):
+        raw_child = parent.copy()
+        child, _ = _finish_individual(
+            _DummyCreator(),
+            raw_child,
+            [parent],
+            "desc",
+            already_preserved=already_preserved,
+        )
+        assert child is not None
+        assert child.info["data"] is not parent.info["data"]
+        assert child.info["key_value_pairs"] is not parent.info["key_value_pairs"]
+        assert child.info["data"]["parents"] == [42]
+        assert parent.info["data"]["parents"] == [1]
+        child.info["key_value_pairs"]["extra"] = 1
+        assert "extra" not in parent.info["key_value_pairs"]
+
+    # _finalize_mutant must preserve tags written by preserve_mutant_symmetry
+    def _fake_preserve(mutant: Atoms, *, creator: Any = None) -> Atoms:
+        mutant.info.setdefault("key_value_pairs", {})["point_group"] = "C2v"
+        return mutant
+
+    monkeypatch.setattr(finalize_mod, "preserve_mutant_symmetry", _fake_preserve)
+    moved = parent.copy()
+    moved.positions[1, 0] = 2.9
+    final_child, _ = _finalize_mutant(_DummyCreator(), parent, moved, "mut")
+    assert final_child is not None
+    assert final_child.info["data"] is not parent.info["data"]
+    assert final_child.info["key_value_pairs"] is not parent.info["key_value_pairs"]
+    assert final_child.info["key_value_pairs"]["point_group"] == "C2v"
+    assert final_child.info["key_value_pairs"]["origin"] == "DummySymOp"
+    assert final_child.info["data"]["parents"] == [42]
+    assert parent.info["data"]["parents"] == [1]
+    assert parent.info["key_value_pairs"]["point_group"] == "Dinfh"
+
+
+def test_ase_point_group_projection_preserves_nan_forces() -> None:
+    """Non-finite forces must never be zeroed into false fmax == 0 convergence."""
+    tet = Atoms(
+        "Pt4",
+        positions=[
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ],
+    )
+    proj = PointGroupProjection(tet, "Td", tol=0.1)
+    forces = np.full((4, 3), np.nan, dtype=np.float64)
+    proj.adjust_forces(tet, forces)
+    assert np.all(np.isnan(forces))
+
+
+def test_pairing_missing_confid_linalg_error_and_symmetry_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing confid, eigh LinAlgError, orbit cutoff, and empty-core symmetry contract."""
+    from unittest.mock import MagicMock
+
+    from scgo.ase_ga_patches.cutandsplicepairing import (
+        CutAndSplicePairing,
+        _principal_axes,
+    )
+    from scgo.exceptions import SCGOValidationError
+    from scgo.symmetry.analyze import analyze_positions
+    from scgo.symmetry.representatives import _representative_multiplicities
+    from scgo.symmetry.validate import apply_point_group_validation
+    from scgo.system_types import StructureValidationPolicy
+
+    # Missing confid in CutAndSplicePairing.get_new_individual
+    p1 = Atoms(
+        "Pt4",
+        positions=[[0, 0, 0], [2.5, 0, 0], [0, 2.5, 0], [0, 0, 2.5]],
+        cell=[12, 12, 12],
+    )
+    p2 = p1.copy()
+    p2.positions += 0.3
+    pairing = CutAndSplicePairing(
+        slab=Atoms(cell=p1.cell, pbc=False),
+        n_top=4,
+        blmin={(78, 78): 1.5},
+        rng=np.random.default_rng(0),
+    )
+    _child, desc = pairing.get_new_individual([p1, p2])
+    assert "pairing:" in desc
+
+    # _principal_axes survives LinAlgError
+    def _boom_eigh(*_args: Any, **_kwargs: Any) -> Any:
+        raise np.linalg.LinAlgError("svd failed")
+
+    monkeypatch.setattr(np.linalg, "eigh", _boom_eigh)
+    axes = _principal_axes(p1.get_positions())
+    assert axes.shape == (3, 3)
+
+    # Orbit multiplicity cutoff ignores unmatched distant images
+    fake_analysis = MagicMock(
+        frame_xyz=np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]),
+        operations=np.array([np.eye(3), -np.eye(3)]),
+        atomic_numbers=np.array([78, 78]),
+    )
+    fake_frag = MagicMock(representatives=[0])
+    fake_frag2 = MagicMock(representatives=[1])
+    assert _representative_multiplicities(fake_analysis, fake_frag, tol=0.1) == [1]
+    assert _representative_multiplicities(fake_analysis, fake_frag2, tol=0.1) == [1]
+
+    # Empty core contract: never "Kh", rejected under exact gas target point group
+    empty_sym = analyze_positions([], np.zeros((0, 3)))
+    assert empty_sym.point_group == "empty"
+    assert empty_sym.n_core == 0
+    with pytest.raises(SCGOValidationError, match="empty core"):
+        apply_point_group_validation(
+            Atoms(),
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(target_point_group="Oh"),
+        )
+
+
+def test_finish_individual_resets_parent_tags_sets_origin_and_keeps_symmetry_tags() -> (
+    None
+):
+    """_finish_individual strips parent score/origin, stamps creator.descriptor, and keeps PG tags."""
+    from scgo.symmetry.operators import _finish_individual
+
+    parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    parent.info["confid"] = 7
+    parent.info["key_value_pairs"] = {
+        "extinct": 0,
+        "raw_score": -99.0,
+        "origin": "OldParentOp",
+        "relaxed": True,
+        "final_unique_minimum": True,
+        "point_group": "Td",
+        "target_point_group": "Td",
+    }
+
+    class _Creator:
+        descriptor = "NewSymOp"
+
+    candidate = parent.copy()
+    candidate.info["relax_id"] = 99
+    candidate.info["n_paired"] = 3
+    candidate.info["scgo_validation_complete"] = True
+
+    child, _desc = _finish_individual(
+        _Creator(),
+        candidate,
+        [parent],
+        "desc",
+        already_preserved=True,
+    )
+    assert child is not None
+    kvp = child.info["key_value_pairs"]
+    assert "raw_score" not in kvp
+    assert "relaxed" not in kvp
+    assert "final_unique_minimum" not in kvp
+    assert kvp["origin"] == "NewSymOp"
+    assert kvp["point_group"] == "Td"
+    assert kvp["target_point_group"] == "Td"
+    for ephemeral in ("confid", "relax_id", "n_paired", "scgo_validation_complete"):
+        assert ephemeral not in child.info
+    assert parent.info["key_value_pairs"]["raw_score"] == -99.0
+    assert parent.info["key_value_pairs"]["origin"] == "OldParentOp"
+
+
+def test_solve_clash_free_linear_step_never_returns_clashing_upper_bound() -> None:
+    # Two Pt atoms start separated at 3.0 Å and move toward each other so at t=1.0
+    # they collide (distance = 0.0). t=1.0 must NOT be returned.
+    x0 = np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]])
+    v = np.array([[1.5, 0.0, 0.0], [-1.5, 0.0, 0.0]])
+    t_star = _solve_clash_free_linear_step(
+        x0, v, [78, 78], clash_ratio=0.7, max_t=1.0, prefer_max=True
+    )
+    assert t_star is not None
+    final_pos = x0 + t_star * v
+    assert t_star < 1.0
+    assert float(np.linalg.norm(final_pos[1] - final_pos[0])) >= 1.5
+
+
+def test_mutate_core_fragment_homotop_swap_d2h_and_c2v_pt2au2() -> None:
+    # D2h rhombus: Pt at (±1.5, 0, 0), Au at (0, ±2.2, 0)
+    d2h = Atoms(
+        "Pt2Au2",
+        positions=[
+            [-1.5, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [0.0, -2.2, 0.0],
+            [0.0, 2.2, 0.0],
+        ],
+        cell=[16.0, 16.0, 16.0],
+    )
+    out_d2h = mutate_core_fragment(
+        d2h, np.random.default_rng(1), point_group="D2h", tol=0.05
+    )
+    assert out_d2h is not None
+    assert analyze_cluster_symmetry(out_d2h, tol=0.05).point_group == "D2h"
+    assert float(np.min(out_d2h.get_all_distances(mic=False) + np.eye(4) * 99.0)) > 1.5
+
+    # C2v kite/trapezoid: Pt2 at z=0, Au2 at z=2.3
+    c2v = Atoms(
+        "Pt2Au2",
+        positions=[
+            [-1.4, 0.0, 0.0],
+            [1.4, 0.0, 0.0],
+            [-2.0, 0.0, 2.3],
+            [2.0, 0.0, 2.3],
+        ],
+        cell=[16.0, 16.0, 16.0],
+    )
+    out_c2v = mutate_core_fragment(
+        c2v, np.random.default_rng(2), point_group="C2v", tol=0.05
+    )
+    assert out_c2v is not None
+    assert analyze_cluster_symmetry(out_c2v, tol=0.05).point_group == "C2v"
+    assert float(np.min(out_c2v.get_all_distances(mic=False) + np.eye(4) * 99.0)) > 1.5
+
+
+def test_build_point_group_representation_strict_tol_and_linear_fallback() -> None:
+    zs = [78, 78, 78]
+    # Slightly bent Pt3 (deviation 0.01 Å >> tol=1e-5): strict tol must reject Dinfh.
+    bent = np.array([[-2.5, 0.0, 0.0], [0.0, 0.01, 0.0], [2.5, 0.0, 0.0]])
+    assert build_point_group_representation(zs, bent, "Dinfh", tol=1e-5) is None
+
+    # Nearly linear Pt3 targeting D2h hits the linear Dinfh fallback and projects
+    # coordinates onto the linear axis.
+    nearly_lin = np.array([[-2.5, 0.0, 0.0], [0.0, 1e-3, 0.0], [2.5, 0.0, 0.0]])
+    res = build_point_group_representation(zs, nearly_lin, "D2h", tol=0.05)
+    assert res is not None
+    rep, proj = res
+    assert rep.point_group == "Dinfh"
+    assert abs(float(proj[1, 1] - proj[0, 1])) < 1e-8

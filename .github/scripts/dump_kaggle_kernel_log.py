@@ -3,11 +3,10 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
-from kaggle_log_common import parse_kaggle_log, redact_text
+from kaggle_log_common import download_kernel_logs
 
 
 def main() -> int:
@@ -20,40 +19,14 @@ def main() -> int:
 
     kernel = sys.argv[1]
     output_dir = Path(sys.argv[2])
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    completed = subprocess.run(
-        ["kaggle", "kernels", "output", kernel, "-p", str(output_dir)],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if completed.stdout:
-        print(
-            redact_text(completed.stdout),
-            end="" if completed.stdout.endswith("\n") else "\n",
-        )
-    if completed.stderr:
-        print(
-            redact_text(completed.stderr),
-            end="" if completed.stderr.endswith("\n") else "\n",
-            file=sys.stderr,
-        )
-
-    log_files = sorted(output_dir.glob("*.log"))
-    if not log_files:
-        log_files = sorted(output_dir.rglob("*.log"))
-    if not log_files:
+    logs = download_kernel_logs(kernel, output_dir, clean=False)
+    if not logs:
         print(f"No .log files under {output_dir}", file=sys.stderr)
         return 1
 
-    for log_path in log_files:
+    for log_path, redacted_log in logs:
         print(f"::group::Kaggle kernel log ({log_path.name})")
-        print(
-            redact_text(
-                parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))
-            )
-        )
+        print(redacted_log)
         print("::endgroup::")
     return 0
 

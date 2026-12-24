@@ -33,6 +33,18 @@ on:
         required: false
         default: ""
         type: string
+      suite:
+        description: >
+          Which MLIP suite(s) to run (default: all = mace + upet). Pick mace,
+          upet, or uma when iterating to avoid burning extra Modal credits.
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - mace
+          - upet
+          - uma
       include_uma:
         description: >
           Also run the UMA CUDA suite (requires repo secret HF_TOKEN with
@@ -45,26 +57,19 @@ on:
     - cron: "0 6 1 * *"
 
 concurrency:
-  group: modal-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'full' }}
+  group: modal-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'full' }}-${{ github.event.inputs.suite || 'all' }}-${{ github.event.inputs.include_uma || 'false' }}
   cancel-in-progress: true
 
 jobs:
   modal-gpu:
-    name: Modal H100 (${{ matrix.suite }}, ${{ github.event.inputs.mode || 'full' }}, ${{ github.event.inputs.ref || 'main' }})
+    name: Modal H100 (${{ matrix.suite }})
+    if: github.event.inputs.suite != 'uma'
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - suite: mace
-            mlip_extra: mace
-            smoke_marker: gpu_smoke and requires_mace and not benchmark
-            full_marker: requires_cuda and requires_mace and not benchmark
-          - suite: upet
-            mlip_extra: upet
-            smoke_marker: gpu_smoke and requires_upet and not benchmark
-            full_marker: requires_cuda and requires_upet and not benchmark
+        suite: ${{ fromJson(github.event.inputs.suite == 'mace' && '["mace"]' || github.event.inputs.suite == 'upet' && '["upet"]' || '["mace", "upet"]') }}
     env:
       MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_API_TOKEN }}
@@ -76,13 +81,13 @@ jobs:
           INPUT_REF: ${{ github.event.inputs.ref }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
           INPUT_MARKER: ${{ github.event.inputs.marker }}
-          SMOKE_MARKER: ${{ matrix.smoke_marker }}
-          FULL_MARKER: ${{ matrix.full_marker }}
+          SMOKE_MARKER: gpu_smoke and requires_${{ matrix.suite }} and not benchmark
+          FULL_MARKER: requires_cuda and requires_${{ matrix.suite }} and not benchmark
         run: |
           REF="${INPUT_REF:-main}"
           MODE="${INPUT_MODE:-full}"
           if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="${INPUT_MARKER}"
+            MARKER="(${INPUT_MARKER}) and not benchmark"
           elif [ "${MODE}" = "smoke" ]; then
             MARKER="${SMOKE_MARKER}"
           else
@@ -125,6 +130,8 @@ jobs:
               exit 1
               ;;
           esac
+          echo "::add-mask::${TOKEN_ID}"
+          echo "::add-mask::${TOKEN_SECRET}"
           {
             echo "MODAL_TOKEN_ID=${TOKEN_ID}"
             echo "MODAL_TOKEN_SECRET=${TOKEN_SECRET}"
@@ -149,12 +156,12 @@ jobs:
       - name: Run GPU tests on Modal H100
         run: |
           modal run .github/scripts/modal_gpu_ci.py \
-            --mlip-extra "${{ matrix.mlip_extra }}" \
+            --mlip-extra "${{ matrix.suite }}" \
             --marker "${{ steps.cfg.outputs.marker }}"
 
   modal-gpu-uma:
-    name: Modal H100 (uma, ${{ github.event.inputs.mode || 'full' }}, ${{ github.event.inputs.ref || 'main' }})
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.include_uma == 'true'
+    name: Modal H100 (uma)
+    if: github.event_name == 'workflow_dispatch' && (github.event.inputs.include_uma == 'true' || github.event.inputs.suite == 'uma')
     runs-on: ubuntu-latest
     timeout-minutes: 240
     env:
@@ -173,7 +180,7 @@ jobs:
           REF="${INPUT_REF:-main}"
           MODE="${INPUT_MODE:-full}"
           if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="${INPUT_MARKER}"
+            MARKER="(${INPUT_MARKER}) and not benchmark"
           elif [ "${MODE}" = "smoke" ]; then
             MARKER="gpu_smoke and requires_uma and not benchmark"
           else
@@ -211,6 +218,8 @@ jobs:
               exit 1
               ;;
           esac
+          echo "::add-mask::${TOKEN_ID}"
+          echo "::add-mask::${TOKEN_SECRET}"
           echo "::add-mask::${CLEAN_HF}"
           {
             echo "MODAL_TOKEN_ID=${TOKEN_ID}"

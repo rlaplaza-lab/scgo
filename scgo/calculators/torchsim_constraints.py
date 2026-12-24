@@ -13,6 +13,8 @@ provides:
 
 from __future__ import annotations
 
+import logging
+import weakref
 from collections.abc import Sequence
 from typing import Any, Self
 
@@ -26,16 +28,36 @@ from torch_sim.constraints import (
     _cumsum_with_zero,
     _mask_constraint_indices,
 )
-from torch_sim.transforms import complete_cell
 
+from scgo.calculators.torch_device import normalize_pbc_tensor
 from scgo.constants import DEFAULT_SYMMETRY_TOL
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.symmetry.constraints import (
     MAX_ASYMMETRIC_STEP_A,
     MIN_ORBIT_SEPARATION_A,
     ORBIT_OFF_DIAG_MIN_A,
 )
 from scgo.system_types.composition import AdsorbateDefinition
+from scgo.utils.helpers import normalize_atom_index
+from scgo.utils.logging import get_logger
+
+logger = get_logger(__name__)
+
+_UNSET = object()
+
+# Tolerance constants shared across cell completion, MIC, and SHAKE/RATTLE solvers.
+_CELL_VECTOR_NORM_TOL: float = 1e-8
+_BOND_LENGTH_MIN_TOL: float = 1e-12
+_SOLVER_ZERO_TOL: float = 1e-30
+_SOLVER_EPS_SCALE: float = 16.0
+
+
+def _try_weakref(obj: Any) -> weakref.ReferenceType[Any] | None:
+    try:
+        return weakref.ref(obj)
+    except TypeError:
+        return None
+
 
 __all__ = [
     "TorchSimFixBondLengths",
@@ -44,6 +66,37 @@ __all__ = [
     "build_torchsim_point_group_from_ase_batch",
     "collect_ase_fixbondlengths",
 ]
+
+
+def _complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
+    """Complete zero rows of batched ``(B, 3, 3)`` row-vector cells."""
+    out = cell.clone()
+    eye = torch.eye(3, dtype=cell.dtype, device=cell.device)
+    for b in range(out.shape[0]):
+        c = out[b]
+        missing = [
+            k
+            for k in range(3)
+            if not bool(pbc[b, k])
+            or float(torch.linalg.vector_norm(c[k]).item()) <= _CELL_VECTOR_NORM_TOL
+        ]
+        if len(missing) == 3:
+            c.copy_(eye)
+        elif len(missing) == 2:
+            present_k = next(k for k in range(3) if k not in missing)
+            u0 = c[present_k] / torch.linalg.vector_norm(c[present_k])
+            basis = eye[int(torch.argmin(u0.abs()).item())]
+            u1 = basis - torch.dot(basis, u0) * u0
+            u1 = u1 / torch.linalg.vector_norm(u1)
+            c[missing[0]] = u1
+            c[missing[1]] = torch.linalg.cross(u0, u1)
+            if float(torch.linalg.det(c).item()) < 0.0:
+                c[missing[0]] = -c[missing[0]]
+        elif len(missing) == 1:
+            k = missing[0]
+            v = torch.linalg.cross(c[(k - 2) % 3], c[(k - 1) % 3])
+            c[k] = v / torch.linalg.vector_norm(v)
+    return out
 
 
 def _as_tensor(
@@ -156,7 +209,9 @@ class TorchSimFixBondLengths(SystemConstraint):
                 if _fixed_system_idx is not None
                 else torch.empty(0, dtype=torch.long, device=target_device)
             )
-        elif self.pairs.shape[0] == 0 or bool((self._system_idx == 0).all()):
+        elif self.fixed_atom_indices.numel() == 0 and (
+            self.pairs.shape[0] == 0 or bool((self._system_idx == 0).all())
+        ):
             self._local_pairs = self.pairs.clone()
             self._fixed_local_idx = self.fixed_atom_indices.clone()
             self._fixed_system_idx = torch.zeros_like(self.fixed_atom_indices)
@@ -166,8 +221,25 @@ class TorchSimFixBondLengths(SystemConstraint):
             self._fixed_system_idx = None
         self._permuted = bool(_permuted)
         self.tolerance = float(tolerance)
-        self.maxiter = int(maxiter)
+        maxiter_i = int(maxiter)
+        if maxiter_i < 1:
+            raise SCGOValidationError(
+                f"FixBondLengths maxiter must be >= 1, got {maxiter!r}"
+            )
+        self.maxiter = maxiter_i
         self._is_diagonal: bool = False
+        self._mic_cache_key: tuple[Any, ...] | None = None
+        self._mic_cache_refs: (
+            tuple[
+                weakref.ReferenceType[Any] | None,
+                weakref.ReferenceType[Any] | None,
+                weakref.ReferenceType[Any] | None,
+            ]
+            | None
+        ) = None
+        self._mic_cache_val: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
         if not self._permuted:
             self._refresh_diagonal_flag()
 
@@ -228,6 +300,12 @@ class TorchSimFixBondLengths(SystemConstraint):
             )
         old_sys = self._system_idx
         if not torch.equal(new_sys, old_sys):
+            if self._local_pairs is None and self.pairs.shape[0] > 0:
+                raise SCGORuntimeError(
+                    "TorchSimFixBondLengths cannot remap permuted system_idx "
+                    "without local pair indices; construct via "
+                    "build_torchsim_fixbondlengths_from_ase_batch or pass _local_pairs."
+                )
             if (
                 self._fixed_system_idx is not None
                 and self._fixed_local_idx is not None
@@ -247,8 +325,16 @@ class TorchSimFixBondLengths(SystemConstraint):
         if not self._permuted:
             self._capture_local_indices(state)
             return
-        if self._local_pairs is None or not hasattr(state, "n_atoms_per_system"):
-            return
+        if self._local_pairs is None:
+            raise SCGORuntimeError(
+                "TorchSimFixBondLengths cannot resolve permuted indices without "
+                "local pair indices."
+            )
+        if not hasattr(state, "n_atoms_per_system"):
+            raise SCGORuntimeError(
+                "TorchSimFixBondLengths cannot resolve permuted indices because "
+                "state lacks n_atoms_per_system."
+            )
         offsets = _cumsum_with_zero(
             state.n_atoms_per_system.to(device=self.pairs.device, dtype=torch.long)
         )
@@ -269,11 +355,19 @@ class TorchSimFixBondLengths(SystemConstraint):
         self._refresh_diagonal_flag()
 
     def get_removed_dof(self, state: Any) -> torch.Tensor:
-        """One degree of freedom removed per constrained bond, per system."""
+        """One degree of freedom removed per movable constrained bond, per system."""
         counts = torch.zeros(state.n_systems, dtype=torch.long, device=state.device)
         if self.pairs.shape[0] == 0:
             return counts
+        self._ensure_resolved(state)
         idx = self.system_idx.to(device=state.device)
+        if self.fixed_atom_indices.numel() > 0:
+            fixed = self.fixed_atom_indices.to(device=state.device)
+            pairs_dev = self.pairs.to(device=state.device)
+            both_fixed = torch.isin(pairs_dev, fixed).all(dim=1)
+            idx = idx[~both_fixed]
+            if idx.numel() == 0:
+                return counts
         counts.index_add_(
             0,
             idx,
@@ -293,63 +387,126 @@ class TorchSimFixBondLengths(SystemConstraint):
                 inv_mass[valid_fixed] = 0.0
         return inv_mass
 
-    def _bond_deltas(self, positions: torch.Tensor, state: Any) -> torch.Tensor:
+    def _prepare_mic_context(
+        self,
+        state: Any,
+        *,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Precompute per-bond cell completion, inverse, PBC mask, and 27 MIC shifts."""
+        if self.pairs.shape[0] == 0:
+            return None
+        raw_pbc = state.pbc
+        if isinstance(raw_pbc, bool) and not raw_pbc:
+            return None
+        cell_t = state.cell
+        raw_pbc_is_tensor = isinstance(raw_pbc, torch.Tensor)
+        if raw_pbc_is_tensor:
+            pbc_key: Any = (raw_pbc._version, tuple(raw_pbc.shape))
+        elif isinstance(raw_pbc, bool):
+            pbc_key = raw_pbc
+        else:
+            pbc_key = tuple(bool(x) for x in np.asarray(raw_pbc).ravel())
+        cache_key = (
+            cell_t._version,
+            tuple(cell_t.shape),
+            pbc_key,
+            self._system_idx._version,
+            tuple(self._system_idx.shape),
+            dtype,
+            device,
+        )
+        if self._mic_cache_key == cache_key and self._mic_cache_refs is not None:
+            cell_ref, pbc_ref, sys_ref = self._mic_cache_refs
+            cell_same = cell_ref is not None and cell_ref() is cell_t
+            pbc_same = (not raw_pbc_is_tensor and pbc_ref is None) or (
+                raw_pbc_is_tensor and pbc_ref is not None and pbc_ref() is raw_pbc
+            )
+            sys_same = sys_ref is not None and sys_ref() is self._system_idx
+            if cell_same and pbc_same and sys_same:
+                return self._mic_cache_val
+
+        cell_ref_new = _try_weakref(cell_t)
+        pbc_ref_new = _try_weakref(raw_pbc) if raw_pbc_is_tensor else None
+        sys_ref_new = _try_weakref(self._system_idx)
+        refs_new = (cell_ref_new, pbc_ref_new, sys_ref_new)
+
+        row_cells = cell_t.mT.to(dtype=dtype, device=device)
+        pbc = normalize_pbc_tensor(raw_pbc, int(row_cells.shape[0]), device)
+        if not bool(pbc.any()):
+            self._mic_cache_key = cache_key
+            self._mic_cache_refs = refs_new
+            self._mic_cache_val = None
+            return None
+        present = torch.linalg.vector_norm(row_cells, dim=-1) > _CELL_VECTOR_NORM_TOL
+        effective_pbc = pbc & present
+        if not bool(effective_pbc.any()):
+            self._mic_cache_key = cache_key
+            self._mic_cache_refs = refs_new
+            self._mic_cache_val = None
+            return None
+        masked_rows = torch.where(
+            effective_pbc.unsqueeze(-1), row_cells, torch.zeros_like(row_cells)
+        )
+        completed_cols = _complete_cell(masked_rows, effective_pbc).mT
+        cells_inv = torch.linalg.inv(completed_cols)
+
+        sys_idx = self._system_idx.to(device=device)
+        b_cols = completed_cols[sys_idx]
+        b_inv = cells_inv[sys_idx]
+        b_pbc = effective_pbc[sys_idx]
+
+        offsets = torch.tensor([-1.0, 0.0, 1.0], device=device, dtype=dtype)
+        grid = torch.cartesian_prod(offsets, offsets, offsets)
+        shifts_m = grid.unsqueeze(0) * b_pbc.unsqueeze(1).to(dtype)
+        cart_shifts = torch.bmm(shifts_m, b_cols.mT)
+        result = (b_cols, b_inv, b_pbc, cart_shifts)
+        self._mic_cache_key = cache_key
+        self._mic_cache_refs = refs_new
+        self._mic_cache_val = result
+        return result
+
+    def _bond_deltas(
+        self,
+        positions: torch.Tensor,
+        state: Any,
+        *,
+        mic_ctx: Any = _UNSET,
+    ) -> torch.Tensor:
         """MIC displacements from atom i to j for every constrained bond."""
-        self._ensure_resolved(state)
+        if mic_ctx is _UNSET:
+            self._ensure_resolved(state)
         i = self.pairs[:, 0]
         j = self.pairs[:, 1]
         dr = positions[j] - positions[i]
         if dr.shape[0] == 0:
             return dr
-        raw_pbc = state.pbc
-        if isinstance(raw_pbc, bool) and not raw_pbc:
+        if mic_ctx is _UNSET:
+            mic_ctx = self._prepare_mic_context(state, dtype=dr.dtype, device=dr.device)
+        if mic_ctx is None:
             return dr
-        pbc = torch.as_tensor(raw_pbc, dtype=torch.bool, device=dr.device)
-        if not bool(pbc.any()):
-            return dr
-        row_cells = state.cell.mT.to(dtype=dr.dtype, device=dr.device)
-        if pbc.ndim == 1:
-            pbc = (
-                pbc.expand(3).unsqueeze(0).expand(row_cells.shape[0], 3)
-                if pbc.numel() == 1
-                else pbc[:3].unsqueeze(0).expand(row_cells.shape[0], 3)
-            )
-        present = torch.linalg.vector_norm(row_cells, dim=-1) > 1e-8
-        effective_pbc = pbc & present
-        if not bool(effective_pbc.any()):
-            return dr
-        masked_rows = torch.where(
-            effective_pbc.unsqueeze(-1), row_cells, torch.zeros_like(row_cells)
-        )
-        completed_cols = complete_cell(masked_rows, effective_pbc).mT
-        cells_inv = torch.linalg.inv(completed_cols)
-
-        sys_idx = self._system_idx.to(device=dr.device)
-        b_cols = completed_cols[sys_idx]
-        b_inv = cells_inv[sys_idx]
-        b_pbc = effective_pbc[sys_idx]
-
+        b_cols, b_inv, b_pbc, cart_shifts = mic_ctx
         dr_frac = torch.bmm(b_inv, dr.unsqueeze(-1)).squeeze(-1)
         dr_frac = dr_frac - torch.where(
             b_pbc, torch.round(dr_frac), torch.zeros_like(dr_frac)
         )
         dr_base = torch.bmm(b_cols, dr_frac.unsqueeze(-1)).squeeze(-1)
-
-        offsets = torch.tensor([-1.0, 0.0, 1.0], device=dr.device, dtype=dr.dtype)
-        grid = torch.cartesian_prod(offsets, offsets, offsets)
-        shifts_m = grid.unsqueeze(0) * b_pbc.unsqueeze(1).to(dr.dtype)
-        cart_shifts = torch.bmm(shifts_m, b_cols.mT)
         candidates = dr_base.unsqueeze(1) + cart_shifts
         best_idx = (candidates * candidates).sum(dim=-1).argmin(dim=1)
         return candidates[torch.arange(dr.shape[0], device=dr.device), best_idx]
 
     def _bond_directions(
-        self, positions: torch.Tensor, state: Any
+        self,
+        positions: torch.Tensor,
+        state: Any,
+        *,
+        mic_ctx: Any = _UNSET,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(distance, valid, unit MIC direction)`` for every bond."""
-        deltas = self._bond_deltas(positions, state)
+        deltas = self._bond_deltas(positions, state, mic_ctx=mic_ctx)
         dist = torch.linalg.norm(deltas, dim=1)
-        valid = dist > 1e-12
+        valid = dist > _BOND_LENGTH_MIN_TOL
         direction = torch.zeros_like(deltas)
         if bool(valid.any()):
             direction[valid] = deltas[valid] / dist[valid].unsqueeze(1)
@@ -390,7 +547,7 @@ class TorchSimFixBondLengths(SystemConstraint):
         j = self.pairs[:, 1]
         diag = inv_mass[i, 0] + inv_mass[j, 0]
         inv_diag = torch.where(
-            active, 1.0 / diag.clamp_min(1e-30), torch.zeros_like(diag)
+            active, 1.0 / diag.clamp_min(_SOLVER_ZERO_TOL), torch.zeros_like(diag)
         )
         lam = torch.zeros_like(rhs)
         r = torch.where(active, rhs, torch.zeros_like(rhs))
@@ -401,12 +558,12 @@ class TorchSimFixBondLengths(SystemConstraint):
         z = inv_diag * r
         p = z.clone()
         rz_old = float(torch.dot(r, z).item())
-        if rz_old <= 1e-30:
+        if rz_old <= _SOLVER_ZERO_TOL:
             return lam
         for step_idx in range(maxiter):
             ap = self._apply_gram(p, direction, inv_mass)
             p_ap = float(torch.dot(p, ap).item())
-            if p_ap <= 1e-30:
+            if p_ap <= _SOLVER_ZERO_TOL:
                 break
             alpha = rz_old / p_ap
             lam.add_(p, alpha=alpha)
@@ -417,7 +574,7 @@ class TorchSimFixBondLengths(SystemConstraint):
                 break
             z = inv_diag * r
             rz_new = float(torch.dot(r, z).item())
-            if rz_new <= 1e-30:
+            if rz_new <= _SOLVER_ZERO_TOL:
                 break
             p.mul_(rz_new / rz_old).add_(z)
             rz_old = rz_new
@@ -439,10 +596,15 @@ class TorchSimFixBondLengths(SystemConstraint):
             device=new_positions.device,
         )
         eps = float(torch.finfo(new_positions.dtype).eps)
-        eff_tol = max(self.tolerance, eps * 16.0)
+        eff_tol = max(self.tolerance, eps * _SOLVER_EPS_SCALE)
         cg_maxiter = max(self.maxiter, 50)
+        mic_ctx = self._prepare_mic_context(
+            state, dtype=new_positions.dtype, device=new_positions.device
+        )
         for _ in range(self.maxiter):
-            dist, valid, direction = self._bond_directions(new_positions, state)
+            dist, valid, direction = self._bond_directions(
+                new_positions, state, mic_ctx=mic_ctx
+            )
             movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
             active = valid & movable
             if not bool(active.any()):
@@ -481,6 +643,8 @@ class TorchSimFixBondLengths(SystemConstraint):
             device=forces.device,
         )
         _dist, valid, direction = self._bond_directions(state.positions, state)
+        direction = direction.to(dtype=forces.dtype, device=forces.device)
+        valid = valid.to(device=forces.device)
         movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
         active = valid & movable
         if not bool(active.any()):
@@ -491,7 +655,7 @@ class TorchSimFixBondLengths(SystemConstraint):
         rel = forces[j] * inv_mass[j] - forces[i] * inv_mass[i]
         rhs = (rel * active_dir).sum(dim=1)
         eps = float(torch.finfo(forces.dtype).eps)
-        eff_tol = max(self.tolerance, eps * 16.0)
+        eff_tol = max(self.tolerance, eps * _SOLVER_EPS_SCALE)
         lam = self._solve_lagrange_multipliers(
             rhs,
             active_dir,
@@ -588,13 +752,14 @@ class TorchSimFixBondLengths(SystemConstraint):
                 packed_fixed_sys_opt = _mask_constraint_indices(
                     self._fixed_system_idx[fixed_keep], system_mask
                 )
+                packed_fixed = _mask_constraint_indices(
+                    self.fixed_atom_indices[fixed_keep], atom_mask
+                )
             else:
-                kept_fixed_local_opt = torch.empty(
-                    0, dtype=torch.long, device=self.pairs.device
-                )
-                packed_fixed_sys_opt = torch.empty(
-                    0, dtype=torch.long, device=self.pairs.device
-                )
+                empty_long = torch.empty(0, dtype=torch.long, device=self.pairs.device)
+                kept_fixed_local_opt = empty_long
+                packed_fixed_sys_opt = empty_long
+                packed_fixed = empty_long
         return type(self)(
             packed_pairs,
             self.bond_lengths[keep],
@@ -716,6 +881,12 @@ class TorchSimFixBondLengths(SystemConstraint):
         systems = torch.cat([c._system_idx for c in bond_constraints])
         fixed = torch.cat([c.fixed_atom_indices for c in bond_constraints])
         has_local = all(c._local_pairs is not None for c in bond_constraints)
+        any_permuted = any(c._permuted for c in bond_constraints)
+        if any_permuted and not has_local:
+            raise SCGORuntimeError(
+                f"{cls.__name__}.merge cannot merge permuted constraints when any "
+                "constraint lacks local pair indices."
+            )
         local_pairs = (
             torch.cat(
                 [c._local_pairs for c in bond_constraints if c._local_pairs is not None]
@@ -756,7 +927,7 @@ class TorchSimFixBondLengths(SystemConstraint):
             _local_pairs=local_pairs,
             _fixed_local_idx=fixed_local,
             _fixed_system_idx=fixed_sys,
-            _permuted=any(c._permuted for c in bond_constraints),
+            _permuted=any_permuted,
         )
 
     def to(
@@ -884,6 +1055,8 @@ class TorchSimPointGroupProjection(SystemConstraint):
             )
         self._system_idx = sys_t
         self._offsets_stale = bool(_offsets_stale)
+        self._has_nonzero_system_offsets = any(o != 0 for o in self.system_offsets)
+        self._has_explicit_local_offsets = local_offsets is not None
         if local_offsets is not None:
             self._local_offsets = [int(o) for o in local_offsets]
         elif len(self.atomic_numbers) == 1 and int(self._system_idx[0].item()) == 0:
@@ -891,6 +1064,24 @@ class TorchSimPointGroupProjection(SystemConstraint):
         else:
             self._local_offsets = [0] * len(self.atomic_numbers)
         self._device = device
+        self._sys_idx_host: list[int] = [int(s) for s in sys_t.detach().cpu().tolist()]
+        self._bucket_cache_key: tuple[Any, ...] | None = None
+        self._bucket_cache_sys_idx_ref: weakref.ReferenceType[Any] | None = None
+        self._bucket_cache_n_per_sys: torch.Tensor | None = None
+        self._bucket_cache: (
+            list[
+                tuple[
+                    int,
+                    int,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                ]
+            ]
+            | None
+        ) = None
         if _representations is not None and len(_representations) == len(
             self.atomic_numbers
         ):
@@ -915,13 +1106,29 @@ class TorchSimPointGroupProjection(SystemConstraint):
             )
         if not torch.equal(new_sys, self._system_idx):
             self._offsets_stale = True
+            self._bucket_cache_key = None
+            self._bucket_cache_sys_idx_ref = None
+            self._bucket_cache_n_per_sys = None
+            self._bucket_cache = None
         self._system_idx = new_sys
+        self._sys_idx_host = [int(s) for s in new_sys.detach().cpu().tolist()]
 
     def _entry_start(self, entry_idx: int, sys_atom_starts: list[int] | None) -> int:
-        if sys_atom_starts is not None:
-            sys_i = int(self.system_idx[entry_idx].item())
-            return sys_atom_starts[sys_i] + self._local_offsets[entry_idx]
-        return self.system_offsets[entry_idx]
+        if not self._offsets_stale:
+            if (
+                not self._has_explicit_local_offsets
+                and self._has_nonzero_system_offsets
+            ) or sys_atom_starts is None:
+                return self.system_offsets[entry_idx]
+        elif sys_atom_starts is None:
+            raise SCGORuntimeError(
+                "TorchSimPointGroupProjection offsets are stale after system_idx "
+                "permutation and state lacks n_atoms_per_system."
+            )
+        return (
+            sys_atom_starts[self._sys_idx_host[entry_idx]]
+            + self._local_offsets[entry_idx]
+        )
 
     @staticmethod
     def _system_atom_starts(state: Any) -> list[int] | None:
@@ -936,10 +1143,13 @@ class TorchSimPointGroupProjection(SystemConstraint):
         ref_positions: torch.Tensor,
         start: int,
         end: int,
+        *,
+        target_device: torch.device | None = None,
+        target_dtype: torch.dtype | None = None,
     ) -> _GpuGroupRepEntry | None:
         rep = self._reps[entry_idx]
-        target_dev = ref_positions.device
-        target_dt = ref_positions.dtype
+        target_dev = ref_positions.device if target_device is None else target_device
+        target_dt = ref_positions.dtype if target_dtype is None else target_dtype
         if rep is not None:
             if rep.ops.device != target_dev or rep.ops.dtype != target_dt:
                 rep = rep.to(device=target_dev, dtype=target_dt)
@@ -990,13 +1200,24 @@ class TorchSimPointGroupProjection(SystemConstraint):
             if rep is None and isinstance(ref_pos, torch.Tensor):
                 start = self._entry_start(entry_idx, sys_starts)
                 rep = self._ensure_entry_rep(entry_idx, ref_pos, start, start + len(zs))
+                if rep is None:
+                    raise SCGORuntimeError(
+                        f"TorchSimPointGroupProjection({self.point_group!r}) could not "
+                        f"build a symmetry representation for entry {entry_idx} "
+                        f"(system {sys_id})."
+                    )
             if rep is not None:
                 removed[sys_id] += int(rep.removed_dof)
         return removed
 
-    def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
-        if not self.atomic_numbers:
-            return
+    def _collect_buckets(
+        self,
+        state: Any,
+        *,
+        target_device: torch.device | None = None,
+        target_dtype: torch.dtype | None = None,
+        fallback_positions: torch.Tensor | None = None,
+    ) -> dict[tuple[int, int], list[tuple[int, int, _GpuGroupRepEntry]]]:
         sys_starts = self._system_atom_starts(state)
         buckets: dict[tuple[int, int], list[tuple[int, int, _GpuGroupRepEntry]]] = {}
         for entry_idx, zs in enumerate(self.atomic_numbers):
@@ -1004,33 +1225,154 @@ class TorchSimPointGroupProjection(SystemConstraint):
                 continue
             start = self._entry_start(entry_idx, sys_starts)
             end = start + len(zs)
-            rep = self._ensure_entry_rep(entry_idx, state.positions, start, end)
-            if rep is None:
-                rep = self._ensure_entry_rep(entry_idx, new_positions, start, end)
-            if rep is None:
-                new_positions[start:end] = state.positions[start:end]
-                continue
-            key = (int(rep.ops.shape[0]), rep.n_atoms)
-            buckets.setdefault(key, []).append((start, end, rep))
-
-        for (_g_order, n_atoms), items in buckets.items():
-            idx_slices = torch.cat(
-                [
-                    torch.arange(s, e, dtype=torch.long, device=new_positions.device)
-                    for s, e, _ in items
-                ]
+            rep = self._ensure_entry_rep(
+                entry_idx,
+                state.positions,
+                start,
+                end,
+                target_device=target_device,
+                target_dtype=target_dtype,
             )
-            pos_b = new_positions[idx_slices].view(len(items), n_atoms, 3)  # (B, N, 3)
-            centers = torch.stack([it[2].center for it in items], dim=0)  # (B, 3)
-            ops_b = torch.stack([it[2].ops for it in items], dim=0)  # (B, G, 3, 3)
-            perms_b = torch.stack([it[2].perms for it in items], dim=0)  # (B, G, N)
+            if rep is None and fallback_positions is not None:
+                rep = self._ensure_entry_rep(
+                    entry_idx,
+                    fallback_positions,
+                    start,
+                    end,
+                    target_device=target_device,
+                    target_dtype=target_dtype,
+                )
+            if rep is None:
+                raise SCGORuntimeError(
+                    f"TorchSimPointGroupProjection({self.point_group!r}) could not "
+                    f"build a symmetry representation for entry {entry_idx}."
+                )
+            buckets.setdefault((int(rep.ops.shape[0]), rep.n_atoms), []).append(
+                (start, end, rep)
+            )
+        return buckets
 
-            rel = pos_b - centers[:, None, :]  # (B, N, 3)
-            b_idx = torch.arange(len(items), device=new_positions.device)[:, None, None]
-            gathered = rel[b_idx, perms_b]  # (B, G, N, 3)
-            proj = centers[:, None, :] + torch.einsum(
-                "bgni,bgji->bgnj", gathered, ops_b
-            ).mean(dim=1)
+    @staticmethod
+    def _unpack_bucket_batch(
+        items: list[tuple[int, int, _GpuGroupRepEntry]],
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        idx_slices = torch.cat(
+            [torch.arange(s, e, dtype=torch.long, device=device) for s, e, _ in items]
+        )
+        centers = torch.stack([it[2].center for it in items], dim=0)
+        ops_b = torch.stack([it[2].ops for it in items], dim=0)
+        perms_b = torch.stack([it[2].perms for it in items], dim=0)
+        b_idx = torch.arange(len(items), device=device)[:, None, None]
+        return idx_slices, centers, ops_b, perms_b, b_idx
+
+    @staticmethod
+    def _project_bucket_positions(
+        pos_b: torch.Tensor,
+        centers: torch.Tensor,
+        ops_b: torch.Tensor,
+        perms_b: torch.Tensor,
+        b_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        rel = pos_b - centers[:, None, :]
+        return centers[:, None, :] + torch.einsum(
+            "bgni,bgji->bgnj", rel[b_idx, perms_b], ops_b
+        ).mean(dim=1)
+
+    def _get_packed_buckets(
+        self,
+        state: Any,
+        *,
+        target_device: torch.device,
+        target_dtype: torch.dtype,
+        fallback_positions: torch.Tensor | None = None,
+    ) -> list[
+        tuple[
+            int,
+            int,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ]
+    ]:
+        """Return cached pre-stacked bucket tensors to avoid per-step GPU->CPU syncs."""
+        sys_idx = getattr(state, "system_idx", None)
+        n_per_sys: torch.Tensor | None = None
+        if isinstance(sys_idx, torch.Tensor):
+            mode_key: tuple[Any, ...] = (
+                "sys_idx",
+                sys_idx._version,
+                tuple(sys_idx.shape),
+            )
+        else:
+            raw_n = getattr(state, "n_atoms_per_system", None)
+            if isinstance(raw_n, torch.Tensor):
+                n_per_sys = raw_n
+                mode_key = ("n_per_sys",)
+            else:
+                mode_key = ("none",)
+
+        base_key = (mode_key, self._offsets_stale, target_device, target_dtype)
+        all_reps = all(r is not None for r in self._reps)
+        if self._bucket_cache is not None and self._bucket_cache_key == (
+            *base_key,
+            all_reps,
+        ):
+            if isinstance(sys_idx, torch.Tensor):
+                if (
+                    self._bucket_cache_sys_idx_ref is not None
+                    and self._bucket_cache_sys_idx_ref() is sys_idx
+                ):
+                    return self._bucket_cache
+            elif n_per_sys is not None:
+                if (
+                    self._bucket_cache_n_per_sys is not None
+                    and self._bucket_cache_n_per_sys.device == n_per_sys.device
+                    and self._bucket_cache_n_per_sys.shape == n_per_sys.shape
+                    and torch.equal(self._bucket_cache_n_per_sys, n_per_sys)
+                ):
+                    return self._bucket_cache
+            elif (
+                self._bucket_cache_sys_idx_ref is None
+                and self._bucket_cache_n_per_sys is None
+            ):
+                return self._bucket_cache
+
+        buckets = self._collect_buckets(
+            state,
+            target_device=target_device,
+            target_dtype=target_dtype,
+            fallback_positions=fallback_positions,
+        )
+        packed = [
+            (len(items), n_atoms, *self._unpack_bucket_batch(items, target_device))
+            for (_g_order, n_atoms), items in buckets.items()
+        ]
+        all_reps_after = all(r is not None for r in self._reps)
+        self._bucket_cache_key = (*base_key, all_reps_after)
+        self._bucket_cache_sys_idx_ref = (
+            _try_weakref(sys_idx) if isinstance(sys_idx, torch.Tensor) else None
+        )
+        self._bucket_cache_n_per_sys = (
+            n_per_sys.detach().clone() if n_per_sys is not None else None
+        )
+        self._bucket_cache = packed
+        return packed
+
+    def adjust_positions(self, state: Any, new_positions: torch.Tensor) -> None:
+        if not self.atomic_numbers:
+            return
+        packed = self._get_packed_buckets(
+            state,
+            target_device=new_positions.device,
+            target_dtype=new_positions.dtype,
+            fallback_positions=new_positions,
+        )
+        for batch_n, n_atoms, idx_slices, centers, ops_b, perms_b, b_idx in packed:
+            pos_b = new_positions[idx_slices].view(batch_n, n_atoms, 3)  # (B, N, 3)
+            proj = self._project_bucket_positions(pos_b, centers, ops_b, perms_b, b_idx)
 
             finite_ok = torch.isfinite(pos_b).all(dim=(1, 2))
             max_asym = torch.linalg.norm(pos_b - proj, dim=-1).amax(dim=1)
@@ -1045,61 +1387,87 @@ class TorchSimPointGroupProjection(SystemConstraint):
                 min_d2 = dist_sq.amin(dim=(1, 2))
                 valid = valid & (min_d2 >= MIN_ORBIT_SEPARATION_A**2)
 
-            prev_b = state.positions[idx_slices].view(len(items), n_atoms, 3)
+            src_idx = (
+                idx_slices
+                if state.positions.device == idx_slices.device
+                else idx_slices.to(state.positions.device)
+            )
+            prev_b = (
+                state.positions[src_idx]
+                .view(batch_n, n_atoms, 3)
+                .to(device=new_positions.device, dtype=new_positions.dtype)
+            )
             final_b = torch.where(valid[:, None, None], proj, prev_b)
             new_positions[idx_slices] = final_b.reshape(-1, 3)
 
     def adjust_forces(self, state: Any, forces: torch.Tensor) -> None:
         if not self.atomic_numbers:
             return
-        sys_starts = self._system_atom_starts(state)
-        buckets: dict[tuple[int, int], list[tuple[int, int, _GpuGroupRepEntry]]] = {}
-        for entry_idx, zs in enumerate(self.atomic_numbers):
-            if not zs:
-                continue
-            start = self._entry_start(entry_idx, sys_starts)
-            end = start + len(zs)
-            rep = self._ensure_entry_rep(entry_idx, state.positions, start, end)
-            if rep is None:
-                forces[start:end] = 0.0
-                continue
-            key = (int(rep.ops.shape[0]), rep.n_atoms)
-            buckets.setdefault(key, []).append((start, end, rep))
-
+        packed = self._get_packed_buckets(
+            state,
+            target_device=forces.device,
+            target_dtype=forces.dtype,
+        )
         off_thresh = max(10.0 * self.tol, ORBIT_OFF_DIAG_MIN_A)
-        for (_g_order, n_atoms), items in buckets.items():
-            idx_slices = torch.cat(
-                [
-                    torch.arange(s, e, dtype=torch.long, device=forces.device)
-                    for s, e, _ in items
-                ]
+        # On CUDA, checking bool(tensor.any()) forces a per-step host sync; gate
+        # diagnostics behind DEBUG on GPU while keeping the on-device torch.where
+        # guard active unconditionally.
+        should_diagnose = (
+            logger.isEnabledFor(logging.DEBUG)
+            if forces.device.type == "cuda"
+            else logger.isEnabledFor(logging.WARNING)
+        )
+        for batch_n, n_atoms, idx_slices, centers, ops_b, perms_b, b_idx in packed:
+            src_idx = (
+                idx_slices
+                if state.positions.device == idx_slices.device
+                else idx_slices.to(state.positions.device)
             )
-            pos_b = state.positions[idx_slices].view(len(items), n_atoms, 3)
-            f_b = forces[idx_slices].view(len(items), n_atoms, 3)
-            centers = torch.stack([it[2].center for it in items], dim=0)
-            ops_b = torch.stack([it[2].ops for it in items], dim=0)
-            perms_b = torch.stack([it[2].perms for it in items], dim=0)
+            pos_b = (
+                state.positions[src_idx]
+                .view(batch_n, n_atoms, 3)
+                .to(device=forces.device, dtype=forces.dtype)
+            )
+            f_b = forces[idx_slices].view(batch_n, n_atoms, 3)
+            pos_proj = self._project_bucket_positions(
+                pos_b, centers, ops_b, perms_b, b_idx
+            )
+            pos_finite = torch.isfinite(pos_b).all(dim=(1, 2))
+            f_finite = torch.isfinite(f_b).all(dim=(1, 2))
+            both_finite = pos_finite & f_finite
+            max_dev = torch.linalg.norm(pos_b - pos_proj, dim=-1).amax(dim=1)
+            on_manifold = both_finite & (max_dev <= off_thresh)
 
-            b_idx = torch.arange(len(items), device=forces.device)[:, None, None]
-            rel_pos = pos_b - centers[:, None, :]
-            pos_proj = centers[:, None, :] + torch.einsum(
-                "bgni,bgji->bgnj", rel_pos[b_idx, perms_b], ops_b
-            ).mean(dim=1)
-            on_manifold = (
-                torch.isfinite(pos_b).all(dim=(1, 2))
-                & torch.isfinite(f_b).all(dim=(1, 2))
-                & (
-                    torch.linalg.norm(pos_b - pos_proj, dim=-1).amax(dim=1)
-                    <= off_thresh
-                )
-            )
+            if should_diagnose:
+                if bool((~both_finite).any()):
+                    n_nonfinite = int((~both_finite).sum().item())
+                    logger.warning(
+                        "TorchSimPointGroupProjection(%s) encountered non-finite "
+                        "positions or forces in %d system(s); leaving forces untouched.",
+                        self.point_group,
+                        n_nonfinite,
+                    )
+                off_manifold_finite = both_finite & (~on_manifold)
+                if bool(off_manifold_finite.any()):
+                    worst_dev = float(max_dev[off_manifold_finite].amax().item())
+                    n_off = int(off_manifold_finite.sum().item())
+                    logger.warning(
+                        "TorchSimPointGroupProjection(%s) detected %d off-manifold "
+                        "system(s) (max_dev=%.3f A > %.3f A); leaving forces unprojected.",
+                        self.point_group,
+                        n_off,
+                        worst_dev,
+                        off_thresh,
+                    )
 
             f_proj = torch.einsum("bgni,bgji->bgnj", f_b[b_idx, perms_b], ops_b).mean(
                 dim=1
             )
-            zeros = torch.zeros_like(f_proj)
+            # Only apply Reynolds projection to finite, on-manifold systems; preserve
+            # original forces on non-finite or off-manifold entries so optimizers
+            # never falsely converge at fmax == 0.
             forces[idx_slices] = torch.where(
-                on_manifold[:, None, None], f_proj, zeros
+                on_manifold[:, None, None], f_proj, f_b
             ).reshape(-1, 3)
 
     def select_constraint(
@@ -1198,9 +1566,12 @@ class TorchSimPointGroupProjection(SystemConstraint):
             tol=self.tol,
             system_offsets=[o + atom_offset for o in self.system_offsets],
             system_idx=self.system_idx + int(system_offset),
-            local_offsets=self._local_offsets,
+            local_offsets=(
+                self._local_offsets if self._has_explicit_local_offsets else None
+            ),
             device=self._device,
             _representations=self._reps,
+            _offsets_stale=self._offsets_stale,
         )
 
     @classmethod
@@ -1228,15 +1599,17 @@ class TorchSimPointGroupProjection(SystemConstraint):
             local_offsets.extend(c._local_offsets)
             sys_ids.append(c.system_idx.to(device=first.system_idx.device))
             reps_all.extend(c._reps)
+        has_explicit_local = any(c._has_explicit_local_offsets for c in pg_constraints)
         return cls(
             zs_all,
             first.point_group,
             tol=first.tol,
             system_offsets=offsets,
             system_idx=torch.cat(sys_ids),
-            local_offsets=local_offsets,
+            local_offsets=local_offsets if has_explicit_local else None,
             device=first._device,
             _representations=reps_all,
+            _offsets_stale=any(c._offsets_stale for c in pg_constraints),
         )
 
     def to(
@@ -1244,8 +1617,9 @@ class TorchSimPointGroupProjection(SystemConstraint):
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
     ) -> TorchSimPointGroupProjection:
+        target_device = device if device is not None else self._device
         moved_reps = [
-            rep.to(device=device, dtype=dtype) if rep is not None else None
+            rep.to(device=target_device, dtype=dtype) if rep is not None else None
             for rep in self._reps
         ]
         return type(self)(
@@ -1253,10 +1627,13 @@ class TorchSimPointGroupProjection(SystemConstraint):
             self.point_group,
             tol=self.tol,
             system_offsets=self.system_offsets,
-            system_idx=self.system_idx.to(device=device),
-            local_offsets=self._local_offsets,
-            device=device,
+            system_idx=self.system_idx.to(device=target_device),
+            local_offsets=(
+                self._local_offsets if self._has_explicit_local_offsets else None
+            ),
+            device=target_device,
             _representations=moved_reps,
+            _offsets_stale=self._offsets_stale,
         )
 
 
@@ -1283,9 +1660,10 @@ def build_torchsim_point_group_from_ase_batch(
     zs_all: list[list[int]] = []
     offsets: list[int] = []
     local_offsets: list[int] = []
+    sys_ids: list[int] = []
     reps_all: list[_GpuGroupRepEntry | None] = []
     batch_offset = 0
-    for atoms in atoms_list:
+    for sys_i, atoms in enumerate(atoms_list):
         start, end = resolve_core_bounds(
             atoms,
             n_slab=n_slab,
@@ -1293,44 +1671,54 @@ def build_torchsim_point_group_from_ase_batch(
             adsorbate_definition=adsorbate_definition,
         )
         core_zs = [int(z) for z in atoms.get_atomic_numbers()[start:end]]
+        n_atoms_sys = len(atoms)
+        if not core_zs:
+            batch_offset += n_atoms_sys
+            continue
+        built = build_point_group_representation(
+            core_zs,
+            atoms.get_positions()[start:end],
+            pg,
+            tol=tol,
+        )
+        if built is None:
+            logger.warning(
+                "Skipping TorchSim point-group constraint %r for system %d: "
+                "geometry does not support the target point group within tol=%g.",
+                pg,
+                sys_i,
+                tol,
+            )
+            batch_offset += n_atoms_sys
+            continue
+        cpu_rep, sym_pos = built
+        pos = atoms.get_positions()
+        pos[start:end] = sym_pos
+        atoms.set_positions(pos, apply_constraint=False)
         zs_all.append(core_zs)
         offsets.append(batch_offset + start)
         local_offsets.append(start)
-        batch_offset += len(atoms)
-        if core_zs:
-            built = build_point_group_representation(
-                core_zs,
-                atoms.get_positions()[start:end],
-                pg,
-                tol=tol,
+        sys_ids.append(sys_i)
+        reps_all.append(
+            _GpuGroupRepEntry(
+                ops=torch.as_tensor(cpu_rep.ops, dtype=target_dtype, device=device),
+                perms=torch.as_tensor(cpu_rep.perms, dtype=torch.long, device=device),
+                center=torch.as_tensor(
+                    cpu_rep.center, dtype=target_dtype, device=device
+                ),
+                n_atoms=cpu_rep.n_atoms,
+                removed_dof=cpu_rep.removed_dof,
             )
-            if built is not None:
-                cpu_rep, _ = built
-                reps_all.append(
-                    _GpuGroupRepEntry(
-                        ops=torch.as_tensor(
-                            cpu_rep.ops, dtype=target_dtype, device=device
-                        ),
-                        perms=torch.as_tensor(
-                            cpu_rep.perms, dtype=torch.long, device=device
-                        ),
-                        center=torch.as_tensor(
-                            cpu_rep.center, dtype=target_dtype, device=device
-                        ),
-                        n_atoms=cpu_rep.n_atoms,
-                        removed_dof=cpu_rep.removed_dof,
-                    )
-                )
-            else:
-                reps_all.append(None)
-        else:
-            reps_all.append(None)
+        )
+        batch_offset += n_atoms_sys
+    if not zs_all:
+        return None
     return TorchSimPointGroupProjection(
         zs_all,
         pg,
         tol=tol,
         system_offsets=offsets,
-        system_idx=list(range(len(zs_all))),
+        system_idx=sys_ids,
         local_offsets=local_offsets,
         device=device,
         _representations=reps_all,
@@ -1350,10 +1738,11 @@ def collect_ase_fixbondlengths(
         A list of ``(pairs, lengths)`` tuples, one per non-empty
         ``FixBondLengths`` constraint found on ``atoms``. ``pairs`` is a
         ``(n_bonds, 2)`` long tensor of global atom indices (with negative local
-        indices normalized modulo ``len(atoms)`` before adding ``offset``) and
-        ``lengths`` is a ``(n_bonds,)`` float64 tensor of target bond lengths
-        (taken from the constraint's cached ``bondlengths`` when present, else
-        measured from the current geometry).
+        indices normalized into ``[0, len(atoms))`` before adding ``offset``;
+        out-of-range indices raise ``SCGOValidationError``) and ``lengths`` is a
+        ``(n_bonds,)`` float64 tensor of target bond lengths (taken from the
+        constraint's cached ``bondlengths`` when present, else measured from the
+        current geometry).
     """
     n_atoms = len(atoms)
     if n_atoms == 0:
@@ -1365,7 +1754,16 @@ def collect_ase_fixbondlengths(
         raw_pairs = np.asarray(constraint.pairs, dtype=np.int64)
         if raw_pairs.size == 0:
             continue
-        local_pairs = raw_pairs.reshape(-1, 2) % n_atoms
+        local_pairs = np.array(
+            [
+                [
+                    normalize_atom_index(int(a), n_atoms, context="FixBondLengths"),
+                    normalize_atom_index(int(b), n_atoms, context="FixBondLengths"),
+                ]
+                for a, b in raw_pairs.reshape(-1, 2)
+            ],
+            dtype=np.int64,
+        )
         if getattr(constraint, "bondlengths", None) is not None:
             lengths = np.asarray(constraint.bondlengths, dtype=np.float64).reshape(-1)
         else:
@@ -1416,6 +1814,7 @@ def build_torchsim_fixbondlengths_from_ase_batch(
     local_pairs_all: list[torch.Tensor] = []
     lengths_all: list[torch.Tensor] = []
     systems_all: list[torch.Tensor] = []
+    fixed_global_all: list[torch.Tensor] = []
     fixed_local_all: list[torch.Tensor] = []
     fixed_sys_all: list[torch.Tensor] = []
     offset = 0
@@ -1432,15 +1831,16 @@ def build_torchsim_fixbondlengths_from_ase_batch(
                 )
             if fixed_t is not None and fixed_t.numel() > 0:
                 in_sys = (fixed_t >= offset) & (fixed_t < offset + n_sys_atoms)
-                f_local = (fixed_t[in_sys] - offset).to(dtype=torch.long)
-                if f_local.numel() > 0:
-                    fixed_local_all.append(f_local)
+                f_global = fixed_t[in_sys].to(dtype=torch.long)
+                if f_global.numel() > 0:
+                    fixed_global_all.append(f_global)
+                    fixed_local_all.append(f_global - offset)
                     fixed_sys_all.append(
                         torch.full(
-                            (f_local.numel(),),
+                            (f_global.numel(),),
                             batch_idx,
                             dtype=torch.long,
-                            device=f_local.device,
+                            device=f_global.device,
                         )
                     )
         offset += n_sys_atoms
@@ -1451,7 +1851,9 @@ def build_torchsim_fixbondlengths_from_ase_batch(
         torch.cat(pairs_all),
         torch.cat(lengths_all),
         torch.cat(systems_all),
-        fixed_atom_indices=fixed_atom_indices,
+        fixed_atom_indices=(
+            torch.cat(fixed_global_all) if fixed_global_all else empty_long
+        ),
         device=target_dev,
         _local_pairs=torch.cat(local_pairs_all),
         _fixed_local_idx=(

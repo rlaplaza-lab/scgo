@@ -10,45 +10,28 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
-from ase.constraints import FixAtoms
+from ase.constraints import FixAtoms, FixBondLengths
 
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.surface.composition import full_adsorbate_slab_composition
 from scgo.system_types import AdsorbateDefinition
 from scgo.ts_search import transition_state as ts_mod
+from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
 from scgo.ts_search.neb_surface import consistent_product_positions
 from scgo.ts_search.transition_state import (
-    _align_product_for_neb,
     _align_product_kabsch_to_reactant,
     _align_product_surface_pbc,
     _lattice_translation_candidates,
     _match_adsorbate_block,
     _mobile_pair_distances,
     _requires_surface_pbc_alignment,
-    _validate_lattice_compatible_rotation,
+    align_product_for_neb,
     idpp_band_optimization_priority,
     interpolate_path,
     validate_initial_neb_path,
 )
 from scgo.ts_search.transition_state_io import ts_pair_select_cap
 from scgo.utils.helpers import get_cluster_formula
-
-
-def test_validate_lattice_compatible_rotation_rejects_out_of_plane():
-    # 90° rotation about x tilts the slab normal (z) into the plane.
-    rot_bad = np.array(
-        [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]],
-        dtype=float,
-    )
-    with pytest.raises(SCGOValidationError, match="surface normal"):
-        _validate_lattice_compatible_rotation(rot_bad, normal_axis=2)
-
-
-def test_inplane_rotation_matrix_preserves_normal_axis():
-    angle = np.deg2rad(40.0)
-    c, s = np.cos(angle), np.sin(angle)
-    rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-    _validate_lattice_compatible_rotation(rot, normal_axis=2)
 
 
 def test_surface_alignment_cell_remap_shortens_periodic_jump():
@@ -62,82 +45,10 @@ def test_surface_alignment_cell_remap_shortens_periodic_jump():
 
     raw = b.get_positions().copy()
     aligned, _ = _align_product_surface_pbc(
-        a, raw, n_slab=n_slab, enable_cell_remap=True, enable_lattice_rotation=False
+        a, raw, n_slab=n_slab, enable_cell_remap=True
     )
     disp = aligned - a.get_positions()
     assert abs(float(disp[-1, 0])) < 0.5
-
-
-def test_surface_alignment_rotation_reduces_mobile_rms():
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    n_slab = len(slab)
-    z0 = slab.get_positions()[:, 2].max() + 1.8
-
-    mobile = np.array(
-        [
-            [0.0, 0.0, z0],
-            [1.2, 0.0, z0],
-            [0.6, 1.0, z0 + 0.3],
-        ]
-    )
-    theta = np.deg2rad(35.0)
-    rot2 = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
-    mobile_rot = mobile.copy()
-    mobile_rot[:, :2] = (mobile[:, :2] - mobile[:, :2].mean(axis=0)) @ rot2.T
-    mobile_rot[:, :2] += mobile[:, :2].mean(axis=0)
-    mobile_rot[:, 0] += slab.cell[0, 0]
-
-    a = slab.copy() + Atoms("Pt3", positions=mobile)
-    b = slab.copy() + Atoms("Pt3", positions=mobile_rot)
-
-    aligned, _ = _align_product_surface_pbc(
-        a,
-        b.get_positions(),
-        n_slab=n_slab,
-        enable_cell_remap=True,
-        enable_lattice_rotation=True,
-    )
-    rms = float(np.sqrt(np.mean((aligned[n_slab:] - a.get_positions()[n_slab:]) ** 2)))
-    assert rms < 0.15
-    slab_disp = np.linalg.norm(aligned[:n_slab] - a.get_positions()[:n_slab], axis=1)
-    assert float(np.max(slab_disp)) < 1e-6
-
-
-def test_inplane_kabsch_overlays_when_centers_of_mass_differ():
-    """In-plane Kabsch maps the product centroid onto the reactant centroid."""
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    n_slab = len(slab)
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.8
-    mobile = np.array(
-        [
-            [0.2, 0.4, z0],
-            [1.6, 0.3, z0],
-            [0.7, 1.5, z0 + 0.2],
-        ]
-    )
-    theta = np.deg2rad(40.0)
-    rot2 = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
-    center = mobile[:, :2].mean(axis=0)
-    mobile_rot = mobile.copy()
-    mobile_rot[:, :2] = (mobile[:, :2] - center) @ rot2.T + center
-    mobile_rot[:, 0] += 1.3
-    mobile_rot[:, 1] -= 0.7
-
-    a = slab.copy() + Atoms("Pt3", positions=mobile)
-    b = slab.copy() + Atoms("Pt3", positions=mobile_rot)
-    aligned, used_symmetry = _align_product_surface_pbc(
-        a,
-        b.get_positions(),
-        n_slab=n_slab,
-        enable_cell_remap=True,
-        enable_lattice_rotation=True,
-        allow_symmetry_copies=False,
-    )
-    assert used_symmetry is False
-    rms = float(np.sqrt(np.mean((aligned[n_slab:] - a.get_positions()[n_slab:]) ** 2)))
-    assert rms < 0.05
 
 
 def test_wrapped_island_lattice_image_follows_max_shift():
@@ -164,7 +75,6 @@ def test_wrapped_island_lattice_image_follows_max_shift():
             product,
             n_slab=n_slab,
             enable_cell_remap=True,
-            enable_lattice_rotation=False,
             max_lattice_shift=max_shift,
             allow_symmetry_copies=False,
         )
@@ -195,7 +105,6 @@ def test_lone_adatom_many_cell_shift_snaps_with_unit_window():
         product,
         n_slab=n_slab,
         enable_cell_remap=True,
-        enable_lattice_rotation=False,
         max_lattice_shift=1,
         allow_symmetry_copies=False,
     )
@@ -224,7 +133,6 @@ def test_interpolate_path_wrapped_dimer_keeps_identity_and_bond():
         n_slab=n_slab,
         system_type="surface_cluster",
         allow_symmetry_copies=False,
-        neb_surface_lattice_rotation=False,
     )
     bond = float(np.linalg.norm(reactant_xy[1] - reactant_xy[0]))
     for img in images:
@@ -262,7 +170,6 @@ def test_interpolate_path_three_cell_adsorbate_rides_the_core_image():
         adsorbate_fragment_lengths=[1],
         system_type="surface_cluster_adsorbate",
         allow_symmetry_copies=False,
-        neb_surface_lattice_rotation=False,
     )
     bonded = (n_slab, n_slab + 3)
     bond = float(reactant.get_distance(*bonded, mic=False))
@@ -294,7 +201,6 @@ def test_alignment_keeps_a_relaxable_top_layer_under_a_bonded_deposit():
         product,
         n_slab=n_slab,
         enable_cell_remap=True,
-        enable_lattice_rotation=False,
         allow_symmetry_copies=False,
     )
     assert aligned[top_idx, 0] == pytest.approx(product[top_idx, 0], abs=1e-6)
@@ -302,7 +208,7 @@ def test_alignment_keeps_a_relaxable_top_layer_under_a_bonded_deposit():
 
 
 def test_interpolate_path_surface_uses_pbc_align_entrypoint(monkeypatch):
-    """Slab NEB routes endpoint alignment through ``_align_product_for_neb``."""
+    """Slab NEB routes endpoint alignment through ``align_product_for_neb``."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, False]
     z0 = slab.get_positions()[:, 2].max() + 1.5
@@ -311,13 +217,13 @@ def test_interpolate_path_surface_uses_pbc_align_entrypoint(monkeypatch):
     b = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
 
     called = {"for_neb": 0}
-    orig_for_neb = ts_mod._align_product_for_neb
+    orig_for_neb = ts_mod.align_product_for_neb
 
     def _track_for_neb(*args, **kwargs):
         called["for_neb"] += 1
         return orig_for_neb(*args, **kwargs)
 
-    monkeypatch.setattr(ts_mod, "_align_product_for_neb", _track_for_neb)
+    monkeypatch.setattr(ts_mod, "align_product_for_neb", _track_for_neb)
 
     interpolate_path(
         a,
@@ -368,7 +274,7 @@ def test_align_product_for_neb_routes_mic_alias_to_surface():
     z0 = slab.get_positions()[:, 2].max() + 1.5
     a = slab.copy() + Atoms("Pt", positions=[[0.1, 0.1, z0]])
     b = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
-    via_for_neb, _ = _align_product_for_neb(a, b.get_positions(), n_slab=len(slab))
+    via_for_neb, _ = align_product_for_neb(a, b.get_positions(), n_slab=len(slab))
     via_surface, _ = _align_product_surface_pbc(a, b.get_positions(), n_slab=len(slab))
     np.testing.assert_allclose(via_for_neb, via_surface, atol=1e-8)
 
@@ -577,7 +483,6 @@ def test_get_ts_search_params_surface_keeps_alignment_defaults():
     assert ts["neb_align_endpoints"] is True
     assert ts["neb_interpolation_mic"] is True
     assert ts["neb_surface_cell_remap"] is True
-    assert ts["neb_surface_lattice_rotation"] is False
     assert ts["neb_surface_max_lattice_shift"] == 1
 
 
@@ -593,9 +498,7 @@ def _slab_with_mobile_pt(*, size=(2, 2, 1), mobile_xy=(0.1, 0.1)):
 def test_surface_alignment_y_axis_periodic_jump():
     slab, a, n_slab, z0 = _slab_with_mobile_pt()
     b = slab.copy() + Atoms("Pt", positions=[[0.1, slab.cell[1, 1] - 0.1, z0]])
-    aligned, _ = _align_product_surface_pbc(
-        a, b.get_positions(), n_slab=n_slab, enable_lattice_rotation=False
-    )
+    aligned, _ = _align_product_surface_pbc(a, b.get_positions(), n_slab=n_slab)
     disp = aligned - a.get_positions()
     assert abs(float(disp[-1, 1])) < 0.5
 
@@ -609,7 +512,6 @@ def test_surface_alignment_diagonal_two_cell_wrap():
         b.get_positions(),
         n_slab=n_slab,
         max_lattice_shift=2,
-        enable_lattice_rotation=False,
     )
     disp = aligned - a.get_positions()
     assert float(np.linalg.norm(disp[-1])) < 0.5
@@ -644,9 +546,7 @@ def test_surface_alignment_split_periodic_images_multi_atom():
     mobile_split[2, 1] += slab.cell[1, 1]
     b = slab.copy() + Atoms("Pt3", positions=mobile_split)
 
-    aligned, _ = _align_product_surface_pbc(
-        a, b.get_positions(), n_slab=n_slab, enable_lattice_rotation=False
-    )
+    aligned, _ = _align_product_surface_pbc(a, b.get_positions(), n_slab=n_slab)
     unwrapped = consistent_product_positions(a, aligned, n_slab=n_slab)
     rms = float(
         np.sqrt(np.mean((unwrapped[n_slab:] - a.get_positions()[n_slab:]) ** 2))
@@ -661,7 +561,6 @@ def test_surface_alignment_split_periodic_images_multi_atom():
         mic=True,
         align_endpoints=True,
         n_slab=n_slab,
-        neb_surface_lattice_rotation=False,
     )
     rms_interp = float(
         np.sqrt(
@@ -703,54 +602,9 @@ def test_surface_alignment_remap_disabled_leaves_rotated_cluster_misaligned():
         b.get_positions(),
         n_slab=n_slab,
         enable_cell_remap=False,
-        enable_lattice_rotation=False,
     )
     rms = float(np.sqrt(np.mean((aligned[n_slab:] - a.get_positions()[n_slab:]) ** 2)))
     assert rms > 0.15
-
-
-def test_surface_alignment_rotation_reduces_rms_on_rotated_cluster():
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    n_slab = len(slab)
-    z0 = slab.get_positions()[:, 2].max() + 1.8
-    mobile = np.array(
-        [
-            [0.0, 0.0, z0],
-            [1.2, 0.0, z0],
-            [0.6, 1.0, z0 + 0.3],
-        ]
-    )
-    theta = np.deg2rad(35.0)
-    rot2 = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
-    mobile_rot = mobile.copy()
-    mobile_rot[:, :2] = (mobile[:, :2] - mobile[:, :2].mean(axis=0)) @ rot2.T
-    mobile_rot[:, :2] += mobile[:, :2].mean(axis=0)
-    a = slab.copy() + Atoms("Pt3", positions=mobile)
-    b = slab.copy() + Atoms("Pt3", positions=mobile_rot)
-
-    no_rot, _ = _align_product_surface_pbc(
-        a,
-        b.get_positions(),
-        n_slab=n_slab,
-        enable_cell_remap=False,
-        enable_lattice_rotation=False,
-    )
-    with_rot, _ = _align_product_surface_pbc(
-        a,
-        b.get_positions(),
-        n_slab=n_slab,
-        enable_cell_remap=False,
-        enable_lattice_rotation=True,
-    )
-    rms_no = float(
-        np.sqrt(np.mean((no_rot[n_slab:] - a.get_positions()[n_slab:]) ** 2))
-    )
-    rms_yes = float(
-        np.sqrt(np.mean((with_rot[n_slab:] - a.get_positions()[n_slab:]) ** 2))
-    )
-    assert rms_yes < rms_no
-    assert rms_yes < 0.15
 
 
 def test_interpolate_path_forwards_max_lattice_shift(monkeypatch) -> None:
@@ -925,7 +779,7 @@ def test_align_product_for_neb_gas_vacuum_pbc_uses_3d_kabsch() -> None:
     )
     core_com = react.get_positions()[:2].mean(axis=0)
     prod_pos = (react.get_positions() - core_com) @ rot.T + core_com
-    aligned, _ = _align_product_for_neb(react, prod_pos, n_slab=0, n_core_mobile=2)
+    aligned, _ = align_product_for_neb(react, prod_pos, n_slab=0, n_core_mobile=2)
     core_rms = float(
         np.sqrt(np.mean(np.sum((aligned[:2] - react.positions[:2]) ** 2, axis=1)))
     )
@@ -1075,17 +929,17 @@ def test_idpp_band_optimization_priority_prefers_robust_interior() -> None:
     robust = idpp_band_optimization_priority([0.0, 0.5, 1.2, 0.2])
     endpoint = idpp_band_optimization_priority([0.0, 0.2, 0.5, 1.0])
     soft = idpp_band_optimization_priority([0.0, 0.35, 0.45, 0.4])
-    assert robust[0] == 2
+    assert robust[0] == 3
     assert endpoint[0] == 1
     assert soft[0] == 0
     assert robust > endpoint > soft
 
 
 def test_idpp_priority_sort_prefers_simpler_robust_barrier() -> None:
-    """Within tier 2, ascending prominence should win the NEB budget."""
+    """Within tier 3, ascending prominence should win the NEB budget."""
     tall = idpp_band_optimization_priority([0.0, 0.8, 2.0, 0.1])
     short = idpp_band_optimization_priority([0.0, 0.5, 1.0, 0.2])
-    assert tall[0] == short[0] == 2
+    assert tall[0] == short[0] == 3
     assert short[1] < tall[1]
     ranked = sorted([tall, short], key=lambda p: (-p[0], p[1], p[2]))
     assert ranked[0] is short
@@ -1201,7 +1055,6 @@ def test_prepare_neb_endpoints_slab_search_empty_core_uses_deposit_prefix() -> N
         neb_interpolation_mic=True,
         neb_tangent_method="improvedtangent",
         neb_surface_cell_remap=False,
-        neb_surface_lattice_rotation=False,
         neb_surface_max_lattice_shift=0,
         n_slab=n_fixed,
         n_core_mobile=n_full - n_fixed,
@@ -1339,7 +1192,6 @@ def test_surface_blockwise_zero_core_swapped_oh_alignment() -> None:
         n_adsorbate_mobile=4,
         adsorbate_fragment_lengths=[2, 2],
         allow_symmetry_copies=False,
-        neb_surface_lattice_rotation=False,
     )
     assert list(images[-1].numbers) == list(images[0].numbers)
     disp = np.linalg.norm(
@@ -1383,10 +1235,6 @@ def test_perturb_sigma_preserves_fixed_and_slab_atoms() -> None:
 
 def test_apply_endpoint_constraints_deepcopies_fixbondlengths() -> None:
     """apply_endpoint_constraints_to_band must not share FixBondLengths across images."""
-    from ase.constraints import FixBondLengths
-
-    from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
-
     a = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.98]])
     b = Atoms("OH", positions=[[1.0, 0.0, 0.0], [1.0, 0.0, 0.98]])
     a.set_constraint(FixBondLengths([(0, 1)]))
@@ -1401,3 +1249,68 @@ def test_apply_endpoint_constraints_deepcopies_fixbondlengths() -> None:
     assert c1 is not c2
     assert c0 is not a.constraints[0]
     assert c3 is not b.constraints[0]
+
+
+def test_fragment_matching_partially_infeasible_cost_falls_back() -> None:
+    """F4/F62: partially infeasible fragment cost matrix falls back cleanly."""
+    from scgo.ts_search.transition_state import _match_adsorbate_fragments_by_com
+
+    r = Atoms(
+        "OHCOH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [3.0, 0.0, 0.0],
+            [3.0, 0.0, 1.1],
+            [6.0, 0.0, 0.0],
+        ],
+    )
+    p = Atoms(
+        "OHOHC",
+        positions=[
+            [0.1, 0.0, 0.0],
+            [0.1, 0.0, 1.0],
+            [3.1, 0.0, 0.0],
+            [3.1, 0.0, 1.0],
+            [6.1, 0.0, 0.0],
+        ],
+    )
+    out_pos, out_num = _match_adsorbate_fragments_by_com(
+        r, p, fragment_lengths=[2, 2, 1]
+    )
+    assert out_pos.shape == (5, 3)
+    assert sorted(out_num.tolist()) == sorted(r.numbers.tolist())
+
+
+def test_permuted_product_endpoint_realigns_fixbondlengths() -> None:
+    # Two distinct fragments: OH (indices 0,1) and H2O (indices 2,3,4) in reactant;
+    # product stores H2O first (0,1,2) and OH second (3,4) with matching FixBondLengths.
+    oh = np.array([[0.0, 0.0, 0.0], [0.98, 0.0, 0.0]])
+    h2o = np.array([[4.0, 0.0, 0.0], [4.96, 0.0, 0.0], [4.0, 0.96, 0.0]])
+    react = Atoms("OHH2O", positions=np.vstack([oh, h2o]), cell=[15, 15, 15])
+    react.set_constraint(FixBondLengths([(0, 1), (2, 3), (2, 4)]))
+
+    prod = Atoms(
+        "H2OOH",
+        positions=np.vstack([h2o + [0.2, 0.0, 0.0], oh]),
+        cell=[15, 15, 15],
+    )
+    prod.set_constraint(FixBondLengths([(0, 1), (0, 2), (3, 4)]))
+
+    images = interpolate_path(
+        react, prod, n_images=2, method="linear", mic=False, align_endpoints=True
+    )
+    apply_endpoint_constraints_to_band(images, react, prod)
+    prod_fbl = [c for c in images[-1].constraints if isinstance(c, FixBondLengths)]
+    assert len(prod_fbl) == 1
+    assert [tuple(int(x) for x in p) for p in prod_fbl[0].pairs] == [
+        (0, 1),
+        (2, 3),
+        (2, 4),
+    ]
+
+
+def test_validate_initial_neb_path_rejects_nan(pt2_atoms: Atoms) -> None:
+    p = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]])
+    with pytest.raises(SCGOValidationError, match="non-finite"):
+        validate_initial_neb_path([pt2_atoms, p])

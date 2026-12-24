@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Pt5 on graphite GO + TS (``surface_cluster``).
 
-Presets enable climbing NEB and disable continuous lattice rotation. This
-example raises ``max_pairs`` and keeps the production ``neb_steps`` budget so a
-low-effort run lands an interior saddle under the 12 eV spurious-barrier screen.
+Uses ``make_hopg_5x5_graphite_surface_config`` with the low-effort GA and
+climbing-image parallel NEB presets.
 """
 
 from __future__ import annotations
@@ -33,19 +32,12 @@ def _resolve_output_stem() -> str:
     )
 
 
-# Graphite-supported clusters often need more IDPP-screened pairs than gas:
-# many near-copies fail the surface_cluster discontinuous-path gate. Use the
-# production NEB step budget so climb can finish on the survivors.
-MAX_PAIRS = 24
-
-
 def _build_go_params(surface_config: SurfaceSystemConfig) -> GLOptimizerParams:
     go_params = get_low_effort_torchsim_ga_params(
         system_type=SYSTEM_TYPE,
         surface_config=surface_config,
         seed=SEED,
     )
-    go_params["connectivity_factor"] = 1.8
     go_params["optimizer_params"]["ga"].update(
         {
             "write_timing_json": True,
@@ -62,9 +54,6 @@ def _build_ts_params(surface_config: SurfaceSystemConfig) -> dict:
         surface_config=surface_config,
         seed=SEED,
     )
-    ts_params["max_pairs"] = MAX_PAIRS
-    ts_params["neb_steps"] = 2000
-    ts_params["connectivity_factor"] = 1.8
     ts_params["write_timing_json"] = True
     return ts_params
 

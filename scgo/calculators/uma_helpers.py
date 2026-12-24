@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import inspect
+import threading
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -11,19 +12,27 @@ from ase.calculators.calculator import Calculator
 
 from scgo.calculators.inner_calculator import (
     InnerDelegatingCalculator,
-    finalize_analytical_hessian,
+    evaluate_analytical_hessian,
     prepare_hessian_atoms,
 )
-from scgo.calculators.torch_device import resolve_torch_device
+from scgo.calculators.torch_device import (
+    normalize_pbc_tensor,
+    normalize_torch_dtype_name,
+    resolve_torch_device,
+    resolve_torch_dtype,
+)
 from scgo.constants import DEFAULT_UMA_MODEL, DEFAULT_UMA_TASK
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
     infer_model_name_from_calculator,
+    package_version_at_least,
 )
 
 logger = get_logger(__name__)
+
+_FAIRCHEM_PATCH_LOCK = threading.Lock()
 
 # Fine-tunes each expose a single task. The base uma-s-1p2p1 checkpoint keeps
 # the full task list (oc25 is the SCGO preset: RPBE+D3 already in the labels).
@@ -104,7 +113,7 @@ class UMA(InnerDelegatingCalculator):
         clean = prepare_hessian_atoms(self, atoms)
         if clean is None:
             return np.zeros((0, 0), dtype=np.float64)
-        dtype_key = _normalize_uma_hessian_dtype(dtype)
+        dtype_key = normalize_torch_dtype_name(dtype, label="UMA Hessian")
         hess_calc = self._hessian_calcs.get(dtype_key)
         if hess_calc is None:
             raw_task = self.task_name or getattr(self._inner, "task_name", None)
@@ -115,7 +124,9 @@ class UMA(InnerDelegatingCalculator):
                 dtype=dtype_key,
             )
             self._hessian_calcs[dtype_key] = hess_calc
-        return compute_uma_analytical_hessian(hess_calc, clean, device=self.device)
+        return compute_uma_analytical_hessian(
+            hess_calc, clean, device=self.device, _prepared=True
+        )
 
 
 def validate_uma_task(model_name: str, task_name: str | None) -> None:
@@ -167,16 +178,81 @@ def ensure_fairchem_torchsim_pbc_compat() -> bool:
     except ImportError:
         return False
 
+    with _FAIRCHEM_PATCH_LOCK:
+        return _ensure_fairchem_torchsim_pbc_compat_locked(fti, torch)
+
+
+def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
     if getattr(fti, "_scgo_pbc_070_patched", False):
         return True
     orig = getattr(fti, "_simstate_to_atomicdata_batch", None)
     if not callable(orig):
         return False
-    try:
-        src = inspect.getsource(orig)
-    except (OSError, TypeError):
+    has_file = getattr(fti, "__file__", None) is not None
+    if has_file and getattr(fti, "_scgo_pbc_070_checked", False):
         return False
-    if "pbc.unsqueeze(0)" not in src:
+    if has_file and package_version_at_least("fairchem-core", "2.27.0") is True:
+        fti._scgo_pbc_070_checked = True
+        return False
+
+    probe_cell = (
+        torch.eye(3, dtype=torch.float32).unsqueeze(0).expand(2, 3, 3).contiguous()
+    )
+    probe_pbc = torch.tensor(
+        [[False, False, False], [True, True, False]], dtype=torch.bool
+    )
+    try:
+        from torch_sim.state import SimState  # type: ignore
+
+        probe_state: Any = SimState(
+            positions=torch.zeros((2, 3), dtype=torch.float32),
+            masses=torch.ones(2, dtype=torch.float32),
+            cell=probe_cell,
+            pbc=probe_pbc,
+            atomic_numbers=torch.tensor([1, 1], dtype=torch.long),
+            system_idx=torch.tensor([0, 1], dtype=torch.long),
+        )
+    except ImportError:
+        probe_state = SimpleNamespace(
+            positions=torch.zeros((2, 3), dtype=torch.float32),
+            atomic_numbers=torch.tensor([1, 1], dtype=torch.long),
+            system_idx=torch.tensor([0, 1], dtype=torch.long),
+            n_systems=2,
+            cell=probe_cell,
+            row_vector_cell=probe_cell,
+            pbc=probe_pbc,
+            has_extras=lambda _k: False,
+        )
+
+    needs_patch = False
+    try:
+        res = orig(probe_state, None, torch.float32)
+    except (RuntimeError, TypeError, AttributeError, ValueError, KeyError) as exc:
+        msg = str(exc).lower()
+        if isinstance(exc, RuntimeError) and (
+            "expand" in msg or "number of sizes" in msg or "size" in msg
+        ):
+            needs_patch = True
+        elif getattr(fti, "__file__", None) is not None:
+            needs_patch = package_version_at_least("fairchem-core", "2.27.0") is False
+            if needs_patch:
+                logger.warning(
+                    "FairChem TorchSim PBC probe failed unexpectedly (%s); "
+                    "applying 2D-PBC compatibility patch for fairchem-core < 2.27.0",
+                    exc,
+                )
+            else:
+                logger.debug(
+                    "FairChem TorchSim PBC probe failed (%s); skipping compat patch",
+                    exc,
+                )
+    else:
+        pbc_out = getattr(res, "pbc", None)
+        if isinstance(pbc_out, torch.Tensor) and tuple(pbc_out.shape) != (2, 3):
+            needs_patch = True
+    if not needs_patch:
+        if has_file:
+            fti._scgo_pbc_070_checked = True
         return False
 
     def _simstate_to_atomicdata_batch_compat(
@@ -196,9 +272,7 @@ def ensure_fairchem_torchsim_pbc_compat() -> bool:
                 .unsqueeze(0)
                 .expand(n_systems, -1, -1)
             )
-        pbc = sim_state.pbc.bool()
-        if pbc.ndim == 1:
-            pbc = pbc.unsqueeze(0).expand(n_systems, 3)
+        pbc = normalize_pbc_tensor(sim_state.pbc, n_systems, positions.device)
         if torch.any(pbc):
             cell_col = cell.transpose(-2, -1)
             positions = fti.pbc_wrap_batched(
@@ -264,16 +338,84 @@ def ensure_fairchem_torchsim_pbc_compat() -> bool:
     return True
 
 
+def _build_borrowed_fairchem_model(
+    *,
+    fairchem_cls: Any,
+    predictor: Any,
+    task_name: Any,
+    device: Any,
+    model_name: str | None = None,
+) -> Any:
+    """Instantiate a minimal ``ModelInterface`` wrapper around a live FairChem predictor."""
+    import torch
+    from torch_sim.models.interface import ModelInterface  # type: ignore
+
+    class _BorrowedFairChemModel(ModelInterface):  # type: ignore[misc]
+        """Minimal ``ModelInterface`` subclass delegating to an existing FairChem predictor."""
+
+        def __init__(self) -> None:
+            # Initialize nn.Module directly so subclassing FairChemModel never
+            # invokes its checkpoint-reloading __init__.
+            torch.nn.Module.__init__(self)
+            # Keep float64 SimState energies/coordinates: FairChem predictors run
+            # their neural network at native FP32/AMP speed regardless, while
+            # all-electron tasks (omol, r2scan) return ~10^6 eV totals that lose
+            # ~0.125 eV resolution if cast down to float32.
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+            self._memory_scales_with = "n_atoms"
+            self._device = device
+            self.predictor = predictor
+            self.task_name = task_name
+            if model_name:
+                self.model_name = model_name
+            self.implemented_properties = ["energy", "forces"]
+
+        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = kwargs
+            import fairchem.core.calculate.torchsim_interface as fti  # type: ignore
+
+            pred_dtype = getattr(self.predictor, "dtype", None)
+            if not isinstance(pred_dtype, torch.dtype):
+                pred_dtype = torch.float32
+            batch = fti._simstate_to_atomicdata_batch(
+                state, self.task_name, target_dtype=pred_dtype
+            )
+            preds = self.predictor.predict(batch)
+            out: dict[str, Any] = {
+                "energy": preds["energy"]
+                .detach()
+                .reshape(state.n_systems)
+                .to(device=self._device, dtype=self._dtype),
+            }
+            if self._compute_forces and "forces" in preds:
+                out["forces"] = (
+                    preds["forces"].detach().to(device=self._device, dtype=self._dtype)
+                )
+            return out
+
+    if isinstance(fairchem_cls, type):
+        sub_cls = type(
+            "_BorrowedFairChemModel",
+            (_BorrowedFairChemModel, fairchem_cls),
+            {},
+        )
+        return sub_cls()
+    return _BorrowedFairChemModel()
+
+
 def try_extract_torchsim_model_from_uma_calculator(
     calculator: Calculator,
 ) -> object | None:
     """Reuse the FairChem predictor already loaded on an ASE UMA calculator.
 
     ``torch_sim.models.fairchem.FairChemModel`` only accepts a checkpoint name
-    or path in its public constructor, so this builds a TorchSim-ready shell
-    around the live ``predictor`` instead of reloading weights.
+    or path in its public constructor, so this builds a minimal
+    :class:`torch_sim.models.interface.ModelInterface` subclass delegating to
+    the live ``predictor`` instead of reloading weights.
 
-    Returns ``None`` when the shell cannot be built (the caller then lets
+    Returns ``None`` when the wrapper cannot be built (the caller then lets
     TorchSim reload the checkpoint).
     """
     try:
@@ -291,10 +433,7 @@ def try_extract_torchsim_model_from_uma_calculator(
         )
         return None
 
-    inner = getattr(calculator, "_inner", None)
-    if inner is None:
-        return None
-
+    inner = getattr(calculator, "_inner", None) or calculator
     predictor = getattr(inner, "predictor", None)
     if predictor is None:
         return None
@@ -303,6 +442,13 @@ def try_extract_torchsim_model_from_uma_calculator(
     if task_name is None:
         task_name = getattr(inner, "task_name", None)
 
+    raw_model_name = getattr(calculator, "model_name", None)
+    model_name = (
+        raw_model_name.strip()
+        if isinstance(raw_model_name, str) and raw_model_name.strip()
+        else infer_uma_model_name_from_calculator(calculator)
+    )
+
     try:
         device_raw = getattr(calculator, "device", None)
         if device_raw is None:
@@ -310,41 +456,24 @@ def try_extract_torchsim_model_from_uma_calculator(
         device = torch.device(
             resolve_torch_device(device_raw, allow_mps=False, backend_name="UMA")
         )
-
-        model = FairChemModel.__new__(FairChemModel)
-        # ``__new__`` skips ``nn.Module.__init__``, so the module bookkeeping
-        # dicts are missing and assigning ``predictor`` (an ``nn.Module``)
-        # raises "cannot assign module before Module.__init__() call".
-        torch.nn.Module.__init__(model)
-        # Keep float64 SimState energies/coordinates: FairChem predictors run
-        # their neural network at native FP32/AMP speed regardless, while
-        # all-electron tasks (omol, r2scan) return ~10^6 eV totals that lose
-        # ~0.125 eV resolution if cast down to float32.
-        model._dtype = torch.float64
-        model._compute_stress = False
-        model._compute_forces = True
-        model._memory_scales_with = "n_atoms"
-        model._device = device
-        model.predictor = predictor
-        model.task_name = task_name
-        model.implemented_properties = ["energy", "forces"]
+        return _build_borrowed_fairchem_model(
+            fairchem_cls=FairChemModel,
+            predictor=predictor,
+            task_name=task_name,
+            device=device,
+            model_name=model_name,
+        )
     except (AttributeError, TypeError, RuntimeError, SCGOValidationError) as exc:
         logger.debug(
-            "Could not build a TorchSim FairChemModel shell from the live UMA "
+            "Could not build a TorchSim FairChemModel wrapper from the live UMA "
             "calculator (%s); TorchSim will reload the checkpoint",
             exc,
         )
         return None
-    return model
 
 
 def _normalize_uma_hessian_dtype(dtype: object) -> str:
-    name = str(dtype).removeprefix("torch.").strip().lower()
-    if name not in {"float32", "float64"}:
-        raise SCGOValidationError(
-            f"Unsupported UMA Hessian dtype {dtype!r}; expected 'float32' or 'float64'."
-        )
-    return name
+    return normalize_torch_dtype_name(dtype, label="UMA Hessian")
 
 
 def _resolve_uma_hessian_task(model_name: str, task_name: Any) -> str:
@@ -364,7 +493,6 @@ def build_uma_hessian_calculator(
 ) -> Any:
     """Build a non-Nitro ``FAIRChemCalculator`` configured for analytical Hessians."""
     try:
-        import torch
         from fairchem.core import FAIRChemCalculator
         from fairchem.core.units.mlip_unit.api.inference import (  # type: ignore
             InferenceSettings,
@@ -372,11 +500,10 @@ def build_uma_hessian_calculator(
     except ImportError as e:
         raise SCGOConfigurationError(_MISSING_FAIRCHEM_MSG) from e
 
-    dtype_key = _normalize_uma_hessian_dtype(dtype)
+    torch_dt = resolve_torch_dtype(dtype, label="UMA Hessian")
     dev = resolve_torch_device(device, allow_mps=False, backend_name="UMA")
     resolved_task = _resolve_uma_hessian_task(model_name, task_name)
     validate_uma_task(model_name, resolved_task)
-    torch_dt = torch.float64 if dtype_key == "float64" else torch.float32
     settings = InferenceSettings(
         tf32=False,
         activation_checkpointing=False,
@@ -402,20 +529,23 @@ def compute_uma_analytical_hessian(
     atoms: Atoms,
     *,
     device: object | None = None,
+    _prepared: bool = False,
 ) -> np.ndarray:
     """Evaluate and clean up an analytical ``(3N, 3N)`` Hessian on ``hess_calc``."""
-    clean = prepare_hessian_atoms(hess_calc, atoms)
+    clean: Atoms | None
+    if _prepared:
+        clean = atoms if len(atoms) > 0 else None
+    else:
+        clean = prepare_hessian_atoms(hess_calc, atoms)
     if clean is None:
         return np.zeros((0, 0), dtype=np.float64)
     n = len(clean)
-    raw_h = hess_calc.get_property("hessian", clean)
     predictor = getattr(hess_calc, "predictor", None)
     pred_model = getattr(predictor, "model", None)
-    return finalize_analytical_hessian(
-        raw_h,
+    return evaluate_analytical_hessian(
+        lambda: hess_calc.get_property("hessian", clean),
         n,
         device=device,
-        results_to_clear=getattr(hess_calc, "results", None),
         calculator_to_reset=hess_calc,
         modules_to_zero_grad=(pred_model,) if pred_model is not None else (),
     )

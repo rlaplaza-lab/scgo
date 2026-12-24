@@ -11,7 +11,6 @@ import numpy as np
 from ase import Atoms
 
 from scgo.algorithms.ga_common import (
-    extract_constraint_index_lists,
     reconstruct_constraints_from_index_lists,
 )
 from scgo.constants import (
@@ -63,11 +62,15 @@ from scgo.utils.messages import (
 from scgo.utils.phase_logging import format_count_of
 
 from .transition_state import (
-    TS_MECHANISM_FLOAT_KEYS,
+    _UNSET,
     _overlay_product_core,
+    _Unset,
     _validate_safe_id,
     calculate_structure_similarity,
+    is_verified_first_order_saddle,
     minima_provenance_dict,
+    serialize_neb_result_fields,
+    support_reference_symbols,
 )
 from .transition_state import (
     _pair_overlay_metrics as _pair_overlay_metrics_impl,
@@ -91,12 +94,19 @@ def _pair_overlay_metrics(
 logger = get_logger(__name__)
 
 
-def _prune_stale_final_ts_xyz(final_dir: str | Path, formula: str) -> None:
-    """Remove superseded ``{formula}_ts_*.xyz`` files in ``final_dir``."""
+def _prune_stale_final_ts_xyz(
+    final_dir: str | Path,
+    formula: str,
+    *,
+    keep: set[Path] | None = None,
+) -> None:
+    """Remove superseded ``{formula}_ts_*.xyz`` files in ``final_dir`` not in ``keep``."""
     if not formula:
         return
+    keep_paths = {p.resolve() for p in (keep or set())}
     for stale in Path(final_dir).glob(f"{formula}_ts_*.xyz"):
-        stale.unlink(missing_ok=True)
+        if stale.resolve() not in keep_paths:
+            stale.unlink(missing_ok=True)
 
 
 _ADSORBATE_PAIR_OVERSAMPLE_CAP = 50
@@ -221,7 +231,7 @@ def load_minima_by_composition(
                 validate_stored_mobile_partition_metadata(atoms)
                 minima_by_formula[formula].append((energy, atoms))
 
-        except (ValueError, OSError, SCGODatabaseError) as e:
+        except (SCGOValidationError, ValueError, OSError, SCGODatabaseError) as e:
             logger.warning(
                 "Failed to load minima from %s: %s: %s",
                 db_file,
@@ -254,10 +264,10 @@ def select_structure_pairs(
     n_adsorbate_mobile: int | None = None,
     ts_target_mode: str | None = "any",
     freeze_core_geometry: bool = False,
-    pair_core_rms_min: float | str | None = None,
-    pair_core_rms_max: float | str | None = None,
-    pair_ads_hop_min: float | str | None = None,
-    pair_ads_hop_max: float | str | None = None,
+    pair_core_rms_min: float | str | None | _Unset = _UNSET,
+    pair_core_rms_max: float | str | None | _Unset = _UNSET,
+    pair_ads_hop_min: float | str | None | _Unset = _UNSET,
+    pair_ads_hop_max: float | str | None | _Unset = _UNSET,
     pair_score_gap_center: float | str | None = None,
     pair_score_gap_width: float | str | None = None,
     pair_score_cum_scale: float | str | None = None,
@@ -346,10 +356,11 @@ def select_structure_pairs(
     n_core = int(n_core_mobile) if n_core_mobile is not None else 0
     sample_syms = minima[0][1].get_chemical_symbols()
     mob_syms = sample_syms[slab_len:] if len(sample_syms) > slab_len else sample_syms
-    core_syms = (
-        sample_syms[slab_len : slab_len + n_core]
-        if n_core > 0 and len(sample_syms) >= slab_len + n_core
-        else mob_syms
+    core_syms = support_reference_symbols(
+        sample_syms,
+        n_slab=slab_len,
+        n_core=n_core,
+        use_slab_when_no_core=bool(adsorbate_aware and surface_aware),
     )
     ads_syms = (
         sample_syms[slab_len + n_core :]
@@ -361,6 +372,9 @@ def select_structure_pairs(
 
     def _raw_or_default(name: str, val: Any) -> Any:
         return defaults.get(name) if val is None else val
+
+    def _gate_or_default(name: str, val: Any) -> Any:
+        return defaults.get(name) if isinstance(val, _Unset) else val
 
     def _resolve_float_weight(name: str, value: float | None) -> float:
         resolved = defaults[name] if value is None else value
@@ -376,10 +390,10 @@ def select_structure_pairs(
             freeze_core_geometry=bool(freeze_core_geometry),
             core_symbols=core_syms,
             adsorbate_symbols=ads_syms,
-            pair_core_rms_min=_raw_or_default("pair_core_rms_min", pair_core_rms_min),
-            pair_core_rms_max=_raw_or_default("pair_core_rms_max", pair_core_rms_max),
-            pair_ads_hop_min=_raw_or_default("pair_ads_hop_min", pair_ads_hop_min),
-            pair_ads_hop_max=_raw_or_default("pair_ads_hop_max", pair_ads_hop_max),
+            pair_core_rms_min=_gate_or_default("pair_core_rms_min", pair_core_rms_min),
+            pair_core_rms_max=_gate_or_default("pair_core_rms_max", pair_core_rms_max),
+            pair_ads_hop_min=_gate_or_default("pair_ads_hop_min", pair_ads_hop_min),
+            pair_ads_hop_max=_gate_or_default("pair_ads_hop_max", pair_ads_hop_max),
         )
     )
     inferred_sys_type = (
@@ -850,10 +864,13 @@ def select_structure_pairs(
             e_span = (max(finite_e) - min(finite_e)) if len(finite_e) >= 2 else 0.0
             logger.warning(
                 "Pair selection: no suitable pairs "
-                "(energy=%d, mismatch=%d, core_rms=%d); energy span=%.3f eV",
+                "(energy=%d, mismatch=%d, core_rms=%d, core_rms_min=%d, ads_hop=%d); "
+                "energy span=%.3f eV",
                 n_skipped_energy,
                 n_skipped_mismatch,
                 n_skipped_core_rms,
+                n_skipped_core_rms_min,
+                n_skipped_ads_hop,
                 e_span,
             )
         return []
@@ -912,62 +929,11 @@ def save_transition_state_results(
 
     for result in ts_results:
         # Create JSON-serializable result (remove Atoms objects)
-        result_json = {
-            "pair_id": result["pair_id"],
-            "status": result["status"],
-            "neb_converged": result.get("neb_converged", False),
-            "n_images": result.get("n_images"),
-            "spring_constant": result.get("spring_constant"),
-            "reactant_energy": result.get("reactant_energy"),
-            "product_energy": result.get("product_energy"),
-            "ts_energy": result.get("ts_energy"),
-            "barrier_height": result.get("barrier_height"),
-            "barrier_forward": result.get("barrier_forward"),
-            "barrier_reverse": result.get("barrier_reverse"),
-            "fidelity_single_step": result.get("fidelity_single_step"),
-            "fidelity_energy_at_bond_change": result.get(
-                "fidelity_energy_at_bond_change"
-            ),
-            "n_imaginary_modes": result.get("n_imaginary_modes"),
-            "ts_imaginary_freq_cm": _finite_float_or_none(
-                result.get("ts_imaginary_freq_cm")
-            ),
-            "ts_mode_tangent_overlap": _finite_float_or_none(
-                result.get("ts_mode_tangent_overlap")
-            ),
-            "ts_mechanism": result.get("ts_mechanism"),
-            **{
-                k: _finite_float_or_none(result.get(k)) for k in TS_MECHANISM_FLOAT_KEYS
-            },
-            "error": result.get("error"),
-        }
-        # Persist the constraint index lists for the reactant/product/TS Atoms so
-        # downstream consumers of results_summary.json can rebuild slab FixAtoms /
-        # adsorbate FixBondLengths. Additive: only present roles are recorded and
-        # only when they actually carry constraints (no Atoms -> no-op).
-        for role, key in (
-            ("reactant", "reactant_structure"),
-            ("product", "product_structure"),
-            ("transition_state", "transition_state"),
-        ):
-            struct = result.get(key)
-            if struct is None:
-                continue
-            lists = extract_constraint_index_lists(struct)
-            if lists["fix_atoms_indices"]:
-                result_json[f"{role}_fix_atoms_indices_json"] = lists[
-                    "fix_atoms_indices"
-                ]
-            if lists["fix_bond_lengths_pairs"]:
-                result_json[f"{role}_fix_bond_lengths_pairs_json"] = lists[
-                    "fix_bond_lengths_pairs"
-                ]
+        result_json = serialize_neb_result_fields(result)
         if result.get("minima_indices") is not None:
             result_json["minima_indices"] = result["minima_indices"]
         if result.get("minima_provenance") is not None:
             result_json["minima_provenance"] = result["minima_provenance"]
-        if result["status"] == "success":
-            result_json["ts_image_index"] = result.get("ts_image_index")
 
         summary["results"].append(result_json)
 
@@ -1011,7 +977,7 @@ def _cluster_ts_candidates_globally(
     if not candidates:
         return []
 
-    sorted_candidates = sorted(candidates, key=lambda c: c[0])
+    sorted_candidates = sorted(candidates, key=lambda c: (c[0], c[2]))
     clusters: list[list[tuple[float, Atoms, str, tuple[int, int], dict[str, Any]]]] = []
     representatives: list[tuple[float, Atoms]] = []
 
@@ -1106,6 +1072,7 @@ def write_final_unique_ts(
     blocks: ComparatorBlocks | None = None,
     component_weights: dict[str, float] | None = None,
     cross_weight: float = 1.0,
+    require_first_order_saddle: bool = True,
 ) -> list[dict[str, Any]]:
     """Deduplicate successful TS geometries globally and write unique `.xyz` files.
 
@@ -1118,7 +1085,7 @@ def write_final_unique_ts(
       - ``connected_edges``, ``connected_minima``
       - ``pair_id``, ``minima_indices`` (first edge)
       - ``ts_energy``, ``barrier_height`` (from lowest-energy cluster member)
-      - ``filename``, ``neb_converged``
+      - ``filename``, ``neb_converged``, ``n_imaginary_modes``
 
     Raises:
         SCGOValidationError: If ``path_key`` or any candidate ``pair_id`` is invalid.
@@ -1137,6 +1104,8 @@ def write_final_unique_ts(
             continue
         if not result.get("neb_converged", False):
             continue
+        if require_first_order_saddle and not is_verified_first_order_saddle(result):
+            continue
         ts_atoms = result.get("transition_state")
         ts_energy = _finite_float_or_none(result.get("ts_energy"))
         pair_id = result.get("pair_id")
@@ -1148,22 +1117,14 @@ def write_final_unique_ts(
 
         candidates.append((ts_energy, ts_atoms.copy(), pair_id, minima_indices, result))
 
+    if not candidates:
+        logger.info("No successful TSs to deduplicate for %s", formula)
+        return []
+
     os.makedirs(output_dir, exist_ok=True)
     final_dir = os.path.join(output_dir, "final_unique_ts")
     os.makedirs(final_dir, exist_ok=True)
-    _prune_stale_final_ts_xyz(final_dir, formula)
-
-    summary_list: list[dict[str, Any]] = []
-
-    if not candidates:
-        summary_path = os.path.join(final_dir, "final_unique_ts_summary.json")
-        empty_data: dict[str, Any] = output_json_provenance(extra=run_context or {})
-        empty_data.update({"formula": formula, "unique_ts": []})
-        if minima_base_dir is not None:
-            empty_data["minima_base_dir"] = minima_base_dir
-        atomic_write_json(summary_path, empty_data)
-        logger.info("No successful TSs to deduplicate for %s", formula)
-        return []
+    summary_path = os.path.join(final_dir, "final_unique_ts_summary.json")
 
     slab_prefix = max(0, int(n_slab)) if n_slab is not None else 0
     cand_syms = candidates[0][1].get_chemical_symbols()
@@ -1190,20 +1151,26 @@ def write_final_unique_ts(
         cross_weight=cross_weight,
     )
 
+    summary_list: list[dict[str, Any]] = []
+    written_xyz: set[Path] = set()
     rank = 0
     for cluster in clusters:
-        cluster_sorted = sorted(cluster, key=lambda c: c[0])
+        cluster_sorted = sorted(cluster, key=lambda c: (c[0], c[2]))
         seen_pair: set[str] = set()
         connected_edges: list[dict[str, Any]] = []
         for _energy, _atoms, pair_id, minima_indices, result in cluster_sorted:
             if pair_id in seen_pair:
                 continue
             seen_pair.add(pair_id)
+            raw_edge_imag = result.get("n_imaginary_modes")
             edge: dict[str, Any] = {
                 "pair_id": pair_id,
                 "minima_indices": [int(minima_indices[0]), int(minima_indices[1])],
                 "barrier_height": _finite_float_or_none(result.get("barrier_height")),
                 "neb_converged": bool(result.get("neb_converged", False)),
+                "n_imaginary_modes": (
+                    int(raw_edge_imag) if raw_edge_imag is not None else None
+                ),
                 "reactant_energy": _finite_float_or_none(result.get("reactant_energy")),
                 "product_energy": _finite_float_or_none(result.get("product_energy")),
                 "barrier_forward": _finite_float_or_none(result.get("barrier_forward")),
@@ -1221,14 +1188,11 @@ def write_final_unique_ts(
             key=lambda e: (e["minima_indices"][0], e["minima_indices"][1])
         )
 
-        energy, atoms, _pid, _mi, result = min(cluster, key=lambda c: c[0])
-
-        first_edge = connected_edges[0]
-        pair_id = str(first_edge["pair_id"])
-        first_minima_indices = [
-            int(first_edge["minima_indices"][0]),
-            int(first_edge["minima_indices"][1]),
-        ]
+        energy, atoms, rep_pair_id, rep_minima_indices, result = min(
+            cluster, key=lambda c: (c[0], c[2])
+        )
+        pair_id = str(rep_pair_id)
+        rep_indices_list = [int(rep_minima_indices[0]), int(rep_minima_indices[1])]
 
         connected_minima_sorted = sorted(
             {idx for e in connected_edges for idx in e["minima_indices"]}
@@ -1242,19 +1206,24 @@ def write_final_unique_ts(
         if len(connected_edges) > 1:
             filename = f"{formula}_ts_{rank:02d}.xyz"
         else:
-            filename = f"{formula}_ts_{rank:02d}_pair_{first_edge['pair_id']}.xyz"
+            filename = f"{formula}_ts_{rank:02d}_pair_{pair_id}.xyz"
         filepath = os.path.join(final_dir, filename)
         atomic_write_xyz(filepath, prepare_atoms_for_xyz_export(atoms_clean))
+        written_xyz.add(Path(filepath))
 
+        raw_item_imag = result.get("n_imaginary_modes")
         item: dict[str, Any] = {
             "pair_id": pair_id,
             "ts_energy": float(energy),
             "barrier_height": _finite_float_or_none(result.get("barrier_height")),
-            "minima_indices": first_minima_indices,
+            "minima_indices": rep_indices_list,
             "connected_edges": connected_edges,
             "connected_minima": connected_minima_sorted,
             "filename": filepath,
             "neb_converged": bool(result.get("neb_converged", False)),
+            "n_imaginary_modes": (
+                int(raw_item_imag) if raw_item_imag is not None else None
+            ),
             "_atoms_obj": atoms,
         }
         if result.get("ts_mechanism") is not None:
@@ -1266,7 +1235,7 @@ def write_final_unique_ts(
                 result.get("ts_mode_adsorbate_weight")
             )
         if minima is not None:
-            i, j = first_minima_indices
+            i, j = rep_indices_list
             item["minima_provenance"] = [
                 minima_provenance_dict(minima, i),
                 minima_provenance_dict(minima, j),
@@ -1279,12 +1248,12 @@ def write_final_unique_ts(
         serial_item = {k: v for k, v in item.items() if k != "_atoms_obj"}
         serializable_summary.append(serial_item)
 
-    summary_path = os.path.join(final_dir, "final_unique_ts_summary.json")
     summary_data: dict[str, Any] = output_json_provenance(extra=run_context or {})
     summary_data.update({"formula": formula, "unique_ts": serializable_summary})
     if minima_base_dir is not None:
         summary_data["minima_base_dir"] = minima_base_dir
     atomic_write_json(summary_path, summary_data)
+    _prune_stale_final_ts_xyz(final_dir, formula, keep=written_xyz)
     logger.info(
         "Unique TS: %d structures in %s, summary %s",
         len(summary_list),

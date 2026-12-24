@@ -103,8 +103,10 @@ def estimate_core_site_capacity(
         r_lat = 1.05 + 0.18 * max(0.0, mean_len - 1.0) ** 0.75
 
     r_shell = r_core_sphere + r_anchor
-    sin_half = min(0.96, max(0.15, r_lat / max(2.0 * r_shell, 1e-6)))
-    theta = asin(sin_half)
+    # Two tangent spherical caps of lateral radius r_lat on sphere r_shell meet
+    # at chord 2 * r_shell * sin(theta) = 2 * r_lat => sin(theta) = r_lat / r_shell.
+    sin_theta = min(0.96, max(0.15, r_lat / max(r_shell, 1e-6)))
+    theta = asin(sin_theta)
     omega = max(1e-6, 2.0 * pi * (1.0 - cos(theta)))
     raw_cap = floor((4.0 * pi * _SPHERICAL_CAP_PACKING_EFFICIENCY) / omega)
     return max(2, raw_cap)

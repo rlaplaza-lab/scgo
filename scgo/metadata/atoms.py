@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 from typing import Any
 
 import numpy as np
@@ -55,24 +56,32 @@ def _encode_tag_value(key: str, value: Any) -> Any:
     """Coerce *value* to an ASE ``key_value_pairs``-compatible scalar."""
     value = _coerce_numpy_scalar(value)
 
-    if isinstance(value, (bool, int, float)):
+    if isinstance(value, (bool, int)):
+        ase_check_kvp({key: value})
+        return value
+
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(
+                f"Tag {key!r} cannot store non-finite float value {value!r}."
+            )
         ase_check_kvp({key: value})
         return value
 
     if isinstance(value, str):
         if value.startswith(_JSON_PREFIX):
-            wrapped = f"{_JSON_PREFIX}{json.dumps(value)}"
+            wrapped = f"{_JSON_PREFIX}{json.dumps(value, allow_nan=False)}"
             ase_check_kvp({key: wrapped})
             return wrapped
         try:
             ase_check_kvp({key: value})
             return value
         except ValueError:
-            wrapped = f"{_JSON_PREFIX}{json.dumps(value)}"
+            wrapped = f"{_JSON_PREFIX}{json.dumps(value, allow_nan=False)}"
             ase_check_kvp({key: wrapped})
             return wrapped
 
-    wrapped = f"{_JSON_PREFIX}{json.dumps(value)}"
+    wrapped = f"{_JSON_PREFIX}{json.dumps(value, allow_nan=False)}"
     ase_check_kvp({key: wrapped})
     return wrapped
 
@@ -130,6 +139,12 @@ def filter_by_tags(
     ]
 
 
+def _format_rounded_coord(value: float) -> str:
+    """Format a coordinate to 8 decimals, normalizing rounded ``-0.0`` to ``0.0``."""
+    formatted = f"{float(value):.8f}"
+    return "0.00000000" if formatted == "-0.00000000" else formatted
+
+
 def compute_final_id(atoms: Atoms, energy: float | None) -> str:
     """Compute a deterministic identifier for a final structure.
 
@@ -142,33 +157,41 @@ def compute_final_id(atoms: Atoms, energy: float | None) -> str:
 
     symbols = a.get_chemical_symbols()
     pos = a.get_positions()
-    pos_rounded = [[f"{x:.8f}" for x in triple] for triple in pos]
+    pos_rounded = [[_format_rounded_coord(x) for x in triple] for triple in pos]
 
     parts = ["|".join(symbols)] + [";".join(p) for p in pos_rounded]
     if energy is not None:
-        parts.append(f"E={energy:.12e}")
+        e_norm = 0.0 if float(energy) == 0.0 else float(energy)
+        parts.append(f"E={e_norm:.12e}")
     payload = "::".join(parts).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
-def ensure_final_id(atoms: Atoms, energy: float | None = None) -> str:
+def ensure_final_id(
+    atoms: Atoms,
+    energy: float | None = None,
+    *,
+    force_recompute: bool = False,
+) -> str:
     """Return stable ``final_id``, assigning the tag when missing.
 
     Relaxed DB rows and final-minima tagging use the same identifier so
     :func:`scgo.metadata.persist.mark_final_minima_in_db` can match by stored
-    ``final_id``.
+    ``final_id``. Pass ``force_recompute=True`` when persisting a newly
+    relaxed structure that may have inherited a parent's ``final_id`` tag.
     """
-    existing = get_tag(atoms, "final_id")
-    if existing:
-        return str(existing)
+    if not force_recompute:
+        existing = get_tag(atoms, "final_id")
+        if existing:
+            return str(existing)
     if energy is None:
         raw = get_tag(atoms, "raw_score")
         if raw is not None:
             energy = -float(raw)
         else:
             try:
-                energy = atoms.get_potential_energy()
-            except (RuntimeError, AttributeError):
+                energy = float(atoms.get_potential_energy())
+            except (RuntimeError, AttributeError, TypeError, ValueError):
                 energy = None
     final_id = compute_final_id(atoms, energy)
     set_tags(atoms, final_id=final_id)

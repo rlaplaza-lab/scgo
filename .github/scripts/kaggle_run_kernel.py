@@ -5,37 +5,42 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from kaggle_log_common import parse_kaggle_log, redact_text
+from kaggle_log_common import (
+    download_kernel_log as _download_kernel_log,
+)
+from kaggle_log_common import (
+    redact_text,
+    run_redacted_cmd,
+)
 
 
 def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    completed = subprocess.run(cmd, check=False, capture_output=True, text=True)
-    if completed.stdout:
-        print(
-            redact_text(completed.stdout),
-            end="" if completed.stdout.endswith("\n") else "\n",
-        )
-    if completed.stderr:
-        print(
-            redact_text(completed.stderr),
-            end="" if completed.stderr.endswith("\n") else "\n",
-            file=sys.stderr,
-        )
-    if check and completed.returncode != 0:
-        raise subprocess.CalledProcessError(
-            completed.returncode, cmd, output=completed.stdout, stderr=completed.stderr
-        )
-    return completed
+    return run_redacted_cmd(cmd, check=check)
+
+
+_TRANSIENT_HTTP_RE = re.compile(
+    r"\b(?:http\s*(?:error\s*)?(?:429|500|502|503|504)|"
+    r"(?:429|500|502|503|504)\s+(?:too many requests|internal server error|"
+    r"bad gateway|service unavailable|gateway timeout|client error|server error)|"
+    r"too many requests|bad gateway|service unavailable|gateway timeout|"
+    r"internal server error)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_push_session_limit_error(output: str) -> bool:
     return "maximum batch gpu session count" in output.lower()
+
+
+def _is_push_transient_http_error(output: str) -> bool:
+    return bool(_TRANSIENT_HTTP_RE.search(output))
 
 
 def _is_push_failure(returncode: int, output: str) -> bool:
@@ -51,7 +56,7 @@ def push_kernel_with_retries(
     staging_dir: Path,
     *,
     timeout_seconds: int,
-    push_retries: int = 8,
+    push_retries: int = 30,
     push_retry_seconds: int = 30,
 ) -> None:
     """Push staged Kaggle kernel, failing on CLI push errors that exit 0."""
@@ -74,6 +79,20 @@ def push_kernel_with_retries(
             )
             time.sleep(push_retry_seconds)
             continue
+        if _is_push_transient_http_error(combined) and attempt < max_attempts:
+            max_backoff = min(300, max(60, push_retry_seconds * 4))
+            delay = min(
+                max_backoff,
+                max(1, push_retry_seconds) * (2 ** min(attempt - 1, 4)),
+            )
+            print(
+                f"Transient Kaggle HTTP error on push (attempt {attempt}/"
+                f"{max_attempts}); retrying in {delay}s...",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+            continue
         raise RuntimeError(
             f"kaggle kernels push failed (exit {completed.returncode}): "
             f"{redact_text(combined)}"
@@ -89,7 +108,7 @@ def write_kernel_metadata(
     dataset_sources: list[str],
     timeout_seconds: int,
     machine_shape: str,
-    push_retries: int = 8,
+    push_retries: int = 30,
     push_retry_seconds: int = 30,
 ) -> None:
     run_cmd(["kaggle", "kernels", "init", "-p", str(staging_dir)])
@@ -118,15 +137,20 @@ def write_kernel_metadata(
     )
 
 
-def download_kernel_log(slug: str, output_dir: Path) -> Path | None:
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    run_cmd(["kaggle", "kernels", "output", slug, "-p", str(output_dir)], check=False)
-    log_files = sorted(output_dir.glob("*.log"))
-    if not log_files:
-        log_files = sorted(output_dir.rglob("*.log"))
-    return log_files[0] if log_files else None
+def download_kernel_log(slug: str, output_dir: Path) -> tuple[Path | None, str]:
+    return _download_kernel_log(
+        slug, output_dir, clean=True, runner=lambda cmd: run_cmd(cmd, check=False)
+    )
+
+
+def _sleep_before_poll(fetch_seconds: int, deadline: float | None) -> None:
+    if deadline is None:
+        time.sleep(fetch_seconds)
+        return
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return
+    time.sleep(min(fetch_seconds, remaining))
 
 
 def wait_for_kernel(
@@ -136,40 +160,57 @@ def wait_for_kernel(
     log_dir: Path,
     expected_nonce: str = "",
     stale_complete_grace_seconds: int = 90,
+    timeout_seconds: int = 10800,
+    max_poll_errors: int = 10,
 ) -> tuple[str, Path | None, str]:
     """Poll Kaggle status until terminal and return ``(status, log_path, parsed_log)``."""
     saw_active = False
     pushed_at = time.monotonic()
+    deadline = pushed_at + max(1, int(timeout_seconds)) if timeout_seconds > 0 else None
+    max_errors = max(1, int(max_poll_errors))
+    consecutive_poll_errors = 0
+
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            print(
+                f"Timed out waiting for Kaggle kernel {slug} after {timeout_seconds}s.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return "timeout", None, ""
+
         completed = run_cmd(["kaggle", "kernels", "status", slug], check=False)
-        status = (completed.stdout or completed.stderr or "").strip()
+        if completed.returncode != 0:
+            consecutive_poll_errors += 1
+            err_detail = redact_text(
+                (completed.stderr or completed.stdout or "").strip()
+            )
+            print(
+                f"Transient kaggle status error ({consecutive_poll_errors}/"
+                f"{max_errors}, exit {completed.returncode}): {err_detail}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if consecutive_poll_errors >= max_errors:
+                return "poll_error", None, ""
+            _sleep_before_poll(fetch_seconds, deadline)
+            continue
+
+        consecutive_poll_errors = 0
+        status = (completed.stdout or "").strip()
         print(status, flush=True)
         lowered = status.lower()
         if "queued" in lowered or "running" in lowered:
             saw_active = True
+        terminal_state: str | None = None
         if "error" in lowered:
-            log_path = download_kernel_log(slug, log_dir)
-            parsed = (
-                parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))
-                if log_path is not None
-                else ""
-            )
-            return "error", log_path, parsed
-        if "cancel" in lowered:
-            log_path = download_kernel_log(slug, log_dir)
-            parsed = (
-                parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))
-                if log_path is not None
-                else ""
-            )
-            return "cancel", log_path, parsed
-        if "complete" in lowered:
-            log_path = download_kernel_log(slug, log_dir)
-            parsed = (
-                parse_kaggle_log(log_path.read_text(encoding="utf-8", errors="replace"))
-                if log_path is not None
-                else ""
-            )
+            terminal_state = "error"
+        elif "cancel" in lowered:
+            terminal_state = "cancel"
+        elif "complete" in lowered:
+            terminal_state = "complete"
+        if terminal_state is not None:
+            log_path, parsed = download_kernel_log(slug, log_dir)
             if (
                 expected_nonce
                 and f"SCGO_KAGGLE_RUN_NONCE={expected_nonce}" not in parsed
@@ -177,28 +218,28 @@ def wait_for_kernel(
                 elapsed = time.monotonic() - pushed_at
                 if not saw_active and elapsed < stale_complete_grace_seconds:
                     print(
-                        f"Kernel {slug} still shows prior run COMPLETE ({elapsed:.0f}s "
-                        "after push); waiting for new run to transition...",
+                        f"Kernel {slug} still shows prior run {terminal_state.upper()} "
+                        f"({elapsed:.0f}s after push); waiting for new run to "
+                        "transition...",
                         flush=True,
                     )
-                    time.sleep(fetch_seconds)
+                    _sleep_before_poll(fetch_seconds, deadline)
                     continue
                 return "stale_nonce", log_path, parsed
-            return "complete", log_path, parsed
-        time.sleep(fetch_seconds)
+            return terminal_state, log_path, parsed
+        _sleep_before_poll(fetch_seconds, deadline)
 
 
 def verify_completed_log(parsed_log: str, *, expected_nonce: str) -> tuple[bool, str]:
     """Verify run nonce and zero exit code markers in a completed kernel log."""
-    if not expected_nonce:
-        return True, ""
-    nonce_token = f"SCGO_KAGGLE_RUN_NONCE={expected_nonce}"
-    if nonce_token not in parsed_log:
-        return (
-            False,
-            f"Kaggle kernel log missing expected run nonce {nonce_token!r} "
-            "(stale or wrong kernel run).",
-        )
+    if expected_nonce:
+        nonce_token = f"SCGO_KAGGLE_RUN_NONCE={expected_nonce}"
+        if nonce_token not in parsed_log:
+            return (
+                False,
+                f"Kaggle kernel log missing expected run nonce {nonce_token!r} "
+                "(stale or wrong kernel run).",
+            )
     if "SCGO_KAGGLE_RUNNER_EXIT=0" not in parsed_log:
         return (
             False,
@@ -226,7 +267,7 @@ def main() -> int:
         default="",
         help="Run-specific nonce that must appear in the completed kernel log",
     )
-    parser.add_argument("--push-retries", type=int, default=8)
+    parser.add_argument("--push-retries", type=int, default=30)
     parser.add_argument("--push-retry-seconds", type=int, default=30)
     parser.add_argument(
         "--machine-shape",
@@ -268,6 +309,7 @@ def main() -> int:
         fetch_seconds=args.fetch_seconds,
         log_dir=Path(args.log_dir),
         expected_nonce=expected_nonce,
+        timeout_seconds=args.timeout_seconds,
     )
     if log_path is not None:
         print(f"::group::Kaggle kernel log ({log_path.name})")

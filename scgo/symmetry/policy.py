@@ -39,8 +39,8 @@ _SPECIAL_FINITE_GROUPS: tuple[str, ...] = ("Cs", "Ci")
 _AXIAL_N_CATALOG_MAX = 16
 _EXCLUDED_FINITE_CATALOG: frozenset[str] = frozenset({"C1", "S2"})
 
-_INFINITE_POINT_GROUPS: frozenset[str] = frozenset({"Cinfv", "Dinfh", "Kh"})
-_AXIAL_GROUP_RE = re.compile(r"^([CDS])(\d+)([hvd]?)$")
+INFINITE_POINT_GROUPS: frozenset[str] = frozenset({"Cinfv", "Dinfh", "Kh"})
+_AXIAL_GROUP_RE = re.compile(r"^([CDS])([1-9]\d*)([hvd]?)$")
 _PLATONIC_ORDER: dict[str, int] = {
     "C1": 1,
     "Cs": 2,
@@ -78,16 +78,16 @@ def _is_valid_schoenflies_label(label: str) -> bool:
         label == "C1"
         or label in _SPECIAL_FINITE_GROUPS
         or label in _PLATONIC_FINITE_GROUPS
-        or label in _INFINITE_POINT_GROUPS
+        or label in INFINITE_POINT_GROUPS
     ):
         return True
     return _parse_axial_group(label) is not None
 
 
-def _group_order_hint(point_group: str) -> int | None:
+def group_order_hint(point_group: str) -> int | None:
     """Best-effort finite order; ``None`` if unknown or infinite."""
     pg = require_point_group_label(point_group)
-    if pg in _INFINITE_POINT_GROUPS:
+    if pg in INFINITE_POINT_GROUPS:
         return None
     if pg in _PLATONIC_ORDER:
         return _PLATONIC_ORDER[pg]
@@ -118,11 +118,7 @@ def normalize_point_group(name: str | None) -> str | None:
         return _PG_ALIASES[key]
     if len(key) == 1:
         return key.upper()
-    head = key[0].upper()
-    rest = key[1:]
-    if rest[-1].isalpha():
-        rest = rest[:-1] + rest[-1].lower()
-    return head + rest
+    return key[0].upper() + key[1:]
 
 
 def _known_higher_group_contains(detected: str, required: str) -> bool:
@@ -190,7 +186,24 @@ def require_point_group_label(name: str) -> str:
     out = normalize_point_group(name)
     if out is None:
         raise SCGOValidationError("target_point_group must be a non-empty string.")
+    if not _is_valid_schoenflies_label(out):
+        raise SCGOValidationError(
+            f"Invalid Schoenflies point-group label: {name!r} (normalized to {out!r})."
+        )
     return out
+
+
+def resolve_active_point_group(target_point_group: str | None) -> str | None:
+    """Validate ``target_point_group`` and return the active non-trivial PG or ``None``.
+
+    Returns ``None`` when ``target_point_group`` is ``None`` or canonicalizes to
+    ``"C1"``. Rejects empty/whitespace-only or invalid Schoenflies strings with
+    :class:`~scgo.exceptions.SCGOValidationError`.
+    """
+    if target_point_group is None:
+        return None
+    canonical = require_point_group_label(target_point_group)
+    return None if canonical == "C1" else canonical
 
 
 def _molsymm_accepts_point_group(point_group: str) -> bool:
@@ -198,7 +211,7 @@ def _molsymm_accepts_point_group(point_group: str) -> bool:
 
     try:
         molsymm.wyckoff_positions(point_group)
-    except (RuntimeError, TypeError, ValueError):
+    except (RuntimeError, ValueError):
         return False
     return True
 
@@ -239,7 +252,7 @@ def iter_finite_point_groups() -> tuple[str, ...]:
 
         for pg in (*_SPECIAL_FINITE_GROUPS, *_PLATONIC_FINITE_GROUPS):
             _add(pg)
-        for n in range(1, _AXIAL_N_CATALOG_MAX + 1):
+        for n in range(2, _AXIAL_N_CATALOG_MAX + 1):
             for label in _axial_labels_for_n(n):
                 _add(label)
 

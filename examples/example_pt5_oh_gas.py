@@ -31,10 +31,6 @@ def _resolve_output_stem() -> str:
     )
 
 
-# GA/NEB budgets come from the low-effort presets. More pairs than the
-# surface-adsorbate example: gas OH hops need a wider IDPP pool and the cell is
-# small, so each band is cheap.
-MAX_PAIRS = 6
 ADSORBATES = Atoms(
     symbols=["O", "H"],
     positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]],
@@ -43,7 +39,6 @@ ADSORBATES = Atoms(
 
 def _build_go_params() -> GLOptimizerParams:
     go_params = get_low_effort_torchsim_ga_params(system_type=SYSTEM_TYPE, seed=SEED)
-    go_params["connectivity_factor"] = 1.8
     go_params["optimizer_params"]["ga"].update(
         {
             "write_timing_json": True,
@@ -57,8 +52,6 @@ def _build_go_params() -> GLOptimizerParams:
 
 def _build_ts_params() -> dict:
     ts_params = get_low_effort_ts_search_params(system_type=SYSTEM_TYPE, seed=SEED)
-    ts_params["max_pairs"] = MAX_PAIRS
-    ts_params["connectivity_factor"] = 1.8
     ts_params["write_timing_json"] = True
     return ts_params
 

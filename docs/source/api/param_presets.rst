@@ -21,15 +21,15 @@ Preset Functions
    * - ``get_torchsim_ga_params(*, system_type, surface_config, seed, model_name)``
      - MACE GA stack + TorchSim relaxer for GPU acceleration. Requires ``scgo[mace]``. For surface types stamps top-level ``surface_config`` only.
    * - ``get_low_effort_torchsim_ga_params(*, system_type, surface_config, seed, model_name)``
-     - Reduced-budget (~25%) variant of ``get_torchsim_ga_params`` for demos and CI. Same calculator and relaxer; ~25% GA budget; sequential; no early stopping or timing JSON. ``gas_cluster_adsorbate`` floors local relaxation at 200 steps; surface types clamp local relaxation up to 400 steps at run time.
+     - Reduced-budget (~25%) variant of ``get_torchsim_ga_params`` for demos and CI. Same calculator and relaxer; ~25% GA budget; sequential; no early stopping or timing JSON. ``gas_cluster_adsorbate`` sets local relaxation to 200 steps; surface types explicitly set local relaxation to 400 steps (``SURFACE_GA_MIN_LOCAL_RELAX_STEPS``).
    * - ``get_low_effort_upet_ga_params(*, system_type, surface_config, seed, model_name, version)``
-     - Reduced-budget (~25%) UPET GO. TorchSim relaxer attached after ``model_name`` / ``version`` so the PES matches the ASE calculator; sequential; same surface clamp.
+     - Reduced-budget (~25%) UPET GO. TorchSim relaxer attached after ``model_name`` / ``version`` so the PES matches the ASE calculator; sequential; same 400-step surface local relaxation budget.
    * - ``get_low_effort_uma_ga_params(*, system_type, surface_config, seed, model_name, uma_task)``
-     - Reduced-budget (~25%) UMA GO. FairChem TorchSim relaxer attached after ``model_name`` / ``uma_task``; sequential; same surface clamp. (UMA is omitted from Kaggle and scheduled Modal GPU CI runs; opt in via ``include_uma=true`` on manual Modal dispatch.)
+     - Reduced-budget (~25%) UMA GO. FairChem TorchSim relaxer attached after ``model_name`` / ``uma_task``; sequential; same 400-step surface local relaxation budget. (UMA is omitted from Kaggle and scheduled Modal GPU CI runs; opt in via ``include_uma=true`` on manual Modal dispatch.)
    * - ``get_default_uma_params()``
      - Default UMA (fairchem) parameters with auto local-step budget
    * - ``get_uma_ga_benchmark_params(seed, *, model_name, uma_task)``
-     - UMA + autobatcher for benchmarking campaigns (``expected_max_atoms=None``, calibrated dynamically to ~95% free VRAM)
+     - UMA + autobatcher for benchmarking campaigns (``expected_max_atoms=None``, calibrated dynamically to ~70% free VRAM)
    * - ``get_default_upet_params()``
      - Default UPET (metatomic) parameters. Requires ``scgo[upet]``.
    * - ``get_upet_ga_benchmark_params(seed, *, model_name, version)``
@@ -46,10 +46,8 @@ Preset Functions
 
    * - ``get_ts_search_params(calculator, calculator_kwargs, *, system_type, surface_config, seed)``
      - Full flat TS dict for one ``system_type`` (NEB, calculator, pairing). Requires ``system_type``; surfaces also require ``surface_config``. Default calculator ``"MACE"``. Baseline for TS merge.
-   * - ``get_low_effort_ts_search_params(calculator, calculator_kwargs, *, system_type, surface_config, seed)``
-     - Reduced-budget (~25%, floored) variant for demos and CI. Every NEB physics knob is inherited unchanged; only ``neb_steps`` / ``torchsim_max_steps`` shrink (per-type floor 1000). Covers MACE, UMA, and UPET uniformly via its ``calculator`` arguments — there is no separate per-calculator TS wrapper. ``max_pairs`` is left uncapped for the caller.
-   * - ``low_effort_neb_steps(system_type)``
-     - The ``neb_steps`` budget used by :func:`~scgo.param_presets.get_low_effort_ts_search_params` for one system type.
+   * - ``get_low_effort_ts_search_params(calculator, calculator_kwargs, *, system_type, surface_config, seed, max_pairs)``
+     - Reduced-budget variant for demos and CI. Every NEB physics and convergence knob (including ``neb_steps="auto"`` / ``torchsim_max_steps="auto"``) is inherited unchanged; only ``max_pairs`` is capped (default ``6``) and timing JSON export is off. Covers MACE, UMA, and UPET uniformly via its ``calculator`` arguments — there is no separate per-calculator TS wrapper.
    * - ``get_ts_defaults(system_type)``
      - NEB knob defaults for one system type (used internally by :func:`~scgo.param_presets.get_ts_search_params`; prefer ``get_ts_search_params`` in user code)
 

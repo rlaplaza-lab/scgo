@@ -19,16 +19,22 @@ from scgo.constants import (
     is_auto_sentinel,
 )
 from scgo.database.discovery import list_discovered_db_paths_with_run
-from scgo.exceptions import SCGOError, SCGOValidationError
+from scgo.exceptions import (
+    CAMPAIGN_RECOVERABLE_ERRORS,
+    SCGOConfigurationError,
+    SCGOValidationError,
+)
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.run_dir import ensure_run_id, save_run_dir_record
-from scgo.param_presets import default_energy_gap_threshold, get_ts_defaults
+from scgo.param_presets import (
+    HESSIAN_MAX_MOBILE,
+    default_energy_gap_threshold,
+)
 from scgo.surface.composition import full_adsorbate_slab_composition
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import (
     surface_slab_constraint_summary,
 )
-from scgo.surface.layers import resolve_layer_cluster_threshold
 from scgo.system_types import (
     ClusterAdsorbateTargetMode,
     ConnectivityFactorInput,
@@ -81,27 +87,40 @@ from scgo.utils.timing_report import (
     write_timing_file,
 )
 from scgo.utils.torchsim_policy import resolve_ts_torchsim_flags
-from scgo.utils.ts_runner_kwargs import NebRunConfig, resolve_parallel_neb_batch_atoms
+from scgo.utils.ts_runner_kwargs import (
+    NebRunConfig,
+    resolve_hessian_max_mobile,
+    resolve_ts_neb_knobs,
+)
 from scgo.utils.validation import validate_composition
 
 from .neb_endpoints import prepare_neb_endpoints
 from .neb_surface import ensure_symmetry_copy_energy
 from .parallel_neb import run_parallel_neb_search
 from .transition_state import (
+    _UNEXPECTED_PAIR_ERRORS,
+    _UNSET,
+    UnexpectedPairErrorTracker,
     _detach_calc,
+    _detach_result_calculators,
+    _resolve_saddle_gate_opts,
+    _Unset,
     _validate_safe_id,
     align_and_polish_frozen_core_pair,
+    build_ts_torchsim_relaxer,
+    build_validated_neb_band_from_cfg,
     evaluate_bands_single_point,
     evaluate_neb_image_energies_ase,
     find_transition_state,
     idpp_band_optimization_priority,
-    interpolate_kwargs_from_neb_config,
     interpolate_path,
     make_ts_result_from_config,
     record_pair_result,
+    record_skipped_pair,
     resolve_neb_band_params,
     resume_completed_pair,
     save_neb_result,
+    support_reference_symbols,
     validate_initial_neb_energy_profile,
     validate_initial_neb_path,
 )
@@ -135,28 +154,19 @@ def _build_validated_neb_band_from_cfg(
     relaxer: Any | None = None,
     calculator: Any | None = None,
 ) -> list[Any]:
-    react_ep, prod_ep = prepare_neb_endpoints(atom_i, atom_j, neb_cfg)
-    react_ep, prod_ep = align_and_polish_frozen_core_pair(
-        react_ep, prod_ep, neb_cfg, relaxer=relaxer, calculator=calculator
+    return build_validated_neb_band_from_cfg(
+        atom_i,
+        atom_j,
+        neb_cfg,
+        rng=rng,
+        verbosity=verbosity,
+        relaxer=relaxer,
+        calculator=calculator,
+        prepare_endpoints_fn=prepare_neb_endpoints,
+        align_polish_fn=align_and_polish_frozen_core_pair,
+        interpolate_fn=interpolate_path,
+        validate_path_fn=validate_initial_neb_path,
     )
-    imgs = interpolate_path(
-        react_ep,
-        prod_ep,
-        **interpolate_kwargs_from_neb_config(neb_cfg, rng=rng, verbosity=verbosity),
-    )
-    validate_initial_neb_path(
-        imgs,
-        n_slab=neb_cfg.n_slab,
-        mic=neb_cfg.neb_interpolation_mic,
-        max_endpoint_mismatch=neb_cfg.max_endpoint_mismatch,
-        clash_distance=neb_cfg.neb_prescreen_clash_distance,
-        system_type=neb_cfg.system_type,
-        n_core_mobile=neb_cfg.n_core_mobile,
-        ts_target_mode=neb_cfg.ts_target_mode,
-        freeze_core_geometry=bool(neb_cfg.freeze_core_geometry),
-        pair_ads_hop_max=neb_cfg.pair_ads_hop_max,
-    )
-    return imgs
 
 
 def _prioritize_adsorbate_pairs_by_idpp(
@@ -173,6 +183,7 @@ def _prioritize_adsorbate_pairs_by_idpp(
 ) -> list[tuple[int, int, list[Any]]]:
     """Keep up to ``max_pairs`` bands across GPU/CPU backends, preferring IDPP interiors."""
     valid_pairs: list[tuple[int, int, list[Any]]] = []
+    geom_tracker = UnexpectedPairErrorTracker()
     for i, j in pairs:
         try:
             images = _build_validated_neb_band_from_cfg(
@@ -184,7 +195,9 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 relaxer=relaxer,
                 calculator=calculator,
             )
-        except (SCGOValidationError, ValueError, RuntimeError) as exc:
+        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+            raise
+        except SCGOValidationError as exc:
             logger.debug(
                 "Adsorbate pair %s_%s dropped during IDPP geometry screen: %s",
                 i,
@@ -192,7 +205,24 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 exc,
             )
             continue
+        except _UNEXPECTED_PAIR_ERRORS as exc:
+            geom_tracker.record(exc)
+            logger.error(
+                "Unexpected error for adsorbate pair %s_%s during IDPP geometry screen: %s: %s",
+                i,
+                j,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            release_gpu_memory(logger=logger)
+            continue
         valid_pairs.append((i, j, images))
+
+    geom_tracker.raise_if_all_failed(
+        len(valid_pairs) + geom_tracker.count,
+        label="IDPP geometry screen",
+    )
 
     if not valid_pairs:
         log_info_v(
@@ -238,7 +268,12 @@ def _prioritize_adsorbate_pairs_by_idpp(
         if not has_support_ref or n_a <= 0 or len(band_imgs[0]) < n_s + n_c + n_a:
             return 0
         all_syms = band_imgs[0].get_chemical_symbols()
-        ref_syms = all_syms[n_s : n_s + n_c] if n_c > 0 else all_syms[:n_s]
+        ref_syms = support_reference_symbols(
+            all_syms,
+            n_slab=n_s,
+            n_core=n_c,
+            use_slab_when_no_core=True,
+        )
         d_core = mean_covalent_bond_length(ref_syms)
         ads_0 = np.asarray(
             band_imgs[0].get_positions()[n_s + n_c : n_s + n_c + n_a], dtype=float
@@ -268,6 +303,8 @@ def _prioritize_adsorbate_pairs_by_idpp(
         return 0 if centroid_hop <= 1.25 * d_core else 1
 
     ranked: list[tuple[tuple[int, float, float], int, int, int, list[Any]]] = []
+    energy_tracker = UnexpectedPairErrorTracker()
+    n_energy_ok = 0
     for (i, j, images), energies in zip(valid_pairs, band_energy_lists, strict=True):
         ref_prod_e = float(
             images[-1].info.get("scgo_frozen_core_product_energy", minima[j][0])
@@ -286,10 +323,12 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 energies,
                 reference_reactant_energy=float(minima[i][0]),
                 reference_product_energy=ref_prod_e,
-                min_saddle_prominence=float(neb_cfg.min_saddle_prominence),
-                max_spurious_barrier=float(neb_cfg.neb_max_spurious_barrier),
+                min_saddle_prominence=neb_cfg.min_saddle_prominence,
+                max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
             )
-        except (SCGOValidationError, ValueError, RuntimeError) as exc:
+        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+            raise
+        except SCGOValidationError as exc:
             logger.debug(
                 "Adsorbate pair %s_%s dropped during IDPP energy screen: %s",
                 i,
@@ -297,12 +336,35 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 exc,
             )
             continue
+        except _UNEXPECTED_PAIR_ERRORS as exc:
+            energy_tracker.record(exc)
+            logger.error(
+                "Unexpected error for adsorbate pair %s_%s during IDPP energy screen: %s: %s",
+                i,
+                j,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            release_gpu_memory(logger=logger)
+            continue
+        n_energy_ok += 1
         priority = idpp_band_optimization_priority(
-            energies, min_saddle_prominence=float(neb_cfg.min_saddle_prominence)
+            energies,
+            min_saddle_prominence=(
+                0.0
+                if neb_cfg.min_saddle_prominence is None
+                else float(neb_cfg.min_saddle_prominence)
+            ),
         )
         if priority[0] <= 0:
             continue
         ranked.append((priority, _reposition_hop_bucket(images), i, j, images))
+
+    energy_tracker.raise_if_all_failed(
+        n_energy_ok + energy_tracker.count,
+        label="IDPP energy screen",
+    )
 
     ranked.sort(
         key=lambda item: (
@@ -342,6 +404,7 @@ def _backfill_pairs_by_geometry(
 ) -> list[tuple[int, int, list[Any]]]:
     """CPU-only geometry backfill collecting up to ``max_pairs`` valid IDPP bands."""
     kept: list[tuple[int, int, list[Any]]] = []
+    backfill_tracker = UnexpectedPairErrorTracker()
     for i, j in pairs:
         try:
             images = _build_validated_neb_band_from_cfg(
@@ -352,7 +415,9 @@ def _backfill_pairs_by_geometry(
                 verbosity=verbosity,
                 calculator=calculator,
             )
-        except (SCGOValidationError, ValueError, RuntimeError) as exc:
+        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+            raise
+        except SCGOValidationError as exc:
             logger.debug(
                 "Pair %s_%s dropped during CPU geometry backfill: %s",
                 i,
@@ -360,9 +425,25 @@ def _backfill_pairs_by_geometry(
                 exc,
             )
             continue
+        except _UNEXPECTED_PAIR_ERRORS as exc:
+            backfill_tracker.record(exc)
+            logger.error(
+                "Unexpected error for pair %s_%s during CPU geometry backfill: %s: %s",
+                i,
+                j,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            release_gpu_memory(logger=logger)
+            continue
         kept.append((i, j, images))
         if len(kept) >= int(max_pairs):
             break
+    backfill_tracker.raise_if_all_failed(
+        len(kept) + backfill_tracker.count,
+        label="CPU geometry backfill",
+    )
     return kept
 
 
@@ -380,52 +461,28 @@ def _run_serial_neb_search(
     write_timing_json: bool = False,
     prebuilt_bands: dict[tuple[int, int], list[Any]] | None = None,
     relaxer: Any | None = None,
+    require_first_order_saddle: bool | None = None,
+    hessian_max_mobile: int | None | _Unset = _UNSET,
 ) -> list[dict[str, Any]]:
     """Run NEBs sequentially via :func:`find_transition_state`.
 
-    Without TorchSim a fresh ASE calculator is built for each pair; the TorchSim
-    path instead shares one ``TorchSimBatchRelaxer`` across all pairs (reusing
-    ``relaxer`` when supplied by the caller).
+    Without TorchSim a single ASE calculator is built and reused across pairs;
+    the TorchSim path instead shares one ``TorchSimBatchRelaxer`` across all
+    pairs (reusing ``relaxer`` when supplied by the caller).
     ``prebuilt_bands`` maps ``(i, j)`` to IDPP-screen images (with cached forces)
     so NEB can skip a second interpolation and single-point.
     """
     ts_results: list[dict[str, Any]] = []
-    torchsim_params = neb_cfg.torchsim_params or {}
     system_type = neb_cfg.system_type
+    eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
+        neb_cfg, require_first_order_saddle, hessian_max_mobile
+    )
+    error_tracker = UnexpectedPairErrorTracker()
 
     shared_relaxer = relaxer
     owns_relaxer = False
     if use_torchsim and shared_relaxer is None:
-        from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-        sample_mob_syms = (
-            minima[0][1].get_chemical_symbols()[max(0, int(neb_cfg.n_slab)) :]
-            if minima
-            else []
-        )
-        _default_imgs, _spring_f, neb_steps_i = resolve_neb_band_params(
-            neb_n_images=neb_cfg.neb_n_images,
-            neb_spring_constant=neb_cfg.neb_spring_constant,
-            neb_steps=neb_cfg.neb_steps,
-            system_type=system_type,
-            n_slab=neb_cfg.n_slab,
-            fmax=float(neb_cfg.neb_fmax),
-            mobile_symbols=sample_mob_syms,
-        )
-        tp_clean = dict(torchsim_params)
-        if is_auto_sentinel(tp_clean.get("max_steps")):
-            tp_clean["max_steps"] = int(neb_steps_i)
-        if (
-            neb_cfg.parallel_neb_max_batch_atoms is not None
-            and int(neb_cfg.parallel_neb_max_batch_atoms) > 0
-        ):
-            tp_clean.setdefault(
-                "expected_max_atoms", int(neb_cfg.parallel_neb_max_batch_atoms)
-            )
-            tp_clean.setdefault(
-                "max_atoms_to_try", int(neb_cfg.parallel_neb_max_batch_atoms)
-            )
-        shared_relaxer = TorchSimBatchRelaxer(**tp_clean)
+        shared_relaxer = build_ts_torchsim_relaxer(neb_cfg=neb_cfg, minima=minima)
         owns_relaxer = True
 
     shared_ase_calc: Any = None
@@ -449,6 +506,7 @@ def _run_serial_neb_search(
                 system_type=system_type,
                 ts_target_mode=neb_cfg.ts_target_mode,
                 freeze_core_geometry=neb_cfg.freeze_core_geometry,
+                require_first_order_saddle=eff_require_first_order_saddle,
             )
             if resumed is not None:
                 log_info_v(
@@ -471,27 +529,52 @@ def _run_serial_neb_search(
 
             try:
                 react_ep, prod_ep = prepare_neb_endpoints(atoms_i, atoms_j, neb_cfg)
-            except (ValueError, SCGOValidationError) as e:
-                skipped = make_ts_result_from_config(
+            except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+                raise
+            except SCGOValidationError as e:
+                skipped = record_skipped_pair(
                     neb_cfg,
-                    pair_id=pair_id,
-                    use_torchsim=use_torchsim,
-                    reactant_energy=energy_i,
-                    product_energy=energy_j,
-                    error=str(e),
-                )
-                skipped["status"] = "skipped"
-                record_pair_result(
-                    skipped,
                     minima,
                     i,
                     j,
                     pair_dir=pair_dir,
                     pair_id=pair_id,
-                    system_type=system_type,
-                    save=False,
+                    reactant_energy=energy_i,
+                    product_energy=energy_j,
+                    error=str(e),
+                    use_torchsim=use_torchsim,
+                    verbosity=verbosity,
+                    save_fn=save_neb_result,
                 )
                 ts_results.append(skipped)
+                continue
+            except _UNEXPECTED_PAIR_ERRORS as e:
+                error_tracker.record(e)
+                logger.error(
+                    "Unexpected error preparing NEB endpoints for pair %s: %s: %s",
+                    pair_id,
+                    type(e).__name__,
+                    e,
+                    exc_info=True,
+                )
+                release_gpu_memory(logger=logger)
+                ts_results.append(
+                    record_skipped_pair(
+                        neb_cfg,
+                        minima,
+                        i,
+                        j,
+                        pair_dir=pair_dir,
+                        pair_id=pair_id,
+                        reactant_energy=energy_i,
+                        product_energy=energy_j,
+                        error=str(e),
+                        use_torchsim=use_torchsim,
+                        verbosity=verbosity,
+                        save_fn=save_neb_result,
+                        status="failed",
+                    )
+                )
                 continue
 
             calculator: Any = None
@@ -529,16 +612,35 @@ def _run_serial_neb_search(
                     write_timing_json=write_timing_json,
                     neb_cfg=neb_cfg,
                     prebuilt_images=prebuilt_for_pair,
+                    require_first_order_saddle=eff_require_first_order_saddle,
+                    hessian_max_mobile=eff_hessian_max_mobile,
                 )
-            except (SCGOValidationError, ValueError, RuntimeError) as e:
+                unexpected_err = result.pop("_unexpected_error", None)
+                if isinstance(unexpected_err, Exception):
+                    error_tracker.record(unexpected_err)
+            except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+                raise
+            except SCGOValidationError as e:
+                result = make_ts_result_from_config(
+                    neb_cfg,
+                    pair_id=pair_id,
+                    use_torchsim=use_torchsim,
+                    reactant_energy=energy_i,
+                    product_energy=energy_j,
+                    error=str(e),
+                )
+                result["status"] = "skipped"
+            except _UNEXPECTED_PAIR_ERRORS as e:
+                error_tracker.record(e)
                 logger.error(
                     "Unexpected error while finding TS for pair %s: %s: %s",
                     pair_id,
                     type(e).__name__,
                     e,
+                    exc_info=True,
                 )
+                release_gpu_memory(logger=logger)
                 if is_cuda_oom_error(e):
-                    release_gpu_memory(logger=logger)
                     logger.warning(
                         "Detected CUDA OOM for pair %s; freed cached GPU memory",
                         pair_id,
@@ -551,13 +653,12 @@ def _run_serial_neb_search(
                     product_energy=energy_j,
                     error=str(e),
                 )
+                result["status"] = "failed"
             finally:
                 _detach_calc(react_ep)
                 _detach_calc(prod_ep)
 
-            _detach_calc(result.get("transition_state"))
-            _detach_calc(result.get("reactant_structure"))
-            _detach_calc(result.get("product_structure"))
+            _detach_result_calculators(result)
             record_pair_result(
                 result,
                 minima,
@@ -583,6 +684,7 @@ def _run_serial_neb_search(
         verbosity=verbosity,
         run_dir=str(run_dir),
     )
+    error_tracker.raise_if_all_attempted_failed(ts_results, label="TS")
     return ts_results
 
 
@@ -719,10 +821,10 @@ def run_transition_state_search(
     similarity_pair_cor_max: float | str | None = "auto",
     ts_target_mode: ClusterAdsorbateTargetMode | str | None = "any",
     freeze_core_geometry: bool = False,
-    pair_core_rms_min: float | str | None = None,
-    pair_core_rms_max: float | str | None = None,
-    pair_ads_hop_min: float | str | None = None,
-    pair_ads_hop_max: float | str | None = None,
+    pair_core_rms_min: float | str | None | _Unset = _UNSET,
+    pair_core_rms_max: float | str | None | _Unset = _UNSET,
+    pair_ads_hop_min: float | str | None | _Unset = _UNSET,
+    pair_ads_hop_max: float | str | None | _Unset = _UNSET,
     pair_score_gap_center: float | str | None = None,
     pair_score_gap_width: float | str | None = None,
     pair_score_cum_scale: float | str | None = None,
@@ -742,16 +844,15 @@ def run_transition_state_search(
     neb_perturb_sigma: float | None = None,
     neb_interpolation_mic: bool | None = None,
     neb_surface_cell_remap: bool | None = None,
-    neb_surface_lattice_rotation: bool | None = None,
     neb_surface_max_lattice_shift: int | None = None,
     neb_tangent_method: str = DEFAULT_NEB_TANGENT_METHOD,
-    max_endpoint_mismatch: float | str | None = None,
+    max_endpoint_mismatch: float | str | None | _Unset = _UNSET,
     neb_prescreen_clash_distance: float | None = None,
-    min_saddle_prominence: float | None = None,
-    neb_max_spurious_barrier: float | None = None,
+    min_saddle_prominence: float | None | _Unset = _UNSET,
+    neb_max_spurious_barrier: float | None | _Unset = _UNSET,
     binding_penetration_tolerance_a: float | None = None,
     layer_cluster_threshold_ang: float | str | None = None,
-    neb_interpolation_bond_tolerance_a: float | None = None,
+    neb_interpolation_bond_tolerance_a: float | None | _Unset = _UNSET,
     use_torchsim: bool = False,
     use_parallel_neb: bool | None = None,
     parallel_neb_max_bands: int | None = None,
@@ -774,6 +875,8 @@ def run_transition_state_search(
     allow_adsorbate_surface_detachment: bool = False,
     enforce_adsorbate_subgraph_integrity: bool = True,
     run_id: str | None = None,
+    require_first_order_saddle: bool = True,
+    hessian_max_mobile: int | None = HESSIAN_MAX_MOBILE,
 ) -> list[dict[str, Any]]:
     """Run transition state search for clusters of given composition.
 
@@ -885,6 +988,8 @@ def run_transition_state_search(
     """
     configure_logging(verbosity)
     release_gpu_memory(logger=logger)
+    adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
+    hessian_max_mobile = resolve_hessian_max_mobile(hessian_max_mobile)
 
     connectivity_factor = resolve_connectivity_factor(
         connectivity_factor,
@@ -893,80 +998,79 @@ def run_transition_state_search(
     )
 
     system_policy = get_system_policy(system_type)
-    ts_defaults = get_ts_defaults(system_type)
-    # Direct callers omitting NEB knobs resolve them from the same per-system
-    # presets that ``get_ts_search_params`` / ``coerce_ts_params_to_runner_kwargs``
-    # use, so a bare ``run_transition_state_search(...)`` call no longer runs
-    # with hardcoded signature defaults (k=0.1, steps="auto", ...).
-    if neb_n_images is None:
-        raw_imgs = ts_defaults["neb_n_images"]
-        neb_n_images = raw_imgs if isinstance(raw_imgs, str) else int(raw_imgs)
-    if neb_spring_constant is None:
-        raw_k = ts_defaults["neb_spring_constant"]
-        neb_spring_constant = raw_k if isinstance(raw_k, str) else float(raw_k)
-    if neb_fmax is None:
-        neb_fmax = float(ts_defaults["neb_fmax"])
-    if neb_steps is None:
-        neb_steps = ts_defaults["neb_steps"]
-    if max_endpoint_mismatch is None:
-        max_endpoint_mismatch = ts_defaults["max_endpoint_mismatch"]
-    if parallel_neb_max_batch_atoms is None and "parallel_neb_max_batch_atoms" in (
-        params or {}
-    ):
-        parallel_neb_max_batch_atoms = None
-    elif parallel_neb_max_batch_atoms is None:
-        parallel_neb_max_batch_atoms = ts_defaults.get("parallel_neb_max_batch_atoms")
-    resolved_batch_atoms = resolve_parallel_neb_batch_atoms(
-        parallel_neb_max_batch_atoms
+    # Direct callers omitting NEB knobs resolve them through the same shared
+    # per-system preset resolver used by ``coerce_ts_params_to_runner_kwargs``.
+    resolved_knobs = resolve_ts_neb_knobs(
+        system_type,
+        {
+            "neb_n_images": neb_n_images,
+            "neb_spring_constant": neb_spring_constant,
+            "neb_fmax": neb_fmax,
+            "neb_steps": neb_steps,
+            "max_endpoint_mismatch": max_endpoint_mismatch,
+            "parallel_neb_max_batch_atoms": parallel_neb_max_batch_atoms,
+            "neb_climb": neb_climb,
+            "neb_interpolation_method": neb_interpolation_method,
+            "neb_align_endpoints": neb_align_endpoints,
+            "neb_perturb_sigma": neb_perturb_sigma,
+            "neb_interpolation_mic": neb_interpolation_mic,
+            "neb_surface_cell_remap": neb_surface_cell_remap,
+            "neb_surface_max_lattice_shift": neb_surface_max_lattice_shift,
+            "neb_prescreen_clash_distance": neb_prescreen_clash_distance,
+            "min_saddle_prominence": min_saddle_prominence,
+            "neb_max_spurious_barrier": neb_max_spurious_barrier,
+            "binding_penetration_tolerance_a": binding_penetration_tolerance_a,
+            "layer_cluster_threshold_ang": layer_cluster_threshold_ang,
+            "neb_interpolation_bond_tolerance_a": neb_interpolation_bond_tolerance_a,
+        },
+        unset_token=_UNSET,
     )
+
+    def _opt_float(val: Any) -> float | None:
+        return None if val is None else float(val)
+
+    neb_n_images = (
+        resolved_knobs["neb_n_images"]
+        if isinstance(resolved_knobs["neb_n_images"], str)
+        else int(resolved_knobs["neb_n_images"])
+    )
+    neb_spring_constant = (
+        resolved_knobs["neb_spring_constant"]
+        if isinstance(resolved_knobs["neb_spring_constant"], str)
+        else float(resolved_knobs["neb_spring_constant"])
+    )
+    neb_fmax = float(resolved_knobs["neb_fmax"])
+    neb_steps = resolved_knobs["neb_steps"]
+    resolved_max_endpoint_mismatch: float | str | None = resolved_knobs[
+        "max_endpoint_mismatch"
+    ]
+    resolved_batch_atoms: int | None = resolved_knobs["parallel_neb_max_batch_atoms"]
     parallel_neb_max_batch_atoms = resolved_batch_atoms
-    if neb_climb is None:
-        neb_climb = bool(ts_defaults["neb_climb"])
-    if neb_interpolation_method is None:
-        neb_interpolation_method = str(ts_defaults["neb_interpolation_method"])
-    if neb_align_endpoints is None:
-        neb_align_endpoints = bool(ts_defaults["neb_align_endpoints"])
-    if neb_perturb_sigma is None:
-        neb_perturb_sigma = float(ts_defaults["neb_perturb_sigma"])
-    if neb_interpolation_mic is None:
-        neb_interpolation_mic = bool(ts_defaults["neb_interpolation_mic"])
-    if neb_surface_cell_remap is None:
-        neb_surface_cell_remap = bool(ts_defaults["neb_surface_cell_remap"])
-    if neb_surface_lattice_rotation is None:
-        neb_surface_lattice_rotation = bool(ts_defaults["neb_surface_lattice_rotation"])
-    if neb_surface_max_lattice_shift is None:
-        neb_surface_max_lattice_shift = int(
-            ts_defaults["neb_surface_max_lattice_shift"]
-        )
-    if neb_prescreen_clash_distance is None:
-        neb_prescreen_clash_distance = float(
-            ts_defaults["neb_prescreen_clash_distance"]
-        )
-    if min_saddle_prominence is None:
-        min_saddle_prominence = float(ts_defaults["min_saddle_prominence"])
-    if neb_max_spurious_barrier is None:
-        neb_max_spurious_barrier = float(ts_defaults["neb_max_spurious_barrier"])
-    if binding_penetration_tolerance_a is None:
-        binding_penetration_tolerance_a = float(
-            ts_defaults["binding_penetration_tolerance_a"]
-        )
-    if layer_cluster_threshold_ang is None:
-        layer_cluster_threshold_ang = ts_defaults["layer_cluster_threshold_ang"]
-    resolved_layer_thresh = resolve_layer_cluster_threshold(layer_cluster_threshold_ang)
-    layer_cluster_threshold_ang = (
-        "auto" if resolved_layer_thresh is None else resolved_layer_thresh
+    neb_climb = bool(resolved_knobs["neb_climb"])
+    neb_interpolation_method = str(resolved_knobs["neb_interpolation_method"])
+    neb_align_endpoints = bool(resolved_knobs["neb_align_endpoints"])
+    neb_perturb_sigma = float(resolved_knobs["neb_perturb_sigma"])
+    neb_interpolation_mic = bool(resolved_knobs["neb_interpolation_mic"])
+    neb_surface_cell_remap = bool(resolved_knobs["neb_surface_cell_remap"])
+    neb_surface_max_lattice_shift = int(resolved_knobs["neb_surface_max_lattice_shift"])
+    neb_prescreen_clash_distance = float(resolved_knobs["neb_prescreen_clash_distance"])
+    resolved_min_saddle_prominence = _opt_float(resolved_knobs["min_saddle_prominence"])
+    resolved_max_spurious_barrier = _opt_float(
+        resolved_knobs["neb_max_spurious_barrier"]
     )
-    if neb_interpolation_bond_tolerance_a is None:
-        neb_interpolation_bond_tolerance_a = float(
-            ts_defaults["neb_interpolation_bond_tolerance_a"]
-        )
-    if is_auto_sentinel(energy_gap_threshold, include_none=True):
+    binding_penetration_tolerance_a = float(
+        resolved_knobs["binding_penetration_tolerance_a"]
+    )
+    layer_cluster_threshold_ang = resolved_knobs["layer_cluster_threshold_ang"]
+    resolved_bond_tolerance_a = _opt_float(
+        resolved_knobs["neb_interpolation_bond_tolerance_a"]
+    )
+    if energy_gap_threshold is None or is_auto_sentinel(energy_gap_threshold):
         energy_gap_threshold = default_energy_gap_threshold(
             system_policy.has_adsorbate,
             system_type=system_type,
         )
     else:
-        assert energy_gap_threshold is not None
         energy_gap_threshold = float(energy_gap_threshold)
     validate_composition(
         composition,
@@ -987,7 +1091,10 @@ def run_transition_state_search(
         _validate_safe_id(str(run_id).strip(), "run_id")
     adsorbate_composition = list(composition)
     if system_policy.uses_surface:
-        assert surface_config is not None
+        if surface_config is None:
+            raise SCGOValidationError(
+                f"surface_config is required for system_type={system_type!r}"
+            )
         composition = full_adsorbate_slab_composition(
             adsorbate_composition, surface_config
         )
@@ -1004,13 +1111,9 @@ def run_transition_state_search(
         )
     if not system_policy.uses_surface:
         neb_surface_cell_remap = False
-        neb_surface_lattice_rotation = False
     else:
         neb_surface_cell_remap = (
             system_policy.neb_surface_cell_remap and neb_surface_cell_remap
-        )
-        neb_surface_lattice_rotation = (
-            system_policy.neb_surface_lattice_rotation and neb_surface_lattice_rotation
         )
     neb_n_slab = (
         len(surface_config.slab)
@@ -1026,7 +1129,8 @@ def run_transition_state_search(
         from scgo.surface.partition import prepare_slab_search_surface_config
 
         surface_config, slab_search_partition = prepare_slab_search_surface_config(
-            surface_config
+            surface_config,
+            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
         )
         # Match GA: fixed bottom layers are the NEB ``n_slab`` prefix; top
         # layers (+ adsorbates) remain mobile.
@@ -1035,7 +1139,6 @@ def run_transition_state_search(
         system_type,
         adsorbate_composition,
         adsorbate_definition,
-        neb_align_endpoints=neb_align_endpoints,
     )
     rng = ensure_rng(seed)
 
@@ -1083,12 +1186,12 @@ def run_transition_state_search(
         str(minima_dir), composition, prefer_final_unique=True
     )
     loaded_minima_preview = minima_by_formula.get(formula, [])
-    if adsorbate_composition:
-        mobile_ts_symbols = list(adsorbate_composition)
-    elif loaded_minima_preview and len(loaded_minima_preview[0][1]) > neb_n_slab:
+    if loaded_minima_preview and len(loaded_minima_preview[0][1]) > neb_n_slab:
         mobile_ts_symbols = list(
             loaded_minima_preview[0][1].get_chemical_symbols()[neb_n_slab:]
         )
+    elif adsorbate_composition:
+        mobile_ts_symbols = list(adsorbate_composition)
     else:
         mobile_ts_symbols = list(composition[neb_n_slab:])
 
@@ -1110,30 +1213,19 @@ def run_transition_state_search(
             mobile_symbols=mobile_ts_symbols,
         )
     )
-    if is_auto_sentinel(neb_steps, include_none=True):
-        neb_steps = resolved_steps_default
     if is_auto_sentinel(neb_spring_constant):
         neb_spring_constant = resolved_spring_default
 
     torchsim_params = {} if torchsim_params is None else dict(torchsim_params)
     raw_ts_max_steps = torchsim_params.get("max_steps")
     if is_auto_sentinel(raw_ts_max_steps, include_none=True):
-        torchsim_params["max_steps"] = int(neb_steps)
-    # Preset default: TorchSim float32 for the TS path (much faster FP32/TF32
-    # GPU kernels). Callers may override torchsim_params["dtype"] before this
-    # point; only set it when unset to avoid clobbering an explicit choice.
-    if use_torchsim and "dtype" not in torchsim_params:
-        import torch
-
-        torchsim_params["dtype"] = torch.float32
+        torchsim_params["max_steps"] = int(resolved_steps_default)
 
     run_context: dict[str, Any] = {
         "system_type": system_type,
         "calculator_name": calculator_name,
         "neb_fmax": neb_fmax,
-        "neb_steps_resolved": int(neb_steps)
-        if isinstance(neb_steps, int)
-        else neb_steps,
+        "neb_steps_resolved": int(resolved_steps_default),
         "neb_backend": "torchsim" if use_torchsim else "ase",
         "use_parallel_neb": use_parallel_neb,
         "parallel_neb_max_bands": parallel_neb_max_bands,
@@ -1146,11 +1238,12 @@ def run_transition_state_search(
         "neb_perturb_sigma": neb_perturb_sigma,
         "neb_interpolation_mic": neb_interpolation_mic,
         "neb_surface_cell_remap": neb_surface_cell_remap,
-        "neb_surface_lattice_rotation": neb_surface_lattice_rotation,
         "neb_surface_max_lattice_shift": neb_surface_max_lattice_shift,
         "neb_tangent_method": neb_tangent_method,
         "ts_target_mode": resolved_ts_target_mode,
         "freeze_core_geometry": bool(freeze_core_geometry),
+        "require_first_order_saddle": bool(require_first_order_saddle),
+        "hessian_max_mobile": hessian_max_mobile,
     }
     if surface_config is not None:
         run_context["surface_slab_constraints"] = surface_slab_constraint_summary(
@@ -1310,12 +1403,10 @@ def run_transition_state_search(
     if neb_align_endpoints:
         log_debug_v(
             logger,
-            "NEB endpoint alignment enabled (align=%s, mic=%s, cell_remap=%s, "
-            "lattice_rotation=%s)",
+            "NEB endpoint alignment enabled (align=%s, mic=%s, cell_remap=%s)",
             neb_align_endpoints,
             neb_interpolation_mic,
             neb_surface_cell_remap,
-            neb_surface_lattice_rotation,
             verbosity=verbosity,
         )
     _warn_on_surface_mobile_indices(minima, system_type=system_type, n_slab=neb_n_slab)
@@ -1323,7 +1414,7 @@ def run_transition_state_search(
     # Adsorbate: oversample for IDPP re-rank. Bare: select cap is the NEB budget.
     pair_select_cap = resolve_ts_pair_select_cap(
         max_pairs,
-        max_endpoint_mismatch=max_endpoint_mismatch,
+        max_endpoint_mismatch=resolved_max_endpoint_mismatch,
     )
     pairs = select_structure_pairs(
         minima,
@@ -1334,7 +1425,7 @@ def run_transition_state_search(
         surface_aware=bool(system_policy.uses_surface),
         use_mic=resolve_neb_mic(system_type),
         n_slab=neb_n_slab if neb_n_slab > 0 else None,
-        max_endpoint_mismatch=max_endpoint_mismatch,
+        max_endpoint_mismatch=resolved_max_endpoint_mismatch,
         adsorbate_aware=bool(system_policy.has_adsorbate),
         n_core_mobile=neb_n_core_m,
         n_adsorbate_mobile=neb_n_ads_m,
@@ -1362,55 +1453,6 @@ def run_transition_state_search(
         release_gpu_memory(logger=logger)
         return []
 
-    # The adsorbate IDPP priority screen needs a TorchSim relaxer, and the
-    # parallel NEB runner can reuse the same one. Build it at most once, and only
-    # when something will actually use it: the serial path builds and owns its own
-    # relaxer inside _run_serial_neb_search.
-    needs_idpp_screen = (
-        use_torchsim
-        and max_endpoint_mismatch is not None
-        and max_pairs is not None
-        and int(max_pairs) > 0
-        and len(pairs) > int(max_pairs)
-    )
-    shared_relaxer = None
-    if use_torchsim and (use_parallel_neb or needs_idpp_screen):
-        from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-        # Size the relaxer for the largest fused NEB force batch (mirrors the GO
-        # expected_max_atoms pattern) so the native autobatcher probe stays capped
-        # to the actual workload. coerce_ts_params_to_runner_kwargs normally injects
-        # these already; this covers direct callers. Native torch-sim estimation
-        # runs on the real batches, so no synthetic probe geometry is needed.
-        relaxer_params = dict(torchsim_params or {})
-        if is_auto_sentinel(relaxer_params.get("max_steps")):
-            sample_mob_syms = (
-                minima[0][1].get_chemical_symbols()[max(0, int(neb_n_slab)) :]
-                if minima
-                else []
-            )
-            _def_imgs, _def_k, resolved_steps_init = resolve_neb_band_params(
-                neb_n_images=neb_n_images,
-                neb_spring_constant=neb_spring_constant,
-                neb_steps=neb_steps,
-                system_type=system_type,
-                n_slab=neb_n_slab,
-                fmax=float(neb_fmax),
-                mobile_symbols=sample_mob_syms,
-            )
-            relaxer_params["max_steps"] = int(resolved_steps_init)
-        if (
-            parallel_neb_max_batch_atoms is not None
-            and int(parallel_neb_max_batch_atoms) > 0
-        ):
-            relaxer_params.setdefault(
-                "expected_max_atoms", int(parallel_neb_max_batch_atoms)
-            )
-            relaxer_params.setdefault(
-                "max_atoms_to_try", int(parallel_neb_max_batch_atoms)
-            )
-        shared_relaxer = TorchSimBatchRelaxer(**relaxer_params)
-
     neb_cfg = NebRunConfig(
         neb_n_images=neb_n_images,
         neb_spring_constant=neb_spring_constant,
@@ -1423,18 +1465,17 @@ def run_transition_state_search(
         neb_interpolation_mic=neb_interpolation_mic,
         neb_tangent_method=neb_tangent_method,
         neb_surface_cell_remap=neb_surface_cell_remap,
-        neb_surface_lattice_rotation=neb_surface_lattice_rotation,
         neb_surface_max_lattice_shift=neb_surface_max_lattice_shift,
         n_slab=neb_n_slab,
         n_core_mobile=neb_n_core_m,
         n_adsorbate_mobile=neb_n_ads_m,
         adsorbate_fragment_lengths=neb_ads_frag_lengths,
-        max_endpoint_mismatch=max_endpoint_mismatch,
+        max_endpoint_mismatch=resolved_max_endpoint_mismatch,
         neb_prescreen_clash_distance=neb_prescreen_clash_distance,
-        min_saddle_prominence=min_saddle_prominence,
-        neb_max_spurious_barrier=neb_max_spurious_barrier,
+        min_saddle_prominence=resolved_min_saddle_prominence,
+        neb_max_spurious_barrier=resolved_max_spurious_barrier,
         layer_cluster_threshold_ang=layer_cluster_threshold_ang,
-        neb_interpolation_bond_tolerance_a=neb_interpolation_bond_tolerance_a,
+        neb_interpolation_bond_tolerance_a=resolved_bond_tolerance_a,
         adsorbate_definition=adsorbate_definition,
         connectivity_factor=cast(ConnectivityFactorInput | None, connectivity_factor),
         allow_cluster_fragmentation=allow_cluster_fragmentation,
@@ -1444,147 +1485,193 @@ def run_transition_state_search(
         surface_config=surface_config,
         torchsim_params=torchsim_params,
         cluster_adsorbate_config=cluster_adsorbate_config,
-        parallel_neb_max_batch_atoms=parallel_neb_max_batch_atoms,
+        parallel_neb_max_batch_atoms=resolved_batch_atoms,
         ts_target_mode=resolved_ts_target_mode,
         freeze_core_geometry=bool(freeze_core_geometry),
-        pair_core_rms_min=pair_core_rms_min,
-        pair_core_rms_max=pair_core_rms_max,
-        pair_ads_hop_min=pair_ads_hop_min,
-        pair_ads_hop_max=pair_ads_hop_max,
+        pair_core_rms_min=(
+            None if isinstance(pair_core_rms_min, _Unset) else pair_core_rms_min
+        ),
+        pair_core_rms_max=(
+            None if isinstance(pair_core_rms_max, _Unset) else pair_core_rms_max
+        ),
+        pair_ads_hop_min=(
+            None if isinstance(pair_ads_hop_min, _Unset) else pair_ads_hop_min
+        ),
+        pair_ads_hop_max=(
+            None if isinstance(pair_ads_hop_max, _Unset) else pair_ads_hop_max
+        ),
+        require_first_order_saddle=bool(require_first_order_saddle),
+        hessian_max_mobile=hessian_max_mobile,
     )
 
-    prebuilt_bands: dict[tuple[int, int], list[Any]] = {}
-    if needs_idpp_screen:
-        assert max_pairs is not None
-        screened = _prioritize_adsorbate_pairs_by_idpp(
-            pairs,
-            minima,
-            max_pairs=int(max_pairs),
-            relaxer=shared_relaxer,
-            neb_cfg=neb_cfg,
-            rng=rng,
-            logger=logger,
-            verbosity=verbosity,
-        )
-
-        if not screened:
-            logger.error(
-                "No pairs survived IDPP priority screening for TS search. "
-                "Relax neb_prescreen_clash_distance=%.3f (covalent scale), "
-                "neb_max_spurious_barrier=%.2f eV, and/or "
-                "min_saddle_prominence=%.2f eV "
-                "(or raise max_pairs / inspect pair debug logs).",
-                neb_prescreen_clash_distance,
-                neb_max_spurious_barrier,
-                min_saddle_prominence,
-            )
-            del shared_relaxer
-            release_gpu_memory(logger=logger)
-            return []
-        pairs = [(i, j) for i, j, _images in screened]
-        prebuilt_bands = {(i, j): images for i, j, images in screened}
-    elif (
-        not use_torchsim
-        and max_endpoint_mismatch is not None
+    # The adsorbate IDPP priority screen needs a TorchSim relaxer, and the
+    # parallel NEB runner can reuse the same one. Build it at most once, and only
+    # when something will actually use it: the serial path builds and owns its own
+    # relaxer inside _run_serial_neb_search.
+    needs_idpp_screen = (
+        use_torchsim
+        and resolved_max_endpoint_mismatch is not None
         and max_pairs is not None
         and int(max_pairs) > 0
         and len(pairs) > int(max_pairs)
-    ):
-        backfill_calc = (
-            calculator_class(**calculator_kwargs) if freeze_core_geometry else None
-        )
-        geo_screened = _backfill_pairs_by_geometry(
-            pairs,
-            minima,
-            max_pairs=int(max_pairs),
-            neb_cfg=neb_cfg,
-            rng=rng,
-            logger=logger,
-            verbosity=verbosity,
-            calculator=backfill_calc,
-        )
-        if backfill_calc is not None:
-            del backfill_calc
-        if not geo_screened:
-            logger.error(
-                "No pairs survived CPU geometry screening for TS search. "
-                "Relax neb_prescreen_clash_distance=%.3f (covalent scale) "
-                "and/or max_endpoint_mismatch=%r "
-                "(or raise max_pairs / inspect pair debug logs).",
-                neb_prescreen_clash_distance,
-                max_endpoint_mismatch,
-            )
-            release_gpu_memory(logger=logger)
-            return []
-        pairs = [(i, j) for i, j, _images in geo_screened]
-        prebuilt_bands = {(i, j): images for i, j, images in geo_screened}
-    if max_pairs is not None and int(max_pairs) > 0:
-        pairs = pairs[: int(max_pairs)]
-        if prebuilt_bands:
-            prebuilt_bands = {
-                key: prebuilt_bands[key] for key in pairs if key in prebuilt_bands
-            }
+    )
+    shared_relaxer: Any = None
+    parallel_meta: dict[str, float] = {}
+    try:
+        if use_torchsim and (use_parallel_neb or needs_idpp_screen):
+            shared_relaxer = build_ts_torchsim_relaxer(neb_cfg=neb_cfg, minima=minima)
 
-    log_info_v(
-        logger,
-        "Selected %d structure pairs for TS search",
-        len(pairs),
+        prebuilt_bands: dict[tuple[int, int], list[Any]] = {}
+        if needs_idpp_screen and max_pairs is not None:
+            screened = _prioritize_adsorbate_pairs_by_idpp(
+                pairs,
+                minima,
+                max_pairs=int(max_pairs),
+                relaxer=shared_relaxer,
+                neb_cfg=neb_cfg,
+                rng=rng,
+                logger=logger,
+                verbosity=verbosity,
+            )
+
+            if not screened:
+                logger.error(
+                    "No pairs survived IDPP priority screening for TS search. "
+                    "Relax neb_prescreen_clash_distance=%.3f (covalent scale), "
+                    "neb_max_spurious_barrier=%r eV, and/or "
+                    "min_saddle_prominence=%r eV "
+                    "(or raise max_pairs / inspect pair debug logs).",
+                    neb_prescreen_clash_distance,
+                    resolved_max_spurious_barrier,
+                    resolved_min_saddle_prominence,
+                )
+                return []
+            pairs = [(i, j) for i, j, _images in screened]
+            prebuilt_bands = {(i, j): images for i, j, images in screened}
+        elif (
+            not use_torchsim
+            and resolved_max_endpoint_mismatch is not None
+            and max_pairs is not None
+            and int(max_pairs) > 0
+            and len(pairs) > int(max_pairs)
+        ):
+            backfill_calc = (
+                calculator_class(**calculator_kwargs) if freeze_core_geometry else None
+            )
+            geo_screened = _backfill_pairs_by_geometry(
+                pairs,
+                minima,
+                max_pairs=int(max_pairs),
+                neb_cfg=neb_cfg,
+                rng=rng,
+                logger=logger,
+                verbosity=verbosity,
+                calculator=backfill_calc,
+            )
+            if backfill_calc is not None:
+                del backfill_calc
+            if not geo_screened:
+                logger.error(
+                    "No pairs survived CPU geometry screening for TS search. "
+                    "Relax neb_prescreen_clash_distance=%.3f (covalent scale) "
+                    "and/or max_endpoint_mismatch=%r "
+                    "(or raise max_pairs / inspect pair debug logs).",
+                    neb_prescreen_clash_distance,
+                    resolved_max_endpoint_mismatch,
+                )
+                return []
+            pairs = [(i, j) for i, j, _images in geo_screened]
+            prebuilt_bands = {(i, j): images for i, j, images in geo_screened}
+        if max_pairs is not None and int(max_pairs) > 0:
+            pairs = pairs[: int(max_pairs)]
+            if prebuilt_bands:
+                prebuilt_bands = {
+                    key: prebuilt_bands[key] for key in pairs if key in prebuilt_bands
+                }
+
+        log_info_v(
+            logger,
+            "Selected %d structure pairs for TS search",
+            len(pairs),
+            verbosity=verbosity,
+        )
+
+        run_id = ensure_run_id(run_id, verbosity=verbosity, logger=logger)
+        run_id = _validate_safe_id(run_id, "run_id")
+        run_dir = _resolve_child_under(ts_results_root, run_id, "run_id")
+        ts_results_root.mkdir(parents=True, exist_ok=True)
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        save_run_dir_record(
+            str(run_dir),
+            run_id,
+            record={
+                "path_key": path_key_formula,
+                "composition": list(composition),
+                "formula": formula or path_key_formula,
+                "params": run_context,
+            },
+        )
+
+        t_ts0 = perf_counter()
+        if use_parallel_neb:
+            # Always use the parallel runner when requested; live VRAM atom batching
+            # (`parallel_neb_max_batch_atoms="auto"`) keeps large slab cells OOM-safe.
+            ts_results, parallel_meta = run_parallel_neb_search(
+                pairs,
+                minima,
+                neb_cfg=neb_cfg,
+                run_dir=run_dir,
+                rng=rng,
+                parallel_neb_max_bands=parallel_neb_max_bands,
+                relaxer=shared_relaxer,
+                verbosity=verbosity,
+                prebuilt_bands=prebuilt_bands or None,
+                require_first_order_saddle=require_first_order_saddle,
+                hessian_max_mobile=hessian_max_mobile,
+            )
+        else:
+            ts_results = _run_serial_neb_search(
+                pairs,
+                minima,
+                neb_cfg=neb_cfg,
+                run_dir=run_dir,
+                calculator_class=calculator_class,
+                calculator_kwargs=calculator_kwargs,
+                rng=rng,
+                use_torchsim=use_torchsim,
+                verbosity=verbosity,
+                write_timing_json=write_timing_json,
+                prebuilt_bands=prebuilt_bands or None,
+                relaxer=shared_relaxer,
+                require_first_order_saddle=require_first_order_saddle,
+                hessian_max_mobile=hessian_max_mobile,
+            )
+    finally:
+        shared_relaxer = None
+        release_gpu_memory(logger=logger)
+
+    _apply_surface_ts_geometry_gate(
+        ts_results,
+        surface_config=surface_config,
+        system_type=system_type,
+        adsorbate_definition=adsorbate_definition,
+        validation=StructureValidationPolicy(
+            connectivity_factor=connectivity_factor,
+            cluster_adsorbate_config=cluster_adsorbate_config,
+            allow_cluster_fragmentation=allow_cluster_fragmentation,
+            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+            enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+            binding_penetration_tolerance_a=binding_penetration_tolerance_a,
+            n_slab_deposit=(
+                int(slab_search_partition.n_fixed)
+                if slab_search_partition is not None
+                else None
+            ),
+        ),
+        run_dir=run_dir,
         verbosity=verbosity,
     )
-
-    run_id = ensure_run_id(run_id, verbosity=verbosity, logger=logger)
-    run_id = _validate_safe_id(run_id, "run_id")
-    run_dir = _resolve_child_under(ts_results_root, run_id, "run_id")
-    ts_results_root.mkdir(parents=True, exist_ok=True)
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    save_run_dir_record(
-        str(run_dir),
-        run_id,
-        record={
-            "path_key": path_key_formula,
-            "composition": list(composition),
-            "formula": formula or path_key_formula,
-            "params": run_context,
-        },
-    )
-
-    t_ts0 = perf_counter()
-    parallel_meta: dict[str, float] = {}
-    if use_parallel_neb:
-        # Always use the parallel runner when requested; live VRAM atom batching
-        # (`parallel_neb_max_batch_atoms="auto"`) keeps large slab cells OOM-safe.
-        ts_results, parallel_meta = run_parallel_neb_search(
-            pairs,
-            minima,
-            neb_cfg=neb_cfg,
-            run_dir=run_dir,
-            rng=rng,
-            parallel_neb_max_bands=parallel_neb_max_bands,
-            relaxer=shared_relaxer,
-            verbosity=verbosity,
-            prebuilt_bands=prebuilt_bands or None,
-        )
-        del shared_relaxer
-        release_gpu_memory(logger=logger)
-    else:
-        ts_results = _run_serial_neb_search(
-            pairs,
-            minima,
-            neb_cfg=neb_cfg,
-            run_dir=run_dir,
-            calculator_class=calculator_class,
-            calculator_kwargs=calculator_kwargs,
-            rng=rng,
-            use_torchsim=use_torchsim,
-            verbosity=verbosity,
-            write_timing_json=write_timing_json,
-            prebuilt_bands=prebuilt_bands or None,
-            relaxer=shared_relaxer,
-        )
-        if shared_relaxer is not None:
-            del shared_relaxer
-            release_gpu_memory(logger=logger)
 
     ts_phase_wall = perf_counter() - t_ts0
     neb_sum = float(parallel_meta.get("neb_batch_optimization_s", 0.0))
@@ -1625,28 +1712,6 @@ def run_transition_state_search(
             ),
         )
 
-    _apply_surface_ts_geometry_gate(
-        ts_results,
-        surface_config=surface_config,
-        system_type=system_type,
-        adsorbate_definition=adsorbate_definition,
-        validation=StructureValidationPolicy(
-            connectivity_factor=connectivity_factor,
-            cluster_adsorbate_config=cluster_adsorbate_config,
-            allow_cluster_fragmentation=allow_cluster_fragmentation,
-            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-            enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-            binding_penetration_tolerance_a=binding_penetration_tolerance_a,
-            n_slab_deposit=(
-                int(slab_search_partition.n_fixed)
-                if slab_search_partition is not None
-                else None
-            ),
-        ),
-        run_dir=run_dir,
-        verbosity=verbosity,
-    )
-
     save_transition_state_results(
         ts_results,
         str(ts_results_root),
@@ -1680,6 +1745,7 @@ def run_transition_state_search(
             surface_aware=system_policy.uses_surface,
             n_slab=neb_n_slab if neb_n_slab > 0 else None,
             path_key=path_key_formula,
+            require_first_order_saddle=require_first_order_saddle,
             **_block_dedupe_kwargs(ts_similarity_geo),
         )
 
@@ -1717,9 +1783,9 @@ def run_transition_state_campaign(
     ``{output_dir}/{path_key}_searches`` (or ``{path_key}_searches`` under the
     current working directory when ``output_dir`` is None). TS results are
     written to sibling ``{path_key}_ts_results/`` directories. Extra search/NEB
-    arguments are forwarded via ``ts_kwargs``. Failures for one composition never
-    abort the whole campaign — they are logged and that path key gets an empty
-    result list.
+    arguments are forwarded via ``ts_kwargs``. Upfront configuration errors fail
+    fast; recoverable per-composition failures are logged and mapped to an empty
+    result list without aborting the rest of the campaign.
     """
     configure_logging(verbosity)
 
@@ -1739,6 +1805,14 @@ def run_transition_state_campaign(
     surface_cfg = ts_kwargs.get("surface_config")
     if not isinstance(surface_cfg, SurfaceSystemConfig):
         surface_cfg = None
+    # Upfront config validation fails fast before the per-composition loop.
+    validate_system_type_settings(system_type=system_type, surface_config=surface_cfg)
+    if params is not None and (
+        not isinstance(params, dict) or "calculator" not in params
+    ):
+        raise SCGOValidationError(
+            "params must be a dict containing 'calculator' for run_transition_state_campaign."
+        )
 
     campaign_root = (
         str(Path(output_dir).expanduser().resolve()) if output_dir is not None else None
@@ -1779,13 +1853,15 @@ def run_transition_state_campaign(
                 **ts_kwargs,
             )
             campaign_results[path_key] = results
-        except (SCGOError, ValueError, RuntimeError, OSError) as exc:
+        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+            raise
+        except CAMPAIGN_RECOVERABLE_ERRORS as exc:
             logger.error(
                 "TS search campaign failed for %s: %s: %s",
                 path_key,
                 type(exc).__name__,
                 exc,
-                exc_info=(verbosity >= 2),
+                exc_info=True,
             )
             release_gpu_memory(logger=logger)
             campaign_results[path_key] = []

@@ -148,21 +148,38 @@ def test_direct_helper_auto_defaults_contract() -> None:
             assert params[key].default == val, f"{fn.__qualname__}.{key}"
 
 
-def test_torchsim_ga_params_stamps_surface_config_top_level_only() -> None:
+@pytest.mark.requires_mace
+def test_torchsim_ga_params_stamps_surface_config_top_level_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Surface builders put ``surface_config`` on the top-level dict, not in slots."""
+    import torch
     from ase.build import fcc111
+    from torch_sim.models.interface import ModelInterface
 
+    from scgo.calculators import torchsim_helpers as th
     from scgo.param_presets import get_torchsim_ga_params
     from scgo.surface.config import SurfaceSystemConfig
 
+    class _DummyMace(ModelInterface):  # type: ignore[misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+
+        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = kwargs
+            return {"energy": torch.zeros(state.n_systems)}
+
+    monkeypatch.setattr(th, "_load_default_mace_model", lambda *_a, **_k: _DummyMace())
+
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
-    try:
-        params = get_torchsim_ga_params(
-            system_type="surface_cluster", surface_config=cfg, seed=1
-        )
-    except Exception as exc:  # pragma: no cover
-        pytest.skip(f"TorchSim model load unavailable: {exc}")
+    params = get_torchsim_ga_params(
+        system_type="surface_cluster", surface_config=cfg, seed=1
+    )
     assert params["surface_config"] is cfg
     for algo in ("simple", "bh", "ga"):
         assert "surface_config" not in params["optimizer_params"][algo]
@@ -248,7 +265,8 @@ def test_get_minimal_ga_params_merged_with_defaults() -> None:
         else:
             assert merged_ga[key] == default_value
 
-    assert merged_ga["n_jobs_offspring"] == 1
+    assert merged["n_jobs"] == 1
+    assert merged_ga["n_jobs_offspring"] is None
 
 
 def test_initialize_params_deep_merge_user_overrides() -> None:
@@ -585,12 +603,18 @@ def test_get_diversity_params_sets_reference_db() -> None:
     assert diversity["diversity_update_interval"] == 2
 
 
-@pytest.mark.requires_uma
-def test_get_uma_ga_benchmark_params_structure() -> None:
-    fairchem = pytest.importorskip("fairchem")
-    if not hasattr(fairchem, "core"):
-        pytest.skip("fairchem.core not available")
-    params = _skip_if_model_unavailable(lambda: get_uma_ga_benchmark_params(seed=7))
+def test_get_uma_ga_benchmark_params_structure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("torch_sim")
+    import torch
+
+    from scgo.calculators import torchsim_helpers as th
+
+    monkeypatch.setattr(
+        th, "_load_default_fairchem_model", lambda **_k: torch.nn.Linear(1, 1)
+    )
+    params = get_uma_ga_benchmark_params(seed=7)
     assert params["calculator"] == "UMA"
     assert params["seed"] == 7
     assert params["optimizer_params"]["ga"]["relaxer"] is not None
@@ -993,7 +1017,8 @@ def test_get_low_effort_upet_ga_params_structure() -> None:
     assert ga["niter"] == 3
     assert ga["population_size"] == 13
     assert ga["niter_local_relaxation"] == 70
-    assert ga["n_jobs_population_init"] == 1
+    assert params["n_jobs"] == 1
+    assert ga["n_jobs_population_init"] is None
     assert ga["early_stopping_niter"] == 0
     assert ga["relaxer"] is not None
     assert ga["relaxer"].upet_model_name == "pet-mad-s"
@@ -1050,17 +1075,18 @@ def test_get_low_effort_uma_ga_params_structure() -> None:
     assert ga["niter"] == 3
     assert ga["population_size"] == 13
     assert ga["niter_local_relaxation"] == 70
-    assert ga["n_jobs_population_init"] == 1
+    assert params["n_jobs"] == 1
+    assert ga["n_jobs_population_init"] is None
     assert ga["early_stopping_niter"] == 0
     assert ga["relaxer"] is not None
     assert ga["relaxer"].fairchem_model_name == "uma-s-1p2p1"
 
 
-def test_low_effort_ts_search_params_upet_floors_neb_steps() -> None:
-    """UPET TS low-effort path returns the same floored neb_steps as MACE."""
+def test_low_effort_ts_search_params_upet_keeps_auto_neb_steps() -> None:
+    """UPET TS low-effort path preserves production neb_steps='auto' and caps max_pairs."""
     from scgo.param_presets import (
+        _LOW_EFFORT_TS_MAX_PAIRS,
         get_low_effort_ts_search_params,
-        low_effort_neb_steps,
     )
 
     mace = get_low_effort_ts_search_params(
@@ -1072,20 +1098,38 @@ def test_low_effort_ts_search_params_upet_floors_neb_steps() -> None:
         system_type="gas_cluster",
         seed=42,
     )
-    assert upet["neb_steps"] == low_effort_neb_steps("gas_cluster")
+    assert upet["neb_steps"] == "auto"
     assert upet["neb_steps"] == mace["neb_steps"]
+    assert upet["max_pairs"] == _LOW_EFFORT_TS_MAX_PAIRS
     assert upet["calculator"] == "UPET"
 
 
 def _skip_if_model_unavailable(
     get_params: Callable[[], Any],
 ) -> Any:
-    """Build params; skip the test if the relaxer model cannot load here."""
+    """Build params; skip only on genuine model-download / gated-HF unavailability."""
     pytest.importorskip("torch")
     try:
         return get_params()
-    except Exception as exc:  # pragma: no cover - env-dependent torch model load
+    except (ImportError, OSError, ConnectionError) as exc:  # pragma: no cover
         pytest.skip(f"TorchSim model load unavailable in this env: {exc}")
+    except RuntimeError as exc:  # pragma: no cover
+        msg = str(exc).lower()
+        if any(
+            token in msg
+            for token in (
+                "huggingface",
+                "hf_token",
+                "gated",
+                "unauthorized",
+                "401",
+                "403",
+                "connection",
+                "offline",
+            )
+        ):
+            pytest.skip(f"Model download/auth unavailable in this env: {exc}")
+        raise
 
 
 @pytest.mark.requires_mace

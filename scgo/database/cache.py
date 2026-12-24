@@ -25,6 +25,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
 
+from scgo.database.constants import DEFAULT_UNIFIED_CACHE_MAX_SIZE
 from scgo.exceptions import SCGOValidationError
 
 
@@ -47,7 +48,7 @@ class UnifiedCache:
         >>> cache.clear_namespace("namespace1")
     """
 
-    def __init__(self, max_size: int = 4096):
+    def __init__(self, max_size: int = DEFAULT_UNIFIED_CACHE_MAX_SIZE):
         """Initialize the unified cache.
 
         Args:
@@ -132,15 +133,16 @@ class UnifiedCache:
                 if inflight_ev is None:
                     ev = threading.Event()
                     self._inflight[cache_key] = ev
+                    owner = True
                 else:
-                    ev = None
+                    owner = False
 
-            if inflight_ev is not None:
-                inflight_ev.wait()
+            if not owner:
+                if inflight_ev is not None:
+                    inflight_ev.wait()
                 # Loop to re-check cache after waiter is signaled
                 continue
 
-            assert ev is not None
             # We are responsible for computing
             try:
                 value = compute_func()
@@ -187,7 +189,7 @@ _global_cache: UnifiedCache | None = None
 _global_cache_lock = threading.Lock()
 
 
-def get_global_cache(max_size: int = 4096) -> UnifiedCache:
+def get_global_cache(max_size: int = DEFAULT_UNIFIED_CACHE_MAX_SIZE) -> UnifiedCache:
     """Return the global cache singleton (``max_size`` applies on creation only)."""
     global _global_cache
     if _global_cache is None:

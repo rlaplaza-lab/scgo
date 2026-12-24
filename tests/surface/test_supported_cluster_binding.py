@@ -20,9 +20,11 @@ from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
+from scgo.surface.presets import make_graphite_surface_config
 from scgo.surface.validation import (
     _mobile_indices_touch_slab,
     _slab_surface_layer_indices,
+    resolve_slab_stacking_cutoff,
     validate_stored_mobile_partition_metadata,
     validate_stored_slab_adsorbate_metadata,
     validate_supported_cluster_deposit,
@@ -249,24 +251,28 @@ def test_validate_supported_cluster_deposit_flag_matrix(
             assert expect_msg.lower() in msg.lower(), msg
 
 
-def test_validate_structure_for_system_type_respects_connectivity_flags(
-    pt_slab: Atoms,
-) -> None:
+def test_validate_structure_for_system_type_respects_connectivity_flags() -> None:
+    from ase.build import fcc111
+
     from scgo.surface import make_surface_config
 
-    n_slab = len(pt_slab)
-    z_top = slab_surface_extreme(pt_slab, 2, upper=True)
-    xy = _top_xy(pt_slab)
+    wide_slab = fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
+    wide_slab.pbc = [True, True, False]
+    n_slab = len(wide_slab)
+    z_top = slab_surface_extreme(wide_slab, 2, upper=True)
+    cell_arr = wide_slab.cell.array
+    xy_a = np.zeros(2, dtype=float)
+    xy_b = (0.5 * cell_arr[0] + 0.5 * cell_arr[1])[:2]
     combined = _combined_with_mobile(
-        pt_slab,
+        wide_slab,
         [
-            [float(xy[0, 0]), float(xy[0, 1]), z_top + 2.3],
-            [float(xy[0, 0]), float(xy[0, 1]), z_top + 4.6],
-            [float(xy[-1, 0]), float(xy[-1, 1]), z_top + 2.3],
-            [float(xy[-1, 0]), float(xy[-1, 1]), z_top + 4.6],
+            [float(xy_a[0]), float(xy_a[1]), z_top + 2.3],
+            [float(xy_a[0]), float(xy_a[1]), z_top + 4.6],
+            [float(xy_b[0]), float(xy_b[1]), z_top + 2.3],
+            [float(xy_b[0]), float(xy_b[1]), z_top + 4.6],
         ],
     )
-    surface_config = make_surface_config(pt_slab, comparator_use_mic=False)
+    surface_config = make_surface_config(wide_slab, comparator_use_mic=False)
 
     with pytest.raises(SCGOValidationError, match="Mobile-region validation failed"):
         validate_structure_for_system_type(
@@ -505,7 +511,7 @@ def test_mobile_touch_slab_kdtree_matches_bruteforce() -> None:
     cf = 1.4
     symbols = combined.get_chemical_symbols()
     mobile_global = [n_slab]
-    slab_indices = list(range(n_slab))
+    slab_indices = _slab_surface_layer_indices(combined, n_slab, surface_normal_axis=2)
     touches, min_dist = _mobile_indices_touch_slab(
         combined,
         n_slab,
@@ -843,3 +849,135 @@ def test_validate_mobile_symbols_after_slab_prefix_rejects_wrong_block_order() -
     )
     with pytest.raises(SCGOValidationError, match="Mobile symbols mismatch"):
         validate_mobile_symbols_match_adsorbate_definition(combined, n_s, ad_def)
+
+
+def test_graphite_physisorbed_deposit_validation_and_narrow_cell_mic() -> None:
+    """Physisorbed Pt cluster on graphite validates; narrow-cell MIC finds contact."""
+    g_cfg = make_graphite_surface_config(slab_layers=2, slab_repeat_xy=3)
+    slab = g_cfg.slab.copy()
+    z_top = float(slab.positions[:, 2].max())
+    # Place Pt2 at 3.1 A above graphite (vdW physisorption, beyond Pt-C covalent ~2.54 A).
+    cluster = Atoms("Pt2", positions=[[1.5, 1.5, z_top + 3.1], [4.0, 1.5, z_top + 3.1]])
+    combined = slab + cluster
+    validate_structure_for_system_type(
+        combined,
+        system_type="surface_cluster",
+        surface_config=g_cfg,
+        n_slab=len(slab),
+    )
+
+    # Narrow cell with x-altitude = 1.5 A < 2.5 A cutoff: atom at x=0 touches image at x=3.0 (2 images away).
+    narrow_slab = Atoms(
+        "Pt",
+        positions=[[0.0, 0.0, 0.0]],
+        cell=[1.5, 10.0, 12.0],
+        pbc=(True, True, False),
+    )
+    narrow_combined = narrow_slab + Atoms("Pt", positions=[[0.0, 0.0, 2.4]])
+    touches, _d = _mobile_indices_touch_slab(
+        narrow_combined,
+        1,
+        [1],
+        connectivity_factor=1.2,
+        use_mic=True,
+        surface_normal_axis=2,
+    )
+    assert touches is True
+
+
+def test_resolve_slab_stacking_cutoff_metallic_requires_physisorbed_height_min(
+    pt_slab: Atoms,
+) -> None:
+    """Metallic Pt(111) keeps None even with large adsorption_height_max; height_min > cov triggers vdW."""
+    assert (
+        resolve_slab_stacking_cutoff(
+            pt_slab,
+            surface_normal_axis=2,
+            connectivity_factor=1.2,
+            use_mic=True,
+            mobile_symbols=["Pt"],
+            adsorption_height_min=1.5,
+            adsorption_height_max=4.0,
+        )
+        is None
+    )
+    cutoff = resolve_slab_stacking_cutoff(
+        pt_slab,
+        surface_normal_axis=2,
+        connectivity_factor=1.2,
+        use_mic=True,
+        mobile_symbols=["Pt"],
+        adsorption_height_min=4.0,
+        adsorption_height_max=5.0,
+    )
+    assert cutoff is not None and cutoff > 4.0
+
+
+def test_physisorbed_adsorbate_only_vs_detached_ads_on_vdw_slab() -> None:
+    """n_core_mobile=0 honors slab_stacking_cutoff_a; detached ads with n_core_mobile>0 require covalent contact."""
+    g_cfg = make_graphite_surface_config(slab_layers=2, slab_repeat_xy=3)
+    slab = g_cfg.slab.copy()
+    n_slab = len(slab)
+    z_top = float(slab.positions[:, 2].max())
+    cell_arr = slab.cell.array
+    xy_a = np.zeros(2, dtype=float)
+    xy_b = (0.5 * cell_arr[0] + 0.5 * cell_arr[1])[:2]
+
+    stack_cut = resolve_slab_stacking_cutoff(
+        slab,
+        surface_normal_axis=2,
+        connectivity_factor=1.2,
+        use_mic=True,
+        mobile_symbols=["O", "H"],
+    )
+    assert stack_cut is not None and stack_cut > 3.1
+
+    # Pure adsorbate-only (n_core_mobile=0): two physisorbed OH molecules at 3.0 A above graphite.
+    ads_only_mobile = Atoms(
+        "OHOH",
+        positions=[
+            [float(xy_a[0]), float(xy_a[1]), z_top + 3.0],
+            [float(xy_a[0]), float(xy_a[1]), z_top + 3.97],
+            [float(xy_b[0]), float(xy_b[1]), z_top + 3.0],
+            [float(xy_b[0]), float(xy_b[1]), z_top + 3.97],
+        ],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    ok_ads_only, msg_ads_only = validate_supported_cluster_deposit(
+        combine_slab_adsorbate(slab, ads_only_mobile),
+        n_slab,
+        surface_normal_axis=2,
+        use_mic=True,
+        n_core_mobile=0,
+        adsorbate_fragment_lengths=[2, 2],
+        validation=StructureValidationPolicy(allow_adsorbate_surface_detachment=True),
+        slab_stacking_cutoff_a=stack_cut,
+    )
+    assert ok_ads_only, msg_ads_only
+
+    # With a metal core (n_core_mobile > 0), a detached ads_only subgroup at vdW distance (3.0 A)
+    # still requires covalent slab contact and must be rejected.
+    core_and_detached_ads = Atoms(
+        "Pt2OH",
+        positions=[
+            [float(xy_a[0]), float(xy_a[1]), z_top + 3.0],
+            [float(xy_a[0]) + 2.5, float(xy_a[1]), z_top + 3.0],
+            [float(xy_b[0]), float(xy_b[1]), z_top + 3.0],
+            [float(xy_b[0]), float(xy_b[1]), z_top + 3.97],
+        ],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    ok_detached, msg_detached = validate_supported_cluster_deposit(
+        combine_slab_adsorbate(slab, core_and_detached_ads),
+        n_slab,
+        surface_normal_axis=2,
+        use_mic=True,
+        n_core_mobile=2,
+        adsorbate_fragment_lengths=[2],
+        validation=StructureValidationPolicy(allow_adsorbate_surface_detachment=True),
+        slab_stacking_cutoff_a=stack_cut,
+    )
+    assert not ok_detached
+    assert "Every mobile subgroup must touch the slab" in msg_detached

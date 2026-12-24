@@ -11,7 +11,7 @@ from ase import Atoms
 
 from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
-from scgo.symmetry.policy import _INFINITE_POINT_GROUPS, normalize_point_group
+from scgo.symmetry.policy import INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.system_types.composition import AdsorbateDefinition
 
 
@@ -125,11 +125,13 @@ def analyze_positions(
     """Analyze a bare Cartesian geometry (no slab/adsorbate context)."""
     tol_f = _validate_tol(tol)
     if len(atomic_numbers) == 0:
+        # Reserve "Kh" strictly for 1-atom spherical cores; an empty core has
+        # no point-group symmetry and must not vacuously satisfy target groups.
         return ClusterSymmetry(
-            point_group="Kh",
+            point_group="empty",
             order=0,
             symmetry_number=1,
-            subgroups=["C1", "Kh"],
+            subgroups=[],
             representative_indices=[],
             tol=tol_f,
             n_core=0,
@@ -150,7 +152,7 @@ def analyze_positions(
     pg = normalize_point_group(raw_pg) or "C1"
     subgroups = [normalize_point_group(s) or s for s in list(analysis.subgroups)]
     reps: list[int] = []
-    if int(analysis.order) > 0 and pg not in _INFINITE_POINT_GROUPS:
+    if int(analysis.order) > 0 and pg not in INFINITE_POINT_GROUPS:
         try:
             frag = analysis.fragmentation()
             reps = [int(i) for i in frag.representatives]
@@ -221,3 +223,37 @@ def molsymm_analysis_for_core(
     except RuntimeError as exc:
         raise SCGOValidationError(f"Point-group analysis failed: {exc}") from exc
     return analysis, start, end
+
+
+def _select_point_group_on_analysis(analysis: Any, point_group: str | None) -> None:
+    """Narrow ``analysis`` to ``point_group`` when it is a proper subgroup.
+
+    Matches raw subgroup labels case-insensitively via canonical normalization
+    and wraps ``molsymm`` ``RuntimeError`` into :class:`SCGOValidationError`.
+    """
+    req = normalize_point_group(point_group)
+    if req is None:
+        return
+    detected = normalize_point_group(str(analysis.point_group))
+    if req == detected:
+        return
+    matched_raw = next(
+        (
+            str(raw)
+            for raw in analysis.subgroups
+            if normalize_point_group(str(raw)) == req
+        ),
+        None,
+    )
+    if matched_raw is None:
+        raise SCGOValidationError(
+            f"Cannot select point group {req!r} on detected "
+            f"{analysis.point_group!r} (subgroups={list(analysis.subgroups)})."
+        )
+    try:
+        analysis.select_subgroup(matched_raw)
+    except RuntimeError as exc:
+        raise SCGOValidationError(
+            f"Failed to select subgroup {matched_raw!r} on detected "
+            f"{analysis.point_group!r}: {exc}"
+        ) from exc

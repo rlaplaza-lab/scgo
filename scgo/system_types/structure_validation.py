@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -29,8 +30,8 @@ class StructureValidationPolicy:
     binding_penetration_tolerance_a: float = 0.1
     n_slab_deposit: int | None = None
     target_point_group: str | None = None
-    symmetry_tol: float = 1e-3
-    symmetry_rmsd_max: float = 0.05
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX
 
     @classmethod
     def from_search_flags(
@@ -45,8 +46,8 @@ class StructureValidationPolicy:
         enforce_adsorbate_subgraph_integrity: bool,
         n_slab_deposit: int | None = None,
         target_point_group: str | None = None,
-        symmetry_tol: float = 1e-3,
-        symmetry_rmsd_max: float = 0.05,
+        symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     ) -> StructureValidationPolicy:
         """Build the policy shared by GA, basin hopping, and simple GO runners."""
         return cls(

@@ -7,13 +7,15 @@ everything into memory at once.
 from __future__ import annotations
 
 import contextlib
+import math
 import sqlite3
 from collections.abc import Generator
 from pathlib import Path
 
 from ase import Atoms
 
-from scgo.database.constants import SYSTEMS_JSON_COLUMN
+from scgo.database.constants import DEFAULT_STREAM_CHUNK_SIZE, SYSTEMS_JSON_COLUMN
+from scgo.database.sync import is_retryable_error
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.utils.helpers import extract_energy_from_atoms
@@ -31,8 +33,10 @@ def _yield_candidate(
 ) -> Generator[tuple[float, Atoms], None, None]:
     """Attach ``systems_row_id`` and yield ``(energy, candidate)`` if energy exists."""
     energy = extract_energy_from_atoms(candidate)
-    if energy is None:
-        logger.log(TRACE, "Skipping candidate id=%s: no energy", row_id)
+    if energy is None or not math.isfinite(energy):
+        logger.log(
+            TRACE, "Skipping candidate id=%s: missing or non-finite energy", row_id
+        )
         return
     try:
         set_tags(candidate, systems_row_id=row_id)
@@ -69,6 +73,10 @@ def _iter_via_get_atoms(
                     ValueError,
                     TypeError,
                 ) as row_exc:
+                    if isinstance(
+                        row_exc, sqlite3.OperationalError
+                    ) and is_retryable_error(row_exc):
+                        raise
                     logger.warning(
                         "Failed to fetch atoms id=%s from chunked stream: %s",
                         row_id,
@@ -101,7 +109,7 @@ def relaxed_rows_where_clause(
 def iter_relaxed_structures(
     da,
     db_path: Path,
-    chunk_size: int = 100,
+    chunk_size: int = DEFAULT_STREAM_CHUNK_SIZE,
     *,
     require_final_minimum: bool = False,
     exclude_transition_states: bool = False,
@@ -159,6 +167,10 @@ def iter_relaxed_structures(
                 TypeError,
                 AttributeError,
             ) as exc:
+                if isinstance(exc, sqlite3.OperationalError) and is_retryable_error(
+                    exc
+                ):
+                    raise
                 logger.warning(
                     "Failed projected stream query for %s (%s); "
                     "falling back to per-id get_atoms",
@@ -184,6 +196,10 @@ def iter_relaxed_structures(
                                 TypeError,
                                 AttributeError,
                             ) as exc:
+                                if isinstance(
+                                    exc, sqlite3.OperationalError
+                                ) and is_retryable_error(exc):
+                                    raise
                                 raw_id = values[0] if values else None
                                 logger.warning(
                                     "Failed to decode atoms id=%s from chunked stream: %s",

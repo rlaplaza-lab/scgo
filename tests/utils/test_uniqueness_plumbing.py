@@ -122,16 +122,28 @@ def test_diversity_scorer_weighted_slab_slices() -> None:
     assert score_moved_low < score_moved_uniform
     # Deposit-identical structure scores exactly zero at weight zero.
     assert scorer_low.score(ref_b) == pytest.approx(0.0)
+    # Deposit-distorted structure must score strictly positive even under scorer_low.
+    distorted = ref_a.copy()
+    dpos = distorted.get_positions()
+    dpos[9, 0] += 0.6
+    distorted.set_positions(dpos)
+    assert scorer_low.score(distorted) > 0.0
 
 
 def test_diversity_scorer_block_descriptors_match_comparator() -> None:
-    _, ref_b = _pt_support_plus_tetramer(None, tetramer_shift=1.0)
+    ref_a, ref_b = _pt_support_plus_tetramer(None, tetramer_shift=1.0)
     blocks = ComparatorBlocks.from_ranges([("mobile_slab", 0, 9), ("deposit", 9, 13)])
     comparator = PureInteratomicDistanceComparator(n_top=13, blocks=blocks)
     scorer = DiversityScorer([ref_b], comparator)
 
     assert comparator.get_differences(ref_b, ref_b) == (0.0, 0.0)
-    # Descriptor extraction must not raise and must stay length- and layout-stable.
+    assert scorer.score(ref_b) == pytest.approx(0.0)
+    cum_diff, _max_diff = comparator.get_differences(ref_b, ref_a)
+    assert cum_diff > 0.0
+    vec_score = scorer.score(ref_a)
+    pair_score = scorer._score_pairwise(ref_a)
+    assert vec_score > 0.0 and pair_score > 0.0
+    assert vec_score == pytest.approx(pair_score, rel=1e-12)
     desc, layout = scorer._atoms_to_descriptor_with_layout(ref_b)
     desc_copy, layout_copy = scorer._atoms_to_descriptor_with_layout(ref_b.copy())
     assert len(desc) == len(desc_copy)

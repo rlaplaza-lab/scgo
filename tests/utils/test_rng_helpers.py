@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from scgo.ase_ga_patches.mutations import (
-    CustomPermutationMutation,
+    PermutationMutation,
     RattleMutation,
 )
 from scgo.exceptions import SCGOValidationError
@@ -207,12 +207,12 @@ def test_mutation_constructors_reject_legacy_randomstate():
     with pytest.raises(
         SCGOValidationError, match="rng must be an instance of numpy.random.Generator"
     ):
-        CustomPermutationMutation(
+        PermutationMutation(
             n_top=2, system_type="gas_cluster", rng=_np.random.RandomState(1)
         )
 
 
-def test_ga_go_rejects_legacy_randomstate():
+def test_ga_go_rejects_legacy_randomstate(tmp_path):
     import numpy as _np
     from ase.calculators.emt import EMT
 
@@ -223,7 +223,7 @@ def test_ga_go_rejects_legacy_randomstate():
     ):
         ga_go(
             composition=["Pt", "Pt"],
-            output_dir=".",
+            output_dir=str(tmp_path),
             calculator=EMT(),
             niter=1,
             population_size=2,

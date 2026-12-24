@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -14,8 +14,6 @@ from scgo.utils.helpers import get_composition_counts
 
 if TYPE_CHECKING:
     from scgo.system_types import AdsorbateDefinition, SystemType
-
-WeightMode = Literal["adaptive", "static"]
 
 _EXPLORATORY_OPERATORS = frozenset(
     {
@@ -33,6 +31,8 @@ _EXPLORATORY_OPERATORS = frozenset(
     }
 )
 _LOCAL_OPERATORS = frozenset({"rattle", "breathing", "permutation"})
+_STATIC_DEFAULT_MUTATION_PROB: float = 0.2
+_ADAPTIVE_MUTATION_PROB_ANCHOR: float = 0.4
 
 _STAGNATION_BOOST_MULTIPLIERS: dict[str, float] = {
     "anisotropic_rattle": 1.25,
@@ -117,16 +117,23 @@ def _core_composition_for_weights(
     composition: list[str],
     has_adsorbate: bool,
     adsorbate_definition: AdsorbateDefinition | None,
+    *,
+    slab_is_search_target: bool = False,
 ) -> list[str]:
-    """Composition slice used for core structural and compositional DOFs."""
+    """Composition slice used for core / mobile-slab structural and compositional DOFs."""
     if has_adsorbate and adsorbate_definition is not None:
-        return [str(s) for s in adsorbate_definition.core_symbols]
+        if adsorbate_definition.core_symbols:
+            return [str(s) for s in adsorbate_definition.core_symbols]
+        if slab_is_search_target:
+            n_ads = len(adsorbate_definition.adsorbate_symbols)
+            n_slab_mob = max(0, len(composition) - n_ads)
+            return [str(s) for s in composition[:n_slab_mob]]
+        return []
     return [str(s) for s in composition]
 
 
 def _dof_operator_prior(
     system_type: SystemType,
-    mode: WeightMode,
     composition: list[str],
     adsorbate_definition: AdsorbateDefinition | None,
     *,
@@ -136,13 +143,15 @@ def _dof_operator_prior(
     from scgo.system_types import get_system_policy
 
     policy = get_system_policy(system_type)
-    is_adaptive = mode == "adaptive"
     is_surface = bool(policy.uses_surface)
     is_slab_target = bool(policy.slab_is_search_target)
     has_ads = bool(policy.has_adsorbate and adsorbate_definition is not None)
 
     core_comp = _core_composition_for_weights(
-        composition, policy.has_adsorbate, adsorbate_definition
+        composition,
+        policy.has_adsorbate,
+        adsorbate_definition,
+        slab_is_search_target=is_slab_target,
     )
     n_core = len(core_comp)
     h_comp = (
@@ -166,7 +175,9 @@ def _dof_operator_prior(
     # Effective DOF counts by physical channel
     n_eff_core = max(1, min(n_core, 16)) if not is_slab_target else 0
     n_eff_slab_mob = (
-        max(1, min(len(composition), 12)) if (is_slab_target and not has_ads) else 0
+        max(1, min(n_core if has_ads else len(composition), 12))
+        if is_slab_target and (not has_ads or n_core > 0)
+        else 0
     )
     d_core_trans = 3.0 * float(n_eff_core + n_eff_slab_mob)
     d_ads_internal = 1.5 * float(min(n_ads_atoms, 12))
@@ -182,35 +193,35 @@ def _dof_operator_prior(
 
     # 1. Local vibrational rattle (always registered)
     if is_slab_target and not has_ads:
-        # Bare surface search: rattle + in_plane_slide (+ permutation if alloy slab)
+        # Bare surface search: rattle + in_plane_slide (+ permutation & shell_swap if alloy slab)
         raw["rattle"] = 0.45 * d_core_trans
-        if is_adaptive:
-            raw["in_plane_slide"] = 0.55 * d_core_trans
+        raw["in_plane_slide"] = 0.55 * d_core_trans
         if use_permutation:
             raw["permutation"] = 0.55 * d_comp
+            raw["shell_swap"] = 0.35 * d_comp
         return _renormalize_weights(raw), use_permutation
 
     if is_slab_target and has_ads:
-        # Adsorbate on search-target slab (no metal cluster core)
+        # Adsorbate on search-target slab (+ alloy slab permutation & shell_swap if multimetallic)
         base_ads = max(6.0, d_ads_rigid + d_ads_internal)
         raw["rattle"] = 0.22 * base_ads
         raw["fragment_reposition"] = 0.68 * base_ads
-        if is_adaptive:
-            raw["in_plane_slide"] = 0.48 * base_ads
-            raw["in_plane_rotate"] = 0.20 * base_ads
-        return _renormalize_weights(raw), False
+        raw["in_plane_slide"] = 0.48 * base_ads
+        raw["in_plane_rotate"] = 0.20 * base_ads
+        if use_permutation:
+            raw["permutation"] = 0.45 * d_comp
+            raw["shell_swap"] = 0.30 * d_comp
+        return _renormalize_weights(raw), use_permutation
 
     # Cluster / supported-cluster / cluster+adsorbate systems
     vib_scale = max(3.0, d_core_trans + d_ads_internal)
-    raw["rattle"] = (0.34 if is_adaptive else 0.58) * vib_scale
-
-    if is_adaptive:
-        raw["anisotropic_rattle"] = 0.24 * vib_scale
-        raw["flattening"] = 0.24 * max(3.0, d_core_trans)
-        raw["rotational"] = 0.18 * max(3.0, d_core_trans)
-        raw["breathing"] = 0.09 * vib_scale
-        if is_surface or has_ads:
-            raw["mirror"] = 0.13 * max(3.0, d_core_trans)
+    raw["rattle"] = 0.34 * vib_scale
+    raw["anisotropic_rattle"] = 0.24 * vib_scale
+    raw["flattening"] = 0.24 * max(3.0, d_core_trans)
+    raw["rotational"] = 0.18 * max(3.0, d_core_trans)
+    raw["breathing"] = 0.09 * vib_scale
+    if is_surface or has_ads:
+        raw["mirror"] = 0.13 * max(3.0, d_core_trans)
 
     # Compositional alloy degrees of freedom (scales smoothly with Shannon entropy H_comp)
     if use_permutation:
@@ -232,7 +243,7 @@ def _dof_operator_prior(
             raw["fragment_reposition"] = ads_mass
 
     # Surface registry degrees of freedom (2 lateral + 1 azimuthal)
-    if is_adaptive and is_surface:
+    if is_surface:
         raw["in_plane_slide"] = (2.0 / 3.0) * d_surf_reg
         raw["in_plane_rotate"] = (1.0 / 3.0) * d_surf_reg
 
@@ -328,7 +339,8 @@ def _apply_stagnation_boost(
     factor = 1.0 + level * max(0.0, burst_multiplier - 1.0)
     for name, mult in _STAGNATION_BOOST_MULTIPLIERS.items():
         if name in boosted:
-            boosted[name] *= factor * mult
+            # Interpolate per-operator multiplier smoothly from 1.0 at level=0 to mult at level=1.
+            boosted[name] *= factor * (1.0 + level * (mult - 1.0))
 
     return _renormalize_weights(boosted)
 
@@ -452,27 +464,9 @@ def calculate_system_type_weights(
     *,
     allow_adsorbate_surface_detachment: bool = False,
 ) -> tuple[dict[str, float], bool]:
-    """Calculate adaptive DOF-derived operator weights from system type and composition."""
+    """Calculate DOF-derived operator weights from system type and composition."""
     return _dof_operator_prior(
         system_type,
-        "adaptive",
-        composition,
-        adsorbate_definition,
-        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-    )
-
-
-def _static_weights_for_system_type(
-    system_type: SystemType,
-    composition: list[str],
-    adsorbate_definition: AdsorbateDefinition | None,
-    *,
-    allow_adsorbate_surface_detachment: bool = False,
-) -> tuple[dict[str, float], bool]:
-    """Non-adaptive DOF-derived operator weights keyed by system type."""
-    return _dof_operator_prior(
-        system_type,
-        "static",
         composition,
         adsorbate_definition,
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
@@ -566,14 +560,14 @@ def get_adaptive_mutation_config(
         if exact_gas:
             operator_weights, use_permutation = dict(_EXACT_GAS_OPERATOR_WEIGHTS), False
         else:
-            operator_weights, use_permutation = _static_weights_for_system_type(
+            operator_weights, use_permutation = calculate_system_type_weights(
                 system_type,
                 comp_list,
-                adsorbate_definition,
+                adsorbate_definition=adsorbate_definition,
                 allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
             )
         default_static_prob = (
-            0.2
+            _STATIC_DEFAULT_MUTATION_PROB
             if base_mutation_probability is None
             else float(base_mutation_probability)
         )
@@ -618,7 +612,7 @@ def get_adaptive_mutation_config(
     caller_scale = (
         1.0
         if base_mutation_probability is None
-        else max(0.0, float(base_mutation_probability) / 0.4)
+        else max(0.0, float(base_mutation_probability) / _ADAPTIVE_MUTATION_PROB_ANCHOR)
     )
     final_mutation_prob = (
         size_params["mutation_probability"]
@@ -660,7 +654,9 @@ def get_adaptive_mutation_config(
         )
 
     if level > 0.0:
-        stagnation_prob_scale = 1.0 + level * (aggressive_burst_multiplier - 1.0)
+        stagnation_prob_scale = 1.0 + level * max(
+            0.0, aggressive_burst_multiplier - 1.0
+        )
         final_mutation_prob = float(
             np.clip(
                 final_mutation_prob * stagnation_prob_scale,

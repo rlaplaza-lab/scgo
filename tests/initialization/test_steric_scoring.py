@@ -11,7 +11,7 @@ from scgo.initialization import steric_scoring
 from scgo.initialization.steric_scoring import (
     _STERIC_BLMIN_CACHE,
     _STERIC_BLMIN_CACHE_MAX,
-    _blmin_matrix,
+    blmin_matrix,
     clear_steric_blmin_cache,
     get_blmin_distance,
     steric_deficit,
@@ -27,7 +27,7 @@ def _clean_cache():
 
 
 class TestBlminLookupAndMatrix:
-    """Unit tests for get_blmin_distance and _blmin_matrix."""
+    """Unit tests for get_blmin_distance and blmin_matrix."""
 
     def test_symmetric_lookup(self):
         blmin = {(78, 78): 2.0, (78, 79): 2.1, (79, 79): 2.2}
@@ -40,20 +40,20 @@ class TestBlminLookupAndMatrix:
 
     def test_empty_arrays_return_empty_matrix(self):
         blmin = {(78, 78): 2.0}
-        assert _blmin_matrix([], blmin).shape == (0, 0)
-        assert _blmin_matrix([78], blmin, []).shape == (1, 0)
-        assert _blmin_matrix([], blmin, [78]).shape == (0, 1)
+        assert blmin_matrix([], blmin).shape == (0, 0)
+        assert blmin_matrix([78], blmin, []).shape == (1, 0)
+        assert blmin_matrix([], blmin, [78]).shape == (0, 1)
 
     def test_matrix_symmetric_and_cross(self):
         blmin = {(78, 78): 2.0, (78, 79): 2.1, (79, 79): 2.3}
-        sym = _blmin_matrix([78, 79, 78], blmin)
+        sym = blmin_matrix([78, 79, 78], blmin)
         assert sym.shape == (3, 3)
         assert np.allclose(sym, sym.T)
         assert sym[0, 0] == pytest.approx(2.0)
         assert sym[0, 1] == pytest.approx(2.1)
         assert sym[1, 1] == pytest.approx(2.3)
 
-        cross = _blmin_matrix([78, 79], blmin, [79])
+        cross = blmin_matrix([78, 79], blmin, [79])
         assert cross.shape == (2, 1)
         assert np.allclose(cross, [[2.1], [2.3]])
 

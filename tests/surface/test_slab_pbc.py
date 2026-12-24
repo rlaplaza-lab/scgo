@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -377,3 +379,35 @@ def test_full_adsorbate_slab_composition_matches_ga_template_order() -> None:
     from_ga_style = list(slab.get_chemical_symbols()) + adsorbate
     assert full == from_ga_style
     assert get_cluster_formula(full) == get_cluster_formula(from_ga_style)
+
+
+def test_graphite_slab_pbc_and_1d_pbc_preservation() -> None:
+    slab = build_graphite_slab(layers=2, vacuum=10.0, repeat_xy=2)
+    assert list(slab.pbc) == [True, True, False]
+
+    wire = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[5.0, 10.0, 10.0])
+    wire.pbc = [True, False, False]
+    assert tuple(bool(x) for x in normalize_slab_pbc(wire).pbc) == (True, False, False)
+
+
+def test_surface_system_config_tilted_cell_vacuum_gap_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Tilted c-vector has norm ~14.4 Å, but perpendicular height is only 4.0 Å (< 6 Å).
+    slab = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.8, 0.0, 0.0],
+            [0.0, 2.8, 0.0],
+            [2.8, 2.8, 0.0],
+        ],
+        cell=[[5.6, 0.0, 0.0], [0.0, 5.6, 0.0], [13.8, 0.0, 4.0]],
+        pbc=[True, True, False],
+    )
+    with caplog.at_level(logging.WARNING, logger="scgo.surface.config"):
+        SurfaceSystemConfig(slab=slab)
+    assert any(
+        "vacuum gap" in rec.message and "cell=4.00" in rec.message
+        for rec in caplog.records
+    )

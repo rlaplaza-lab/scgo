@@ -12,16 +12,18 @@ from numpy.random import Generator
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.analyze import (
     _atomic_numbers_from_atoms,
+    _select_point_group_on_analysis,
     molsymm_analysis_for_core,
     resolve_core_bounds,
 )
-from scgo.symmetry.policy import _INFINITE_POINT_GROUPS, normalize_point_group
+from scgo.symmetry.policy import INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.symmetry.representatives import (
+    _align_matched_reps,
     _kabsch_align_about_origin,
     _match_infinite_group_cores,
     _match_reps_by_element_and_shell,
     _representative_multiplicities,
-    _select_point_group_on_analysis,
+    _world_group_ops_and_center,
     validated_linear_axis,
 )
 from scgo.system_types.composition import AdsorbateDefinition
@@ -38,6 +40,8 @@ class AuRecord:
     multiplicities: list[int] | None = None
     shell_radii: np.ndarray | None = None
     com: np.ndarray | None = None
+    ops_world: np.ndarray | None = None
+    symmetry_center: np.ndarray | None = None
 
 
 def au_record(
@@ -53,7 +57,7 @@ def au_record(
     pg = normalize_point_group(point_group)
     if pg is None or pg == "Kh":
         return None
-    if pg in _INFINITE_POINT_GROUPS:
+    if pg in INFINITE_POINT_GROUPS:
         start, end = resolve_core_bounds(
             atoms,
             n_slab=n_slab,
@@ -95,7 +99,8 @@ def au_record(
     pos = np.asarray(core.get_positions(), dtype=np.float64)
     com = pos.mean(axis=0)
     shell_radii = np.linalg.norm(pos[reps] - com, axis=1)
-    mults = _representative_multiplicities(analysis, frag)
+    mults = _representative_multiplicities(analysis, frag, tol=tol)
+    ops_world, sym_center = _world_group_ops_and_center(analysis, pos)
     return AuRecord(
         positions=pos,
         atomic_numbers=_atomic_numbers_from_atoms(core),
@@ -104,6 +109,8 @@ def au_record(
         multiplicities=mults,
         shell_radii=shell_radii,
         com=com,
+        ops_world=ops_world,
+        symmetry_center=sym_center,
     )
 
 
@@ -168,6 +175,21 @@ def _matched_coords(
     )
     if matched_b is None:
         return None
+    if record_a.ops_world is not None and record_b.ops_world is not None:
+        aligned_b = _align_matched_reps(
+            record_b.positions,
+            matched_b,
+            record_a.positions,
+            reps_a,
+            ops_a=record_a.ops_world,
+            ops_b=record_b.ops_world,
+            center_a=record_a.symmetry_center,
+            center_b=record_b.symmetry_center,
+            zs_a=record_a.atomic_numbers,
+            mults_a=mults_a,
+            zs_b=record_b.atomic_numbers,
+        )
+        return record_a.positions[reps_a], aligned_b
     return record_a.positions[reps_a], record_b.positions[matched_b]
 
 
@@ -178,11 +200,20 @@ def paired_rmsd(
     point_group: str,
     tol: float,
 ) -> float:
-    """Origin-fixed Kabsch RMSD of matched AU (or axial) coordinates around core COM."""
+    """Symmetry-frame-aligned RMSD of matched AU (or axial) coordinates."""
     matched = _matched_coords(record_a, record_b, point_group=point_group, tol=tol)
     if matched is None:
         return float("inf")
     coords_a, coords_b = matched
+    if len(coords_a) == 0:
+        return 0.0
+    if (
+        not (record_a.infinite or record_b.infinite)
+        and record_a.ops_world is not None
+        and record_b.ops_world is not None
+    ):
+        diff = coords_a - coords_b
+        return float(np.sqrt(float(np.sum(diff * diff)) / float(len(coords_a))))
     com_a = (
         record_a.com if record_a.com is not None else record_a.positions.mean(axis=0)
     )

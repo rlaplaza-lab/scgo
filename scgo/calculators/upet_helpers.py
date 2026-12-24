@@ -15,19 +15,22 @@ from ase.calculators.calculator import Calculator
 
 from scgo.calculators.inner_calculator import (
     InnerDelegatingCalculator,
-    finalize_analytical_hessian,
+    evaluate_analytical_hessian,
     prepare_hessian_atoms,
 )
-from scgo.calculators.torch_device import resolve_torch_device
+from scgo.calculators.torch_device import normalize_pbc_tensor, resolve_torch_device
 from scgo.constants import DEFAULT_UPET_MODEL, DEFAULT_UPET_VERSION
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
     infer_model_name_from_calculator,
+    package_version_at_least,
 )
 
 logger = get_logger(__name__)
+
+_METATOMIC_PATCH_LOCK = threading.Lock()
 
 _MISSING_UPET_MSG = (
     "upet is not installed. Install with: pip install 'scgo[upet]' "
@@ -37,6 +40,11 @@ _MISSING_UPET_MSG = (
 
 def _patch_metatomic_neighbors_module(mod_name: str) -> None:
     """Backport mixed-PBC vesin routing and contiguous Warp inputs to metatomic."""
+    with _METATOMIC_PATCH_LOCK:
+        _patch_metatomic_neighbors_module_locked(mod_name)
+
+
+def _patch_metatomic_neighbors_module_locked(mod_name: str) -> None:
     try:
         mod: Any = importlib.import_module(mod_name)
     except ImportError:
@@ -48,46 +56,48 @@ def _patch_metatomic_neighbors_module(mod_name: str) -> None:
         and callable(compute_nvalchemi)
         and not getattr(mod, "_scgo_contiguous_nvalchemi_compat", False)
     ):
-        try:
-            nl_src = inspect.getsource(compute_nvalchemi)
-        except (OSError, TypeError):
-            nl_src = ""
-        if "cell.contiguous()" not in nl_src:
+        # Calling .contiguous() on already-contiguous tensors is an O(1) no-op,
+        # so wrap unconditionally without inspecting upstream source code.
+        @functools.wraps(orig_nl)
+        def _contiguous_nvalchemi_nl(
+            positions: Any,
+            cutoff: Any,
+            *args: Any,
+            cell: Any = None,
+            pbc: Any = None,
+            **kwargs: Any,
+        ) -> Any:
+            pos_c = (
+                positions.contiguous()
+                if hasattr(positions, "contiguous")
+                else positions
+            )
+            cell_c = cell.contiguous() if hasattr(cell, "contiguous") else cell
+            pbc_c = pbc.contiguous() if hasattr(pbc, "contiguous") else pbc
+            return orig_nl(pos_c, cutoff, *args, cell=cell_c, pbc=pbc_c, **kwargs)
 
-            @functools.wraps(orig_nl)
-            def _contiguous_nvalchemi_nl(
-                positions: Any,
-                cutoff: Any,
-                *args: Any,
-                cell: Any = None,
-                pbc: Any = None,
-                **kwargs: Any,
-            ) -> Any:
-                pos_c = (
-                    positions.contiguous()
-                    if hasattr(positions, "contiguous")
-                    else positions
-                )
-                cell_c = cell.contiguous() if hasattr(cell, "contiguous") else cell
-                pbc_c = pbc.contiguous() if hasattr(pbc, "contiguous") else pbc
-                return orig_nl(pos_c, cutoff, *args, cell=cell_c, pbc=pbc_c, **kwargs)
-
-            mod.__dict__["nvalchemi_neighbor_list"] = _contiguous_nvalchemi_nl
+        mod.__dict__["nvalchemi_neighbor_list"] = _contiguous_nvalchemi_nl
         mod.__dict__["_scgo_contiguous_nvalchemi_compat"] = True
 
     calc_cls = getattr(mod, "AllNeighborsCalculator", None)
     if calc_cls is None or getattr(calc_cls, "_scgo_mixed_pbc_compat", False):
         return
     orig_compute = getattr(calc_cls, "compute", None)
-    if orig_compute is None:
+    if not callable(orig_compute):
         return
-    try:
-        src = inspect.getsource(orig_compute)
-    except (OSError, TypeError):
-        src = ""
-    if "system.pbc" in src:
-        calc_cls._scgo_mixed_pbc_compat = True
-        return
+    if getattr(mod, "__file__", None) is not None:
+        if (
+            mod_name.startswith("metatomic_ase")
+            and package_version_at_least("metatomic-ase", "0.1.5") is True
+        ):
+            calc_cls._scgo_mixed_pbc_compat = True
+            return
+        if (
+            mod_name.startswith("metatomic_torchsim")
+            and package_version_at_least("metatomic-torchsim", "0.1.9") is True
+        ):
+            calc_cls._scgo_mixed_pbc_compat = True
+            return
 
     has_nvalchemi = bool(getattr(mod, "HAS_NVALCHEMIOPS", False))
     compute_vesin = getattr(mod, "_compute_requested_neighbors_vesin", None)
@@ -122,6 +132,11 @@ def _patch_metatomic_neighbors_module(mod_name: str) -> None:
 
 def _patch_metatomic_torchsim_pbc() -> None:
     """Backport per-system ``(n_systems, 3)`` ``SimState.pbc`` to ``metatomic-torchsim < 0.1.9``."""
+    with _METATOMIC_PATCH_LOCK:
+        _patch_metatomic_torchsim_pbc_locked()
+
+
+def _patch_metatomic_torchsim_pbc_locked() -> None:
     try:
         mod: Any = importlib.import_module("metatomic_torchsim._model")
     except ImportError:
@@ -135,46 +150,54 @@ def _patch_metatomic_torchsim_pbc() -> None:
     ):
         return
     orig_forward = getattr(model_cls, "forward", None)
-    if orig_forward is None:
+    if not callable(orig_forward):
         return
-    try:
-        src = inspect.getsource(orig_forward)
-    except (OSError, TypeError):
-        src = ""
-    if "pbc.ndim == 1" in src:
+    if (
+        getattr(mod, "__file__", None) is not None
+        and package_version_at_least("metatomic-torchsim", "0.1.9") is True
+    ):
         model_cls._scgo_pbc_compat = True
         return
 
-    tls = threading.local()
+    tls = getattr(mod, "_scgo_pbc_tls", None)
+    if tls is None:
+        tls = threading.local()
+        mod._scgo_pbc_tls = tls
 
-    def _thread_local_system_shim(*args: Any, **kwargs: Any) -> Any:
-        active = getattr(tls, "pbc_state", None)
-        if active is None:
+    if not getattr(orig_system, "_scgo_pbc_shim", False):
+
+        def _thread_local_system_shim(*args: Any, **kwargs: Any) -> Any:
+            active = getattr(tls, "pbc_state", None)
+            if active is None:
+                return orig_system(*args, **kwargs)
+            pbc_2d, counter = active
+            idx = next(counter)
+            if idx >= int(pbc_2d.shape[0]):
+                return orig_system(*args, **kwargs)
+            sys_pbc = pbc_2d[idx]
+            if "cell" in kwargs:
+                kwargs["cell"] = (kwargs["cell"] * sys_pbc.unsqueeze(-1)).contiguous()
+                kwargs["pbc"] = sys_pbc.contiguous()
+                return orig_system(*args, **kwargs)
+            if len(args) >= 3:
+                args_list = list(args)
+                args_list[2] = (args_list[2] * sys_pbc.unsqueeze(-1)).contiguous()
+                if len(args_list) >= 4:
+                    args_list[3] = sys_pbc.contiguous()
+                else:
+                    kwargs["pbc"] = sys_pbc.contiguous()
+                return orig_system(*args_list, **kwargs)
+            if "pbc" in kwargs:
+                kwargs["pbc"] = sys_pbc.contiguous()
             return orig_system(*args, **kwargs)
-        pbc_2d, counter = active
-        idx = next(counter)
-        sys_pbc = pbc_2d[idx]
-        kwargs["cell"] = (kwargs["cell"] * sys_pbc.unsqueeze(-1)).contiguous()
-        kwargs["pbc"] = sys_pbc.contiguous()
-        return orig_system(*args, **kwargs)
 
-    mod.System = _thread_local_system_shim
+        _thread_local_system_shim._scgo_pbc_shim = True  # type: ignore[attr-defined]
+        mod.System = _thread_local_system_shim
 
     @functools.wraps(orig_forward)
     def _compat_forward(self: Any, state: Any, *args: Any, **kwargs: Any) -> Any:
-        import torch
-
-        pbc = state.pbc
-        if isinstance(pbc, bool):
-            pbc_t = torch.tensor(
-                [pbc, pbc, pbc], dtype=torch.bool, device=state.cell.device
-            )
-        elif isinstance(pbc, torch.Tensor):
-            pbc_t = pbc.bool()
-        else:
-            pbc_t = torch.as_tensor(pbc, dtype=torch.bool, device=state.cell.device)
         n_systems = int(state.row_vector_cell.shape[0])
-        pbc_2d = pbc_t.expand(n_systems, 3) if pbc_t.ndim == 1 else pbc_t
+        pbc_2d = normalize_pbc_tensor(state.pbc, n_systems, state.cell.device)
         prev_state = getattr(tls, "pbc_state", None)
         tls.pbc_state = (pbc_2d, itertools.count())
         try:
@@ -226,11 +249,8 @@ class UPET(InnerDelegatingCalculator):
         ensure_metatomic_torchsim_compat()
         try:
             from upet.ase import UPETCalculator
-        except ImportError:
-            try:
-                from upet.calculator import UPETCalculator
-            except ImportError as e:
-                raise SCGOConfigurationError(_MISSING_UPET_MSG) from e
+        except ImportError as e:
+            raise SCGOConfigurationError(_MISSING_UPET_MSG) from e
 
         dev = resolve_torch_device(device, allow_mps=False, backend_name="UPET")
 
@@ -276,15 +296,7 @@ class UPET(InnerDelegatingCalculator):
         if self._hessian_mm is None:
             self._hessian_mm = try_extract_torchsim_model_from_upet_calculator(self)
             if self._hessian_mm is None:
-                meta_calc = _unwrap_metatomic_ase_calculator(self._inner)
-                atomistic = (
-                    getattr(meta_calc, "model", None) if meta_calc is not None else None
-                )
-                if inspect.ismethod(atomistic):
-                    try:
-                        atomistic = atomistic()
-                    except TypeError:
-                        atomistic = None
+                _meta_calc, atomistic = _extract_upet_atomistic_model(self._inner)
                 if atomistic is not None:
                     req_fn = getattr(atomistic, "requested_inputs", None)
                     extra_reqs = req_fn() if callable(req_fn) else {}
@@ -326,6 +338,20 @@ def _unwrap_metatomic_ase_calculator(calc: object) -> object | None:
     return None
 
 
+def _extract_upet_atomistic_model(inner: object) -> tuple[object | None, object | None]:
+    """Return ``(meta_calc, atomistic_model)`` from an inner UPET calculator."""
+    meta_calc = _unwrap_metatomic_ase_calculator(inner)
+    if meta_calc is None:
+        return None, None
+    atomistic = getattr(meta_calc, "model", None)
+    if inspect.ismethod(atomistic):
+        try:
+            atomistic = atomistic()
+        except TypeError:
+            return meta_calc, None
+    return meta_calc, atomistic
+
+
 def try_extract_torchsim_model_from_upet_calculator(
     calculator: Calculator,
 ) -> object | None:
@@ -341,21 +367,10 @@ def try_extract_torchsim_model_from_upet_calculator(
         return None
     ensure_metatomic_torchsim_compat()
 
-    inner = getattr(calculator, "_inner", None)
-    if inner is None:
-        return None
+    inner = getattr(calculator, "_inner", None) or calculator
 
-    meta_calc = _unwrap_metatomic_ase_calculator(inner)
-    if meta_calc is None:
-        return None
-
-    atomistic = getattr(meta_calc, "model", None)
-    if inspect.ismethod(atomistic):
-        try:
-            atomistic = atomistic()
-        except TypeError:
-            return None
-    if atomistic is None:
+    meta_calc, atomistic = _extract_upet_atomistic_model(inner)
+    if meta_calc is None or atomistic is None:
         return None
 
     non_conservative = bool(getattr(calculator, "non_conservative", False))
@@ -391,23 +406,15 @@ def try_extract_torchsim_model_from_upet_calculator(
         return None
 
 
-def compute_metatomic_analytical_hessian(
+def _compute_metatomic_raw_hessian(
     metatomic_model: Any,
     atoms: Atoms,
 ) -> np.ndarray:
-    """Compute analytical ``(3N, 3N)`` Hessian (eV/Å²) directly on a ``MetatomicModel``."""
-    try:
-        import torch
-        from metatomic.torch import System  # type: ignore
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-    except ImportError as e:
-        raise SCGOConfigurationError(_MISSING_UPET_MSG) from e
+    """Evaluate raw ``(3N, 3N)`` Hessian in its own frame so all GPU tensors drop on return."""
+    import torch
+    from metatomic.torch import System  # type: ignore
+    from torch.nn.attention import SDPBackend, sdpa_kernel
 
-    n = len(atoms)
-    if n == 0:
-        return np.zeros((0, 0), dtype=np.float64)
-
-    ensure_metatomic_torchsim_compat()
     model_device = metatomic_model._device
     model_dtype = metatomic_model._dtype
     pos_t = torch.tensor(
@@ -435,30 +442,61 @@ def compute_metatomic_analytical_hessian(
             options=metatomic_model._evaluation_options,
             check_consistency=False,
         )
+        n_dof = int(pos_t.numel())
         if not bool(getattr(metatomic_model, "_nc_forces", False)):
             e_val = outs[metatomic_model._energy_key].block().values.sum()
-            grad1 = torch.autograd.grad(e_val, pos_t, create_graph=True)[0].reshape(-1)
+            if not e_val.requires_grad:
+                return np.zeros((n_dof, n_dof), dtype=np.float64)
+            (g1,) = torch.autograd.grad(
+                e_val, pos_t, create_graph=True, allow_unused=True
+            )
+            if g1 is None or not g1.requires_grad:
+                return np.zeros((n_dof, n_dof), dtype=np.float64)
+            grad1 = g1.reshape(-1)
         else:
             f_nc = outs[metatomic_model._nc_forces_key].block().values.reshape(-1, 3)
             f_nc = f_nc - f_nc.mean(dim=0, keepdim=True)
             grad1 = (-f_nc).reshape(-1)
-        n_dof = int(grad1.numel())
+            if not grad1.requires_grad:
+                return np.zeros((n_dof, n_dof), dtype=np.float64)
         rows: list[torch.Tensor] = []
+        zero_row = torch.zeros(n_dof, dtype=model_dtype, device=model_device)
         for idx in range(n_dof):
-            g_row = torch.autograd.grad(
+            if not grad1[idx].requires_grad:
+                rows.append(zero_row)
+                continue
+            (g_row,) = torch.autograd.grad(
                 grad1[idx],
                 pos_t,
                 retain_graph=(idx < n_dof - 1),
                 create_graph=False,
-            )[0]
-            rows.append(g_row.detach().reshape(-1))
-        h_raw = torch.stack(rows, dim=0).detach().cpu().numpy()
+                allow_unused=True,
+            )
+            rows.append(zero_row if g_row is None else g_row.detach().reshape(-1))
+        return torch.stack(rows, dim=0).detach().cpu().numpy()
 
-    del pos_t, sys_obj, outs, grad1, rows
+
+def compute_metatomic_analytical_hessian(
+    metatomic_model: Any,
+    atoms: Atoms,
+) -> np.ndarray:
+    """Compute analytical ``(3N, 3N)`` Hessian (eV/Å²) directly on a ``MetatomicModel``."""
+    try:
+        import metatomic.torch  # noqa: F401  # type: ignore
+        import torch  # noqa: F401
+        from torch.nn.attention import SDPBackend, sdpa_kernel  # noqa: F401
+    except ImportError as e:
+        raise SCGOConfigurationError(_MISSING_UPET_MSG) from e
+
+    n = len(atoms)
+    if n == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+
+    ensure_metatomic_torchsim_compat()
     atomistic_mod = getattr(metatomic_model, "_model", None)
-    return finalize_analytical_hessian(
-        h_raw,
+    return evaluate_analytical_hessian(
+        lambda: _compute_metatomic_raw_hessian(metatomic_model, atoms),
         n,
-        device=model_device,
+        device=metatomic_model._device,
         modules_to_zero_grad=(atomistic_mod,) if atomistic_mod is not None else (),
     )

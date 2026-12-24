@@ -50,7 +50,6 @@ def test_slab_search_operators_exclude_cluster_shape_ops() -> None:
         blmin={(6, 6): 1.2, (6, 7): 1.1, (7, 7): 1.0},
         system_type="surface",
         n_slab=part.n_fixed,
-        use_adaptive=True,
     )
     assert "rattle" in names
     assert "in_plane_slide" in names
@@ -80,7 +79,6 @@ def test_surface_adsorbate_registers_fragment_reposition() -> None:
         blmin={(6, 6): 1.2, (6, 7): 1.1, (7, 7): 1.0, (6, 8): 1.0, (8, 8): 0.9},
         system_type="surface_adsorbate",
         n_slab=part.n_fixed,
-        use_adaptive=True,
         adsorbate_definition=ads,
     )
     assert "fragment_reposition" in names
@@ -271,14 +269,14 @@ def test_prefilter_frozen_prefix_enables_bare_surface_clash() -> None:
     assert fails_fast_geometric_prefilter(slab, blmin, n_slab=n_fixed) is True
 
     # Same blmin object reuses the per-generation threshold cache.
-    prefilter_mod.clear_blmin_threshold_cache()
+    prefilter_mod._BLMIN_THRESH_CACHE.clear()
     zs = np.array([78, 78], dtype=int)
     t1, z_to_i1 = prefilter_mod._blmin_threshold_matrix(zs, blmin)
     t2, z_to_i2 = prefilter_mod._blmin_threshold_matrix(zs, blmin)
     assert t1 is t2
     assert z_to_i1 is z_to_i2
     assert len(prefilter_mod._BLMIN_THRESH_CACHE) == 1
-    prefilter_mod.clear_blmin_threshold_cache()
+    prefilter_mod._BLMIN_THRESH_CACHE.clear()
     assert len(prefilter_mod._BLMIN_THRESH_CACHE) == 0
 
 
@@ -318,7 +316,6 @@ def test_surface_adsorbate_slide_and_rotate_preserve_graphite_ab_sheet() -> None
         n_to_optimize=part.n_mobile_slab + 2,
         blmin=blmin,
         rng=np.random.default_rng(7),
-        use_adaptive=True,
         system_type="surface_adsorbate",
         n_slab=part.n_fixed,
         adsorbate_definition=ads,
@@ -390,7 +387,7 @@ def test_defected_graphite_start_generator_pairing_and_storage_validation() -> N
         minfrac=0.3,
         rng=np.random.default_rng(5),
         system_type="surface",
-        fixed_cell_max_passes=3,
+        max_pairing_attempts=3,
     )
     child, _ = pairing.get_new_individual([candidates[0], candidates[1]])
     assert child is not None
@@ -437,3 +434,225 @@ def test_defected_graphite_start_generator_pairing_and_storage_validation() -> N
         )
         is not None
     )
+
+
+def test_alloy_slab_start_generator_shell_swap_permutation_and_adsorbate_crossover() -> (
+    None
+):
+    """Multimetallic slabs diversify chemical ordering, shell-swap, and cross slab+adsorbates."""
+    import pytest
+    from ase.build import fcc111
+
+    from scgo.algorithms.ga_common import (
+        create_ga_pairing,
+        create_mutation_operators,
+        validate_structure_for_ga_storage,
+    )
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.system_types import AdsorbateDefinition, StructureValidationPolicy
+
+    # 4-layer 3x3 Cu27Pd9(111) alloy slab: bottom 2 layers fixed (18), top 2 layers mobile (18)
+    slab = fcc111("Cu", size=(3, 3, 4), vacuum=10.0)
+    z_vals = slab.positions[:, 2]
+    order = np.argsort(z_vals)
+    slab = slab[order]
+    syms = list(slab.get_chemical_symbols())
+    # Place 4 Pd in layer 2 (subsurface mobile: indices 18..26) and 2 Pd in layer 3 (top: 27..35)
+    for idx in (18, 20, 22, 24, 28, 32):
+        syms[idx] = "Pd"
+    slab.set_chemical_symbols(syms)
+
+    cfg, part = prepare_slab_search_surface_config(
+        SurfaceSystemConfig(
+            slab=slab,
+            fix_all_slab_atoms=False,
+            n_fix_bottom_slab_layers=2,
+        )
+    )
+    n_fixed = int(part.n_fixed)
+    n_full = len(cfg.slab)
+    validation = StructureValidationPolicy(n_slab_deposit=n_fixed)
+
+    # 1) SurfaceSlabStartGenerator keeps canonical symbol order (ASE-GA invariant),
+    #    slot 0 = input lattice ordering, and diversifies which lattice sites hold Pd/Cu.
+    gen = SurfaceSlabStartGenerator(
+        cfg.slab,
+        n_fixed=n_fixed,
+        population_size=8,
+        rng=np.random.default_rng(7),
+        verbosity=0,
+    )
+    seeds = [gen.get_new_candidate() for _ in range(8)]
+    ref_mob_pos = cfg.slab.get_positions()[n_fixed:]
+    mid_z = 0.5 * (float(ref_mob_pos[:, 2].min()) + float(ref_mob_pos[:, 2].max()))
+
+    def _lattice_chemical_signature(atoms: Atoms) -> tuple[str, ...]:
+        """Map each mobile lattice site (nearest ref site) to its occupying element."""
+        mob_p = atoms.get_positions()[n_fixed:n_full]
+        mob_s = atoms.get_chemical_symbols()[n_fixed:n_full]
+        site_sym = [""] * len(ref_mob_pos)
+        for atom_p, sym in zip(mob_p, mob_s, strict=True):
+            d2 = np.sum((ref_mob_pos - atom_p) ** 2, axis=1)
+            site_sym[int(np.argmin(d2))] = sym
+        return tuple(site_sym)
+
+    def _top_layer_pd_count(atoms: Atoms) -> int:
+        mob_p = atoms.get_positions()[n_fixed:n_full]
+        mob_s = atoms.get_chemical_symbols()[n_fixed:n_full]
+        return sum(
+            1
+            for p_i, s_i in zip(mob_p, mob_s, strict=True)
+            if s_i == "Pd" and p_i[2] > mid_z
+        )
+
+    assert _lattice_chemical_signature(seeds[0]) == _lattice_chemical_signature(
+        cfg.slab
+    )
+    lattice_orderings = {_lattice_chemical_signature(s) for s in seeds}
+    assert len(lattice_orderings) >= 4
+    top_pd_counts = {_top_layer_pd_count(s) for s in seeds}
+    assert len(top_pd_counts) >= 2
+    for idx, cand in enumerate(seeds):
+        cand.info["confid"] = idx + 1
+        cand.info["data"] = {}
+        assert (
+            validate_structure_for_ga_storage(
+                cand.copy(),
+                surface_mode=True,
+                n_slab=n_full,
+                system_type="surface",
+                surface_config=cfg,
+                validation=validation,
+            )
+            is None
+        )
+
+    # 2) ShellSwapMutation on bare alloy surface performs real surface<->subsurface swaps
+    mobile_comp = cfg.slab.get_chemical_symbols()[n_fixed:]
+    blmin = build_blmin_from_zs([29, 46], ratio=0.7)
+    ops, nm = create_mutation_operators(
+        mobile_comp,
+        len(mobile_comp),
+        blmin,
+        rng=np.random.default_rng(13),
+        system_type="surface",
+        n_slab=n_full,
+    )
+    assert "shell_swap" in nm
+    swap_op = ops[nm["shell_swap"]]
+    orig_top_pd = _top_layer_pd_count(seeds[0])
+    swapped_top_changed = False
+    for _ in range(10):
+        mutant = swap_op.mutate(seeds[0].copy())
+        assert mutant is not None
+        assert sorted(mutant.get_chemical_symbols()) == sorted(
+            seeds[0].get_chemical_symbols()
+        )
+        if _top_layer_pd_count(mutant) != orig_top_pd:
+            swapped_top_changed = True
+            break
+    assert swapped_top_changed, (
+        "ShellSwapMutation must swap surface<->subsurface alloy atoms"
+    )
+
+    # 3) Multimetallic surface_adsorbate: core-only permutation/shell_swap + alloy slab+ads crossover
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H", "O", "H"],
+        adsorbate_fragment_lengths=[2, 2],
+    )
+    top_z = float(cfg.slab.positions[:, 2].max())
+    oh_pair = Atoms(
+        "OHOH",
+        positions=[
+            [1.5, 1.5, top_z + 1.9],
+            [1.5, 1.5, top_z + 2.86],
+            [5.0, 4.0, top_z + 1.9],
+            [5.0, 4.0, top_z + 2.86],
+        ],
+        cell=cfg.slab.cell,
+        pbc=cfg.slab.pbc,
+    )
+    parent_a = seeds[0].copy() + oh_pair.copy()
+    parent_b = seeds[2].copy() + oh_pair.copy()
+    # Shift adsorbates on parent_b slightly so both parents differ in slab & adsorbates
+    parent_b.positions[n_full:] += np.array([1.2, 0.8, 0.0])
+    for idx, p in enumerate((parent_a, parent_b), start=1):
+        p.set_tags([0] * n_full + [1, 1, 2, 2])
+        p.info["confid"] = idx
+        p.info["data"] = {}
+
+    ads_comp = mobile_comp + ["O", "H", "O", "H"]
+    blmin_ads = build_blmin_from_zs([29, 46, 8, 1], ratio=0.7)
+    ads_ops, ads_nm = create_mutation_operators(
+        ads_comp,
+        len(ads_comp),
+        blmin_ads,
+        rng=np.random.default_rng(21),
+        system_type="surface_adsorbate",
+        n_slab=n_fixed,
+        adsorbate_definition=ads_def,
+    )
+    for op_key in ("permutation", "shell_swap"):
+        assert op_key in ads_nm
+        mut = ads_ops[ads_nm[op_key]].mutate(parent_a.copy())
+        assert mut is not None
+        # Adsorbates untouched, slab mobile chemical ordering changed
+        assert mut.get_chemical_symbols()[n_full:] == ["O", "H", "O", "H"]
+        np.testing.assert_allclose(
+            mut.get_positions()[n_full:], parent_a.get_positions()[n_full:], atol=1e-8
+        )
+        assert not np.allclose(
+            mut.get_positions()[n_fixed:n_full],
+            parent_a.get_positions()[n_fixed:n_full],
+            atol=1e-4,
+        )
+
+    def _unwrap_cut_pairing(op):
+        cur = op
+        for attr in ("structural", "primary"):
+            cur = getattr(cur, attr, cur)
+        return cur
+
+    # Multimetallic surface_adsorbate pairing crosses both alloy slab and adsorbates
+    alloy_pairing = create_ga_pairing(
+        parent_a,
+        len(ads_comp),
+        rng=np.random.default_rng(33),
+        slab_atoms=cfg.slab[:n_fixed],
+        system_type="surface_adsorbate",
+        adsorbate_definition=ads_def,
+        composition=ads_comp,
+        blmin=blmin_ads,
+    )
+    alloy_core = _unwrap_cut_pairing(alloy_pairing)
+    assert alloy_core.target_tags is None
+    assert alloy_core.split_core_tag is True
+    child, _desc = alloy_pairing.get_new_individual([parent_a, parent_b])
+    assert child is not None
+    assert child.get_chemical_symbols()[n_full:] == ["O", "H", "O", "H"]
+    assert child.get_distance(n_full, n_full + 1, mic=True) == pytest.approx(
+        0.96, abs=1e-4
+    )
+    assert child.get_distance(n_full + 2, n_full + 3, mic=True) == pytest.approx(
+        0.96, abs=1e-4
+    )
+
+    # Mono-metallic surface_adsorbate pairing remains adsorbate-only (target_tags=[1, 2])
+    mono_comp = ["Cu"] * len(mobile_comp) + ["O", "H", "O", "H"]
+    mono_template = parent_a.copy()
+    mono_template.set_chemical_symbols(["Cu"] * n_full + ["O", "H", "O", "H"])
+    mono_pairing = create_ga_pairing(
+        mono_template,
+        len(mono_comp),
+        rng=np.random.default_rng(33),
+        slab_atoms=cfg.slab[:n_fixed],
+        system_type="surface_adsorbate",
+        adsorbate_definition=ads_def,
+        composition=mono_comp,
+        blmin=blmin_ads,
+    )
+    mono_core = _unwrap_cut_pairing(mono_pairing)
+    assert mono_core.target_tags == [1, 2]
+    assert mono_core.split_core_tag is False

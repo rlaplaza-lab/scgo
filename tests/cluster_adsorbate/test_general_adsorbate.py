@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -317,10 +319,14 @@ def test_resolve_mobile_composition_does_not_mutate_input() -> None:
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
-    before = ads_def
+    before = copy.deepcopy(ads_def)
     parsed = parse_composition_arg("HO2Ru9W2")
     _, reconciled = resolve_mobile_composition(parsed, ads_def)
+    assert ads_def is not before
     assert ads_def == before
+    assert ads_def.core_symbols == ["Ru"] * 10 + ["W", "O"]
+    assert ads_def.adsorbate_symbols == ["O", "H"]
+    assert ads_def.adsorbate_fragment_lengths == [2]
     assert reconciled.core_symbols != ads_def.core_symbols
     assert get_composition_counts(reconciled.core_symbols) == get_composition_counts(
         ["Ru"] * 9 + ["W", "W", "O"]
@@ -386,3 +392,43 @@ def test_parse_positive_fragment_lengths_strict_validation() -> None:
     ):
         with pytest.raises(SCGOValidationError, match=match):
             parse_positive_fragment_lengths(bad)
+
+
+@pytest.mark.parametrize(
+    ("mol_name", "expected_rank"),
+    [("CO2", 2), ("H2CO", 5), ("CH4", 9)],
+)
+def test_attach_adsorbate_internal_geometry_constraints_shake_convergence(
+    mol_name: str, expected_rank: int, rng: np.random.Generator
+) -> None:
+    mol = molecule(mol_name)
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=mol.get_chemical_symbols(),
+        adsorbate_fragment_lengths=[len(mol)],
+    )
+    attach_adsorbate_internal_geometry_constraints(
+        mol, n_slab=0, adsorbate_definition=ads_def
+    )
+    fbl = [c for c in mol.constraints if isinstance(c, FixBondLengths)]
+    assert len(fbl) == 1
+    pairs = [(int(i), int(j)) for i, j in fbl[0].pairs]
+    assert len(pairs) == expected_rank
+
+    pos = mol.get_positions()
+    jac = np.zeros((len(pairs), 3 * len(mol)), dtype=float)
+    for row, (i, j) in enumerate(pairs):
+        u = pos[i] - pos[j]
+        u /= np.linalg.norm(u)
+        jac[row, 3 * i : 3 * i + 3] = u
+        jac[row, 3 * j : 3 * j + 3] = -u
+    assert int(np.linalg.matrix_rank(jac)) == expected_rank
+
+    ref_dists = [float(np.linalg.norm(pos[i] - pos[j])) for i, j in pairs]
+    perturbed = pos + rng.normal(0.0, 0.03, size=pos.shape)
+    mol.set_positions(perturbed, apply_constraint=True)
+    new_pos = mol.get_positions()
+    for (i, j), d_ref in zip(pairs, ref_dists, strict=True):
+        assert float(np.linalg.norm(new_pos[i] - new_pos[j])) == pytest.approx(
+            d_ref, abs=1e-6
+        )

@@ -19,10 +19,11 @@ from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.analyze import (
     _atomic_numbers_from_atoms,
+    _select_point_group_on_analysis,
     _validate_tol,
     resolve_core_bounds,
 )
-from scgo.symmetry.policy import normalize_point_group
+from scgo.symmetry.policy import contains_required_point_group, normalize_point_group
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.geometry_math import kabsch_rotation, rotation_matrix_a_to_b
 
@@ -136,7 +137,7 @@ def _match_operation_permutation(
     dist = np.where(same_z, dist, np.inf)
     perm = np.argmin(dist, axis=1).astype(np.int64)
     min_d = dist[np.arange(n), perm]
-    if not np.all(min_d <= max(5.0 * tol, 1e-3)):
+    if not np.all(min_d <= max(5.0 * tol, 1e-6)):
         return None
     if len(set(perm.tolist())) != n:
         return None
@@ -163,7 +164,7 @@ def _linear_group_representation(
         u_hat = np.asarray(eigvecs[:, 2], dtype=np.float64)
         u_hat /= max(float(np.linalg.norm(u_hat)), 1e-15)
         perp = rel - (rel @ u_hat)[:, None] * u_hat[None, :]
-        if float(np.max(np.linalg.norm(perp, axis=1))) > max(2.0 * tol, 1e-3):
+        if float(np.max(np.linalg.norm(perp, axis=1))) > max(2.0 * tol, 1e-6):
             return None
 
     eye = np.eye(3, dtype=np.float64)
@@ -250,6 +251,22 @@ def build_point_group_representation(
             primary=tol_f,
         )
     except RuntimeError:
+        # Linear cores (Dinfh / Cinfv) legitimately contain finite axial subgroups
+        # (e.g. D2h, C2v) that molsymm.symmetrize omits from its subgroup table.
+        # Fall back to the linear group's projection representation when valid.
+        try:
+            lin_analysis = molsymm.analyze(
+                zs,
+                np.asfortranarray(pos, dtype=np.float64),
+                primary=tol_f,
+            )
+            det_lin = normalize_point_group(str(lin_analysis.point_group))
+        except RuntimeError:
+            return None
+        if det_lin in ("Cinfv", "Dinfh") and contains_required_point_group(det_lin, pg):
+            lin_rep = _linear_group_representation(zs, pos, det_lin, tol_f)
+            if lin_rep is not None:
+                return lin_rep, lin_rep.project_positions(pos)
         return None
     sym_pos = np.asarray(out.positions, dtype=np.float64)
 
@@ -263,18 +280,21 @@ def build_point_group_representation(
         analysis = molsymm.analyze(
             zs,
             np.asfortranarray(sym_pos, dtype=np.float64),
-            primary=max(tol_f, DEFAULT_SYMMETRY_TOL),
+            primary=tol_f,
         )
-        detected = normalize_point_group(str(analysis.point_group))
-        if detected != pg:
-            matched_sub = next(
-                (s for s in analysis.subgroups if normalize_point_group(s) == pg),
-                None,
-            )
-            if matched_sub is None:
-                return None
-            analysis.select_subgroup(matched_sub)
     except RuntimeError:
+        return None
+
+    detected = normalize_point_group(str(analysis.point_group))
+    if detected in ("Cinfv", "Dinfh") and contains_required_point_group(detected, pg):
+        lin_rep = _linear_group_representation(zs, sym_pos, detected, tol_f)
+        if lin_rep is not None:
+            return lin_rep, lin_rep.project_positions(sym_pos)
+        return None
+
+    try:
+        _select_point_group_on_analysis(analysis, pg)
+    except (RuntimeError, SCGOValidationError):
         return None
 
     f_xyz = np.asarray(analysis.frame_xyz, dtype=np.float64)
@@ -392,18 +412,23 @@ class PointGroupProjection(FixConstraint):
         core_pos = np.asarray(atoms.positions[start:end], dtype=np.float64)
         core_f = np.asarray(forces[start:end], dtype=np.float64)
         if not np.all(np.isfinite(core_pos)) or not np.all(np.isfinite(core_f)):
-            forces[start:end] = 0.0
+            # Preserve non-finite forces so optimizers never report false
+            # convergence at fmax == 0.0 when the calculator diverges.
+            logger.warning(
+                "PointGroupProjection(%s) encountered non-finite core positions "
+                "or forces; leaving forces unprojected.",
+                self.point_group,
+            )
             return
         pos_proj = self._rep.project_positions(core_pos)
         off_manifold = float(np.max(np.linalg.norm(core_pos - pos_proj, axis=1)))
         if off_manifold > max(10.0 * self.tol, ORBIT_OFF_DIAG_MIN_A):
             logger.warning(
                 "PointGroupProjection(%s) detected off-manifold core geometry "
-                "(max_dev=%.3f A); zeroing core forces.",
+                "(max_dev=%.3f A); leaving core forces unprojected.",
                 self.point_group,
                 off_manifold,
             )
-            forces[start:end] = 0.0
             return
         forces[start:end] = self._rep.project_forces(core_f)
 

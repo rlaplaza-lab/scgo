@@ -11,7 +11,7 @@ from ase.optimize import LBFGS
 from numpy.random import default_rng
 
 from scgo.algorithms.ga_common import create_mutation_operators
-from scgo.ase_ga_patches.mutations import MirrorMutation, OverlapReliefMutation
+from scgo.ase_ga_patches.mutations import MirrorMutation
 from scgo.cluster_adsorbate.constraints import (
     attach_adsorbate_internal_geometry_constraints,
     attach_fix_bond_lengths,
@@ -88,21 +88,6 @@ def test_prepare_atoms_for_local_relax_does_not_accumulate_fix_bond_lengths() ->
         )
         assert sum(isinstance(c, FixBondLengths) for c in prepared.constraints) == 1
         current = prepared.copy()
-
-
-def test_overlap_relief_use_tags_preserves_intra_fragment_geometry() -> None:
-    combined, _ = _oh_on_pt2()
-    blmin = build_blmin_from_zs([78, 8, 1], ratio=0.7)
-    op = OverlapReliefMutation(
-        blmin,
-        len(combined),
-        system_type="gas_cluster_adsorbate",
-        use_tags=True,
-        rng=default_rng(0),
-    )
-    out = op.mutate(combined)
-    # The parent already satisfies blmin, including the rigid OH pair under use_tags.
-    assert out is None
 
 
 def test_mirror_target_tags_only_mutates_core() -> None:
@@ -235,7 +220,6 @@ def test_freeze_omits_overlap_relief_operator() -> None:
         n_to_optimize=4,
         blmin=blmin,
         rng=default_rng(2),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
         freeze_adsorbate_internal_geometry=True,

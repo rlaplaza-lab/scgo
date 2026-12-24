@@ -7,8 +7,10 @@ import json
 import math
 import os
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy, deepcopy
+from dataclasses import dataclass
+from enum import Enum
 from time import perf_counter
 from typing import Any
 
@@ -23,6 +25,7 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms, FixBondLengths
 from ase.geometry import find_mic
 from ase.io import read
+from ase.io.formats import UnknownFileTypeError
 from ase.mep import NEB
 from ase.mep.neb import idpp_interpolate
 from ase.optimize import FIRE
@@ -30,6 +33,10 @@ from ase.optimize.optimize import Optimizer
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.transform import Rotation, Slerp
 
+from scgo.algorithms.ga_common import (
+    extract_constraint_index_lists,
+    reconstruct_constraints_from_index_lists,
+)
 from scgo.ase_ga_patches.mutations._common import project_steric_and_connectivity
 from scgo.calculators import torchsim_helpers as _tsh
 from scgo.calculators.inner_calculator import InnerDelegatingCalculator
@@ -37,9 +44,13 @@ from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     DEFAULT_NEB_TANGENT_METHOD,
     NEB_RIGID_FRAGMENT_TOLERANCE_A,
     is_auto_sentinel,
+)
+from scgo.constants import (
+    MAX_SPURIOUS_NEB_BARRIER_EV as MAX_SPURIOUS_NEB_BARRIER_EV,
 )
 from scgo.exceptions import (
     SCGOConfigurationError,
@@ -72,13 +83,17 @@ from scgo.system_types import (
     get_system_policy,
     normalize_cluster_adsorbate_target_mode,
 )
-from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
+from scgo.ts_search.neb_endpoints import (
+    apply_endpoint_constraints_to_band,
+    prepare_neb_endpoints,
+)
 from scgo.ts_search.neb_surface import (
     HESSIAN_MAX_MOBILE,
+    _bond_edge_set,
     _cell_array,
     _compact_bonded_positions,
     _has_periodic_bonded_component,
-    _infer_surface_normal_axis,
+    _inplane_lattice_shifts,
     _inplane_periodic_axes,
     _mobile_hessian_indices,
     _mobile_intact_components,
@@ -103,18 +118,23 @@ from scgo.utils.comparators import (
 )
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.geometry_math import (
-    kabsch_rotation as _kabsch_rotation,
+    atoms_has_periodic_cell,
+    pairwise_distances,
+    unwrap_fragment_positions,
 )
 from scgo.utils.geometry_math import (
-    kabsch_rotation_in_plane as _kabsch_rotation_in_plane,
+    kabsch_rotation as _kabsch_rotation,
 )
 from scgo.utils.helpers import (
-    _extract_fixatoms_indices,
     auto_niter_ts,
     copy_atoms,
     extract_energy_from_atoms,
+    extract_fixatoms_indices,
     perform_local_relaxation,
     prepare_atoms_for_xyz_export,
+)
+from scgo.utils.helpers import (
+    finite_float_or_none as _finite_float_or_none,
 )
 from scgo.utils.logging import (
     get_logger,
@@ -129,30 +149,217 @@ from scgo.utils.timing_report import (
     write_timing_file,
 )
 from scgo.utils.torchsim_policy import (
-    _require_torchsim,
-    _require_torchsim_fairchem,
-    _require_torchsim_upet,
     is_uma_like_calculator,
     is_upet_like_calculator,
+    require_torchsim,
+    require_torchsim_fairchem,
+    require_torchsim_upet,
 )
-from scgo.utils.ts_runner_kwargs import NebRunConfig
+from scgo.utils.ts_runner_kwargs import (
+    NebRunConfig,
+    resolve_hessian_max_mobile,
+)
 from scgo.utils.validation import validate_atoms, validate_calculator_attached
 
 logger = get_logger(__name__)
-
-# Pre-NEB IDPP and finalize share this cap for discontinuous / unphysical barriers.
-# It is a hard discontinuity guard for NEB profiles whose barrier is an artifact
-# of image drift / endpoint mismatch rather than a real transition, NOT a physical
-# barrier scale. It is tunable via ``neb_max_spurious_barrier`` and is only one of
-# several TS-quality gates: interior-image clash, saddle prominence and
-# endpoint-drift checks also reject unphysical NEB results.
-MAX_SPURIOUS_NEB_BARRIER_EV: float = 8.0
 
 # Below this aligned endpoint motion a pair is the same minimum up to
 # permutation / symmetry: no path exists, so the band can never relax onto an
 # interior saddle (all images coincide; IDPP and linear are identical). Such
 # pairs are rejected before any GPU NEB budget is spent on them.
 MIN_NEB_ENDPOINT_DISPLACEMENT_A: float = 0.30
+
+# Shared unexpected per-pair runtime exceptions (``SCGORuntimeError`` inherits
+# from ``RuntimeError``).
+_UNEXPECTED_PAIR_ERRORS: tuple[type[Exception], ...] = (
+    RuntimeError,
+    ValueError,
+    OSError,
+)
+_HESSIAN_RECOVERABLE_ERRORS: tuple[type[Exception], ...] = (
+    NotImplementedError,
+    SCGONotImplementedError,
+    RuntimeError,
+    ValueError,
+    OSError,
+)
+
+# Pre-climb Stage-1 defaults shared by ASE NEB and TorchSim batched FIRE NEB.
+_NEB_STAGE1_ASE_MIN_FMAX: float = 0.15
+_NEB_STAGE1_TORCHSIM_MIN_FMAX: float = 0.30
+_NEB_STAGE1_TORCHSIM_MAX_STEPS_CAP: int = 200
+
+
+class _Unset(Enum):
+    """Sentinel distinguishing omitted optional arguments from ``None``."""
+
+    TOKEN = "unset"
+
+
+_UNSET = _Unset.TOKEN
+
+
+@dataclass
+class UnexpectedPairErrorTracker:
+    """Track unexpected per-pair runtime exceptions and escalate total failure."""
+
+    count: int = 0
+    all_oom: bool = True
+    last_error: str | None = None
+
+    def record(self, exc: Exception) -> None:
+        """Record an unexpected runtime exception for one NEB pair."""
+        self.count += 1
+        if not is_cuda_oom_error(exc):
+            self.all_oom = False
+        self.last_error = f"{type(exc).__name__}: {exc}"
+
+    def raise_if_all_failed(
+        self,
+        n_attempted: int,
+        *,
+        label: str = "TS",
+    ) -> None:
+        """Raise ``SCGORuntimeError`` if all ``n_attempted`` items failed unexpectedly."""
+        if (
+            self.count > 0
+            and n_attempted > 0
+            and self.count >= n_attempted
+            and not self.all_oom
+        ):
+            raise SCGORuntimeError(
+                f"All {n_attempted} attempted {label} pair(s) failed with unexpected "
+                f"runtime exceptions (last error: {self.last_error})"
+            )
+
+    def raise_if_all_attempted_failed(
+        self,
+        results: Sequence[dict[str, Any]],
+        *,
+        label: str = "TS",
+    ) -> None:
+        """Raise ``SCGORuntimeError`` if every attempted pair failed unexpectedly."""
+        n_attempted = sum(
+            1 for r in results if not r.get("resumed") and r.get("status") != "skipped"
+        )
+        self.raise_if_all_failed(n_attempted, label=label)
+
+
+def is_verified_first_order_saddle(result: Mapping[str, Any]) -> bool:
+    """Return True iff ``result`` carries a verified first-order saddle count (``1``).
+
+    Strictly rejects ``None``, ``bool`` (since ``isinstance(True, int)``), non-integer
+    values, and any integer count other than ``1``.
+    """
+    n_imag = result.get("n_imaginary_modes")
+    if isinstance(n_imag, bool) or not isinstance(n_imag, (int, np.integer)):
+        return False
+    return int(n_imag) == 1
+
+
+def _is_torchsim_band_unusable(out: Any) -> tuple[bool, str | None, bool]:
+    """Return ``(is_unusable, reason, is_runtime_failure)`` for a TorchSim NEB output.
+
+    A band is unusable (must be marked ``"failed"`` without running
+    ``_finalize_neb_result``) when forces or ``final_fmax`` are non-finite,
+    the batch never ran (error text present with zero ``force_calls`` and zero
+    ``steps_taken``), or ``out.failed`` is True.
+
+    ``is_runtime_failure`` is True for hard runtime failures (``batch_never_ran``
+    or ``out.failed`` when not simply non-finite forces) so callers can record
+    them in :class:`UnexpectedPairErrorTracker`.
+    """
+    error_text = str(getattr(out, "error", None) or "")
+    final_fmax = getattr(out, "final_fmax", None)
+    force_calls = int(getattr(out, "force_calls", 0) or 0)
+    steps_taken = int(getattr(out, "steps_taken", 0) or 0)
+    failed = bool(getattr(out, "failed", False))
+
+    batch_never_ran = bool(error_text and force_calls == 0 and steps_taken == 0)
+    forces_non_finite = "non-finite" in error_text.lower() or (
+        final_fmax is not None and not math.isfinite(float(final_fmax))
+    )
+    if forces_non_finite:
+        return True, "non-finite forces", False
+    if batch_never_ran:
+        return True, "no steps taken", True
+    if failed:
+        return True, "hard failure", True
+    return False, None, False
+
+
+def _validate_neb_endpoint_species(
+    atoms1: Atoms,
+    atoms2: Atoms,
+    *,
+    require_same_order: bool,
+) -> None:
+    """Validate NEB endpoint lengths, stoichiometry, and optional species order."""
+    if len(atoms1) != len(atoms2):
+        raise SCGOValidationError(
+            f"Atoms objects have different lengths: {len(atoms1)} vs {len(atoms2)}"
+        )
+    if not np.array_equal(np.sort(atoms1.numbers), np.sort(atoms2.numbers)):
+        raise SCGOValidationError(
+            "NEB endpoints have different chemical compositions: "
+            f"{atoms1.get_chemical_symbols()} vs {atoms2.get_chemical_symbols()}"
+        )
+    if require_same_order and not np.array_equal(atoms1.numbers, atoms2.numbers):
+        raise SCGOValidationError(
+            "NEB endpoints have mismatched species ordering "
+            "(enable align_endpoints=True or reorder endpoints): "
+            f"{atoms1.get_chemical_symbols()} vs {atoms2.get_chemical_symbols()}"
+        )
+
+
+def _resolve_saddle_gate_opts(
+    neb_cfg: NebRunConfig | None,
+    require_first_order_saddle: bool | None,
+    hessian_max_mobile: int | None | _Unset,
+) -> tuple[bool, int | None]:
+    """Resolve ``(require_first_order_saddle, hessian_max_mobile)`` from args or ``neb_cfg``."""
+    eff_req = (
+        (neb_cfg.require_first_order_saddle if neb_cfg is not None else True)
+        if require_first_order_saddle is None
+        else bool(require_first_order_saddle)
+    )
+    eff_cap = resolve_hessian_max_mobile(
+        (neb_cfg.hessian_max_mobile if neb_cfg is not None else HESSIAN_MAX_MOBILE)
+        if isinstance(hessian_max_mobile, _Unset)
+        else hessian_max_mobile
+    )
+    return eff_req, eff_cap
+
+
+def _make_neb_hessian_evaluators(
+    *,
+    relaxer: Any | None = None,
+    calculator: Calculator | None = None,
+) -> tuple[
+    Callable[[list[Atoms]], list[np.ndarray]],
+    Callable[[Atoms], np.ndarray | None],
+]:
+    """Build ``(force_fn, hessian_fn)`` callbacks for post-NEB saddle verification."""
+
+    def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
+        if relaxer is not None:
+            return _forces_from_relaxer(relaxer, displaced)
+        out: list[np.ndarray] = []
+        for img in displaced:
+            img.calc = calculator
+            out.append(np.asarray(img.get_forces(apply_constraint=False), dtype=float))
+        return out
+
+    def _hessian_fn(ts_img: Atoms) -> np.ndarray | None:
+        backend = relaxer if relaxer is not None else calculator
+        get_h = getattr(backend, "get_hessian", None)
+        if not callable(get_h):
+            return None
+        raw = get_h(ts_img)
+        return None if raw is None else np.asarray(raw, dtype=float)
+
+    return _force_fn, _hessian_fn
+
 
 # Lattice-image ranking compares the max atom displacement first. RMS breaks
 # a tie only when the maxima agree inside this tolerance, so a 1e-15 Å
@@ -174,6 +381,12 @@ def _detach_calc(atoms: Atoms | None) -> None:
     if atoms is None:
         return
     atoms.calc = None
+
+
+def _detach_result_calculators(result: Mapping[str, Any]) -> None:
+    """Remove calculators from all structure entries on a TS result dict."""
+    for key in ("transition_state", "reactant_structure", "product_structure"):
+        _detach_calc(result.get(key))
 
 
 def _validate_safe_id(value: str, label: str) -> str:
@@ -245,9 +458,7 @@ def _image_potential_energy(atoms: Atoms) -> float:
     if atoms.calc is not None:
         with contextlib.suppress(
             PropertyNotImplementedError,
-            CalculatorSetupError,
             AttributeError,
-            ValueError,
         ):
             return float(atoms.get_potential_energy())
     stored = get_tag(atoms, "potential_energy", default=None)
@@ -463,7 +674,7 @@ def _local_distance_fingerprints(atoms: Atoms) -> np.ndarray:
     n = len(atoms)
     if n < 2:
         return np.zeros((n, 0), dtype=float)
-    d = np.linalg.norm(pos[:, None, :] - pos[None, :, :], axis=2)
+    d = pairwise_distances(pos, use_mic=False)
     d.sort(axis=1)
     return d[:, 1:]
 
@@ -478,9 +689,7 @@ def _local_distance_fingerprints_mic(
     n = len(atoms)
     if n < 2:
         return np.zeros((n, 0), dtype=float)
-    dlt = (pos[:, None, :] - pos[None, :, :]).reshape(n * n, 3)
-    disp_mic, _ = find_mic(dlt, cell=cell, pbc=pbc)
-    d = np.linalg.norm(disp_mic.reshape(n, n, 3), axis=2)
+    d = pairwise_distances(pos, cell=cell, pbc=pbc, use_mic=True)
     d.sort(axis=1)
     return d[:, 1:]
 
@@ -521,7 +730,7 @@ def _match_atoms_by_fingerprint(
         fp1_all = _local_distance_fingerprints(a1)
         fp2_all = _local_distance_fingerprints(a2)
     # Match separately for each atomic number (handles mixed-species clusters)
-    for z in set(a1.numbers):
+    for z in sorted(set(a1.numbers.tolist())):
         idx1 = [i for i, x in enumerate(a1.numbers) if x == z]
         idx2 = [i for i, x in enumerate(a2.numbers) if x == z]
         if len(idx1) != len(idx2):
@@ -557,7 +766,7 @@ def _hungarian_species_order(
         raise SCGOValidationError("spatial block match: length mismatch")
     mapping = [-1] * len(pos1)
     total = 0.0
-    for z in set(nums1.tolist()):
+    for z in sorted(set(nums1.tolist())):
         idx1 = [i for i, x in enumerate(nums1) if int(x) == int(z)]
         idx2 = [i for i, x in enumerate(nums2) if int(x) == int(z)]
         if len(idx1) != len(idx2):
@@ -648,7 +857,7 @@ def _permute_atoms_block_spatially(
         # each matched atom on the nearest periodic image to its reactant site.
         mapping = [-1] * len(pos1)
         matched_pos = np.empty_like(pos1)
-        for z in set(nums1.tolist()):
+        for z in sorted(set(nums1.tolist())):
             idx1 = [i for i, x in enumerate(nums1) if int(x) == int(z)]
             idx2 = [i for i, x in enumerate(nums2) if int(x) == int(z)]
             if len(idx1) != len(idx2):
@@ -755,12 +964,32 @@ def _match_adsorbate_fragments_by_com(
 
     if not np.isfinite(cost).any():
         # Composition/length mismatch across fragments: whole-block fallback.
+        logger.warning(
+            "Adsorbate fragment COM matching found no compatible fragment pairs "
+            "(lengths=%s); falling back to whole-block permutation",
+            fragment_lengths,
+        )
         return _permute_atoms_block_to_match(
             a1_ads, a2_ads, mic_cell=mic_cell, mic_pbc=mic_pbc
         )
 
-    rows, cols = linear_sum_assignment(cost)
+    try:
+        rows, cols = linear_sum_assignment(cost)
+    except ValueError:
+        logger.warning(
+            "Adsorbate fragment COM assignment infeasible (lengths=%s); "
+            "falling back to whole-block permutation",
+            fragment_lengths,
+        )
+        return _permute_atoms_block_to_match(
+            a1_ads, a2_ads, mic_cell=mic_cell, mic_pbc=mic_pbc
+        )
     if not np.isfinite(cost[rows, cols]).all():
+        logger.warning(
+            "Adsorbate fragment COM assignment produced non-finite cost (lengths=%s); "
+            "falling back to whole-block permutation",
+            fragment_lengths,
+        )
         return _permute_atoms_block_to_match(
             a1_ads, a2_ads, mic_cell=mic_cell, mic_pbc=mic_pbc
         )
@@ -827,7 +1056,7 @@ def _match_adsorbate_block(
 def _fixed_atom_mask(atoms: Atoms) -> np.ndarray:
     """Return a boolean mask for atoms fixed by ``FixAtoms`` constraints."""
     mask = np.zeros(len(atoms), dtype=bool)
-    fixed = _extract_fixatoms_indices(atoms)
+    fixed = extract_fixatoms_indices(atoms)
     if fixed:
         mask[list(fixed)] = True
     return mask
@@ -864,30 +1093,6 @@ def _mobile_alignment_mask(
     return mobile
 
 
-def _validate_lattice_compatible_rotation(
-    rot: np.ndarray,
-    normal_axis: int,
-    *,
-    tol: float = 1e-6,
-) -> None:
-    """Fail-fast when a rotation would alter the vacuum axis or handedness."""
-    if normal_axis not in (0, 1, 2):
-        raise SCGOValidationError("normal_axis must be 0, 1, or 2")
-    if abs(float(rot[normal_axis, normal_axis]) - 1.0) > tol:
-        raise SCGOValidationError(
-            "Rotation must preserve the surface normal axis (energy-equivalent)."
-        )
-    for i in range(3):
-        if i != normal_axis and abs(float(rot[normal_axis, i])) > tol:
-            raise SCGOValidationError(
-                "Rotation must not mix the surface normal with in-plane axes."
-            )
-    if abs(float(np.linalg.det(rot)) - 1.0) > tol:
-        raise SCGOValidationError(
-            "Rotation determinant must be +1 for rigid alignment."
-        )
-
-
 def _lattice_translation_candidates(
     cell: np.ndarray,
     axis_a: int,
@@ -896,14 +1101,7 @@ def _lattice_translation_candidates(
     max_shift: int = 1,
 ) -> list[np.ndarray]:
     """Integer in-plane lattice translations (Cartesian vectors)."""
-    if max_shift < 0:
-        raise SCGOValidationError("max_shift must be non-negative")
-    candidates: list[np.ndarray] = []
-    for nx in range(-max_shift, max_shift + 1):
-        for ny in range(-max_shift, max_shift + 1):
-            delta = nx * cell[axis_a] + ny * cell[axis_b]
-            candidates.append(np.asarray(delta, dtype=float))
-    return candidates
+    return _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=max_shift)
 
 
 def _unique_translation_vectors(
@@ -1083,42 +1281,6 @@ def _core_alignment_mask(
     return core
 
 
-def _apply_global_inplane_kabsch(
-    ref_pos: np.ndarray,
-    prod_pos: np.ndarray,
-    fit_mask: np.ndarray,
-    *,
-    normal_axis: int,
-    anchor_mask: np.ndarray,
-    apply_mask: np.ndarray | None = None,
-) -> np.ndarray:
-    """Apply one global in-plane rotation derived from ``fit_mask`` Kabsch.
-
-    Rotation is fit on ``fit_mask`` atoms and applied to ``apply_mask`` (default:
-    all atoms except anchors). Adsorbate cores can therefore drive alignment
-    without ads hops dragging the frame.
-    """
-    idx = np.where(fit_mask)[0]
-    if idx.size < 2:
-        return prod_pos
-    # Both centroids. The surface-normal part of the COM shift stays put.
-    center_ref = ref_pos[idx].mean(axis=0)
-    center_prod = prod_pos[idx].mean(axis=0)
-    p_ref_c = ref_pos[idx] - center_ref
-    p_prod_c = prod_pos[idx] - center_prod
-    rot = _kabsch_rotation_in_plane(p_ref_c, p_prod_c, surface_normal_axis=normal_axis)
-    _validate_lattice_compatible_rotation(rot, normal_axis)
-    out = prod_pos.copy()
-    move = apply_mask if apply_mask is not None else ~anchor_mask
-    if np.any(move):
-        shift = np.asarray(center_ref - center_prod, dtype=float).copy()
-        shift[normal_axis] = 0.0
-        out[move] = (prod_pos[move] - center_prod) @ rot.T + center_prod + shift
-    if np.any(anchor_mask):
-        out[anchor_mask] = ref_pos[anchor_mask]
-    return out
-
-
 def _rematch_surface_same_species(
     reactant: Atoms,
     positions: np.ndarray,
@@ -1143,18 +1305,18 @@ def _rematch_surface_same_species(
     ref_pos = reactant.get_positions()
     for z in np.unique(nums[idxs]):
         z_idxs = [i for i in idxs if int(nums[i]) == int(z)]
-        if len(z_idxs) < 2:
+        n_z = len(z_idxs)
+        if n_z < 2:
             continue
         p_ref = ref_pos[z_idxs]
         p_cur = out[z_idxs]
-        cost = np.zeros((len(z_idxs), len(z_idxs)), dtype=float)
-        for a in range(len(z_idxs)):
-            if use_mic_cost:
-                dv, _ = find_mic(p_cur - p_ref[a], cell=cell, pbc=pbc_mic)
-                diff = np.asarray(dv, dtype=float)
-            else:
-                diff = p_cur - p_ref[a]
-            cost[a] = np.sum(diff * diff, axis=1)
+        raw_diff = p_cur[None, :, :] - p_ref[:, None, :]
+        if use_mic_cost:
+            dv, _ = find_mic(raw_diff.reshape(-1, 3), cell=cell, pbc=pbc_mic)
+            diff = np.asarray(dv, dtype=float).reshape(n_z, n_z, 3)
+        else:
+            diff = raw_diff
+        cost = np.einsum("ijk,ijk->ij", diff, diff)
         _ri, ci = linear_sum_assignment(cost)
         reordered = p_cur[ci]
         if wrap_periodic_sheet:
@@ -1170,7 +1332,6 @@ def _align_product_surface_pbc(
     *,
     n_slab: int = 0,
     enable_cell_remap: bool = True,
-    enable_lattice_rotation: bool = True,
     max_lattice_shift: int = 1,
     n_core_mobile: int | None = None,
     allow_symmetry_copies: bool = True,
@@ -1191,9 +1352,7 @@ def _align_product_surface_pbc(
     - one shared in-plane lattice image per bonded mobile component, ranked by
       Cartesian displacement (minimum-image scores are blind to lattice shifts),
     - per-atom minimum-image wrapping of lone adatoms,
-    - discrete slab-validated proper rotations and sub-supercell translations,
-    - global in-plane Kabsch when ``enable_lattice_rotation`` is true
-      (scored alongside discrete ops).
+    - discrete slab-validated proper rotations and sub-supercell translations.
 
     When ``n_core_mobile`` is set, lattice-image / rotation scoring uses the core
     block while transforms still apply to all mobile atoms. When
@@ -1210,7 +1369,6 @@ def _align_product_surface_pbc(
     ref_pos = reactant.get_positions()
     cell = _cell_array(reactant.cell)
     pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
-    normal_axis = _infer_surface_normal_axis(reactant.pbc)
     axis_a, axis_b = _inplane_periodic_axes(pbc_mic)
 
     fixed_mask = _fixed_atom_mask(reactant)
@@ -1218,6 +1376,11 @@ def _align_product_surface_pbc(
     mobile_mask = _mobile_alignment_mask(
         anchor_mask, n_slab=n_slab, n_atoms=len(reactant)
     )
+    unfixed_slab_mask = np.zeros(len(reactant), dtype=bool)
+    if n_slab > 0:
+        unfixed_slab_mask[: min(int(n_slab), len(reactant))] = True
+        unfixed_slab_mask &= ~anchor_mask
+    sym_transform_mask = mobile_mask | unfixed_slab_mask
     score_mask = _core_alignment_mask(
         n_slab=n_slab,
         n_core_mobile=n_core_mobile,
@@ -1235,6 +1398,8 @@ def _align_product_surface_pbc(
 
     prod = np.asarray(product_positions, dtype=float).copy()
     prod = _remove_anchor_origin_shift(ref_pos, prod, cell, pbc_mic, anchor_mask)
+    if react_edges is None:
+        react_edges = _bond_edge_set(reactant, connectivity_factor, use_mic=True)
     base_components = _mobile_intact_components(
         reactant,
         prod,
@@ -1277,7 +1442,6 @@ def _align_product_surface_pbc(
 
     prod = _place(prod)
     best_pos = prod.copy()
-    best_score = _cartesian_displacement_score(ref_pos, best_pos, score_mask)
     best_used_symmetry = False
 
     sym_ops = (
@@ -1302,6 +1466,7 @@ def _align_product_surface_pbc(
                 connectivity_factor=connectivity_factor,
             )
         )
+        has_unfixed_slab = bool(np.any(unfixed_slab_mask))
 
         def _sym_score(pos_cand: np.ndarray) -> tuple[float, float]:
             eval_pos = (
@@ -1329,11 +1494,21 @@ def _align_product_surface_pbc(
                 prod,
                 rot,
                 center=sym_center,
-                mobile_mask=mobile_mask,
+                mobile_mask=sym_transform_mask,
                 anchor_mask=anchor_mask,
                 ref_pos=ref_pos,
                 shift=tau,
             )
+            if has_unfixed_slab:
+                prod_sym = _rematch_surface_same_species(
+                    reactant,
+                    prod_sym,
+                    unfixed_slab_mask,
+                    cell=cell,
+                    pbc_mic=pbc_mic,
+                    use_mic_cost=use_mic_cost,
+                    wrap_periodic_sheet=True,
+                )
             prod_sym = _rematch_surface_same_species(
                 reactant,
                 prod_sym,
@@ -1348,36 +1523,18 @@ def _align_product_surface_pbc(
             score_sym = _sym_score(prod_sym)
             if _displacement_score_improves(score_sym, best_sym_score):
                 best_sym_score = score_sym
-                best_score = _cartesian_displacement_score(
-                    ref_pos, prod_sym, score_mask
-                )
                 best_pos = prod_sym
                 best_used_symmetry = True
-    if enable_lattice_rotation:
-        prod_rot = _apply_global_inplane_kabsch(
-            ref_pos,
-            prod,
-            score_mask,
-            normal_axis=normal_axis,
-            anchor_mask=anchor_mask,
-            apply_mask=mobile_mask,
-        )
-        prod_rot = _place(prod_rot)
-        score_rot = _cartesian_displacement_score(ref_pos, prod_rot, score_mask)
-        if _displacement_score_improves(score_rot, best_score):
-            best_pos = prod_rot
-            best_used_symmetry = False
 
     return best_pos, best_used_symmetry
 
 
-def _align_product_for_neb(
+def align_product_for_neb(
     reactant: Atoms,
     product_positions: np.ndarray,
     *,
     n_slab: int = 0,
     surface_cell_remap: bool = True,
-    surface_lattice_rotation: bool = True,
     surface_max_lattice_shift: int = 1,
     n_core_mobile: int | None = None,
     allow_symmetry_copies: bool = True,
@@ -1399,7 +1556,6 @@ def _align_product_for_neb(
             product_positions,
             n_slab=n_slab,
             enable_cell_remap=surface_cell_remap,
-            enable_lattice_rotation=surface_lattice_rotation,
             max_lattice_shift=surface_max_lattice_shift,
             n_core_mobile=n_core_mobile,
             allow_symmetry_copies=allow_symmetry_copies,
@@ -1428,52 +1584,35 @@ def _align_product_kabsch_to_reactant(
 ) -> np.ndarray:
     """Rigidly align product to reactant (gas-phase clusters without periodic endpoints).
 
-    When ``n_core_mobile`` is set, Kabsch is derived from the core block only and
-    applied to all mobile atoms so adsorbate hops do not drag the frame.
+    When ``n_core_mobile`` is positive and ``<= len(reactant)``, Kabsch is fit
+    on ``[0:n_core_mobile]`` and applied rigidly to ALL atoms so adsorbate hops
+    do not drag the frame and frozen-core ``FixAtoms`` never exclude the core
+    from the rigid fit (core pinning happens downstream after Kabsch).
     """
     if n_slab > 0:
         raise SCGORuntimeError(
             "Slab NEB endpoints must use _align_product_surface_pbc, not Kabsch-only alignment."
         )
-    ref_pos = reactant.get_positions()
-    fixed_mask = _fixed_atom_mask(reactant)
-    anchor_mask = _anchor_mask(reactant, n_slab=n_slab, fixed_mask=fixed_mask)
-    mobile_mask = _mobile_alignment_mask(
-        anchor_mask, n_slab=n_slab, n_atoms=len(reactant)
+    prod = np.asarray(product_positions, dtype=float)
+    n_atoms = len(reactant)
+    if n_atoms == 0:
+        return prod.copy()
+    ref_pos = np.asarray(reactant.get_positions(), dtype=float)
+    fit_stop = (
+        int(n_core_mobile)
+        if (n_core_mobile is not None and 0 < int(n_core_mobile) <= n_atoms)
+        else n_atoms
     )
-    fit_mask = _core_alignment_mask(
-        n_slab=n_slab,
-        n_core_mobile=n_core_mobile,
-        n_atoms=len(reactant),
-        mobile_mask=mobile_mask,
-    )
-
-    if np.any(mobile_mask):
-        out = product_positions.copy()
-        p_ref = ref_pos[fit_mask]
-        if p_ref.shape[0] < 1:
-            return product_positions
-        center_ref = p_ref.mean(axis=0)
-        center_prod = product_positions[fit_mask].mean(axis=0)
-        p_ref_c = p_ref - center_ref
-        p_prod_c = product_positions[fit_mask] - center_prod
-        rot = _kabsch_rotation(p_ref_c, p_prod_c) if p_ref.shape[0] >= 2 else np.eye(3)
-        # Apply the core-derived transform to all mobile atoms.
-        out[mobile_mask] = (
-            product_positions[mobile_mask] - center_prod
-        ) @ rot.T + center_ref
-        if np.any(anchor_mask):
-            out[anchor_mask] = ref_pos[anchor_mask]
-        return out
-
-    p_ref = ref_pos
-    p_prod = product_positions
+    p_ref = ref_pos[:fit_stop]
+    p_prod_fit = prod[:fit_stop]
+    if p_ref.shape[0] < 1:
+        return prod.copy()
     center_ref = p_ref.mean(axis=0)
-    center_prod = p_prod.mean(axis=0)
+    center_prod = p_prod_fit.mean(axis=0)
     p_ref_c = p_ref - center_ref
-    p_prod_c = p_prod - center_prod
-    rot = _kabsch_rotation(p_ref_c, p_prod_c)
-    return (p_prod_c @ rot.T) + center_ref
+    p_prod_c = p_prod_fit - center_prod
+    rot = _kabsch_rotation(p_ref_c, p_prod_c) if p_ref.shape[0] >= 2 else np.eye(3)
+    return (prod - center_prod) @ rot.T + center_ref
 
 
 def _improper_o3_rotation(
@@ -1664,6 +1803,7 @@ def _pair_overlay_metrics(
     use_mic: bool,
     n_adsorbate: int | None = None,
     max_lattice_shift: int = 1,
+    compute_ads_hop: bool = True,
     overlay_fn: Callable[..., tuple[np.ndarray, np.ndarray]] = _overlay_product_core,
 ) -> tuple[float, float]:
     """``(core_rms, ads_hop)`` from ONE shared product-core overlay."""
@@ -1709,7 +1849,7 @@ def _pair_overlay_metrics(
         core_rms = float(np.sqrt(np.mean(norms * norms)))
 
     ads_hop = 0.0
-    if n_ads > 0:
+    if compute_ads_hop and n_ads > 0:
         a0, a1 = n_slab + n_core, n_slab + n_core + n_ads
         ads_i = Atoms(
             numbers=np.asarray(atoms_i.numbers[a0:a1], dtype=int),
@@ -2020,6 +2160,25 @@ def _fragment_pose_rotation(
     return _kabsch_row_rotation(src_c, dst_c)
 
 
+def _unwrap_fragment_about_row(
+    pts: np.ndarray,
+    ref_row: int,
+    atoms: Atoms,
+) -> np.ndarray:
+    """Unwrap a fragment's internal vectors about ``ref_row`` under PBC when active."""
+    arr = np.asarray(pts, dtype=float)
+    if len(arr) <= 1 or not atoms_has_periodic_cell(atoms):
+        return arr
+    cell = _cell_array(atoms.cell)
+    if ref_row == 0:
+        return unwrap_fragment_positions(arr, cell, atoms.pbc, use_mic=True)
+    swapped = arr.copy()
+    swapped[[0, ref_row]] = swapped[[ref_row, 0]]
+    unwrapped = unwrap_fragment_positions(swapped, cell, atoms.pbc, use_mic=True)
+    unwrapped[[0, ref_row]] = unwrapped[[ref_row, 0]]
+    return unwrapped
+
+
 def _place_rigid_fragment_about_anchor(
     images: list[Atoms],
     members: Sequence[int],
@@ -2035,8 +2194,8 @@ def _place_rigid_fragment_about_anchor(
     if anchor_i not in local:
         raise SCGOValidationError("anchor must be a member of the fragment")
     anchor_row = local[anchor_i]
-    src = reactant[idx]
-    dst = product[idx]
+    src = _unwrap_fragment_about_row(reactant[idx], anchor_row, images[0])
+    dst = _unwrap_fragment_about_row(product[idx], anchor_row, images[-1])
     rot = _fragment_pose_rotation(src, dst, anchor_row=anchor_row)
     slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([np.eye(3), rot])))
     src_rel = src - src[anchor_row]
@@ -2146,7 +2305,7 @@ def resolve_neb_band_params(
                 sum_d4 = float(np.sum(d2 * d2))
                 n_eff = float((sum_d2 * sum_d2) / max(sum_d4, 1e-18))
 
-    if is_auto_sentinel(neb_n_images, include_none=True):
+    if neb_n_images is None or is_auto_sentinel(neb_n_images):
         floor_imgs = 7 if has_ads else 5
         if d_max <= 1e-8:
             resolved_imgs = floor_imgs
@@ -2158,10 +2317,9 @@ def resolve_neb_band_params(
             raw_imgs = int(np.ceil(eff_travel / target_spacing)) - 1
             resolved_imgs = int(np.clip(raw_imgs, floor_imgs, 11))
     else:
-        assert neb_n_images is not None
         resolved_imgs = int(neb_n_images)
 
-    if is_auto_sentinel(neb_spring_constant, include_none=True):
+    if neb_spring_constant is None or is_auto_sentinel(neb_spring_constant):
         # Bare paths keep gentle tangent springs (~0.10 eV/A^2); adsorbate paths
         # require stiffer tangent spacing (~0.45-0.55 eV/A^2) so images do not
         # slide down shallow rotational/diffusion wells into endpoints.
@@ -2172,22 +2330,20 @@ def resolve_neb_band_params(
             base_k = 0.58 / (max(2.2, d_cov) ** 2)
             resolved_k = float(np.clip(base_k, 0.08, 0.15))
     else:
-        assert neb_spring_constant is not None
         resolved_k = float(neb_spring_constant)
 
-    if is_auto_sentinel(neb_steps, include_none=True):
+    if neb_steps is None or is_auto_sentinel(neb_steps):
         base_steps = auto_niter_ts(syms)
         img_scale = max(1.0, float(resolved_imgs + 1) / 6.0)
         fmax_scale = float(
             np.clip((DEFAULT_FMAX_THRESHOLD / max(1e-3, float(fmax))) ** 0.5, 0.6, 3.0)
         )
         regime_mult = 2.2 if has_ads else (1.5 if uses_surf else 1.0)
-        regime_floor = 2500 if has_ads else (1400 if uses_surf else 100)
+        regime_floor = 2500 if has_ads else (1400 if uses_surf else 800)
         resolved_steps = max(
             regime_floor, round(base_steps * img_scale * fmax_scale * regime_mult)
         )
     else:
-        assert neb_steps is not None
         resolved_steps = int(neb_steps)
 
     return resolved_imgs, resolved_k, resolved_steps
@@ -2285,6 +2441,7 @@ def _interpolate_band_subset(
             sub_bonds,
             tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
             mic=mic,
+            com_mic=seed_mic,
         )
 
     if method == "idpp":
@@ -2314,20 +2471,29 @@ def _slerp_rigid_fragment_about_com(
     *,
     reactant_pos: np.ndarray,
     product_pos: np.ndarray,
+    mic: bool = False,
 ) -> None:
     """Interpolate a rigid fragment across interior ``images`` via Kabsch + COM Slerp."""
-    src = reactant_pos[member_indices]
-    dst = product_pos[member_indices]
+    src = _unwrap_fragment_about_row(reactant_pos[member_indices], 0, images[0])
+    dst = _unwrap_fragment_about_row(product_pos[member_indices], 0, images[-1])
     com_r = src.mean(axis=0)
     com_p = dst.mean(axis=0)
     src_rel = src - com_r
     rot = _kabsch_row_rotation(src_rel, dst - com_p)
     slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([np.eye(3), rot])))
+    d_com = com_p - com_r
+    if mic and atoms_has_periodic_cell(images[0]):
+        d_com_mic, _ = find_mic(
+            d_com.reshape(1, 3),
+            cell=_cell_array(images[0].cell),
+            pbc=np.asarray(images[0].pbc, dtype=bool),
+        )
+        d_com = np.asarray(d_com_mic, dtype=float).reshape(3)
     n_img = len(images)
     for k in range(1, n_img - 1):
         t = k / (n_img - 1)
         rot_t = slerp([t]).as_matrix()[0]
-        com_t = (1.0 - t) * com_r + t * com_p
+        com_t = com_r + t * d_com
         pos = images[k].get_positions()
         pos[member_indices] = com_t + src_rel @ rot_t
         images[k].set_positions(pos, apply_constraint=False)
@@ -2339,6 +2505,7 @@ def _restore_agreed_fixbondlengths_on_subset(
     *,
     tol: float,
     mic: bool,
+    com_mic: bool | None = None,
 ) -> None:
     """Seed rigid-pose rotation on ``sub_images`` for agreed ``FixBondLengths`` components."""
     if len(sub_images) < 3 or not sub_bonds:
@@ -2358,6 +2525,7 @@ def _restore_agreed_fixbondlengths_on_subset(
     ]
     if not edges:
         return
+    eff_com_mic = mic if com_mic is None else bool(com_mic)
     groups = union_find_components_from_edges(edges)
     for members in groups.values():
         if len(members) < 2:
@@ -2368,6 +2536,7 @@ def _restore_agreed_fixbondlengths_on_subset(
             m_idx,
             reactant_pos=r_pos,
             product_pos=p_pos,
+            mic=eff_com_mic,
         )
 
 
@@ -2469,6 +2638,7 @@ def _restore_agreed_fixbondlengths(
     *,
     tol: float,
     mic: bool,
+    com_mic: bool | None = None,
     exclude_atoms: set[int] | None = None,
     n_slab: int = 0,
     n_core: int = 0,
@@ -2539,6 +2709,7 @@ def _restore_agreed_fixbondlengths(
             idx,
             reactant_pos=reactant,
             product_pos=product,
+            mic=(mic if com_mic is None else bool(com_mic)),
         )
 
 
@@ -2603,7 +2774,6 @@ def interpolate_path(
     n_adsorbate_mobile: int | None = None,
     adsorbate_fragment_lengths: list[int] | None = None,
     neb_surface_cell_remap: bool = True,
-    neb_surface_lattice_rotation: bool = True,
     neb_surface_max_lattice_shift: int = 1,
     neb_interpolation_bond_tolerance_a: float | None = None,
     connectivity_factor: ConnectivityFactorInput
@@ -2652,6 +2822,9 @@ def interpolate_path(
     """
     validate_atoms(atoms1)
     validate_atoms(atoms2)
+    _validate_neb_endpoint_species(
+        atoms1, atoms2, require_same_order=(not align_endpoints)
+    )
 
     a1_copy = copy_atoms(atoms1)
     a2_copy = copy_atoms(atoms2)
@@ -2660,30 +2833,23 @@ def interpolate_path(
     orig_a2_cell = _cell_array(a2_copy.cell).copy()
 
     surface_cell_remap = neb_surface_cell_remap
-    surface_lattice_rotation = neb_surface_lattice_rotation
     if align_endpoints and system_type is not None:
         system_policy = get_system_policy(system_type)
         surface_cell_remap = (
             system_policy.neb_surface_cell_remap and neb_surface_cell_remap
-        )
-        surface_lattice_rotation = (
-            system_policy.neb_surface_lattice_rotation and neb_surface_lattice_rotation
         )
 
     used_symmetry_copy = False
     if align_endpoints:
         n_slab_i = int(n_slab)
         n_atom = len(a1_copy)
-        use_blocks = (
+        surface_pbc = _requires_surface_pbc_alignment(a1_copy, n_slab=n_slab_i)
+        mic_cell, mic_pbc = _mic_matching_context(a1_copy, n_slab=n_slab_i)
+        if (
             n_core_mobile is not None
             and n_adsorbate_mobile is not None
             and n_slab_i + int(n_core_mobile) + int(n_adsorbate_mobile) == n_atom
-        )
-        surface_pbc = _requires_surface_pbc_alignment(a1_copy, n_slab=n_slab_i)
-        mic_cell, mic_pbc = _mic_matching_context(a1_copy, n_slab=n_slab_i)
-        if use_blocks:
-            assert n_core_mobile is not None
-            assert n_adsorbate_mobile is not None
+        ):
             n_core_b = int(n_core_mobile)
             n_ads_b = int(n_adsorbate_mobile)
             if n_core_b == 0:
@@ -2698,12 +2864,11 @@ def interpolate_path(
                     adsorbate_fragment_lengths=adsorbate_fragment_lengths,
                 )
                 if surface_pbc:
-                    pos_j, used_symmetry_copy = _align_product_for_neb(
+                    pos_j, used_symmetry_copy = align_product_for_neb(
                         a1_copy,
                         a2_copy.get_positions(),
                         n_slab=n_slab_i,
                         surface_cell_remap=surface_cell_remap,
-                        surface_lattice_rotation=surface_lattice_rotation,
                         surface_max_lattice_shift=neb_surface_max_lattice_shift,
                         n_core_mobile=0,
                         allow_symmetry_copies=allow_symmetry_copies,
@@ -2722,12 +2887,11 @@ def interpolate_path(
                     max_lattice_shift=neb_surface_max_lattice_shift,
                 )
                 if surface_pbc and not freeze_core_geometry:
-                    pos_j, used_symmetry_copy = _align_product_for_neb(
+                    pos_j, used_symmetry_copy = align_product_for_neb(
                         a1_copy,
                         pos_j,
                         n_slab=n_slab_i,
                         surface_cell_remap=surface_cell_remap,
-                        surface_lattice_rotation=surface_lattice_rotation,
                         surface_max_lattice_shift=neb_surface_max_lattice_shift,
                         n_core_mobile=n_core_b,
                         allow_symmetry_copies=allow_symmetry_copies,
@@ -2788,12 +2952,11 @@ def interpolate_path(
                 n_slab=n_slab_i,
                 max_lattice_shift=neb_surface_max_lattice_shift,
             )
-            pos_j, used_symmetry_copy = _align_product_for_neb(
+            pos_j, used_symmetry_copy = align_product_for_neb(
                 a1_copy,
                 pos_j,
                 n_slab=n_slab_i,
                 surface_cell_remap=surface_cell_remap,
-                surface_lattice_rotation=surface_lattice_rotation,
                 surface_max_lattice_shift=neb_surface_max_lattice_shift,
                 n_core_mobile=n_core_mobile,
                 allow_symmetry_copies=allow_symmetry_copies,
@@ -2813,12 +2976,6 @@ def interpolate_path(
                 )
                 a2_copy.numbers = nums_j
             a2_copy.set_positions(pos_j, apply_constraint=False)
-        # Validate species ordering matches reactant for downstream NEB.
-        if not np.array_equal(a2_copy.numbers, a1_copy.numbers):
-            raise SCGOValidationError(
-                "Aligned product species do not match reactant species: "
-                f"{a2_copy.get_chemical_symbols()} vs {a1_copy.get_chemical_symbols()}"
-            )
         if surface_pbc:
             a2_copy.set_cell(a1_copy.cell)
             a2_copy.pbc = a1_copy.pbc
@@ -2860,8 +3017,25 @@ def interpolate_path(
         )
         if a2_transformed:
             _clear_cached_energy_tags(a2_copy)
+        # Re-align FixBondLengths on a2_copy to reactant's index frame so
+        # permuted fragments never carry stale pre-alignment bond pairs.
+        a1_fbl = [c for c in a1_copy.constraints if isinstance(c, FixBondLengths)]
+        if a1_fbl and any(isinstance(c, FixBondLengths) for c in a2_copy.constraints):
+            a2_non_fbl = [
+                deepcopy(c)
+                for c in a2_copy.constraints
+                if not isinstance(c, FixBondLengths)
+            ]
+            a2_copy.set_constraint(a2_non_fbl + [deepcopy(c) for c in a1_fbl])
     else:
         moiety_breaks_mic = False
+
+    # Validate species ordering matches reactant unconditionally before building images.
+    if not np.array_equal(a2_copy.numbers, a1_copy.numbers):
+        raise SCGOValidationError(
+            "Aligned product species do not match reactant species: "
+            f"{a2_copy.get_chemical_symbols()} vs {a1_copy.get_chemical_symbols()}"
+        )
 
     n_slab_i = int(n_slab)
     n_core_i = int(n_core_mobile) if n_core_mobile is not None else 0
@@ -2894,16 +3068,20 @@ def interpolate_path(
         and (n_slab_i > 0 or n_core_i > 0)
         and sum(int(x) for x in adsorbate_fragment_lengths) == n_ads_i
     )
-    raw_fixed_indices: set[int] = _extract_fixatoms_indices(a1_copy)
+    raw_fixed_indices: set[int] = extract_fixatoms_indices(a1_copy)
     if n_slab_i > 0 and not raw_fixed_indices:
         raw_fixed_indices.update(range(min(n_slab_i, len(a1_copy))))
     if freeze_core_geometry and n_core_i > 0 and n_slab_i + n_core_i <= len(a1_copy):
         raw_fixed_indices.update(range(n_slab_i, n_slab_i + n_core_i))
         p_pin = a2_copy.get_positions().copy()
-        p_pin[n_slab_i : n_slab_i + n_core_i] = a1_copy.get_positions()[
-            n_slab_i : n_slab_i + n_core_i
-        ]
-        a2_copy.set_positions(p_pin, apply_constraint=False)
+        core_ref = a1_copy.get_positions()[n_slab_i : n_slab_i + n_core_i]
+        if (
+            float(np.max(np.abs(p_pin[n_slab_i : n_slab_i + n_core_i] - core_ref)))
+            > 1e-8
+        ):
+            p_pin[n_slab_i : n_slab_i + n_core_i] = core_ref
+            a2_copy.set_positions(p_pin, apply_constraint=False)
+            _clear_cached_energy_tags(a2_copy)
     r_all = a1_copy.get_positions()
     p_all_ep = a2_copy.get_positions()
     fixed_interp_indices: set[int] = {
@@ -2924,8 +3102,7 @@ def interpolate_path(
     )
 
     posed_atoms: set[int] = set()
-    if use_rigid_pose:
-        assert adsorbate_fragment_lengths is not None
+    if use_rigid_pose and adsorbate_fragment_lengths is not None:
         posed_atoms = _apply_rigid_adsorbate_pose_interpolation(
             images,
             method=method,
@@ -2953,11 +3130,13 @@ def interpolate_path(
         method == "linear"
         and neb_interpolation_bond_tolerance_a is not None
         and len(images) > 2
+        and (n_slab_i > 0 or n_core_i > 0)
     ):
         _restore_agreed_fixbondlengths(
             images,
             tol=NEB_RIGID_FRAGMENT_TOLERANCE_A,
             mic=bool(mic),
+            com_mic=linear_seed_mic,
             exclude_atoms=posed_atoms or None,
             n_slab=n_slab_i,
             n_core=n_core_i,
@@ -3058,6 +3237,43 @@ def interpolate_path(
     return images
 
 
+def _mobile_pair_index_plan(
+    atoms: Atoms,
+    *,
+    n_slab: int = 0,
+    include_slab: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute ``(pair_i, pair_j, r_i, r_j)`` for mobile (+ optional slab) pairs."""
+    start = max(0, int(n_slab))
+    n_tot = len(atoms)
+    n_mob = max(0, n_tot - start)
+    use_slab = bool(include_slab and start > 0 and n_mob >= 1)
+    if n_mob < 2 and not use_slab:
+        empty_i = np.empty(0, dtype=int)
+        empty_f = np.empty(0, dtype=float)
+        return empty_i, empty_i, empty_f, empty_f
+    all_radii = np.array(
+        [get_covalent_radius(s) for s in atoms.get_chemical_symbols()], dtype=float
+    )
+    i_parts: list[np.ndarray] = []
+    j_parts: list[np.ndarray] = []
+    if n_mob >= 2:
+        mi, mj = np.triu_indices(n_mob, k=1)
+        i_parts.append(mi + start)
+        j_parts.append(mj + start)
+    if use_slab:
+        si, sm = np.meshgrid(
+            np.arange(start, dtype=int),
+            np.arange(start, n_tot, dtype=int),
+            indexing="ij",
+        )
+        i_parts.append(si.ravel())
+        j_parts.append(sm.ravel())
+    pair_i = np.concatenate(i_parts)
+    pair_j = np.concatenate(j_parts)
+    return pair_i, pair_j, all_radii[pair_i], all_radii[pair_j]
+
+
 def _mobile_pair_distances(
     atoms: Atoms,
     *,
@@ -3066,65 +3282,19 @@ def _mobile_pair_distances(
     include_slab: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Mobile pair distances (and optional slab-mobile pairs) with covalent radii."""
-    start = max(0, int(n_slab))
-    all_pos = atoms.get_positions()
-    pos = all_pos[start:]
-    n = len(pos)
-    use_slab = bool(include_slab and start > 0 and n >= 1)
-    if n < 2 and not use_slab:
+    pair_i, pair_j, ri, rj = _mobile_pair_index_plan(
+        atoms, n_slab=n_slab, include_slab=include_slab
+    )
+    if pair_i.size == 0:
         empty = np.empty(0, dtype=float)
         return empty, empty, empty
-    all_symbols = atoms.get_chemical_symbols()
-    symbols = all_symbols[start:]
-    radii = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
-    use_mic = bool(mic and np.any(atoms.pbc))
-    cell = _cell_array(atoms.cell) if use_mic else None
-    pbc = _pbc_for_mic_alignment(atoms.pbc) if use_mic else None
-
-    dists_parts: list[np.ndarray] = []
-    ri_parts: list[np.ndarray] = []
-    rj_parts: list[np.ndarray] = []
-
-    if n >= 2:
-        i_idx, j_idx = np.triu_indices(n, k=1)
-        dlt = pos[j_idx] - pos[i_idx]
-        if use_mic and cell is not None and pbc is not None:
-            dlt_mic, _ = find_mic(dlt, cell, pbc)
-            dists_mm = np.linalg.norm(dlt_mic, axis=1)
-        else:
-            dists_mm = np.linalg.norm(dlt, axis=1)
-        dists_parts.append(dists_mm)
-        ri_parts.append(radii[i_idx])
-        rj_parts.append(radii[j_idx])
-
-    if use_slab:
-        slab_pos = all_pos[:start]
-        slab_symbols = all_symbols[:start]
-        slab_radii = np.array(
-            [get_covalent_radius(s) for s in slab_symbols], dtype=float
+    pos = atoms.get_positions()
+    dlt = pos[pair_j] - pos[pair_i]
+    if mic and np.any(atoms.pbc):
+        dlt, _ = find_mic(
+            dlt, _cell_array(atoms.cell), _pbc_for_mic_alignment(atoms.pbc)
         )
-        s_idx, m_idx = np.meshgrid(
-            np.arange(start, dtype=int),
-            np.arange(n, dtype=int),
-            indexing="ij",
-        )
-        s_flat = s_idx.ravel()
-        m_flat = m_idx.ravel()
-        dlt_sm = pos[m_flat] - slab_pos[s_flat]
-        if use_mic and cell is not None and pbc is not None:
-            dlt_sm_mic, _ = find_mic(dlt_sm, cell, pbc)
-            dists_sm = np.linalg.norm(dlt_sm_mic, axis=1)
-        else:
-            dists_sm = np.linalg.norm(dlt_sm, axis=1)
-        dists_parts.append(dists_sm)
-        ri_parts.append(slab_radii[s_flat])
-        rj_parts.append(radii[m_flat])
-
-    return (
-        np.concatenate(dists_parts),
-        np.concatenate(ri_parts),
-        np.concatenate(rj_parts),
-    )
+    return np.linalg.norm(dlt, axis=1), ri, rj
 
 
 def _endpoint_mobile_max_displacement(
@@ -3175,7 +3345,6 @@ def interpolate_kwargs_from_neb_config(
         "n_adsorbate_mobile": neb_cfg.n_adsorbate_mobile,
         "adsorbate_fragment_lengths": neb_cfg.adsorbate_fragment_lengths,
         "neb_surface_cell_remap": neb_cfg.neb_surface_cell_remap,
-        "neb_surface_lattice_rotation": neb_cfg.neb_surface_lattice_rotation,
         "neb_surface_max_lattice_shift": neb_cfg.neb_surface_max_lattice_shift,
         "neb_interpolation_bond_tolerance_a": neb_cfg.neb_interpolation_bond_tolerance_a,
         "connectivity_factor": neb_cfg.connectivity_factor,
@@ -3218,9 +3387,59 @@ def neb_uses_two_stage_climb(
     return barrier >= float(min_interior_barrier)
 
 
+def neb_stage1_schedule(
+    max_steps: int,
+    fmax: float,
+    *,
+    backend: str = "ase",
+) -> tuple[int, float]:
+    """Return ``(stage1_max_steps, stage1_fmax)`` for pre-climb NEB Stage 1.
+
+    Shared by ASE NEB (``backend="ase"``) and TorchSim batched FIRE NEB
+    (``backend="torchsim"``).
+    """
+    steps_i = int(max_steps)
+    fmax_f = float(fmax)
+    if backend == "torchsim":
+        stage1_cap = (
+            max(1, min(_NEB_STAGE1_TORCHSIM_MAX_STEPS_CAP, steps_i // 4))
+            if steps_i >= 8
+            else max(1, steps_i // 2)
+        )
+        return stage1_cap, max(fmax_f, _NEB_STAGE1_TORCHSIM_MIN_FMAX)
+    if backend == "ase":
+        return max(1, steps_i // 2), max(fmax_f, _NEB_STAGE1_ASE_MIN_FMAX)
+    raise SCGOValidationError(
+        f"Unknown NEB backend {backend!r}; expected 'ase' or 'torchsim'."
+    )
+
+
 def neb_stage2_step_budget(neb_steps: int, stage1_steps: int) -> int:
     """Climb steps left after stage 1. Shared by the serial and parallel paths."""
     return max(1, int(neb_steps) - int(stage1_steps))
+
+
+def support_reference_symbols(
+    symbols: Sequence[str],
+    *,
+    n_slab: int,
+    n_core: int,
+    use_slab_when_no_core: bool = True,
+) -> list[str]:
+    """Return covalent-scale reference symbols for the core or supporting slab."""
+    syms = list(symbols)
+    n_s = max(0, int(n_slab))
+    n_c = max(0, int(n_core))
+    if n_c > 0 and len(syms) >= n_s + n_c:
+        return syms[n_s : n_s + n_c]
+    if use_slab_when_no_core and n_s > 0 and len(syms) >= n_s:
+        return syms[:n_s]
+    return syms[n_s:] if len(syms) > n_s else syms
+
+
+def _cartesian_displacement_limit(symbols: Sequence[str], gate_limit_a: float) -> float:
+    """Return the Cartesian endpoint-displacement ceiling for a symbol block."""
+    return max(2.4 * mean_covalent_bond_length(symbols), 3.0 * float(gate_limit_a))
 
 
 def validate_initial_neb_path(
@@ -3243,6 +3462,12 @@ def validate_initial_neb_path(
             "Initial NEB path rejected (clashing/discontinuous interpolation): "
             "fewer than 2 images"
         )
+    for idx_img, img in enumerate(images):
+        if not np.all(np.isfinite(img.get_positions())):
+            raise SCGOValidationError(
+                "Initial NEB path rejected (non-finite positions): "
+                f"image {idx_img} contains NaN or Inf coordinates"
+            )
     i0 = max(0, int(n_slab))
     mob_syms = images[0].get_chemical_symbols()[i0:] if len(images[0]) > i0 else []
     # Pre-unwrapped surface endpoints already encode the true continuous path length
@@ -3251,10 +3476,9 @@ def validate_initial_neb_path(
     max_disp = _endpoint_mobile_max_displacement(
         images[0], images[-1], n_slab=n_slab, mic=disp_mic
     )
-    if is_auto_sentinel(min_endpoint_displacement, include_none=True):
+    if min_endpoint_displacement is None or is_auto_sentinel(min_endpoint_displacement):
         min_disp = resolve_min_neb_endpoint_displacement(mob_syms)
     else:
-        assert min_endpoint_displacement is not None
         min_disp = float(min_endpoint_displacement)
     if max_disp < min_disp:
         raise SCGOValidationError(
@@ -3268,14 +3492,12 @@ def validate_initial_neb_path(
         freeze_core_geometry=bool(freeze_core_geometry),
         param_name="ts_target_mode",
     )
-    has_cluster_ads_split = (
+    if (
         system_type in CLUSTER_ADSORBATE_SYSTEM_TYPES
         and n_core_mobile is not None
         and int(n_core_mobile) > 0
         and len(mob_syms) > int(n_core_mobile)
-    )
-    if has_cluster_ads_split:
-        assert n_core_mobile is not None
+    ):
         n_c = int(n_core_mobile)
         core_syms = mob_syms[:n_c]
         ads_syms = mob_syms[n_c:]
@@ -3287,8 +3509,7 @@ def validate_initial_neb_path(
             freeze_core_geometry=bool(freeze_core_geometry),
         )
         if resolved_mismatch is not None:
-            d_cov_core = mean_covalent_bond_length(core_syms)
-            core_limit = max(2.4 * d_cov_core, 3.0 * float(resolved_mismatch))
+            core_limit = _cartesian_displacement_limit(core_syms, resolved_mismatch)
             core_max_disp = _endpoint_mobile_max_displacement(
                 images[0][: i0 + n_c],
                 images[-1][: i0 + n_c],
@@ -3312,8 +3533,7 @@ def validate_initial_neb_path(
             pair_ads_hop_max=pair_ads_hop_max,
         )
         if ads_hop_limit is not None:
-            d_cov_ads = mean_covalent_bond_length(ads_syms)
-            ads_limit = max(2.4 * d_cov_ads, 3.0 * float(ads_hop_limit))
+            ads_limit = _cartesian_displacement_limit(ads_syms, ads_hop_limit)
             ads_max_disp = _endpoint_mobile_max_displacement(
                 images[0][i0 + n_c :],
                 images[-1][i0 + n_c :],
@@ -3335,8 +3555,7 @@ def validate_initial_neb_path(
             freeze_core_geometry=bool(freeze_core_geometry),
         )
         if resolved_mismatch is not None:
-            d_cov = mean_covalent_bond_length(mob_syms)
-            cartesian_limit = max(2.4 * d_cov, 3.0 * float(resolved_mismatch))
+            cartesian_limit = _cartesian_displacement_limit(mob_syms, resolved_mismatch)
             if max_disp > cartesian_limit:
                 raise SCGOValidationError(
                     "Initial NEB path rejected (clashing/discontinuous interpolation): "
@@ -3345,33 +3564,155 @@ def validate_initial_neb_path(
                 )
     interiors = images[1:-1] if len(images) > 2 else images
     factor = float(clash_distance)
-    for i, img in enumerate(interiors, start=1):
-        dists, ri, rj = _mobile_pair_distances(
-            img,
-            n_slab=n_slab,
-            mic=mic,
-            include_slab=(int(n_slab) > 0),
-        )
+    pair_i, pair_j, ri, rj = _mobile_pair_index_plan(
+        images[0], n_slab=n_slab, include_slab=(int(n_slab) > 0)
+    )
+    if pair_i.size > 0:
         thresh = (ri + rj) * factor
-        bad = dists < thresh
-        if np.any(bad):
-            k = int(np.flatnonzero(bad)[0])
-            raise SCGOValidationError(
-                "Initial NEB path rejected (clashing/discontinuous interpolation): "
-                f"image {i} mobile pair {float(dists[k]):.3f} Å < "
-                f"{float(thresh[k]):.3f} Å "
-                f"(neb_prescreen_clash_distance={factor:.3f} x covalent sum)"
+        use_mic_img = bool(mic and np.any(images[0].pbc))
+        cell_arr = _cell_array(images[0].cell) if use_mic_img else None
+        pbc_arr = _pbc_for_mic_alignment(images[0].pbc) if use_mic_img else None
+        for i, img in enumerate(interiors, start=1):
+            pos = img.get_positions()
+            dlt = pos[pair_j] - pos[pair_i]
+            if use_mic_img and cell_arr is not None and pbc_arr is not None:
+                dlt, _ = find_mic(dlt, cell_arr, pbc_arr)
+            dists = np.linalg.norm(dlt, axis=1)
+            bad = dists < thresh
+            if np.any(bad):
+                k = int(np.flatnonzero(bad)[0])
+                raise SCGOValidationError(
+                    "Initial NEB path rejected (clashing/discontinuous interpolation): "
+                    f"image {i} mobile pair {float(dists[k]):.3f} Å < "
+                    f"{float(thresh[k]):.3f} Å "
+                    f"(neb_prescreen_clash_distance={factor:.3f} x covalent sum)"
+                )
+
+
+def build_validated_neb_band_from_cfg(
+    atom_i: Atoms,
+    atom_j: Atoms,
+    neb_cfg: NebRunConfig,
+    *,
+    rng: Any,
+    verbosity: int,
+    relaxer: Any | None = None,
+    calculator: Any | None = None,
+    prebuilt_band: Sequence[Atoms] | None = None,
+    prepare_endpoints_fn: Callable[..., tuple[Atoms, Atoms]] = prepare_neb_endpoints,
+    align_polish_fn: Callable[
+        ..., tuple[Atoms, Atoms]
+    ] = align_and_polish_frozen_core_pair,
+    interpolate_fn: Callable[..., list[Atoms]] = interpolate_path,
+    validate_path_fn: Callable[..., None] = validate_initial_neb_path,
+) -> list[Atoms]:
+    """Prepare endpoints, build (or constrain prebuilt) NEB band, and validate geometry."""
+    react_ep, prod_ep = prepare_endpoints_fn(atom_i, atom_j, neb_cfg)
+    if prebuilt_band is not None:
+        imgs = list(prebuilt_band)
+        apply_endpoint_constraints_to_band(imgs, react_ep, prod_ep)
+    else:
+        react_ep, prod_ep = align_polish_fn(
+            react_ep, prod_ep, neb_cfg, relaxer=relaxer, calculator=calculator
+        )
+        imgs = interpolate_fn(
+            react_ep,
+            prod_ep,
+            **interpolate_kwargs_from_neb_config(neb_cfg, rng=rng, verbosity=verbosity),
+        )
+        if (
+            imgs
+            and "scgo_frozen_core_product_energy" in prod_ep.info
+            and "scgo_frozen_core_product_energy" not in imgs[-1].info
+        ):
+            imgs[-1].info["scgo_frozen_core_product_energy"] = prod_ep.info[
+                "scgo_frozen_core_product_energy"
+            ]
+    validate_path_fn(
+        imgs,
+        n_slab=neb_cfg.n_slab,
+        mic=neb_cfg.neb_interpolation_mic,
+        max_endpoint_mismatch=neb_cfg.max_endpoint_mismatch,
+        clash_distance=neb_cfg.neb_prescreen_clash_distance,
+        system_type=neb_cfg.system_type,
+        n_core_mobile=neb_cfg.n_core_mobile,
+        ts_target_mode=neb_cfg.ts_target_mode,
+        freeze_core_geometry=bool(neb_cfg.freeze_core_geometry),
+        pair_ads_hop_max=neb_cfg.pair_ads_hop_max,
+    )
+    return imgs
+
+
+def should_prescreen_neb_energy_profile(
+    max_endpoint_mismatch: float | str | None,
+    min_saddle_prominence: float | None,
+    neb_max_spurious_barrier: float | None,
+) -> bool:
+    """Return True when any pre-NEB energy-profile gate is enabled."""
+    return (
+        max_endpoint_mismatch is not None
+        or min_saddle_prominence is not None
+        or neb_max_spurious_barrier is not None
+    )
+
+
+def build_ts_torchsim_relaxer(
+    *,
+    torchsim_params: dict[str, Any] | None = None,
+    neb_steps: int | str | None = None,
+    parallel_neb_max_batch_atoms: int | None = None,
+    neb_cfg: NebRunConfig | None = None,
+    minima: Sequence[tuple[float, Atoms]] | None = None,
+    relaxer_cls: Any | None = None,
+) -> Any:
+    """Build a ``TorchSimBatchRelaxer`` with resolved TS ``max_steps`` and atom budget."""
+    raw_params = (
+        torchsim_params
+        if torchsim_params is not None
+        else (neb_cfg.torchsim_params if neb_cfg is not None else None)
+    )
+    tp_clean = dict(raw_params or {})
+    if is_auto_sentinel(tp_clean.get("max_steps")):
+        resolved_steps: int | None = None
+        if neb_steps is not None and not is_auto_sentinel(neb_steps):
+            resolved_steps = int(neb_steps)
+        elif neb_cfg is not None:
+            sample_mob_syms = (
+                minima[0][1].get_chemical_symbols()[max(0, int(neb_cfg.n_slab)) :]
+                if minima
+                else []
             )
+            _def_imgs, _def_k, resolved_steps = resolve_neb_band_params(
+                neb_n_images=neb_cfg.neb_n_images,
+                neb_spring_constant=neb_cfg.neb_spring_constant,
+                neb_steps=neb_cfg.neb_steps,
+                system_type=neb_cfg.system_type,
+                n_slab=neb_cfg.n_slab,
+                fmax=float(neb_cfg.neb_fmax),
+                mobile_symbols=sample_mob_syms,
+            )
+        if resolved_steps is not None:
+            tp_clean["max_steps"] = int(resolved_steps)
+    budget = (
+        parallel_neb_max_batch_atoms
+        if parallel_neb_max_batch_atoms is not None
+        else (neb_cfg.parallel_neb_max_batch_atoms if neb_cfg is not None else None)
+    )
+    if budget is not None and int(budget) > 0:
+        tp_clean.setdefault("expected_max_atoms", int(budget))
+        tp_clean.setdefault("max_atoms_to_try", int(budget))
+    cls = relaxer_cls if relaxer_cls is not None else _tsh.TorchSimBatchRelaxer
+    return cls(**tp_clean)
 
 
 def validate_initial_neb_energy_profile(
     energies: list[float] | np.ndarray,
     *,
-    max_spurious_barrier: float = MAX_SPURIOUS_NEB_BARRIER_EV,
+    max_spurious_barrier: float | None = MAX_SPURIOUS_NEB_BARRIER_EV,
     reference_reactant_energy: float | None = None,
     reference_product_energy: float | None = None,
     max_endpoint_energy_drift: float = 0.5,
-    min_saddle_prominence: float | None = 0.05,
+    min_saddle_prominence: float | None = DEFAULT_MIN_SADDLE_PROMINENCE_EV,
 ) -> None:
     """Reject IDPP bands with absurdly high barriers (discontinuous paths).
 
@@ -3393,14 +3734,15 @@ def validate_initial_neb_energy_profile(
         raise SCGOValidationError(
             "Initial NEB path rejected (energy profile): non-finite image energies"
         )
-    barrier = float(e.max() - min(float(e[0]), float(e[-1])))
-    if barrier > float(max_spurious_barrier):
-        raise SCGOValidationError(
-            "Initial NEB path rejected (energy profile): "
-            f"IDPP barrier {barrier:.3f} eV exceeds "
-            f"neb_max_spurious_barrier={float(max_spurious_barrier):.3f} eV "
-            "(likely discontinuous)"
-        )
+    if max_spurious_barrier is not None:
+        barrier = float(e.max() - min(float(e[0]), float(e[-1])))
+        if barrier > float(max_spurious_barrier):
+            raise SCGOValidationError(
+                "Initial NEB path rejected (energy profile): "
+                f"IDPP barrier {barrier:.3f} eV exceeds "
+                f"neb_max_spurious_barrier={float(max_spurious_barrier):.3f} eV "
+                "(likely discontinuous)"
+            )
     drift_limit = float(max_endpoint_energy_drift)
     if reference_reactant_energy is not None:
         drift_r = abs(float(e[0]) - float(reference_reactant_energy))
@@ -3446,9 +3788,12 @@ def _forces_from_relaxer(
         return []
     clean: list[Atoms] = []
     for img in displaced:
-        c = img.copy()
-        c.set_constraint([])
-        clean.append(c)
+        if img.constraints:
+            c = img.copy()
+            c.set_constraint([])
+            clean.append(c)
+        else:
+            clean.append(img)
     had_preserve = hasattr(relaxer, "preserve_frame")
     old_preserve = getattr(relaxer, "preserve_frame", True)
     if had_preserve:
@@ -3515,22 +3860,22 @@ def evaluate_neb_image_energies_ase(images: list[Atoms]) -> list[float]:
 def idpp_band_optimization_priority(
     energies: list[float] | np.ndarray,
     *,
-    min_saddle_prominence: float = 0.05,
+    min_saddle_prominence: float = DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     robust_prominence: float = 0.35,
 ) -> tuple[int, float, float]:
     """Sort key for NEB attempt order (higher tier ``[0]``, then ascending ``[1], [2]``).
 
-    Prefers IDPP bands with an interior maximum above ``min_saddle_prominence``
-    (tier 2) over endpoint-max bands (tier 1) and sub-threshold interior maxima
-    (tier 0). Within tier 2:
+    Explicit 3-tier interior ranking over endpoint-max and sub-threshold bands:
 
     - Clear barriers (``prominence >= max(min_saddle_prominence, robust_prominence)``)
-      use ``(2, prominence, barrier)`` so simpler elementary barriers run first.
+      use ``(3, prominence, barrier)`` so simpler elementary barriers run first.
     - Shallow barriers (``min_saddle_prominence <= prominence < robust_prominence``)
-      use ``(2, 100.0 - prominence, barrier)`` so they sort immediately after
-      clear barriers and in *descending* prominence order (stronger shallow
-      diffusion barriers outrank torsional noise), while still beating tier-1
-      endpoint-max slides.
+      use ``(2, -prominence, barrier)`` so they sort immediately after clear
+      barriers and in *descending* prominence order (stronger shallow diffusion
+      barriers outrank torsional noise), while still beating tier-1 endpoint-max
+      slides.
+    - Endpoint-max bands use ``(1, barrier, 0.0)``.
+    - Sub-threshold / invalid bands use tier ``0``.
     """
     e = np.asarray(energies, dtype=float)
     if e.size < 3 or not np.all(np.isfinite(e)):
@@ -3544,8 +3889,8 @@ def idpp_band_optimization_priority(
         return (0, prominence, barrier)
     robust_floor = max(float(min_saddle_prominence), float(robust_prominence))
     if prominence >= robust_floor:
-        return (2, prominence, barrier)
-    return (2, 100.0 - prominence, barrier)
+        return (3, prominence, barrier)
+    return (2, -prominence, barrier)
 
 
 def make_ts_result(
@@ -3600,6 +3945,7 @@ def make_ts_result(
         "final_fmax": None,
         "steps_taken": None,
         "n_imaginary_modes": None,
+        "saddle_verified": False,
         "ts_imaginary_freq_cm": None,
         "ts_mode_tangent_overlap": None,
         **dict.fromkeys(TS_MECHANISM_KEYS),
@@ -3747,6 +4093,7 @@ def classify_cluster_adsorbate_ts_mechanism(
         n_adsorbate=n_ads,
         use_mic=bool(use_mic),
         max_lattice_shift=int(max_lattice_shift),
+        compute_ads_hop=False,
     )
     ts_core_p, _ = _pair_overlay_metrics(
         images[k],
@@ -3756,6 +4103,7 @@ def classify_cluster_adsorbate_ts_mechanism(
         n_adsorbate=n_ads,
         use_mic=bool(use_mic),
         max_lattice_shift=int(max_lattice_shift),
+        compute_ads_hop=False,
     )
     ts_core_rms = float(max(ts_core_r, ts_core_p))
 
@@ -3838,9 +4186,14 @@ def classify_cluster_adsorbate_ts_mechanism(
         adsorbate_symbols=ads_syms,
         pair_core_rms_min="auto",
     )
-    assert default_reposition_core_cap is not None
-    assert default_reposition_ads_floor is not None
-    assert default_restructure_core_floor is not None
+    if (
+        default_reposition_core_cap is None
+        or default_reposition_ads_floor is None
+        or default_restructure_core_floor is None
+    ):
+        raise SCGORuntimeError(
+            "Auto pair-selection gate resolution returned None for cluster-adsorbate mechanism defaults"
+        )
 
     _cmin_eff, cmax_eff, amin_eff, amax_eff = resolve_pair_selection_gates(
         surface_aware=surface_aware,
@@ -3937,24 +4290,28 @@ def _finalize_neb_result(
     images: list[Atoms],
     *,
     logger: Any | None = None,
-    max_spurious_barrier: float = MAX_SPURIOUS_NEB_BARRIER_EV,
-    n_slab: int = 0,
+    neb_cfg: NebRunConfig | None = None,
+    max_spurious_barrier: float | None | _Unset = _UNSET,
+    n_slab: int | _Unset = _UNSET,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
-    | None = None,
+    | None
+    | _Unset = _UNSET,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None = None,
     hessian_fn: Callable[[Atoms], np.ndarray | None] | None = None,
-    system_type: SystemType | None = None,
-    n_core_mobile: int | None = None,
-    n_adsorbate_mobile: int | None = None,
-    use_mic: bool = False,
-    max_lattice_shift: int = 1,
-    ts_target_mode: str | None = "any",
-    freeze_core_geometry: bool = False,
-    pair_core_rms_min: float | str | None = None,
-    pair_core_rms_max: float | str | None = None,
-    pair_ads_hop_min: float | str | None = None,
-    pair_ads_hop_max: float | str | None = None,
+    system_type: SystemType | None | _Unset = _UNSET,
+    n_core_mobile: int | None | _Unset = _UNSET,
+    n_adsorbate_mobile: int | None | _Unset = _UNSET,
+    use_mic: bool | _Unset = _UNSET,
+    max_lattice_shift: int | _Unset = _UNSET,
+    ts_target_mode: str | None | _Unset = _UNSET,
+    freeze_core_geometry: bool | _Unset = _UNSET,
+    pair_core_rms_min: float | str | None | _Unset = _UNSET,
+    pair_core_rms_max: float | str | None | _Unset = _UNSET,
+    pair_ads_hop_min: float | str | None | _Unset = _UNSET,
+    pair_ads_hop_max: float | str | None | _Unset = _UNSET,
+    require_first_order_saddle: bool | None = None,
+    hessian_max_mobile: int | None | _Unset = _UNSET,
 ) -> None:
     """Populate ``result`` with TS / endpoint geometry, energies, and barriers.
 
@@ -3972,6 +4329,48 @@ def _finalize_neb_result(
         SCGORuntimeError: If an endpoint energy is missing, or if no image energy
             could be read.
     """
+
+    def _opt(val: Any, attr: str, default: Any) -> Any:
+        if not isinstance(val, _Unset):
+            return val
+        return getattr(neb_cfg, attr) if neb_cfg is not None else default
+
+    eff_max_spurious_barrier: float | None = _opt(
+        max_spurious_barrier, "neb_max_spurious_barrier", MAX_SPURIOUS_NEB_BARRIER_EV
+    )
+    eff_n_slab = int(_opt(n_slab, "n_slab", 0))
+    eff_connectivity_factor: (
+        ConnectivityFactorInput | NormalizedConnectivityFactor | None
+    ) = _opt(connectivity_factor, "connectivity_factor", None)
+    eff_system_type: SystemType | None = _opt(system_type, "system_type", None)
+    eff_n_core_mobile: int | None = _opt(n_core_mobile, "n_core_mobile", None)
+    eff_n_adsorbate_mobile: int | None = _opt(
+        n_adsorbate_mobile, "n_adsorbate_mobile", None
+    )
+    eff_use_mic = bool(_opt(use_mic, "neb_interpolation_mic", False))
+    eff_max_lattice_shift = int(
+        _opt(max_lattice_shift, "neb_surface_max_lattice_shift", 1)
+    )
+    eff_ts_target_mode: str | None = _opt(ts_target_mode, "ts_target_mode", "any")
+    eff_freeze_core_geometry = bool(
+        _opt(freeze_core_geometry, "freeze_core_geometry", False)
+    )
+    eff_pair_core_rms_min: float | str | None = _opt(
+        pair_core_rms_min, "pair_core_rms_min", None
+    )
+    eff_pair_core_rms_max: float | str | None = _opt(
+        pair_core_rms_max, "pair_core_rms_max", None
+    )
+    eff_pair_ads_hop_min: float | str | None = _opt(
+        pair_ads_hop_min, "pair_ads_hop_min", None
+    )
+    eff_pair_ads_hop_max: float | str | None = _opt(
+        pair_ads_hop_max, "pair_ads_hop_max", None
+    )
+    eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
+        neb_cfg, require_first_order_saddle, hessian_max_mobile
+    )
+
     pair_id = result.get("pair_id")
 
     react = images[0].copy()
@@ -3984,8 +4383,6 @@ def _finalize_neb_result(
     band_energies: list[float] = [
         float(_image_potential_energy(atoms)) for atoms in images
     ]
-    if not band_energies:
-        raise SCGORuntimeError(f"No TS energy found after NEB for pair {pair_id}")
 
     if not all(np.isfinite(band_energies)):
         result["status"] = "failed"
@@ -3996,6 +4393,7 @@ def _finalize_neb_result(
         result["fidelity_single_step"] = None
         result["fidelity_energy_at_bond_change"] = None
         result["n_imaginary_modes"] = None
+        result["saddle_verified"] = False
         result["ts_imaginary_freq_cm"] = None
         result["ts_mode_tangent_overlap"] = None
         for key in TS_MECHANISM_KEYS:
@@ -4031,7 +4429,7 @@ def _finalize_neb_result(
 
     endpoint_ts = max_energy_idx == 0 or max_energy_idx == len(images) - 1
     # Match pre-NEB IDPP gate: absurd barriers are discontinuous / unphysical.
-    max_final_barrier = max_spurious_barrier
+    max_final_barrier = eff_max_spurious_barrier
     if endpoint_ts:
         result["status"] = "failed"
         result["neb_converged"] = False
@@ -4046,7 +4444,7 @@ def _finalize_neb_result(
                 pair_id,
                 max_energy_idx,
             )
-    elif barrier_height > max_final_barrier:
+    elif max_final_barrier is not None and barrier_height > max_final_barrier:
         result["status"] = "failed"
         result["neb_converged"] = False
         result["error"] = (
@@ -4066,18 +4464,20 @@ def _finalize_neb_result(
     single_step, energy_at_bond = classify_band(
         images,
         band_energies,
-        n_slab=n_slab,
-        connectivity_factor=connectivity_factor,
+        n_slab=eff_n_slab,
+        connectivity_factor=eff_connectivity_factor,
     )
     result["fidelity_single_step"] = single_step
     result["fidelity_energy_at_bond_change"] = energy_at_bond
     result["n_imaginary_modes"] = None
+    result["saddle_verified"] = False
     result["ts_imaginary_freq_cm"] = None
     result["ts_mode_tangent_overlap"] = None
 
-    mobile_idx = _mobile_hessian_indices(ts_atoms, n_slab=n_slab)
+    mobile_idx = _mobile_hessian_indices(ts_atoms, n_slab=eff_n_slab)
     n_mobile = len(mobile_idx)
     lowest_mode_cart: np.ndarray | None = None
+    hessian_skip_reason: str | None = None
     if result.get("status") == "success" and n_mobile > 0:
         try:
             hess: np.ndarray | None = None
@@ -4089,38 +4489,69 @@ def _finalize_neb_result(
                 except (
                     NotImplementedError,
                     SCGONotImplementedError,
-                    AttributeError,
-                    RuntimeError,
-                    ValueError,
-                    OSError,
                 ) as h_exc:  # fall back to FD
-                    if is_cuda_oom_error(h_exc):
-                        release_gpu_memory(logger=logger)
+                    hessian_skip_reason = f"Hessian evaluation unavailable: {type(h_exc).__name__}: {h_exc}"
                     if logger is not None:
-                        logger.debug(
+                        log_fn = (
+                            logger.warning
+                            if (eff_require_first_order_saddle and force_fn is None)
+                            else logger.debug
+                        )
+                        log_fn(
                             "Analytical Hessian unavailable for pair %s (%s); "
                             "falling back to finite differences if within cap",
                             pair_id,
+                            h_exc,
+                        )
+                except _UNEXPECTED_PAIR_ERRORS as h_exc:  # fall back to FD
+                    if is_cuda_oom_error(h_exc):
+                        release_gpu_memory(logger=logger)
+                    hessian_skip_reason = (
+                        f"Hessian evaluation failed: {type(h_exc).__name__}: {h_exc}"
+                    )
+                    if logger is not None:
+                        logger.warning(
+                            "Analytical Hessian failed for pair %s (%s: %s); "
+                            "falling back to finite differences if within cap",
+                            pair_id,
+                            type(h_exc).__name__,
                             h_exc,
                         )
             has_fix_bonds = any(
                 isinstance(c, FixBondLengths) for c in ts_atoms.constraints
             )
             base_forces: np.ndarray | None = None
-            if hess is None and force_fn is not None and n_mobile <= HESSIAN_MAX_MOBILE:
-                if has_fix_bonds:
+            if hess is None and force_fn is not None:
+                if eff_hessian_max_mobile is None or n_mobile <= eff_hessian_max_mobile:
+                    hessian_skip_reason = None
+                    ffn = force_fn
+                    if has_fix_bonds:
 
-                    def _fused_force_fn(disp_imgs: list[Atoms]) -> list[np.ndarray]:
-                        nonlocal base_forces
-                        all_forces = force_fn([ts_atoms, *disp_imgs])
-                        base_forces = all_forces[0]
-                        return all_forces[1:]
+                        def _fused_force_fn(disp_imgs: list[Atoms]) -> list[np.ndarray]:
+                            nonlocal base_forces
+                            all_forces = ffn([ts_atoms, *disp_imgs])
+                            base_forces = all_forces[0]
+                            return all_forces[1:]
 
-                    hess = finite_difference_hessian(
-                        ts_atoms, _fused_force_fn, n_slab=n_slab
-                    )
+                        hess = finite_difference_hessian(
+                            ts_atoms, _fused_force_fn, n_slab=eff_n_slab
+                        )
+                    else:
+                        hess = finite_difference_hessian(
+                            ts_atoms, ffn, n_slab=eff_n_slab
+                        )
                 else:
-                    hess = finite_difference_hessian(ts_atoms, force_fn, n_slab=n_slab)
+                    hessian_skip_reason = (
+                        f"n_mobile={n_mobile} exceeds "
+                        f"hessian_max_mobile={eff_hessian_max_mobile} "
+                        "(no analytical Hessian available)"
+                    )
+                    if logger is not None:
+                        logger.warning(
+                            "Skipping FD Hessian for pair %s: %s",
+                            pair_id,
+                            hessian_skip_reason,
+                        )
             if hess is not None:
                 if has_fix_bonds and base_forces is None and force_fn is not None:
                     base_forces = force_fn([ts_atoms])[0]
@@ -4128,7 +4559,7 @@ def _finalize_neb_result(
                     ts_atoms,
                     hess,
                     forces=base_forces,
-                    n_slab=n_slab,
+                    n_slab=eff_n_slab,
                     band_images=images,
                     ts_index=max_energy_idx,
                 )
@@ -4138,39 +4569,86 @@ def _finalize_neb_result(
                 lowest_mode_cart = spec.get("lowest_mode_cartesian")
         except (SCGOConfigurationError, SCGOValidationError):
             raise
-        except (
-            NotImplementedError,
-            SCGONotImplementedError,
-            AttributeError,
-            RuntimeError,
-            ValueError,
-            OSError,
-        ) as exc:  # optional Hessian; debug-only
+        except _HESSIAN_RECOVERABLE_ERRORS as exc:
             if is_cuda_oom_error(exc):
                 release_gpu_memory(logger=logger)
+            hessian_skip_reason = (
+                f"Hessian evaluation failed: {type(exc).__name__}: {exc}"
+            )
             if logger is not None:
-                logger.debug(
+                log_fn = (
+                    logger.warning if eff_require_first_order_saddle else logger.debug
+                )
+                log_fn(
                     "Imaginary-mode count failed for pair %s: %s",
                     pair_id,
                     exc,
+                )
+
+    result["saddle_verified"] = is_verified_first_order_saddle(result)
+    if (
+        eff_require_first_order_saddle
+        and result.get("status") == "success"
+        and not result["saddle_verified"]
+    ):
+        n_imag = result.get("n_imaginary_modes")
+        if isinstance(n_imag, (int, np.integer)) and not isinstance(n_imag, bool):
+            n_imag_i = int(n_imag)
+            kind = (
+                "local minimum / flat plateau"
+                if n_imag_i == 0
+                else f"higher-order saddle (order {n_imag_i})"
+            )
+            result["status"] = "failed"
+            result["neb_converged"] = False
+            result["error"] = (
+                "Stationary point rejected by saddle-order gate: "
+                f"n_imaginary_modes={n_imag_i} ({kind}); expected 1 for a first-order saddle"
+            )
+            if logger is not None:
+                logger.debug(
+                    "Saddle-order gate rejected pair %s: %s",
+                    pair_id,
+                    result["error"],
+                )
+        elif hessian_fn is not None or force_fn is not None:
+            reason = (
+                "no mobile atoms for Hessian evaluation"
+                if n_mobile == 0
+                else (hessian_skip_reason or "Hessian unavailable")
+            )
+            result["status"] = "failed"
+            result["neb_converged"] = False
+            result["error"] = (
+                "Stationary point rejected by saddle-order gate: "
+                f"imaginary modes could not be verified "
+                f"({reason}); "
+                "pass require_first_order_saddle=False or raise "
+                "hessian_max_mobile to override"
+            )
+            if logger is not None:
+                logger.warning(
+                    "Saddle-order gate rejected pair %s: %s",
+                    pair_id,
+                    result["error"],
                 )
 
     mech = classify_cluster_adsorbate_ts_mechanism(
         images,
         ts_index=max_energy_idx,
         lowest_mode_cartesian=lowest_mode_cart,
-        system_type=system_type,
-        n_slab=n_slab,
-        n_core_mobile=n_core_mobile,
-        n_adsorbate_mobile=n_adsorbate_mobile,
-        use_mic=use_mic,
-        max_lattice_shift=max_lattice_shift,
-        ts_target_mode=ts_target_mode,
-        freeze_core_geometry=freeze_core_geometry,
-        pair_core_rms_min=pair_core_rms_min,
-        pair_core_rms_max=pair_core_rms_max,
-        pair_ads_hop_min=pair_ads_hop_min,
-        pair_ads_hop_max=pair_ads_hop_max,
+        system_type=eff_system_type,
+        n_slab=eff_n_slab,
+        n_core_mobile=eff_n_core_mobile,
+        n_adsorbate_mobile=eff_n_adsorbate_mobile,
+        use_mic=eff_use_mic,
+        max_lattice_shift=eff_max_lattice_shift,
+        ts_target_mode=eff_ts_target_mode,
+        freeze_core_geometry=eff_freeze_core_geometry,
+        pair_core_rms_min=eff_pair_core_rms_min,
+        pair_core_rms_max=eff_pair_core_rms_max,
+        pair_ads_hop_min=eff_pair_ads_hop_min,
+        pair_ads_hop_max=eff_pair_ads_hop_max,
     )
     for key in TS_MECHANISM_KEYS:
         result[key] = mech[key]
@@ -4184,6 +4662,35 @@ def _finalize_neb_result(
                 pair_id,
                 mech["target_error"],
             )
+
+
+class _ConstrainedNEB(NEB):
+    """ASE ``NEB`` subclass projecting total NEB forces through image constraints.
+
+    Stock ASE ``NEB.get_forces()`` adds spring and climbing-image terms after
+    per-image ``img.get_forces()`` without re-projecting through holonomic
+    constraints (such as ``FixBondLengths`` on a rotating rigid adsorbate),
+    leaving nonzero secant force components along frozen bonds that stall
+    ``fmax`` convergence.
+    """
+
+    def get_forces(self) -> np.ndarray:
+        forces = np.asarray(super().get_forces(), dtype=float)
+        interior = self.images[1:-1]
+        if not interior or not any(img.constraints for img in interior):
+            return forces
+        forces = forces.copy()
+        n_atoms = len(self.images[0])
+        for idx, img in enumerate(interior):
+            if not img.constraints:
+                continue
+            sl = slice(idx * n_atoms, (idx + 1) * n_atoms)
+            img_forces = forces[sl]
+            for con in img.constraints:
+                con.adjust_forces(img, img_forces)
+            forces[sl] = img_forces
+        self.forces = forces
+        return forces
 
 
 def find_transition_state(
@@ -4216,12 +4723,14 @@ def find_transition_state(
     adsorbate_fragment_lengths: list[int] | None = None,
     max_endpoint_mismatch: float | str | None = None,
     neb_prescreen_clash_distance: float = CLASH_HARD_CAP_FACTOR,
-    min_saddle_prominence: float = 0.05,
-    neb_max_spurious_barrier: float = MAX_SPURIOUS_NEB_BARRIER_EV,
+    min_saddle_prominence: float | None = DEFAULT_MIN_SADDLE_PROMINENCE_EV,
+    neb_max_spurious_barrier: float | None = MAX_SPURIOUS_NEB_BARRIER_EV,
     neb_interpolation_bond_tolerance_a: float | None = None,
     neb_surface_cell_remap: bool = True,
-    neb_surface_lattice_rotation: bool = True,
     neb_surface_max_lattice_shift: int = 1,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     ts_target_mode: str | None = "any",
     freeze_core_geometry: bool = False,
     pair_core_rms_min: float | str | None = None,
@@ -4231,6 +4740,8 @@ def find_transition_state(
     relaxer: Any | None = None,
     neb_cfg: NebRunConfig | None = None,
     prebuilt_images: list[Atoms] | None = None,
+    require_first_order_saddle: bool | None = None,
+    hessian_max_mobile: int | None | _Unset = _UNSET,
 ) -> dict[str, Any]:
     """Run NEB to locate a transition state between two structures.
 
@@ -4246,7 +4757,6 @@ def find_transition_state(
         adsorbate_fragment_lengths: Optional per-fragment lengths for adsorbate matching.
         max_endpoint_mismatch: Optional Å gate for post-alignment path quality.
         neb_surface_cell_remap: Enable in-plane lattice-image search (surface).
-        neb_surface_lattice_rotation: Enable global in-plane rotation (surface).
         neb_surface_max_lattice_shift: Max integer cell index searched in-plane
             during remap (default ``1``).
         prebuilt_images: Optional IDPP-screen band (with cached SinglePoint forces).
@@ -4281,7 +4791,6 @@ def find_transition_state(
         neb_max_spurious_barrier = neb_cfg.neb_max_spurious_barrier
         neb_interpolation_bond_tolerance_a = neb_cfg.neb_interpolation_bond_tolerance_a
         neb_surface_cell_remap = neb_cfg.neb_surface_cell_remap
-        neb_surface_lattice_rotation = neb_cfg.neb_surface_lattice_rotation
         neb_surface_max_lattice_shift = neb_cfg.neb_surface_max_lattice_shift
         connectivity_factor = neb_cfg.connectivity_factor
         ts_target_mode = neb_cfg.ts_target_mode
@@ -4294,8 +4803,9 @@ def find_transition_state(
             system_type = neb_cfg.system_type
         if torchsim_params is None:
             torchsim_params = neb_cfg.torchsim_params
-    else:
-        connectivity_factor = None
+    eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
+        neb_cfg, require_first_order_saddle, hessian_max_mobile
+    )
 
     pair_id = _validate_safe_id(pair_id, "pair_id")
     validate_atoms(atoms1)
@@ -4303,19 +4813,20 @@ def find_transition_state(
 
     if use_torchsim:
         if is_uma_like_calculator(calculator):
-            _require_torchsim_fairchem()
+            require_torchsim_fairchem()
         elif is_upet_like_calculator(calculator):
-            _require_torchsim_upet()
+            require_torchsim_upet()
         else:
-            _require_torchsim()
+            require_torchsim()
     else:
         validate_calculator_attached(atoms1, "NEB reactant")
         validate_calculator_attached(atoms2, "NEB product")
 
-    if len(atoms1) != len(atoms2):
-        raise SCGOValidationError(
-            f"Atoms objects have different lengths: {len(atoms1)} vs {len(atoms2)}"
-        )
+    _validate_neb_endpoint_species(
+        atoms1,
+        atoms2,
+        require_same_order=(not align_endpoints and prebuilt_images is None),
+    )
 
     if trajectory is None:
         trajectory = os.path.join(output_dir, f"neb_{pair_id}.traj")
@@ -4387,7 +4898,9 @@ def find_transition_state(
     neb_opt = 0.0
     try:
         t_wall0 = perf_counter()
-        if np.allclose(atoms1.get_positions(), atoms2.get_positions(), atol=1e-8):
+        if np.array_equal(atoms1.numbers, atoms2.numbers) and np.allclose(
+            atoms1.get_positions(), atoms2.get_positions(), atol=1e-8
+        ):
             raise SCGOValidationError(
                 f"Endpoints are identical for pair {pair_id}; no interior TS"
             )
@@ -4418,7 +4931,6 @@ def find_transition_state(
                 n_adsorbate_mobile=n_adsorbate_mobile,
                 adsorbate_fragment_lengths=adsorbate_fragment_lengths,
                 neb_surface_cell_remap=neb_surface_cell_remap,
-                neb_surface_lattice_rotation=neb_surface_lattice_rotation,
                 neb_surface_max_lattice_shift=neb_surface_max_lattice_shift,
                 neb_interpolation_bond_tolerance_a=neb_interpolation_bond_tolerance_a,
                 connectivity_factor=connectivity_factor,
@@ -4466,69 +4978,57 @@ def find_transition_state(
         final_fmax: float | None
         steps_taken: int
         force_calls: int | None = None
+        band_unusable = False
+        unusable_reason: str | None = None
+        band_runtime_failure = False
+        neb_converged = False
 
         if use_torchsim:
             ts_relaxer = relaxer
             if ts_relaxer is None:
-                tp_clean = dict(torchsim_params or {})
-                if is_auto_sentinel(tp_clean.get("max_steps")):
-                    tp_clean["max_steps"] = int(neb_steps)
-                ts_relaxer = _tsh.TorchSimBatchRelaxer(**tp_clean)
+                ts_relaxer = build_ts_torchsim_relaxer(
+                    torchsim_params=torchsim_params,
+                    neb_steps=neb_steps,
+                    parallel_neb_max_batch_atoms=hessian_budget,
+                )
 
             used_sym_copy = bool(images[-1].info.get("scgo_symmetry_copy"))
-            react_e = extract_energy_from_atoms(images[0])
-            prod_e = extract_energy_from_atoms(images[-1])
-            need_react = react_e is None or not _image_has_cached_forces(images[0])
-            need_prod = (
-                used_sym_copy
-                or prod_e is None
-                or not _image_has_cached_forces(images[-1])
+            prescreen_energy = should_prescreen_neb_energy_profile(
+                max_endpoint_mismatch,
+                min_saddle_prominence,
+                neb_max_spurious_barrier,
             )
-            if not need_react and not need_prod:
-                assert react_e is not None
-                assert prod_e is not None
-                result["reactant_energy"] = float(react_e)
-                result["product_energy"] = float(prod_e)
+            band_energies: list[float] | None = None
+            if prescreen_energy:
+                band_energies = (
+                    [float(_image_potential_energy(img)) for img in images]
+                    if all(_image_has_cached_forces(img) for img in images)
+                    else evaluate_neb_image_energies(images, ts_relaxer)
+                )
+                result["reactant_energy"] = float(band_energies[0])
+                result["product_energy"] = float(band_energies[-1])
             else:
-                ep_images: list[Atoms] = []
-                if need_react:
-                    ep_images.append(images[0])
-                if need_prod:
-                    ep_images.append(images[-1])
-                ep_results = ts_relaxer.relax_batch(ep_images, steps=0)
-                for ep_img, (energy, relaxed_atoms) in zip(
-                    ep_images, ep_results, strict=True
-                ):
-                    attach_singlepoint_from_relax_output(
-                        ep_img, energy, relaxed_atoms, require_forces=True
+                ep_needed = [
+                    img
+                    for img, force_eval in (
+                        (images[0], False),
+                        (images[-1], used_sym_copy),
                     )
-                result["reactant_energy"] = (
-                    float(_image_potential_energy(images[0]))
-                    if need_react
-                    else float(react_e)  # type: ignore[arg-type]
-                )
-                result["product_energy"] = (
-                    float(_image_potential_energy(images[-1]))
-                    if need_prod
-                    else float(prod_e)  # type: ignore[arg-type]
-                )
+                    if force_eval
+                    or extract_energy_from_atoms(img) is None
+                    or not _image_has_cached_forces(img)
+                ]
+                if ep_needed:
+                    evaluate_neb_image_energies(ep_needed, ts_relaxer)
+                result["reactant_energy"] = float(_image_potential_energy(images[0]))
+                result["product_energy"] = float(_image_potential_energy(images[-1]))
 
             ensure_symmetry_copy_energy(
                 result.get("product_energy"),
                 product_energy,
                 used_symmetry_copy=used_sym_copy,
             )
-
-            # Full-band SP only when the energy-profile gate is enabled (mirrors
-            # parallel). Skip when the IDPP screen already cached forces on every image.
-            band_energies: list[float] | None = None
-            if max_endpoint_mismatch is not None:
-                if all(_image_has_cached_forces(img) for img in images):
-                    band_energies = [
-                        float(_image_potential_energy(img)) for img in images
-                    ]
-                else:
-                    band_energies = evaluate_neb_image_energies(images, ts_relaxer)
+            if band_energies is not None:
                 validate_initial_neb_energy_profile(
                     band_energies,
                     reference_reactant_energy=reactant_energy,
@@ -4536,8 +5036,6 @@ def find_transition_state(
                     min_saddle_prominence=min_saddle_prominence,
                     max_spurious_barrier=neb_max_spurious_barrier,
                 )
-                result["reactant_energy"] = float(band_energies[0])
-                result["product_energy"] = float(band_energies[-1])
 
             log_debug_v(
                 logger,
@@ -4569,8 +5067,12 @@ def find_transition_state(
             final_fmax = neb_out.final_fmax
             steps_taken = int(neb_out.steps_taken)
             force_calls = int(neb_out.force_calls)
-            if neb_out.failed and neb_out.error:
+            if neb_out.error:
                 result["error"] = neb_out.error
+            band_unusable, unusable_reason, band_runtime_failure = (
+                _is_torchsim_band_unusable(neb_out)
+            )
+            neb_converged = False if band_unusable else bool(neb_out.converged)
         else:
             if calculator is None:
                 raise SCGOValidationError("Calculator required when use_torchsim=False")
@@ -4590,14 +5092,19 @@ def find_transition_state(
                         shared_calc = True
                         img.calc = calculator
 
-            ensure_symmetry_copy_energy(
-                float(images[-1].get_potential_energy()),
-                product_energy,
-                used_symmetry_copy=bool(images[-1].info.get("scgo_symmetry_copy")),
-            )
+            if bool(images[-1].info.get("scgo_symmetry_copy")):
+                ensure_symmetry_copy_energy(
+                    float(images[-1].get_potential_energy()),
+                    product_energy,
+                    used_symmetry_copy=True,
+                )
 
             band_energies = None
-            if max_endpoint_mismatch is not None:
+            if should_prescreen_neb_energy_profile(
+                max_endpoint_mismatch,
+                min_saddle_prominence,
+                neb_max_spurious_barrier,
+            ):
                 band_energies = evaluate_neb_image_energies_ase(images)
                 validate_initial_neb_energy_profile(
                     band_energies,
@@ -4614,7 +5121,7 @@ def find_transition_state(
                 initial_energies=band_energies,
                 min_interior_barrier=neb_two_stage_barrier_floor(n_adsorbate_mobile),
             )
-            neb = NEB(
+            neb = _ConstrainedNEB(
                 images,
                 k=spring_constant,
                 climb=bool(climb) and not use_two_stage,
@@ -4624,8 +5131,9 @@ def find_transition_state(
 
             opt_logfile = None if verbosity <= 1 else sys.stdout
             if use_two_stage:
-                stage1_cap = max(1, steps_budget // 2)
-                stage1_fmax = max(float(fmax), 0.15)
+                stage1_cap, stage1_fmax = neb_stage1_schedule(
+                    steps_budget, fmax, backend="ase"
+                )
             else:
                 stage1_cap = steps_budget
                 stage1_fmax = float(fmax)
@@ -4638,13 +5146,9 @@ def find_transition_state(
             )
 
             t_neb0 = perf_counter()
-            dyn: Optimizer = optimizer(neb, trajectory=trajectory, logfile=opt_logfile)  # type: ignore[arg-type]
-            try:
+            with optimizer(neb, trajectory=trajectory, logfile=opt_logfile) as dyn:  # type: ignore[arg-type]
                 dyn.run(fmax=stage1_fmax, steps=stage1_cap)
                 steps_taken = int(dyn.nsteps)
-            finally:
-                if hasattr(dyn, "close"):
-                    dyn.close()
             if use_two_stage:
                 neb.climb = True
                 stage2_steps = neb_stage2_step_budget(steps_budget, steps_taken)
@@ -4660,13 +5164,9 @@ def find_transition_state(
                 }
                 if trajectory is not None:
                     stage2_kwargs["append_trajectory"] = True
-                dyn2: Optimizer = optimizer(neb, **stage2_kwargs)  # type: ignore[arg-type]
-                try:
+                with optimizer(neb, **stage2_kwargs) as dyn2:  # type: ignore[arg-type]
                     dyn2.run(fmax=fmax, steps=stage2_steps)
                     steps_taken += int(dyn2.nsteps)
-                finally:
-                    if hasattr(dyn2, "close"):
-                        dyn2.close()
             neb_opt = perf_counter() - t_neb0
             final_images = list(neb.images)
             try:
@@ -4675,22 +5175,33 @@ def find_transition_state(
             except (AttributeError, RuntimeError, ValueError) as exc:
                 final_fmax = None
                 result["error"] = f"Failed to evaluate final NEB forces: {exc}"
+            fmax_is_finite = final_fmax is not None and bool(np.isfinite(final_fmax))
+            band_unusable = not fmax_is_finite
+            unusable_reason = "non-finite forces" if band_unusable else None
+            neb_converged = fmax_is_finite and float(final_fmax) < fmax  # type: ignore[arg-type]
 
-        fmax_is_finite = final_fmax is not None and bool(np.isfinite(final_fmax))
         result["final_fmax"] = final_fmax
-        result["neb_converged"] = fmax_is_finite and float(final_fmax) < fmax  # type: ignore[arg-type]
+        result["neb_converged"] = neb_converged
         result["steps_taken"] = steps_taken
 
-        if not fmax_is_finite:
+        if band_unusable:
             result["status"] = "failed"
             result["neb_converged"] = False
             if result.get("error") is None:
-                result["error"] = (
-                    f"NEB forces are non-finite (final_fmax={final_fmax!r})"
-                )
+                if unusable_reason == "non-finite forces":
+                    result["error"] = (
+                        f"NEB forces are non-finite (final_fmax={final_fmax!r})"
+                    )
+                else:
+                    result["error"] = (
+                        f"TorchSim NEB band unusable ({unusable_reason or 'failed'})"
+                    )
+            if band_runtime_failure:
+                result["_unexpected_error"] = RuntimeError(str(result["error"]))
             logger.warning(
-                "Skipping NEB finalization for pair %s: %s",
+                "Skipping NEB finalization for pair %s (%s): %s",
                 pair_id,
+                unusable_reason or "unusable",
                 result["error"],
             )
         else:
@@ -4699,7 +5210,7 @@ def find_transition_state(
                     f"NEB did not converge (final_fmax={final_fmax}, fmax={fmax})"
                 )
 
-            fmax_str = f"{final_fmax:.6f}"
+            fmax_str = f"{final_fmax:.6f}" if final_fmax is not None else "None"
             if result["neb_converged"]:
                 log_debug_v(
                     logger,
@@ -4717,50 +5228,43 @@ def find_transition_state(
                     fmax,
                 )
 
-            def _force_fn(displaced: list[Atoms]) -> list[np.ndarray]:
-                if use_torchsim:
-                    return _forces_from_relaxer(ts_relaxer, displaced)
-                out: list[np.ndarray] = []
-                for img in displaced:
-                    img.calc = calculator
-                    out.append(
-                        np.asarray(img.get_forces(apply_constraint=False), dtype=float)
-                    )
-                return out
-
-            def _hessian_fn(ts_img: Atoms) -> np.ndarray | None:
-                if use_torchsim:
-                    get_h = getattr(ts_relaxer, "get_hessian", None)
-                    return get_h(ts_img) if callable(get_h) else None
-                get_h_calc = getattr(calculator, "get_hessian", None)
-                if callable(get_h_calc):
-                    return np.asarray(get_h_calc(ts_img), dtype=float)
-                return None
-
-            _finalize_neb_result(
-                result,
-                final_images,
-                logger=logger,
-                max_spurious_barrier=neb_max_spurious_barrier,
-                n_slab=n_slab,
-                connectivity_factor=connectivity_factor,
-                force_fn=_force_fn,
-                hessian_fn=_hessian_fn,
-                system_type=system_type,
-                n_core_mobile=n_core_mobile,
-                n_adsorbate_mobile=n_adsorbate_mobile,
-                use_mic=neb_interpolation_mic,
-                max_lattice_shift=neb_surface_max_lattice_shift,
-                ts_target_mode=ts_target_mode,
-                freeze_core_geometry=bool(freeze_core_geometry),
-                pair_core_rms_min=pair_core_rms_min,
-                pair_core_rms_max=pair_core_rms_max,
-                pair_ads_hop_min=pair_ads_hop_min,
-                pair_ads_hop_max=pair_ads_hop_max,
+            _force_fn, _hessian_fn = _make_neb_hessian_evaluators(
+                relaxer=ts_relaxer if use_torchsim else None,
+                calculator=None if use_torchsim else calculator,
             )
 
-        if force_calls is not None and result["status"] == "success":
-            result["force_calls"] = force_calls
+            try:
+                _finalize_neb_result(
+                    result,
+                    final_images,
+                    logger=logger,
+                    max_spurious_barrier=neb_max_spurious_barrier,
+                    n_slab=n_slab,
+                    connectivity_factor=connectivity_factor,
+                    force_fn=_force_fn,
+                    hessian_fn=_hessian_fn,
+                    system_type=system_type,
+                    n_core_mobile=n_core_mobile,
+                    n_adsorbate_mobile=n_adsorbate_mobile,
+                    use_mic=neb_interpolation_mic,
+                    max_lattice_shift=neb_surface_max_lattice_shift,
+                    ts_target_mode=ts_target_mode,
+                    freeze_core_geometry=bool(freeze_core_geometry),
+                    pair_core_rms_min=pair_core_rms_min,
+                    pair_core_rms_max=pair_core_rms_max,
+                    pair_ads_hop_min=pair_ads_hop_min,
+                    pair_ads_hop_max=pair_ads_hop_max,
+                    require_first_order_saddle=eff_require_first_order_saddle,
+                    hessian_max_mobile=eff_hessian_max_mobile,
+                )
+            except SCGOValidationError as e:
+                result["status"] = "failed"
+                result["neb_converged"] = False
+                result["error"] = str(e)
+                _detach_result_calculators(result)
+
+        if force_calls is not None:
+            result["force_calls"] = int(force_calls)
 
         if result["status"] == "success":
             log_debug_v(
@@ -4789,10 +5293,18 @@ def find_transition_state(
                     verbosity=verbosity,
                 )
 
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
         raise
-    except (SCGOValidationError, ValueError, RuntimeError, OSError) as e:
+    except SCGOValidationError as e:
         result["error"] = str(e)
+        result["status"] = "skipped"
+        result["neb_converged"] = False
+        _detach_result_calculators(result)
+    except _UNEXPECTED_PAIR_ERRORS as e:
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        result["error"] = str(e)
+        result["_unexpected_error"] = e
         if is_cuda_oom_error(e):
             release_gpu_memory(logger=logger)
             log_warning_v(
@@ -4801,16 +5313,13 @@ def find_transition_state(
                 pair_id,
                 verbosity=verbosity,
             )
-        if isinstance(e, SCGOValidationError):
-            result["status"] = "skipped"
-        else:
-            logger.error(
-                "Failed to find TS for pair %s: %s: %s",
-                pair_id,
-                type(e).__name__,
-                e,
-                exc_info=(verbosity >= 2),
-            )
+        logger.error(
+            "Failed to find TS for pair %s: %s: %s",
+            pair_id,
+            type(e).__name__,
+            e,
+            exc_info=True,
+        )
 
     if t_wall0 is not None:
         total_s = perf_counter() - t_wall0
@@ -4855,37 +5364,77 @@ _PROVENANCE_KEYS = (
 )
 
 
-def load_completed_neb_result(
+_TS_CONSTRAINT_ROLES: tuple[tuple[str, str], ...] = (
+    ("reactant", "reactant_structure"),
+    ("product", "product_structure"),
+    ("transition_state", "transition_state"),
+)
+
+
+def serialize_ts_constraints_metadata(result: dict[str, Any]) -> dict[str, Any]:
+    """Serialize FixAtoms / FixBondLengths index lists for TS result structures.
+
+    Additive: only roles with an ``Atoms`` object carrying constraints are
+    recorded. Shared by :func:`save_neb_result` and
+    :func:`~scgo.ts_search.transition_state_io.save_transition_state_results`.
+    """
+    out: dict[str, Any] = {}
+    for role, key in _TS_CONSTRAINT_ROLES:
+        struct = result.get(key)
+        if struct is None:
+            continue
+        lists = extract_constraint_index_lists(struct)
+        if lists["fix_atoms_indices"]:
+            out[f"{role}_fix_atoms_indices_json"] = lists["fix_atoms_indices"]
+        if lists["fix_bond_lengths_pairs"]:
+            out[f"{role}_fix_bond_lengths_pairs_json"] = lists["fix_bond_lengths_pairs"]
+    return out
+
+
+def _restore_compatible_constraints_from_minimum(
+    target: Any,
+    source: Any,
+) -> None:
+    """Copy compatible FixAtoms/FixBondLengths from an endpoint minimum onto *target*."""
+    if not isinstance(target, Atoms) or not isinstance(source, Atoms):
+        return
+    if len(target) != len(source) or not np.array_equal(target.numbers, source.numbers):
+        return
+    lists = extract_constraint_index_lists(source)
+    if lists["fix_atoms_indices"] or lists["fix_bond_lengths_pairs"]:
+        reconstruct_constraints_from_index_lists(
+            target,
+            fix_atoms_indices=lists["fix_atoms_indices"] or None,
+            fix_bond_lengths_pairs=lists["fix_bond_lengths_pairs"] or None,
+        )
+
+
+def _load_completed_neb_result_with_meta(
     output_dir: str | os.PathLike[str],
     pair_id: str,
-) -> dict[str, Any] | None:
-    """Return a prior NEB result if ``neb_{pair_id}_metadata.json`` is resume-ready.
-
-    Resume requires ``status == "success"``, ``neb_converged`` true (missing
-    treated as not converged), and a readable ``ts_{pair_id}.xyz``. Corrupt or
-    incomplete artifacts return ``None`` so the pair is re-run.
-    """
+) -> tuple[dict[str, Any] | None, set[str]]:
+    """Load a completed NEB result plus the roles whose metadata carried constraint keys."""
     pair_id = _validate_safe_id(pair_id, "pair_id")
     metadata_path = os.path.join(str(output_dir), f"neb_{pair_id}_metadata.json")
     if not os.path.isfile(metadata_path):
-        return None
+        return None, set()
     try:
         with open(metadata_path) as f:
             metadata = json.load(f)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
+        return None, set()
     if not isinstance(metadata, dict) or metadata.get("status") != "success":
-        return None
+        return None, set()
     if not bool(metadata.get("neb_converged", False)):
-        return None
+        return None, set()
 
     ts_path = os.path.join(str(output_dir), f"ts_{pair_id}.xyz")
     if not os.path.isfile(ts_path):
-        return None
+        return None, set()
     try:
         transition_state = read(ts_path)
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError, UnknownFileTypeError):
+        return None, set()
 
     use_torchsim = metadata.get("neb_backend") == "torchsim" or bool(
         metadata.get("use_torchsim", False)
@@ -4935,7 +5484,9 @@ def load_completed_neb_result(
     result["fidelity_energy_at_bond_change"] = metadata.get(
         "fidelity_energy_at_bond_change"
     )
-    result["n_imaginary_modes"] = metadata.get("n_imaginary_modes")
+    n_imag_loaded = metadata.get("n_imaginary_modes")
+    result["n_imaginary_modes"] = n_imag_loaded
+    result["saddle_verified"] = is_verified_first_order_saddle(result)
     result["ts_imaginary_freq_cm"] = metadata.get("ts_imaginary_freq_cm")
     result["ts_mode_tangent_overlap"] = metadata.get("ts_mode_tangent_overlap")
     for key in TS_MECHANISM_KEYS:
@@ -4952,13 +5503,107 @@ def load_completed_neb_result(
     ):
         ep_path = os.path.join(str(output_dir), f"{label}_{pair_id}.xyz")
         if os.path.isfile(ep_path):
-            with contextlib.suppress(OSError, ValueError):
+            try:
                 result[key] = read(ep_path)
+            except (OSError, ValueError, UnknownFileTypeError) as exc:
+                logger.warning(
+                    "Failed to read %s endpoint XYZ %s for pair %s: %s",
+                    label,
+                    ep_path,
+                    pair_id,
+                    exc,
+                )
+
+    roles_with_constraint_metadata: set[str] = set()
+    for role, key in _TS_CONSTRAINT_ROLES:
+        fix_atoms_key = f"{role}_fix_atoms_indices_json"
+        fix_bonds_key = f"{role}_fix_bond_lengths_pairs_json"
+        if fix_atoms_key in metadata or fix_bonds_key in metadata:
+            roles_with_constraint_metadata.add(role)
+        struct = result.get(key)
+        if not isinstance(struct, Atoms):
+            continue
+        fix_atoms = metadata.get(fix_atoms_key)
+        fix_bonds = metadata.get(fix_bonds_key)
+        if fix_atoms or fix_bonds:
+            try:
+                reconstruct_constraints_from_index_lists(
+                    struct,
+                    fix_atoms_indices=fix_atoms,
+                    fix_bond_lengths_pairs=fix_bonds,
+                )
+            except (TypeError, ValueError, IndexError, SCGOValidationError) as exc:
+                logger.warning(
+                    "Corrupt %s constraint metadata in %s for pair %s (%s); "
+                    "ignoring cached result",
+                    role,
+                    metadata_path,
+                    pair_id,
+                    exc,
+                )
+                return None, set()
 
     for key in _PROVENANCE_KEYS:
         if key in metadata:
             result[key] = metadata[key]
+    return result, roles_with_constraint_metadata
+
+
+def load_completed_neb_result(
+    output_dir: str | os.PathLike[str],
+    pair_id: str,
+) -> dict[str, Any] | None:
+    """Return a prior NEB result if ``neb_{pair_id}_metadata.json`` is resume-ready.
+
+    Resume requires ``status == "success"``, ``neb_converged`` true (missing
+    treated as not converged), and a readable ``ts_{pair_id}.xyz``. Corrupt or
+    incomplete artifacts return ``None`` so the pair is re-run.
+    """
+    result, _has_constraints = _load_completed_neb_result_with_meta(output_dir, pair_id)
     return result
+
+
+def serialize_neb_result_fields(result: dict[str, Any]) -> dict[str, Any]:
+    """Serialize shared NEB energy, barrier, fidelity, saddle, mechanism, and constraint fields."""
+    raw_spring_k = result.get("spring_constant")
+    spring_k_json = (
+        raw_spring_k
+        if isinstance(raw_spring_k, str)
+        else _finite_float_or_none(raw_spring_k)
+    )
+    payload: dict[str, Any] = {
+        "pair_id": result["pair_id"],
+        "status": result["status"],
+        "neb_converged": result.get("neb_converged", False),
+        "n_images": result.get("n_images"),
+        "spring_constant": spring_k_json,
+        "reactant_energy": _finite_float_or_none(result.get("reactant_energy")),
+        "product_energy": _finite_float_or_none(result.get("product_energy")),
+        "ts_energy": _finite_float_or_none(result.get("ts_energy")),
+        "barrier_height": _finite_float_or_none(result.get("barrier_height")),
+        "barrier_forward": _finite_float_or_none(result.get("barrier_forward")),
+        "barrier_reverse": _finite_float_or_none(result.get("barrier_reverse")),
+        "fidelity_single_step": result.get("fidelity_single_step"),
+        "fidelity_energy_at_bond_change": result.get("fidelity_energy_at_bond_change"),
+        "n_imaginary_modes": result.get("n_imaginary_modes"),
+        "saddle_verified": result.get("saddle_verified"),
+        "ts_imaginary_freq_cm": _finite_float_or_none(
+            result.get("ts_imaginary_freq_cm")
+        ),
+        "ts_mode_tangent_overlap": _finite_float_or_none(
+            result.get("ts_mode_tangent_overlap")
+        ),
+        "ts_mechanism": result.get("ts_mechanism"),
+        **{
+            key: _finite_float_or_none(result.get(key))
+            for key in TS_MECHANISM_FLOAT_KEYS
+        },
+        "error": result.get("error"),
+    }
+    if result["status"] == "success":
+        payload["ts_image_index"] = result.get("ts_image_index")
+    payload.update(serialize_ts_constraints_metadata(result))
+    return payload
 
 
 def save_neb_result(
@@ -4982,8 +5627,8 @@ def save_neb_result(
     pair_id = _validate_safe_id(pair_id, "pair_id")
     os.makedirs(output_dir, exist_ok=True)
 
+    ts_path = os.path.join(output_dir, f"ts_{pair_id}.xyz")
     if result["status"] == "success" and result["transition_state"] is not None:
-        ts_path = os.path.join(output_dir, f"ts_{pair_id}.xyz")
         atomic_write_xyz(
             ts_path, prepare_atoms_for_xyz_export(result["transition_state"])
         )
@@ -4993,6 +5638,9 @@ def save_neb_result(
             ts_path,
             verbosity=verbosity,
         )
+    elif os.path.exists(ts_path):
+        with contextlib.suppress(OSError):
+            os.unlink(ts_path)
 
     for label, key in (
         ("reactant", "reactant_structure"),
@@ -5015,46 +5663,15 @@ def save_neb_result(
         "torchsim" if result.get("use_torchsim") else result.get("neb_backend", "ase")
     )
     metadata = output_json_provenance(extra=extra)
+    metadata.update(serialize_neb_result_fields(result))
     metadata.update(
         {
-            "pair_id": result["pair_id"],
-            "status": result["status"],
-            "neb_converged": result["neb_converged"],
-            "n_images": result["n_images"],
-            "spring_constant": result["spring_constant"],
-            "reactant_energy": result["reactant_energy"],
-            "product_energy": result["product_energy"],
-            "ts_energy": result["ts_energy"],
-            "barrier_height": result["barrier_height"],
-            "barrier_forward": result.get("barrier_forward"),
-            "barrier_reverse": result.get("barrier_reverse"),
-            "fidelity_single_step": result.get("fidelity_single_step"),
-            "fidelity_energy_at_bond_change": result.get(
-                "fidelity_energy_at_bond_change"
-            ),
-            "n_imaginary_modes": result.get("n_imaginary_modes"),
-            "ts_imaginary_freq_cm": result.get("ts_imaginary_freq_cm"),
-            "ts_mode_tangent_overlap": result.get("ts_mode_tangent_overlap"),
-            **{key: result.get(key) for key in TS_MECHANISM_KEYS},
-            "error": result["error"],
-            "final_fmax": result.get("final_fmax"),
+            "final_fmax": _finite_float_or_none(result.get("final_fmax")),
             "steps_taken": result.get("steps_taken"),
             "force_calls": result.get("force_calls"),
-            "fmax": result.get("fmax"),
-            "neb_steps": result.get("neb_steps"),
-            "interpolation_method": result.get("interpolation_method"),
-            "climb": result.get("climb"),
-            "align_endpoints": result.get("align_endpoints"),
-            "perturb_sigma": result.get("perturb_sigma"),
-            "neb_interpolation_mic": result.get("neb_interpolation_mic"),
             "neb_tangent_method": result.get("neb_tangent_method"),
-            "use_parallel_neb": result.get("use_parallel_neb"),
-            "use_torchsim": result.get("use_torchsim"),
         }
     )
-
-    if result["status"] == "success":
-        metadata["ts_image_index"] = result.get("ts_image_index")
 
     metadata_path = os.path.join(output_dir, f"neb_{pair_id}_metadata.json")
     atomic_write_json(metadata_path, metadata, tmp_prefix=".tmp_neb_")
@@ -5077,10 +5694,15 @@ def resume_completed_pair(
     system_type: SystemType,
     ts_target_mode: str | None = "any",
     freeze_core_geometry: bool = False,
+    require_first_order_saddle: bool = True,
 ) -> dict[str, Any] | None:
     """Load a completed pair result (or ``None``) and stamp ``system_type`` / traceability."""
-    resumed = load_completed_neb_result(pair_dir, pair_id)
+    resumed, roles_with_constraint_metadata = _load_completed_neb_result_with_meta(
+        pair_dir, pair_id
+    )
     if resumed is None:
+        return None
+    if require_first_order_saddle and not is_verified_first_order_saddle(resumed):
         return None
     if "freeze_core_geometry" in resumed and bool(
         resumed.get("freeze_core_geometry")
@@ -5100,6 +5722,34 @@ def resume_completed_pair(
             and resumed.get("ts_mechanism") != eff_target
         ):
             return None
+    if minima and 0 <= i < len(minima) and 0 <= j < len(minima):
+        saved_prov = resumed.get("minima_provenance")
+        if isinstance(saved_prov, list) and len(saved_prov) == 2:
+            cur_provs = (
+                minima_provenance_dict(minima, i),
+                minima_provenance_dict(minima, j),
+            )
+            for saved_p, cur_p in zip(saved_prov, cur_provs, strict=True):
+                if not isinstance(saved_p, dict):
+                    continue
+                for id_key in ("unique_id", "final_id", "confid"):
+                    sv = saved_p.get(id_key)
+                    cv = cur_p.get(id_key)
+                    if sv is not None and cv is not None and str(sv) != str(cv):
+                        return None
+                se = _finite_float_or_none(saved_p.get("energy"))
+                ce = _finite_float_or_none(cur_p.get("energy"))
+                if se is not None and ce is not None and abs(se - ce) > 1e-3:
+                    return None
+        # Saved reactant, aligned product, and TS structures all share the aligned
+        # reactant (min_i) atom-index frame; never apply unpermuted min_j indices.
+        min_i = minima[i][1]
+        if min_i is not None:
+            for role, key in _TS_CONSTRAINT_ROLES:
+                if role not in roles_with_constraint_metadata:
+                    _restore_compatible_constraints_from_minimum(
+                        resumed.get(key), min_i
+                    )
     resumed["system_type"] = system_type
     if "minima_indices" not in resumed:
         attach_minima_traceability(resumed, minima, i, j)
@@ -5126,3 +5776,46 @@ def record_pair_result(
         (save_fn or save_neb_result)(
             result, str(pair_dir), pair_id, verbosity=verbosity
         )
+
+
+def record_skipped_pair(
+    neb_cfg: NebRunConfig,
+    minima: list[tuple[float, Any]],
+    i: int,
+    j: int,
+    *,
+    pair_dir: str | os.PathLike[str],
+    pair_id: str,
+    reactant_energy: float,
+    product_energy: float,
+    error: str,
+    use_torchsim: bool,
+    use_parallel_neb: bool = False,
+    verbosity: int = 1,
+    save_fn: Callable[..., None] | None = None,
+    status: str = "skipped",
+) -> dict[str, Any]:
+    """Build, stamp, persist (``save=True``), and return a skipped or failed pair result."""
+    res = make_ts_result_from_config(
+        neb_cfg,
+        pair_id=pair_id,
+        use_torchsim=use_torchsim,
+        use_parallel_neb=use_parallel_neb,
+        reactant_energy=float(reactant_energy),
+        product_energy=float(product_energy),
+        error=error,
+    )
+    res["status"] = status
+    record_pair_result(
+        res,
+        minima,
+        i,
+        j,
+        pair_dir=pair_dir,
+        pair_id=pair_id,
+        system_type=neb_cfg.system_type,
+        verbosity=verbosity,
+        save=True,
+        save_fn=save_fn or save_neb_result,
+    )
+    return res

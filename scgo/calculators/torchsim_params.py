@@ -26,9 +26,10 @@ def canonical_model_kind(name: str) -> str | None:
 
 
 def _as_optional_str(value: Any) -> str | None:
-    if value is None or value == "":
+    if value is None:
         return None
-    return str(value)
+    s = str(value).strip()
+    return s if s else None
 
 
 def build_torchsim_params(
@@ -61,7 +62,9 @@ def build_torchsim_params(
     if kind == "mace":
         return {
             "model_kind": "mace",
-            "mace_model_name": ck.get("model_name", MATPES_R2SCAN_MODEL),
+            "mace_model_name": (
+                _as_optional_str(ck.get("model_name")) or MATPES_R2SCAN_MODEL
+            ),
             "dispersion_xc": dispersion_xc_for_mace_kwargs(ck),
         }
     raise SCGOValidationError(f"Unknown TorchSim calculator {calc_name!r}")

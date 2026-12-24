@@ -41,6 +41,7 @@ from scgo.algorithms.geneticalgorithm_go_torchsim import (
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
     _pbc_neighbour_ranges,
+    mobile_self_clash_arrays,
     mobile_too_close_no_copy,
     mobile_too_close_tagged,
 )
@@ -507,7 +508,6 @@ def _make_offspring_context(
         n_to_optimize=3,
         blmin=blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=False,
     )
     adaptive_config = get_adaptive_mutation_config(
         composition=composition,
@@ -712,3 +712,91 @@ def test_pbc_neighbour_ranges_widens_for_sub_cutoff_altitude() -> None:
     assert ranges[0] == [-2, -1, 0, 1, 2]
     assert ranges[1] == [-1, 0, 1]
     assert ranges[2] == [0]
+
+
+def test_mobile_self_clash_arrays_matches_ase_ga_standard_and_narrow_cells() -> None:
+    """Array-first self-clash matches ASE-GA across non-PBC, standard PBC, and narrow cells."""
+    rng = np.random.default_rng(42)
+    blmin = closest_distances_generator([78, 79, 8, 1], ratio_of_covalent_radii=0.7)
+
+    # 1) Non-PBC and standard 2D PBC cells (fast single-pass pdist / MIC path)
+    for cell, pbc in (
+        (np.diag([20.0, 20.0, 20.0]), np.array([False, False, False])),
+        (
+            fcc111("Cu", size=(4, 4, 3), vacuum=12.0).cell.array.copy(),
+            np.array([True, True, False]),
+        ),
+    ):
+        for _ in range(25):
+            pos = rng.uniform(0.0, 8.0, size=(8, 3))
+            atoms = Atoms("Pt4Au4", positions=pos, cell=cell, pbc=pbc)
+            ref = bool(atoms_too_close(atoms, blmin, use_tags=False))
+            got = mobile_self_clash_arrays(
+                atoms.get_atomic_numbers(), pos, pbc, cell, blmin
+            )
+            assert got is ref
+
+    # 2) Narrow sub-blmin periodic cell (multi-image fallback must detect self-image clash!)
+    narrow_cell = np.diag([1.6, 12.0, 18.0])
+    narrow_pbc = np.array([True, True, False])
+    narrow_atoms = Atoms(
+        "Pt2",
+        positions=[[0.2, 4.0, 9.0], [0.8, 9.0, 9.0]],
+        cell=narrow_cell,
+        pbc=narrow_pbc,
+    )
+    # Periodic x-width 1.6 < Pt-Pt blmin (~1.904) -> atom 0 clashes with its own x-image!
+    assert (
+        mobile_self_clash_arrays(
+            narrow_atoms.get_atomic_numbers(),
+            narrow_atoms.get_positions(),
+            narrow_pbc,
+            narrow_cell,
+            blmin,
+        )
+        is True
+    )
+
+    # 3) Tagged moieties: intra-moiety OH bond (0.96 A < blmin) is masked, inter-moiety clashes
+    oh_pair = Atoms(
+        "OHOH",
+        positions=[
+            [0.0, 0.0, 10.0],
+            [0.96, 0.0, 10.0],
+            [4.0, 4.0, 10.0],
+            [4.96, 4.0, 10.0],
+        ],
+        cell=np.diag([10.0, 10.0, 20.0]),
+        pbc=(True, True, False),
+        tags=[1, 1, 2, 2],
+    )
+    tags = np.asarray(oh_pair.get_tags(), dtype=int)
+    same_mask = tags[:, None] == tags[None, :]
+    assert (
+        mobile_self_clash_arrays(
+            oh_pair.get_atomic_numbers(),
+            oh_pair.get_positions(),
+            np.asarray(oh_pair.pbc, dtype=bool),
+            oh_pair.cell.array,
+            blmin,
+            skip_mask=same_mask,
+            tags=tags,
+        )
+        is False
+    )
+    # Move second OH within 0.8 A of first across periodic boundary -> must detect clash
+    clashing_pos = oh_pair.get_positions().copy()
+    clashing_pos[2] = [9.5, 0.0, 10.0]
+    clashing_pos[3] = [10.46, 0.0, 10.0]
+    assert (
+        mobile_self_clash_arrays(
+            oh_pair.get_atomic_numbers(),
+            clashing_pos,
+            np.asarray(oh_pair.pbc, dtype=bool),
+            oh_pair.cell.array,
+            blmin,
+            skip_mask=same_mask,
+            tags=tags,
+        )
+        is True
+    )

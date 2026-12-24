@@ -258,19 +258,14 @@ def test_system_policy_surface_neb_defaults() -> None:
     slab_ads = get_system_policy("surface_adsorbate")
     assert gas.neb_force_mic is False
     assert gas.neb_surface_cell_remap is False
-    assert gas.neb_surface_lattice_rotation is False
     assert bare.neb_force_mic is True
     assert bare.neb_surface_cell_remap is True
-    assert bare.neb_surface_lattice_rotation is False
     assert ads.neb_force_mic is True
     assert ads.neb_surface_cell_remap is True
-    assert ads.neb_surface_lattice_rotation is False
     assert slab.slab_is_search_target is True
     assert slab.neb_force_mic is True
-    assert slab.neb_surface_lattice_rotation is False
     assert slab_ads.slab_is_search_target is True
     assert slab_ads.has_adsorbate is True
-    assert slab_ads.neb_surface_lattice_rotation is False
     assert slab_ads.needs_supported_deposit_validation is True
 
 
@@ -1179,3 +1174,33 @@ def test_run_go_campaign_continues_after_failed_composition(
     )
 
     assert results == {"Pt2": [], "Au2": []}
+
+
+def test_run_go_ts_campaign_isolates_per_composition_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F16/T6: a failing composition in run_go_ts_campaign does not abort others."""
+    from scgo.runner_ts import run_go_ts_campaign
+
+    def _fake_pipeline(composition, system_type, **kwargs):
+        if list(composition) == ["Pt", "Pt"]:
+            raise RuntimeError("simulated TS failure")
+        return {"ts_total_count": 1, "ts_success_count": 1}
+
+    monkeypatch.setattr("scgo.runner_ts._run_go_ts_pipeline", _fake_pipeline)
+
+    results = run_go_ts_campaign(
+        [["Pt", "Pt"], ["Au", "Au"]],
+        go_params={"calculator": "EMT"},
+        ts_params={
+            "calculator": "EMT",
+            "use_torchsim": False,
+            "use_parallel_neb": False,
+        },
+        system_type="gas_cluster",
+        verbosity=0,
+        output_dir=tmp_path,
+    )
+
+    assert results["Pt2"] == {}
+    assert results["Au2"] == {"ts_total_count": 1, "ts_success_count": 1}

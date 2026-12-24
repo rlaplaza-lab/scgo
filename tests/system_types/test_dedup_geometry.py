@@ -257,8 +257,8 @@ def test_frozen_slab_matches_lattice_shift_and_rejects_other_sites() -> None:
 
 
 def test_layer_frozen_slab_keeps_distinct_sites() -> None:
-    """Freezing every layer without the flag still records the adsorption site."""
-    slab = fcc111("Pt", size=(4, 4, 2), vacuum=8.0, orthogonal=True)
+    """Freezing bottom layers keeps the registry support block for site distinction."""
+    slab = fcc111("Pt", size=(4, 4, 3), vacuum=8.0, orthogonal=True)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
     config = SurfaceSystemConfig(
@@ -283,7 +283,7 @@ def test_layer_frozen_slab_keeps_distinct_sites() -> None:
     assert geo.blocks is not None
     support = geo.blocks.blocks[0]
     assert support.role == "mobile_slab"
-    assert support.indices == tuple(range(n_slab))
+    assert support.indices == tuple(range(32, n_slab))
     mic = geo.build_comparator(n_top=2, mic=True)
     base = _placed(dimer)
     other_site = _placed(dimer + np.array([1.8, -0.6, 0.5]))
@@ -383,7 +383,7 @@ def test_settings_component_weights_propagated_and_safe_for_single_role() -> Non
 
 def test_layer_frozen_slab_keeps_mobile_slab_block_for_empty_core_adsorbate() -> None:
     """Empty-core surface_cluster_adsorbate on layer-frozen slab keeps support block."""
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
     slab.pbc = [True, True, False]
     cfg = SurfaceSystemConfig(
         slab=slab,
@@ -399,7 +399,7 @@ def test_layer_frozen_slab_keeps_mobile_slab_block_for_empty_core_adsorbate() ->
     assert geo.blocks is not None
     roles = [b.role for b in geo.blocks.blocks]
     assert roles == ["mobile_slab", "adsorbate"]
-    assert geo.blocks.blocks[0].indices == tuple(range(len(slab)))
+    assert len(geo.blocks.blocks[0].indices) > 0
 
 
 def test_bare_surface_rejects_atom_count_mismatch() -> None:

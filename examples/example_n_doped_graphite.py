@@ -26,9 +26,6 @@ SYSTEM_TYPE: SystemType = "surface_adsorbate"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "results"
 OUTPUT_STEM = "n_doped_graphite_oh"
 
-# GA/NEB budgets come from the low-effort presets; only the TS pair cap is a
-# per-example knob (it is the dominant TS cost lever).
-MAX_PAIRS = 4
 N_DOPANTS = 2
 
 
@@ -39,7 +36,7 @@ def _resolve_output_stem() -> str:
 
 
 def _oh_fragment() -> Atoms:
-    return Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.97]])
+    return Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
 
 
 def _build_go_params(surface_config: SurfaceSystemConfig) -> GLOptimizerParams:
@@ -48,7 +45,6 @@ def _build_go_params(surface_config: SurfaceSystemConfig) -> GLOptimizerParams:
         surface_config=surface_config,
         seed=SEED,
     )
-    go_params["connectivity_factor"] = 1.8
     go_params["optimizer_params"]["ga"].update(
         {
             "write_timing_json": True,
@@ -66,8 +62,6 @@ def _build_ts_params(surface_config: SurfaceSystemConfig) -> dict:
         surface_config=surface_config,
         seed=SEED,
     )
-    ts_params["max_pairs"] = MAX_PAIRS
-    ts_params["connectivity_factor"] = 1.8
     ts_params["write_timing_json"] = True
     return ts_params
 

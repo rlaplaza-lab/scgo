@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import gc
 import sys
+import traceback
 from typing import Any
 
 
@@ -28,6 +29,19 @@ def is_cuda_oom_error(exc: BaseException) -> bool:
             return True
         current = _next_exception(current)
     return False
+
+
+def clear_oom_traceback(exc: BaseException) -> str:
+    """Capture ``str(exc)`` and clear traceback frames so GPU tensors can be freed."""
+    msg = str(exc)
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if current.__traceback__ is not None:
+            traceback.clear_frames(current.__traceback__)
+        current = _next_exception(current)
+    return msg
 
 
 def _next_exception(exc: BaseException) -> BaseException | None:
@@ -149,6 +163,9 @@ def _release_warp_mempool(device: object | None = None) -> None:
                 warp.set_mempool_release_threshold(wp_dev, previous)
 
 
+_CUDA_FRAGMENTATION_WARN_BYTES = 100_000_000
+
+
 def _release_torch_cache(logger: Any | None, device: object | None = None) -> None:
     """Drop PyTorch's caching allocator."""
     torch = sys.modules.get("torch")
@@ -178,7 +195,7 @@ def _release_torch_cache(logger: Any | None, device: object | None = None) -> No
                     allocated,
                     reserved,
                 )
-                if reserved - allocated > 100_000_000:
+                if reserved - allocated > _CUDA_FRAGMENTATION_WARN_BYTES:
                     logger.debug(
                         "CUDA fragmentation detected: reserved-allocated=%s bytes",
                         reserved - allocated,
@@ -193,21 +210,10 @@ def release_gpu_memory(
     Returns ``before -> after``. The snapshot cannot abort this call. Warp's
     release threshold is restored even when the pool sync fails.
     """
-    before = (
-        _cuda_memory_snapshot()
-        if device is None
-        else _cuda_memory_snapshot(device=device)
-    )
+    dev_kw: dict[str, object] = {} if device is None else {"device": device}
+    before = _cuda_memory_snapshot(**dev_kw)
     gc.collect()
-    if device is None:
-        _release_warp_mempool()
-        _release_torch_cache(logger)
-    else:
-        _release_warp_mempool(device=device)
-        _release_torch_cache(logger, device=device)
-    after = (
-        _cuda_memory_snapshot()
-        if device is None
-        else _cuda_memory_snapshot(device=device)
-    )
+    _release_warp_mempool(**dev_kw)
+    _release_torch_cache(logger, **dev_kw)
+    after = _cuda_memory_snapshot(**dev_kw)
     return f"{before} -> {after}"

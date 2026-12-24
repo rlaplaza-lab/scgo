@@ -19,6 +19,7 @@ from scgo.constants import (
     DEFAULT_DIVERSITY_MAX_REFERENCES,
     DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     DEFAULT_NEB_TANGENT_METHOD,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
@@ -26,6 +27,10 @@ from scgo.constants import (
     DEFAULT_UMA_TASK,
     DEFAULT_UPET_MODEL,
     DEFAULT_UPET_VERSION,
+    MAX_SPURIOUS_NEB_BARRIER_EV,
+    MAX_SPURIOUS_SURFACE_NEB_BARRIER_EV,
+    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+    normalize_calculator_name,
 )
 from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.exceptions import SCGOValidationError
@@ -43,8 +48,8 @@ from scgo.system_types import (
     SystemType,
     get_system_policy,
 )
-from scgo.utils.calculator_names import normalize_calculator_name
 from scgo.utils.parallel_workers import DEFAULT_N_JOBS
+from scgo.utils.validation import as_int_like
 
 # Available MACE model names for use in calculator_kwargs["model_name"]
 AVAILABLE_MACE_MODELS = [
@@ -56,7 +61,7 @@ AVAILABLE_MACE_MODELS = [
 
 # Common fairchem pretrained names (see fairchem.core.calculate.pretrained_mlip)
 AVAILABLE_UMA_MODELS = [
-    "uma-s-1p2p1",
+    DEFAULT_UMA_MODEL,
     "uma-s-1p2",
     "uma-s-1p1",
     "uma-m-1p1",
@@ -66,7 +71,7 @@ AVAILABLE_UMA_MODELS = [
 
 # Common UPET model identifiers (see upet.list_upet)
 AVAILABLE_UPET_MODELS = [
-    "pet-mad-s",
+    DEFAULT_UPET_MODEL,
     "pet-mad-xs",
     "pet-oam-xl",
     "pet-omat-s",
@@ -77,6 +82,7 @@ __all__ = [
     "AVAILABLE_MACE_MODELS",
     "AVAILABLE_UMA_MODELS",
     "AVAILABLE_UPET_MODELS",
+    "HESSIAN_MAX_MOBILE",
     "TS_DEFAULTS_BY_SYSTEM_TYPE",
     "TS_NEB_FMAX",
     "TS_POSTPROCESS_DEFAULTS",
@@ -99,7 +105,6 @@ __all__ = [
     "get_ts_search_params",
     "get_uma_ga_benchmark_params",
     "get_upet_ga_benchmark_params",
-    "low_effort_neb_steps",
 ]
 
 
@@ -118,19 +123,19 @@ TS_NEB_FMAX: float = DEFAULT_FMAX_THRESHOLD
 # in `_get_base_ga_benchmark_params` (niter=10, population_size=50).
 _LOW_EFFORT_GA_NITER: int = 3
 _LOW_EFFORT_GA_POPULATION_SIZE: int = 13
-# Local relaxation steps per candidate. Surface system types clamp this up to
-# `SURFACE_GA_MIN_LOCAL_RELAX_STEPS` (400) in
-# `scgo.utils.run_helpers.prepare_algorithm_kwargs`, so surface GO stays
-# production-strength. Bare gas clusters converge stiff metal bonds within 70
-# FIRE steps, whereas gas-phase cluster+adsorbate systems need 200 steps for
-# soft adsorbate rotational/wagging modes to reach stationary minima before NEB.
+# Local relaxation steps per candidate. Surface system types keep
+# `SURFACE_GA_MIN_LOCAL_RELAX_STEPS` (400) explicitly so the preset dict
+# reflects the actual runtime relaxation budget. Bare gas clusters converge
+# stiff metal bonds within 70 FIRE steps, whereas gas-phase cluster+adsorbate
+# systems need 200 steps for soft adsorbate rotational/wagging modes to reach
+# stationary minima before NEB.
 _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION: int = 70
 _LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION: int = 200
 
-# NEB step floor for low-effort presets. Bare gas uses ``neb_steps="auto"``
-# (~372 for Pt5); 25% of that does not converge. Floor keeps bands reaching
-# ``neb_fmax`` and an interior saddle peak for CI assertions.
-_LOW_EFFORT_NEB_FLOOR: int = 1000
+# Default pair cap for low-effort TS searches. Each band keeps production
+# ``neb_steps="auto"`` convergence physics; ``max_pairs`` is the principled TS
+# budget lever.
+_LOW_EFFORT_TS_MAX_PAIRS: int = 6
 
 # Per-system-type NEB defaults consumed by `get_ts_search_params` and
 # `coerce_ts_params_to_runner_kwargs`. Keep `neb_interpolation_mic` coherent with
@@ -143,7 +148,6 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_align_endpoints": True,
     "neb_interpolation_mic": False,
     "neb_surface_cell_remap": False,
-    "neb_surface_lattice_rotation": False,
     "neb_surface_max_lattice_shift": 1,
     "neb_n_images": "auto",
     "neb_spring_constant": "auto",
@@ -157,8 +161,8 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "torchsim_max_steps": "auto",
     "max_endpoint_mismatch": None,
     "neb_prescreen_clash_distance": CLASH_HARD_CAP_FACTOR,
-    "min_saddle_prominence": 0.05,
-    "neb_max_spurious_barrier": 8.0,
+    "min_saddle_prominence": DEFAULT_MIN_SADDLE_PROMINENCE_EV,
+    "neb_max_spurious_barrier": MAX_SPURIOUS_NEB_BARRIER_EV,
     "binding_penetration_tolerance_a": 0.1,
     "layer_cluster_threshold_ang": "auto",
     "neb_interpolation_bond_tolerance_a": 0.5,
@@ -167,35 +171,15 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
 }
 
 _SURFACE_TS_NEB_DEFAULTS: dict[str, Any] = {
-    "neb_align_endpoints": True,
+    **_GAS_TS_NEB_DEFAULTS,
     "neb_interpolation_mic": True,
     "neb_surface_cell_remap": True,
-    "neb_surface_lattice_rotation": False,
-    "neb_surface_max_lattice_shift": 1,
-    "neb_n_images": "auto",
-    "neb_spring_constant": "auto",
-    "neb_fmax": TS_NEB_FMAX,
-    "neb_steps": "auto",
-    "neb_climb": True,
-    "neb_perturb_sigma": 0.0,
-    "neb_interpolation_method": "idpp",
-    "neb_tangent_method": DEFAULT_NEB_TANGENT_METHOD,
-    "torchsim_fmax": TS_NEB_FMAX,
-    "torchsim_max_steps": "auto",
-    "neb_prescreen_clash_distance": CLASH_HARD_CAP_FACTOR,
-    "min_saddle_prominence": 0.05,
-    "neb_max_spurious_barrier": 8.0,
-    "binding_penetration_tolerance_a": 0.1,
-    "layer_cluster_threshold_ang": "auto",
-    "neb_interpolation_bond_tolerance_a": 0.5,
     "max_endpoint_mismatch": "auto",
-    "parallel_neb_max_bands": None,
-    "parallel_neb_max_batch_atoms": "auto",
 }
 
 _SURFACE_REARRANGEMENT_TS_NEB_DEFAULTS: dict[str, Any] = {
     **_SURFACE_TS_NEB_DEFAULTS,
-    "neb_max_spurious_barrier": 12.0,
+    "neb_max_spurious_barrier": MAX_SPURIOUS_SURFACE_NEB_BARRIER_EV,
 }
 
 _GAS_ADSORBATE_TS_NEB_DEFAULTS: dict[str, Any] = {
@@ -360,11 +344,17 @@ def default_energy_gap_threshold(
     return 0.75 if has_adsorbate else 2.0
 
 
+# Finite-difference Hessian mobile-atom cap for post-NEB saddle verification.
+# Re-exported by ``scgo.ts_search.neb_surface``.
+HESSIAN_MAX_MOBILE: int = 12
+
 TS_POSTPROCESS_DEFAULTS: dict[str, Any] = {
     "dedupe_minima": True,
     "minima_energy_tolerance": "auto",
     "dedupe_ts": True,
     "ts_energy_tolerance": "auto",
+    "require_first_order_saddle": True,
+    "hessian_max_mobile": HESSIAN_MAX_MOBILE,
 }
 """System-type-agnostic TS post-processing defaults (single specification).
 
@@ -409,13 +399,9 @@ def get_minimal_ga_params(
     """
     params = get_default_params()
 
-    # Override GA-specific worker controls for deterministic single-process runs
-    params["optimizer_params"]["ga"].update(
-        {
-            "n_jobs_population_init": 1,  # Sequential for runners (explicit control)
-            "n_jobs_offspring": 1,  # Match init: avoid parallel offspring when init is serial
-        }
-    )
+    # Single top-level worker knob for deterministic single-process runs;
+    # slot-level n_jobs_* stay None so top-level overrides propagate cleanly.
+    params["n_jobs"] = 1
 
     if model_name is not None:
         params["calculator_kwargs"]["model_name"] = model_name
@@ -465,12 +451,13 @@ def get_testing_params() -> GLOptimizerParams:
     return params
 
 
-def _get_base_ga_benchmark_params(seed: int) -> GLOptimizerParams:
+def _get_base_ga_benchmark_params(seed: int | None = None) -> GLOptimizerParams:
     """Return GA benchmark parameters derived from defaults."""
     params = get_default_params()
-    params["seed"] = seed
+    if seed is not None:
+        params["seed"] = seed
     params["calculator_kwargs"]["default_dtype"] = "float32"
-    # HPC: one knob for every CPU stage (population init, offspring, validation).
+    # HPC: one top-level knob for every CPU stage (slot n_jobs_* remain None).
     params["n_jobs"] = -2
 
     # Customize GA parameters for benchmarking
@@ -480,8 +467,6 @@ def _get_base_ga_benchmark_params(seed: int) -> GLOptimizerParams:
             "niter_local_relaxation": 200,
             "niter": 10,
             "population_size": 50,
-            "n_jobs_population_init": -2,  # HPC: all but one CPU (same as top-level)
-            "n_jobs_offspring": -2,  # HPC: parallel offspring, aligned with init
         },
     )
 
@@ -502,10 +487,9 @@ def _attach_torchsim_relaxer(
     """Set ``ga["relaxer"]`` to a calculator-backed TorchSimBatchRelaxer.
 
     One parameterized builder for the ``fairchem`` / ``upet`` / ``mace``
-    relaxer kinds. ``dtype=None`` keeps the model default (callers pass
-    ``torch.float32`` for speed); the UPET branch syncs its device from CUDA
-    availability and mirrors ``expected_max_atoms`` into
-    ``max_atoms_to_try``.
+    relaxer kinds. ``dtype=None`` lets ``TorchSimBatchRelaxer`` pick its
+    backend default (float64 for FairChem, float32 for MACE/UPET) and resolve
+    device (CUDA -> MPS -> CPU) consistently.
     """
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
@@ -521,13 +505,7 @@ def _attach_torchsim_relaxer(
     if relaxer_kind not in {"fairchem", "upet", "mace"}:
         raise SCGOValidationError(f"Unknown relaxer_kind={relaxer_kind!r}")
     identity = build_torchsim_params(relaxer_kind, calculator_kwargs)
-    if relaxer_kind == "upet":
-        import torch
-
-        on_cuda = torch.cuda.is_available()
-        identity["device"] = torch.device("cuda") if on_cuda else torch.device("cpu")
-        identity["max_atoms_to_try"] = expected_max_atoms
-    elif relaxer_kind == "mace":
+    if relaxer_kind == "mace":
         identity["seed"] = seed
     ga["relaxer"] = TorchSimBatchRelaxer(**identity, **common_kwargs)
 
@@ -551,11 +529,8 @@ def _build_ga_calculator_params(
     with ``max_steps=None``; the GA assigns ``relaxer.max_steps`` from
     ``niter_local_relaxation`` at run time.
     """
-    import torch
-
     if effort == "benchmark":
-        base_seed = 0 if seed is None else int(seed)
-        params = _get_base_ga_benchmark_params(base_seed)
+        params = _get_base_ga_benchmark_params(seed)
     elif effort == "default":
         params = get_default_params()
     else:
@@ -577,14 +552,8 @@ def _build_ga_calculator_params(
             )
 
     ga = params["optimizer_params"]["ga"]
-    if effort == "benchmark":
-        autobatcher: bool | None = True
-        expected_max_atoms: int | None = None
-    else:
-        autobatcher = None
-        expected_max_atoms = None
+    autobatcher: bool | None = True if effort == "benchmark" else None
 
-    relaxer_dtype = torch.float64 if relaxer_kind == "fairchem" else torch.float32
     _attach_torchsim_relaxer(
         ga,
         params["calculator_kwargs"],
@@ -592,8 +561,8 @@ def _build_ga_calculator_params(
         seed=seed,
         max_steps=None,
         autobatcher=autobatcher,
-        expected_max_atoms=expected_max_atoms,
-        dtype=relaxer_dtype,
+        expected_max_atoms=None,
+        dtype=None,
     )
 
     return params
@@ -607,12 +576,13 @@ def get_uma_ga_benchmark_params(
 ) -> GLOptimizerParams:
     """GA benchmark parameters matching ``_get_base_ga_benchmark_params`` but with UMA.
 
-    Tuned for regression and profiling alongside the MACE TorchSim benchmark preset
-    (:func:`get_torchsim_ga_params`): fixed local relaxation budget from the base
-    preset (200 steps, not ``"auto"``), with autobatching and runtime VRAM
-    auto-calibration (``expected_max_atoms=None``). Pass as-is to ``run_*`` or
-    override keys. For general UMA runs with default GA ``"auto"`` local steps,
-    use :func:`get_default_uma_params` instead.
+    Tuned for regression and profiling with fixed benchmark budgets from
+    ``_get_base_ga_benchmark_params`` (``niter=10``, ``population_size=50``,
+    ``niter_local_relaxation=200`` — unlike :func:`get_torchsim_ga_params`,
+    which overrides those budgets to ``"auto"``), with autobatching and runtime
+    VRAM auto-calibration (``expected_max_atoms=None``). Pass as-is to
+    ``run_*`` or override keys. For general UMA runs with default GA ``"auto"``
+    local steps, use :func:`get_default_uma_params` instead.
     """
     return _build_ga_calculator_params(
         "UMA",
@@ -633,7 +603,8 @@ def get_default_uma_params() -> GLOptimizerParams:
     ``niter_local_relaxation``. Autobatcher and memory-probe defaults follow
     :class:`~scgo.calculators.TorchSimBatchRelaxer` (``autobatcher`` None: CUDA on, CPU off). Use
     :func:`get_uma_ga_benchmark_params` when you need the same structure as the MACE
-    benchmark preset (fixed local steps, explicit autobatcher/expected_max_atoms).
+    benchmark preset (fixed benchmark budgets, autobatching, and runtime VRAM
+    auto-calibration).
     """
     return _build_ga_calculator_params(
         "UMA",
@@ -655,11 +626,12 @@ def get_upet_ga_benchmark_params(
 ) -> GLOptimizerParams:
     """GA benchmark parameters using UPET with TorchSim (mirrors UMA benchmark preset).
 
-    Tuned for regression alongside MACE/UMA benchmark presets: fixed local relaxation
-    budget (200 steps), autobatching, and runtime VRAM auto-calibration
-    (``expected_max_atoms=None``). Pass as-is to ``run_*`` or override keys. For
-    general UPET runs with default GA ``"auto"`` local steps, use
-    :func:`get_default_upet_params` instead.
+    Tuned for regression and profiling with fixed benchmark budgets from
+    ``_get_base_ga_benchmark_params`` (``niter=10``, ``population_size=50``,
+    ``niter_local_relaxation=200``), autobatching, and runtime VRAM
+    auto-calibration (``expected_max_atoms=None``). Pass as-is to ``run_*`` or
+    override keys. For general UPET runs with default GA ``"auto"`` local
+    steps, use :func:`get_default_upet_params` instead.
     """
     return _build_ga_calculator_params(
         "UPET",
@@ -742,8 +714,6 @@ def get_torchsim_ga_params(
         model_name=model_name,
         relaxer_kind="mace",
     )
-    if seed is None:
-        params["seed"] = None
 
     # Keep TorchSim as the explicit relaxer backend, but let campaign scale
     # iteration budget, population size, and local relaxation steps with composition complexity.
@@ -766,20 +736,14 @@ def get_diversity_params(
 
     Pass as-is to ``run_*`` or override keys. ``reference_db_glob`` must match at
     least one database with reference structures when you run; there is no runtime
-    check that the glob is non-empty. Values are written at top-level and into
-    the BH/GA optimizer slots so slot ``None`` defaults cannot shadow them.
+    check that the glob is non-empty. Values are set at top-level while BH/GA
+    slot keys remain ``None`` so top-level overrides propagate cleanly.
     """
     params = get_default_params()
     params["fitness_strategy"] = "diversity"
     params["diversity_reference_db"] = reference_db_glob
     params["diversity_max_references"] = max_references
     params["diversity_update_interval"] = update_interval
-    # Also stamp algo slots so slot defaults cannot shadow top-level values.
-    for algo in ("bh", "ga"):
-        slot = params["optimizer_params"][algo]
-        slot["diversity_reference_db"] = reference_db_glob
-        slot["diversity_max_references"] = max_references
-        slot["diversity_update_interval"] = update_interval
 
     return params
 
@@ -795,7 +759,7 @@ def get_high_energy_params() -> GLOptimizerParams:
     params = get_default_params()
     params["fitness_strategy"] = "high_energy"
 
-    # Higher Metropolis scale than the default 1.0 eV for more uphill acceptance.
+    # Elevated fixed Metropolis scale (vs default "auto") for broader uphill acceptance.
     params["optimizer_params"]["bh"]["temperature"] = 2.0
 
     return params
@@ -830,15 +794,11 @@ def get_ts_search_params(
 
     NEB endpoint alignment is on by default (``neb_align_endpoints=True``). Surface
     system types also enable ``neb_interpolation_mic``, ``neb_surface_cell_remap``,
-    and ``neb_surface_max_lattice_shift`` (default ``1``). Continuous in-plane
-    ``neb_surface_lattice_rotation`` is off across all surface system types
-    (preserving slab boundary continuity and cluster/adsorbate registries;
-    discrete proper slab symmetries remain active). The system policy AND-gates
-    that flag at resolve time, so an explicit ``True`` stays off when the policy
-    default is off. ``surface_cluster`` and bare ``surface`` raise
-    ``neb_max_spurious_barrier`` to ``12.0`` eV (others keep ``8.0``).
-    ``neb_prescreen_clash_distance`` is ``0.4`` (a covalent scale) for every
-    system type.
+    and ``neb_surface_max_lattice_shift`` (default ``1``), with discrete proper
+    slab symmetries active during surface alignment. ``surface_cluster`` and bare
+    ``surface`` raise ``neb_max_spurious_barrier`` to ``12.0`` eV (others keep
+    ``8.0``). ``neb_prescreen_clash_distance`` is ``0.4`` (a covalent scale) for
+    every system type.
     """
     policy = get_system_policy(system_type)
     validated_surface = _validate_preset_surface_config(
@@ -887,23 +847,38 @@ def get_ts_search_params(
         params["surface_config"] = validated_surface
 
     if seed is not None:
-        params["seed"] = int(seed)
+        params["seed"] = as_int_like("seed", seed)
 
     return params
 
 
-def _finish_low_effort_mlip_ga_params(
-    params: GLOptimizerParams,
+def _build_low_effort_mlip_ga_params(
+    calculator: str,
     *,
-    seed: int | None,
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
+    seed: int | None,
+    model_name: str,
+    calculator_kwargs: dict[str, Any],
+    relaxer_kind: str,
 ) -> GLOptimizerParams:
-    """Stamp an optional seed and surface config, then apply the low-effort budget."""
-    params["seed"] = None if seed is None else int(seed)
-    _stamp_surface_config_on_params(
-        params, system_type=system_type, surface_config=surface_config
+    """Validate surface config, build benchmark MLIP GA params, and apply low-effort budget."""
+    validated_surface = _validate_preset_surface_config(
+        system_type,
+        surface_config,
+        target_label="go_params",
     )
+    params = _build_ga_calculator_params(
+        calculator,
+        effort="benchmark",
+        seed=seed,
+        model_name=model_name,
+        calculator_kwargs=calculator_kwargs,
+        relaxer_kind=relaxer_kind,
+    )
+    params["seed"] = None if seed is None else as_int_like("seed", seed)
+    if validated_surface is not None:
+        params["surface_config"] = validated_surface
     return _apply_low_effort_ga_budget(params, system_type=system_type)
 
 
@@ -912,11 +887,12 @@ def _apply_low_effort_ga_budget(
 ) -> GLOptimizerParams:
     """Shrink GA search budget for demos/CI; leave calculator/relaxer untouched."""
     policy = get_system_policy(system_type)
-    niter_local: int | str = (
-        _LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
-        if policy.has_adsorbate and not policy.uses_surface
-        else _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
-    )
+    if policy.uses_surface:
+        niter_local: int | str = SURFACE_GA_MIN_LOCAL_RELAX_STEPS
+    elif policy.has_adsorbate:
+        niter_local = _LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
+    else:
+        niter_local = _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
     params["n_jobs"] = 1
     params["optimizer_params"]["ga"].update(
         {
@@ -924,8 +900,6 @@ def _apply_low_effort_ga_budget(
             "population_size": _LOW_EFFORT_GA_POPULATION_SIZE,
             "niter_local_relaxation": niter_local,
             "offspring_fraction": 0.5,
-            "n_jobs_population_init": 1,
-            "n_jobs_offspring": 1,
             "early_stopping_niter": 0,
             "write_timing_json": False,
             "detailed_timing": False,
@@ -967,10 +941,11 @@ def get_low_effort_torchsim_ga_params(
     - ``niter`` / ``population_size`` are scaled to ~25% of the production
       benchmark reference in ``_get_base_ga_benchmark_params``
       (``niter=10`` / ``population_size=50``).
-    - ``niter_local_relaxation`` drops to
-      ``_LOW_EFFORT_GA_NITER_LOCAL_RELAXATION``. Surface system types clamp it
-      back up to ``SURFACE_GA_MIN_LOCAL_RELAX_STEPS`` at run time, so supported
-      and slab searches keep production-strength local relaxation.
+    - ``niter_local_relaxation`` drops to ``_LOW_EFFORT_GA_NITER_LOCAL_RELAXATION``
+      for bare gas clusters and ``_LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION``
+      for gas cluster+adsorbate systems, while surface system types explicitly
+      set ``SURFACE_GA_MIN_LOCAL_RELAX_STEPS`` so supported and slab searches
+      keep production-strength local relaxation.
     - Population init runs sequentially, early stopping is disabled (so the run
       length is deterministic), and timing JSON export is off.
 
@@ -1002,19 +977,14 @@ def get_low_effort_upet_ga_params(
     (``tests/integration/test_gpu_examples_integration.py``) so UPET stays in
     lockstep with the MACE low-effort path.
     """
-    params = _build_ga_calculator_params(
+    return _build_low_effort_mlip_ga_params(
         "UPET",
-        effort="benchmark",
+        system_type=system_type,
+        surface_config=surface_config,
         seed=seed,
         model_name=model_name,
         calculator_kwargs={"model_name": model_name, "version": version},
         relaxer_kind="upet",
-    )
-    return _finish_low_effort_mlip_ga_params(
-        params,
-        seed=seed,
-        system_type=system_type,
-        surface_config=surface_config,
     )
 
 
@@ -1032,32 +1002,15 @@ def get_low_effort_uma_ga_params(
     Used by the GitHub-Actions UMA smoke. UMA is omitted from the Kaggle GPU
     matrix because HuggingFace auth for fairchem weights is unavailable there.
     """
-    params = _build_ga_calculator_params(
+    return _build_low_effort_mlip_ga_params(
         "UMA",
-        effort="benchmark",
+        system_type=system_type,
+        surface_config=surface_config,
         seed=seed,
         model_name=model_name,
         calculator_kwargs={"model_name": model_name, "task_name": uma_task},
         relaxer_kind="fairchem",
     )
-    return _finish_low_effort_mlip_ga_params(
-        params,
-        seed=seed,
-        system_type=system_type,
-        surface_config=surface_config,
-    )
-
-
-def low_effort_neb_steps(system_type: SystemType) -> int:
-    """Return the low-effort ``neb_steps`` floor for ``system_type``.
-
-    All production TS presets use ``neb_steps="auto"`` (resolved at run time from
-    composition and endpoint displacement). Low-effort demos and CI runs cap/floor
-    every band at ``_LOW_EFFORT_NEB_FLOOR`` so bands still reach ``neb_fmax``
-    and an interior saddle peak deterministically.
-    """
-    _ = get_ts_defaults(system_type)
-    return _LOW_EFFORT_NEB_FLOOR
 
 
 def get_low_effort_ts_search_params(
@@ -1067,21 +1020,19 @@ def get_low_effort_ts_search_params(
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None = None,
     seed: int | None = None,
+    max_pairs: int | None = _LOW_EFFORT_TS_MAX_PAIRS,
 ) -> dict[str, Any]:
     """Return reduced-budget TS params for demos and CI.
 
-    Thin wrapper over :func:`get_ts_search_params`. Every physics knob is
-    inherited unchanged — ``neb_n_images="auto"``, ``neb_climb``, ``neb_fmax``,
-    ``neb_spring_constant="auto"``, MIC / cell remap / lattice rotation,
+    Thin wrapper over :func:`get_ts_search_params`. Every physics and
+    convergence knob is inherited unchanged — ``neb_n_images="auto"``,
+    ``neb_steps="auto"``, ``torchsim_max_steps="auto"``, ``neb_climb``,
+    ``neb_fmax``, ``neb_spring_constant="auto"``, MIC / cell remap,
     ``max_endpoint_mismatch``, ``energy_gap_threshold``,
     ``pair_core_rms_max`` / ``pair_score_*``, and ``parallel_neb_max_bands`` — so
-    a saddle found here is as valid as one from a production run. Only
-    ``neb_steps`` / ``torchsim_max_steps`` are pinned to
-    :func:`low_effort_neb_steps`, and timing JSON export is off.
-
-    ``max_pairs`` is deliberately left at the preset default (``None`` = no cap):
-    it is the main cost lever for the TS stage, so callers set it explicitly for
-    their budget.
+    every band converges to the same standard as a production run. Only the
+    pair budget (``max_pairs``, default ``6``) is capped and timing JSON export
+    is off.
     """
     params = get_ts_search_params(
         calculator,
@@ -1090,8 +1041,6 @@ def get_low_effort_ts_search_params(
         surface_config=surface_config,
         seed=seed,
     )
-    neb_steps = low_effort_neb_steps(system_type)
-    params["neb_steps"] = neb_steps
-    params["torchsim_max_steps"] = neb_steps
+    params["max_pairs"] = max_pairs
     params["write_timing_json"] = False
     return params

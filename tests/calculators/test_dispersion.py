@@ -102,16 +102,40 @@ def test_non_string_dispersion_xc_raises_validation_error():
         )
 
 
-def test_clear_d3_parameter_cache():
-    from scgo.calculators.dispersion import (
-        _d3_parameter_cache,
-        clear_d3_parameter_cache,
-    )
+def test_clear_d3_parameter_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
 
-    _d3_parameter_cache[("cpu", "torch.float64")] = object()
-    assert len(_d3_parameter_cache) >= 1
-    clear_d3_parameter_cache()
-    assert _d3_parameter_cache == {}
+    import numpy as np
+
+    from scgo.calculators import dispersion as disp
+
+    loads = 0
+    real_load = np.load
+
+    def _counting_load(*args, **kwargs):
+        nonlocal loads
+        loads += 1
+        return real_load(*args, **kwargs)
+
+    fake_d3_mod = SimpleNamespace(D3Parameters=lambda **kw: kw)
+    disp.clear_d3_parameter_cache()
+    monkeypatch.setattr(np, "load", _counting_load)
+    monkeypatch.setitem(
+        sys.modules, "nvalchemiops.torch.interactions.dispersion", fake_d3_mod
+    )
+    try:
+        p1 = disp._r2scan_d3_parameters(device="cpu", dtype="float64")
+        p2 = disp._r2scan_d3_parameters(device="cpu", dtype="float64")
+        assert p1 is p2
+        assert loads == 1
+        disp.clear_d3_parameter_cache()
+        assert disp._d3_parameter_cache == {}
+        p3 = disp._r2scan_d3_parameters(device="cpu", dtype="float64")
+        assert p3 is not p1
+        assert loads == 2
+    finally:
+        disp.clear_d3_parameter_cache()
 
 
 @pytest.mark.requires_mace
@@ -267,3 +291,21 @@ def test_mace_calculate_augments_cached_results_for_any_property_call_order():
     a2.calc = _make_stub_mace()
     assert a2.get_potential_energy() == pytest.approx(-10.0 + d3_e)
     np.testing.assert_allclose(a2.get_forces(), 1.0 + d3_f)
+
+
+def test_torchsim_mace_model_name_none_falls_back_to_matpes_r2scan() -> None:
+    """F10: explicit model_name=None or '' falls back to MATPES_R2SCAN_MODEL."""
+    from scgo.calculators.dispersion import (
+        MATPES_R2SCAN_MODEL,
+        R2SCAN_DISPERSION_XC,
+        dispersion_xc_for_mace_kwargs,
+    )
+    from scgo.calculators.torchsim_params import build_torchsim_params
+
+    for bad_name in (None, "", "   "):
+        kw = build_torchsim_params("MACE", {"model_name": bad_name})
+        assert kw["mace_model_name"] == MATPES_R2SCAN_MODEL
+        assert kw["dispersion_xc"] == R2SCAN_DISPERSION_XC
+        assert dispersion_xc_for_mace_kwargs({"model_name": bad_name}) == (
+            R2SCAN_DISPERSION_XC
+        )

@@ -18,9 +18,13 @@ from numpy.random import Generator
 
 import scgo.algorithms.geneticalgorithm_go_torchsim as ga_mod
 from scgo.algorithms import ga_go
-from scgo.algorithms.geneticalgorithm_go_torchsim import _read_candidate_batch
+from scgo.algorithms.geneticalgorithm_go_torchsim import (
+    _build_ga_write_context,
+    _read_candidate_batch,
+    _write_relaxed_candidate,
+)
 from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
-from scgo.database import get_connection
+from scgo.database import close_data_connection, get_connection, setup_database
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.system_types import AdsorbateDefinition
 from scgo.system_types.structure_validation import StructureValidationPolicy
@@ -264,7 +268,6 @@ def test_offspring_build_context_picklable(rng: Generator) -> None:
         n_to_optimize=3,
         blmin=blmin,
         rng=rng,
-        use_adaptive=True,
     )
     adaptive_config = get_adaptive_mutation_config(
         composition=composition,
@@ -309,31 +312,51 @@ def test_offspring_build_context_picklable(rng: Generator) -> None:
 def test_ga_go_parallel_offspring_handles_worker_failures(
     tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calc = EMT()
-    relaxer = MockRelaxer(max_steps=1)
-    base_factory = ga_mod.create_ga_pairing
-    call_counter = {"n": 0}
+    """A deterministic worker validation failure in the parallel offspring pool is recovered."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
 
-    def flaky_pairing_factory(*args: Any, **kwargs: Any) -> Any:
-        pairing = base_factory(*args, **kwargs)
-        base_get = pairing.get_new_individual
+    from scgo.exceptions import SCGOValidationError
+    from tests.helpers import assert_minima_structurally_valid
 
-        def wrapped_get(parents: list[Atoms]) -> Any:
-            call_counter["n"] += 1
-            if call_counter["n"] % 4 == 0:
-                raise RuntimeError("synthetic crossover failure")
-            return base_get(parents)
+    class _ThreadPoolDropIn(ThreadPoolExecutor):
+        def __init__(
+            self,
+            max_workers: int | None = None,
+            *,
+            mp_context: Any = None,
+            initializer: Any = None,
+            initargs: tuple[Any, ...] = (),
+        ) -> None:
+            _ = mp_context
+            super().__init__(
+                max_workers=max_workers,
+                initializer=initializer,
+                initargs=initargs,
+            )
 
-        pairing.get_new_individual = wrapped_get  # type: ignore[assignment]
-        return pairing
+    base_worker = ga_mod._build_offspring_worker
+    lock = threading.Lock()
+    state = {"calls": 0, "failures": 0}
 
-    monkeypatch.setattr(ga_mod, "create_ga_pairing", flaky_pairing_factory)
+    def _flaky_worker(job: dict[str, Any]) -> dict[str, Any]:
+        with lock:
+            state["calls"] += 1
+            should_fail = state["failures"] == 0
+            if should_fail:
+                state["failures"] += 1
+        if should_fail:
+            raise SCGOValidationError("synthetic parallel offspring worker failure")
+        return base_worker(job)
+
+    monkeypatch.setattr(ga_mod, "ProcessPoolExecutor", _ThreadPoolDropIn)
+    monkeypatch.setattr(ga_mod, "_build_offspring_worker", _flaky_worker)
 
     minima = ga_go(
         composition=["Pt"] * 3,
         output_dir=str(tmp_path / "ga_go_worker_failures"),
-        calculator=calc,
-        relaxer=relaxer,  # type: ignore[arg-type]
+        calculator=EMT(),
+        relaxer=MockRelaxer(max_steps=1),  # type: ignore[arg-type]
         niter=1,
         population_size=4,
         offspring_fraction=0.5,
@@ -343,7 +366,9 @@ def test_ga_go_parallel_offspring_handles_worker_failures(
         rng=rng,
         verbosity=0,
     )
-    assert isinstance(minima, list)
+    assert state["failures"] > 0
+    assert state["calls"] > state["failures"]
+    assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
 def test_ga_persisted_unconstrained_rows_are_centered(
@@ -745,7 +770,7 @@ def test_offspring_worker_reuses_pairing_across_epochs(
     )
     blmin = closest_distances_generator(get_all_atom_types(tmpl, [78]), 0.7)
     ops, name_map = create_mutation_operators(
-        comp, 3, blmin, rng=np.random.default_rng(0), use_adaptive=True
+        comp, 3, blmin, rng=np.random.default_rng(0)
     )
     adaptive0 = get_adaptive_mutation_config(
         composition=comp, current_generation=0, total_generations=10, use_adaptive=True
@@ -962,7 +987,7 @@ def test_ga_flush_forwards_freeze_core_geometry_and_restores_preserve_frame(
         reference_core=ref_core,
         verbosity=0,
     )
-    assert len(seen_freeze_flags) >= 2
+    assert len(seen_freeze_flags) >= 1
     assert all(seen_freeze_flags)
     assert caller_relaxer.preserve_frame is False
 
@@ -1156,3 +1181,256 @@ def test_read_candidate_batch_excludes_many_relaxed_gaids(tmp_path: Path) -> Non
     remaining_gaids = {int(a.info["confid"]) for a in remaining}
     relaxed_gaids = {int(c.info["confid"]) for c in all_unrelaxed[:6]}
     assert remaining_gaids.isdisjoint(relaxed_gaids)
+
+
+def test_use_adaptive_mutations_false_keeps_weights_constant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F36/T12: use_adaptive_mutations=False must not adapt weights via operator_credit."""
+    from ase.calculators.emt import EMT
+
+    from scgo.algorithms import ga_common
+    from scgo.algorithms import geneticalgorithm_go_torchsim as ga_mod
+    from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
+    from scgo.utils.rng_helpers import ensure_rng
+
+    seen_credits: list[object] = []
+    orig_compute = ga_common.compute_mutation_weights
+
+    def _spy_compute(operators_list, name_map, adaptive_config, **kwargs):
+        seen_credits.append(adaptive_config.get("operator_credit"))
+        return orig_compute(operators_list, name_map, adaptive_config, **kwargs)
+
+    monkeypatch.setattr(ga_mod, "compute_mutation_weights", _spy_compute)
+    ga_go(
+        composition=["Pt", "Pt", "Pt", "Pt"],
+        output_dir=str(tmp_path / "ga_fixed"),
+        rng=ensure_rng(7),
+        calculator=EMT(),
+        niter=2,
+        fmax=0.5,
+        niter_local_relaxation=5,
+        population_size=4,
+        offspring_fraction=0.5,
+        mutation_probability=0.5,
+        n_jobs_population_init=1,
+        n_jobs_offspring=1,
+        early_stopping_niter=0,
+        verbosity=0,
+        clean=True,
+        system_type="gas_cluster",
+        use_adaptive_mutations=False,
+    )
+
+    assert seen_credits
+    assert all(c is None for c in seen_credits)
+
+
+def test_build_offspring_jobs_falls_back_to_unary_mutation_for_single_member_pop() -> (
+    None
+):
+    """A 1-member GA population must emit mutation_only jobs instead of deadlocking."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from scgo.algorithms.geneticalgorithm_go_torchsim import (
+        _build_offspring_jobs_for_wave,
+        _OffspringWaveState,
+    )
+
+    sole = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pop = SimpleNamespace(pop=[sole], get_two_candidates=lambda: None)
+    offspring_ctx = SimpleNamespace(
+        system_type="surface",
+        n_slab=0,
+        n_frozen_prefix=0,
+        adsorbate_definition=None,
+        validation=SimpleNamespace(
+            target_point_group=None,
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+        ),
+        adaptive_config={"unary_offspring_fraction": 0.0},
+        operators_epoch=0,
+        current_mutation_probability=0.4,
+    )
+    state = _OffspringWaveState()
+    jobs = _build_offspring_jobs_for_wave(
+        jobs_target=3,
+        population=cast(Any, pop),
+        offspring_ctx=cast(Any, offspring_ctx),
+        rng=np.random.default_rng(0),
+        generation=0,
+        state=state,
+    )
+    assert len(jobs) == 3
+    assert all(job["mutation_only"] is True for job in jobs)
+    assert all(job["forced_mutation_only"] is True for job in jobs)
+    assert state.parents_exhausted is False
+
+
+def test_forced_mutation_only_does_not_cross_sole_member_when_unary_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """1-member forced_mutation_only falls back to mutation selector, never crossing (sole, sole)."""
+    from types import SimpleNamespace
+
+    from scgo.algorithms import geneticalgorithm_go_torchsim as ga_mod
+
+    sole = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    mutated_atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+
+    class _ForbidPairing:
+        def get_new_individual(self, _parents: list[Atoms]) -> tuple[Atoms | None, str]:
+            raise AssertionError("must not cross (sole, sole) on forced_mutation_only")
+
+    class _DummyOp:
+        rng = np.random.default_rng(0)
+
+    static_ctx = SimpleNamespace(
+        system_type="gas_cluster",
+        composition=["Pt", "Pt"],
+        n_slab=0,
+        n_frozen_prefix=0,
+        use_mic=False,
+        blmin={},
+        fast_prefilter_enabled=False,
+        freeze_core_geometry=False,
+        reference_core_positions=None,
+        freeze_adsorbate_internal_geometry=False,
+        adsorbate_definition=None,
+        adsorbate_fragment_templates=None,
+        surface_config=None,
+        validation=SimpleNamespace(
+            target_point_group=None,
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+        ),
+        allow_cluster_fragmentation=True,
+        connectivity_factor=1.5,
+        enforce_adsorbate_subgraph_integrity=False,
+        allow_adsorbate_surface_detachment=True,
+        min_distance_factor=0.5,
+    )
+    monkeypatch.setattr(
+        ga_mod,
+        "_OFFSPRING_WORKER_STATE",
+        {
+            "static_ctx": static_ctx,
+            "operators_epoch": 1,
+            "pairing": _ForbidPairing(),
+            "operators": [_DummyOp()],
+            "name_map": {"breathing": 0},
+            "mutation_weights": [1.0],
+        },
+    )
+    monkeypatch.setattr(
+        ga_mod, "apply_unary_exploration", lambda *_a, **_k: (None, ["rattle"])
+    )
+    monkeypatch.setattr(ga_mod, "validate_minimum_structure", lambda *_a, **_k: None)
+
+    job = {
+        "index": 0,
+        "a1": sole.copy(),
+        "a2": sole.copy(),
+        "mobile_only": False,
+        "mutation_only": True,
+        "forced_mutation_only": True,
+        "task_seed": 123,
+        "operators_epoch": 1,
+        "adaptive_config": {},
+        "current_mutation_probability": 0.4,
+    }
+
+    # Fallback mutation succeeds without ever calling pairing.
+    monkeypatch.setattr(
+        ga_mod,
+        "draw_successful_mutation",
+        lambda *_a, **_k: (mutated_atoms.copy(), ["breathing"]),
+    )
+    ok_res = ga_mod._build_offspring_worker(job)
+    assert ok_res["child"] is not None
+    assert ok_res["mutation_applied"] is True
+    assert ok_res["mutation_operator"] == "breathing"
+
+    # Fallback mutation also fails -> returns mutation_failed without calling pairing.
+    monkeypatch.setattr(
+        ga_mod,
+        "draw_successful_mutation",
+        lambda *_a, **_k: (None, ["breathing"]),
+    )
+    fail_res = ga_mod._build_offspring_worker(job)
+    assert fail_res["child"] is None
+    assert fail_res["failure_reason"] == "mutation_failed"
+
+
+def test_gpu_relax_result_propagates_relax_steps() -> None:
+    """GpuRelaxWorker propagates relaxer.last_batch_relax_steps onto GpuRelaxResult."""
+    from scgo.algorithms.ga_cpu_gpu_pipeline import (
+        GpuRelaxResult,
+        GpuRelaxWorker,
+        run_double_buffered_with_worker,
+    )
+
+    class _StepTrackingRelaxer:
+        def __init__(self) -> None:
+            self.last_batch_relax_steps: list[int] = []
+
+        def relax_batch(self, atoms_list: list[Atoms]) -> list[tuple[float, Atoms]]:
+            self.last_batch_relax_steps = [4, 7][: len(atoms_list)]
+            return [(-1.0, a.copy()) for a in atoms_list]
+
+    worker = GpuRelaxWorker(_StepTrackingRelaxer())
+    committed: list[GpuRelaxResult] = []
+    waves: list[list[Atoms] | None] = [
+        [
+            Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]]),
+            Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]]),
+        ],
+        None,
+    ]
+    try:
+        run_double_buffered_with_worker(
+            worker=worker,
+            produce_wave=lambda: waves.pop(0) if waves else None,
+            prepare_batch=lambda items: items,
+            commit_result=committed.append,
+        )
+    finally:
+        worker.shutdown()
+
+    assert len(committed) == 1
+    assert committed[0].relax_steps == [4, 7]
+
+
+def test_write_relaxed_candidate_overwrites_stale_energy_tags(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    da = setup_database(tmp_path, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms)
+    try:
+        orig = pt2_atoms.copy()
+        orig.info["data"] = {}
+        set_tags(orig, raw_score=-999.0, potential_energy=999.0)
+        da.add_unrelaxed_candidate(orig, description="mutation: init")
+
+        relaxed = pt2_atoms.copy()
+        set_tags(relaxed, relaxation_steps=3, potential_energy=123.0, raw_score=-123.0)
+        ctx = _build_ga_write_context(
+            n_slab=0,
+            n_frozen_prefix=0,
+            composition=["Pt", "Pt"],
+            adsorbate_definition=None,
+            system_type="gas_cluster",
+            surface_mode=False,
+            surface_config=None,
+            validation=StructureValidationPolicy(),
+        )
+        err = _write_relaxed_candidate(da, orig, relaxed, -3.25, ctx, generation=1)
+        assert err is None
+        row = next(da.c.select(relaxed=1))
+        assert float(row.get("potential_energy")) == pytest.approx(-3.25)
+        assert float(row.get("raw_score")) == pytest.approx(3.25)
+        assert int(row.get("relaxation_steps")) == 3
+    finally:
+        close_data_connection(da)

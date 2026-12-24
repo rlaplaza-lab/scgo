@@ -87,7 +87,7 @@ def _fake_surface_config(**_kwargs):
     return SurfaceSystemConfig(
         slab=graphene(size=(2, 2, 1), vacuum=8.0),
         fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
+        n_relax_top_slab_layers=None,
         name="fake_surface",
     )
 
@@ -146,6 +146,9 @@ def test_example_main_calls_run_go_ts_with_current_api(
     assert "system_type" not in kwargs["ts_params"]
     assert kwargs.get("verbosity", 1) >= 1
     assert kwargs["seed"] == kwargs["go_params"]["seed"] == kwargs["ts_params"]["seed"]
+    assert "connectivity_factor" not in kwargs["go_params"]
+    assert "connectivity_factor" not in kwargs["ts_params"]
+    assert "neb_steps" not in kwargs["ts_params"]
     assert kwargs["output_root"] == tmp_path / "results"
     assert kwargs["output_stem"] == _EXPECTED_OUTPUT_STEMS[script_path.name]
     _assert_ga_timing_and_identity(kwargs["go_params"])
@@ -189,7 +192,7 @@ def test_example_main_calls_run_go_with_current_api(
         assert "system_type" not in kwargs["params"]
         assert kwargs.get("verbosity", 1) >= 1
         assert kwargs["seed"] == kwargs["params"]["seed"]
-        assert kwargs["params"]["connectivity_factor"] == 1.8
+        assert "connectivity_factor" not in kwargs["params"]
         assert kwargs["params"]["n_jobs"] == -2
         _assert_ga_timing_and_identity(kwargs["params"])
         assert isinstance(kwargs["surface_config"], SurfaceSystemConfig)
@@ -313,3 +316,11 @@ def test_example_real_presets_validate_through_runner_context(
     assert ctx_ts.ts_kwargs["write_timing_json"] is True
     assert ctx_ts.ts_kwargs["use_torchsim"] is True
     assert ctx_ts.ts_kwargs["use_parallel_neb"] is True
+    assert ctx_ts.ts_kwargs["neb_steps"] == "auto"
+
+
+def test_examples_readme_has_no_stale_overrides() -> None:
+    """Examples README stays in sync with default connectivity and current NEB API."""
+    readme = (EXAMPLES_DIR / "README.md").read_text(encoding="utf-8")
+    assert "connectivity_factor=1.8" not in readme
+    assert "lattice rotation" not in readme.lower()

@@ -8,22 +8,16 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-)
 from scgo.ase_ga_patches.mutations._common import (
+    IDENTITY_ATOL,
     MutationOperator,
-    _IDENTITY_ATOL,
-    _accept_connected_candidate,
-    _accept_connected_kwargs,
-    _mobile_clashes,
-    _preserves_mobile_connectivity,
-    _resolve_op_connectivity_factor,
+    _MutationContext,
+    _get_cached_slab_top_layer,
+    _prepare_unwrapped_mobile,
     _select_target_group_tags,
-    is_blmin_projectable,
-    project_steric_and_connectivity,
-    split_slab_and_mobile,
+    _try_swap_with_local_relief,
+    resolve_op_connectivity_factor,
+    swap_tag_group_centroids,
 )
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.system_types import SystemType
@@ -31,7 +25,6 @@ from scgo.system_types.connectivity_factor import (
     bond_threshold_cross_matrix,
     normalize_connectivity_factor,
 )
-from scgo.utils.combine_atoms import covalent_surface_layer_thickness, top_layer_indices
 from scgo.utils.geometry_math import pairwise_distances as _geom_pairwise_distances
 
 __all__ = ["ShellSwapMutation"]
@@ -53,6 +46,7 @@ class ShellSwapMutation(MutationOperator):
         outer_fraction: float = 0.33,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         blmin: Any = None,
         max_pair_trials: int = 12,
@@ -68,6 +62,7 @@ class ShellSwapMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
             surface_normal_axis=int(surface_normal_axis),
         )
@@ -76,22 +71,22 @@ class ShellSwapMutation(MutationOperator):
         self.max_pair_trials = max_pair_trials
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        slab, top_slice, N = split_slab_and_mobile(atoms, self.n_top)
+        slab, top, N = _prepare_unwrapped_mobile(
+            self,
+            atoms,
+            unwrap_pbc=True,
+            gather_tags=self.use_tags,
+            only_when_pbc=False,
+        )
         if N == 0:
             return None
-        top = top_slice.copy()
-        top.set_constraint()
-        if self.use_tags:
-            gather_atoms_by_tag(
-                top,
-                skip_tag=periodic_sheet_tag_to_skip(self.system_type),
-            )
 
         orig_tags = top.get_tags()
         group_tags, unique_tags = _select_target_group_tags(
             orig_tags,
             use_tags=self.use_tags,
             target_tags=self.target_tags,
+            split_core_tag=self.split_core_tag,
         )
         if unique_tags is None:
             return None
@@ -120,19 +115,18 @@ class ShellSwapMutation(MutationOperator):
         if len(slab) > 0:
             # Coordination-shell coordinate on surfaces: buried/interface high-CN
             # atoms are inner, under-coordinated exposed shell atoms are outer.
-            cf = normalize_connectivity_factor(_resolve_op_connectivity_factor(self))
-            slab_syms = slab.get_chemical_symbols()
-            slab_pos = slab.get_positions()
-            thickness = covalent_surface_layer_thickness(slab_syms)
-            top_idx = top_layer_indices(
-                slab_pos, self.surface_normal_axis, thickness=thickness
-            )
-            env_pos = (
-                np.vstack([positions, slab_pos[top_idx]]) if top_idx else positions
-            )
-            env_syms = symbols + [slab_syms[i] for i in top_idx]
+            cf = normalize_connectivity_factor(resolve_op_connectivity_factor(self))
+            top_layer_info = _get_cached_slab_top_layer(slab, self.surface_normal_axis)
             mob_r = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
-            env_r = np.array([get_covalent_radius(s) for s in env_syms], dtype=float)
+            if top_layer_info is not None:
+                top_pos, top_syms, r_top = top_layer_info
+                env_pos = np.vstack([positions, top_pos])
+                env_syms = symbols + top_syms
+                env_r = np.concatenate([mob_r, r_top])
+            else:
+                env_pos = positions
+                env_syms = symbols
+                env_r = mob_r
             use_mic_cn = bool(self._policy.uses_surface) and bool(np.any(pbc))
             d_mat = _geom_pairwise_distances(
                 positions, env_pos, cell=cell, pbc=pbc, use_mic=use_mic_cn
@@ -142,8 +136,16 @@ class ShellSwapMutation(MutationOperator):
             group_cn = np.array(
                 [float(np.mean(atom_cn[idxs])) for idxs in group_indices], dtype=float
             )
-            norm_com = com_dists / max(float(np.max(com_dists)), 1.0)
-            radial_distances = -group_cn + 0.15 * norm_com
+            if self._policy.slab_is_search_target:
+                # For multi-layer alloy slabs, combine low-CN exposure with normal height
+                # so top-layer vs subsurface swaps stay prioritized even under layer distortion.
+                z_vals = centers[:, self.surface_normal_axis]
+                z_span = max(float(np.ptp(z_vals)), 1.0)
+                norm_z = (z_vals - float(np.min(z_vals))) / z_span
+                radial_distances = -group_cn + 0.5 * norm_z
+            else:
+                norm_com = com_dists / max(float(np.max(com_dists)), 1.0)
+                radial_distances = -group_cn + 0.15 * norm_com
         else:
             radial_distances = com_dists
         order = np.argsort(radial_distances)
@@ -185,93 +187,51 @@ class ShellSwapMutation(MutationOperator):
             return None
         pair_order = self.rng.permutation(n_trials) if n_trials > 1 else np.array([0])
 
-        can_local_relax = is_blmin_projectable(
-            numbers,
-            self.blmin,
-            slab_numbers=slab.get_atomic_numbers()
-            if self.test_dist_to_slab and len(slab) > 0
-            else None,
+        ctx = _MutationContext.from_operator(self, slab, top)
+        can_local_relax = (
+            ctx.is_projectable(check_connectivity=False)
+            if self.blmin is not None
+            else False
         )
+        already_gathered = self.use_tags
 
         for pair_idx in pair_order:
             _, left, right = candidate_pairs[pair_idx]
             new_positions = positions.copy()
-            left_indices = group_indices[left]
-            right_indices = group_indices[right]
-            left_center = np.mean(new_positions[left_indices], axis=0)
-            right_center = np.mean(new_positions[right_indices], axis=0)
+            left_indices, right_indices, shift1, _shift2 = swap_tag_group_centroids(
+                new_positions, group_tags, unique_tags, int(left), int(right)
+            )
             # Coincident centers translate nothing. Try the next pair.
-            if float(np.linalg.norm(right_center - left_center)) <= _IDENTITY_ATOL:
+            if float(np.linalg.norm(shift1)) <= IDENTITY_ATOL:
                 continue
-            new_positions[left_indices] += right_center - left_center
-            new_positions[right_indices] += left_center - right_center
 
-            candidate = Atoms(
-                numbers,
-                positions=new_positions,
-                cell=cell,
-                pbc=pbc,
-                tags=orig_tags,
-            )
             if self.blmin is None:
-                if not _preserves_mobile_connectivity(
-                    top,
-                    candidate,
-                    use_mic=bool(self._policy.uses_surface),
-                    connectivity_factor=_resolve_op_connectivity_factor(self),
-                ):
+                if not ctx.preserves_connectivity_pos(new_positions):
                     continue
-                return slab + candidate
-            accept_kwargs = _accept_connected_kwargs(self, slab)
-            accepted = _accept_connected_candidate(
-                top,
-                candidate,
-                **accept_kwargs,
+                candidate = Atoms(
+                    numbers,
+                    positions=new_positions,
+                    cell=cell,
+                    pbc=pbc,
+                    tags=orig_tags,
+                )
+                return ctx.assemble_offspring(candidate, center_gas=True)
+
+            accepted = _try_swap_with_local_relief(
+                ctx,
+                new_positions,
+                numbers,
+                cell,
+                pbc,
+                orig_tags,
+                left_indices,
+                right_indices,
+                can_local_relax=can_local_relax,
+                surface_normal_axis=self.surface_normal_axis,
+                already_gathered=already_gathered,
             )
-            if (
-                accepted is None
-                and can_local_relax
-                and _mobile_clashes(
-                    candidate,
-                    blmin=self.blmin,
-                    slab=slab,
-                    test_dist_to_slab=self.test_dist_to_slab,
-                    use_tags=self.use_tags,
-                    system_type=self.system_type,
-                )
-            ):
-                swap_mask = np.zeros(len(new_positions), dtype=bool)
-                swap_mask[left_indices] = True
-                swap_mask[right_indices] = True
-                relaxed_pos = project_steric_and_connectivity(
-                    new_positions,
-                    numbers,
-                    self.blmin,
-                    cell=cell,
-                    pbc=pbc,
-                    tags=orig_tags,
-                    use_tags=self.use_tags,
-                    movable_mask=swap_mask,
-                    slab=slab if self.test_dist_to_slab and len(slab) > 0 else None,
-                    test_dist_to_slab=self.test_dist_to_slab,
-                    use_mic=accept_kwargs["use_mic"],
-                    check_connectivity=False,
-                    connectivity_factor=accept_kwargs["connectivity_factor"],
-                    surface_normal_axis=self.surface_normal_axis,
-                    max_steps=6,
-                    margin=0.015,
-                    rng=self.rng,
-                )
-                cand_rel = Atoms(
-                    numbers,
-                    positions=relaxed_pos,
-                    cell=cell,
-                    pbc=pbc,
-                    tags=orig_tags,
-                )
-                accepted = _accept_connected_candidate(top, cand_rel, **accept_kwargs)
             if accepted is None:
                 continue
-            return slab + accepted
+            return ctx.assemble_offspring(accepted, center_gas=True)
 
         return None

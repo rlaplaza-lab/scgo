@@ -11,7 +11,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 from ase import Atoms
@@ -28,15 +28,19 @@ from scgo.calculators.dispersion import (
 )
 from scgo.calculators.inner_calculator import (
     InnerDelegatingCalculator,
-    finalize_analytical_hessian,
+    evaluate_analytical_hessian,
     prepare_hessian_atoms,
 )
-from scgo.calculators.torch_device import resolve_torch_device
+from scgo.calculators.torch_device import (
+    normalize_torch_dtype_name,
+    resolve_torch_device,
+)
 from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
     infer_model_name_from_calculator,
+    suppress_torch_force_no_weights_only_load_env,
 )
 
 torch: Any
@@ -50,20 +54,20 @@ except ImportError:
 logger = get_logger(__name__)
 
 _TORCH_LOAD_LOCK = threading.RLock()
-_TORCH_LOAD_ACTIVE_DEPTH: dict[int, int] = {}
+_TORCH_LOAD_LOCAL = threading.local()
+_TORCH_LOAD_ACTIVE_COUNT = 0
 _TORCH_LOAD_ORIG: Any | None = None
 
 
-def _scoped_torch_load(*args: Any, **kwargs: Any) -> Any:
-    tid = threading.get_ident()
-    with _TORCH_LOAD_LOCK:
-        orig = _TORCH_LOAD_ORIG
-        active = _TORCH_LOAD_ACTIVE_DEPTH.get(tid, 0) > 0
-    if active:
-        kwargs.setdefault("weights_only", False)
-    if orig is None:  # pragma: no cover - defensive fallback
-        return torch.load(*args, **kwargs)
-    return orig(*args, **kwargs)
+def _make_scoped_torch_load(orig: Any) -> Any:
+    """Return a wrapper over ``orig`` honoring per-thread ``weights_only=False``."""
+
+    def _scoped_torch_load(*args: Any, **kwargs: Any) -> Any:
+        if getattr(_TORCH_LOAD_LOCAL, "depth", 0) > 0:
+            kwargs.setdefault("weights_only", False)
+        return orig(*args, **kwargs)
+
+    return _scoped_torch_load
 
 
 @contextmanager
@@ -78,29 +82,29 @@ def torch_load_weights_only_false() -> Iterator[None]:
     active thread exits. SCGO only loads foundation checkpoints from trusted
     sources (same policy as upstream MACE).
     """
-    global _TORCH_LOAD_ORIG
-    if torch is None:
-        yield
-        return
+    global _TORCH_LOAD_ACTIVE_COUNT, _TORCH_LOAD_ORIG
+    with suppress_torch_force_no_weights_only_load_env():
+        if torch is None:
+            yield
+            return
 
-    tid = threading.get_ident()
-    with _TORCH_LOAD_LOCK:
-        if not _TORCH_LOAD_ACTIVE_DEPTH:
-            _TORCH_LOAD_ORIG = torch.load
-            torch.load = _scoped_torch_load
-        _TORCH_LOAD_ACTIVE_DEPTH[tid] = _TORCH_LOAD_ACTIVE_DEPTH.get(tid, 0) + 1
-    try:
-        yield
-    finally:
         with _TORCH_LOAD_LOCK:
-            remaining = _TORCH_LOAD_ACTIVE_DEPTH.get(tid, 1) - 1
-            if remaining <= 0:
-                _TORCH_LOAD_ACTIVE_DEPTH.pop(tid, None)
-            else:
-                _TORCH_LOAD_ACTIVE_DEPTH[tid] = remaining
-            if not _TORCH_LOAD_ACTIVE_DEPTH and _TORCH_LOAD_ORIG is not None:
-                torch.load = _TORCH_LOAD_ORIG
-                _TORCH_LOAD_ORIG = None
+            if _TORCH_LOAD_ACTIVE_COUNT == 0:
+                _TORCH_LOAD_ORIG = torch.load
+                torch.load = _make_scoped_torch_load(_TORCH_LOAD_ORIG)
+            _TORCH_LOAD_ACTIVE_COUNT += 1
+            _TORCH_LOAD_LOCAL.depth = getattr(_TORCH_LOAD_LOCAL, "depth", 0) + 1
+        try:
+            yield
+        finally:
+            with _TORCH_LOAD_LOCK:
+                _TORCH_LOAD_LOCAL.depth = max(
+                    0, getattr(_TORCH_LOAD_LOCAL, "depth", 1) - 1
+                )
+                _TORCH_LOAD_ACTIVE_COUNT = max(0, _TORCH_LOAD_ACTIVE_COUNT - 1)
+                if _TORCH_LOAD_ACTIVE_COUNT == 0 and _TORCH_LOAD_ORIG is not None:
+                    torch.load = _TORCH_LOAD_ORIG
+                    _TORCH_LOAD_ORIG = None
 
 
 _MISSING_MACE_MSG = (
@@ -139,7 +143,7 @@ class MACE(InnerDelegatingCalculator):
 
     """
 
-    implemented_properties: list[str] = ["energy", "forces"]
+    _DEFAULT_IMPLEMENTED_PROPERTIES: ClassVar[tuple[str, ...]] = ("energy", "forces")
 
     def __init__(
         self,
@@ -176,6 +180,7 @@ class MACE(InnerDelegatingCalculator):
         selected_device = resolve_torch_device(
             device, allow_mps=True, backend_name="MACE"
         )
+        normalized_dtype = normalize_torch_dtype_name(default_dtype, label="MACE")
 
         # Resolve model name to URL if it's a MaceUrls enum member
         if model_name in MaceUrls.__members__:
@@ -185,7 +190,7 @@ class MACE(InnerDelegatingCalculator):
 
         super().__init__(**kwargs)
         self.model_name = model_name
-        self.default_dtype = default_dtype
+        self.default_dtype = normalized_dtype
         self._d3_model: Any | None = None
         self._d3_hessian_model: Any | None = None
         # Store the resolved device so downstream helpers (e.g. TorchSim model
@@ -203,11 +208,11 @@ class MACE(InnerDelegatingCalculator):
             inner = mace_mp(
                 model=model_selector,
                 device=selected_device,
-                default_dtype=default_dtype,
+                default_dtype=normalized_dtype,
             )
         self._install_inner(inner)
         # D3 only augments energy/forces; do not advertise inner-only properties.
-        self.implemented_properties = list(type(self).implemented_properties)
+        self.implemented_properties = list(self._DEFAULT_IMPLEMENTED_PROPERTIES)
 
     def calculate(
         self,
@@ -269,29 +274,32 @@ class MACE(InnerDelegatingCalculator):
             )
         modules = list(getattr(self._inner, "models", ()) or ())
         single_mod = getattr(self._inner, "model", None)
-        if single_mod is not None:
+        if single_mod is not None and single_mod not in modules:
             modules.append(single_mod)
-        raw_hess = get_hess(atoms=clean)
-        if isinstance(raw_hess, (list, tuple)) and len(raw_hess) > 0:
-            raw_hess = np.mean(
-                [np.asarray(h, dtype=np.float64) for h in raw_hess], axis=0
-            )
-        h_mace = finalize_analytical_hessian(
-            raw_hess,
+        h_mace = evaluate_analytical_hessian(
+            lambda: get_hess(atoms=clean),
             len(clean),
             device=self.device,
-            results_to_clear=getattr(self._inner, "results", None),
             calculator_to_reset=self._inner,
             modules_to_zero_grad=modules,
         )
         if self.dispersion_xc is None:
             return h_mace
         if self._d3_hessian_model is None:
-            self._d3_hessian_model = make_r2scan_d3_model(
-                device=self.device,
-                dtype="float64",
-                compute_stress=False,
-            )
+            if self.default_dtype == "float64":
+                if self._d3_model is None:
+                    self._d3_model = make_r2scan_d3_model(
+                        device=self.device,
+                        dtype="float64",
+                        compute_stress=False,
+                    )
+                self._d3_hessian_model = self._d3_model
+            else:
+                self._d3_hessian_model = make_r2scan_d3_model(
+                    device=self.device,
+                    dtype="float64",
+                    compute_stress=False,
+                )
         return h_mace + r2scan_d3_hessian(clean, self._d3_hessian_model)
 
 

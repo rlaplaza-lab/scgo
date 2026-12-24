@@ -136,7 +136,6 @@ def test_ga_mutation_operators_child_rngs_reproducible():
         n_to_optimize=n_to_optimize,
         blmin=blmin,
         rng=parent1,
-        use_adaptive=True,
     )
     assert "anisotropic_rattle" in map1
 
@@ -150,7 +149,6 @@ def test_ga_mutation_operators_child_rngs_reproducible():
         n_to_optimize=n_to_optimize,
         blmin=blmin,
         rng=parent2,
-        use_adaptive=True,
     )
     assert "anisotropic_rattle" in map2
     rattle_idx2 = map2["rattle"]
@@ -159,6 +157,7 @@ def test_ga_mutation_operators_child_rngs_reproducible():
     assert draws1 == draws2, "Child RNGs derived from parent RNG should be reproducible"
 
 
+@pytest.mark.reproducibility
 @pytest.mark.requires_multicore
 @pytest.mark.parametrize(
     "n_structures,n_atoms,seed,n_jobs_multi",
@@ -176,6 +175,7 @@ def test_initialization_batch_reproducible_single_vs_multi_cpu(
     )
 
 
+@pytest.mark.reproducibility
 @pytest.mark.requires_multicore
 def test_torchsim_ga_reproducible_single_vs_multi_cpu_init_and_genetic(tmp_path):
     """TorchSim GA must match for serial vs parallel population init (serial offspring)."""
@@ -205,7 +205,10 @@ def test_torchsim_ga_reproducible_single_vs_multi_cpu_init_and_genetic(tmp_path)
             **kwargs,
         )
 
-    with seeded_globals(seed), isolated_workflow_cwd(tmp_path / "torchsim_multi_cpu"):
+    with (
+        seeded_globals(seed + 9999),
+        isolated_workflow_cwd(tmp_path / "torchsim_multi_cpu"),
+    ):
         minima_multi = ga_go(
             output_dir=str(tmp_path / "torchsim_multi_cpu"),
             rng=np.random.default_rng(seed),
@@ -406,7 +409,8 @@ def test_rng_different_seeds_different_results(seed1, seed2):
 @pytest.mark.reproducibility
 def test_database_persistence_reproducibility(tmp_path):
     """Test that database persistence is deterministic across runs."""
-    from scgo.database import setup_database
+    from scgo.database import get_connection, setup_database
+    from scgo.utils.helpers import extract_energy_from_atoms
 
     comp = ["Pt", "Pt", "Pt"]
 
@@ -462,6 +466,24 @@ def test_database_persistence_reproducibility(tmp_path):
 
     close_data_connection(da1)
     close_data_connection(da2)
+
+    # Reopen both DBs and verify persisted relaxed rows match in energy, positions, and tags.
+    with get_connection(db_path1) as conn1, get_connection(db_path2) as conn2:
+        rows1 = conn1.get_all_relaxed_candidates()
+        rows2 = conn2.get_all_relaxed_candidates()
+
+    assert len(rows1) == len(rows2) >= 1
+    for r1, r2 in zip(rows1, rows2, strict=True):
+        e1 = extract_energy_from_atoms(r1)
+        e2 = extract_energy_from_atoms(r2)
+        assert e1 is not None and e2 is not None
+        assert e1 == pytest.approx(e2, abs=1e-10)
+        assert e1 == pytest.approx(energy1, abs=1e-10)
+        np.testing.assert_allclose(
+            r1.get_positions(), r2.get_positions(), rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_array_equal(r1.get_tags(), r2.get_tags())
+        assert r1.get_chemical_symbols() == r2.get_chemical_symbols()
 
 
 @pytest.mark.slow

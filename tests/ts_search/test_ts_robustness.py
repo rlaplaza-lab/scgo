@@ -131,7 +131,7 @@ def test_pairwise_cleanup_even_without_errors(tmp_path, monkeypatch):
 
 def test_transition_state_results_do_not_retain_calculators(tmp_path):
     """Returned ts_results must not carry an attached calculator object."""
-    create_cu2_ts_searches_dir(tmp_path, n_minima=2)
+    create_cu2_ts_searches_dir(tmp_path, n_minima=3)
     params = {"calculator": "EMT", "calculator_kwargs": {}}
     results = run_transition_state_search(
         composition=["Cu", "Cu"],
@@ -139,18 +139,21 @@ def test_transition_state_results_do_not_retain_calculators(tmp_path):
         output_dir=tmp_path,
         params=params,
         verbosity=0,
-        max_pairs=1,
+        max_pairs=3,
         neb_n_images=3,
         neb_fmax=0.5,
         neb_steps=10,
     )
     assert isinstance(results, list)
     assert len(results) > 0
+    checked = 0
     for r in results:
         for key in ("transition_state", "reactant_structure", "product_structure"):
             atoms = r.get(key)
             if atoms is not None:
                 assert atoms.calc is None
+                checked += 1
+    assert checked >= 1
 
 
 @pytest.mark.requires_cuda
@@ -159,11 +162,14 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
     """Repeated campaigns with a GPU-backed dummy calculator should not leak.
 
     This test monkeypatches ``get_calculator_class`` to return a simple
-    ASE calculator that allocates a small CUDA tensor in its constructor.  We
-    verify that memory usage immediately after two successive runs remains
-    bounded (within a few MB) to catch regressions where calculators are
-    retained by result structures.
+    ASE calculator that allocates a multi-MB CUDA tensor in its constructor.
+    We verify via ``weakref.ref`` that calculator instances are garbage-collected
+    and that GPU memory immediately after two successive runs stays strictly
+    bounded (well below a single leaked tensor).
     """
+    import gc
+    import weakref
+
     import torch
     from ase.calculators.emt import EMT
 
@@ -171,14 +177,16 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
 
     create_cu2_ts_searches_dir(tmp_path, n_minima=2)
     instantiated = {"count": 0}
+    refs: list[weakref.ref] = []
 
     class GpuDummy(EMT):
         def __init__(self, **kwargs):
             super().__init__(**kwargs)
             instantiated["count"] += 1
+            refs.append(weakref.ref(self))
             if torch.cuda.is_available():
-                # allocate a tiny tensor to tag this instance
-                self._buf = torch.zeros(1, device="cuda")
+                # Allocate an 8 MB tensor so any leaked instance exceeds the delta cap.
+                self._buf = torch.zeros(2_000_000, dtype=torch.float32, device="cuda")
 
     def fake_get(name):
         if name == "GPUDUMMY":
@@ -194,6 +202,8 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
     params = {"calculator": "GPUDUMMY", "calculator_kwargs": {}}
 
     # baseline memory
+    gc.collect()
+    torch.cuda.synchronize()
     before = torch.cuda.memory_allocated()
     res1 = run_transition_state_search(
         composition=["Cu", "Cu"],
@@ -206,10 +216,11 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
         neb_fmax=0.5,
         neb_steps=10,
     )
-    import gc
-
     gc.collect()
+    torch.cuda.synchronize()
     mid = torch.cuda.memory_allocated()
+    assert all(ref() is None for ref in refs), "GpuDummy leaked after first run"
+
     res2 = run_transition_state_search(
         composition=["Cu", "Cu"],
         system_type="gas_cluster",
@@ -222,11 +233,14 @@ def test_gpu_memory_does_not_grow(tmp_path, monkeypatch):
         neb_steps=10,
     )
     gc.collect()
+    torch.cuda.synchronize()
     after = torch.cuda.memory_allocated()
+    assert all(ref() is None for ref in refs), "GpuDummy leaked after second run"
 
     assert len(res1) > 0
     assert len(res2) > 0
     assert instantiated["count"] >= 2
-    # allow a small tolerance for driver bookkeeping
-    assert mid <= before + 10_000_000
-    assert after <= before + 10_000_000
+    assert len(refs) == instantiated["count"]
+    # Tighter than the 8 MB per-instance tensor so a single retained instance fails.
+    assert mid <= before + 2_000_000
+    assert after <= before + 2_000_000

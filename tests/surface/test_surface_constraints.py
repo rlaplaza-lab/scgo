@@ -96,17 +96,28 @@ def test_attach_slab_constraints_relax_top_two_matches_fix_bottom_one() -> None:
     assert idx_bottom == idx_top_mode == [0, 1]
 
 
-def test_attach_slab_constraints_relax_top_all_layers_no_fixatoms() -> None:
+def test_attach_slab_constraints_relax_top_all_layers_rejected() -> None:
+    """Setting n_relax_top_slab_layers >= detected layers raises instead of silently freeing the slab."""
     pos = _three_layer_slab_positions()
     slab = Atoms("Pt6", positions=pos, cell=[10, 10, 10], pbc=True)
     ads = Atoms("Pt", positions=[[0.0, 0.0, 5.0]], cell=slab.cell, pbc=True)
     combined = slab + ads
+    with pytest.raises(SCGOValidationError, match="n_relax_top_slab_layers"):
+        attach_slab_constraints(
+            combined,
+            len(slab),
+            fix_all_slab_atoms=False,
+            n_fix_bottom_slab_layers=None,
+            n_relax_top_slab_layers=3,
+            surface_normal_axis=2,
+        )
+    # Documented contract for all-mobile slab: leave both layer counts None.
     attach_slab_constraints(
         combined,
         len(slab),
         fix_all_slab_atoms=False,
         n_fix_bottom_slab_layers=None,
-        n_relax_top_slab_layers=3,
+        n_relax_top_slab_layers=None,
         surface_normal_axis=2,
     )
     assert combined.constraints == []
@@ -333,13 +344,22 @@ def test_attach_slab_constraints_rejects_invalid_counts_and_handles_single_atom(
             n_fix_bottom_slab_layers=0,
             surface_normal_axis=2,
         )
-    # 1-atom slab with n_relax_top_slab_layers=1 leaves the single atom unconstrained.
+    # 1-atom slab with n_relax_top_slab_layers=1 exceeds strict < detected_layers bound.
+    with pytest.raises(SCGOValidationError, match="n_relax_top_slab_layers"):
+        attach_slab_constraints(
+            single,
+            1,
+            fix_all_slab_atoms=False,
+            n_fix_bottom_slab_layers=None,
+            n_relax_top_slab_layers=1,
+            surface_normal_axis=2,
+        )
     attach_slab_constraints(
         single,
         1,
         fix_all_slab_atoms=False,
         n_fix_bottom_slab_layers=None,
-        n_relax_top_slab_layers=1,
+        n_relax_top_slab_layers=None,
         surface_normal_axis=2,
     )
     assert single.constraints == []

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, assert_never
 
 from ase import Atoms
 
-from scgo.constants import PENALTY_ENERGY
+from scgo.constants import PENALTY_ENERGY, is_penalty_energy
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -84,7 +84,7 @@ def calculate_fitness(
         return -energy
 
     if strategy == FitnessStrategy.HIGH_ENERGY:
-        if not math.isfinite(energy) or energy >= 0.5 * PENALTY_ENERGY:
+        if is_penalty_energy(energy):
             return -PENALTY_ENERGY
         return energy
 
@@ -93,6 +93,8 @@ def calculate_fitness(
             raise SCGOValidationError(
                 "diversity fitness strategy requires a diversity_scorer"
             )
+        if is_penalty_energy(energy):
+            return -PENALTY_ENERGY
 
         return float(diversity_scorer.score(atoms))
 

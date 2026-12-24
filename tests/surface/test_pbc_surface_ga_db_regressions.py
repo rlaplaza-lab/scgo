@@ -305,7 +305,6 @@ def test_mutable_core_split_tag_zero_clash_and_multi_fragment_ads_breathing_flat
         len(comp),
         blmin_real,
         rng=np.random.default_rng(9),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads_def_2oh,
         freeze_core_geometry=False,

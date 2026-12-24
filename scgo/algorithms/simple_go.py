@@ -25,8 +25,9 @@ from scgo.constants import (
     DEFAULT_LOCAL_RELAX_STEPS,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
+    is_auto_sentinel,
 )
-from scgo.database import HPC_DATABASE_EXCEPTIONS, close_data_connection, setup_database
+from scgo.database import close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
@@ -36,7 +37,7 @@ from scgo.symmetry.constraints import (
     attach_point_group_constraint,
     strip_point_group_constraints,
 )
-from scgo.symmetry.policy import enforce_exact_symmetry
+from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
 from scgo.system_types import (
     AdsorbateDefinition,
     ConnectivityFactorInput,
@@ -45,7 +46,9 @@ from scgo.system_types import (
     SystemType,
     validate_minimum_structure,
 )
+from scgo.utils.geometry_math import random_unit_vector
 from scgo.utils.helpers import (
+    auto_niter_local_relaxation,
     calculator_detached,
     perform_local_relaxation,
 )
@@ -66,11 +69,11 @@ _COINCIDENT_ATOM_TOLERANCE = 1e-3
 
 
 def _break_coincident_atoms(
-    atoms: Atoms | None,
+    atoms: Atoms,
     rng: np.random.Generator,
 ) -> bool:
     """Separate coincident atoms to their equilibrium covalent bond sum ``r_0 + r_1``."""
-    if atoms is None or len(atoms) < 2:
+    if len(atoms) < 2:
         return False
     positions = atoms.get_positions()
     distance = float(np.linalg.norm(positions[1] - positions[0]))
@@ -79,12 +82,8 @@ def _break_coincident_atoms(
 
     syms = atoms.get_chemical_symbols()
     target_sep = get_covalent_radius(syms[0]) + get_covalent_radius(syms[1])
-    direction = np.asarray(rng.normal(size=3), dtype=float)
-    norm = float(np.linalg.norm(direction))
-    if norm <= 0.0:
-        direction = np.array([1.0, 0.0, 0.0])
-        norm = 1.0
-    positions[1] = positions[0] + (direction / norm) * target_sep
+    direction = random_unit_vector(rng)
+    positions[1] = positions[0] + direction * target_sep
     atoms.set_positions(positions)
     return True
 
@@ -156,9 +155,6 @@ def simple_go(
     validate_atoms(atoms)
     calculator = validate_calculator_attached(atoms, "simple optimization")
     validate_positive("fmax", fmax, strict=True)
-    from scgo.constants import is_auto_sentinel
-    from scgo.utils.helpers import auto_niter_local_relaxation
-
     if is_auto_sentinel(niter_local_relaxation, include_none=False):
         niter_local_relaxation = auto_niter_local_relaxation(
             atoms.get_chemical_symbols(),
@@ -182,7 +178,7 @@ def simple_go(
         relaxation_kwargs["logfile"] = logfile
     if trajectory is not None:
         relaxation_kwargs["trajectory"] = trajectory
-    db_file = str((Path(output_dir).resolve() / "simple_go.db").resolve())
+    db_file = str(Path(output_dir).resolve() / "simple_go.db")
     db_preexisted = not clean and os.path.exists(db_file)
     # Detach calculator temporarily for DB setup to avoid pickling issues
     with calculator_detached(atoms):
@@ -202,6 +198,7 @@ def simple_go(
         verbosity=verbosity,
     )
 
+    exc_occurred = False
     try:
         a_optimized = bootstrap_unrelaxed_seed_candidate(
             da,
@@ -214,7 +211,11 @@ def simple_go(
                 "Coincident atoms in starting geometry: applied a random "
                 "symmetry-breaking displacement before relaxation"
             )
-        exact_pg = target_point_group if enforce_exact_symmetry(system_type) else None
+        exact_pg = (
+            normalize_point_group(target_point_group)
+            if enforce_exact_symmetry(system_type)
+            else None
+        )
         if exact_pg is not None:
             try:
                 attach_point_group_constraint(
@@ -231,14 +232,17 @@ def simple_go(
                     database_retry(
                         lambda: da.kill_candidate(cid),
                         config=PRESET_HPC,
-                        exception_types=HPC_DATABASE_EXCEPTIONS,
                     )
                 logger.warning(
                     "simple_go rejecting structure: cannot attach point-group "
                     "projection (%s)",
                     exc,
                 )
-                return []
+                return collect_run_minima(
+                    da,
+                    run_id=run_id,
+                    ga_eligible_default=True,
+                )
         try:
             energy = perform_local_relaxation(
                 a_optimized,
@@ -300,7 +304,6 @@ def simple_go(
             database_retry(
                 lambda: da.add_relaxed_step(a_optimized),
                 config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
             )
         else:
             rejected_confid = a_optimized.info.get("confid")
@@ -309,16 +312,18 @@ def simple_go(
                 database_retry(
                     lambda: da.kill_candidate(cid),
                     config=PRESET_HPC,
-                    exception_types=HPC_DATABASE_EXCEPTIONS,
                 )
 
         all_minima = collect_run_minima(
             da,
             run_id=run_id,
             ga_eligible_default=True,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
         )
         return all_minima
 
+    except BaseException:
+        exc_occurred = True
+        raise
+
     finally:
-        close_data_connection(da, log_errors=False)
+        close_data_connection(da, rollback=exc_occurred)

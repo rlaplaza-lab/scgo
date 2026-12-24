@@ -311,7 +311,7 @@ def test_resolve_run_path_key_infers_system_type_from_params_and_validates() -> 
     with pytest.raises(SCGOValidationError, match="without system_type"):
         resolve_run_path_key(["Au", "Au"], surface_config=sc)
 
-    with pytest.raises(SCGOValidationError, match="Unsupported system_type"):
+    with pytest.raises(SCGOValidationError, match="Unknown system_type"):
         resolve_run_path_key(
             ["Au", "Au"],
             params={"system_type": "not_a_type", "surface_config": sc},

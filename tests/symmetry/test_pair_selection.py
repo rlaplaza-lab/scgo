@@ -23,6 +23,7 @@ from scgo.symmetry.representatives import (
     displace_core_representatives_along_free_axes,
     validated_linear_axis,
 )
+from scgo.utils.comparators import PureInteratomicDistanceComparator
 from tests.symmetry_fixtures import (
     SYMMETRY_TEST_TOL,
     build_case_cluster,
@@ -491,4 +492,38 @@ def test_dinfh_rejects_heteronuclear_linear_chain() -> None:
             co_a, rng, strength=0.2, tol=1e-2, point_group="Dinfh"
         )
         is None
+    )
+
+
+def test_paired_rmsd_and_blend_core_representatives_permuted_c4v_pt8() -> None:
+    r1, r2 = 1.8, 2.5
+    a = Atoms(
+        "Pt8",
+        positions=[
+            [r1, 0.0, 0.0],
+            [0.0, r1, 0.0],
+            [-r1, 0.0, 0.0],
+            [0.0, -r1, 0.0],
+            [r2, 0.0, 2.4],
+            [0.0, r2, 2.4],
+            [-r2, 0.0, 2.4],
+            [0.0, -r2, 2.4],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    b = a[[5, 2, 7, 0, 3, 6, 1, 4]]
+    rec_a = au_record(a, point_group="C4v", tol=0.1)
+    rec_b = au_record(b, point_group="C4v", tol=0.1)
+    assert rec_a is not None and rec_b is not None
+    assert paired_rmsd(rec_a, rec_b, point_group="C4v", tol=0.1) == pytest.approx(
+        0.0, abs=1e-8
+    )
+
+    child, _tried = blend_core_representatives(
+        a, b, np.random.default_rng(0), point_group="C4v", tol=0.1
+    )
+    assert child is not None
+    assert PureInteratomicDistanceComparator(tol=1e-4, pair_cor_max=1e-3).looks_like(
+        a, child
     )

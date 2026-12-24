@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -110,7 +110,7 @@ jobs:
               event == "push" and ref == "refs/heads/main"
           )
 
-          def cell(py, suite, extras, peers, run_slow):
+          def cell(py, suite, extras, peers, run_slow, full_init):
               excl = " and ".join(f"not requires_{p}" for p in peers)
               # Use string flags: fromJson boolean quirks can make `if:` unreliable.
               return {
@@ -118,9 +118,11 @@ jobs:
                   "pip-extras": extras,
                   "suite": suite,
                   "run_slow": "true" if run_slow else "false",
+                  "full_init_matrix": "1" if full_init else "0",
                   "label": "slow" if run_slow else "fast-only",
                   "fast_marker": (
-                      f"not slow and not integration and not requires_cuda and {excl}"
+                      "not slow and not integration and not benchmark "
+                      f"and not requires_cuda and {excl}"
                   ),
                   "slow_marker": (
                       f"slow and not benchmark and not requires_cuda and {excl}"
@@ -134,16 +136,16 @@ jobs:
           ]
           if full:
               include = [
-                  cell(py, suite, extras, peers, True)
+                  cell(py, suite, extras, peers, True, True)
                   for py in ("3.12", "3.13", "3.14")
                   for suite, extras, peers in suites
               ]
           else:
               # PR: unique coverage across all 3 MLIP stacks and Python 3.12/3.13/3.14.
               include = [
-                  cell("3.13", "mace", "mace,dev", ("upet", "uma"), True),
-                  cell("3.14", "uma", "uma,dev", ("mace", "upet"), False),
-                  cell("3.12", "upet", "upet,dev", ("mace", "uma"), False),
+                  cell("3.13", "mace", "mace,dev", ("upet", "uma"), True, False),
+                  cell("3.14", "uma", "uma,dev", ("mace", "upet"), False, False),
+                  cell("3.12", "upet", "upet,dev", ("mace", "uma"), False, False),
               ]
           print(f"Selected {'full' if full else 'PR'} matrix ({len(include)} cells)")
           Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8").write(
@@ -212,14 +214,15 @@ jobs:
 
       - name: Run fast tests
         run: |
-          pytest tests/ -n 2 --timeout=300 -m "${{ matrix.fast_marker }}" -v --cov=scgo --cov-report=xml --cov-report=term
+          pytest tests/ -n 2 --dist loadgroup --timeout=300 -m "${{ matrix.fast_marker }}" -v --cov=scgo --cov-report=xml --cov-report=term
 
       - name: Run slow tests
         if: matrix.run_slow == 'true'
         env:
           SCGO_BATCH_TEST_SAMPLES: "15"
+          SCGO_FULL_INIT_MATRIX: ${{ matrix.full_init_matrix }}
         run: |
-          pytest tests/ -m "${{ matrix.slow_marker }}" -n 2 --timeout=600 -v --cov=scgo --cov-report=xml --cov-report=term --cov-append
+          pytest tests/ -m "${{ matrix.slow_marker }}" -n 2 --dist loadgroup --timeout=600 -v --cov=scgo --cov-report=xml --cov-report=term --cov-append
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

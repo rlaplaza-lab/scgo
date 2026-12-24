@@ -7,7 +7,6 @@ public ``run_go`` / ``run_go_campaign`` API in :mod:`scgo.runner_api`.
 from __future__ import annotations
 
 import os
-import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,8 +15,8 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 
 from scgo.exceptions import (
-    SCGODatabaseError,
-    SCGOFileError,
+    CAMPAIGN_RECOVERABLE_ERRORS,
+    SCGOConfigurationError,
     SCGOValidationError,
 )
 from scgo.metadata.run_dir import ensure_run_id
@@ -37,7 +36,6 @@ from scgo.system_types import (
     select_scgo_minima_algorithm,
 )
 from scgo.utils.cuda import release_gpu_memory
-from scgo.utils.helpers import get_cluster_formula
 from scgo.utils.logging import (
     configure_logging,
     get_logger,
@@ -51,7 +49,7 @@ from scgo.utils.output_paths import (
 from scgo.utils.parallel_workers import inherit_n_jobs
 from scgo.utils.path_keys import resolve_run_path_key
 from scgo.utils.phase_logging import format_count_of, log_phase_header
-from scgo.utils.rng_helpers import ensure_rng
+from scgo.utils.rng_helpers import derive_child_seed, ensure_rng
 from scgo.utils.run_helpers import (
     get_calculator_class,
     log_configuration,
@@ -94,16 +92,27 @@ def _validate_optimizer_rng(params: dict[str, Any]) -> None:
             )
 
 
+def _validate_top_level_keys(params: Mapping[str, Any]) -> None:
+    """Validate that no unexpected top-level parameter keys were provided."""
+    unexpected_keys = set(params.keys()) - _EXPECTED_TOP_LEVEL_KEYS
+    if unexpected_keys:
+        raise SCGOValidationError(
+            f"Unexpected parameter keys: {sorted(unexpected_keys)}. "
+            f"Expected keys: {sorted(_EXPECTED_TOP_LEVEL_KEYS)}"
+        )
+
+
 def _prepare_go_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Backfill preset defaults under user overrides, then validate optimizer RNG.
+    """Backfill preset defaults under user overrides, then validate keys and RNG.
 
     Partial override dicts (e.g. ``{"calculator": "EMT"}``) must not leave
     required keys missing downstream, otherwise callers see a bare ``KeyError``
     instead of a usable run or a :class:`SCGOValidationError`.
     """
-    params = _resolve_go_params(params)
-    _validate_optimizer_rng(params)
-    return params
+    resolved = _resolve_go_params(params)
+    _validate_top_level_keys(resolved)
+    _validate_optimizer_rng(resolved)
+    return resolved
 
 
 def _resolve_go_seed(seed: int | None, params: dict[str, Any]) -> int | None:
@@ -135,6 +144,7 @@ def _run_go_trials(
     allow_empty_comp = policy.slab_is_search_target and not policy.has_adsorbate
     validate_composition(composition, allow_empty=allow_empty_comp, allow_tuple=False)
 
+    user_params = dict(params) if params is not None else None
     params = _prepare_go_params(params)
 
     # Validate calculator availability
@@ -195,16 +205,6 @@ def _run_go_trials(
         system_type=system_type,
     )
 
-    # Validate that no unexpected top-level keys were provided. Keep in sync with
-    # defaults; a few accepted inputs (surface/adsorbate config, validation n_jobs)
-    # are valid top-level keys that are intentionally absent from defaults.
-    unexpected_keys = set(params.keys()) - _EXPECTED_TOP_LEVEL_KEYS
-    if unexpected_keys:
-        raise SCGOValidationError(
-            f"Unexpected parameter keys: {sorted(unexpected_keys)}. "
-            f"Expected keys: {sorted(_EXPECTED_TOP_LEVEL_KEYS)}"
-        )
-
     # Log the final configuration being used
     log_configuration(
         params=params,
@@ -213,7 +213,7 @@ def _run_go_trials(
         n_atoms=n_atoms,
         global_optimizer_kwargs=global_optimizer_kwargs,
         verbosity=verbosity,
-        user_params=None,
+        user_params=user_params,
         params_base=None,
     )
 
@@ -295,9 +295,7 @@ def _run_go_campaign_compositions(
     # MLIP) it is reused as-is for every composition; the campaign only builds its
     # own when none is supplied. Note ``params["calculator"]`` is still validated
     # per composition inside ``_run_go_trials`` (``get_calculator_class(calculator_name)``),
-    # so skipping the factory lookup here loses no validation. A caller-owned
-    # calculator is mutated in place (its ``directory`` is set per run by
-    # ``minima_search``), and ends pointing at the last composition's run dir.
+    # so skipping the factory lookup here loses no validation.
     owns_calculator = calculator_for_global_optimization is None
     if owns_calculator:
         calculator_kwargs = params.get("calculator_kwargs", {})
@@ -307,7 +305,6 @@ def _run_go_campaign_compositions(
 
     try:
         for i, composition in enumerate(compositions_list):
-            formula_str = get_cluster_formula(composition)
             trial_params = params
             if composition_adsorbate is not None:
                 ads_def, ads_temp = composition_adsorbate[i]
@@ -316,6 +313,12 @@ def _run_go_campaign_compositions(
                     adsorbate_definition=ads_def,
                     adsorbate_fragment_template=ads_temp,
                 )
+            formula_str = resolve_run_formula(
+                composition,
+                surface_config=trial_params.get("surface_config")
+                if isinstance(trial_params.get("surface_config"), SurfaceSystemConfig)
+                else None,
+            )
             path_key = resolve_run_path_key(
                 composition, system_type=system_type, params=trial_params
             )
@@ -326,7 +329,7 @@ def _run_go_campaign_compositions(
                 verbosity=verbosity,
             )
 
-            comp_seed = int(rng.integers(0, 2**63 - 1))
+            comp_seed = derive_child_seed(rng)
             trial_output_dir = resolve_go_campaign_searches_dir(output_dir, path_key)
             trial_output_dir_str = (
                 str(trial_output_dir) if trial_output_dir is not None else None
@@ -366,15 +369,9 @@ def _run_go_campaign_compositions(
                     path_key,
                     verbosity=verbosity,
                 )
-            except (
-                RuntimeError,
-                ValueError,
-                OSError,
-                sqlite3.DatabaseError,
-                SCGODatabaseError,
-                SCGOFileError,
-                SCGOValidationError,
-            ) as e:
+            except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+                raise
+            except CAMPAIGN_RECOVERABLE_ERRORS as e:
                 if trial_output_dir:
                     if os.path.exists(trial_output_dir):
                         try:

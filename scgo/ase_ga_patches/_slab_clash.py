@@ -33,123 +33,32 @@ from __future__ import annotations
 
 import itertools
 
-from typing import Any
-
 import numpy as np
 from ase import Atoms
-from ase.geometry import wrap_positions
-from scipy.spatial.distance import cdist
+from scipy.spatial.distance import cdist, pdist
 
 from scgo.ase_ga_patches._tag_gather import (
     gather_atoms_by_tag,
     periodic_sheet_tag_to_skip,
 )
-from scgo.initialization.steric_scoring import _blmin_matrix
+from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType
-from scgo.utils.geometry_math import gauss_reduce_2d_vectors
-
-
-def _pbc_neighbour_ranges(
-    pbc: Any,
-    cell: np.ndarray | None = None,
-    max_cutoff: float | None = None,
-) -> list[list[int]]:
-    """Periodic image stencil per axis derived from perpendicular cell altitudes.
-
-    Defaults to ``[-1, 0, 1]`` on standard supercells where each periodic
-    altitude exceeds ``max_cutoff``, and widens automatically on narrow or
-    skewed unit cells so sub-altitude periodic clashes are never missed.
-    """
-    altitudes: np.ndarray | None = None
-    if cell is not None and max_cutoff is not None and float(max_cutoff) > 0.0:
-        cell_arr = np.asarray(cell, dtype=float)
-        if cell_arr.shape == (3, 3):
-            det = abs(float(np.linalg.det(cell_arr)))
-            if det > 1e-8:
-                recip = np.linalg.inv(cell_arr).T
-                recip_norms = np.linalg.norm(recip, axis=1)
-                altitudes = np.where(
-                    recip_norms > 1e-12,
-                    1.0 / np.maximum(recip_norms, 1e-12),
-                    np.inf,
-                )
-            else:
-                vec_norms = np.linalg.norm(cell_arr, axis=1)
-                altitudes = np.where(vec_norms > 1e-12, vec_norms, np.inf)
-
-    ranges: list[list[int]] = []
-    for i in range(3):
-        if not bool(pbc[i]):
-            ranges.append([0])
-            continue
-        n_img = 1
-        if (
-            altitudes is not None
-            and max_cutoff is not None
-            and np.isfinite(altitudes[i])
-            and altitudes[i] > 1e-8
-        ):
-            n_img = max(
-                1, min(4, int(np.ceil(float(max_cutoff) / float(altitudes[i]))))
-            )
-        ranges.append(list(range(-n_img, n_img + 1)))
-    return ranges
+from scgo.utils.geometry_math import (
+    BoundedLRUCache,
+    _get_reduced_mic_cell,
+    _mic_lengths_fast,
+    _normalize_cell_pbc,
+    expand_periodic_images,
+    pbc_neighbour_ranges as _pbc_neighbour_ranges,
+    prepare_reduced_pbc_cell as _prepare_reduced_pbc_cell,
+    wrap_periodic_positions as _wrap_periodic_positions,
+)
 
 
 def _max_blmin_cutoff(blmin: dict) -> float:
     if not blmin:
         return 0.0
     return float(max(blmin.values()))
-
-
-def _prepare_reduced_pbc_cell(
-    cell: Any, pbc: Any
-) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Return ``(reduced_cell, effective_pbc, has_pbc)`` with 2D Gauss-reduced periodic axes."""
-    cell_arr = np.asarray(cell, dtype=float)
-    pbc_arr = np.asarray(pbc, dtype=bool)
-    if cell_arr.shape != (3, 3) or pbc_arr.size != 3:
-        return cell_arr, pbc_arr, False
-    eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > 1e-12)
-    has_pbc = bool(np.any(eff_pbc))
-    if not has_pbc:
-        return cell_arr, eff_pbc, False
-    work_cell = cell_arr.copy()
-    pbc_axes = [k for k in range(3) if eff_pbc[k]]
-    if len(pbc_axes) == 2:
-        red_vecs, _ = gauss_reduce_2d_vectors(work_cell[pbc_axes])
-        work_cell[pbc_axes[0]] = red_vecs[0]
-        work_cell[pbc_axes[1]] = red_vecs[1]
-    return work_cell, eff_pbc, True
-
-
-def _wrap_periodic_positions(
-    positions: np.ndarray,
-    cell_arr: np.ndarray,
-    eff_pbc: np.ndarray,
-    has_pbc: bool,
-    *,
-    tags: np.ndarray | None = None,
-) -> np.ndarray:
-    """Fold periodic coordinates into ``[0, 1)`` while keeping ``tag != 0`` moieties rigid."""
-    pos = np.asarray(positions, dtype=float)
-    if not has_pbc or len(pos) == 0:
-        return pos
-    if tags is None:
-        return np.asarray(wrap_positions(pos, cell_arr, pbc=eff_pbc), dtype=float)
-    out = pos.copy()
-    tag_arr = np.asarray(tags, dtype=int)
-    zero_mask = tag_arr == 0
-    if bool(np.any(zero_mask)):
-        out[zero_mask] = wrap_positions(out[zero_mask], cell_arr, pbc=eff_pbc)
-    for t_val in np.unique(tag_arr[~zero_mask]):
-        grp = np.flatnonzero(tag_arr == int(t_val))
-        if len(grp) == 0:
-            continue
-        anchor = out[grp[0] : grp[0] + 1]
-        wrapped_anchor = wrap_positions(anchor, cell_arr, pbc=eff_pbc)
-        out[grp] += wrapped_anchor[0] - anchor[0]
-    return out
 
 
 class SlabClashChecker:
@@ -179,40 +88,24 @@ class SlabClashChecker:
     ) -> None:
         self._num_slab = np.asarray(slab_numbers, dtype=int)
 
-        # Build all PBC image displacements once using Gauss-reduced cell + altitude bounds.
+        # Build all PBC image displacements once via geometry_math.expand_periodic_images.
         slab_pos_raw = np.asarray(slab_positions, dtype=float)
-        work_cell, eff_pbc, has_pbc = _prepare_reduced_pbc_cell(cell, pbc)
+        expanded, n_images, work_cell, eff_pbc, has_pbc = expand_periodic_images(
+            slab_pos_raw, cell, pbc, max_cutoff=_max_blmin_cutoff(blmin)
+        )
         self._eff_cell = work_cell
         self._eff_pbc = eff_pbc
         self._has_pbc = has_pbc
-        slab_pos = _wrap_periodic_positions(slab_pos_raw, work_cell, eff_pbc, has_pbc)
-        neighbours = _pbc_neighbour_ranges(eff_pbc, work_cell, _max_blmin_cutoff(blmin))
-        images: list[np.ndarray] = []
-        for nx, ny, nz in itertools.product(*neighbours):
-            displacement = work_cell.T @ np.array([nx, ny, nz], dtype=float)
-            images.append(slab_pos + displacement)
-        # Shape: (n_images * N_slab, 3) – pre-expanded for a single cdist call.
-        self._slab_expanded = np.vstack(images)  # (n_images * N_slab, 3)
-        self._n_images = len(images)
+        self._slab_expanded = expanded  # (n_images * N_slab, 3)
+        self._n_images = n_images
         self._blmin = blmin
+        self._req_sq_cache: BoundedLRUCache[bytes, np.ndarray] = BoundedLRUCache(16)
 
     def is_too_close(
         self, mobile_numbers: np.ndarray, mobile_positions: np.ndarray
     ) -> bool:
-        """Return True when any mobile atom is within blmin distance of a slab atom.
-
-        Semantically equivalent to
-        ``atoms_too_close_two_sets(slab, child, blmin)`` where ``child``
-        contains the mobile atoms and shares cell/pbc with the slab.
-
-        Parameters
-        ----------
-        mobile_numbers:
-            Atomic numbers of the mobile (child) atoms.
-        mobile_positions:
-            Cartesian positions of the mobile atoms.
-        """
-        mob_num = np.asarray(mobile_numbers, dtype=int)
+        """Return True when any mobile atom is within blmin distance of a slab atom."""
+        mob_num = np.ascontiguousarray(mobile_numbers, dtype=int)
         mob_pos_raw = np.asarray(mobile_positions, dtype=float)
 
         if len(mob_pos_raw) == 0 or len(self._slab_expanded) == 0:
@@ -222,13 +115,113 @@ class SlabClashChecker:
             mob_pos_raw, self._eff_cell, self._eff_pbc, self._has_pbc
         )
 
-        # One cdist over all PBC images of the slab – vectorised, no Python loop
-        # over images. Shape: (N_mobile, n_images, N_slab).
-        dists = cdist(mob_pos, self._slab_expanded).reshape(
+        # Squared Euclidean distance avoids N_mob * n_images * N_slab sqrts.
+        dists_sq = cdist(mob_pos, self._slab_expanded, metric="sqeuclidean").reshape(
             len(mob_pos), self._n_images, len(self._num_slab)
         )
-        req_matrix = _blmin_matrix(mob_num, self._blmin, self._num_slab)
-        return bool(np.any(dists < req_matrix[:, None, :]))
+        key = mob_num.tobytes()
+        req_sq = self._req_sq_cache.get(key)
+        if req_sq is None:
+            req_sq = blmin_matrix(mob_num, self._blmin, self._num_slab) ** 2
+            req_sq.setflags(write=False)
+            self._req_sq_cache.put(key, req_sq)
+        return bool(np.any(dists_sq < req_sq[:, None, :]))
+
+
+def build_same_moiety_mask(
+    tags: np.ndarray, *, split_tag_zero: bool = True
+) -> np.ndarray:
+    """Return boolean ``(N, N)`` mask of pairs exempted from self-clash checks."""
+    tag_arr = np.asarray(tags, dtype=int)
+    if split_tag_zero:
+        same_moiety = (tag_arr[:, None] == tag_arr[None, :]) & (tag_arr[:, None] != 0)
+        np.fill_diagonal(same_moiety, True)
+        return same_moiety
+    return tag_arr[:, None] == tag_arr[None, :]
+
+
+def mobile_self_clash_arrays(
+    numbers: np.ndarray,
+    positions: np.ndarray,
+    pbc: np.ndarray,
+    cell: np.ndarray,
+    blmin: dict,
+    *,
+    req_matrix: np.ndarray | None = None,
+    skip_mask: np.ndarray | None = None,
+    tags: np.ndarray | None = None,
+    split_tag_zero: bool | None = None,
+) -> bool:
+    """Array-first mobile self-clash check using single-pass exact MIC when valid."""
+    pos_raw = np.asarray(positions, dtype=np.float64)
+    n = len(pos_raw)
+    if n < 2:
+        return False
+
+    req = (
+        blmin_matrix(np.asarray(numbers, dtype=int), blmin)
+        if req_matrix is None
+        else req_matrix
+    )
+    cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
+    mic_cell = _get_reduced_mic_cell(cell_arr, pbc_arr)
+    iu, ju = np.triu_indices(n, k=1)
+    same_u = skip_mask[iu, ju] if skip_mask is not None else None
+
+    if not mic_cell.has_pbc:
+        dists_u = pdist(pos_raw)
+        req_u = req[iu, ju]
+        if same_u is not None:
+            active = ~same_u
+            return bool(np.any(dists_u[active] < req_u[active]))
+        return bool(np.any(dists_u < req_u))
+
+    max_req = float(np.max(req)) if req.size else 0.0
+    max_span = 0.0
+    if same_u is not None and bool(np.any(same_u)):
+        same_vecs = pos_raw[ju[same_u]] - pos_raw[iu[same_u]]
+        max_span = float(np.sqrt(np.max(np.einsum("ij,ij->i", same_vecs, same_vecs))))
+    if (
+        not mic_cell.use_ase_fallback
+        and max_span + max_req + 1e-9 <= mic_cell.min_shift_len
+    ):
+        act_i, act_j = (iu[~same_u], ju[~same_u]) if same_u is not None else (iu, ju)
+        if act_i.size == 0:
+            return False
+        dists_a = _mic_lengths_fast(pos_raw[act_j] - pos_raw[act_i], cell_arr, pbc_arr)
+        return bool(np.any(dists_a < req[act_i, act_j]))
+
+    work_cell, eff_pbc, has_pbc = _prepare_reduced_pbc_cell(cell_arr, pbc_arr)
+    if split_tag_zero is None:
+        if tags is not None and skip_mask is not None:
+            z_idx = np.flatnonzero(np.asarray(tags, dtype=int) == 0)
+            eff_split_zero = not (
+                len(z_idx) >= 2 and bool(skip_mask[z_idx[0], z_idx[1]])
+            )
+        else:
+            eff_split_zero = True
+    else:
+        eff_split_zero = bool(split_tag_zero)
+    pos = _wrap_periodic_positions(
+        pos_raw,
+        work_cell,
+        eff_pbc,
+        has_pbc,
+        tags=tags,
+        split_tag_zero=eff_split_zero,
+    )
+    # Include 2 * max_span because rigid moieties wrapped by anchor can extend
+    # outside [0, 1) by up to max_span on either side of the cell boundary.
+    neighbours = _pbc_neighbour_ranges(eff_pbc, work_cell, max_req + 2.0 * max_span)
+    diag_idx = np.diag_indices(n)
+
+    for nx, ny, nz in itertools.product(*neighbours):
+        dists = cdist(pos, pos + work_cell.T @ np.array([nx, ny, nz], dtype=float))
+        if nx == 0 and ny == 0 and nz == 0:
+            dists[skip_mask if skip_mask is not None else diag_idx] = np.inf
+        if bool(np.any(dists < req)):
+            return True
+    return False
 
 
 def mobile_too_close_no_copy(
@@ -237,36 +230,13 @@ def mobile_too_close_no_copy(
     pbc: np.ndarray,
     cell: np.ndarray,
     blmin: dict,
+    *,
+    req_matrix: np.ndarray | None = None,
 ) -> bool:
-    """Mobile-only self-clash check without copying the Atoms object.
-
-    Reproduces the ``use_tags=False`` branch of
-    ``atoms_too_close(child, blmin, use_tags=False)`` but operates on raw
-    arrays and avoids the ``atoms.copy()`` inside that function.
-    """
-    num = np.asarray(numbers, dtype=int)
-    pos_raw = np.asarray(positions, dtype=float)
-    n = len(pos_raw)
-    if n < 2:
-        return False
-
-    work_cell, eff_pbc, has_pbc = _prepare_reduced_pbc_cell(cell, pbc)
-    pos = _wrap_periodic_positions(pos_raw, work_cell, eff_pbc, has_pbc)
-    req_matrix = _blmin_matrix(num, blmin)
-    diag_idx = np.diag_indices(n)
-    max_req = float(np.max(req_matrix)) if req_matrix.size else 0.0
-    neighbours = _pbc_neighbour_ranges(eff_pbc, work_cell, max_req)
-
-    for nx, ny, nz in itertools.product(*neighbours):
-        displacement = work_cell.T @ np.array([nx, ny, nz], dtype=float)
-        pos_new = pos + displacement
-        dists = cdist(pos, pos_new)
-        if nx == 0 and ny == 0 and nz == 0:
-            # Exclude self-pairs.
-            dists[diag_idx] = np.inf
-        if bool(np.any(dists < req_matrix)):
-            return True
-    return False
+    """Mobile-only self-clash check without copying ``Atoms``."""
+    return mobile_self_clash_arrays(
+        numbers, positions, pbc, cell, blmin, req_matrix=req_matrix
+    )
 
 
 def mobile_too_close_tagged(
@@ -275,6 +245,9 @@ def mobile_too_close_tagged(
     *,
     system_type: SystemType,
     split_tag_zero: bool = True,
+    already_gathered: bool = False,
+    req_matrix: np.ndarray | None = None,
+    same_moiety_mask: np.ndarray | None = None,
 ) -> bool:
     """Mobile self-clash when use_tags=True.
 
@@ -282,42 +255,33 @@ def mobile_too_close_tagged(
     ``tag == 0`` atoms), only intra-moiety ``tag != 0`` pairs and self-pairs are
     exempted from ``blmin``, so all ``(tag=0, tag=0)`` inter-atom distances are
     checked. Pass ``split_tag_zero=False`` only when ``tag == 0`` represents a
-    frozen rigid core block.
+    frozen rigid core block. Set ``already_gathered=True`` when caller already
+    gathered same-tag atoms across PBC so ``child_atoms.copy()`` is skipped.
     """
-    gathered = child_atoms.copy()
-    gathered.set_constraint()
-    gather_atoms_by_tag(
-        gathered,
-        skip_tag=periodic_sheet_tag_to_skip(system_type),
-    )
-    pbc = gathered.get_pbc()
-    cell = gathered.get_cell()
-    numbers = np.asarray(gathered.get_atomic_numbers(), dtype=int)
-    raw_positions = np.asarray(gathered.get_positions(), dtype=float)
-    tags = np.asarray(gathered.get_tags(), dtype=int)
-    n = len(raw_positions)
-    if n < 2:
-        return False
-
-    work_cell, eff_pbc, has_pbc = _prepare_reduced_pbc_cell(cell, pbc)
-    positions = _wrap_periodic_positions(
-        raw_positions, work_cell, eff_pbc, has_pbc, tags=tags
-    )
-    req_matrix = _blmin_matrix(numbers, blmin)
-    if split_tag_zero:
-        same_moiety = (tags[:, None] == tags[None, :]) & (tags[:, None] != 0)
-        np.fill_diagonal(same_moiety, True)
+    pbc = child_atoms.get_pbc()
+    if already_gathered or not bool(np.any(pbc)):
+        src = child_atoms
     else:
-        same_moiety = tags[:, None] == tags[None, :]
-    max_req = float(np.max(req_matrix)) if req_matrix.size else 0.0
-    neighbours = _pbc_neighbour_ranges(eff_pbc, work_cell, max_req)
-
-    for nx, ny, nz in itertools.product(*neighbours):
-        displacement = work_cell.T @ np.array([nx, ny, nz], dtype=float)
-        pos_new = positions + displacement
-        dists = cdist(positions, pos_new)
-        if nx == 0 and ny == 0 and nz == 0:
-            dists[same_moiety] = np.inf
-        if bool(np.any(dists < req_matrix)):
-            return True
-    return False
+        src = child_atoms.copy()
+        src.set_constraint()
+        gather_atoms_by_tag(
+            src,
+            skip_tag=periodic_sheet_tag_to_skip(system_type),
+        )
+    tags = np.asarray(src.get_tags(), dtype=int)
+    same_moiety = (
+        build_same_moiety_mask(tags, split_tag_zero=split_tag_zero)
+        if same_moiety_mask is None
+        else same_moiety_mask
+    )
+    return mobile_self_clash_arrays(
+        src.get_atomic_numbers(),
+        src.get_positions(),
+        pbc,
+        src.get_cell(),
+        blmin,
+        req_matrix=req_matrix,
+        skip_mask=same_moiety,
+        tags=tags,
+        split_tag_zero=split_tag_zero,
+    )

@@ -125,7 +125,7 @@ def _fragment_counts(definition: AdsorbateDefinition | None) -> list[int]:
     symbols = [str(symbol) for symbol in definition.adsorbate_symbols]
     if not symbols:
         return []
-    lengths = list(definition.adsorbate_fragment_lengths)
+    lengths = definition.effective_fragment_lengths
     if not lengths or sum(lengths) != len(symbols):
         groups = [tuple(sorted(symbols))]
     else:

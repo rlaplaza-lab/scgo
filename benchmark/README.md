@@ -28,28 +28,30 @@ Per [`benchmark_common.py`](benchmark_common.py), campaign outputs go under `ben
 
 TS runs add sibling `{path_key}_ts_results/` trees with the same run-oriented layout (`run_*/`, `results_summary.json`, deduplicated export); pair artifacts use `pair_*` subdirectories. See [`docs/source/output_layout.rst`](../docs/source/output_layout.rst) (*On-disk layout*).
 
-Benchmark GA presets enable `write_timing_json` and `detailed_timing` so profiling lines in CLI output match `{run_dir}/timing.json` on disk.
+Benchmark GA presets use consistent fixed budgets across `mace`, `uma`, and `upet` (`niter=10`, `population_size=50`, `niter_local_relaxation=200`) and enable `write_timing_json` and `detailed_timing` so profiling lines in CLI output match `{run_dir}/timing.json` on disk.
 
 ## Entry points
 
 | Script | Purpose |
 |--------|---------|
 | [`benchmark_Pt.py`](benchmark_Pt.py) | Gas-phase `Pt4`–`Pt11` recovery vs reference minima; CLI and pytest hooks. |
-| [`benchmark_Pt_surface_graphite.py`](benchmark_Pt_surface_graphite.py) | Same size sweep for Pt on the bundled graphite surface (`make_graphite_surface_config`). |
-| [`benchmark_parallel_neb.py`](benchmark_parallel_neb.py) | Serial vs parallel NEB wall-time comparison on existing Pt5 minima. |
+| [`benchmark_Pt_surface_graphite.py`](benchmark_Pt_surface_graphite.py) | Same size sweep for Pt on the bundled graphite surface (`make_graphite_surface_config`). Defaults to `--niter 6 --population-size 24` and `--batch-size None` (TorchSim VRAM autobatching; pass `--batch-size N` to cap). |
+| [`benchmark_parallel_neb.py`](benchmark_parallel_neb.py) | Serial vs parallel NEB wall-time comparison on existing Pt5 minima (**MACE-only**; uses default MACE TorchSim TS params). |
 
-Run with:
+Run either standalone or as a module from any working directory:
 
 ```bash
+python benchmark/benchmark_Pt.py --help
+python benchmark/benchmark_Pt_surface_graphite.py --help
+python benchmark/benchmark_parallel_neb.py --help
+
+# Or as a module from the repository root:
 python -m benchmark.benchmark_Pt --help
 python -m benchmark.benchmark_Pt_surface_graphite --help
-python -m benchmark.benchmark_parallel_neb --help
 python -m benchmark.benchmark_parallel_neb \
     --searches-dir /path/to/results/pt5_mace_mace_matpes_0/Pt5_searches \
     --max-pairs 5
 ```
-
-From the repository root, ensure the package is on `PYTHONPATH` (editable install) so `import benchmark` resolves.
 
 ## Pytest
 

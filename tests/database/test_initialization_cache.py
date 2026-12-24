@@ -173,7 +173,7 @@ def test_database_manager_cache_is_isolated_per_base_dir(tmp_path):
 class TestDatabaseManagerCaching:
     """Comprehensive tests for enhanced database manager features."""
 
-    def test_caching_behavior(self, tmp_path, rng):
+    def test_caching_behavior(self, tmp_path, rng, monkeypatch):
         """Test result caching and cache invalidation."""
         run_dir = tmp_path / "run_001"
         run_dir.mkdir(parents=True)
@@ -190,41 +190,57 @@ class TestDatabaseManagerCaching:
         close_data_connection(da)
         del da
 
+        import scgo.database.manager as manager_mod
+
+        calls = 0
+        orig_loader = manager_mod.load_previous_run_results
+
+        def _counting_loader(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_loader(*args, **kwargs)
+
+        monkeypatch.setattr(manager_mod, "load_previous_run_results", _counting_loader)
         manager = SCGODatabaseManager(
             base_dir=tmp_path, enable_caching=True, cache_ttl_seconds=10
         )
+        try:
+            result1 = manager.load_previous_results(
+                composition=["Pt", "Pt", "Pt"],
+                current_run_id="run_test",
+            )
+            assert calls == 1
 
-        result1 = manager.load_previous_results(
-            composition=["Pt", "Pt", "Pt"],
-            current_run_id="run_test",
-        )
+            result2 = manager.load_previous_results(
+                composition=["Pt", "Pt", "Pt"],
+                current_run_id="run_test",
+            )
+            assert calls == 1  # served from cache
+            assert len(result1) == len(result2)
+            # Defensive cloning prevents cross-call Atoms mutation aliasing.
+            assert result1 is not result2
+            assert result1[0][1] is not result2[0][1]
+            result1[0][1].positions[0, 0] += 99.0
+            assert result2[0][1].positions[0, 0] != result1[0][1].positions[0, 0]
 
-        result2 = manager.load_previous_results(
-            composition=["Pt", "Pt", "Pt"],
-            current_run_id="run_test",
-        )
+            result3 = manager.load_previous_results(
+                composition=["Pt", "Pt", "Pt"],
+                current_run_id="run_test",
+                force_reload=True,
+            )
+            assert calls == 2
+            assert len(result3) == len(result1)
 
-        assert len(result1) == len(result2)
-        assert result1 is result2
+            manager.clear_cache()
 
-        result3 = manager.load_previous_results(
-            composition=["Pt", "Pt", "Pt"],
-            current_run_id="run_test",
-            force_reload=True,
-        )
-
-        assert len(result3) == len(result1)
-        assert result3 is not result1
-
-        manager.clear_cache()
-
-        result4 = manager.load_previous_results(
-            composition=["Pt", "Pt", "Pt"],
-            current_run_id="run_test",
-        )
-
-        assert len(result4) == len(result1)
-        manager.close()
+            result4 = manager.load_previous_results(
+                composition=["Pt", "Pt", "Pt"],
+                current_run_id="run_test",
+            )
+            assert calls == 3
+            assert len(result4) == len(result1)
+        finally:
+            manager.close()
 
     def test_cache_ttl_expiration(self, tmp_path, rng, monkeypatch):
         """Test that cache expires deterministically after TTL via mocked clock."""
@@ -244,7 +260,19 @@ class TestDatabaseManagerCaching:
         del da
 
         now = [1000.0]
-        monkeypatch.setattr("scgo.database.manager.time.time", lambda: now[0])
+        monkeypatch.setattr("scgo.database.manager.time.monotonic", lambda: now[0])
+
+        import scgo.database.manager as manager_mod
+
+        calls = 0
+        orig_loader = manager_mod.load_previous_run_results
+
+        def _counting_loader(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_loader(*args, **kwargs)
+
+        monkeypatch.setattr(manager_mod, "load_previous_run_results", _counting_loader)
 
         manager = SCGODatabaseManager(
             base_dir=tmp_path,
@@ -256,12 +284,14 @@ class TestDatabaseManagerCaching:
             composition=["Pt", "Pt"],
             current_run_id="run_test",
         )
+        assert calls == 1
 
         result2 = manager.load_previous_results(
             composition=["Pt", "Pt"],
             current_run_id="run_test",
         )
-        assert result1 is result2
+        assert calls == 1  # cache hit
+        assert result1 is not result2
 
         # Advance clock past TTL without manually clearing the cache.
         now[0] += 2.0
@@ -270,7 +300,7 @@ class TestDatabaseManagerCaching:
             composition=["Pt", "Pt"],
             current_run_id="run_test",
         )
-        assert result1 is not result3
+        assert calls == 2  # reloaded after TTL
         assert len(result3) == 3
 
         manager.clear_cache()
@@ -351,7 +381,7 @@ class TestDatabaseManagerCaching:
         assert len(refs) == 1
         assert get_tag(refs[0], "run_id") == run_id
 
-    def test_diversity_references_caching(self, tmp_path, rng):
+    def test_diversity_references_caching(self, tmp_path, rng, monkeypatch):
         """Test diversity reference loading with caching."""
         for i in range(3):
             run_dir = tmp_path / f"run_{i:03d}"
@@ -373,37 +403,53 @@ class TestDatabaseManagerCaching:
 
         manager = SCGODatabaseManager(base_dir=tmp_path, enable_caching=True)
 
-        refs1 = manager.load_reference_structures(
-            "run_*/ref_*.db",
-            composition=["Pt", "Pt", "Pt"],
-            max_structures=20,
+        import scgo.database.manager as manager_mod
+
+        ref_calls = 0
+        orig_ref_loader = manager_mod.load_reference_structures
+
+        def _counting_ref_loader(*args, **kwargs):
+            nonlocal ref_calls
+            ref_calls += 1
+            return orig_ref_loader(*args, **kwargs)
+
+        monkeypatch.setattr(
+            manager_mod, "load_reference_structures", _counting_ref_loader
         )
+        try:
+            refs1 = manager.load_reference_structures(
+                "run_*/ref_*.db",
+                composition=["Pt", "Pt", "Pt"],
+                max_structures=20,
+            )
+            assert ref_calls == 1
 
-        from scgo.metadata.atoms import get_tag
+            from scgo.metadata.atoms import get_tag
 
-        assert len(refs1) == 15
-        assert all(isinstance(a, Atoms) for a in refs1)
-        # Ensure only final-unique-minimum tagged structures were loaded
-        assert all(get_tag(a, "final_unique_minimum", False) for a in refs1)
+            assert len(refs1) == 15
+            assert all(isinstance(a, Atoms) for a in refs1)
+            # Ensure only final-unique-minimum tagged structures were loaded
+            assert all(get_tag(a, "final_unique_minimum", False) for a in refs1)
 
-        refs2 = manager.load_reference_structures(
-            "run_*/ref_*.db",
-            composition=["Pt", "Pt", "Pt"],
-            max_structures=20,
-        )
+            refs2 = manager.load_reference_structures(
+                "run_*/ref_*.db",
+                composition=["Pt", "Pt", "Pt"],
+                max_structures=20,
+            )
+            assert ref_calls == 1  # cache hit
+            assert refs1 is not refs2
+            assert refs1[0] is not refs2[0]
 
-        assert refs1 is refs2
-
-        refs3 = manager.load_reference_structures(
-            "run_*/ref_*.db",
-            composition=["Pt", "Pt", "Pt"],
-            max_structures=20,
-            force_reload=True,
-        )
-
-        assert refs1 is not refs3
-
-        manager.clear_cache()
+            refs3 = manager.load_reference_structures(
+                "run_*/ref_*.db",
+                composition=["Pt", "Pt", "Pt"],
+                max_structures=20,
+                force_reload=True,
+            )
+            assert ref_calls == 2
+            assert len(refs3) == 15
+        finally:
+            manager.clear_cache()
 
     def test_load_previous_run_results_multi_run_integration(self, tmp_path, rng):
         """Loader aggregates minima across multiple run directories."""
@@ -479,39 +525,47 @@ def test_manager_cache_metadata_folded_into_value(tmp_path):
 
 
 @pytest.mark.requires_cache_isolation
-def test_manager_exit_preserves_cache_and_clear_cache_is_scoped(tmp_path):
+def test_manager_exit_preserves_cache_and_clear_cache_is_scoped(tmp_path, monkeypatch):
     """Exiting SCGODatabaseManager preserves cache; clear_cache only clears its base_dir."""
     dir_a = tmp_path / "dir_a"
     dir_b = tmp_path / "dir_b"
     _make_run_with_minima(dir_a, 1)
     _make_run_with_minima(dir_b, 2)
 
+    import scgo.database.manager as manager_mod
+
+    load_calls: list[str] = []
+    orig_loader = manager_mod.load_previous_run_results
+
+    def _spy_loader(*args, **kwargs):
+        load_calls.append(str(kwargs.get("base_output_dir", "")))
+        return orig_loader(*args, **kwargs)
+
+    monkeypatch.setattr(manager_mod, "load_previous_run_results", _spy_loader)
     with SCGODatabaseManager(base_dir=dir_a, enable_caching=True) as mgr_a:
         res_a1 = mgr_a.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
     with SCGODatabaseManager(base_dir=dir_b, enable_caching=True) as mgr_b:
         res_b1 = mgr_b.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+    assert len(load_calls) == 2
 
     # Exiting mgr_b must NOT have wiped mgr_a's (or its own) cached entries.
     mgr_a2 = SCGODatabaseManager(base_dir=dir_a, enable_caching=True)
     mgr_b2 = SCGODatabaseManager(base_dir=dir_b, enable_caching=True)
     try:
-        assert (
-            mgr_a2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
-            is res_a1
-        )
-        assert (
-            mgr_b2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
-            is res_b1
-        )
+        res_a2 = mgr_a2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+        res_b2 = mgr_b2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+        assert len(load_calls) == 2  # both hit cache
+        assert len(res_a2) == len(res_a1) and res_a2 is not res_a1
+        assert len(res_b2) == len(res_b1) and res_b2 is not res_b1
 
         # clear_cache on dir_a wipes dir_a only, leaving dir_b intact.
         mgr_a2.clear_cache()
         res_a3 = mgr_a2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
-        assert res_a3 is not res_a1
-        assert (
-            mgr_b2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
-            is res_b1
-        )
+        assert len(load_calls) == 3  # dir_a reloaded
+        assert len(res_a3) == len(res_a1)
+        res_b3 = mgr_b2.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
+        assert len(load_calls) == 3  # dir_b still cached
+        assert len(res_b3) == len(res_b1)
     finally:
         mgr_a2.clear_cache()
         mgr_b2.clear_cache()
@@ -552,13 +606,17 @@ def test_manager_cache_invalidates_on_wal_write_and_skips_probe_on_hit(
         def _forbid_probe(*args, **kwargs):
             raise AssertionError("SQLite discovery probe should not run on cache hit")
 
-        monkeypatch.setattr(
-            manager_mod, "list_discovered_db_paths_with_run", _forbid_probe
-        )
-        second = manager.load_previous_results(["Pt", "Pt"], current_run_id="run_cur")
-        assert second is first
-
-        monkeypatch.undo()
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                manager_mod.SCGODatabaseManager,
+                "_resolve_discovered_entries",
+                _forbid_probe,
+            )
+            second = manager.load_previous_results(
+                ["Pt", "Pt"], current_run_id="run_cur"
+            )
+            assert len(second) == len(first)
+            assert second is not first
 
         # Hold a reader open so a subsequent WAL write stays in the -wal file
         # without checkpointing the main .db file.

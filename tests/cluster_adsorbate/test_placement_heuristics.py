@@ -14,12 +14,14 @@ from numpy.random import default_rng
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.placement import (
     _intersect_height_window,
+    _pythagorean_site_height_bounds,
     _select_site_type,
     infer_fragment_bond_axis,
     place_fragment_on_cluster,
     place_fragments_on_core,
     radii_derived_height_bounds,
 )
+from scgo.cluster_adsorbate.sites import SurfaceSiteCandidate
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
@@ -202,8 +204,8 @@ def test_radii_bounds_and_height_window_validation() -> None:
         radii_derived_height_bounds(oh, core, anchor_index=0, site_index=5)
     with pytest.raises(SCGOValidationError, match="anchor_index"):
         infer_fragment_bond_axis(oh, anchor_index=-1)
-    assert _intersect_height_window(1.5, 2.5, 3.5, None) == (2.5, 2.5)
-    assert _intersect_height_window(1.5, 2.5, None, 1.0) == (1.5, 1.5)
+    assert _intersect_height_window(1.5, 2.5, 3.5, None) is None
+    assert _intersect_height_window(1.5, 2.5, None, 1.0) is None
 
 
 def test_place_fragments_on_core_mixed_lengths_with_bond_axis() -> None:
@@ -292,3 +294,134 @@ def test_fragment_placement_spans_vertex_edge_and_facet_sites() -> None:
         [batch_counts["vertex"], batch_counts["edge"], batch_counts["facet"]]
     )
     assert int(arr.max() - arr.min()) <= 8
+
+
+def test_balanced_site_sampling_on_fcc111_fcc110_fcc211_and_alloy_slab() -> None:
+    """Site-type-first placement balances top/bridge/hollow across facets and alloy sites."""
+    from ase.build import fcc110, fcc111, fcc211
+
+    from scgo.cluster_adsorbate.sites import planar_layer_site_candidates
+    from scgo.surface.deposition import slab_surface_layer
+    from scgo.utils.geometry_math import pairwise_distances
+    from scgo.utils.site_counts import record_site_type
+
+    cfg = ClusterAdsorbateConfig(max_placement_attempts=300)
+
+    def _sample(slab: Atoms, frag: Atoms, n: int, seed: int, bond_axis=None):
+        layer = slab_surface_layer(slab, axis=2)
+        sites = planar_layer_site_candidates(layer, surface_normal_axis=2)
+        rng = default_rng(seed)
+        counts: dict[str, int] = {}
+        placed_list: list[tuple[str | None, Atoms]] = []
+        for _ in range(n):
+            meta: dict[str, str] = {}
+            placed = place_fragment_on_cluster(
+                slab,
+                frag,
+                rng,
+                cfg,
+                anchor_index=0,
+                bond_axis=bond_axis,
+                site_core=layer,
+                site_candidates=sites,
+                clash_atoms=slab,
+                uses_surface=True,
+                within_structure_site_counts={},
+                batch_site_counts=counts,
+                placement_metadata=meta,
+            )
+            assert placed is not None
+            st = meta.get("site_type")
+            record_site_type(counts, st)
+            placed_list.append((st, placed))
+        return layer, counts, placed_list
+
+    # 1) Cu(110) + H2O / OOH: previously 0/40 hollows; now balanced across all 3 site types
+    cu110 = fcc110("Cu", size=(4, 4, 4), vacuum=10.0)
+    ooh = Atoms("OOH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.35], [0.85, 0.0, 1.85]])
+    for frag, seed in ((molecule("H2O"), 101), (ooh, 202)):
+        _, counts, _ = _sample(cu110, frag, 30, seed)
+        assert set(counts) == {"vertex", "edge", "facet"}
+        assert min(counts.values()) >= 6
+
+    # 2) Cu(111) + CO: samples vertex, bridge, AND both fcc & hcp 3-fold hollows
+    cu111 = fcc111("Cu", size=(4, 4, 3), vacuum=10.0)
+    co = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]])
+    layer111, counts111, placed111 = _sample(cu111, co, 36, 303, bond_axis=(0, 1))
+    assert min(counts111.values()) >= 8
+    top_min_z = float(layer111.positions[:, 2].min())
+    sub_xy = cu111.positions[
+        (cu111.positions[:, 2] < top_min_z - 0.5)
+        & (cu111.positions[:, 2] > top_min_z - 3.0)
+    ].copy()
+    sub_xy[:, 2] = 0.0
+    hollow_subtypes: set[str] = set()
+    for st, placed in placed111:
+        if st == "facet":
+            a_xy = placed.positions[0:1].copy()
+            a_xy[0, 2] = 0.0
+            d_sub = float(
+                np.min(
+                    pairwise_distances(
+                        a_xy, sub_xy, cell=cu111.cell, pbc=cu111.pbc, use_mic=True
+                    )
+                )
+            )
+            hollow_subtypes.add("hcp" if d_sub < 0.6 else "fcc")
+    assert hollow_subtypes == {"fcc", "hcp"}
+
+    # 3) Cu(211) stepped surface + OH: samples all 3 site types
+    _, counts211, _ = _sample(
+        fcc211("Cu", size=(3, 3, 4), vacuum=10.0),
+        oh_template(),
+        30,
+        404,
+        bond_axis=(0, 1),
+    )
+    assert min(counts211.values()) >= 6
+
+    # 4) Pd1Cu15(111) alloy surface: chemical-environment stratification elevates minority Pd
+    alloy = cu111.copy()
+    top_idx = np.flatnonzero(
+        alloy.positions[:, 2] >= float(alloy.positions[:, 2].max()) - 0.5
+    )
+    syms = list(alloy.get_chemical_symbols())
+    syms[int(top_idx[0])] = "Pd"
+    alloy.set_chemical_symbols(syms)
+    alloy_layer, _, placed_alloy = _sample(alloy, co, 60, 505, bond_axis=(0, 1))
+    pd_pos = alloy_layer.positions[
+        alloy_layer.get_chemical_symbols().index(
+            "Pd"
+        ) : alloy_layer.get_chemical_symbols().index("Pd") + 1
+    ]
+    vertex_placed = [p for st, p in placed_alloy if st == "vertex"]
+    pd_hits = sum(
+        1
+        for p in vertex_placed
+        if float(
+            pairwise_distances(
+                p.positions[0:1], pd_pos, cell=alloy.cell, pbc=alloy.pbc, use_mic=True
+            )[0, 0]
+        )
+        < 2.6
+    )
+    assert len(vertex_placed) >= 15
+    assert pd_hits >= 5
+
+
+def test_heteronuclear_bridge_height_window_order_invariant() -> None:
+    cand = SurfaceSiteCandidate(
+        anchor=np.array([0.0, 0.0, 0.0]),
+        normal=np.array([0.0, 0.0, 1.0]),
+        site_type="edge",
+    )
+    pos_ce_o = np.array([[-1.2, 0.0, 0.0], [1.2, 0.0, 0.0]])
+    bounds_ce_o = [(1.8, 3.0), (1.0, 2.2)]
+
+    w1 = _pythagorean_site_height_bounds(cand, pos_ce_o, bounds_ce_o, 0, None, None)
+    w2 = _pythagorean_site_height_bounds(
+        cand, pos_ce_o[::-1], bounds_ce_o[::-1], 0, None, None
+    )
+    assert w1 is not None and w2 is not None
+    assert w1[0] == pytest.approx(w2[0], abs=1e-12)
+    assert w1[1] == pytest.approx(w2[1], abs=1e-12)

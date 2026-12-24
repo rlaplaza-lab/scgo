@@ -638,13 +638,21 @@ def test_is_true_minimum_prefers_analytical_get_hessian_and_mass_scales_auto(
     )
 
 
-def test_is_true_minimum_parallel_matches_serial_and_leaves_no_files() -> None:
+@pytest.mark.requires_multicore
+@pytest.mark.xdist_group(name="no_nested_pool")
+def test_is_true_minimum_parallel_matches_serial_and_leaves_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Concurrent calls across ProcessPoolExecutor workers stay isolated and leave no files."""
+    import tempfile
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     before = set(_vib_leftovers())
 
     serial = [_check_case(case) for case in CASES]
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ProcessPoolExecutor(max_workers=2) as executor:
         parallel = list(executor.map(_check_case, CASES))
 
     assert parallel == serial

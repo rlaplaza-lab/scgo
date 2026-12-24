@@ -223,8 +223,12 @@ relax its surface region:
    )
 
 Add an adsorbate (for example ``OH``) and switch to ``surface_adsorbate`` to
-optimize the top layers plus the fragment. See :doc:`/quickstart` for the full
-adsorbate recipe.
+optimize the top layers plus the fragment. On multimetallic slabs, initial
+candidates keep slot 0 at the input chemical ordering and diversify remaining
+slots across random-permuted, surface-segregated, and partially swapped alloy
+orderings; GA runs also enable ``permutation`` and surface↔subsurface
+``shell_swap`` mutations (plus alloy slab + adsorbate crossover on
+``surface_adsorbate``). See :doc:`/quickstart` for the full adsorbate recipe.
 
 Tuning deposition
 -----------------

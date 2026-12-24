@@ -12,8 +12,10 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
+from ase.calculators.calculator import Calculator
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
+from ase.optimize import FIRE
 
 from scgo.constants import PENALTY_ENERGY
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
@@ -21,10 +23,8 @@ from scgo.metadata.atoms import compute_final_id, ensure_final_id, get_tag, get_
 from scgo.utils.helpers import (
     _assign_penalty_energy,
     adsorbate_primary_cell_shift,
-    auto_niter,
     auto_niter_local_relaxation,
     auto_niter_ts,
-    auto_population_size,
     canonicalize_relaxed_for_storage,
     canonicalize_storage_frame,
     deep_merge_dicts,
@@ -223,112 +223,6 @@ class TestEnsureFinalId:
         atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
         energy = -0.42
         assert ensure_final_id(atoms, energy) == compute_final_id(atoms, energy)
-
-
-class TestAutoNiter:
-    """Tests for auto_niter function."""
-
-    @pytest.mark.parametrize(
-        "composition,expected",
-        [
-            (["Pt"], 27),
-            (["Pt", "Pt"], 41),
-            (["Pt"] * 5, 65),
-            (["Pt"] * 10, 86),
-            (["Pt"] * 20, 109),
-            (["Pt"] * 50, 140),
-        ],
-    )
-    def test_auto_niter_scaling(self, composition: list[str], expected: int) -> None:
-        """auto_niter must match the deterministic log1p scaling exactly."""
-        result = auto_niter(composition)
-        assert result == expected
-        assert result == _reference_auto_scale(
-            composition, base=3, scaling=35, min_val=3, max_val=1000
-        )
-
-    def test_auto_niter_empty_composition(self) -> None:
-        """Empty composition yields n_atoms=1 (not 0), so the base offset applies."""
-        assert auto_niter([]) == 27
-
-    def test_auto_niter_monotonic(self) -> None:
-        """Scaling must be non-decreasing with cluster size."""
-        prev = -1
-        for k in [1, 2, 5, 10, 20, 50]:
-            val = auto_niter(["Pt"] * k)
-            assert val >= prev
-            prev = val
-
-    def test_auto_niter_clipped(self) -> None:
-        """Result stays within [min, max] for extreme compositions."""
-        assert auto_niter(["Pt"]) >= 3
-        assert auto_niter(["Pt"] * 5000) <= 1000
-
-    def test_auto_niter_different_elements(self) -> None:
-        """Test auto_niter with different element types."""
-        compositions = [
-            ["H", "H"],
-            ["Pt", "Au"],
-            ["Pt", "Au", "Pd"],
-            ["H", "He", "Li", "Be"],
-        ]
-
-        for comp in compositions:
-            result = auto_niter(comp)
-            assert isinstance(result, int)
-            assert result > 0
-
-
-class TestAutoPopulationSize:
-    """Tests for auto_population_size function."""
-
-    @pytest.mark.parametrize(
-        "composition,expected",
-        [
-            (["Pt"], 27),
-            (["Pt", "Pt"], 41),
-            (["Pt"] * 5, 65),
-            (["Pt"] * 10, 86),
-            (["Pt"] * 20, 109),
-            (["Pt"] * 50, 140),
-        ],
-    )
-    def test_auto_population_size_scaling(
-        self, composition: list[str], expected: int
-    ) -> None:
-        """auto_population_size shares the same deterministic scaling as auto_niter."""
-        result = auto_population_size(composition)
-        assert result == expected
-        assert result == _reference_auto_scale(
-            composition, base=3, scaling=35, min_val=3, max_val=1000
-        )
-
-    def test_auto_population_size_monotonic(self) -> None:
-        """Scaling must be non-decreasing with cluster size."""
-        prev = -1
-        for k in [1, 2, 5, 10, 20, 50]:
-            val = auto_population_size(["Pt"] * k)
-            assert val >= prev
-            prev = val
-
-    def test_auto_population_size_clipped(self) -> None:
-        """Result stays within [min, max] for extreme compositions."""
-        assert auto_population_size(["Pt"]) >= 3
-        assert auto_population_size(["Pt"] * 5000) <= 1000
-
-    def test_auto_population_size_different_elements(self) -> None:
-        """Test auto_population_size with different element types."""
-        compositions = [
-            ["H", "H"],
-            ["Pt", "Au"],
-            ["Pt", "Au", "Pd"],
-            ["H", "He", "Li", "Be"],
-        ]
-
-        for comp in compositions:
-            result = auto_population_size(comp)
-            assert isinstance(result, int)
-            assert result > 0
 
 
 class TestAutoNiterLocalRelaxation:
@@ -652,6 +546,18 @@ class TestCanonicalizeRelaxedForStorage:
         assert 0 <= ads_com[1] < 1
         assert atoms.positions[0, 2] == pytest.approx(slab_z_before)
 
+    def test_slab_adsorbate_non_pbc_slab_preserves_positions(self) -> None:
+        cell = [[5.5, 0, 0], [0, 4.8, 0], [0, 0, 14.0]]
+        atoms = Atoms(
+            ["Pt", "Pt", "Pt"],
+            positions=[[0.0, 0.0, 8.0], [-0.7, 0.5, 12.0], [0.5, -0.5, 10.5]],
+            cell=cell,
+            pbc=[False, False, False],
+        )
+        before = atoms.positions.copy()
+        canonicalize_relaxed_for_storage(atoms, surface_mode=True, n_slab=1)
+        np.testing.assert_allclose(atoms.positions, before, atol=1e-12)
+
 
 class TestCanonicalizeSlabAdsorbateFrame:
     """Rigid lattice shift for slab+adsorbate under in-plane PBC."""
@@ -876,3 +782,69 @@ def test_logging_fixes_bool_verbosity_filelock_warnings_and_stdout_filter(
     assert "keep axxb" in out
     assert "[a.*b]" not in out
     assert len(captured) == 1
+
+
+def test_combine_atoms_tag_bag_isolation_deep_data_detach_and_stale_tag_strip() -> None:
+    """detach_atoms_info deep-copies data; concatenate isolates bags and strips stale DB tags."""
+    from scgo.metadata.atoms import set_tags
+    from scgo.utils.combine_atoms import (
+        concatenate_inherit_cell_pbc,
+        detach_atoms_info,
+    )
+
+    base = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[10, 10, 10])
+    set_tags(
+        base,
+        adsorbate_site_type="top",
+        raw_score=5.0,
+        potential_energy=-5.0,
+        final_id="stale-fid",
+        relaxed=True,
+    )
+    base.info["data"] = {"nested": [1, 2]}
+    mob = Atoms("O", positions=[[0, 0, 2.0]])
+
+    c1 = concatenate_inherit_cell_pbc(base, mob)
+    c2 = concatenate_inherit_cell_pbc(base, mob)
+    set_tags(c1, adsorbate_site_type="bridge")
+    assert get_tag(base, "adsorbate_site_type") == "top"
+    assert get_tag(c2, "adsorbate_site_type") == "top"
+
+    for stale_key in ("raw_score", "potential_energy", "final_id", "relaxed"):
+        assert get_tag(c1, stale_key) is None
+        assert get_tag(base, stale_key) is not None
+
+    copied = base.copy()
+    detach_atoms_info(copied)
+    copied.info["data"]["nested"].append(3)
+    assert base.info["data"]["nested"] == [1, 2]
+
+
+def test_perform_local_relaxation_guards_non_finite_energies(pt2_atoms: Atoms) -> None:
+    class _NonFiniteCalc(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def __init__(self, energy: float) -> None:
+            super().__init__()
+            self._energy = energy
+
+        def calculate(
+            self,
+            atoms: Atoms | None = None,
+            properties: list[str] | None = None,
+            system_changes: list[str] | None = None,
+        ) -> None:
+            super().calculate(atoms, properties, system_changes)
+            assert atoms is not None
+            self.results = {
+                "energy": self._energy,
+                "forces": np.zeros((len(atoms), 3), dtype=float),
+            }
+
+    for bad_energy in (float("nan"), float("inf")):
+        relaxed = pt2_atoms.copy()
+        e_out = perform_local_relaxation(
+            relaxed, _NonFiniteCalc(bad_energy), FIRE, 0.05, 0
+        )
+        assert e_out == pytest.approx(PENALTY_ENERGY)
+        assert get_tag(relaxed, "relax_converged") is False

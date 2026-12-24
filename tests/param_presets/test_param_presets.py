@@ -9,17 +9,21 @@ import pytest
 from ase.build import fcc111
 
 import scgo.param_presets as param_presets_module
-from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
+from scgo.constants import DEFAULT_NEB_TANGENT_METHOD, SURFACE_GA_MIN_LOCAL_RELAX_STEPS
 from scgo.exceptions import SCGOValidationError
+from scgo.pair_selection_defaults import resolve_max_endpoint_mismatch
 from scgo.param_presets import (
     TS_DEFAULTS_BY_SYSTEM_TYPE,
+    _apply_low_effort_ga_budget,
+    _get_base_ga_benchmark_params,
     get_default_params,
+    get_diversity_params,
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
+    get_minimal_ga_params,
     get_torchsim_ga_params,
     get_ts_defaults,
     get_ts_search_params,
-    low_effort_neb_steps,
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import SYSTEM_TYPE_POLICIES, SystemType, get_system_policy
@@ -34,6 +38,29 @@ def _stub_mace_torchsim(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "scgo.utils.torchsim_policy._require_torchsim_mace", lambda: None
     )
+
+
+@pytest.fixture
+def _stub_default_mace_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub ``_load_default_mace_model`` so relaxer presets run without downloading weights."""
+    import torch
+    from torch_sim.models.interface import ModelInterface
+
+    from scgo.calculators import torchsim_helpers as th
+
+    class _DummyMace(ModelInterface):  # type: ignore[misc]
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = torch.device("cpu")
+            self._dtype = torch.float64
+            self._compute_stress = False
+            self._compute_forces = True
+
+        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
+            _ = kwargs
+            return {"energy": torch.zeros(state.n_systems)}
+
+    monkeypatch.setattr(th, "_load_default_mace_model", lambda *_a, **_k: _DummyMace())
 
 
 def _surface_config_for_test(*, slab_target: bool = False) -> SurfaceSystemConfig:
@@ -69,9 +96,6 @@ def test_ts_defaults_match_system_policy_align_and_mic(
     assert defaults["neb_align_endpoints"] is True
     assert defaults["neb_interpolation_mic"] is policy.neb_force_mic
     assert defaults["neb_surface_cell_remap"] is policy.neb_surface_cell_remap
-    assert (
-        defaults["neb_surface_lattice_rotation"] is policy.neb_surface_lattice_rotation
-    )
 
 
 def test_ts_defaults_keys_match_system_type_policies() -> None:
@@ -131,7 +155,6 @@ def test_coerce_sparse_ts_params_falls_back_to_per_system_defaults(
         "neb_interpolation_method",
         "neb_tangent_method",
         "neb_surface_cell_remap",
-        "neb_surface_lattice_rotation",
         "neb_surface_max_lattice_shift",
         "max_endpoint_mismatch",
     ):
@@ -199,11 +222,9 @@ def test_ts_defaults_expose_promoted_thresholds() -> None:
             assert d["neb_max_spurious_barrier"] == 12.0
             assert d["max_endpoint_mismatch"] == "auto"
             assert d["neb_prescreen_clash_distance"] == pytest.approx(0.4)
-            assert d["neb_surface_lattice_rotation"] is False
         elif system_type == "surface_cluster":
             assert d["neb_max_spurious_barrier"] == 12.0
             assert d["max_endpoint_mismatch"] == "auto"
-            assert d["neb_surface_lattice_rotation"] is False
         elif system_type == "gas_cluster":
             assert d["neb_max_spurious_barrier"] == 8.0
             assert d["max_endpoint_mismatch"] is None
@@ -249,9 +270,10 @@ def test_ts_search_params_allow_cluster_fragmentation_for_surface_regimes() -> N
 def test_low_effort_surface_cluster_ts_defaults_match_example_path() -> None:
     """Example ``surface_cluster`` TS must keep production physics, not recover knobs.
 
-    ``example_pt5_graphite`` only overrides ``max_pairs`` / ``connectivity_factor``.
-    Fragmentation + endpoint mismatch must already be on so low-effort NEBs can
-    converge without a separate loosened re-run.
+    ``example_pt5_graphite`` uses the low-effort preset directly at default
+    ``CONNECTIVITY_FACTOR``. Fragmentation, endpoint mismatch, and ``neb_steps``
+    must match production so low-effort NEBs converge cleanly without per-example
+    overrides.
     """
     cfg = _surface_config_for_test()
     production = get_ts_search_params(system_type="surface_cluster", surface_config=cfg)
@@ -261,7 +283,6 @@ def test_low_effort_surface_cluster_ts_defaults_match_example_path() -> None:
     assert low["allow_cluster_fragmentation"] is True
     assert low["max_endpoint_mismatch"] == "auto"
     assert low["neb_max_spurious_barrier"] == pytest.approx(12.0)
-    assert low["neb_surface_lattice_rotation"] is False
     assert (
         low["neb_prescreen_clash_distance"]
         == production["neb_prescreen_clash_distance"]
@@ -269,7 +290,8 @@ def test_low_effort_surface_cluster_ts_defaults_match_example_path() -> None:
     assert low["neb_climb"] is True
     assert low["neb_fmax"] == pytest.approx(production["neb_fmax"])
     assert low["neb_n_images"] == production["neb_n_images"]
-    assert isinstance(low["neb_steps"], int) and low["neb_steps"] >= 1000
+    assert low["neb_steps"] == "auto"
+    assert low["torchsim_max_steps"] == "auto"
 
 
 def test_adsorbate_ts_presets_enable_climb_and_mismatch_gate() -> None:
@@ -318,12 +340,10 @@ def test_adsorbate_ts_presets_enable_climb_and_mismatch_gate() -> None:
     assert surf["pair_core_rms_max"] == "auto"
     assert surf["pair_score_gap_center"] == "auto"
     assert surf["neb_surface_cell_remap"] is True
-    assert surf["neb_surface_lattice_rotation"] is False
 
     bare_ads = get_ts_search_params(system_type="surface_adsorbate", surface_config=cfg)
     assert bare_ads["max_endpoint_mismatch"] == "auto"
     assert bare_ads["neb_climb"] is True
-    assert bare_ads["neb_surface_lattice_rotation"] is False
 
 
 @pytest.mark.parametrize(
@@ -394,7 +414,7 @@ def test_coerce_ts_surface_config_defaults_to_none(_stub_mace_torchsim: None) ->
 
 def test_coerce_ts_requires_valid_system_type() -> None:
     ts = get_ts_search_params(system_type="gas_cluster")
-    with pytest.raises(SCGOValidationError, match="Unsupported system_type"):
+    with pytest.raises(SCGOValidationError, match="Unknown system_type"):
         coerce_ts_params_to_runner_kwargs(
             ts,
             system_type="not_a_real_type",  # type: ignore[arg-type]
@@ -431,7 +451,6 @@ def test_ts_search_surface_regime_mic_and_fmax(_stub_mace_torchsim: None) -> Non
     assert kwargs["torchsim_params"]["max_steps"] == "auto"
     assert kwargs["neb_align_endpoints"] is True
     assert kwargs["neb_surface_cell_remap"] is True
-    assert kwargs["neb_surface_lattice_rotation"] is False
     assert kwargs["parallel_neb_max_batch_atoms"] is None
     assert "expected_max_atoms" not in kwargs["torchsim_params"]
     assert "max_atoms_to_try" not in kwargs["torchsim_params"]
@@ -624,16 +643,14 @@ def test_production_style_mace_go_ts_surface_has_surface_config(
     )
 
 
-@pytest.mark.slow
 @pytest.mark.requires_mace
-def test_get_torchsim_ga_params_relaxer_uses_calculator_mace_model_name() -> None:
+def test_get_torchsim_ga_params_relaxer_uses_calculator_mace_model_name(
+    _stub_default_mace_model: None,
+) -> None:
     """TorchSim relaxer must use the same MACE name as ``calculator_kwargs``."""
-    try:
-        p = get_torchsim_ga_params(
-            system_type="gas_cluster", seed=11, model_name="mace_mp_small"
-        )
-    except Exception as exc:  # pragma: no cover - environment-dependent torch/mace load
-        pytest.skip(f"TorchSim model load unavailable in this env: {exc}")
+    p = get_torchsim_ga_params(
+        system_type="gas_cluster", seed=11, model_name="mace_mp_small"
+    )
     assert p["calculator_kwargs"]["model_name"] == "mace_mp_small"
     assert "dispersion_xc" not in p["calculator_kwargs"]
     relaxer = p["optimizer_params"]["ga"]["relaxer"]
@@ -641,13 +658,11 @@ def test_get_torchsim_ga_params_relaxer_uses_calculator_mace_model_name() -> Non
     assert relaxer.dispersion_xc is None
 
 
-@pytest.mark.slow
 @pytest.mark.requires_mace
-def test_get_torchsim_ga_params_default_relaxer_matches_default_model() -> None:
-    try:
-        p = get_torchsim_ga_params(system_type="gas_cluster", seed=3)
-    except Exception as exc:  # pragma: no cover - environment-dependent torch/mace load
-        pytest.skip(f"TorchSim model load unavailable in this env: {exc}")
+def test_get_torchsim_ga_params_default_relaxer_matches_default_model(
+    _stub_default_mace_model: None,
+) -> None:
+    p = get_torchsim_ga_params(system_type="gas_cluster", seed=3)
     assert p["calculator_kwargs"].get("model_name") == "mace_matpes_0"
     assert p["calculator_kwargs"].get("dispersion_xc") == "r2scan"
     relaxer = p["optimizer_params"]["ga"]["relaxer"]
@@ -656,8 +671,8 @@ def test_get_torchsim_ga_params_default_relaxer_matches_default_model() -> None:
 
 
 @pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
-def test_low_effort_ts_params_only_shrink_step_budget(system_type: SystemType) -> None:
-    """The low-effort TS preset must change budgets, never NEB physics."""
+def test_low_effort_ts_params_only_shrink_pair_budget(system_type: SystemType) -> None:
+    """The low-effort TS preset must cap max_pairs, never NEB convergence physics."""
     production = _ts_search_params_for(system_type)
     policy = get_system_policy(system_type)
     if policy.uses_surface:
@@ -670,7 +685,7 @@ def test_low_effort_ts_params_only_shrink_step_budget(system_type: SystemType) -
     else:
         low = get_low_effort_ts_search_params(system_type=system_type)
 
-    budget_keys = {"neb_steps", "torchsim_max_steps", "write_timing_json"}
+    budget_keys = {"max_pairs", "write_timing_json"}
     for key, expected in production.items():
         if key in budget_keys:
             continue
@@ -679,17 +694,10 @@ def test_low_effort_ts_params_only_shrink_step_budget(system_type: SystemType) -
             f"{low[key]!r} != {expected!r}"
         )
     assert low["write_timing_json"] is False
-    # max_pairs stays uncapped: it is the caller's cost lever.
-    assert low["max_pairs"] is None
-
-
-@pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
-def test_low_effort_neb_steps_are_floored_and_reduced(system_type: SystemType) -> None:
-    """Low-effort NEB budgets pin every 'auto' production preset to the convergence floor."""
-    steps = low_effort_neb_steps(system_type)
-    floor = param_presets_module._LOW_EFFORT_NEB_FLOOR
+    assert low["max_pairs"] == param_presets_module._LOW_EFFORT_TS_MAX_PAIRS
+    assert low["neb_steps"] == "auto"
+    assert low["torchsim_max_steps"] == "auto"
     assert get_ts_defaults(system_type)["neb_steps"] == "auto"
-    assert steps == floor
 
 
 @pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
@@ -712,21 +720,19 @@ def test_low_effort_ts_params_surface_config_required() -> None:
         get_low_effort_ts_search_params(system_type="surface_cluster")
 
 
-@pytest.mark.slow
 @pytest.mark.requires_mace
 @pytest.mark.parametrize(
     "system_type", ["gas_cluster", "gas_cluster_adsorbate", "surface_cluster"]
 )
-def test_low_effort_ga_params_shrink_budget_only(system_type: SystemType) -> None:
+def test_low_effort_ga_params_shrink_budget_only(
+    system_type: SystemType, _stub_default_mace_model: None
+) -> None:
     """The low-effort GA preset must only shrink the search budget."""
     kwargs: dict[str, Any] = {"system_type": system_type, "seed": 7}
     if get_system_policy(system_type).uses_surface:
         kwargs["surface_config"] = _surface_config_for_test()
-    try:
-        production = get_torchsim_ga_params(**kwargs)
-        low = get_low_effort_torchsim_ga_params(**kwargs)
-    except Exception as exc:  # pragma: no cover - environment-dependent model load
-        pytest.skip(f"TorchSim model load unavailable in this env: {exc}")
+    production = get_torchsim_ga_params(**kwargs)
+    low = get_low_effort_torchsim_ga_params(**kwargs)
 
     assert low["calculator"] == production["calculator"]
     assert low["calculator_kwargs"] == production["calculator_kwargs"]
@@ -736,12 +742,17 @@ def test_low_effort_ga_params_shrink_budget_only(system_type: SystemType) -> Non
     assert ga["niter"] == param_presets_module._LOW_EFFORT_GA_NITER
     assert ga["population_size"] == param_presets_module._LOW_EFFORT_GA_POPULATION_SIZE
     expected_local = (
-        param_presets_module._LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
-        if system_type == "gas_cluster_adsorbate"
-        else param_presets_module._LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
+        SURFACE_GA_MIN_LOCAL_RELAX_STEPS
+        if get_system_policy(system_type).uses_surface
+        else (
+            param_presets_module._LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
+            if system_type == "gas_cluster_adsorbate"
+            else param_presets_module._LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
+        )
     )
     assert ga["niter_local_relaxation"] == expected_local
-    assert ga["n_jobs_population_init"] == 1
+    assert low["n_jobs"] == 1
+    assert ga["n_jobs_population_init"] is None
     assert ga["early_stopping_niter"] == 0
     assert ga["write_timing_json"] is False
     assert ga["detailed_timing"] is False
@@ -755,17 +766,15 @@ def test_low_effort_ga_params_shrink_budget_only(system_type: SystemType) -> Non
     )
 
 
-@pytest.mark.slow
 @pytest.mark.requires_mace
-def test_low_effort_ga_params_surface_local_relaxation_is_clamped_up() -> None:
+def test_low_effort_ga_params_surface_local_relaxation_is_clamped_up(
+    _stub_default_mace_model: None,
+) -> None:
     """Surface GO keeps production-strength local relaxation despite the low budget."""
     cfg = _surface_config_for_test()
-    try:
-        params = get_low_effort_torchsim_ga_params(
-            system_type="surface_cluster", surface_config=cfg, seed=5
-        )
-    except Exception as exc:  # pragma: no cover - environment-dependent model load
-        pytest.skip(f"TorchSim model load unavailable in this env: {exc}")
+    params = get_low_effort_torchsim_ga_params(
+        system_type="surface_cluster", surface_config=cfg, seed=5
+    )
 
     prepared = prepare_algorithm_kwargs(
         dict(params["optimizer_params"]["ga"]),
@@ -895,3 +904,59 @@ def test_torchsim_params_rejects_non_dict(bad_tsp: Any) -> None:
     ts["torchsim_params"] = bad_tsp
     with pytest.raises(SCGOValidationError, match="torchsim_params must be a dict"):
         coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
+
+
+def test_presets_leave_slot_knobs_unset_for_top_level_inheritance() -> None:
+    minimal = get_minimal_ga_params()
+    assert minimal["n_jobs"] == 1
+    assert minimal["optimizer_params"]["ga"]["n_jobs_population_init"] is None
+    assert minimal["optimizer_params"]["ga"]["n_jobs_offspring"] is None
+
+    low = _get_base_ga_benchmark_params(7)
+    _apply_low_effort_ga_budget(low, system_type="gas_cluster")
+    assert low["n_jobs"] == 1
+    assert low["optimizer_params"]["ga"]["n_jobs_population_init"] is None
+    assert low["optimizer_params"]["ga"]["n_jobs_offspring"] is None
+
+    div = get_diversity_params("run_*/ga_go.db")
+    assert div["diversity_reference_db"] == "run_*/ga_go.db"
+    assert div["optimizer_params"]["ga"]["diversity_reference_db"] is None
+    assert div["optimizer_params"]["ga"]["diversity_update_interval"] is None
+    assert div["optimizer_params"]["ga"]["diversity_max_references"] is None
+
+
+def test_initialize_ts_params_merges_partial_calculator_kwargs() -> None:
+    ts = initialize_ts_params(
+        {"calculator": "MACE", "calculator_kwargs": {"device": "cpu"}},
+        system_type="gas_cluster",
+    )
+    assert ts["calculator_kwargs"]["device"] == "cpu"
+    assert "model_name" in ts["calculator_kwargs"]
+
+
+def test_targeted_ts_mode_preserves_explicit_none_pair_gate() -> None:
+    ts = get_ts_search_params(calculator="EMT", system_type="gas_cluster_adsorbate")
+    ts["use_torchsim"] = False
+    ts["use_parallel_neb"] = False
+    ts["ts_target_mode"] = "adsorbate_repositioning"
+    ts["pair_ads_hop_max"] = None
+    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster_adsorbate")
+    assert kwargs["pair_ads_hop_max"] is None
+
+
+def test_resolve_max_endpoint_mismatch_none_system_type() -> None:
+    assert resolve_max_endpoint_mismatch("auto", system_type=None) is None
+
+
+def test_get_ts_search_params_rejects_bool_seed() -> None:
+    with pytest.raises(SCGOValidationError):
+        get_ts_search_params(system_type="gas_cluster", seed=True)  # type: ignore[arg-type]
+
+
+def test_coerce_ts_params_omits_absent_passthrough_keys() -> None:
+    kwargs = coerce_ts_params_to_runner_kwargs(
+        {"calculator": "EMT", "use_torchsim": False},
+        system_type="gas_cluster",
+    )
+    assert "similarity_tolerance" not in kwargs
+    assert "n_images" not in kwargs

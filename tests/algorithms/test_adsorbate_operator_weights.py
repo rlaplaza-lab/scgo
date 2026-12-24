@@ -71,7 +71,6 @@ def test_adsorbate_operator_selector_assigns_weight_to_partitioned_ops() -> None
         n_to_optimize=5,
         blmin=blmin,
         rng=default_rng(0),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
         adsorbate_fragment_template=[tmpl[-2:]],
@@ -116,7 +115,6 @@ def test_surface_cluster_adsorbate_selector_splits_in_plane_slide_budget() -> No
         n_to_optimize=5,
         blmin=blmin,
         rng=default_rng(0),
-        use_adaptive=True,
         system_type="surface_cluster_adsorbate",
         n_slab=len(slab),
         adsorbate_definition=ads,
@@ -157,7 +155,6 @@ def test_surface_cluster_adsorbate_registers_whole_mobile_slide_and_rotate() -> 
         n_to_optimize=5,
         blmin=blmin,
         rng=default_rng(0),
-        use_adaptive=True,
         system_type="surface_cluster_adsorbate",
         n_slab=len(slab),
         adsorbate_definition=ads,
@@ -182,7 +179,6 @@ def test_rotational_operator_targets_core_only_for_partition() -> None:
         n_to_optimize=4,
         blmin=blmin,
         rng=default_rng(2),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
         adsorbate_fragment_template=[tmpl[-2:]],
@@ -202,7 +198,6 @@ def test_zero_weights_uniform_fallback() -> None:
         n_to_optimize=3,
         blmin=blmin,
         rng=default_rng(0),
-        use_adaptive=True,
     )
     adaptive = get_adaptive_mutation_config(comp, use_adaptive=True)
     adaptive["operator_weights"] = dict.fromkeys(name_map, 0.0)

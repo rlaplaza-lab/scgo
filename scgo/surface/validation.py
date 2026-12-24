@@ -2,47 +2,62 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 from collections.abc import Iterable
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import wrap_positions
 from scipy.spatial import cKDTree
 
 from scgo.cluster_adsorbate.validation import validate_adsorbate_fragment_integrity
+from scgo.constants import DEFAULT_VDW_STACKING_SCALE
 from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.initialization.atomic_radii import (
-    covalent_surface_layer_thickness,
     get_covalent_radius,
     pair_vdw_threshold,
 )
-from scgo.initialization.geometry_helpers import validate_cluster_structure
+from scgo.initialization.geometry_helpers import (
+    find_connected_components,
+    validate_cluster_structure,
+)
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
 )
 from scgo.metadata.atoms import get_tag
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.layers import (
+    resolve_layer_cluster_threshold,
+    slab_exposed_top_layer_indices,
+)
 from scgo.system_types import validate_connectivity_policy
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     bond_threshold_cross_matrix,
+    effective_clash_factor,
     format_connectivity_factor,
+    max_pair_bond_threshold,
     normalize_connectivity_factor,
 )
 from scgo.system_types.structure_validation import StructureValidationPolicy
-from scgo.utils.combine_atoms import (
-    slab_surface_extreme,
-    top_layer_indices,
+from scgo.utils.combine_atoms import slab_surface_extreme
+from scgo.utils.geometry_math import (
+    BoundedLRUCache,
+    expand_periodic_images,
+    in_plane_mic_distance_sq,
+    pairwise_distances,
+    wrap_periodic_positions,
 )
-from scgo.utils.geometry_math import in_plane_mic_distance_sq
 
-_DISPERSION_STACKING_VDW_SCALE: float = 1.25
+_VDW_TEMPLATE_STRAIN_FACTOR: float = 1.15
+_STERIC_FUSION_FLOOR: float = 0.50
+_VDW_2D_SHEET_ELEMENTS: frozenset[str] = frozenset({"B", "C", "N"})
+_VDW_SLAB_CACHE: BoundedLRUCache[tuple, tuple[bool, float | None]] = BoundedLRUCache(
+    maxsize=64
+)
 
 
 def _symbols_tag_list(value: object) -> list[str]:
@@ -201,9 +216,9 @@ def _slab_surface_layer_indices(
     n_slab: int,
     *,
     surface_normal_axis: int,
-    thickness: float | None = None,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> list[int]:
-    """Indices of slab atoms within one covalent diameter of the top surface."""
+    """Indices of atoms in the exposed top slab layer along ``surface_normal_axis``."""
     pos = combined.get_positions()
     if n_slab <= 0 or len(pos) == 0:
         return []
@@ -211,11 +226,11 @@ def _slab_surface_layer_indices(
         raise SCGOValidationError(
             f"_slab_surface_layer_indices: n_slab={n_slab} exceeds len(combined)={len(pos)}"
         )
-    if thickness is None:
-        thickness = covalent_surface_layer_thickness(
-            combined.get_chemical_symbols()[:n_slab]
-        )
-    return top_layer_indices(pos[:n_slab], surface_normal_axis, thickness=thickness)
+    return slab_exposed_top_layer_indices(
+        combined[:n_slab],
+        surface_normal_axis,
+        threshold=layer_cluster_threshold_ang,
+    )
 
 
 def _mobile_indices_touch_slab(
@@ -227,6 +242,8 @@ def _mobile_indices_touch_slab(
     use_mic: bool,
     surface_normal_axis: int,
     stacking_cutoff_a: float | None = None,
+    compute_min_dist: bool = True,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> tuple[bool, float]:
     """Whether any mobile atom contacts the slab top layer.
 
@@ -248,6 +265,7 @@ def _mobile_indices_touch_slab(
         combined,
         n_slab,
         surface_normal_axis=surface_normal_axis,
+        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
     mobile_indices = [int(i) for i in mobile_global_indices]
     if not slab_indices or not mobile_indices:
@@ -271,41 +289,6 @@ def _mobile_indices_touch_slab(
         else None
     )
 
-    # cKDTree over the top slab layer; wrap and expand by MIC images when needed.
-    cell = np.asarray(combined.cell, dtype=float)
-    pbc = np.asarray(combined.pbc, dtype=bool)
-    effective_pbc = pbc & (np.linalg.norm(cell, axis=1) > 1e-12)
-    if use_mic and bool(effective_pbc.any()):
-        work_cell = cell.copy()
-        pbc_axes = [k for k in range(3) if effective_pbc[k]]
-        if len(pbc_axes) == 2:
-            from scgo.utils.geometry_math import gauss_reduce_2d_vectors
-
-            red_vecs, _ = gauss_reduce_2d_vectors(work_cell[pbc_axes])
-            work_cell[pbc_axes[0]] = red_vecs[0]
-            work_cell[pbc_axes[1]] = red_vecs[1]
-        slab_query_pos = wrap_positions(slab_pos, work_cell, pbc=effective_pbc)
-        mob_query_pos = wrap_positions(mob_pos, work_cell, pbc=effective_pbc)
-        shifts = np.asarray(
-            list(
-                itertools.product(
-                    *(range(-1, 2) if effective_pbc[k] else (0,) for k in range(3))
-                )
-            ),
-            dtype=float,
-        )
-        disps = shifts @ work_cell
-        slab_tree_pos = (slab_query_pos[None, :, :] + disps[:, None, :]).reshape(-1, 3)
-        slab_tree_j = np.tile(np.arange(len(slab_query_pos), dtype=int), len(shifts))
-    else:
-        slab_tree_pos = slab_pos
-        mob_query_pos = mob_pos
-        slab_tree_j = np.arange(len(slab_pos), dtype=int)
-
-    tree = cKDTree(slab_tree_pos)
-    nearest, _nn = tree.query(mob_query_pos)
-    nearest = np.atleast_1d(np.asarray(nearest, dtype=float))
-    min_dist = float(np.min(nearest)) if len(nearest) else float("inf")
     pair_thresholds = bond_threshold_cross_matrix(
         r_mobile, sym_mobile, r_slab, sym_slab, cf
     )
@@ -314,6 +297,27 @@ def _mobile_indices_touch_slab(
         if pair_thresholds.size
         else np.zeros(len(mobile_indices))
     )
+    max_query_radius = float(np.max(query_radii)) if query_radii.size else 0.0
+    max_cutoff = (
+        max(max_query_radius, stack_cut) if stack_cut is not None else max_query_radius
+    )
+
+    # cKDTree over the top slab layer; wrap and expand via altitude-aware MIC stencil.
+    if use_mic:
+        slab_tree_pos, n_images, work_cell, eff_pbc, has_pbc = expand_periodic_images(
+            slab_pos,
+            combined.cell,
+            combined.pbc,
+            max_cutoff=max_cutoff if max_cutoff > 0.0 else None,
+        )
+        mob_query_pos = wrap_periodic_positions(mob_pos, work_cell, eff_pbc, has_pbc)
+        slab_tree_j = np.tile(np.arange(len(slab_pos), dtype=int), n_images)
+    else:
+        slab_tree_pos = slab_pos
+        mob_query_pos = mob_pos
+        slab_tree_j = np.arange(len(slab_pos), dtype=int)
+
+    tree = cKDTree(slab_tree_pos)
     neighbors = tree.query_ball_point(mob_query_pos, r=query_radii)
     touched = False
     for i_local, neighs in enumerate(neighbors):
@@ -327,9 +331,33 @@ def _mobile_indices_touch_slab(
         if np.any(dists <= pair_thresholds[i_local, orig_j]):
             touched = True
             break
-    if not touched and stack_cut is not None and min_dist <= stack_cut:
-        touched = True
+    if compute_min_dist or (not touched and stack_cut is not None):
+        nearest, _nn = tree.query(mob_query_pos)
+        nearest = np.atleast_1d(np.asarray(nearest, dtype=float))
+        min_dist = float(np.min(nearest)) if len(nearest) else float("inf")
+        if not touched and stack_cut is not None and min_dist <= stack_cut:
+            touched = True
+    else:
+        min_dist = float("inf")
     return touched, min_dist
+
+
+def _vdw_stacking_ceiling(
+    syms_a: Iterable[str],
+    syms_b: Iterable[str],
+    *,
+    interlayer_d: float | None = None,
+) -> float:
+    max_vdw_pair = max(
+        pair_vdw_threshold(sa, sb, scale=DEFAULT_VDW_STACKING_SCALE)
+        for sa in syms_a
+        for sb in syms_b
+    )
+    if interlayer_d is not None and np.isfinite(interlayer_d) and interlayer_d > 0.0:
+        return float(
+            max(max_vdw_pair, float(interlayer_d) * _VDW_TEMPLATE_STRAIN_FACTOR)
+        )
+    return float(max_vdw_pair)
 
 
 def layer_stacking_cutoff_from_template(
@@ -339,6 +367,7 @@ def layer_stacking_cutoff_from_template(
     surface_normal_axis: int,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     use_mic: bool,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> float | None:
     """Alvarez vdW dispersion stacking cutoff for layered crystals, or ``None``.
 
@@ -357,18 +386,172 @@ def layer_stacking_cutoff_from_template(
         connectivity_factor=connectivity_factor,
         use_mic=use_mic,
         surface_normal_axis=surface_normal_axis,
+        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
     if touches or not np.isfinite(min_d) or min_d <= 0.0:
         return None
     symbols = slab.get_chemical_symbols()
-    fixed_syms = set(symbols[:n_fixed])
-    mobile_syms = set(symbols[n_fixed:])
-    max_vdw_pair = max(
-        pair_vdw_threshold(sa, sb, scale=_DISPERSION_STACKING_VDW_SCALE)
-        for sa in fixed_syms
-        for sb in mobile_syms
+    return _vdw_stacking_ceiling(
+        set(symbols[:n_fixed]),
+        set(symbols[n_fixed:]),
+        interlayer_d=float(min_d),
     )
-    return float(max(max_vdw_pair, float(min_d) * 1.15))
+
+
+def _detect_vdw_layered_slab(
+    slab: Atoms,
+    *,
+    surface_normal_axis: int,
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
+    use_mic: bool,
+    layer_cluster_threshold_ang: float | str | None = "auto",
+) -> tuple[bool, float | None]:
+    """Return ``(is_vdw_slab, interlayer_min_dist)`` for ``slab`` (LRU-cached)."""
+    n_slab = len(slab)
+    if n_slab <= 1:
+        return False, None
+
+    cf = normalize_connectivity_factor(connectivity_factor)
+    resolved_thresh = resolve_layer_cluster_threshold(layer_cluster_threshold_ang)
+    cache_key = (
+        slab.get_positions().tobytes(),
+        slab.get_atomic_numbers().tobytes(),
+        np.asarray(slab.cell, dtype=float).tobytes(),
+        tuple(bool(p) for p in slab.pbc),
+        int(surface_normal_axis),
+        cf,
+        bool(use_mic),
+        resolved_thresh,
+    )
+    cached = _VDW_SLAB_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    result: tuple[bool, float | None] = (False, None)
+    components = find_connected_components(
+        slab, connectivity_factor=cf, use_mic=use_mic
+    )
+    coords = slab.get_positions()[:, surface_normal_axis]
+    if len(components) >= 2:
+        comp_intervals = sorted(
+            (
+                (
+                    float(np.min(coords[idxs])),
+                    float(np.max(coords[idxs])),
+                    idxs,
+                )
+                for idxs in components.values()
+                if idxs
+            ),
+            key=lambda item: (item[0], item[1]),
+        )
+        bands: list[tuple[float, float, list[int]]] = []
+        for z_lo, z_hi, idxs in comp_intervals:
+            if bands and z_lo <= bands[-1][1] + 1e-6:
+                prev_lo, prev_hi, prev_idxs = bands[-1]
+                bands[-1] = (prev_lo, max(prev_hi, z_hi), prev_idxs + list(idxs))
+            else:
+                bands.append((z_lo, z_hi, list(idxs)))
+        if len(bands) >= 2:
+            top_band = bands[-1][2]
+            below_idx = [i for _, _, b_idxs in bands[:-1] for i in b_idxs]
+            reordered = slab[below_idx + top_band]
+            n_below = len(below_idx)
+            touches, min_d = _mobile_indices_touch_slab(
+                reordered,
+                n_below,
+                range(n_below, n_slab),
+                connectivity_factor=cf,
+                use_mic=use_mic,
+                surface_normal_axis=surface_normal_axis,
+                layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+            )
+            if not touches and np.isfinite(min_d) and min_d > 0.0:
+                result = (True, float(min_d))
+            return _VDW_SLAB_CACHE.put(cache_key, result)
+
+    # Monolayer 2D van der Waals sheet (e.g. graphene, N-doped graphene, h-BN).
+    if n_slab >= 4:
+        symbols = set(slab.get_chemical_symbols())
+        span = float(np.max(coords) - np.min(coords))
+        if symbols <= _VDW_2D_SHEET_ELEMENTS and span <= 0.5:
+            result = (True, None)
+    return _VDW_SLAB_CACHE.put(cache_key, result)
+
+
+def resolve_slab_stacking_cutoff(
+    slab: Atoms,
+    *,
+    surface_normal_axis: int,
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
+    use_mic: bool,
+    mobile_symbols: Iterable[str] | None = None,
+    adsorption_height_min: float | None = None,
+    adsorption_height_max: float | None = None,
+    is_vdw_layered: bool | None = None,
+    vdw_interlayer_min_d: float | None = None,
+    top_symbols: Iterable[str] | None = None,
+    layer_cluster_threshold_ang: float | str | None = "auto",
+) -> float | None:
+    """Species-aware Alvarez vdW stacking cutoff for physisorbed/vdW-supported deposits.
+
+    Returns ``None`` when standard covalent slab contact applies (metallic /
+    covalent slabs without physisorbed height overrides). Returns a positive
+    Alvarez vdW contact ceiling (Å) when either:
+
+    1. The slab itself is vdW-layered (interlayer spacing exceeds covalent
+       bonding, e.g. graphite/MoS2/h-BN, or a 2D graphene/h-BN monolayer), or
+    2. Explicit ``adsorption_height_min`` exceeds the covalent bond ceiling
+       between the top slab layer and ``mobile_symbols``.
+    """
+    _ = adsorption_height_max
+    n_slab = len(slab)
+    if n_slab == 0:
+        return None
+    cf = normalize_connectivity_factor(connectivity_factor)
+    if top_symbols is not None:
+        top_sym_set = {str(s) for s in top_symbols}
+    else:
+        top_idx = _slab_surface_layer_indices(
+            slab,
+            n_slab,
+            surface_normal_axis=surface_normal_axis,
+            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        )
+        if not top_idx:
+            return None
+        all_syms = slab.get_chemical_symbols()
+        top_sym_set = {all_syms[i] for i in top_idx}
+    mob_sym_set = (
+        {str(s) for s in mobile_symbols}
+        if mobile_symbols is not None
+        else set(top_sym_set)
+    )
+    if not top_sym_set or not mob_sym_set:
+        return None
+
+    if is_vdw_layered is None:
+        vdw_slab, interlayer_d = _detect_vdw_layered_slab(
+            slab,
+            surface_normal_axis=surface_normal_axis,
+            connectivity_factor=cf,
+            use_mic=use_mic,
+            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        )
+    else:
+        vdw_slab = bool(is_vdw_layered)
+        interlayer_d = vdw_interlayer_min_d
+
+    explicit_physisorbed = False
+    if not vdw_slab and adsorption_height_min is not None:
+        max_cov_ceil = max_pair_bond_threshold(list(top_sym_set), list(mob_sym_set), cf)
+        if float(adsorption_height_min) > max_cov_ceil:
+            explicit_physisorbed = True
+
+    if not vdw_slab and not explicit_physisorbed:
+        return None
+
+    return _vdw_stacking_ceiling(top_sym_set, mob_sym_set, interlayer_d=interlayer_d)
 
 
 def _adsorbate_subgroup_touches_slab(
@@ -380,6 +563,7 @@ def _adsorbate_subgroup_touches_slab(
     use_mic: bool,
     surface_normal_axis: int,
     stacking_cutoff_a: float | None = None,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> bool:
     """True when any atom in a mobile subgroup touches the slab surface layer."""
     touches, _min_cross = _mobile_indices_touch_slab(
@@ -390,6 +574,8 @@ def _adsorbate_subgroup_touches_slab(
         use_mic=use_mic,
         surface_normal_axis=surface_normal_axis,
         stacking_cutoff_a=stacking_cutoff_a,
+        compute_min_dist=False,
+        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
     return touches
 
@@ -416,6 +602,7 @@ def _check_mobile_touches_slab(
     use_mic: bool,
     surface_normal_axis: int = 2,
     stacking_cutoff_a: float | None = None,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> tuple[bool, str]:
     """True when a mobile atom is within bonding distance of the slab surface layer."""
     cf = normalize_connectivity_factor(connectivity_factor)
@@ -427,6 +614,7 @@ def _check_mobile_touches_slab(
         use_mic=use_mic,
         surface_normal_axis=surface_normal_axis,
         stacking_cutoff_a=stacking_cutoff_a,
+        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
     if not touches:
         extra = (
@@ -456,6 +644,7 @@ def validate_supported_cluster_deposit(
     adsorbate_fragment_lengths: list[int] | None = None,
     validation: StructureValidationPolicy | None = None,
     slab_stacking_cutoff_a: float | None = None,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> tuple[bool, str]:
     """Validate a combined slab + supported mobile cluster (full cluster, not the fragment only).
 
@@ -479,9 +668,9 @@ def validate_supported_cluster_deposit(
     Mobile self-clashes are screened via
     :func:`~scgo.initialization.validate_cluster_structure` on the mobile slice,
     and severe mobile-vs-slab clashes are screened against a steric fusion floor
-    ``min(min_distance_factor, 0.50)``. Optionally uses MIC for distances when
-    ``use_mic`` is True (match
-    :attr:`~scgo.surface.config.SurfaceSystemConfig.comparator_use_mic`).
+    ``min(min_distance_factor, 0.50)``. Uses MIC for distances when ``use_mic``
+    is True (following the slab's physical PBC via
+    :func:`~scgo.system_types.resolve_physical_mic`).
 
     ``binding_penetration_tolerance_a`` guards against mobile atoms penetrating
     more than the tolerance below the local nearest-neighbor top-layer slab
@@ -546,25 +735,27 @@ def validate_supported_cluster_deposit(
 
     # Local nearest-neighbor slab surface height z_local(x_i, y_i) + mobile-vs-slab steric clash check
     top_slab_idx = _slab_surface_layer_indices(
-        combined, n_slab, surface_normal_axis=surface_normal_axis
+        combined,
+        n_slab,
+        surface_normal_axis=surface_normal_axis,
+        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
     cell_arr = np.asarray(combined.cell, dtype=float)
     pbc_arr = np.asarray(combined.pbc, dtype=bool)
     eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > 1e-12)
 
     slab_pos = positions[:n_slab]
-    d_xy_all_sq = in_plane_mic_distance_sq(
-        ads_coords,
-        slab_pos,
-        cell=cell_arr if use_mic else None,
-        pbc=eff_pbc if use_mic else None,
-        surface_normal_axis=surface_normal_axis,
-    )
-
     if top_slab_idx:
-        d_xy_top = d_xy_all_sq[:, top_slab_idx]
+        top_pos = slab_pos[np.asarray(top_slab_idx, dtype=int)]
+        d_xy_top = in_plane_mic_distance_sq(
+            ads_coords,
+            top_pos,
+            cell=cell_arr if use_mic else None,
+            pbc=eff_pbc if use_mic else None,
+            surface_normal_axis=surface_normal_axis,
+        )
         nearest_k = np.argmin(d_xy_top, axis=1)
-        local_z = slab_pos[np.asarray(top_slab_idx)[nearest_k], surface_normal_axis]
+        local_z = top_pos[nearest_k, surface_normal_axis]
     else:
         local_z = np.full(len(axis_coord), slab_top, dtype=float)
 
@@ -582,31 +773,26 @@ def validate_supported_cluster_deposit(
             f"slab_top={slab_top:.3f} Å)",
         )
 
-    if min_distance_factor > 0.0:
-        all_syms = combined.get_chemical_symbols()
-        r_mob = np.array(
-            [get_covalent_radius(s) for s in all_syms[n_slab:]], dtype=float
+    clash_factor = min(
+        effective_clash_factor(min_distance_factor), _STERIC_FUSION_FLOOR
+    )
+    all_syms = combined.get_chemical_symbols()
+    r_mob = np.array([get_covalent_radius(s) for s in all_syms[n_slab:]], dtype=float)
+    r_slb = np.array([get_covalent_radius(s) for s in all_syms[:n_slab]], dtype=float)
+    d_3d = pairwise_distances(
+        ads_coords,
+        slab_pos,
+        cell=cell_arr if use_mic else None,
+        pbc=eff_pbc if use_mic else None,
+        use_mic=use_mic,
+    )
+    min_allow = (r_mob[:, None] + r_slb[None, :]) * clash_factor
+    if bool(np.any(d_3d < min_allow)):
+        return (
+            False,
+            "Mobile region clashes with slab atoms below steric fusion floor="
+            f"{clash_factor}",
         )
-        r_slb = np.array(
-            [get_covalent_radius(s) for s in all_syms[:n_slab]], dtype=float
-        )
-        dz_all = (
-            ads_coords[:, None, surface_normal_axis]
-            - slab_pos[None, :, surface_normal_axis]
-        )
-        if use_mic and eff_pbc[surface_normal_axis]:
-            c_len = float(np.linalg.norm(cell_arr[surface_normal_axis]))
-            if c_len > 1e-12:
-                dz_all -= np.round(dz_all / c_len) * c_len
-        d_3d_sq = d_xy_all_sq + dz_all * dz_all
-        clash_factor = min(float(min_distance_factor), 0.50)
-        min_allow_sq = ((r_mob[:, None] + r_slb[None, :]) * clash_factor) ** 2
-        if bool(np.any(d_3d_sq < min_allow_sq)):
-            return (
-                False,
-                "Mobile region clashes with slab atoms below steric fusion floor="
-                f"{clash_factor}",
-            )
 
     if enforce_adsorbate_subgraph_integrity and adsorbate_fragment_lengths:
         ok, msg = validate_adsorbate_fragment_integrity(
@@ -631,6 +817,7 @@ def validate_supported_cluster_deposit(
         allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
         surface_normal_axis=surface_normal_axis,
         slab_stacking_cutoff_a=slab_stacking_cutoff_a,
+        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
     if not ok:
         return False, f"Mobile-region validation failed: {msg}"

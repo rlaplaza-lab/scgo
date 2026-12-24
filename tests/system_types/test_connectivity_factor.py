@@ -11,7 +11,7 @@ from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
-from scgo.initialization.geometry_helpers import _bonded_pairs, is_cluster_connected
+from scgo.initialization.geometry_helpers import bonded_pairs, is_cluster_connected
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
@@ -220,13 +220,65 @@ def test_bonded_pairs_honor_pair_override() -> None:
     )
     assert not is_cluster_connected(atoms, CONNECTIVITY_FACTOR)
     assert is_cluster_connected(atoms, {"Pt-C": 1.8})
-    i_idx, j_idx = _bonded_pairs(atoms, {"Pt-C": 1.8}, use_mic=False)
+    i_idx, j_idx = bonded_pairs(atoms, {"Pt-C": 1.8}, use_mic=False)
     assert len(i_idx) == 1
 
 
-def test_is_dispersion_contact() -> None:
-    """Alvarez vdW dispersion contact helper discriminates interlayer vs vacuum separation."""
-    from scgo.system_types.connectivity_factor import is_dispersion_contact
+def test_normalize_connectivity_factor_rejects_invalid_element_case_and_np_bool() -> (
+    None
+):
+    """Element symbols are case-sensitive and numpy booleans are rejected."""
+    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+        normalize_connectivity_factor({"PT": 1.5})
+    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+        normalize_connectivity_factor({"Pt-c": 1.5})
+    with pytest.raises(SCGOValidationError, match="float or a mapping"):
+        normalize_connectivity_factor(np.bool_(True))  # type: ignore[arg-type]
+    with pytest.raises(SCGOValidationError, match="positive"):
+        normalize_connectivity_factor({"Pt": np.bool_(False)})  # type: ignore[dict-item]
 
-    assert is_dispersion_contact("C", "C", 3.40) is True
-    assert is_dispersion_contact("C", "C", 6.00) is False
+
+def test_normalized_connectivity_factor_post_init_validation() -> None:
+    """Direct NormalizedConnectivityFactor construction validates and canonicalizes inputs."""
+    with pytest.raises(SCGOValidationError, match="positive"):
+        NormalizedConnectivityFactor(
+            global_factor=-1.0, element_items=(), pair_items=()
+        )
+    with pytest.raises(SCGOValidationError, match="positive"):
+        NormalizedConnectivityFactor(
+            global_factor=np.bool_(True),  # type: ignore[arg-type]
+            element_items=(),
+            pair_items=(),
+        )
+    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+        NormalizedConnectivityFactor(
+            global_factor=None,
+            element_items=(("PT", 1.5),),
+            pair_items=(),
+        )
+    with pytest.raises(SCGOValidationError, match="conflicting values"):
+        NormalizedConnectivityFactor(
+            global_factor=None,
+            element_items=(("Pt", 1.5), ("Pt", 2.0)),
+            pair_items=(),
+        )
+    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+        NormalizedConnectivityFactor(
+            global_factor=None,
+            element_items=(),
+            pair_items=((("Pt", "c"), 1.5),),
+        )
+    with pytest.raises(SCGOValidationError, match="conflicting values"):
+        NormalizedConnectivityFactor(
+            global_factor=None,
+            element_items=(),
+            pair_items=((("Pt", "C"), 1.5), (("C", "Pt"), 2.0)),
+        )
+
+    canonical = NormalizedConnectivityFactor(
+        global_factor=None,
+        element_items=(("Pt", 1.6), ("C", 1.3)),
+        pair_items=((("Pt", "C"), 1.8),),
+    )
+    assert canonical.element_items == (("C", 1.3), ("Pt", 1.6))
+    assert canonical.pair_items == ((("C", "Pt"), 1.8),)

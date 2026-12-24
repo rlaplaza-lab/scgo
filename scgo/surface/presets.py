@@ -18,7 +18,7 @@ from ase.geometry import find_mic
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
+from scgo.surface.layers import top_slab_layer_indices
 from scgo.surface.pbc import normalize_slab_pbc
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -100,7 +100,12 @@ def build_graphite_slab(
     cell[2, 2] = (layers - 1) * GRAPHITE_INTERLAYER_DISTANCE + vacuum
     all_positions[:, 2] += vacuum / 2.0
 
-    slab = Atoms(symbols=all_symbols, positions=all_positions, cell=cell)
+    slab = Atoms(
+        symbols=all_symbols,
+        positions=all_positions,
+        cell=cell,
+        pbc=(True, True, False),
+    )
     normalize_slab_pbc(slab)
     slab.wrap()
     return slab
@@ -115,6 +120,7 @@ def _default_surface_system_config(
     structure_connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor,
     defect_bias_probability: float = 0.0,
+    n_relax_top_slab_layers: int | None = 1,
 ) -> SurfaceSystemConfig:
     """Shared ``SurfaceSystemConfig`` defaults for graphite/graphene presets."""
     return SurfaceSystemConfig(
@@ -123,7 +129,7 @@ def _default_surface_system_config(
         adsorption_height_min=adsorption_height_min,
         adsorption_height_max=adsorption_height_max,
         fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
+        n_relax_top_slab_layers=n_relax_top_slab_layers,
         comparator_use_mic=True,
         max_placement_attempts=1000,
         structure_connectivity_factor=structure_connectivity_factor,
@@ -132,12 +138,12 @@ def _default_surface_system_config(
 
 
 def _central_atom_index(atoms: Atoms, *, surface_normal_axis: int = 2) -> int:
-    """Index of the atom whose in-plane (scaled) position is closest to the cell center."""
+    """Index of the atom closest to the in-plane cell center in Cartesian distance."""
     scaled = atoms.get_scaled_positions(wrap=True)
     in_plane = [i for i in range(3) if i != surface_normal_axis]
-    center = np.array([0.5, 0.5], dtype=float)
     pts = scaled[:, in_plane]
-    dist2 = np.sum((pts - center) ** 2, axis=1)
+    cart_deltas = (pts - 0.5) @ np.asarray(atoms.cell, dtype=float)[in_plane]
+    dist2 = np.sum(cart_deltas**2, axis=1)
     return int(np.argmin(dist2))
 
 
@@ -165,7 +171,6 @@ def build_graphene_slab(
         raise SCGOValidationError(f"cell_height must be > 0, got {cell_height}")
 
     slab = graphene(a=a, size=(nx, ny, 1), vacuum=0.0)
-    slab.set_pbc((True, True, True))
 
     cell = slab.get_cell()
     cell[2, 2] = cell_height
@@ -174,8 +179,8 @@ def build_graphene_slab(
     positions = slab.get_positions()
     positions[:, 2] = cell_height / 2.0
     slab.set_positions(positions)
-    slab.wrap()
     normalize_slab_pbc(slab)
+    slab.wrap()
     return slab
 
 
@@ -259,17 +264,8 @@ def make_graphene_surface_config(
         name,
         structure_connectivity_factor=structure_connectivity_factor,
         defect_bias_probability=defect_bias_probability,
+        n_relax_top_slab_layers=None,
     )
-
-
-def _top_layer_atom_indices(slab: Atoms, *, surface_normal_axis: int = 2) -> list[int]:
-    """Indices of atoms in the uppermost distinct layer of ``slab``."""
-    _fixed, mobile = resolve_slab_mobile_or_fixed_indices(
-        np.asarray(slab.get_positions()),
-        surface_normal_axis,
-        n_relax_top_slab_layers=1,
-    )
-    return sorted(mobile)
 
 
 def _classify_graphite_top_sublattice(
@@ -277,6 +273,7 @@ def _classify_graphite_top_sublattice(
     top_atom_indices: list[int],
     *,
     layers: int,
+    surface_normal_axis: int = 2,
 ) -> list[str]:
     """Classify top-layer sites as Bernal ``'alpha'`` (atop) or ``'beta'`` (hollow)."""
     n_per_layer = len(slab) // layers
@@ -284,7 +281,8 @@ def _classify_graphite_top_sublattice(
     lower = pos[(layers - 2) * n_per_layer : (layers - 1) * n_per_layer]
     raw = (lower[None, :, :] - pos[top_atom_indices, None, :]).reshape(-1, 3)
     deltas, _ = find_mic(raw, slab.cell, slab.pbc)
-    d_xy = np.linalg.norm(deltas[:, :2], axis=1).reshape(
+    in_plane = [i for i in range(3) if i != surface_normal_axis]
+    d_xy = np.linalg.norm(deltas[:, in_plane], axis=1).reshape(
         len(top_atom_indices), n_per_layer
     )
     return ["alpha" if d < 0.1 else "beta" for d in np.min(d_xy, axis=1)]
@@ -302,7 +300,7 @@ def build_defected_graphite_slab(
     if n_vacancies < 1:
         raise SCGOValidationError(f"n_vacancies must be >= 1, got {n_vacancies}")
     slab = build_graphite_slab(layers=layers, vacuum=vacuum, repeat_xy=repeat_xy)
-    top_idx = _top_layer_atom_indices(slab)
+    top_idx = top_slab_layer_indices(np.asarray(slab.get_positions()), 2)
     if n_vacancies > len(top_idx):
         raise SCGOValidationError(
             f"n_vacancies={n_vacancies} exceeds top-layer atom count {len(top_idx)}"
@@ -320,7 +318,7 @@ def build_defected_graphite_slab(
     out.info["vacancies_cartesian_angstrom"] = vacancy_positions
     if layers >= 2:
         out.info["vacancies_sublattice"] = _classify_graphite_top_sublattice(
-            slab, remove, layers=layers
+            slab, remove, layers=layers, surface_normal_axis=2
         )
     return out
 
@@ -337,7 +335,7 @@ def build_n_doped_graphite_slab(
     if n_dopants < 1:
         raise SCGOValidationError(f"n_dopants must be >= 1, got {n_dopants}")
     slab = build_graphite_slab(layers=layers, vacuum=vacuum, repeat_xy=repeat_xy)
-    top_idx = _top_layer_atom_indices(slab)
+    top_idx = top_slab_layer_indices(np.asarray(slab.get_positions()), 2)
     if n_dopants > len(top_idx):
         raise SCGOValidationError(
             f"n_dopants={n_dopants} exceeds top-layer atom count {len(top_idx)}"
@@ -368,6 +366,7 @@ def make_graphite_surface_config(
         slab,
         "graphite",
         structure_connectivity_factor=structure_connectivity_factor,
+        n_relax_top_slab_layers=None if slab_layers == 1 else 1,
     )
 
 
@@ -398,6 +397,7 @@ def make_defected_graphite_surface_config(
         "defected_graphite",
         structure_connectivity_factor=structure_connectivity_factor,
         defect_bias_probability=defect_bias_probability,
+        n_relax_top_slab_layers=None if slab_layers == 1 else 1,
     )
 
 
@@ -481,8 +481,12 @@ def make_n_doped_graphite_surface_config(
     seed: int = 0,
     structure_connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    defect_bias_probability: float | None = None,
 ) -> SurfaceSystemConfig:
-    """N-doped graphite preset for ``system_type='surface_adsorbate'`` search."""
+    """N-doped graphite preset; default ``defect_bias_probability=0.5``."""
+    if defect_bias_probability is None:
+        defect_bias_probability = 0.5
+
     slab = build_n_doped_graphite_slab(
         layers=slab_layers,
         vacuum=vacuum,
@@ -494,6 +498,8 @@ def make_n_doped_graphite_surface_config(
         slab,
         "n_doped_graphite",
         structure_connectivity_factor=structure_connectivity_factor,
+        defect_bias_probability=defect_bias_probability,
+        n_relax_top_slab_layers=None if slab_layers == 1 else 1,
     )
 
 

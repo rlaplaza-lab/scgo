@@ -10,8 +10,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from scgo.constants import normalize_calculator_name
 from scgo.exceptions import SCGOValidationError
-from scgo.utils.calculator_names import normalize_calculator_name
 from scgo.utils.validation import validate_safe_path_segment as _validate_path_segment
 
 _ROOT_SUFFIXES: tuple[str, ...] = ("_searches", "_ts_results")

@@ -6,22 +6,25 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms
 
+from scgo.cluster_adsorbate.constraints import merge_fixatoms
 from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
+from scgo.surface.layers import (
+    effective_layer_cluster_threshold,
+    resolve_slab_mobile_or_fixed_indices,
+    validate_slab_layer_policy,
+)
 from scgo.surface.validation import validate_surface_config_slab_prefix
 
 
-def _replace_slab_fixatoms(atoms: Atoms, fix_indices: list[int] | None) -> None:
-    """Replace ``FixAtoms`` while preserving other constraints (e.g. FixBondLengths)."""
-    kept = [c for c in (atoms.constraints or []) if not isinstance(c, FixAtoms)]
-    if fix_indices:
-        kept.append(FixAtoms(indices=fix_indices))
-    atoms.set_constraint(kept)
+def _replace_slab_fixatoms(
+    atoms: Atoms, fix_indices: list[int] | None, *, n_slab: int
+) -> None:
+    """Replace slab ``FixAtoms`` (< ``n_slab``) while preserving non-slab ``FixAtoms`` and other constraints."""
+    merge_fixatoms(atoms, fix_indices, replace_below=n_slab)
 
 
 def attach_slab_constraints(
@@ -75,28 +78,19 @@ def attach_slab_constraints(
         raise SCGOValidationError(
             f"attach_slab_constraints: n_slab={n_slab} exceeds len(atoms)={len(atoms)}"
         )
-    if n_relax_top_slab_layers is not None and n_relax_top_slab_layers <= 0:
-        raise SCGOValidationError(
-            "attach_slab_constraints: n_relax_top_slab_layers must be >= 1, "
-            f"got {n_relax_top_slab_layers}"
-        )
-    if n_fix_bottom_slab_layers is not None and n_fix_bottom_slab_layers <= 0:
-        raise SCGOValidationError(
-            "attach_slab_constraints: n_fix_bottom_slab_layers must be >= 1, "
-            f"got {n_fix_bottom_slab_layers}"
-        )
-    if n_relax_top_slab_layers is not None and n_fix_bottom_slab_layers is not None:
-        raise SCGOValidationError(
-            "attach_slab_constraints: use at most one of "
-            "n_fix_bottom_slab_layers and n_relax_top_slab_layers"
-        )
+    validate_slab_layer_policy(
+        fix_all_slab_atoms=fix_all_slab_atoms,
+        n_fix_bottom_slab_layers=n_fix_bottom_slab_layers,
+        n_relax_top_slab_layers=n_relax_top_slab_layers,
+        prefix="attach_slab_constraints",
+    )
 
     if n_slab == 0:
-        _replace_slab_fixatoms(atoms, None)
+        _replace_slab_fixatoms(atoms, None, n_slab=0)
         return
 
     if fix_all_slab_atoms:
-        _replace_slab_fixatoms(atoms, list(range(n_slab)))
+        _replace_slab_fixatoms(atoms, list(range(n_slab)), n_slab=n_slab)
         return
 
     if reference_slab_positions is not None:
@@ -111,17 +105,20 @@ def attach_slab_constraints(
         slab_positions = atoms.get_positions()[:n_slab]
 
     if n_relax_top_slab_layers is None and n_fix_bottom_slab_layers is None:
-        _replace_slab_fixatoms(atoms, None)
+        _replace_slab_fixatoms(atoms, None, n_slab=n_slab)
         return
 
+    slab_pos_arr = np.asarray(slab_positions)
     fixed, _mobile = resolve_slab_mobile_or_fixed_indices(
-        np.asarray(slab_positions),
+        slab_pos_arr,
         surface_normal_axis,
         n_relax_top_slab_layers=n_relax_top_slab_layers,
         n_fix_bottom_slab_layers=n_fix_bottom_slab_layers,
         threshold=layer_cluster_threshold_ang,
+        validate_bounds=True,
+        context="attach_slab_constraints: ",
     )
-    _replace_slab_fixatoms(atoms, sorted(fixed))
+    _replace_slab_fixatoms(atoms, sorted(fixed), n_slab=n_slab)
 
 
 def attach_slab_constraints_from_surface_config(
@@ -145,6 +142,9 @@ def attach_slab_constraints_from_surface_config(
             chemical symbols in order.
     """
     validate_surface_config_slab_prefix(atoms, config)
+    eff_threshold = effective_layer_cluster_threshold(
+        layer_cluster_threshold_ang, config.layer_cluster_threshold_ang
+    )
     attach_slab_constraints(
         atoms,
         len(config.slab),
@@ -152,7 +152,7 @@ def attach_slab_constraints_from_surface_config(
         n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
         n_relax_top_slab_layers=config.n_relax_top_slab_layers,
         surface_normal_axis=config.surface_normal_axis,
-        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        layer_cluster_threshold_ang=eff_threshold,
         reference_slab_positions=config.slab.get_positions(),
     )
 
@@ -165,4 +165,5 @@ def surface_slab_constraint_summary(config: SurfaceSystemConfig) -> dict[str, An
         "fix_all_slab_atoms": config.fix_all_slab_atoms,
         "n_fix_bottom_slab_layers": config.n_fix_bottom_slab_layers,
         "n_relax_top_slab_layers": config.n_relax_top_slab_layers,
+        "layer_cluster_threshold_ang": config.layer_cluster_threshold_ang,
     }

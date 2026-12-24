@@ -29,7 +29,7 @@ classifiers = [
 dependencies = [
     "ase>=3.30.0",
     "ase-ga>=0.1.0",
-    "libmolsymm>=3.1.0",
+    "libmolsymm>=3.3.0",
     "numpy>=2.2,<2.5",
     "scipy>=1.14,<3",
     "tqdm>=4.60.0",
@@ -106,6 +106,7 @@ select = [
     "PIE", # flake8-pie
     "RUF001", # ambiguous unicode characters in strings
     "RET506", # unnecessary elif after raise
+    "S101",   # forbid runtime assert statements in production code
     "D",   # pydocstyle (Google convention)
 ]
 ignore = [
@@ -129,11 +130,10 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "scgo/__init__.py" = ["E402"]  # set PYTORCH_CUDA_ALLOC_CONF before torch/torch_sim and scgo imports
 "scgo/calculators/mace_helpers.py" = ["E402"]  # patch torch.load before mace/e3nn import
-# PEP 695 ``type CompositionInput = ...`` after imports confuses isort's import-block span (I001).
-"scgo/runner_api.py" = ["I001"]
-"tests/**/*" = ["B011", "D"]  # test modules are not part of the public API docstring convention
+"tests/**/*" = ["B011", "D", "S101"]  # test modules use pytest asserts and are not public API
 "scgo/ase_ga_patches/*" = ["B011", "E402", "D", "I001"]
-"benchmark/*" = ["E501", "T201", "SIM108", "C408", "PERF401", "D"]  # scripts: prints, dict builders, nested grid loops
+"benchmark/*" = ["E501", "T201", "SIM108", "C408", "PERF401", "D", "S101"]  # scripts: prints, dict builders, nested grid loops
+".github/scripts/*" = ["S101"]  # CI helper scripts
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"

@@ -34,8 +34,9 @@ on:
         default: ""
         type: string
   schedule:
-    # Weekly smoke only (UTC Sunday). Full suite stays manual.
-    - cron: "0 6 * * 0"
+    # Weekly smoke only (UTC Saturday; staggered away from sibling Sunday crons).
+    # Full suite stays manual.
+    - cron: "0 6 * * 6"
 
 concurrency:
   group: kaggle-gpu-${{ github.workflow }}-${{ github.event.inputs.ref || github.ref }}-${{ github.event.inputs.mode || 'smoke' }}
@@ -142,6 +143,10 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
+      # Kaggle's NvidiaTeslaT4 shape allocates T4 x2 and counts against the
+      # account's 2-session batch GPU cap; run MACE and UPET serially so they
+      # never collide on "Maximum batch GPU session count of 2 reached."
+      max-parallel: 1
       matrix:
         include:
           - suite: mace
@@ -162,7 +167,7 @@ jobs:
           FULL_MARKER: ${{ matrix.full_marker }}
         run: |
           if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="${INPUT_MARKER}"
+            MARKER="(${INPUT_MARKER}) and not benchmark"
           elif [ "${MODE}" = "full" ]; then
             MARKER="${FULL_MARKER}"
           else
@@ -223,12 +228,12 @@ jobs:
             --machine-shape NvidiaTeslaT4 \
             --fetch-seconds 15 \
             --timeout-seconds "${TIMEOUT}" \
+            --push-retries 30 \
             --expected-nonce "${RUN_NONCE}"
 
       - name: Dump Kaggle kernel log on failure
         if: failure()
         continue-on-error: true
         run: |
-          python -m pip install --upgrade kaggle
           python .github/scripts/setup_kaggle_auth.py --require-existing
           python .github/scripts/dump_kaggle_kernel_log.py "scgogpuci-${{ matrix.suite }}" /tmp/kaggle-log

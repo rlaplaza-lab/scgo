@@ -399,7 +399,6 @@ def test_prioritize_adsorbate_pairs_backfills_tier1_behind_tier2_and_auto_energy
         neb_interpolation_mic=False,
         neb_tangent_method="improvedtangent",
         neb_surface_cell_remap=False,
-        neb_surface_lattice_rotation=False,
         neb_surface_max_lattice_shift=1,
         n_slab=0,
         n_core_mobile=2,
@@ -473,3 +472,15 @@ def test_run_go_ts_campaign_end_to_end_emt_without_monkeypatching(
         assert len(results[key]["minima_by_formula"][key]) >= 1
         assert isinstance(results[key]["ts_results"], list)
     _ = EMT
+
+
+def test_constrained_vibrational_spectrum_raises_on_wrong_forces_length() -> None:
+    atoms = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.98, 0.0, 0.0]])
+    atoms.set_constraint(FixBondLengths([(0, 1)]))
+    with pytest.raises(SCGOValidationError, match="forces length"):
+        constrained_vibrational_spectrum(
+            atoms,
+            np.eye(6, dtype=float),
+            forces=np.zeros((5, 3), dtype=float),
+            n_slab=0,
+        )

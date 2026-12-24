@@ -45,10 +45,24 @@ def _install(monkeypatch: pytest.MonkeyPatch, *distributions: str) -> None:
 
 
 def test_import_scgo_without_eager_torchsim() -> None:
-    import scgo
+    import subprocess
+    import sys
 
-    assert scgo.__version__
-    assert hasattr(scgo, "run_go")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, scgo; "
+                "assert 'torch_sim' not in sys.modules; "
+                "assert scgo.__version__ and hasattr(scgo, 'run_go')"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
 
 
 def test_ga_go_importable_with_mace_extra() -> None:

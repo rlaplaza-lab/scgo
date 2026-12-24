@@ -1,5 +1,648 @@
 # Changelog
 
+## 0.9.8
+
+### Added
+
+- **Multimetallic GA machinery across all six `SystemType` values**:
+  - Enabled core/slab-scoped ``permutation`` and ``shell_swap`` mutations
+    (``target_tags=[0]``, ``split_core_tag=True``) with entropy-scaled adaptive
+    weights on ``gas_cluster_adsorbate``, ``surface_cluster_adsorbate``, and
+    ``surface_adsorbate`` in addition to bare cluster and bare surface searches.
+  - Added surface↔subsurface ``ShellSwapMutation`` ranking (combining
+    coordination number and normal-axis height) and alloy slab chemical-ordering
+    diversification in ``SurfaceSlabStartGenerator`` (preserving slot 0 as the
+    input ordering while adding random-permuted, surface-segregated, and
+    partially swapped valid homotops).
+  - Added validated multi-element template homotop variants (``janus``,
+    ``inverted``, ``random``) alongside the default ``core_shell`` ordering in
+    ``generate_template_matches``, and enabled alloy slab + adsorbate crossover
+    on multimetallic ``surface_adsorbate`` runs.
+- **Balanced & surface-aware adsorbate site sampling (`cluster_adsorbate/`, `surface/deposition.py`, `utils/site_counts.py`)**:
+  - Switched fragment placement to site-type-first selection with zero-deficit
+    short-circuiting and auto-initialized multi-fragment ``batch_site_counts``
+    tracking so top, bridge, and hollow sites stay balanced across batches.
+  - Added Voronoi-ridge dual bridges (exposing long bridges on ``fcc(110)``
+    without adding spurious diagonals on ``fcc(100)`` or graphene), a top-down
+    unoccluded surface-atom fallback in ``slab_surface_layer`` for stepped
+    surfaces such as ``fcc(211)``, and inverse-frequency chemical-environment
+    stratification on multimetallic clusters and slabs.
+- **Symmetry-aware seed rescue, Wyckoff growth, and coset replication (`scgo.symmetry.seed_symmetry`)**:
+  When ``target_point_group`` is active, ``plan_batch_initialization``,
+  ``create_initial_cluster_batch``, ``combine_seeds``, ``combine_and_grow``, and
+  ``grow_from_seed`` now unlock symmetry-safe ``exact``, ``seed+growth``, and
+  ``template`` initialization instead of forcing every slot to fresh Wyckoff
+  assembly:
+  - **Exact-composition reuse**: supergroup/exact matches are kept as-is,
+    slightly broken seeds are rescued via ``symmetrize_cluster_core`` within
+    ``symmetry_rmsd_max`` and validated against clashes/connectivity/GA
+    ``blmin``, and genuinely wrong-symmetry seeds are discarded.
+  - **Symmetric ``seed+growth``**: seeds satisfying (or snapping to)
+    ``target_point_group`` are aligned into the canonical Cotton frame and grown
+    by placing remaining ``Delta N`` atoms in ``target_point_group`` Wyckoff
+    orbits via rigid-core affine-linear L-BFGS-B packing; large incompatible
+    seeds are discarded.
+  - **Coset replication & aligned combination**: small low-symmetry seeds
+    (including ``C1`` seeds and relaxed dimers) are rescued as rigid motifs on
+    Wyckoff sites whenever ``k * counts(S) <= counts(target)`` (jointly packing
+    any remaining Wyckoff orbits), and heterogeneous multi-seed combinations
+    require compatible centered or coset roles rather than random docking.
+  - **PG-filtered templates**: exact polyhedra (with center-singleton support
+    for core-shell alloys like ``Au1Pt12``) and ``symmetry:<target_point_group>``
+    are filtered at ``symmetry_tol`` and stamped with symmetry tags.
+
+### Changed
+
+- **CPU performance, caching & complexity consolidation (`utils/`, `database/`, `ase_ga_patches/`, `initialization/`, `symmetry/`, `surface/`, `ts_search/`, `calculators/`)**:
+  - Added triangle-inequality early exit to MIC evaluation, cached inverse-cell
+    periodic wrapping, hybrid Python/NumPy Prim's MST (`dense_mst_from_condensed`),
+    single-pass exact MIC mobile self-clash checks (`mobile_self_clash_arrays`),
+    array-first mutation and cut-and-splice evaluation, static polyhedral size
+    tables, and flattened BLAS/quadratic packing in Wyckoff assembly (~1.3×–2.8×
+    CPU speedups across initialization, crossover, and mutations).
+  - Introduced thread-safe ``BoundedLRUCache`` across ``geometry_math``,
+    ``geometric_prefilter``, ``surface/validation``, ``database/registry``,
+    ``metadata/db_stamp``, ``utils/diversity_scorer``, ``cluster_adsorbate/sites``,
+    ``symmetry/assembly``, ``ase_ga_patches``, and ``initialization/steric_scoring``;
+    unified single-pass MIC block distance computation in ``comparators`` and
+    amortized buffer growth in ``DiversityScorer``; switched periodic comparator
+    distances to ``pairwise_distances``; vectorized ``_slab_maps_to_itself``,
+    ``_rematch_surface_same_species``, ``dedupe_sites_by_point_group_orbits``,
+    and inter-fragment validation; added dynamic-programming Wyckoff plan
+    sampling (``_free_site_dp`` / ``_get_or_sample_wyckoff_plans``) in
+    ``symmetry/assembly.py``; used upper-triangle ``find_mic`` in
+    ``_local_distance_fingerprints_mic``; precomputed band pair indices/radii in
+    ``validate_initial_neb_path``.
+  - Merged ``scgo_metadata`` stamping into ``setup_database``'s open hook;
+    cached ``TorchSimPointGroupProjection`` per-bucket tensors and host system
+    indices; avoided redundant single-point / prefilter / DB-drain passes in GA
+    and NEB; consolidated thin utility modules (``runtime_warnings``,
+    ``optimizer_utils``, ``calculator_names``, ``utils/composition``) and shared
+    helpers (``derive_child_seed``, ``stamp_site_metadata``, ``_runner_boundary``,
+    ``validate_slab_layer_policy``, ``max_pair_bond_threshold``,
+    ``_closest_atom_pair``, ``unwrap_connected_pbc``, ``iter_budgeted_candidates``,
+    ``evaluate_analytical_hessian``, ``atoms_has_periodic_cell``,
+    ``perpendicular_unit``, ``min_close_contact_distance``,
+    ``clear_oom_traceback``, ``cleanup_analytical_hessian``,
+    ``clear_non_finite_energy_tags``, ``merge_fixatoms``, ``is_penalty_energy``,
+    ``resolve_ts_neb_knobs``, ``build_validated_neb_band_from_cfg``,
+    ``neb_stage1_schedule``, ``_select_layer_indices``,
+    ``_inplane_lattice_shifts``, ``_intact_nonperiodic_components_and_adjacency``,
+    ``_unwrap_torchsim_base_model`` / ``_classify_torchsim_model``,
+    ``CAMPAIGN_RECOVERABLE_ERRORS`` / ``_resolve_campaign_compositions``, and
+    ``_validate_and_merge_cluster_adsorbate_config``).
+  - Hardened ``benchmark/benchmark_Pt.py`` and
+    ``benchmark/benchmark_Pt_surface_graphite.py`` for standalone invocation,
+    aligned ``benchmark_common.get_benchmark_params`` MACE budgets with UMA/UPET
+    (``niter=10``, ``population_size=50``, ``niter_local_relaxation=200``),
+    added ``system_type`` / ``surface_config`` forwarding, removed the hardcoded
+    ``batch_size=4`` throttle in ``benchmark_Pt_surface_graphite.py`` in favor
+    of TorchSim autobatching (``--batch-size``, default ``None``), and updated
+    validation, database, metadata, output-layout, and benchmark docs.
+- Bumped minimum ``libmolsymm`` dependency to ``>=3.3.0`` and hardened
+  ``symmetrize_cluster_core`` tolerance escalation to validate full group order
+  and strict post-projection containment across each ladder rung.
+
+### Fixed
+
+- **Geometry, comparators & diversity (`utils/`, `system_types/`)**:
+  - Rejected ``numpy.bool_`` in ``as_int_like``, guarded
+    ``EnergyAndStructureComparator.looks_like`` against ``NaN`` / non-finite
+    energies, rejected non-finite or negative ``energy_tolerance`` in
+    ``EnergyAndStructureComparator``, propagated ``NaN`` through
+    ``PureInteratomicDistanceComparator`` ``max_diff``, rejected non-finite
+    positions in ``fails_fast_geometric_prefilter``, rejected non-finite
+    energies in ``perform_local_relaxation`` (assigning penalty energy), and
+    fixed ``dense_mst_from_weights`` on disconnected ``n > 40`` graphs to
+    return ``inf``/``nan`` with no self-loops.
+  - Isolated caller ``Atoms`` mutations via ``copy_atoms`` and ignored
+    non-finite reference distances in vectorized ``DiversityScorer.score()``;
+    isolated caller list mutations and accepted ``numpy.int64`` counts in
+    ``AdsorbateDefinition``.
+  - Fixed scalar ``pbc`` broadcasting in ``in_plane_mic_distance_sq`` and
+    ``pbc_neighbour_ranges``, and computed periodic-sub-basis altitudes from
+    ``cell[pbc_axes]`` so tilted non-periodic vacuum vectors no longer distort
+    neighbour search ranges.
+  - Enforced steric clash validation on bare ``system_type="surface"`` when
+    ``n_slab_deposit`` is ``None``; split ``system_type="surface_adsorbate"``
+    validation with mobile top slab layers (including ``n_slab_deposit=None``)
+    into two physical stages (mobile slab against frozen prefix + adsorbate
+    against full slab including the relaxed top layer with species-aware
+    Alvarez vdW stacking and propagated ``layer_cluster_threshold_ang``),
+    fixing detached top-slab acceptance, false rejection of physisorbed
+    adsorbates on vdW-layered slabs, and sub-top-layer adsorbate penetration;
+    aligned ``FragmentRepositionMutation`` on slab-as-target systems to use the
+    same vdW stacking cutoff.
+  - Made low-effort GA/TS presets physically honest:
+    ``get_low_effort_ts_search_params`` now preserves production
+    ``neb_steps="auto"`` / ``torchsim_max_steps="auto"`` (removing the flat
+    1000-step ``low_effort_neb_steps`` floor, with the bare-gas
+    ``resolve_neb_band_params`` floor raised to ``800`` steps so climbing gas
+    NEBs converge cleanly) and caps ``max_pairs`` (default ``6``), while
+    ``_apply_low_effort_ga_budget`` explicitly sets
+    ``SURFACE_GA_MIN_LOCAL_RELAX_STEPS`` (400) for surface system types instead
+    of relying on a hidden runtime clamp.
+  - Removed blanket ``connectivity_factor=1.8`` overrides, legacy
+    ``neb_steps=2000`` / ``MAX_PAIRS`` patches, and stale documentation from
+    ``examples/`` and ``examples/README.md``, removed the UMA-specific
+    ``connectivity_factor=1.9`` workaround and ``require_ts_success=False``
+    opt-outs from ``tests/integration/test_gpu_examples_integration.py``, and
+    tightened end-to-end chemistry/physics assertions (strict saddle endpoint
+    ordering ``E_TS > max(E_R, E_P)``, verified first-order saddles, full-minima
+    structural validation, frozen-slab immobility, and frozen-adsorbate bond
+    preservation).
+  - Avoided silently suppressing ``SCGOValidationError`` in
+    ``DiversityScorer._score_pairwise`` and ``auto_niter_local_relaxation``,
+    and ``SCGOConfigurationError`` in ``_try_analytical_hessian``; re-raised
+    CUDA OOM errors across all ``is_true_minimum`` exception paths; set
+    ``relax_converged=False`` in ``_assign_penalty_energy``, scoped surface
+    post-relax warnings to mobile atoms, prevented ``center_after_relax`` from
+    shifting surface slabs, and clamped negative ``stagnation_prob_scale`` to
+    ``0.0``.
+  - Fixed ``filter_unique_minima`` to infer ``eff_n_mob`` from prebuilt
+    comparators and raise ``SCGOValidationError`` on invalid bounds; fixed
+    ``initialize_ts_params`` partial ``calculator_kwargs`` merging and targeted
+    TS mode overwriting explicit ``None`` on nullable pair gates.
+- **Database & metadata (`database/`, `metadata/`)**:
+  - Bound ephemeral ``ase_db.connection`` handles for the duration of
+    ``database_transaction`` so inner ``da.c.update(...)`` calls and nested
+    ``database_transaction`` savepoints reuse the same SQLite handle without
+    self-deadlocking and roll back cleanly; switched ``retry_transaction``
+    default ``isolation_level`` to ``"IMMEDIATE"``.
+  - Preserved SQLite PRAGMA settings across ephemeral ASE DB connections;
+    encoded/decoded ``j:`` tag values consistently in SQL filters and updates;
+    rejected non-finite float/JSON values in ``_encode_tag_value``; aligned
+    read-only stamp timeout with ``DEFAULT_SQLITE_TIMEOUT_S``; rejected
+    ``scgo_metadata`` tables missing ``schema_version`` in ``is_scgo_db``.
+  - Fixed ``load_reference_structures`` breaking early when ``raw_score IS NULL``
+    rows precede scored rows; excluded ``current_run_id`` before probing in
+    ``SCGODatabaseManager.load_previous_results``; keyed ``_filter_by_composition``
+    run-record cache by actual ``run_*`` ancestor directory; deduplicated
+    ``explicit_db_files`` by resolved path, skipped unrelaxed-only ``final_id``
+    rows, and deleted stale ``final_rank``/``final_written`` when passed
+    ``None`` in ``mark_final_minima_in_db``.
+- **Calculators & TorchSim (`calculators/`)**:
+  - Raised ``r2scan_d3_hessian`` default finite-difference step to ``2e-3`` Å
+    for ``float32`` ``nvalchemiops`` forces, added thread-safe D3 parameter
+    caching, and normalized ``default_dtype`` in ``MACE`` helpers.
+  - Normalized 0-D scalar and ``(1, 3)`` ``pbc`` tensors via shared
+    ``normalize_pbc_tensor`` (fixing UMA batch conversion crashes); fixed
+    ``TorchSimFixBondLengths`` multi-system ``fixed_atom_indices``, excluded
+    fully-fixed bond pairs from ``get_removed_dof``, guarded permuted batches
+    missing local pair indices, replaced raw ``data_ptr()`` MIC cache keys with
+    weakref-verified tensor identity, and fixed ``TorchSimPointGroupProjection.to``
+    device preservation.
+  - Detached grad-tracking tensors and ensured guaranteed
+    ``cleanup_analytical_hessian`` execution in ``finalize_analytical_hessian``;
+    rejected non-MLIP calculators (such as ``EMT``) in
+    ``is_mace_like_calculator`` and ``build_torchsim_relaxer``.
+  - Cleared stale ``non_finite_energy`` tags on finite TorchSim and
+    ``AseBatchRelaxer`` relaxations, stamped ``relax_converged=False`` on
+    non-finite ``AseBatchRelaxer`` outputs, failed closed on attached ASE
+    ``PointGroupProjection`` when ``use_pg`` is off, wired custom
+    ``runner_kwargs["autobatcher"]`` into OOM backoff/reprobe, rejected
+    negative ``max_steps`` in ``relax_neb_bands``, and prevented
+    ``AseBatchRelaxer`` from stripping pre-existing caller point-group
+    constraints.
+- **Surface, cluster-adsorbate, initialization & symmetry (`surface/`, `cluster_adsorbate/`, `initialization/`, `symmetry/`)**:
+  - Replaced all-pairs ``FixBondLengths`` with a greedy shortest-first
+    full-row-rank independent distance basis in
+    ``attach_adsorbate_internal_geometry_constraints`` (one combined
+    ``FixBondLengths`` across fragments, prioritizing covalent bonds) so ASE
+    SHAKE converges cleanly without singular constraints on linear (``CO2``),
+    planar (``H2CO``), and 3D (``CH4``) adsorbates.
+  - Preserved 1D PBC in ``validate_slab_pbc``, set explicit
+    ``pbc=(True, True, False)`` in ``build_graphite_slab``, normalized
+    ``_is_collinear_in_plane``, computed tilted-cell vacuum-gap warnings in
+    ``SurfaceSystemConfig`` from perpendicular cell height, and preserved
+    non-slab ``FixAtoms`` via shared ``merge_fixatoms``.
+  - Fixed ``_ray_cast_drop_interval`` floor/empty-interval handling (admitting
+    hollow-site H on Au(111)), exact tangent-sphere ``estimate_core_site_capacity``,
+    order-invariant heteronuclear bridge height windows in
+    ``_pythagorean_site_height_bounds``, invalid height-window fallback in
+    ``placement.py``, planar hollow sites on primitive periodic slabs,
+    MST-based unwrapping of periodic chains wider than ``L/2`` in
+    ``unwrap_core_for_hull_sites``, and ``query_r`` truncation in ``sites.py``.
+  - Enabled ``FragmentRepositionMutation`` on adsorbate-only fixed-slab
+    systems (``core_symbols=[]``); unwrapped PBC-straddling fragments in
+    ``_fragment_template_for_tag`` and propagated
+    ``allow_cluster_fragmentation`` / ``allow_adsorbate_surface_detachment``
+    through ``_FragmentMutation`` and ``create_mutation_operators``.
+  - Aligned AU representatives in the world symmetry frame in ``paired_rmsd``
+    and ``blend_core_representatives``; fixed ``_solve_clash_free_linear_step``
+    returning clashing upper bounds, ``mutate_core_fragment`` homotop orbit
+    swaps (preserving ``D2h``/``C2v`` without collapsing atoms), strict ``tol``
+    and linear ``Dinfh``/``Cinfv`` projection fallback in
+    ``build_point_group_representation``, linear ``Dinfh`` acceptance when
+    targeting ``D2h`` in ``symmetrize_cluster_core``, ephemeral parent
+    ``.info`` key stripping and ``TAG_POINT_GROUP_BROKEN`` preservation in
+    ``_finish_individual``, ``_add_atoms_batch_mode`` species/factor forwarding
+    and single-mode fallback, homodimer/homotrimer reuse in ``_try_seed_growth``,
+    and 1-at-a-time fallback in ``remove_atoms_from_vertices``.
+  - Stripped stale DB tags, constraints, calculators, PBC, and ``confid`` from
+    reused seeds via ``_clean_seed_atoms``, and handled non-finite energies
+    without crashing in ``deduplicate_seed_candidates``.
+- **GA, basin hopping, runners & minima search (`ase_ga_patches/`, `algorithms/`, `minima_search/`, `runner_*.py`, `param_presets.py`)**:
+  - Prevented ``BreathingMutation`` and ``FlatteningMutation`` from deforming a
+    single rigid ``use_tags=True`` moiety (returning ``None`` instead) and
+    skipped registering single-fragment ``flattening_ads`` / ``breathing_ads``
+    in ``ga_common.py`` (requiring ``len(ads_tags) >= 2``); fixed
+    ``RotationalMutation`` ``movable_mask`` overwriting earlier chosen tags;
+    stripped stale diversity/connectivity cache tags on offspring finalization;
+    fixed ``FitnessStrategyPopulation.get_two_candidates`` falsely incrementing
+    ``_generation_count``; tagged unrelaxed GA DB rows with ``run_id``;
+    overwrote stale/missing ``potential_energy``/``raw_score`` in
+    ``_write_relaxed_candidate`` even when ``relaxed`` carries other tags;
+    switched GA offspring worker pools to ``spawn`` context; re-baselined
+    diversity early-stopping ``best_value`` on epoch shifts.
+  - Fixed ``bh_go`` reference-less ``freeze_core_geometry`` shifting to use
+    MIC-aware closest-atom-pair and updated ``diversity_scorer`` references on
+    rejected iterations too; preserved strategy ordering via
+    ``sort_minima_by_fitness`` in ``run_trials``; validated GO/TS
+    ``cluster_adsorbate_config`` coherence before GO and fixed
+    ``run_go_campaign`` ``output_dir`` normalization and explicit
+    ``adsorbate_definition`` path keys.
+  - Returned ``None`` from ``resolve_max_endpoint_mismatch(..., system_type=None)``,
+    rejected ``bool`` ``seed`` values in ``get_ts_search_params``, and left
+    preset slot-level ``n_jobs_*`` and ``diversity_*`` unset (``None``) so
+    top-level preset overrides inherit cleanly.
+- **Transition-state search & NEB (`ts_search/`)**:
+  - Fixed ``consistent_product_positions`` to unwrap intact mobile fragments
+    along product MIC bonds (preventing 180°-rotated dimer tearing across PBC)
+    and preserved opposite-site adsorbate distances during frozen-core
+    ``gas_cluster_adsorbate`` ``_overlay_product_core`` alignment.
+  - Fixed rigid-fragment Slerp PBC-straddling unwrapping and MIC shortest-path
+    COM interpolation in ``_slerp_rigid_fragment_about_com``, remapped
+    ``FixBondLengths`` on permuted product endpoints in ``interpolate_path`` /
+    ``apply_endpoint_constraints_to_band``, and rotated + species-rematched
+    unfixed top-slab atoms during discrete surface symmetry alignment.
+  - Stopped ``_image_potential_energy`` from masking ``ValueError`` /
+    ``CalculatorSetupError`` behind stale cached energies; raised
+    ``SCGOValidationError`` on mismatched ``forces`` length in
+    ``constrained_vibrational_spectrum`` and on ``NaN`` positions in
+    ``validate_initial_neb_path``; rejected ``NaN`` energies in
+    ``symmetry_product_rejected``; caught ``UnknownFileTypeError`` on empty
+    ``ts_{pair_id}.xyz`` in ``_load_completed_neb_result_with_meta``; verified
+    endpoint provenance and energies in ``resume_completed_pair``.
+  - Omitted absent passthrough keys in ``coerce_ts_params_to_runner_kwargs``
+    instead of emitting ``None`` overrides, preserved ``neb_steps="auto"``
+    through ``NebRunConfig`` so per-pair arc-length step scaling activates in
+    serial and parallel NEB, and preferred actual mobile symbols (including
+    mobile top-slab atoms) in ``run_transition_state_search``.
+  - Stripped inherited ``final_unique_minimum``/``final_id``/``systems_row_id``/
+    ``confid`` tags and rejected non-finite ``ts_energy``/``barrier_height`` in
+    ``add_ts_to_database``; fixed ``write_final_unique_ts`` to use the
+    lowest-energy representative edge consistently; indexed existing canonical
+    TS rows under all canonical pair keys in ``_existing_canonical_ts_entries``
+    and prevented distinct ``unique_ids`` pairs sharing ``pair_id`` from
+    colliding or demoting each other in ``tag_unique_ts_in_databases``.
+- **Pre-v1.0.0 deep codebase audit & hardening**:
+  - **Calculators & TorchSim (`calculators/`, `utils/fitness_strategies.py`)**:
+    Fixed mixed-batch ``FixAtoms`` + ``FixBondLengths`` slicing crash in
+    ``TorchSimFixBondLengths.select_constraint``; prevented ``relax_batch(..., steps=0)``
+    from mutating coordinates under ``target_point_group``; checked NEB energy
+    and position finiteness in Stage 1 and output unpacking; cleared tensors
+    before GPU OOM cleanup in ``r2scan_d3_hessian``; deep-copied ``"data"`` in
+    ``_reattach_input_metadata``; guarded ``FitnessStrategy.DIVERSITY`` against
+    rescuing ``PENALTY_ENERGY`` or non-finite energies; tightened
+    ``get_run_id_from_dir`` regex matching.
+  - **Surface & cluster-adsorbate (`surface/`, `cluster_adsorbate/`, `system_types/`)**:
+    Unified stepped-surface exposed top-layer detection
+    (``slab_exposed_top_layer_indices``) across deposition, binding validation,
+    and ``FragmentRepositionMutation`` (fixing 2-layer slab/graphite target
+    slicing); unwrapped PBC-straddling cores before hull site enumeration;
+    propagated ``layer_cluster_threshold_ang`` in
+    ``prepare_slab_search_surface_config`` and ``resolve_uniqueness_geometry``;
+    used tilted-cell 3D MIC clash checks; filtered unreachable hollow sites in
+    ``_pythagorean_site_height_bounds``; validated ``n_slab >= 0`` in
+    ``attach_core_fixatoms`` and rejected conflicting ``fix_all_slab_atoms`` +
+    layer counts; recorded multi-fragment ``batch_site_counts`` in
+    ``build_hierarchical_core_fragment_cluster``; accepted ``tuple`` in
+    ``normalize_adsorbates_input``.
+  - **GA patches, initialization & symmetry (`ase_ga_patches/`, `initialization/`, `symmetry/`)**:
+    Isolated ``movable_mask`` across ``_reanchor_positions_to_slab``,
+    ``seat_positions_onto_slab``, ``RotationalMutation``, and
+    ``CutAndSplicePairing._try_seam_projection``; keyed cut-and-splice
+    sheet/adsorbate matching by ``(symbol, is_tag_zero)`` to prevent shared-element
+    ``KeyError``; removed buggy ``min_fractional_span`` threshold in tag gather;
+    fixed ``FlatteningMutation._resolve_normal_offsets`` staircase drift and
+    ``InPlaneRotateMutation`` ``min_angle`` ordering; scaled
+    ``FitnessStrategyPopulation.__get_fitness__`` subsets against full-population
+    quantiles; enforced validation/reordering on empty-delta ``grow_from_seed``
+    and steric floor in ``_try_exact_match``; wired order-independent alloy
+    template shrinking; respected caller ``clash_factor`` in Wyckoff packing and
+    orthonormalized skewed free-axis bases in ``fragment_moves``.
+  - **Algorithms & minima search (`algorithms/`, `minima_search/`)**:
+    Stripped stale parent DB/score tags from unary GA offspring and BH trials
+    (``strip_parent_db_tags``); updated stagnation counters even when
+    ``early_stopping_niter == 0``; fixed multimetallic ``surface_adsorbate``
+    crossover detection in ``create_ga_pairing``; prevented exact-symmetry GA
+    stalls on single-member or incompatible-AU populations; forwarded
+    ``surface_normal_axis`` into ``SurfaceSlabStartGenerator``; fixed
+    ``bh_go`` mixed core/adsorbate rigid-group moves, gas ``reference_core``
+    translation, ``adsorbate_fragment_template`` forwarding, and auto-budget
+    mobile composition resolution; stripped timing kwargs for ``simple`` GO and
+    passed ``n_slab`` into ``apply_primary_cell_shift`` during export.
+  - **TS search, runners & presets (`ts_search/`, `utils/ts_runner_kwargs.py`, `runner_*.py`, `param_presets.py`)**:
+    Added ``_ConstrainedNEB`` to project ASE NEB spring/climbing forces through
+    holonomic ``FixBondLengths`` constraints; fixed ``coerce_ts_params_to_runner_kwargs``
+    dropping MACE ``model_name`` / ``model_kind``; stopped
+    ``run_transition_state_search`` from clobbering FairChem/UMA ``float64``
+    with ``float32``; used ``_UNSET`` sentinels so explicit ``None`` disables
+    pair-selection and mismatch gates; forwarded ``layer_cluster_threshold_ang``
+    into ``prepare_slab_search_surface_config``; ran surface TS geometry gating
+    before writing ``timing.json``; marked unusable parallel NEB bands
+    ``status="failed"``; rejected explicit ``{"system_type": None}`` in
+    ``_reject_system_keys``; aligned per-composition recoverable error isolation
+    across ``run_go_campaign``, ``run_go_ts_campaign``, and ``run_ts_campaign``.
+- **Pre-v1.0.0 audit fixes & consolidations (P1–P3)**:
+  - **Strict first-order saddle verification & TS validation (`ts_search/`, `param_presets.py`, `ts_runner_kwargs.py`)**:
+    Wired ``require_first_order_saddle`` and ``hessian_max_mobile`` (default
+    ``12``, or ``None`` for unlimited FD) into ``TS_POSTPROCESS_DEFAULTS``,
+    ``NebRunConfig``, and ``run_ts_search``; ``_finalize_neb_result`` now records
+    ``saddle_verified`` and rejects unverified candidates when an evaluator is
+    present under ``require_first_order_saddle=True``; fixed ``_hessian_fn``
+    coercing ``None`` into ``array(nan)``; enforced endpoint stoichiometry and
+    atomic-number ordering in ``find_transition_state`` / ``interpolate_path``;
+    checked ``relax_neb_bands`` output alignment and ``None`` outputs;
+    consolidated ``UnexpectedPairErrorTracker`` to count only attempted pairs
+    (excluding resumed/skipped pairs); coerced dict ``adsorbate_definition`` and
+    wrapped ``shared_relaxer`` teardown in ``try/finally``.
+  - **Tag-bag isolation (`utils/combine_atoms.py`, `surface/`, `cluster_adsorbate/`, `algorithms/`)**:
+    Consolidated ``copy_atoms`` / ``detach_atoms_info`` in
+    ``scgo.utils.combine_atoms`` detaching both ``info["key_value_pairs"]`` and
+    ``info["data"]`` across ``concatenate_inherit_cell_pbc``,
+    ``create_deposited_cluster_batch`` (replacing ``[core] * n``),
+    ``hierarchical.py``, ``ga_common.py``, ``basinhopping_go.py``, and
+    ``geneticalgorithm_go_torchsim.py``.
+  - **SQLite commit durability, retry safety, stoichiometry & metadata indexing (`database/`, `metadata/`, `minima_search/`)**:
+    Patched ASE ``SQLite3Database.__exit__`` to always close and clear
+    ``self.connection`` on failure so ``database_retry`` re-entry never raises
+    ``AssertionError``; retried ``conn.commit()`` inside
+    ``close_data_connection`` and propagated exhausted commit failures instead
+    of rolling back silently (updating ``ga_go``/``bh_go``/``simple_go`` and
+    ``SCGODataConnection.__exit__``); passed full-system stoichiometry to DB
+    queries in ``bh_go``, ``ga_go``, and ``minima_search/core.py`` (preventing
+    surface/adsorbate DBs from being discarded) while consolidating
+    ``probe_db_stoichiometry``; cleared superseded ``final_unique_minimum`` DB
+    tags in ``mark_final_minima_in_db`` and replaced unused ``idx_energy`` with
+    ``idx_systems_final_id_json`` plus batched ``IN (...)`` lookups; validated
+    ``scgo_metadata.schema_version`` in ``is_scgo_db``; isolated parallel
+    Hessian ``calculator.directory`` per worker and wrote
+    ``results_summary.json`` only after XYZ export succeeds.
+  - **Calculators & TorchSim (`calculators/`, `utils/mlip_extras.py`)**:
+    Hardened ``ensure_fairchem_torchsim_pbc_compat`` with a real mixed-PBC
+    ``SimState`` probe and fail-open version fallback (consolidated via
+    ``package_version_at_least``); scoped TorchSim max-steps warning suppression
+    to ``_call_torchsim_quiet`` (supporting both 0.6.x and 0.7.0 wording) and
+    recorded per-system ``final_fmax``, ``relax_converged``, and
+    ``relaxation_steps`` across FIRE/GD/BFGS/LBFGS (fixing multi-system
+    BFGS/LBFGS ``.item()`` crashes) and ASE relaxers; unified
+    ``max_steps=None`` / ``< 0`` validation across ``TorchSimBatchRelaxer`` and
+    ``AseBatchRelaxer``; verified CUDA/MPS availability in
+    ``resolve_torch_device``; replaced ``get_ident()`` dict in
+    ``torch_load_weights_only_false`` with ``threading.local()`` + closure;
+    propagated ``_offsets_stale`` in ``TorchSimPointGroupProjection`` and
+    hoisted periodic MIC matrix inversions out of the SHAKE loop.
+  - **Algorithms, symmetry, initialization & surface (`algorithms/`, `symmetry/`, `initialization/`, `surface/`, `system_types/`, `cluster_adsorbate/`)**:
+    Used ``AdsorbateDefinition.effective_fragment_lengths`` in
+    ``_require_fragment_lengths`` / ``resolve_neb_mobile_dims`` and rejected
+    non-positive lengths in ``apply_mobile_core_ads_tags``; kept the full
+    mutation operator pool under ``use_adaptive_mutations=False`` (removing
+    redundant static weight branching); validated ``n_top >= 0`` and fixed
+    ``n_top=0`` slicing in ``deduplicate_minima``; normalized ``target_point_group``
+    in ``_run_random_spherical_strategy`` / ``random_spherical`` / ``bh_go`` /
+    ``simple_go``; copied cached hull normals and marked ``ClusterExtent``
+    arrays read-only; validated Schoenflies labels in
+    ``require_point_group_label`` and replaced ``round(trace, 3)`` bucketing
+    with ``tol``-aware axis matching in ``seed_symmetry.py``; validated element
+    symbols in ``normalize_connectivity_factor``; used Cartesian in-plane
+    distance in ``_central_atom_index``, threaded ``surface_normal_axis`` into
+    ``_classify_graphite_top_sublattice``, and set ``expand_cubic_cell_to_fit``
+    to ``span + 2 * margin`` per-side clearance; measured true wall-clock
+    overlap in ``ga_cpu_gpu_pipeline.py``.
+  - **Test suite isolation & CI contracts (`tests/`, `.github/workflows/`)**:
+    Added autouse per-test cwd isolation and logging/warnings restoration in
+    ``tests/conftest.py``, switched ``requires_multicore`` to
+    ``os.sched_getaffinity``, enabled ``--dist loadgroup``, ``not benchmark``
+    in ``fast_marker``, and ``SCGO_FULL_INIT_MATRIX=1`` on full/nightly CI,
+    enforced ``not benchmark`` on custom GPU markers, added ``uma`` to
+    ``modal-gpu.yml`` suite options, tightened vacuous/leaky tests, and avoided
+    eager weight downloads in fast CPU suites.
+- **Template initialization robustness (`templates.py`, `symmetry_templates.py`, `initializers.py`)**:
+  - Preserved coordination-balanced surface/core alloy placement and
+    ``[s_min, s_max]`` rescaling in ``_adjust_template_to_target`` instead of
+    overwriting exact-size multi-element templates via ``_assign_exact_composition``
+    (fixing clashes on high-size-mismatch alloys such as ``La2Ni11`` icosahedra).
+  - Forwarded ``min_distance_factor`` and enforced GA ``blmin_ratio`` /
+    ``steric_floor`` consistently across polyhedral builders,
+    ``_validate_and_add_template``, ``_apply_template_rotation_and_validate``,
+    and ``generate_symmetry_template_for_group``.
+  - Made ``get_nearest_magic_number`` deterministic on ties (covering both
+    equidistant magic bases in near-match discovery) and made near-match alloy
+    base selection order-independent and hull-friendly for vertex removal.
+  - Scaled default ``cell_side=None`` dynamically via ``compute_cell_side`` in
+    ``generate_symmetry_template_for_group``, enabled ``pool_size=1`` Wyckoff
+    packing fallback by default (bounded to ``n <= 60`` during broad
+    auto-discovery, plus single-free-orbit radius hints, exact Wyckoff-plan
+    pre-screening, and bounded deterministic retry) eliminating ~60–78% silent
+    template misses on feasible ``T`` / ``Td`` / ``O`` / ``Oh`` / ``Ih`` sizes,
+    and deep-copied cached ``Atoms.info`` to prevent cross-call tag mutation.
+  - Forwarded ``target_point_group``, ``symmetry_tol``, and ``symmetry_rmsd_max``
+    into ``plan_batch_initialization`` and init entry points in
+    ``hierarchical.py``, ``deposition.py``, ``ga_common.py``,
+    ``geneticalgorithm_go_torchsim.py``, and ``minima_search/core.py``.
+- **Non-block structural comparator heteronuclear blindness (F1)**:
+  ``get_sorted_dist_list`` now returns ``(z_i, z_j)`` (``z_i <= z_j``) pair-type
+  keys covering both homonuclear and heteronuclear interatomic distances, and
+  ``PureInteratomicDistanceComparator`` / ``DiversityScorer`` weight each pair unit
+  by ``len(c) / total_pairs`` so heteronuclear clusters (including all-singleton
+  and partial-singleton compositions) are accurately distinguished.
+- **GA child metadata dict aliasing & symmetry tag loss (F83)**:
+  ``scgo.symmetry.operators._finish_individual`` now detaches
+  ``info['key_value_pairs']`` and ``info['data']`` from parent structures and
+  preserves ``origin``, while ``_finalize_mutant`` initializes the child before
+  ``preserve_mutant_symmetry`` so freshly written point-group tags are not wiped.
+- **Dead ``except ValueError`` metadata-validation handlers (F2)**:
+  ``load_minima_by_composition`` and ``write_final_minima`` / ``run_trials`` now
+  catch ``SCGOValidationError`` alongside ``ValueError`` around stored-metadata
+  validators, and an AST contract guard prevents future regressions.
+- **Partially infeasible fragment cost matrix crash (F4/F62)**:
+  ``_match_adsorbate_fragments_by_com`` now catches ``ValueError`` from
+  ``scipy.optimize.linear_sum_assignment`` on partially infeasible fragment matrices
+  and falls back cleanly to whole-block permutation matching.
+- **SQLite WAL refusal, permanent ``readonly`` retry, and upgrade deadlocks (F20/F21/F23)**:
+  ``apply_sqlite_pragmas`` logs refused PRAGMAs at WARNING and verifies
+  ``PRAGMA journal_mode=WAL`` took effect before applying ``synchronous=NORMAL``;
+  ``is_retryable_error`` treats ``readonly`` SQLite errors as permanent rather than
+  transient; ``database_transaction`` defaults to ``isolation_level="IMMEDIATE"``
+  to prevent deferred read-to-write upgrade deadlocks.
+- **Fixed-weight GA baseline & breathing fallback tags (F36/F84)**:
+  ``ga_go`` now gates ``operator_credit`` tracking, decay, and weight scaling on
+  ``use_adaptive_mutations=True``, and ``BreathingMutation`` forwards
+  ``split_tag_zero`` in its fallback projection path.
+- **TorchSim MACE ``model_name=None`` & explicit dtype/device override warning (F10/F11)**:
+  ``build_torchsim_params`` and ``dispersion_xc_for_mace_kwargs`` fall back to
+  ``MATPES_R2SCAN_MODEL`` when ``model_name`` is ``None`` or blank, and
+  ``TorchSimBatchRelaxer._sync_device_dtype_from_model`` logs a WARNING when
+  overriding an explicitly supplied ``device`` or ``dtype``.
+- **Per-composition isolation in ``run_go_ts_campaign`` (F16)**:
+  ``run_go_ts_campaign`` now isolates per-composition failures (logging and
+  continuing the campaign) instead of aborting and discarding completed results.
+- **Single-member GA population deadlock (`geneticalgorithm_go_torchsim.py`)**:
+  ``_build_offspring_jobs_for_wave`` now falls back to ``mutation_only=True``
+  unary exploration when the active population collapses to a single unique
+  structure (common on stiff/defected ``system_type="surface"`` slabs) instead
+  of exhausting parent selection with zero offspring.
+- **TorchSim live-VRAM calibration headroom & proactive NEB ``max_metric`` refresh (`torchsim_helpers.py`)**:
+  Lowered ``TorchSimBatchRelaxer.target_vram_fraction`` default from ``0.95`` to
+  ``0.70`` (preventing first-batch OOMs on large MACE/UPET slab batches) and
+  checked incoming group metrics in ``_maybe_calibrate_batcher_vram`` so denser
+  Stage-2 NEB bands re-probe cleanly instead of raising ``max_metric`` errors.
+- **Kaggle & Modal GPU CI fixtures (`kaggle-gpu.yml`, `modal-gpu.yml`, `kaggle_run_kernel.py`)**:
+  Serialized Kaggle MACE/UPET jobs (``max-parallel: 1``) with staggered Saturday
+  cron, extended push retries (30×30s), stale ``ERROR``/``CANCEL`` polling grace,
+  added ``benchmark/__init__.py`` + ``pythonpath = .`` to prevent Kaggle's
+  pre-installed ``benchmark`` package from shadowing local benchmark tests, added
+  a ``suite`` (``all``/``mace``/``upet``) dispatch filter to ``modal-gpu.yml``,
+  and tidied the skipped UMA job name.
+- **High-severity correctness fixes (H1–H5)**:
+  - **H1 (`metadata/persist.py`)**: ``mark_final_minima_in_db`` now requires
+    either a ``run_id`` tag or explicit ``db_paths`` (refusing broad cross-run
+    ``run_*/**/*.db`` globs) and filters ``final_id`` row matches by ``run_id``
+    so foreign runs' databases are never tagged on ``final_id`` collision.
+  - **H2 (`minima_search/core.py`)**: ``_validate_candidates_parallel`` no longer
+    swallows ``SCGORuntimeError`` (or 100% worker failures) into an empty result,
+    restoring the sequential validation fallback; sequential validation likewise
+    raises ``SCGORuntimeError`` when all candidates raise exceptions.
+  - **H3 (`calculators/torchsim_constraints.py`, `symmetry/constraints.py`)**:
+    ``build_torchsim_point_group_from_ase_batch`` omits systems whose point-group
+    representation fails to build (snapping valid entries on build), raises
+    ``SCGORuntimeError`` if representation lookup ever fails during projection,
+    and preserves non-finite and off-manifold forces verbatim instead of zeroing
+    forces into false ``fmax == 0`` convergence.
+  - **H4 (`ts_search/transition_state.py`, `ts_search/parallel_neb.py`)**:
+    Decoupled pre-NEB ``validate_initial_neb_energy_profile`` from
+    ``max_endpoint_mismatch is not None`` via
+    ``should_prescreen_neb_energy_profile`` so bare ``gas_cluster`` runs actually
+    enforce ``min_saddle_prominence`` and ``neb_max_spurious_barrier`` on both
+    serial and parallel backends.
+  - **H5 (`tests/cluster_adsorbate/test_general_adsorbate.py`)**: Replaced
+    ``before = ads_def`` aliasing with ``copy.deepcopy(ads_def)`` so the
+    no-mutation assertion genuinely detects in-place list mutations.
+- **Transition-state search robustness (`scgo/ts_search/`)**:
+  - ``write_final_unique_ts`` now checks for candidates before touching
+    ``final_unique_ts/`` (preserving prior final TS files on empty reruns) and
+    prunes stale ``.xyz`` files only after writing new outputs.
+  - ``tag_unique_ts_in_databases`` retries and fails closed on DB read errors,
+    keys canonical TS entries on endpoint identity, and lets a strictly
+    lower-energy TS supersede and demote prior canonical rows.
+  - Gated canonical TS publication on verified saddle order
+    (``require_first_order_saddle=True`` rejects ``n_imaginary_modes != 1`` when
+    evaluated) and persisted ``n_imaginary_modes`` in summaries and DB tags.
+  - Persisted and restored ``FixAtoms`` / ``FixBondLengths`` constraints across
+    NEB resume (with legacy fallback from endpoint minima), unified TorchSim
+    relaxer bootstrap and skipped-pair persistence across serial/parallel
+    backends, removed the dead ``parallel_neb_max_batch_atoms`` params branch,
+    and applied uniform per-pair/per-composition exception isolation.
+- **Surface, adsorbate, and calculator hardening (`scgo/surface/`, `scgo/cluster_adsorbate/`, `scgo/calculators/`)**:
+  - Enforced strict ``< detected_layers`` bounds for ``n_relax_top_slab_layers``
+    and ``n_fix_bottom_slab_layers`` consistently across config, constraints,
+    and partition (setting ``n_relax_top_slab_layers=None`` for 1-layer graphene),
+    unified the canonical top-layer definition via ``top_slab_layer_indices``
+    (preventing validation against frozen subsurface metal layers), consolidated
+    altitude-aware periodic MIC stencils in ``scgo.utils.geometry_math``, unified
+    the duplicate deposition pose loops, added fresh-core retry and ``n_jobs``
+    parallelism to seeded batch deposition, enabled ``defect_bias_probability=0.5``
+    on ``make_n_doped_graphite_surface_config`` (and wired defect bias into
+    adsorbate-only deposition), and threaded species-aware vdW stacking cutoffs
+    so physisorbed deposits work end-to-end on graphite.
+  - Clamped out-of-range fragment ``anchor`` and ``bond_axis`` indices via
+    shared ``resolve_fragment_local_anchor_and_bond_axis`` across ``reposition``,
+    ``detach``, ``placement``, and ``hierarchical``.
+  - Replaced modulo ``% n_atoms`` index wrapping with strict
+    ``normalize_atom_index`` in ``FixAtoms`` and ``FixBondLengths`` collectors,
+    guarded non-finite energies/positions against entering DB ``raw_score`` or
+    GA ``Population``, avoided duplicating live ``float64`` MACE checkpoints in
+    VRAM during Hessian evaluation (and evicted Hessian caches on OOM), removed
+    dead D3-on-UPET/UMA Hessian calls, replaced ``inspect.getsource`` compat
+    checks with version/probe checks and ``FairChemModel.__new__`` with a
+    ``ModelInterface`` wrapper, and standardized ``release_gpu_memory(device=...)``.
+- **Database, GA, symmetry, initialization, and utils cleanup**:
+  - Unified registry root resolution across ``*_searches`` and ``run_*`` layouts,
+    bounded ``load_reference_structures`` memory with a max-heap when rows lack
+    ``raw_score``, normalized signed-zero ``final_id`` and cleared inherited
+    ``final_id`` on Basin Hopping moves, decoupled cosmetic ``run_id`` DB
+    back-fill from the read retry closure, restored ``calculator.directory`` via
+    context manager, reconciled ``_simple_keys`` with
+    ``_VALID_ALGO_PARAMS["simple"]``, and cloned cached ``Atoms`` on return from
+    ``SCGODatabaseManager``.
+  - Guarded ``np.linalg.eigh`` against ``LinAlgError`` and missing ``confid``
+    keys in ``CutAndSplicePairing``, ran frozen core/adsorbate restoration before
+    the fast geometric prefilter, hardened GA worker failure / zero-offspring
+    handling, removed unreachable variable-cell crossover and dead
+    ``smart_facet_filtering`` / ``PRESET_AGGRESSIVE`` / ``PRESET_TS_NETWORK``
+    aliases, unified the affine-basis symmetry packers and Prim's MST helpers,
+    added a tolerance cutoff to ``_representative_multiplicities``, separated the
+    empty-core symmetry contract from ``"Kh"``, raised ``SCGOValidationError``
+    for unknown template elements and ``pair_cor_max <= 0.0``, stopped polluting
+    ``atoms.info`` with dedup cache markers, replaced all runtime ``assert``
+    statements in ``scgo/`` (enforcing Ruff ``S101``), promoted cross-subpackage
+    shared helpers to public names, and tightened the test clash oracle default
+    from ``0.4`` to ``0.7``.
+- **Pre-0.9.8 release review hardening**:
+  - **Calculators, TorchSim, GA & BH**: Replaced top-level
+    ``torch_sim.transforms.complete_cell`` import with a lazy fallback and
+    lazy-loaded ``torchsim_constraints``; fixed unverified ``b_accepted`` on
+    VRAM calibration OOM, non-finite ``relax_converged=True`` / static
+    ``final_fmax`` masking, thread-unsafe stdout/warnings toggling inside
+    ``GpuRelaxWorker``, ``GpuRelaxResult.relax_steps`` propagation, non-finite
+    guards in ``_write_relaxed_candidate`` and ``bh_go``, single-member GA
+    self-crossover fallback, narrowed GA worker exception catching, locked
+    FairChem/Metatomic runtime patches, deep-copied ``AseBatchRelaxer`` inputs,
+    and single-pass steric projection in ``BreathingMutation`` /
+    ``MirrorMutation``.
+  - **Symmetry & initialization**: Decoupled matrix/axis alignment tolerances
+    from Cartesian ``tol`` and removed ``O(|G|^2)`` normalizer enumeration in
+    ``align_operations_to_target``; fixed ``_finish_individual`` metadata
+    aliasing/tag loss; added ``occupies_origin`` tracking, origin-free plan
+    filtering before slicing, L-BFGS-B solve caps, and pruned seed-spec search;
+    fixed ``random_spherical`` ``clash_factor=steric_floor``; removed
+    ``Atoms.info`` leaks from template rotation caching, made symmetry template
+    seeding/caching order-independent, sorted template dedup by weight priority,
+    and centralized ``resolve_active_point_group``.
+  - **TS search, surface, DB, utils & CI**: Unified TorchSim band usability
+    checks and fail-closed ``is_verified_first_order_saddle`` across serial,
+    parallel, resume, and export; made ``ts_network.py`` canonical TS
+    superseding atomic with legacy key fallback; restored legacy resumed
+    constraints from ``min_i``; narrowed TS exception handlers; fixed
+    ``resolve_slab_stacking_cutoff`` false vdW trigger on ``adsorption_height_max``,
+    multi-sublayer vdW detection (MoS2), adsorbate-only vdW slab validation,
+    decoupled physical validation/deposition MIC (``resolve_physical_mic``)
+    from ``comparator_use_mic``, and
+    ``SurfaceSystemConfig.layer_cluster_threshold_ang``; fixed heteronuclear
+    intra-block comparator blindness, ``is_true_minimum`` ``SCGORuntimeError``
+    propagation, SQLite retryable lock propagation in PRAGMA/index setup,
+    ``compute_final_id`` ``-0.0`` coordinate normalization, spawn-safe parallel
+    validation, ``kaggle_run_kernel.py`` polling/timeout hardening, CI
+    concurrency groups, and ``tests/conftest.py`` CWD isolation.
+
+### Removed
+
+- Deleted dead / zero-production-caller code and redundant duplicate helpers:
+  ``OverlapReliefMutation``, ``CustomPermutationMutation``,
+  ``DatabaseDiscovery``, ``retry_on_lock``, ``auto_niter``,
+  ``auto_population_size``, ``is_dispersion_contact``,
+  ``clear_blmin_threshold_cache``, ``use_adaptive`` parameter on
+  ``create_mutation_operators``, disabled ``neb_surface_lattice_rotation``
+  Kabsch path, unused ``neb_surface`` helpers (``_rotation_about_normal``,
+  ``inplane_symmetry_matrices``, ``count_imaginary_frequencies``,
+  ``mass_weighted_hessian_omega2``, ``count_imaginary_modes_from_forces``), and
+  superseded private wrappers (``_torch_dtype``, ``_slab_uses_pbc``,
+  ``_perpendicular_unit``, ``_max_pair_threshold``,
+  ``_top_layer_atom_indices``, ``_layer_indices_by_clustering``,
+  ``_place_cluster_above_slab``, and ``place_multi_atom_seed_on_facet``).
+
 ## 0.9.7
 
 ### Added

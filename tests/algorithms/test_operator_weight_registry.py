@@ -65,7 +65,6 @@ def _check_consistency(
         n_to_optimize=len(comp),
         blmin=blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type=system_type,
         n_slab=n_slab,
         adsorbate_definition=adsorbate_definition,
@@ -111,7 +110,6 @@ def test_exact_gas_weights_match_symmetric_registry():
         n_to_optimize=len(comp),
         blmin=blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type="gas_cluster",
         target_point_group="C2v",
     )
@@ -194,3 +192,103 @@ def test_unmatched_helper_reports_unknown_keys():
     assert unmatched_operator_weight_keys(
         {"rattle": 1.0, "flattning": 0.5}, name_map
     ) == ["flattning"]
+
+
+@pytest.mark.parametrize(
+    "system_type,comp,use_ads,n_slab",
+    [
+        ("gas_cluster", ["Pt", "Pt", "Au", "Au"], False, 0),
+        ("gas_cluster", ["Pt", "Au", "Cu", "Pt", "Au", "Cu"], False, 0),
+        ("surface_cluster", ["Pt", "Pt", "Au", "Au"], False, 12),
+        ("gas_cluster_adsorbate", ["Pt", "Pt", "Au", "Au", "O", "H"], True, 0),
+        (
+            "gas_cluster_adsorbate",
+            ["Pt", "Au", "Cu", "Pt", "Au", "Cu", "O", "H"],
+            True,
+            0,
+        ),
+        ("surface_cluster_adsorbate", ["Pt", "Pt", "Au", "Au", "O", "H"], True, 12),
+        ("surface", ["Cu", "Cu", "Pd", "Pd"], False, 16),
+        ("surface_adsorbate", ["Cu", "Cu", "Pd", "Pd", "O", "H"], True, 12),
+    ],
+)
+def test_multimetallic_alloy_operators_and_weights_all_system_types(
+    system_type, comp, use_ads, n_slab
+):
+    """Every multimetallic SystemType (including *_adsorbate and ternary) registers and weights alloy moves."""
+    if use_ads:
+        ads_core = [] if system_type == "surface_adsorbate" else list(comp[:-2])
+        ads = AdsorbateDefinition(
+            core_symbols=ads_core,
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+        )
+    else:
+        ads = None
+    slab = _slab() if n_slab > 0 else None
+    tmpl = _template(comp, slab)
+    blmin = build_blmin_from_zs(tmpl.numbers, ratio=0.7)
+    ops, name_map = create_mutation_operators(
+        composition=comp,
+        n_to_optimize=len(comp),
+        blmin=blmin,
+        rng=np.random.default_rng(0),
+        system_type=system_type,
+        n_slab=n_slab,
+        adsorbate_definition=ads,
+    )
+    adaptive = get_adaptive_mutation_config(
+        comp,
+        use_adaptive=True,
+        system_type=system_type,
+        adsorbate_definition=ads,
+    )
+    weights = adaptive["operator_weights"]
+    assert unmatched_operator_weight_keys(weights, name_map) == []
+    assert "permutation" in name_map
+    assert "shell_swap" in name_map
+    assert weights["permutation"] > 0.0
+    assert weights["shell_swap"] > 0.0
+    if use_ads:
+        perm_op = ops[name_map["permutation"]]
+        swap_op = ops[name_map["shell_swap"]]
+        assert perm_op.target_tags == [0]
+        assert perm_op.split_core_tag is True
+        assert swap_op.target_tags == [0]
+        assert swap_op.split_core_tag is True
+
+
+@pytest.mark.parametrize(
+    "system_type",
+    ["gas_cluster_adsorbate", "surface_cluster_adsorbate", "surface_adsorbate"],
+)
+def test_monometallic_adsorbate_systems_do_not_register_alloy_moves(system_type):
+    """Mono-metallic core/slab + O/H adsorbates must not register permutation or shell_swap."""
+    comp = ["Pt", "Pt", "Pt", "Pt", "O", "H"]
+    ads = AdsorbateDefinition(
+        core_symbols=[] if system_type == "surface_adsorbate" else ["Pt"] * 4,
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    n_slab = len(_slab()) if system_type.startswith("surface") else 0
+    slab = _slab() if n_slab > 0 else None
+    tmpl = _template(comp, slab)
+    _, name_map = create_mutation_operators(
+        composition=comp,
+        n_to_optimize=len(comp),
+        blmin=build_blmin_from_zs(tmpl.numbers, ratio=0.7),
+        rng=np.random.default_rng(0),
+        system_type=system_type,
+        n_slab=n_slab,
+        adsorbate_definition=ads,
+    )
+    adaptive = get_adaptive_mutation_config(
+        comp,
+        use_adaptive=True,
+        system_type=system_type,
+        adsorbate_definition=ads,
+    )
+    assert "permutation" not in name_map
+    assert "shell_swap" not in name_map
+    assert "permutation" not in adaptive["operator_weights"]
+    assert "shell_swap" not in adaptive["operator_weights"]

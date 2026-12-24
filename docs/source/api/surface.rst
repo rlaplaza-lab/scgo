@@ -25,10 +25,14 @@ structures for ``surface_cluster`` and ``surface_cluster_adsorbate``:
 
 For ``surface`` / ``surface_adsorbate``, GA/BH search the top slab layers
 (see :mod:`scgo.surface.partition`). Bare ``surface`` seeds rattle top-layer
-atoms; ``surface_adsorbate`` deposits adsorbate fragments onto the slab and
-searches top layers plus adsorbates. Planar graphite/graphene top layers use
-:func:`~scgo.cluster_adsorbate.sites.planar_layer_site_candidates` when the
-3D convex hull has no sites.
+atoms (and diversify chemical orderings across mobile lattice sites on
+multimetallic slabs via :class:`~scgo.algorithms.ga_common.SurfaceSlabStartGenerator`);
+``surface_adsorbate`` deposits adsorbate fragments onto the slab and searches
+top layers plus adsorbates. Planar metal and graphite/graphene top layers use
+:func:`~scgo.cluster_adsorbate.sites.planar_layer_site_candidates` (including
+Voronoi-ridge long bridges on open facets such as ``fcc(110)`` and an
+unoccluded-atom fallback in :func:`~scgo.surface.deposition.slab_surface_layer`
+on stepped surfaces such as ``fcc(211)``).
 
 .. autoclass:: scgo.surface.config.SurfaceSystemConfig
    :members:

@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.build import fcc111
 from ase.data import atomic_numbers
 from numpy.random import default_rng
 
@@ -23,10 +24,13 @@ from scgo.surface import deposition as deposition_module
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import (
     _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE,
-    _place_cluster_above_slab,
+    _build_slab_deposition_context,
+    _ray_cast_drop_interval,
+    _try_place_cluster_above_slab,
     create_deposited_cluster,
     create_deposited_cluster_batch,
     slab_surface_extreme,
+    unwrap_core_for_hull_sites,
 )
 from scgo.surface.objectives import adsorption_energy
 from scgo.surface.presets import make_graphene_surface_config
@@ -99,17 +103,20 @@ def test_place_cluster_above_slab_samples_the_configured_height_range(
     covalent_sum = 2.0 * r_pt
     assert cfg.adsorption_height_min is not None
     assert cfg.adsorption_height_max is not None
-    low = max(cfg.adsorption_height_min, BLMIN_RATIO_DEFAULT * covalent_sum)
+    low_user = float(cfg.adsorption_height_min)
+    steric_3d = BLMIN_RATIO_DEFAULT * covalent_sum
     high = min(cfg.adsorption_height_max, CONNECTIVITY_FACTOR * covalent_sum)
     slab_top = slab_surface_extreme(pt_slab, 2, upper=True)
+    slab_pos = pt_slab.get_positions()
     cluster = Atoms(
         "Pt2", positions=[[0.0, 0.0, -1.2], [0.0, 0.0, 1.2]], cell=[20, 20, 20]
     )
     centered = cluster.get_positions() - cluster.get_positions().mean(axis=0)
 
     gaps: list[float] = []
+    min_3d_dists: list[float] = []
     for seed in range(40):
-        placed = _place_cluster_above_slab(
+        placed = _try_place_cluster_above_slab(
             cluster_positions=centered.copy(),
             slab=pt_slab,
             slab_top=slab_top,
@@ -118,9 +125,13 @@ def test_place_cluster_above_slab_samples_the_configured_height_range(
             config=cfg,
             cluster_atomic_numbers=cluster.get_atomic_numbers(),
         )
+        assert placed is not None
         gaps.append(float(np.min(placed[:, 2])) - slab_top)
+        diffs = placed[:, None, :] - slab_pos[None, :, :]
+        min_3d_dists.append(float(np.min(np.linalg.norm(diffs, axis=-1))))
 
-    assert min(gaps) >= low - 1e-9
+    assert min(gaps) >= low_user - 1e-9
+    assert min(min_3d_dists) >= steric_3d - 1e-9
     assert max(gaps) <= high + 1e-9
     assert len({round(g, 4) for g in gaps}) >= 10
     assert max(gaps) - min(gaps) > 0.4
@@ -333,11 +344,7 @@ def test_create_deposited_cluster_batch_bounds_outer_retries(
     monkeypatch.setattr(deposition_module, "create_deposited_cluster", _always_fail)
 
     n_structures = 2
-    expected_msg = (
-        r"Could only generate 0 of 2"
-        if n_jobs == 1
-        else r"Failed to generate 2 deposited structure"
-    )
+    expected_msg = r"Could only generate 0 of 2"
     with pytest.raises(SCGORuntimeError, match=expected_msg):
         create_deposited_cluster_batch(
             composition,
@@ -403,7 +410,7 @@ def test_single_atom_defect_bias_has_positive_lateral_jitter() -> None:
     slab = cfg.slab
     vac = np.asarray(slab.info["vacancy_cartesian_angstrom"], dtype=float)
     slab_top = slab_surface_extreme(slab, 2, upper=True)
-    placed = _place_cluster_above_slab(
+    placed = _try_place_cluster_above_slab(
         cluster_positions=np.zeros((1, 3), dtype=float),
         slab=slab,
         slab_top=slab_top,
@@ -412,5 +419,43 @@ def test_single_atom_defect_bias_has_positive_lateral_jitter() -> None:
         config=cfg,
         cluster_atomic_numbers=np.array([78], dtype=int),
     )
+    assert placed is not None
     lateral_offset = float(np.linalg.norm(placed[0, :2] - vac[:2]))
     assert lateral_offset == pytest.approx(0.2, abs=1e-9)
+
+
+def test_unwrap_core_for_hull_sites_periodic_chain_wider_than_half_cell() -> None:
+    # 4-atom open Pt chain (bond 2.2 Å, span 6.6 Å > L/2 = 5.0 Å) wrapped across x=0/10.
+    raw_x = np.array([8.5, 0.7, 2.9, 5.1])
+    chain = Atoms(
+        "Pt4",
+        positions=[[x, 5.0, 5.0] for x in raw_x],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, False],
+    )
+    unwrapped = unwrap_core_for_hull_sites(chain)
+    assert not any(unwrapped.pbc)
+    pos = unwrapped.get_positions()
+    dists = [float(np.linalg.norm(pos[i + 1] - pos[i])) for i in range(3)]
+    assert all(d == pytest.approx(2.2, abs=1e-6) for d in dists)
+
+
+def test_ray_cast_drop_interval_admits_hollow_h_on_au111() -> None:
+    slab = fcc111("Au", size=(2, 2, 3), vacuum=10.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    cfg = SurfaceSystemConfig(slab=slab)
+    slab_ctx = _build_slab_deposition_context(slab, axis=2, config=cfg)
+    top_pos = slab.get_positions()[list(slab_ctx.top_idx)]
+    # Pick centroid of 3 nearest top-layer Au atoms (a 3-fold hollow site).
+    d0 = np.linalg.norm(top_pos - top_pos[0], axis=1)
+    tri = top_pos[np.argsort(d0)[:3]]
+    hollow_xy = tri[:, :2].mean(axis=0)
+    slab_top = float(top_pos[:, 2].max())
+    h_pos = np.array([[hollow_xy[0], hollow_xy[1], slab_top]])
+    h_radii = np.array([get_covalent_radius("H")], dtype=float)
+
+    dz_floor, dz_ceil = _ray_cast_drop_interval(
+        h_pos, ["H"], h_radii, slab, slab_top, axis=2, slab_context=slab_ctx
+    )
+    assert dz_floor <= dz_ceil
+    assert dz_floor >= 0.0

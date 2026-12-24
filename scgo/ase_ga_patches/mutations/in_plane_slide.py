@@ -6,19 +6,19 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
 
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
-    _accept_connected_candidate,
-    _accept_connected_kwargs,
+    _MutationContext,
     _append_unique_unit_vector,
     _pca_sorted_eigenvectors,
     _prepare_mobile_target,
+    iter_budgeted_candidates,
     lift_positions_clear_of_slab,
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.system_types import SystemType
+from scgo.utils.geometry_math import find_mic_fast
 
 __all__ = ["InPlaneSlideMutation"]
 
@@ -35,6 +35,9 @@ class InPlaneSlideMutation(MutationOperator):
         surface_normal_axis: int = 2,
         max_displacement: float = 2.0,
         min_displacement: float | None = None,
+        test_dist_to_slab: bool = True,
+        use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         rng: Any = None,
         verbose: bool = False,
@@ -54,13 +57,15 @@ class InPlaneSlideMutation(MutationOperator):
             system_type,
             n_top=n_top,
             blmin=blmin,
+            test_dist_to_slab=test_dist_to_slab,
+            use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
         self.max_displacement = max_disp
         self.min_displacement = min_disp
         self.max_inner_attempts = max_inner_attempts
-        self.last_attempt_count = 0
 
     def _candidate_shift_vectors(
         self,
@@ -75,7 +80,7 @@ class InPlaneSlideMutation(MutationOperator):
         if cell is None:
             cell = slab.get_cell()
 
-        max_candidates = max(1, min(int(self.max_inner_attempts), 12))
+        max_candidates = max(1, int(self.max_inner_attempts))
         positions_2d = positions[:, in_plane]
         center_2d = np.mean(positions_2d, axis=0)
         directions: list[np.ndarray] = []
@@ -85,8 +90,8 @@ class InPlaneSlideMutation(MutationOperator):
             center_3d = np.mean(positions, axis=0)
             raw_delta = center_3d - slab.get_positions()
             if bool(np.any(slab.get_pbc())):
-                mic_delta, _ = find_mic(raw_delta, slab.get_cell(), slab.get_pbc())
-                delta = np.asarray(mic_delta, dtype=float)[:, in_plane]
+                mic_delta, _ = find_mic_fast(raw_delta, slab.get_cell(), slab.get_pbc())
+                delta = mic_delta[:, in_plane]
             else:
                 delta = raw_delta[:, in_plane]
             distance_sq = np.sum(delta * delta, axis=1)
@@ -182,24 +187,36 @@ class InPlaneSlideMutation(MutationOperator):
                     if len(candidate_shifts) >= max_candidates:
                         return candidate_shifts
 
-        return candidate_shifts[:max_candidates]
+        return candidate_shifts
+
+    def _random_shift_vector(self, in_plane: list[int]) -> np.ndarray:
+        lo = max(1e-12, self.min_displacement)
+        hi = max(lo, self.max_displacement)
+        theta = float(self.rng.uniform(0.0, 2.0 * np.pi))
+        mag = lo if hi <= lo + 1e-9 else float(self.rng.uniform(lo, hi))
+        shift = np.zeros(3, dtype=float)
+        shift[in_plane[0]] = mag * float(np.cos(theta))
+        shift[in_plane[1]] = mag * float(np.sin(theta))
+        return shift
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        prepared = _prepare_mobile_target(self, atoms)
+        prepared = _prepare_mobile_target(self, atoms, unwrap=True)
         if prepared is None:
             return None
         slab, top, pos, num, cell, pbc, tags, mask = prepared
 
         in_plane = [i for i in range(3) if i != self.surface_normal_axis]
+        ctx = _MutationContext.from_operator(self, slab, top)
+        already_gathered = bool(np.any(pbc))
+        can_lift = bool(self.test_dist_to_slab and len(slab) > 0)
+        lift_proj = ctx.is_projectable(check_connectivity=False) if can_lift else False
+        slab_req = ctx.slab_req_matrix() if can_lift else None
 
-        self.last_attempt_count = 0
-        for shift in self._candidate_shift_vectors(
-            slab, pos[mask], in_plane, cell=cell
-        ):
+        def _try_shift(shift: np.ndarray) -> Atoms | None:
             self.last_attempt_count += 1
             new_pos = pos.copy()
             new_pos[mask] += shift
-            if self.test_dist_to_slab and len(slab) > 0:
+            if can_lift:
                 new_pos = lift_positions_clear_of_slab(
                     new_pos,
                     num,
@@ -207,12 +224,26 @@ class InPlaneSlideMutation(MutationOperator):
                     self.blmin,
                     surface_normal_axis=self.surface_normal_axis,
                     movable_mask=mask,
+                    req_matrix=slab_req,
+                    is_projectable=lift_proj,
                 )
-            cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
-            accepted = _accept_connected_candidate(
-                top, cand, **_accept_connected_kwargs(self, slab)
-            )
+            accepted = ctx.accept_pos(new_pos, already_gathered=already_gathered)
             if accepted is None:
-                continue
-            return slab + accepted
+                return None
+            return ctx.assemble_offspring(accepted)
+
+        self.last_attempt_count = 0
+        rand_shift_fn = (
+            (lambda: self._random_shift_vector(in_plane))
+            if self.max_displacement > 1e-12
+            else None
+        )
+        for shift in iter_budgeted_candidates(
+            self._candidate_shift_vectors(slab, pos[mask], in_plane, cell=cell),
+            rand_shift_fn,
+            max(1, int(self.max_inner_attempts)),
+        ):
+            offspring = _try_shift(shift)
+            if offspring is not None:
+                return offspring
         return None

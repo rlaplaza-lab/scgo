@@ -2,28 +2,62 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 from ase import Atoms
 from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 
+from scgo.calculators.inner_calculator import clear_non_finite_energy_tags
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_LOCAL_RELAX_STEPS,
     DEFAULT_SYMMETRY_TOL,
 )
 from scgo.exceptions import SCGOValidationError
+from scgo.metadata.atoms import get_tag, set_tags
 from scgo.symmetry.constraints import (
     attach_point_group_constraint,
     strip_point_group_constraints,
 )
 from scgo.system_types.composition import AdsorbateDefinition
-from scgo.utils.helpers import perform_local_relaxation
+from scgo.utils.helpers import copy_atoms, perform_local_relaxation
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+def resolve_relax_max_steps(steps: int | None, default_max_steps: int | None) -> int:
+    """Resolve effective ``max_steps`` for ``relax_batch`` (raises on ``None`` or ``< 0``)."""
+    raw = default_max_steps if steps is None else steps
+    if raw is None:
+        raise SCGOValidationError(
+            "relax_batch requires steps=... when relaxer.max_steps is None."
+        )
+    resolved = int(raw)
+    if resolved < 0:
+        raise SCGOValidationError(
+            f"relax_batch requires max_steps >= 0, got {resolved}."
+        )
+    return resolved
+
+
+def mark_non_finite_energy_tags(
+    atoms: Atoms,
+    *,
+    extra_tags: dict[str, Any] | None = None,
+) -> None:
+    """Clear stale finite energy tags and record ``non_finite_energy=True``."""
+    kvp = atoms.info.get("key_value_pairs")
+    if isinstance(kvp, dict):
+        kvp.pop("potential_energy", None)
+        kvp.pop("raw_score", None)
+    tags: dict[str, Any] = dict(extra_tags) if extra_tags else {}
+    tags["non_finite_energy"] = True
+    set_tags(atoms, **tags)
 
 
 class AseBatchRelaxer:
@@ -55,7 +89,7 @@ class AseBatchRelaxer:
         *,
         optimizer: type[Optimizer] = FIRE,
         force_tol: float = DEFAULT_FMAX_THRESHOLD,
-        max_steps: int = DEFAULT_LOCAL_RELAX_STEPS,
+        max_steps: int | None = DEFAULT_LOCAL_RELAX_STEPS,
         surface_mode: bool = False,
         n_slab: int = 0,
         target_point_group: str | None = None,
@@ -73,6 +107,8 @@ class AseBatchRelaxer:
         self.symmetry_tol = float(symmetry_tol)
         self.adsorbate_definition = adsorbate_definition
         self.preserve_frame = bool(preserve_frame)
+        self.last_batch_relax_steps: list[int] = []
+        self.last_batch_converged: list[bool] = []
 
     def relax_batch(
         self,
@@ -80,26 +116,21 @@ class AseBatchRelaxer:
         *,
         steps: int | None = None,
     ) -> list[tuple[float, Atoms]]:
-        n_steps = (
-            0
-            if (steps is None and self.max_steps is None)
-            else (int(self.max_steps) if steps is None else int(steps))
-        )
+        n_steps = resolve_relax_max_steps(steps, self.max_steps)
+        self.last_batch_relax_steps = []
+        self.last_batch_converged = []
         results: list[tuple[float, Atoms]] = []
         for atoms in batch:
-            relaxed = atoms.copy()
+            relaxed = copy_atoms(atoms)
             relaxed.calc = self.calculator
-            attach_pg = (
-                n_steps > 0
-                and self.target_point_group is not None
-                and not self.surface_mode
-            )
-            if attach_pg:
-                assert self.target_point_group is not None
+            target_pg = self.target_point_group
+            attach_pg = n_steps > 0 and target_pg is not None and not self.surface_mode
+            pg_attached = False
+            if attach_pg and target_pg is not None:
                 try:
                     attach_point_group_constraint(
                         relaxed,
-                        point_group=self.target_point_group,
+                        point_group=target_pg,
                         tol=self.symmetry_tol,
                         n_slab=self.n_slab,
                         n_core=(
@@ -109,10 +140,11 @@ class AseBatchRelaxer:
                         ),
                         adsorbate_definition=self.adsorbate_definition,
                     )
+                    pg_attached = True
                 except SCGOValidationError as exc:
                     logger.warning(
                         "Skipping point-group constraint %r: %s",
-                        self.target_point_group,
+                        target_pg,
                         exc,
                     )
             energy = perform_local_relaxation(
@@ -125,8 +157,35 @@ class AseBatchRelaxer:
                 surface_mode=self.surface_mode,
                 n_slab=self.n_slab,
                 preserve_frame=self.preserve_frame,
+                assign_penalty_on_non_finite=False,
             )
-            if attach_pg:
+            if pg_attached:
                 strip_point_group_constraints(relaxed)
-            results.append((float(energy), relaxed))
+            energy_f = float(energy)
+            positions_finite = bool(np.all(np.isfinite(relaxed.get_positions())))
+            finite_ok = math.isfinite(energy_f) and positions_finite
+            if not finite_ok:
+                logger.warning(
+                    "ASE relaxation produced non-finite output "
+                    "(energy=%r, positions_finite=%s); omitting "
+                    "potential_energy/raw_score tags.",
+                    energy_f,
+                    positions_finite,
+                )
+                mark_non_finite_energy_tags(
+                    relaxed,
+                    extra_tags={"relax_converged": False} if n_steps > 0 else None,
+                )
+            else:
+                clear_non_finite_energy_tags(relaxed)
+            step_tag = get_tag(relaxed, "relaxation_steps")
+            self.last_batch_relax_steps.append(
+                int(step_tag) if step_tag is not None else 0
+            )
+            if n_steps > 0:
+                conv_tag = get_tag(relaxed, "relax_converged")
+                self.last_batch_converged.append(
+                    bool(conv_tag) and finite_ok if conv_tag is not None else False
+                )
+            results.append((energy_f, relaxed))
         return results

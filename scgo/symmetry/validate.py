@@ -9,8 +9,8 @@ from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
     contains_required_point_group,
     enforce_exact_symmetry,
-    normalize_point_group,
     point_group_applies,
+    resolve_active_point_group,
 )
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.policy import SystemType
@@ -38,7 +38,7 @@ def apply_point_group_validation(
 
     flags = validation if validation is not None else StructureValidationPolicy()
     tol = float(flags.symmetry_tol)
-    target = normalize_point_group(flags.target_point_group)
+    target = resolve_active_point_group(flags.target_point_group)
     n_core = (
         int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
     )
@@ -57,6 +57,17 @@ def apply_point_group_validation(
         if target is None:
             return atoms
         raise
+
+    if sym.n_core == 0:
+        if target is None:
+            return atoms
+        exact = enforce_exact_symmetry(system_type)
+        if exact:
+            raise SCGOValidationError(
+                f"Cannot enforce required point group {target!r} on an empty core."
+            )
+        apply_symmetry_tags(atoms, sym, target_point_group=target, broken=True)
+        return atoms
 
     if target is None:
         apply_symmetry_tags(atoms, sym, target_point_group=None, broken=False)

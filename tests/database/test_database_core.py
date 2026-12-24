@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import gc
+import inspect
 import logging
 import os
 import sqlite3
@@ -25,6 +26,7 @@ from ase_ga.data import DataConnection
 import scgo.database.connection as conn_mod
 from scgo.database import (
     RetryConfig,
+    SCGODatabaseManager,
     close_data_connection,
     database_retry,
     database_transaction,
@@ -32,7 +34,7 @@ from scgo.database import (
     setup_database,
 )
 from scgo.database.discovery import (
-    DatabaseDiscovery,
+    discover_db_files,
     list_discovered_db_paths_with_run,
 )
 from scgo.database.exceptions import DatabaseSetupError
@@ -899,7 +901,7 @@ class TestTransactions:
     def test_transaction_savepoint_and_atomicity_survive_over_5000_steps(
         self, tmp_path: Path, pt2_atoms: Atoms
     ) -> None:
-        """ASE's commit_frequency=5000 auto-commit is suppressed inside database_transaction."""
+        """ASE's commit_frequency auto-commit is suppressed inside database_transaction."""
         with _setup_test_db(
             tmp_path, "sp5000.db", pt2_atoms, initial_candidate=None
         ) as (_da, db_path):
@@ -911,8 +913,7 @@ class TestTransactions:
             "'[[10,0,0],[0,10,0],[0,0,10]]')"
         )
 
-        # 1. Nested SAVEPOINT survives >5000 managed_connection exits without
-        # premature auto-commit destroying the savepoint.
+        # 1. Nested SAVEPOINT survives crossing commit_frequency (both small and default 5000).
         with (
             get_connection(db_path) as db,
             db.c.managed_connection() as conn,
@@ -924,11 +925,12 @@ class TestTransactions:
 
             with database_transaction(db) as sp_conn:
                 sp_conn.execute(insert_sql, ("sp_committed",))
-                for _ in range(5005):
+                db.c.change_count = 4998
+                for _ in range(5):
                     with db.c.managed_connection():
                         pass
 
-            assert db.c.change_count >= 5005
+            assert db.c.change_count >= 5003
             assert conn.in_transaction
 
             with (
@@ -936,23 +938,23 @@ class TestTransactions:
                 database_transaction(db) as sp_fail_conn,
             ):
                 sp_fail_conn.execute(insert_sql, ("sp_rolled_back",))
-                for _ in range(5005):
-                    with db.c.managed_connection():
+                for _ in range(10):
+                    with db.c.managed_connection(commit_frequency=5):
                         pass
                 raise RuntimeError("abort_after_5000")
 
             assert conn.in_transaction
             conn.commit()
 
-        # 2. Top-level database_transaction rolls back atomically even after >5000 steps.
+        # 2. Top-level database_transaction rolls back atomically across commit_frequency.
         with (
             pytest.raises(RuntimeError, match="top_tx_abort"),
             get_connection(db_path) as db,
             database_transaction(db) as tx_conn,
         ):
             tx_conn.execute(insert_sql, ("top_tx_rolled_back",))
-            for _ in range(5005):
-                with db.c.managed_connection():
+            for _ in range(10):
+                with db.c.managed_connection(commit_frequency=5):
                     pass
             raise RuntimeError("top_tx_abort")
 
@@ -1106,7 +1108,7 @@ class TestFilesystemSync:
         def flaky_operation() -> str:
             attempts.append(1)
             if len(attempts) < 3:
-                raise OSError("Transient error")
+                raise OSError(errno.EAGAIN, "Transient error")
             return "success"
 
         result = database_retry(
@@ -1116,6 +1118,44 @@ class TestFilesystemSync:
         )
         assert result == "success"
         assert len(attempts) == 3
+
+    def test_database_retry_does_not_retry_oserror_without_errno(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Bare OSError with errno=None is treated as permanent and not retried."""
+        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
+        attempts = {"n": 0}
+
+        def _fail() -> None:
+            attempts["n"] += 1
+            raise OSError("permanent")
+
+        with pytest.raises(OSError, match="permanent"):
+            database_retry(
+                _fail,
+                config=RetryConfig(max_retries=4, initial_delay=0.01),
+                exception_types=(OSError,),
+            )
+        assert attempts["n"] == 1
+
+    def test_database_retry_exhaustion(self) -> None:
+        """Retryable OperationalError exhausts retry budget and re-raises."""
+        attempts = 0
+
+        def _always_locked() -> None:
+            nonlocal attempts
+            attempts += 1
+            raise sqlite3.OperationalError("database is locked")
+
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            database_retry(
+                _always_locked,
+                config=RetryConfig(
+                    max_retries=3, initial_delay=0.0, backoff_factor=1.0
+                ),
+                operation_name="test_exhaust",
+            )
+        assert attempts == 3
 
     @pytest.mark.parametrize(
         "exc",
@@ -1177,8 +1217,12 @@ class TestDiscovery:
         close_data_connection(da)
         del da
 
-        discovery = DatabaseDiscovery(tmp_path)
-        db_files = discovery.find_databases()
+        db_files = discover_db_files(
+            tmp_path,
+            merge_registry=True,
+            require_scgo=True,
+            nested_under_run=True,
+        )
 
         assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
 
@@ -1192,8 +1236,13 @@ class TestDiscovery:
             close_data_connection(da)
         del da
 
-        discovery = DatabaseDiscovery(tmp_path)
-        db_files = discovery.find_databases(run_id="run_20260200_120000")
+        db_files = discover_db_files(
+            tmp_path,
+            run_id="run_20260200_120000",
+            merge_registry=True,
+            require_scgo=True,
+            nested_under_run=True,
+        )
 
         assert [p.resolve() for p in db_files] == [
             (tmp_path / "run_20260200_120000" / "ga_go.db").resolve()
@@ -1210,8 +1259,13 @@ class TestDiscovery:
         ):
             pass
 
-        discovery = DatabaseDiscovery(tmp_path)
-        db_files = discovery.find_databases(db_filename="*.db")
+        db_files = discover_db_files(
+            tmp_path,
+            db_filename="*.db",
+            merge_registry=True,
+            require_scgo=True,
+            nested_under_run=True,
+        )
         assert [p.resolve() for p in db_files] == [(run_dir / "ga_go.db").resolve()]
 
     def test_empty_result_is_not_cached(self, tmp_path: Path) -> None:
@@ -1220,10 +1274,17 @@ class TestDiscovery:
         GO may query before any DB exists, then write one; or load prior DBs
         then write the current run. Same-process TS reload must see all of them.
         """
-        discovery = DatabaseDiscovery(tmp_path)
         atoms = Atoms("Pt3")
 
-        assert discovery.find_databases() == []
+        def _discover() -> list[Path]:
+            return discover_db_files(
+                tmp_path,
+                merge_registry=True,
+                require_scgo=True,
+                nested_under_run=True,
+            )
+
+        assert _discover() == []
 
         run1 = tmp_path / "run_20260204_120000"
         run1.mkdir(parents=True)
@@ -1231,7 +1292,7 @@ class TestDiscovery:
         close_data_connection(da)
         del da
 
-        assert len(discovery.find_databases()) == 1
+        assert len(_discover()) == 1
         assert len(list_discovered_db_paths_with_run(tmp_path)) == 1
 
         run2 = tmp_path / "run_20260204_130000"
@@ -1240,7 +1301,7 @@ class TestDiscovery:
         close_data_connection(da2)
         del da2
 
-        found = discovery.find_databases()
+        found = _discover()
         assert len(found) == 2
         assert {Path(str(p)).parent.name for p in found} == {
             "run_20260204_120000",
@@ -1821,3 +1882,266 @@ class TestRunIdPersistence:
         minima2 = extract_minima_from_database_file(db_file, run_id, persist=True)
         assert len(minima2) == n_rows
         assert update_calls["n"] == 0
+
+
+def test_apply_sqlite_pragmas_refused_wal_skips_synchronous_normal(caplog) -> None:
+    """F20: refused WAL logs warning and skips WAL-only synchronous=NORMAL."""
+    import logging
+
+    from scgo.database.connection import apply_sqlite_pragmas
+
+    executed: list[str] = []
+
+    class _FakeCursor:
+        def __init__(self, row: tuple[object, ...] | None) -> None:
+            self._row = row
+
+        def fetchone(self) -> tuple[object, ...] | None:
+            return self._row
+
+    class _FakeConn:
+        def execute(self, sql: str) -> _FakeCursor:
+            executed.append(sql)
+            if "journal_mode=WAL" in sql:
+                return _FakeCursor(("memory",))
+            if "temp_store" in sql:
+                raise sqlite3.OperationalError("simulated pragma error")
+            return _FakeCursor(None)
+
+    with caplog.at_level(logging.WARNING, logger="scgo.database.connection"):
+        apply_sqlite_pragmas(_FakeConn(), wal_mode=True)  # type: ignore[arg-type]
+
+    assert any("PRAGMA journal_mode=WAL;" in s for s in executed)
+    assert not any("synchronous=NORMAL" in s for s in executed)
+    assert not any("wal_autocheckpoint" in s for s in executed)
+    assert any("did not switch to WAL" in r.message for r in caplog.records)
+    assert any("simulated pragma error" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("exc", "expected"),
+    [
+        (sqlite3.OperationalError("database is locked"), True),
+        (sqlite3.OperationalError("database table is locked"), True),
+        (sqlite3.OperationalError("SQLITE_BUSY"), True),
+        (sqlite3.OperationalError("disk I/O error"), True),
+        (sqlite3.OperationalError("attempt to write a readonly database"), False),
+        (sqlite3.OperationalError("no such table: systems"), False),
+        (sqlite3.IntegrityError("UNIQUE constraint failed"), False),
+    ],
+)
+def test_is_retryable_error_table(exc: Exception, expected: bool) -> None:
+    """F21/D9: readonly is permanent (False); locked/busy/disk-I/O are transient."""
+    from scgo.database.sync import is_retryable_error
+
+    assert is_retryable_error(exc) is expected
+
+
+def test_database_transaction_defaults_to_immediate_locking(tmp_path) -> None:
+    """F23: database_transaction and retry_transaction default to IMMEDIATE locking."""
+    from ase.db import connect as ase_db_connect
+
+    from scgo.database.connection import get_connection
+
+    assert (
+        inspect.signature(retry_transaction).parameters["isolation_level"].default
+        == "IMMEDIATE"
+    )
+
+    db_file = tmp_path / "immediate.db"
+    with ase_db_connect(str(db_file)):
+        pass
+
+    with get_connection(db_file) as db1, database_transaction(db1) as conn1:
+        conn1.execute("CREATE TABLE IF NOT EXISTS t (x INT)")
+        # Second connection trying IMMEDIATE while conn1 holds RESERVED lock
+        # must hit busy/locked immediately (with busy_timeout=0), proving
+        # database_transaction acquired an IMMEDIATE write lock up front.
+        conn2 = sqlite3.connect(str(db_file), timeout=0.0, isolation_level=None)
+        try:
+            conn2.execute("PRAGMA busy_timeout=0")
+            with pytest.raises(sqlite3.OperationalError, match="locked|busy"):
+                conn2.execute("BEGIN IMMEDIATE")
+        finally:
+            conn2.close()
+
+
+def test_stoichiometry_probe_skips_mismatched_and_empty_dbs(tmp_path: Path) -> None:
+    """_probe_db_stoichiometry skips mismatched composition and empty DBs cleanly."""
+    from scgo.database.helpers import load_reference_structures
+
+    run_mismatch = tmp_path / "run_001"
+    run_empty = tmp_path / "run_002"
+    run_mismatch.mkdir()
+    run_empty.mkdir()
+
+    cu2 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    da1 = setup_database(run_mismatch, "ga_go.db", cu2, initial_candidate=cu2)
+    row = cu2.copy()
+    row.info["data"] = {}
+    set_tags(row, relaxed=True, final_unique_minimum=True, raw_score=3.0)
+    da1.add_relaxed_step(row)
+    close_data_connection(da1)
+
+    da2 = setup_database(run_empty, "ga_go.db", cu2, initial_candidate=cu2)
+    close_data_connection(da2)
+
+    refs = load_reference_structures(
+        "run_*/*.db",
+        composition=["Pt", "Pt"],
+        max_structures=5,
+        base_dir=tmp_path,
+    )
+    assert refs == []
+
+
+def test_db_exit_cleanup_on_retry_and_close_commit_error_propagation(
+    tmp_path: Path,
+) -> None:
+    """Failed ASE __exit__ clears backend.connection for retry; close propagates commit errors."""
+    base = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]], cell=[10, 10, 10])
+    da = setup_database(tmp_path, "retry_exit.db", base, initial_candidate=base)
+    close_data_connection(da)
+    attempts = {"n": 0}
+
+    def _op() -> str:
+        with da.c:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                real_conn = da.c.connection
+
+                class _FlakyExitConn:
+                    def commit(self) -> None:
+                        raise sqlite3.OperationalError("database is locked")
+
+                    def rollback(self) -> None:
+                        if real_conn is not None:
+                            real_conn.rollback()
+
+                    def close(self) -> None:
+                        if real_conn is not None:
+                            real_conn.close()
+
+                da.c.connection = _FlakyExitConn()
+            return "ok"
+
+    assert (
+        database_retry(
+            _op,
+            config=RetryConfig(max_retries=2, initial_delay=0.001, max_delay=0.005),
+            operation_name="test_retry_exit",
+        )
+        == "ok"
+    )
+    assert attempts["n"] == 2
+    assert da.c.connection is None
+
+    da2 = setup_database(tmp_path, "commit_err.db", base, initial_candidate=base)
+
+    class _BadCommitConn:
+        def commit(self) -> None:
+            raise sqlite3.DatabaseError("disk full")
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    real_conn = da2.c.connection
+    da2.c.connection = _BadCommitConn()
+    with pytest.raises(sqlite3.DatabaseError, match="disk full"):
+        close_data_connection(da2, rollback=False)
+    assert da2.c.connection is None
+    if real_conn is not None:
+        real_conn.close()
+
+
+def test_decoupled_run_id_backfill_keeps_extracted_data_on_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock error during run_id backfill still returns extracted minima with run_id tagged."""
+    import scgo.database.helpers as db_helpers
+    from scgo.database.helpers import extract_minima_from_database_file
+
+    a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    run_dir = tmp_path / "run_002"
+    run_dir.mkdir()
+    da = setup_database(run_dir, "ga_go.db", a, initial_candidate=a, run_id="run_002")
+    row_a = a.copy()
+    row_a.info["data"] = {}
+    set_tags(row_a, relaxed=True, final_unique_minimum=True, raw_score=5.0)
+    da.add_relaxed_step(row_a)
+    close_data_connection(da)
+
+    monkeypatch.setattr(
+        db_helpers,
+        "database_transaction",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            sqlite3.OperationalError("database is locked")
+        ),
+    )
+    extracted = extract_minima_from_database_file(
+        run_dir / "ga_go.db", "run_new", require_final=True, persist=True
+    )
+    assert len(extracted) == 1
+    assert get_tag(extracted[0][1], "run_id") == "run_new"
+
+
+def test_database_transaction_ephemeral_connection_nested_and_rollback(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    with _setup_test_db(
+        tmp_path, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms
+    ) as (da, _):
+        assert getattr(da.c, "connection", None) is None
+        cand = pt2_atoms.copy()
+        cand.info["data"] = {}
+        set_tags(cand, raw_score=-1.0)
+        da.add_unrelaxed_candidate(cand, description="mutation: init")
+        da.add_relaxed_step(cand)
+        row_id = next(da.c.select(relaxed=1)).id
+
+        with database_transaction(da):
+            da.c.update(row_id, outer_marker="kept")
+            with (
+                pytest.raises(RuntimeError, match="abort savepoint"),
+                database_transaction(da),
+            ):
+                da.c.update(row_id, inner_marker="rolled_back")
+                raise RuntimeError("abort savepoint")
+
+        assert getattr(da.c, "connection", None) is None
+        row = da.c.get(row_id)
+        assert row.get("outer_marker") == "kept"
+        assert row.get("inner_marker") is None
+
+
+def test_load_reference_structures_does_not_break_early_on_null_raw_score(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    run_dir = tmp_path / "run_20260101_000000"
+    run_dir.mkdir(parents=True)
+    with _setup_test_db(
+        run_dir, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms
+    ) as (da, _):
+        # Insert a relaxed final-minimum row with raw_score=None (sorts first in
+        # SQLite ASC) followed by a valid scored final-minimum row.
+        null_row = pt2_atoms.copy()
+        null_row.info["data"] = {}
+        null_row.info["key_value_pairs"] = {}
+        da.c.write(null_row, relaxed=1, final_unique_minimum=True, gaid=100)
+
+        scored = pt2_atoms.copy()
+        scored.info["data"] = {}
+        set_tags(scored, raw_score=-2.5, final_unique_minimum=True)
+        da.add_unrelaxed_candidate(scored, description="mutation: init")
+        da.add_relaxed_step(scored)
+
+    with SCGODatabaseManager(base_dir=str(tmp_path), enable_caching=False) as mgr:
+        refs = mgr.load_reference_structures(
+            db_glob_pattern="run_*/ga_go.db",
+            composition=["Pt", "Pt"],
+            max_structures=1,
+        )
+    assert len(refs) == 1

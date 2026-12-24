@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pt5 gas-phase GO + TS (``gas_cluster``).
 
-Presets use climbing-image parallel NEB. This example only sets ``max_pairs``.
+Uses the low-effort GA and climbing-image parallel NEB presets directly.
 """
 
 from __future__ import annotations
@@ -29,11 +29,6 @@ def _resolve_output_stem() -> str:
     )
 
 
-# GA/NEB budgets come from the low-effort presets; only the TS pair cap is a
-# per-example knob (it is the dominant TS cost lever).
-MAX_PAIRS = 6
-
-
 def _build_go_params() -> GLOptimizerParams:
     go_params = get_low_effort_torchsim_ga_params(system_type=SYSTEM_TYPE, seed=SEED)
     go_params["optimizer_params"]["ga"].update(
@@ -48,7 +43,6 @@ def _build_go_params() -> GLOptimizerParams:
 
 def _build_ts_params() -> dict:
     ts_params = get_low_effort_ts_search_params(system_type=SYSTEM_TYPE, seed=SEED)
-    ts_params["max_pairs"] = MAX_PAIRS
     ts_params["write_timing_json"] = True
     return ts_params
 

@@ -11,22 +11,26 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.comparators import (
     _DISTANCE_SUM_EPS,
     PureInteratomicDistanceComparator,
+    _block_unit_pair_fraction,
     _block_unit_weight,
     _resolve_fingerprint_window,
     get_block_distance_units,
     get_sorted_dist_list,
     iter_ordered_units,
 )
+from scgo.utils.geometry_math import BoundedLRUCache
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
 DescriptorLayout = tuple[tuple[Any, int], ...]
+_MAX_UNIT_META_CACHE_SIZE = 256
+_DIVERSITY_MAX_DIFF_WEIGHT = 0.5
 
 
 class DiversityScorer:
@@ -53,21 +57,23 @@ class DiversityScorer:
             comparator: Comparator for descriptor extraction (uses mic setting).
         """
         self.comparator = comparator
-        self.reference_structures = list(reference_structures)
+        self.reference_structures = [copy_atoms(a) for a in reference_structures]
         self._ragged: bool = False
         self._ref_layout: DescriptorLayout | None = None
         self._ref_matrix: np.ndarray | None = None
+        self._ref_count: int = 0
         self._pending_rows: list[np.ndarray] = []
-        self._unit_meta_cache: dict[
-            tuple[DescriptorLayout, tuple[int, ...]],
+        self._unit_meta_cache: BoundedLRUCache[
+            tuple[DescriptorLayout, int],
             list[tuple[int, int, float, float]],
-        ] = {}
+        ] = BoundedLRUCache(_MAX_UNIT_META_CACHE_SIZE)
         self._init_descriptors(self.reference_structures)
 
     def _init_descriptors(self, structures: list[Atoms]) -> None:
         """Populate initial descriptor cache and layout state."""
         matrix, layout, ragged = self._compute_descriptors_with_layout(structures)
         self._ref_matrix = matrix
+        self._ref_count = int(matrix.shape[0]) if matrix is not None else 0
         self._ref_layout = layout
         self._ragged = ragged
         self._pending_rows.clear()
@@ -78,12 +84,27 @@ class DiversityScorer:
         if self._ragged:
             return None
         if self._pending_rows:
+            pending = np.asarray(self._pending_rows, dtype=float)
+            n_new = pending.shape[0]
             if self._ref_matrix is None:
-                self._ref_matrix = np.asarray(self._pending_rows, dtype=float)
+                cap = max(n_new, 8)
+                buf = np.empty((cap, pending.shape[1]), dtype=float)
+                buf[:n_new] = pending
+                self._ref_matrix = buf
+                self._ref_count = n_new
             else:
-                self._ref_matrix = np.vstack([self._ref_matrix, *self._pending_rows])
+                needed = self._ref_count + n_new
+                if needed > self._ref_matrix.shape[0]:
+                    new_cap = max(needed, self._ref_matrix.shape[0] * 2)
+                    buf = np.empty((new_cap, self._ref_matrix.shape[1]), dtype=float)
+                    buf[: self._ref_count] = self._ref_matrix[: self._ref_count]
+                    self._ref_matrix = buf
+                self._ref_matrix[self._ref_count : needed] = pending
+                self._ref_count = needed
             self._pending_rows.clear()
-        return self._ref_matrix
+        if self._ref_matrix is None or self._ref_count == 0:
+            return None
+        return self._ref_matrix[: self._ref_count]
 
     def _compute_descriptors_with_layout(
         self,
@@ -137,7 +158,7 @@ class DiversityScorer:
             )
             keys = sorted(dist_dict.keys())
             parts = [np.asarray(dist_dict[k], dtype=float) for k in keys]
-            layout = tuple((int(k), len(dist_dict[k])) for k in keys)
+            layout = tuple((k, len(dist_dict[k])) for k in keys)
 
         descriptor = np.concatenate(parts) if parts else np.array([], dtype=float)
         return descriptor, layout
@@ -173,20 +194,18 @@ class DiversityScorer:
         atoms: Atoms,
         layout: DescriptorLayout,
     ) -> list[tuple[int, int, float, float]]:
-        """Return ``(start, stop, unit_weight, composition_frac)`` per descriptor unit."""
-        all_nums = tuple(int(z) for z in atoms.arrays["numbers"])
-        cache_key = (layout, all_nums)
+        """Return ``(start, stop, unit_weight, pair_frac)`` per descriptor unit."""
+        comparator = self.comparator
+        blocks = comparator.blocks
+        cache_key = (layout, 0 if blocks is not None else len(atoms))
         cached = self._unit_meta_cache.get(cache_key)
         if cached is not None:
             return cached
 
-        comparator = self.comparator
-        blocks = comparator.blocks
         meta: list[tuple[int, int, float, float]] = []
         offset = 0
         if blocks is not None:
-            idx_arrays = [np.asarray(b.indices, dtype=int) for b in blocks.blocks]
-            nums_arr = atoms.arrays["numbers"]
+            block_sizes = [len(b.indices) for b in blocks.blocks]
             for key, length in layout:
                 stop = offset + length
                 weight = _block_unit_weight(
@@ -195,14 +214,7 @@ class DiversityScorer:
                     role_weight=comparator.role_weight,
                     cross_weight=comparator.cross_weight,
                 )
-                if key[0] == "intra":
-                    _, bi, elem = key
-                    block_nums = nums_arr[idx_arrays[bi]]
-                    frac = float(np.sum(block_nums == elem)) / max(len(block_nums), 1)
-                else:
-                    _, bi, bj, _zi, _zj = key
-                    n_pairs_block = max(len(idx_arrays[bi]) * len(idx_arrays[bj]), 1)
-                    frac = length / float(n_pairs_block)
+                frac = _block_unit_pair_fraction(key, length, block_sizes)
                 meta.append((offset, stop, weight, frac))
                 offset = stop
         else:
@@ -212,16 +224,15 @@ class DiversityScorer:
                 index_start=comparator.index_start,
                 index_stop=comparator.index_stop,
             )
-            sub_nums = atoms.arrays["numbers"][start_w:stop_w]
-            n_sub = max(len(sub_nums), 1)
-            for key, length in layout:
+            n_sub = stop_w - start_w
+            total_pairs = max(n_sub * (n_sub - 1) // 2, 1)
+            for _key, length in layout:
                 stop = offset + length
-                frac = float(np.sum(sub_nums == int(key))) / float(n_sub)
+                frac = float(length) / float(total_pairs)
                 meta.append((offset, stop, 1.0, frac))
                 offset = stop
 
-        self._unit_meta_cache[cache_key] = meta
-        return meta
+        return self._unit_meta_cache.put(cache_key, meta)
 
     def score(self, atoms: Atoms) -> float:
         """Compute average dimensionless dissimilarity to all references.
@@ -254,14 +265,30 @@ class DiversityScorer:
         if len(candidate_desc) == 0:
             return 0.0
 
+        unit_meta = self._unit_slices_metadata(atoms, candidate_layout)
+        bond_scale = self._mean_bond_diameter(atoms)
+        combined_dissimilarities = self._score_against_ref_matrix(
+            candidate_desc, ref_descriptors, unit_meta, bond_scale
+        )
+        finite_vals = combined_dissimilarities[np.isfinite(combined_dissimilarities)]
+        if finite_vals.size == 0:
+            return 0.0
+        return float(np.mean(finite_vals))
+
+    @staticmethod
+    def _score_against_ref_matrix(
+        candidate_desc: np.ndarray,
+        ref_descriptors: np.ndarray,
+        unit_meta: list[tuple[int, int, float, float]],
+        bond_scale: float,
+    ) -> np.ndarray:
+        """Compute per-reference combined dissimilarity for one candidate descriptor."""
         n_refs = ref_descriptors.shape[0]
         differences = np.abs(candidate_desc - ref_descriptors)
         cum_diffs = np.zeros(n_refs, dtype=float)
         max_diffs = np.zeros(n_refs, dtype=float)
 
-        for u_start, u_stop, weight, frac in self._unit_slices_metadata(
-            atoms, candidate_layout
-        ):
+        for u_start, u_stop, weight, frac in unit_meta:
             if weight <= 0.0 or u_stop <= u_start:
                 continue
             cand_slice = candidate_desc[u_start:u_stop]
@@ -283,17 +310,13 @@ class DiversityScorer:
             unit_norm = np.zeros(n_refs, dtype=float)
             unit_norm[one_zero] = 1.0
             if np.any(valid):
-                denom = ref_sums[valid]
-                unit_norm[valid] = np.sum(diff_slice[valid], axis=1) / denom
+                unit_norm[valid] = np.sum(diff_slice[valid], axis=1) / ref_sums[valid]
 
             cum_diffs += (weight * frac) * unit_norm
-            unit_max = np.max(diff_slice, axis=1)
-            unit_max = np.where(both_zero, 0.0, unit_max)
+            unit_max = np.where(both_zero, 0.0, np.max(diff_slice, axis=1))
             max_diffs = np.maximum(max_diffs, unit_max)
 
-        bond_scale = self._mean_bond_diameter(atoms)
-        combined_dissimilarities = cum_diffs + 0.5 * (max_diffs / bond_scale)
-        return float(np.mean(combined_dissimilarities))
+        return cum_diffs + _DIVERSITY_MAX_DIFF_WEIGHT * (max_diffs / bond_scale)
 
     def _pair_reference_dissimilarity(
         self,
@@ -308,27 +331,16 @@ class DiversityScorer:
         ref_desc, ref_layout = self._atoms_to_descriptor_with_layout(ref)
         if ref_layout != cand_layout or len(ref_desc) != len(cand_desc):
             cum_diff, max_diff = self.comparator.get_differences(cand_atoms, ref)
-            return float(cum_diff + 0.5 * (max_diff / bond_scale))
+            return float(
+                cum_diff + _DIVERSITY_MAX_DIFF_WEIGHT * (max_diff / bond_scale)
+            )
         if len(cand_desc) == 0:
             return 0.0
-        diff = np.abs(cand_desc - ref_desc)
-        cum_diff = 0.0
-        max_diff = 0.0
-        for u_start, u_stop, weight, frac in cand_meta:
-            if weight <= 0.0 or u_stop <= u_start:
-                continue
-            c_sum = float(np.sum(cand_desc[u_start:u_stop]))
-            r_sum = float(np.sum(ref_desc[u_start:u_stop]))
-            if c_sum <= _DISTANCE_SUM_EPS and r_sum <= _DISTANCE_SUM_EPS:
-                continue
-            d_slice = diff[u_start:u_stop]
-            if c_sum <= _DISTANCE_SUM_EPS or r_sum <= _DISTANCE_SUM_EPS:
-                u_norm = 1.0
-            else:
-                u_norm = float(np.sum(d_slice)) / r_sum
-            cum_diff += (weight * frac) * u_norm
-            max_diff = max(max_diff, float(np.max(d_slice)))
-        return float(cum_diff + 0.5 * (max_diff / bond_scale))
+        return float(
+            self._score_against_ref_matrix(
+                cand_desc, ref_desc[None, :], cand_meta, bond_scale
+            )[0]
+        )
 
     def _score_pairwise(self, atoms: Atoms) -> float:
         """Fallback pairwise scoring for empty or ragged reference sets."""
@@ -340,11 +352,18 @@ class DiversityScorer:
         cand_meta = self._unit_slices_metadata(atoms, cand_layout)
         dissimilarities = []
         for ref in self.reference_structures:
+            if len(atoms) != len(ref):
+                logger.debug(
+                    "Skipping reference with mismatched atom count (%d vs %d) in diversity fallback",
+                    len(atoms),
+                    len(ref),
+                )
+                continue
             try:
                 dissimilarity = self._pair_reference_dissimilarity(
                     atoms, cand_desc, cand_layout, cand_meta, bond_scale, ref
                 )
-            except (ValueError, RuntimeError, SCGOValidationError) as exc:
+            except (ValueError, RuntimeError) as exc:
                 logger.debug("Skipping comparator pair in diversity fallback: %s", exc)
                 continue
             if not np.isfinite(dissimilarity):
@@ -358,11 +377,12 @@ class DiversityScorer:
 
     def add_reference(self, atoms: Atoms) -> None:
         """Add an Atoms object to the reference set and update descriptors."""
-        self.reference_structures.append(atoms)
+        atoms_copy = copy_atoms(atoms)
+        self.reference_structures.append(atoms_copy)
         if self._ragged:
             return
 
-        new_desc, new_layout = self._atoms_to_descriptor_with_layout(atoms)
+        new_desc, new_layout = self._atoms_to_descriptor_with_layout(atoms_copy)
 
         if self._ref_layout is None:
             self._ref_layout = new_layout

@@ -136,8 +136,10 @@ def test_random_spherical_metal_oh(rng: Generator) -> None:
 
 def test_random_spherical_target_point_group_enforces_blmin_ratio(
     rng: Generator,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """target_point_group path must enforce blmin_ratio / steric_floor."""
+    import scgo.symmetry.assembly as sym_assembly
     from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
 
     composition = ["Pt"] * 6
@@ -154,8 +156,47 @@ def test_random_spherical_target_point_group_enforces_blmin_ratio(
     assert atoms.info.get("scgo_validation_complete") is True
     assert cluster_passes_ga_blmin(atoms, 0.7)
 
-    # An extreme blmin_ratio that contradicts the assembled Pt-Pt spacing must be rejected
-    # even when min_distance_factor is lenient (0.3).
+    # Passing clash_factor=steric_floor lets build_symmetric_cluster satisfy an
+    # elevated blmin_ratio when connectivity_factor permits it, whereas an
+    # inconsistent blmin_ratio > connectivity_factor must be rejected immediately.
+    wider = random_spherical(
+        composition,
+        cell_side=cell_side_for_composition(composition),
+        rng=rng,
+        min_distance_factor=0.3,
+        blmin_ratio=1.1,
+        connectivity_factor=1.6,
+        target_point_group="Oh",
+        symmetry_tol=SYMMETRY_TEST_TOL,
+    )
+    assert cluster_passes_ga_blmin(wider, 1.1)
+
+    with pytest.raises(SCGOValidationError, match="connectivity_factor"):
+        random_spherical(
+            composition,
+            cell_side=cell_side_for_composition(composition),
+            rng=rng,
+            min_distance_factor=0.3,
+            blmin_ratio=2.0,
+            connectivity_factor=1.3,
+            target_point_group="Oh",
+            symmetry_tol=SYMMETRY_TEST_TOL,
+        )
+
+    # Defense-in-depth: even if build_symmetric_cluster produced a cluster that
+    # violates blmin_ratio (e.g. spaced at 0.35), random_spherical's validate_fn
+    # must reject it.
+    clashing = wider.copy()
+    clashing.set_positions(clashing.get_positions() * 0.25)
+
+    def _bad_builder(
+        *_args: Any, validate_fn: Callable[[Atoms], bool], **_kw: Any
+    ) -> Atoms:
+        if not validate_fn(clashing):
+            raise SCGOValidationError("validate_fn rejected assembled cluster")
+        return clashing
+
+    monkeypatch.setattr(sym_assembly, "build_symmetric_cluster", _bad_builder)
     with pytest.raises(
         SCGOValidationError, match="validate_fn rejected assembled cluster"
     ):
@@ -164,8 +205,8 @@ def test_random_spherical_target_point_group_enforces_blmin_ratio(
             cell_side=cell_side_for_composition(composition),
             rng=rng,
             min_distance_factor=0.3,
-            blmin_ratio=5.0,
-            connectivity_factor=6.0,
+            blmin_ratio=0.7,
+            connectivity_factor=1.3,
             target_point_group="Oh",
             symmetry_tol=SYMMETRY_TEST_TOL,
         )
@@ -633,7 +674,7 @@ def test_mono_metal_ase_seed_scales_to_element_radius() -> None:
 
 
 def test_libmolsymm_minimum_version_requirement() -> None:
-    """Installed libmolsymm and pyproject.toml must both enforce >= 3.1.0."""
+    """Installed libmolsymm and pyproject.toml must both enforce >= 3.3.0."""
     import importlib.metadata
     import tomllib
     from pathlib import Path
@@ -642,7 +683,7 @@ def test_libmolsymm_minimum_version_requirement() -> None:
     from packaging.requirements import Requirement
     from packaging.version import Version
 
-    min_ver = Version("3.1.0")
+    min_ver = Version("3.3.0")
     dist_ver = Version(importlib.metadata.version("libmolsymm"))
     mod_ver = Version(str(getattr(molsymm, "__version__", "0.0.0")))
     assert dist_ver >= min_ver
@@ -655,7 +696,7 @@ def test_libmolsymm_minimum_version_requirement() -> None:
     molsymm_reqs = [Requirement(d) for d in deps if Requirement(d).name == "libmolsymm"]
     assert len(molsymm_reqs) == 1
     spec = molsymm_reqs[0].specifier
-    assert not spec.contains(Version("3.0.0"), prereleases=True)
+    assert not spec.contains(Version("3.2.0"), prereleases=True)
     assert spec.contains(min_ver)
 
 

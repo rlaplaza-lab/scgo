@@ -13,7 +13,7 @@ import threading
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
 
@@ -61,8 +61,11 @@ class GpuRelaxJob:
 class GpuRelaxResult:
     originals: list[Atoms]
     relaxed_results: list[tuple[float, Atoms]]
+    relax_steps: list[int] = field(default_factory=list)
     error: BaseException | None = None
     relax_s: float = 0.0
+    t_start: float = 0.0
+    t_end: float = 0.0
 
 
 class _ConditionDeque(deque):  # type: ignore[type-arg]
@@ -125,8 +128,6 @@ class GpuRelaxWorker:
         with self._cond:
             while not self._results:
                 if self._thread is None or self._dead or not self._thread.is_alive():
-                    if self._results:
-                        return self._results.popleft()
                     raise SCGORuntimeError(
                         "GpuRelaxWorker thread exited unexpectedly without "
                         "producing a result"
@@ -165,7 +166,7 @@ class GpuRelaxWorker:
                     self._cond.notify_all()
                 if job is self._STOP:
                     break
-                t0 = perf_counter()
+                t_start = perf_counter()
                 originals: list[Atoms] = []
                 try:
                     if not isinstance(job, GpuRelaxJob):
@@ -173,23 +174,34 @@ class GpuRelaxWorker:
                             f"GpuRelaxWorker got unexpected job type {type(job)!r}"
                         )
                     originals = job.originals
+                    t_start = perf_counter()
                     relaxed = self._relaxer.relax_batch(job.prepared)
+                    t_end = perf_counter()
                     if len(relaxed) != len(originals):
                         raise SCGORuntimeError(TORCHSIM_BATCH_SIZE_MISMATCH)
+                    relax_steps = list(
+                        getattr(self._relaxer, "last_batch_relax_steps", []) or []
+                    )
                     res = GpuRelaxResult(
                         originals=originals,
                         relaxed_results=list(relaxed),
-                        relax_s=perf_counter() - t0,
+                        relax_steps=relax_steps,
+                        relax_s=t_end - t_start,
+                        t_start=t_start,
+                        t_end=t_end,
                     )
                     with self._cond:
                         self._results.append(res)
                         self._cond.notify_all()
                 except BaseException as exc:
+                    t_end = perf_counter()
                     res = GpuRelaxResult(
                         originals=originals,
                         relaxed_results=[],
                         error=exc,
-                        relax_s=perf_counter() - t0,
+                        relax_s=t_end - t_start,
+                        t_start=t_start,
+                        t_end=t_end,
                     )
                     with self._cond:
                         self._results.append(res)
@@ -245,10 +257,10 @@ def run_double_buffered_with_worker(
             )
         )
         try:
-            t0 = perf_counter()
+            produce_start = perf_counter()
             nxt = produce_wave()
-            produce_s = perf_counter() - t0
-            timings["produce_s"] += produce_s
+            produce_end = perf_counter()
+            timings["produce_s"] += produce_end - produce_start
         except BaseException:
             # Drain the in-flight GPU job so the worker queue stays aligned
             # before propagating the production failure.
@@ -258,7 +270,9 @@ def run_double_buffered_with_worker(
 
         result = worker.wait_result()
         timings["relax_s"] += result.relax_s
-        timings["overlapped_s"] += min(result.relax_s, produce_s)
+        timings["overlapped_s"] += max(
+            0.0, min(produce_end, result.t_end) - max(produce_start, result.t_start)
+        )
         if result.error is not None:
             raise result.error
         t0 = perf_counter()

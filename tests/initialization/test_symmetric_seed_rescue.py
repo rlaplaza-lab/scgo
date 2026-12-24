@@ -1,0 +1,638 @@
+"""Tests for symmetry-aware seed rescue, Wyckoff growth, coset replication, and combination."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.calculators.singlepoint import SinglePointCalculator
+from ase.db import connect
+from numpy.random import Generator
+from scipy.spatial.distance import pdist
+
+from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+from scgo.initialization.initializers import (
+    create_initial_cluster_batch,
+    plan_batch_initialization,
+)
+from scgo.initialization.random_spherical import grow_from_seed
+from scgo.initialization.seed_combiners import combine_and_grow, combine_seeds
+from scgo.metadata.atoms import get_tag
+from scgo.metadata.db_stamp import stamp_db
+from scgo.symmetry.analyze import analyze_cluster_symmetry
+from scgo.symmetry.assembly import build_symmetric_cluster
+from scgo.symmetry.policy import contains_required_point_group
+from scgo.symmetry.seed_symmetry import (
+    SymmetricSeedRole,
+    _cotton_group_data,
+    align_seed_to_cotton_frame,
+    assemble_symmetric_seeds,
+    rescue_exact_seed_for_point_group,
+)
+from scgo.utils.geometry_math import random_rotation_matrix
+from tests.helpers import assert_cluster_valid, create_paired_rngs
+
+pytestmark = pytest.mark.requires_molsymm
+
+_TOL = 1e-2
+
+
+def _assert_has_pg(atoms: Atoms, target_pg: str, tol: float = _TOL) -> None:
+    sym = analyze_cluster_symmetry(atoms, tol=tol)
+    assert contains_required_point_group(
+        sym.point_group,
+        target_pg,
+        detected_subgroups=sym.subgroups,
+        use_known_higher_groups=False,
+    ), (
+        f"Expected PG >= {target_pg!r}, got {sym.point_group!r} (subgroups={sym.subgroups})"
+    )
+
+
+def _octahedron_pt6(bond: float = 2.72) -> Atoms:
+    a = bond / np.sqrt(2.0)
+    pos = np.array(
+        [
+            [a, 0.0, 0.0],
+            [-a, 0.0, 0.0],
+            [0.0, a, 0.0],
+            [0.0, -a, 0.0],
+            [0.0, 0.0, a],
+            [0.0, 0.0, -a],
+        ],
+        dtype=float,
+    )
+    return Atoms("Pt6", positions=pos)
+
+
+def _tetrahedron_pt4(bond: float = 2.72) -> Atoms:
+    s = bond / (2.0 * np.sqrt(2.0))
+    pos = np.array(
+        [
+            [s, s, s],
+            [s, -s, -s],
+            [-s, s, -s],
+            [-s, -s, s],
+        ],
+        dtype=float,
+    )
+    return Atoms("Pt4", positions=pos)
+
+
+def _c2v_pt4_butterfly(bond: float = 2.72) -> Atoms:
+    # Two atoms on xz mirror plane, two on yz mirror plane -> exact C2v
+    pos = np.array(
+        [
+            [0.5 * bond, 0.0, 0.45 * bond],
+            [-0.5 * bond, 0.0, 0.45 * bond],
+            [0.0, 0.5 * bond, -0.45 * bond],
+            [0.0, -0.5 * bond, -0.45 * bond],
+        ],
+        dtype=float,
+    )
+    return Atoms("Pt4", positions=pos)
+
+
+def _c2v_pt2au2(bond: float = 2.70) -> Atoms:
+    pos = np.array(
+        [
+            [0.5 * bond, 0.0, 0.4 * bond],
+            [-0.5 * bond, 0.0, 0.4 * bond],
+            [0.0, 0.52 * bond, -0.4 * bond],
+            [0.0, -0.52 * bond, -0.4 * bond],
+        ],
+        dtype=float,
+    )
+    return Atoms(["Pt", "Pt", "Au", "Au"], positions=pos)
+
+
+def _cs_pt4() -> Atoms:
+    # Mirror plane y = 0, asymmetric along x and z -> exact Cs
+    pos = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.4],
+            [1.1, 1.35, 1.8],
+            [1.1, -1.35, 1.8],
+        ],
+        dtype=float,
+    )
+    return Atoms("Pt4", positions=pos)
+
+
+def _c3v_pt3(bond: float = 2.70) -> Atoms:
+    r = bond / np.sqrt(3.0)
+    angles = [0.0, 2.0 * np.pi / 3.0, 4.0 * np.pi / 3.0]
+    pos = np.array([[r * np.cos(a), r * np.sin(a), 0.0] for a in angles], dtype=float)
+    return Atoms("Pt3", positions=pos)
+
+
+def _asymmetric_c1_pt(n: int, seed: int = 17) -> Atoms:
+    """Deterministic genuinely asymmetric (C1) connected Pt_n cluster."""
+    rng = np.random.default_rng(seed)
+    pts = [np.zeros(3)]
+    for i in range(1, n):
+        anchor = pts[i - 1]
+        for _ in range(200):
+            d = rng.normal(size=3)
+            d /= np.linalg.norm(d)
+            # Break planar/axial degeneracies deliberately
+            d = d + np.array([0.11 * i, -0.07 * (i % 3), 0.13 * (i % 2)])
+            d /= np.linalg.norm(d)
+            cand = anchor + 2.65 * d
+            if all(np.linalg.norm(cand - p) >= 2.25 for p in pts):
+                pts.append(cand)
+                break
+    atoms = Atoms(["Pt"] * len(pts), positions=np.vstack(pts))
+    assert analyze_cluster_symmetry(atoms, tol=_TOL).point_group == "C1"
+    return atoms
+
+
+def _write_minima_db(db_path: Path, entries: list[tuple[float, Atoms]]) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with connect(str(db_path)) as db:
+        for idx, (energy, atoms) in enumerate(entries):
+            cp = atoms.copy()
+            cp.set_cell([20.0, 20.0, 20.0])
+            cp.center()
+            cp.calc = SinglePointCalculator(cp, energy=float(energy))
+            db.write(
+                cp,
+                relaxed=True,
+                key_value_pairs={
+                    "raw_score": -float(energy),
+                    "final_unique_minimum": True,
+                },
+                gaid=idx + 1,
+            )
+    stamp_db(db_path)
+
+
+class TestCottonFrameAlignment:
+    """align_seed_to_cotton_frame maps rotated finite-PG seeds onto Cotton ops."""
+
+    @pytest.mark.parametrize(
+        "pg,comp",
+        [
+            ("Cs", ["Pt"] * 4),
+            ("Ci", ["Pt"] * 4),
+            ("C2", ["Pt"] * 4),
+            ("C3", ["Pt"] * 6),
+            ("C2v", ["Pt"] * 4),
+            ("C3v", ["Pt"] * 4),
+            ("C4v", ["Pt"] * 5),
+            ("D2h", ["Pt"] * 6),
+            ("D3h", ["Pt"] * 6),
+            ("D2d", ["Pt"] * 4),
+            ("Td", ["Pt"] * 4),
+            ("Oh", ["Pt"] * 6),
+        ],
+    )
+    def test_rotated_seed_aligns_to_cotton_frame(
+        self, pg: str, comp: list[str]
+    ) -> None:
+        rng = np.random.default_rng(101 + len(pg))
+        atoms = build_symmetric_cluster(comp, pg, rng, cell_side=20.0, tol=_TOL)
+        rot = random_rotation_matrix(rng)
+        rotated = atoms.copy()
+        rotated.set_positions(rotated.get_positions() @ rot.T)
+
+        aligned = align_seed_to_cotton_frame(rotated, pg, tol=_TOL, rng=rng)
+        assert aligned is not None
+        cotton_xyz, _occ = aligned
+        gdata = _cotton_group_data(pg)
+        # Every Cotton-frame operation must permute cotton_xyz onto itself.
+        for op in gdata.ops:
+            mapped = cotton_xyz @ op.T
+            dists = np.linalg.norm(mapped[:, None, :] - cotton_xyz[None, :, :], axis=2)
+            assert float(np.max(np.min(dists, axis=1))) < 2e-2
+
+    @pytest.mark.parametrize(
+        "seed_fn,target_pg",
+        [
+            (_octahedron_pt6, "C2v"),
+            (_octahedron_pt6, "D2h"),
+            (_tetrahedron_pt4, "C3v"),
+            (_tetrahedron_pt4, "D2d"),
+            (_tetrahedron_pt4, "C2v"),
+        ],
+    )
+    def test_supergroup_selects_and_aligns_to_cotton_frame(
+        self, seed_fn, target_pg: str, rng: Generator
+    ) -> None:
+        seed = seed_fn()
+        rot = random_rotation_matrix(rng)
+        seed.set_positions(seed.get_positions() @ rot.T)
+        aligned = align_seed_to_cotton_frame(seed, target_pg, tol=_TOL, rng=rng)
+        assert aligned is not None
+        cotton_xyz, _occ = aligned
+        gdata = _cotton_group_data(target_pg)
+        for op in gdata.ops:
+            mapped = cotton_xyz @ op.T
+            dists = np.linalg.norm(mapped[:, None, :] - cotton_xyz[None, :, :], axis=2)
+            assert float(np.max(np.min(dists, axis=1))) < 2e-2
+
+
+class TestExactSeedRescue:
+    """Case 1: exact reuse keeps supergroups, snaps near-symmetric, discards wrong."""
+
+    def test_supergroup_match_kept_as_is(self) -> None:
+        oct_pt6 = _octahedron_pt6()
+        orig_dists = np.sort(pdist(oct_pt6.get_positions()))
+
+        for target_pg in ("Oh", "D2h", "C2v"):
+            rescued = rescue_exact_seed_for_point_group(
+                oct_pt6,
+                target_pg,
+                composition=["Pt"] * 6,
+                cell_side=20.0,
+                tol=_TOL,
+            )
+            assert rescued is not None
+            _assert_has_pg(rescued, target_pg)
+            assert np.allclose(
+                np.sort(pdist(rescued.get_positions())), orig_dists, atol=1e-6
+            )
+            assert get_tag(rescued, "scgo_reused_from_previous_search") is True
+            assert cluster_passes_ga_blmin(rescued, 0.7)
+
+    def test_slightly_broken_seed_rescued_within_rmsd_max(self) -> None:
+        oct_pt6 = _octahedron_pt6()
+        rng = np.random.default_rng(7)
+        perturbed = oct_pt6.copy()
+        perturbed.set_positions(
+            perturbed.get_positions()
+            + rng.normal(scale=0.006, size=perturbed.positions.shape)
+        )
+        assert analyze_cluster_symmetry(perturbed, tol=1e-3).point_group == "C1"
+
+        rescued = rescue_exact_seed_for_point_group(
+            perturbed,
+            "Oh",
+            composition=["Pt"] * 6,
+            cell_side=20.0,
+            tol=1e-3,
+            rmsd_max=0.05,
+        )
+        assert rescued is not None
+        _assert_has_pg(rescued, "Oh", tol=1e-3)
+        assert_cluster_valid(rescued, ["Pt"] * 6)
+        assert cluster_passes_ga_blmin(rescued, 0.7)
+
+    def test_genuinely_wrong_or_over_rmsd_seed_discarded(self) -> None:
+        c1_pt6 = _asymmetric_c1_pt(6)
+        assert (
+            rescue_exact_seed_for_point_group(
+                c1_pt6,
+                "Oh",
+                composition=["Pt"] * 6,
+                cell_side=20.0,
+                tol=1e-3,
+                rmsd_max=0.05,
+            )
+            is None
+        )
+
+        # Slightly broken oct with rmsd_max tightened below perturbation -> discard
+        oct_pt6 = _octahedron_pt6()
+        rng = np.random.default_rng(9)
+        perturbed = oct_pt6.copy()
+        perturbed.set_positions(
+            perturbed.get_positions()
+            + rng.normal(scale=0.04, size=perturbed.positions.shape)
+        )
+        assert (
+            rescue_exact_seed_for_point_group(
+                perturbed,
+                "Oh",
+                composition=["Pt"] * 6,
+                cell_side=20.0,
+                tol=1e-3,
+                rmsd_max=0.005,
+            )
+            is None
+        )
+
+
+class TestSymmetricSeedGrowth:
+    """Case 2: symmetric seeds grow in Wyckoff orbits; large wrong seeds are discarded."""
+
+    @pytest.mark.parametrize(
+        "seed_fn,target_comp,target_pg",
+        [
+            (_c2v_pt4_butterfly, ["Pt"] * 6, "C2v"),
+            (_c2v_pt4_butterfly, ["Pt"] * 8, "C2v"),
+            (_tetrahedron_pt4, ["Pt"] * 4 + ["C"], "Td"),
+            (_tetrahedron_pt4, ["Pt"] * 8, "Td"),
+            (_octahedron_pt6, ["Pt"] * 7, "Oh"),
+            (_octahedron_pt6, ["Pt"] * 13, "Oh"),
+            (_c2v_pt2au2, ["Pt"] * 4 + ["Au"] * 2, "C2v"),
+        ],
+    )
+    def test_symmetric_seed_grows_in_wyckoff_orbits(
+        self, seed_fn, target_comp: list[str], target_pg: str, rng: Generator
+    ) -> None:
+        seed = seed_fn()
+        # Randomly rotate input seed to verify alignment works from arbitrary frame.
+        seed.set_positions(seed.get_positions() @ random_rotation_matrix(rng).T)
+
+        grown = grow_from_seed(
+            seed,
+            target_composition=target_comp,
+            placement_radius_scaling=1.0,
+            cell_side=24.0,
+            rng=rng,
+            target_point_group=target_pg,
+            symmetry_tol=_TOL,
+        )
+        assert grown is not None
+        assert_cluster_valid(grown, target_comp)
+        assert cluster_passes_ga_blmin(grown, 0.7)
+        _assert_has_pg(grown, target_pg)
+
+    def test_slightly_broken_seed_snaps_and_grows(self, rng: Generator) -> None:
+        seed = _c2v_pt4_butterfly()
+        seed.set_positions(
+            seed.get_positions() + rng.normal(scale=0.01, size=seed.positions.shape)
+        )
+        assert analyze_cluster_symmetry(seed, tol=1e-3).point_group == "C1"
+
+        grown = grow_from_seed(
+            seed,
+            target_composition=["Pt"] * 6,
+            placement_radius_scaling=1.0,
+            cell_side=24.0,
+            rng=rng,
+            target_point_group="C2v",
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+        )
+        assert grown is not None
+        assert_cluster_valid(grown, ["Pt"] * 6)
+        _assert_has_pg(grown, "C2v", tol=1e-3)
+
+    @pytest.mark.parametrize("target_pg", ["C2v", "Td"])
+    def test_large_wrong_symmetry_seed_discarded(
+        self, target_pg: str, rng: Generator
+    ) -> None:
+        c1_pt7 = _asymmetric_c1_pt(7)
+        result = grow_from_seed(
+            c1_pt7,
+            target_composition=["Pt"] * 8,
+            placement_radius_scaling=1.0,
+            cell_side=24.0,
+            rng=rng,
+            target_point_group=target_pg,
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+        )
+        assert result is None
+
+
+class TestCosetReplicationAndHeterogeneousCombination:
+    """Case 3: small wrong-symmetry seeds rescued via cosets; compatible combos align."""
+
+    def test_dimer_pt2_coset_replicated_into_c2v_pt8_preserving_bond(
+        self, rng: Generator
+    ) -> None:
+        d_eq = 2.48
+        dimer = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [d_eq, 0.0, 0.0]])
+        out = combine_and_grow(
+            [dimer],
+            target_composition=["Pt"] * 8,
+            cell_side=24.0,
+            rng=rng,
+            target_point_group="C2v",
+            symmetry_tol=_TOL,
+        )
+        assert out is not None
+        assert_cluster_valid(out, ["Pt"] * 8)
+        assert cluster_passes_ga_blmin(out, 0.7)
+        _assert_has_pg(out, "C2v")
+        # Relaxed dimer equilibrium bond length must appear rigidly in the result (4 copies).
+        dists = pdist(out.get_positions())
+        assert np.sum(np.isclose(dists, d_eq, atol=1e-3)) >= 4
+
+    def test_cs_pt4_coset_replicated_into_c2v_pt8(self, rng: Generator) -> None:
+        cs4 = _cs_pt4()
+        assert analyze_cluster_symmetry(cs4, tol=_TOL).point_group == "Cs"
+
+        out = combine_and_grow(
+            [cs4],
+            target_composition=["Pt"] * 8,
+            cell_side=24.0,
+            rng=rng,
+            target_point_group="C2v",
+            symmetry_tol=_TOL,
+        )
+        assert out is not None
+        assert_cluster_valid(out, ["Pt"] * 8)
+        assert cluster_passes_ga_blmin(out, 0.7)
+        _assert_has_pg(out, "C2v")
+
+    def test_partial_coset_plus_wyckoff_completion(self, rng: Generator) -> None:
+        # C1/dimer Pt2 replicated k=4 in C2v (=8 atoms) + 1 remaining atom on 1a -> Pt9
+        dimer = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.52, 0.0, 0.0]])
+        out_pt9 = combine_and_grow(
+            [dimer],
+            target_composition=["Pt"] * 9,
+            cell_side=24.0,
+            rng=rng,
+            target_point_group="C2v",
+            symmetry_tol=_TOL,
+        )
+        assert out_pt9 is not None
+        assert_cluster_valid(out_pt9, ["Pt"] * 9)
+        _assert_has_pg(out_pt9, "C2v")
+
+        # C3v Pt3 replicated k=4 on Td 4a (=12 atoms) + 1 origin atom -> Td Pt13
+        tri = _c3v_pt3()
+        out_td13 = assemble_symmetric_seeds(
+            [
+                (
+                    tri,
+                    SymmetricSeedRole(
+                        kind="coset",
+                        site_label="4a",
+                        site_symmetry="C3v",
+                        multiplicity=4,
+                    ),
+                )
+            ],
+            target_composition=["Pt"] * 13,
+            point_group="Td",
+            rng=rng,
+            cell_side=26.0,
+            tol=_TOL,
+        )
+        assert out_td13 is not None
+        assert_cluster_valid(out_td13, ["Pt"] * 13)
+        _assert_has_pg(out_td13, "Td")
+
+    def test_heterogeneous_compatible_combination_succeeds(
+        self, rng: Generator
+    ) -> None:
+        # C2v Pt4 (centered) + C2v Au3 (centered along polar z axis) -> C2v Pt4Au3
+        pt4 = _c2v_pt4_butterfly()
+        au3 = Atoms(
+            "Au3",
+            positions=[[0.0, 0.0, 0.0], [1.4, 0.0, 2.2], [-1.4, 0.0, 2.2]],
+        )
+        out_polar = combine_seeds(
+            [pt4, au3],
+            cell_side=24.0,
+            rng=rng,
+            target_point_group="C2v",
+            symmetry_tol=_TOL,
+        )
+        assert out_polar is not None
+        assert_cluster_valid(out_polar, ["Pt"] * 4 + ["Au"] * 3)
+        _assert_has_pg(out_polar, "C2v")
+
+        # C2v Pt4 (centered) + Au2 (coset k=2 on 2a/2b) -> C2v Pt4Au4
+        au2 = Atoms("Au2", positions=[[0.0, 0.0, 0.0], [2.65, 0.0, 0.0]])
+        out_mixed = combine_and_grow(
+            [pt4, au2],
+            target_composition=["Pt"] * 4 + ["Au"] * 4,
+            cell_side=24.0,
+            rng=rng,
+            target_point_group="C2v",
+            symmetry_tol=_TOL,
+        )
+        assert out_mixed is not None
+        assert_cluster_valid(out_mixed, ["Pt"] * 4 + ["Au"] * 4)
+        _assert_has_pg(out_mixed, "C2v")
+
+    def test_incompatible_asymmetric_pair_discarded(self, rng: Generator) -> None:
+        s1 = _asymmetric_c1_pt(5, seed=11)
+        s2 = _asymmetric_c1_pt(4, seed=23)
+        assert (
+            combine_seeds(
+                [s1, s2],
+                cell_side=24.0,
+                rng=rng,
+                target_point_group="C2v",
+                symmetry_tol=1e-3,
+            )
+            is None
+        )
+
+
+class TestEndToEndSymmetricBatchInitWithDB:
+    """End-to-end DB discovery + plan_batch_initialization + create_initial_cluster_batch."""
+
+    def test_db_screening_and_batch_reproducibility(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        # Populate prior-search DBs:
+        # - Pt2: relaxed dimer (eligible for C2v coset k=4)
+        # - Pt4: Cs seed (eligible for C2v coset k=2) + C2v butterfly (centered)
+        # - Pt7: genuinely wrong C1 seed (must be discarded!)
+        # - Pt8: 1 C1 wrong-symmetry (discarded) + 1 near-C2v (rescued!)
+        _write_minima_db(
+            tmp_path / "Pt2_searches" / "minima.db",
+            [(-3.0, Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.50, 0.0, 0.0]]))],
+        )
+        _write_minima_db(
+            tmp_path / "Pt4_searches" / "minima.db",
+            [(-8.0, _cs_pt4()), (-7.5, _c2v_pt4_butterfly())],
+        )
+        _write_minima_db(
+            tmp_path / "Pt7_searches" / "minima.db",
+            [(-15.0, _asymmetric_c1_pt(7))],
+        )
+        # Exact analytical C2v Pt8 (two staggered butterfly layers along z)
+        c2v_pt8_exact = Atoms(
+            "Pt8",
+            positions=[
+                [1.35, 0.0, 1.30],
+                [-1.35, 0.0, 1.30],
+                [0.0, 1.35, 0.0],
+                [0.0, -1.35, 0.0],
+                [1.35, 0.0, -1.30],
+                [-1.35, 0.0, -1.30],
+                [0.0, 1.95, 2.15],
+                [0.0, -1.95, 2.15],
+            ],
+        )
+        near_c2v_pt8 = c2v_pt8_exact.copy()
+        near_c2v_pt8.set_positions(
+            near_c2v_pt8.get_positions()
+            + np.random.default_rng(13).normal(
+                scale=0.001, size=near_c2v_pt8.positions.shape
+            )
+        )
+        assert analyze_cluster_symmetry(near_c2v_pt8, tol=1e-3).point_group == "C1"
+        _write_minima_db(
+            tmp_path / "Pt8_searches" / "minima.db",
+            [
+                (-19.0, _asymmetric_c1_pt(8, seed=31)),
+                (-18.5, near_c2v_pt8),
+            ],
+        )
+
+        comp = ["Pt"] * 8
+        plan_rng = np.random.default_rng(123)
+        plan = plan_batch_initialization(
+            comp,
+            n_structures=12,
+            rng=plan_rng,
+            previous_search_glob="*_searches/*.db",
+            mode="smart",
+            target_point_group="C2v",
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+            verbosity=0,
+        )
+
+        # Verify screening results
+        assert "Pt8" in plan.exact_candidates
+        assert len(plan.exact_candidates["Pt8"]) == 1  # C1 discarded, near-C2v rescued
+        bucket_formulas = {formula for formula, _role in plan.symmetric_seed_buckets}
+        assert "Pt7" not in bucket_formulas  # large C1 seed discarded
+        assert "Pt2" in bucket_formulas  # dimer rescued for coset replication
+        assert "Pt4" in bucket_formulas  # Cs / C2v seeds rescued
+        assert len(plan.symmetric_seed_plans) > 0
+
+        # Run batch with n_jobs=1 and n_jobs=2 using paired RNGs
+        rng1, rng2 = create_paired_rngs(2026)
+        batch1 = create_initial_cluster_batch(
+            comp,
+            n_structures=12,
+            rng=rng1,
+            previous_search_glob="*_searches/*.db",
+            mode="smart",
+            n_jobs=1,
+            target_point_group="C2v",
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+            verbosity=0,
+        )
+        batch2 = create_initial_cluster_batch(
+            comp,
+            n_structures=12,
+            rng=rng2,
+            previous_search_glob="*_searches/*.db",
+            mode="smart",
+            n_jobs=2,
+            target_point_group="C2v",
+            symmetry_tol=1e-3,
+            symmetry_rmsd_max=0.05,
+            verbosity=0,
+        )
+
+        assert len(batch1) == len(batch2) == 12
+        reused_exact_count = 0
+        for a1, a2 in zip(batch1, batch2, strict=True):
+            assert np.allclose(a1.get_positions(), a2.get_positions())
+            assert a1.get_chemical_symbols() == comp
+            assert_cluster_valid(a1, comp)
+            assert cluster_passes_ga_blmin(a1, 0.7)
+            _assert_has_pg(a1, "C2v", tol=1e-3)
+            if get_tag(a1, "scgo_reused_from_previous_search"):
+                reused_exact_count += 1
+        assert reused_exact_count >= 1

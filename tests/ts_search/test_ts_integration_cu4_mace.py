@@ -212,19 +212,21 @@ def test_full_workflow_cu4_mace_database_persistence(tmp_path):
     # (Already verified above with detailed logging and assertions)
     # Re-check successful results
     for result in successful_results:
-        # Barrier should be non-negative
+        # Barrier should be present and non-negative
         barrier = result.get("barrier_height")
-        if barrier is not None:
-            assert barrier >= -0.01  # Allow small numeric error
+        assert barrier is not None
+        assert barrier >= -0.01  # Allow small numeric error
 
         # TS energy checks
         reactant_e = result.get("reactant_energy")
         product_e = result.get("product_energy")
         ts_e = result.get("ts_energy")
 
-        if all(x is not None for x in [reactant_e, product_e, ts_e]):
-            min_e = min(reactant_e, product_e)
-            assert ts_e >= min_e - 0.1
+        assert reactant_e is not None
+        assert product_e is not None
+        assert ts_e is not None
+        min_e = min(reactant_e, product_e)
+        assert ts_e >= min_e - 0.1
 
         # Check metadata fields present
         assert "neb_converged" in result
@@ -288,10 +290,8 @@ def test_full_workflow_cu4_mace_database_persistence(tmp_path):
         final_summary = json.load(f)
     unique_ts = final_summary.get("unique_ts", [])
 
-    if summary.get("num_successful", 0) > 0:
-        assert len(unique_ts) > 0, (
-            "Expected at least one unique TS when num_successful > 0"
-        )
+    assert summary["num_successful"] > 0
+    assert len(unique_ts) > 0, "Expected at least one unique TS when num_successful > 0"
 
     # For each unique TS energy, assert the DB contains a corresponding TS entry
     for item in unique_ts:
@@ -359,16 +359,15 @@ def test_full_workflow_cu4_mace_database_persistence(tmp_path):
 
     # Step 9: Verify statistics make sense
     # =====================================
-    stats = summary.get("statistics", {})
-    if stats:
-        assert stats["total_ts_found"] == summary["num_successful"]
-        assert stats["converged_ts"] <= stats["total_ts_found"]
-
-        if stats["converged_ts"] > 0:
-            assert "min_barrier" in stats
-            assert "max_barrier" in stats
-            assert stats["min_barrier"] >= -0.01
-            assert stats["max_barrier"] >= stats["min_barrier"]
+    stats = summary["statistics"]
+    assert stats
+    assert stats["total_ts_found"] == summary["num_successful"]
+    assert stats["converged_ts"] <= stats["total_ts_found"]
+    assert stats["converged_ts"] > 0
+    assert "min_barrier" in stats
+    assert "max_barrier" in stats
+    assert stats["min_barrier"] >= -0.01
+    assert stats["max_barrier"] >= stats["min_barrier"]
 
 
 @pytest.mark.slow

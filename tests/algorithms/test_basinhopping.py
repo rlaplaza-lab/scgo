@@ -20,7 +20,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag
 from scgo.system_types import get_system_policy
 from scgo.utils.helpers import perform_local_relaxation
-from tests.helpers import _pt3_with_calc
+from tests.helpers import _pt3_with_calc, assert_minima_structurally_valid
 
 # Effectively always accept the trial in the Metropolis step.
 _ALWAYS_ACCEPT_TEMPERATURE = 1e6
@@ -74,7 +74,7 @@ def test_force_based_move_survives_accepted_copy(tmp_path: Path) -> None:
     )
 
     assert isinstance(minima, list)
-    assert len(minima) >= 1
+    assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
 def _patch_validation_failure(
@@ -118,7 +118,7 @@ def test_bh_run_completes_when_one_trial_is_invalid(
 
     assert calls["n"] == 7
     assert isinstance(minima, list)
-    assert len(minima) >= 1
+    assert_minima_structurally_valid(minima, expected_n_atoms=3)
     messages = [record.getMessage() for record in caplog.records]
     assert any("rejecting invalid trial structure" in msg for msg in messages)
 
@@ -142,7 +142,7 @@ def test_bh_run_completes_when_last_trial_is_invalid(
 
     assert calls["n"] == 5
     assert isinstance(minima, list)
-    assert len(minima) >= 1
+    assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
 def test_bh_invalid_initial_seed_does_not_poison_later_trials(

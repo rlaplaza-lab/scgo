@@ -5,10 +5,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.build import fcc111
 from ase.data import atomic_numbers
 from ase.geometry import find_mic
 from numpy.random import Generator, default_rng
 
+from scgo.cluster_adsorbate.helpers import resolve_fragment_local_anchor_and_bond_axis
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface import (
@@ -24,12 +26,16 @@ from scgo.surface import (
     make_hopg_5x5_graphite_surface_config,
 )
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.layers import top_slab_layer_indices
 from scgo.surface.presets import (
     GRAPHITE_INTERLAYER_DISTANCE,
     HOPG_5X5_CELL_HEIGHT_ANGSTROM,
     HOPG_5X5_REPEAT_XY,
     HOPG_5X5_VACUUM,
+    _central_atom_index,
+    _classify_graphite_top_sublattice,
     build_hopg_5x5_graphite_slab,
+    make_n_doped_graphite_surface_config,
 )
 
 _NO_DB_GLOB = "tests/__no_such_db__.db"
@@ -274,7 +280,70 @@ def test_placement_backward_compat() -> None:
 
 def test_defect_bias_probability_out_of_range() -> None:
     slab = build_graphene_slab(nx=3, ny=3)
-    with pytest.raises(SCGOValidationError, match="defect_bias_probability must be in"):
-        SurfaceSystemConfig(slab=slab, name="graphene", defect_bias_probability=1.5)
-    with pytest.raises(SCGOValidationError, match="defect_bias_probability must be in"):
-        SurfaceSystemConfig(slab=slab, name="graphene", defect_bias_probability=-0.1)
+    for bad in (1.5, -0.1, True):
+        with pytest.raises(SCGOValidationError, match="defect_bias_probability"):
+            SurfaceSystemConfig(
+                slab=slab,
+                name="graphene",
+                defect_bias_probability=bad,  # type: ignore[arg-type]
+            )
+
+
+def test_surface_presets_top_layer_and_anchor_clamping() -> None:
+    """Graphene preset, N-doped defect bias, canonical top layer, and anchor clamping."""
+    g_cfg = make_graphene_surface_config()
+    assert g_cfg.n_relax_top_slab_layers is None
+    assert g_cfg.fix_all_slab_atoms is False
+
+    nd_cfg = make_n_doped_graphite_surface_config()
+    assert nd_cfg.defect_bias_probability == pytest.approx(0.5)
+
+    # 3-layer Pt(111): top_slab_layer_indices must select ONLY the 4 top-layer atoms.
+    pt_slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
+    top_idx = top_slab_layer_indices(pt_slab.get_positions(), axis=2)
+    assert len(top_idx) == 4
+    z_top = float(pt_slab.positions[:, 2].max())
+    assert all(abs(pt_slab.positions[i, 2] - z_top) < 0.1 for i in top_idx)
+
+    # Valid non-negative indices exceeding a shorter heterogeneous fragment fall back cleanly.
+    oh = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.97]])
+    eff_anchor, eff_axis = resolve_fragment_local_anchor_and_bond_axis(oh, 5, [0, 2])
+    assert eff_anchor == 0
+    assert eff_axis is None
+
+    # Structurally invalid anchor/bond_axis specs or empty fragments are rejected.
+    with pytest.raises(SCGOValidationError, match="anchor"):
+        resolve_fragment_local_anchor_and_bond_axis(oh, -1, None)
+    with pytest.raises(SCGOValidationError, match="anchor"):
+        resolve_fragment_local_anchor_and_bond_axis(oh, True, None)  # type: ignore[arg-type]
+    with pytest.raises(SCGOValidationError, match="bond_axis"):
+        resolve_fragment_local_anchor_and_bond_axis(oh, 0, [0, 0])
+    with pytest.raises(SCGOValidationError, match="bond_axis"):
+        resolve_fragment_local_anchor_and_bond_axis(oh, 0, [-1, 1])
+    with pytest.raises(SCGOValidationError, match="at least one atom"):
+        resolve_fragment_local_anchor_and_bond_axis(Atoms(), 0, None)
+
+
+def test_hexagonal_central_atom_index_and_normal_axis_sublattice() -> None:
+    """_central_atom_index uses Cartesian distance; graphite sublattice honors normal axis."""
+    hex_cell = np.array(
+        [[2.0, 0.0, 0.0], [-2.5, 2.5 * np.sqrt(3.0), 0.0], [0.0, 0.0, 10.0]]
+    )
+    hex_atoms = Atoms(
+        "C2",
+        scaled_positions=[[0.6, 0.6, 0.5], [0.4, 0.6, 0.5]],
+        cell=hex_cell,
+        pbc=[True, True, False],
+    )
+    assert (
+        _central_atom_index(hex_atoms) == 0
+    )  # closer in Cartesian than (0.4, 0.6) in 120° cell
+    slab_x = Atoms(
+        "C2",
+        positions=[[0.0, 0.0, 0.0], [3.35, 0.0, 0.0]],
+        cell=[10.0, 4.0, 4.0],
+        pbc=[False, True, True],
+    )
+    assert _classify_graphite_top_sublattice(
+        slab_x, [1], layers=2, surface_normal_axis=0
+    ) == ["alpha"]

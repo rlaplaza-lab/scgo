@@ -122,7 +122,7 @@ cover them:
 
 | Workflow | Hardware | Default mode | Schedule |
 |----------|----------|--------------|----------|
-| [kaggle-gpu.yml](../.github/workflows/kaggle-gpu.yml) | Kaggle Tesla T4 | smoke | Weekly (Sunday 06:00 UTC) |
+| [kaggle-gpu.yml](../.github/workflows/kaggle-gpu.yml) | Kaggle Tesla T4 | smoke | Weekly (Saturday 06:00 UTC) |
 | [modal-gpu.yml](../.github/workflows/modal-gpu.yml) | Modal H100 | full | Monthly (1st 06:00 UTC) |
 
 **UMA is omitted** from Kaggle and scheduled Modal cron runs (HuggingFace auth
@@ -176,6 +176,9 @@ gh workflow run kaggle-gpu.yml -f ref=<branch> -f mode=full
 
 ```bash
 gh workflow run modal-gpu.yml -f ref=<branch> -f mode=full
+
+# Or target a single MLIP suite when iterating (all | mace | upet)
+gh workflow run modal-gpu.yml -f ref=<branch> -f mode=full -f suite=mace
 ```
 
 ### Coverage notes

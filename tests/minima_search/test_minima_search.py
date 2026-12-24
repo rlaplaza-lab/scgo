@@ -3,7 +3,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -14,12 +14,12 @@ from ase.io import read
 from numpy.random import Generator
 
 import scgo.minima_search.core as main_mod
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
 from scgo.minima_search import run_trials, scgo
 from scgo.system_types import AdsorbateDefinition
-from scgo.utils.helpers import ensure_directory_exists
+from scgo.utils.helpers import ensure_directory_exists, is_true_minimum
 from tests.helpers import (
     assert_minima_structurally_valid,
     create_test_atoms,
@@ -215,7 +215,7 @@ class TestScgoFunction:
         assert len(captured["atoms"]) == 3
         bh_kwargs = captured["kwargs"]
         assert bh_kwargs["adsorbate_definition"] == ads_def
-        assert "adsorbate_fragment_template" not in bh_kwargs
+        assert "adsorbate_fragment_template" in bh_kwargs
         assert "vacuum" not in bh_kwargs
         assert "init_mode" not in bh_kwargs
         assert "max_hierarchical_attempts" not in bh_kwargs
@@ -517,8 +517,6 @@ class TestRunTrialsSurfaceAlignment:
         )
         assert kwargs is not None
         assert kwargs["enable_cell_remap"] is True
-        # Policy disables Kabsch for supported clusters (registry drift).
-        assert kwargs["enable_lattice_rotation"] is False
         assert kwargs["max_lattice_shift"] == 1
 
     def test_resolve_surface_alignment_gas_returns_none(self) -> None:
@@ -537,14 +535,11 @@ class TestRunTrialsSurfaceAlignment:
                 "system_type": "surface_cluster",
                 "surface_config": cfg,
                 "neb_surface_cell_remap": False,
-                "neb_surface_lattice_rotation": True,
                 "neb_surface_max_lattice_shift": 3,
             }
         )
         assert kwargs is not None
         assert kwargs["enable_cell_remap"] is False
-        # Policy gates lattice rotation off even when the GO knob is True.
-        assert kwargs["enable_lattice_rotation"] is False
         assert kwargs["max_lattice_shift"] == 3
 
     def test_resolve_n_core_mobile_from_metadata_and_definition(self) -> None:
@@ -577,7 +572,7 @@ class TestRunTrialsSurfaceAlignment:
             captured.update(kwargs)
             return np.asarray(product_positions, dtype=float), False
 
-        monkeypatch.setattr(main_mod, "_align_product_for_neb", _fake_align)
+        monkeypatch.setattr(main_mod, "align_product_for_neb", _fake_align)
         ref = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]], cell=[5, 5, 10], pbc=True)
         cand = ref.copy()
         main_mod._align_slab_minimum_to_reference(
@@ -585,13 +580,11 @@ class TestRunTrialsSurfaceAlignment:
             cand,
             n_slab=1,
             enable_cell_remap=True,
-            enable_lattice_rotation=False,
             max_lattice_shift=1,
             n_core_mobile=1,
         )
         assert captured.get("n_core_mobile") == 1
         assert captured.get("surface_cell_remap") is True
-        assert captured.get("surface_lattice_rotation") is False
         assert captured.get("surface_max_lattice_shift") == 1
         assert captured.get("allow_symmetry_copies") is False
         assert np.allclose(cand.get_positions(), ref.get_positions())
@@ -600,7 +593,7 @@ class TestRunTrialsSurfaceAlignment:
         """GO write-out must not apply discrete symmetry copies."""
         from scgo.ts_search.neb_surface import (
             apply_inplane_symmetry,
-            inplane_symmetry_matrices,
+            inplane_symmetry_operations,
             symmetry_anchor_center,
         )
 
@@ -612,7 +605,11 @@ class TestRunTrialsSurfaceAlignment:
             "PtPt",
             positions=[[1.0, 1.0, z0], [2.5, 1.0, z0]],
         )
-        mats = inplane_symmetry_matrices(ref, n_slab=n_slab)
+        mats = [
+            rot
+            for rot, tau in inplane_symmetry_operations(ref, n_slab=n_slab)
+            if float(np.linalg.norm(tau)) <= 1e-6
+        ]
         center = symmetry_anchor_center(ref, n_slab=n_slab)
         assert len(mats) > 1 and center is not None
         mobile_mask = np.zeros(len(ref), dtype=bool)
@@ -636,7 +633,6 @@ class TestRunTrialsSurfaceAlignment:
             cand,
             n_slab=n_slab,
             enable_cell_remap=True,
-            enable_lattice_rotation=False,
             max_lattice_shift=1,
         )
         disp = np.linalg.norm(
@@ -1198,6 +1194,94 @@ class TestValidateCandidatesParallel:
         assert len(minima) == 4
         assert {e for e, _ in minima} == {0.0, 1.0, 2.0, 3.0}
 
+    def test_parallel_validation_falls_back_on_scgo_runtime_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """SCGORuntimeError or 100% worker failures must trigger sequential fallback."""
+        a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        payloads: list[tuple[float, Atoms, float, bool, float | str]] = [
+            (-1.0, a.copy(), 0.05, True, "auto") for _ in range(3)
+        ]
+
+        class _BoomFuture:
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def result(self) -> Any:
+                raise self._exc
+
+        class _FakePool:
+            def __init__(self, exc: Exception) -> None:
+                self._exc = exc
+
+            def __enter__(self) -> "_FakePool":
+                return self
+
+            def __exit__(self, *_a: Any) -> Literal[False]:
+                return False
+
+            def submit(self, *_a: Any, **_kw: Any) -> _BoomFuture:
+                return _BoomFuture(self._exc)
+
+        monkeypatch.setattr(
+            main_mod,
+            "ProcessPoolExecutor",
+            lambda **_kw: _FakePool(SCGORuntimeError("worker calc uninitialized")),
+        )
+        ok, res = main_mod._validate_candidates_parallel(EMT(), payloads, n_workers=2)
+        assert ok is False
+        assert res == []
+
+        monkeypatch.setattr(
+            main_mod,
+            "ProcessPoolExecutor",
+            lambda **_kw: _FakePool(RuntimeError("CUDA in fork")),
+        )
+        ok2, res2 = main_mod._validate_candidates_parallel(EMT(), payloads, n_workers=2)
+        assert ok2 is False
+        assert res2 == []
+
+
+def test_is_true_minimum_propagates_scgo_runtime_error() -> None:
+    """SCGORuntimeError during Hessian check must propagate instead of returning False."""
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+
+    class _AnalyticalBoomCalc(EMT):
+        def get_forces(self, atoms: Atoms | None = None, **kwargs: Any) -> np.ndarray:
+            n = len(atoms) if atoms is not None else 2
+            return np.zeros((n, 3), dtype=float)
+
+        def get_hessian(self, atoms: Atoms | None = None) -> np.ndarray:
+            raise SCGORuntimeError("worker calc uninitialized")
+
+    with pytest.raises(SCGORuntimeError, match="worker calc uninitialized"):
+        is_true_minimum(
+            atoms,
+            _AnalyticalBoomCalc(),
+            fmax_threshold=0.05,
+            check_hessian=True,
+        )
+
+    class _FdBoomCalc(EMT):
+        def __init__(self) -> None:
+            super().__init__()
+            self._calls = 0
+
+        def get_forces(self, atoms: Atoms | None = None, **kwargs: Any) -> np.ndarray:
+            self._calls += 1
+            if self._calls == 1:
+                n = len(atoms) if atoms is not None else 2
+                return np.zeros((n, 3), dtype=float)
+            raise SCGORuntimeError("fd worker failure")
+
+    with pytest.raises(SCGORuntimeError, match="fd worker failure"):
+        is_true_minimum(
+            atoms,
+            _FdBoomCalc(),
+            fmax_threshold=0.05,
+            check_hessian=True,
+        )
+
 
 def _prepared_slab_search_config() -> tuple[Any, int, int]:
     """Return a prepared slab-search config plus (n_fixed, n_full)."""
@@ -1236,13 +1320,16 @@ def _slab_adsorbate_candidate(
 
 
 def test_final_structural_gate_honors_n_slab_deposit() -> None:
-    """Backstop gate drops a migrated search-mobile sheet like GA storage.
+    """Backstop gate drops a migrated mobile top slab layer even when n_slab_deposit=None.
 
-    With the frozen-prefix ``n_slab_deposit`` supplied, sheet atoms sinking
-    below the fixed-stack top violate the penetration boundary and the
-    candidate is dropped. Without it those atoms sit inside the unchecked
-    full-slab prefix and the candidate is kept.
+    For ``surface_adsorbate`` with mobile top slab layers
+    (``fix_all_slab_atoms=False``), the gate infers the fixed prefix when
+    ``n_slab_deposit=None`` so sheet atoms sinking below the fixed-stack top are
+    still dropped. When ``fix_all_slab_atoms=True`` and ``n_slab_deposit=None``,
+    all slab atoms belong to the unchecked frozen prefix and the candidate is kept.
     """
+    from dataclasses import replace
+
     cfg, n_fixed, n_full = _prepared_slab_search_config()
 
     ads_def = AdsorbateDefinition(
@@ -1268,7 +1355,9 @@ def test_final_structural_gate_honors_n_slab_deposit() -> None:
     )
     assert sorted(e for e, _ in kept_with_deposit) == [-0.1]
 
-    kept_without_deposit = main_mod._gate_structurally_valid_candidates(
+    # With mobile top slab layers (fix_all_slab_atoms=False), omitting
+    # n_slab_deposit still validates the mobile slab prefix.
+    kept_mobile_without_deposit = main_mod._gate_structurally_valid_candidates(
         [good, bad],
         "surface_adsorbate",
         cfg,
@@ -1277,7 +1366,21 @@ def test_final_structural_gate_honors_n_slab_deposit() -> None:
         None,
         n_slab_deposit=None,
     )
-    assert sorted(e for e, _ in kept_without_deposit) == [-0.1, 0.1]
+    assert sorted(e for e, _ in kept_mobile_without_deposit) == [-0.1]
+
+    # With a fully fixed slab (fix_all_slab_atoms=True), the gate runs only
+    # the full-slab adsorbate check.
+    cfg_fixed = replace(cfg, fix_all_slab_atoms=True, n_relax_top_slab_layers=None)
+    kept_fixed_without_deposit = main_mod._gate_structurally_valid_candidates(
+        [good, bad],
+        "surface_adsorbate",
+        cfg_fixed,
+        n_full,
+        gate_kwargs,
+        None,
+        n_slab_deposit=None,
+    )
+    assert sorted(e for e, _ in kept_fixed_without_deposit) == [-0.1, 0.1]
 
 
 def test_bh_surface_gates_accept_conforming_trials(

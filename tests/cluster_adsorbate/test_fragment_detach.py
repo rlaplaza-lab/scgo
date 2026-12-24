@@ -14,7 +14,7 @@ from scgo.algorithms.ga_common import (
     create_mutation_operators,
     unmatched_operator_weight_keys,
 )
-from scgo.ase_ga_patches.mutations._common import _resolve_op_connectivity_factor
+from scgo.ase_ga_patches.mutations._common import resolve_op_connectivity_factor
 from scgo.cluster_adsorbate.detach import FragmentDetachMutation
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.validation import validate_supported_cluster_deposit
@@ -161,7 +161,7 @@ def test_fragment_detach_rejects_penetration_and_a_floating_core() -> None:
     top_layer = surface[:, 2] >= float(np.median(surface[:, 2]))
     edge = surface[top_layer][int(np.argmax(surface[top_layer, 0]))]
     oxygen_xy = edge[:2] + np.array([1.6, 0.0])
-    connectivity = _resolve_op_connectivity_factor(op)
+    connectivity = resolve_op_connectivity_factor(op)
     core_z = float(full.positions[n_slab, 2])
 
     def _child(core_height: float, oxygen_z: float) -> Atoms:
@@ -276,8 +276,8 @@ def test_filter_spillover_sites_handles_pbc_wrapped_core_and_large_fragment() ->
     """PBC-straddling core unwraps cleanly and large fragments retain an annulus."""
     from scgo.cluster_adsorbate.sites import count_site_candidates
     from scgo.surface.deposition import (
-        _outward_slab_site_candidates,
-        _slab_surface_layer,
+        outward_slab_site_candidates,
+        slab_surface_layer,
     )
 
     slab = fcc111("Pt", size=(8, 8, 2), vacuum=8.0, orthogonal=True)
@@ -302,8 +302,8 @@ def test_filter_spillover_sites_handles_pbc_wrapped_core_and_large_fragment() ->
         positions=[[k * 1.4, 0.0, 0.0] for k in range(5)],
         pbc=False,
     )
-    site_layer = _slab_surface_layer(slab, 2)
-    raw_sites = _outward_slab_site_candidates(site_layer, 2)
+    site_layer = slab_surface_layer(slab, 2)
+    raw_sites = outward_slab_site_candidates(site_layer, 2)
     kept = detach_mod._filter_spillover_sites(
         raw_sites,
         core=core,

@@ -78,7 +78,7 @@ def test_is_scgo_db_cache_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     clear_db_stamp_cache()
-    monkeypatch.setattr(db_stamp, "_MAX_DB_STAMP_CACHE_SIZE", 2)
+    monkeypatch.setattr(db_stamp._scgo_database_cache, "_maxsize", 2)
 
     paths = []
     for idx in range(4):
@@ -146,7 +146,7 @@ def test_is_scgo_db_invalidates_on_wal_only_write_and_is_thread_safe(
         reader.close()
 
     # Exercise concurrent LRU reads/evictions/stamps under lock contention.
-    monkeypatch.setattr(db_stamp, "_MAX_DB_STAMP_CACHE_SIZE", 4)
+    monkeypatch.setattr(db_stamp._scgo_database_cache, "_maxsize", 4)
     pool_dbs = []
     for i in range(12):
         p = tmp_path / f"concurrent_{i}.db"
@@ -179,3 +179,15 @@ def test_mark_final_minima_propagates_database_errors(tmp_path: Path) -> None:
             base_dir=tmp_path,
             db_paths=[corrupt_db],
         )
+
+
+def test_is_scgo_db_rejects_missing_schema_version(tmp_path: Path) -> None:
+    bad_db = tmp_path / "missing_schema.db"
+    with sqlite3.connect(bad_db) as conn:
+        conn.execute("CREATE TABLE scgo_metadata (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "INSERT INTO scgo_metadata(key, value) VALUES ('created_by', 'scgo')"
+        )
+        conn.commit()
+    clear_db_stamp_cache()
+    assert is_scgo_db(bad_db) is False

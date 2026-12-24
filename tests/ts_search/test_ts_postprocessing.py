@@ -8,14 +8,25 @@ from ase.constraints import FixAtoms
 from ase.io import read as ase_read
 
 from scgo.exceptions import SCGOValidationError
+from scgo.metadata.atoms import set_tags
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.ts_search.transition_state import (
+    _load_completed_neb_result_with_meta,
+    resume_completed_pair,
+    save_neb_result,
+)
 from scgo.ts_search.transition_state_io import write_final_unique_ts
 from tests.helpers import create_preparedb, mark_test_minima_as_final
 
 
 def _make_ts_result(
-    *, pair_id: str, raw_score: float, ts_energy: float, barrier_height: float
+    *,
+    pair_id: str,
+    raw_score: float,
+    ts_energy: float,
+    barrier_height: float,
+    n_imaginary_modes: int | None = 1,
 ):
     a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
     a.info.setdefault("key_value_pairs", {})["raw_score"] = raw_score
@@ -26,6 +37,7 @@ def _make_ts_result(
         "transition_state": a,
         "ts_energy": ts_energy,
         "barrier_height": barrier_height,
+        "n_imaginary_modes": n_imaginary_modes,
     }
 
 
@@ -125,6 +137,7 @@ def test_write_final_unique_ts_ignores_fixed_slab_atom_differences(tmp_path):
             "transition_state": ts1,
             "ts_energy": 0.5,
             "barrier_height": 0.2,
+            "n_imaginary_modes": 1,
         },
         {
             "pair_id": "1_2",
@@ -133,6 +146,7 @@ def test_write_final_unique_ts_ignores_fixed_slab_atom_differences(tmp_path):
             "transition_state": ts2,
             "ts_energy": 0.51,
             "barrier_height": 0.21,
+            "n_imaginary_modes": 1,
         },
     ]
 
@@ -158,6 +172,7 @@ def test_write_final_unique_ts_surface_aware_keeps_absolute_positions(tmp_path):
             "transition_state": ts,
             "ts_energy": 0.5,
             "barrier_height": 0.2,
+            "n_imaginary_modes": 1,
         }
     ]
     out = str(tmp_path / "Pt3_ts_results")
@@ -356,6 +371,7 @@ def test_run_transition_state_search_skips_tagging_when_no_db(
             "n_images": 5,
             "reactant_energy": 0.0,
             "product_energy": 0.1,
+            "n_imaginary_modes": 1,
         }
 
     monkeypatch.setattr(
@@ -455,6 +471,7 @@ def test_run_transition_state_search_records_minima_provenance(monkeypatch, tmp_
             "n_images": 5,
             "reactant_energy": 0.0,
             "product_energy": 0.1,
+            "n_imaginary_modes": 1,
         }
 
     monkeypatch.setattr(
@@ -526,11 +543,14 @@ def test_run_transition_state_search_resolves_neb_steps_auto(
     """When neb_steps is 'auto' the runner resolves it using the helper."""
     from ase import Atoms
 
+    from scgo.ts_search.transition_state import resolve_neb_band_params
     from scgo.ts_search.transition_state_run import run_transition_state_search
-    from scgo.utils.helpers import auto_niter_ts
 
     comp = ["Pt", "Pt", "Pt"]
-    expected = auto_niter_ts(comp)
+    _, _, expected = resolve_neb_band_params(
+        system_type="gas_cluster", mobile_symbols=comp, neb_steps="auto"
+    )
+    assert expected >= 800
 
     pt3_a = Atoms(
         "Pt3",
@@ -561,8 +581,8 @@ def test_run_transition_state_search_resolves_neb_steps_auto(
     def fake_find_transition_state(*args, **kwargs):
         called.append(kwargs)
         neb_cfg = kwargs["neb_cfg"]
-        assert isinstance(neb_cfg.neb_steps, int)
-        assert neb_cfg.neb_steps == expected
+        assert neb_cfg.neb_steps == "auto"
+        assert (neb_cfg.torchsim_params or {}).get("max_steps") == expected
         return {"pair_id": "0_1", "status": "failed", "neb_converged": False}
 
     monkeypatch.setattr(
@@ -596,11 +616,14 @@ def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(
     """Ensure torchsim_params['max_steps']='auto' is resolved before NEB/TorchSim use."""
     from ase import Atoms
 
+    from scgo.ts_search.transition_state import resolve_neb_band_params
     from scgo.ts_search.transition_state_run import run_transition_state_search
-    from scgo.utils.helpers import auto_niter_ts
 
     comp = ["Pt", "Pt", "Pt", "Pt"]
-    expected = auto_niter_ts(comp)
+    _, _, expected = resolve_neb_band_params(
+        system_type="gas_cluster", mobile_symbols=comp, neb_steps="auto"
+    )
+    assert expected >= 800
 
     pt4_a = Atoms(
         "Pt4",
@@ -701,8 +724,7 @@ def test_run_transition_state_search_rejects_buried_surface_ts(monkeypatch, tmp_
     surface_config = SurfaceSystemConfig(
         slab=slab,
         surface_normal_axis=2,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
+        fix_all_slab_atoms=True,
     )
     react = slab + Atoms(
         "PtOH", positions=[[0.4, 0.4, 2.0], [0.5, 0.4, 4.0], [0.5, 0.4, 4.97]]
@@ -810,6 +832,7 @@ def test_final_unique_ts_and_network_statistics_consistent(tmp_path):
             "neb_converged": True,
             "n_images": 5,
             "spring_constant": 1.0,
+            "n_imaginary_modes": 1,
             "error": None,
         }
     ]
@@ -849,5 +872,108 @@ def test_final_unique_ts_and_network_statistics_consistent(tmp_path):
     assert "statistics" in net and isinstance(net["statistics"], dict)
     assert summary["statistics"] == net["statistics"]
 
-    if summary.get("num_successful", 0) > 0:
-        assert len(final_summary.get("unique_ts", [])) > 0
+    assert summary["num_successful"] == 1
+    assert len(final_summary["unique_ts"]) == 1
+
+
+def test_write_final_unique_ts_uses_representative_edge(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    res_high = {
+        "pair_id": "0_1",
+        "status": "success",
+        "neb_converged": True,
+        "ts_energy": -1.0,
+        "barrier_height": 0.8,
+        "n_imaginary_modes": 1,
+        "saddle_verified": True,
+        "transition_state": pt2_atoms.copy(),
+    }
+    res_low = {
+        "pair_id": "2_3",
+        "status": "success",
+        "neb_converged": True,
+        "ts_energy": -1.01,
+        "barrier_height": 0.4,
+        "n_imaginary_modes": 1,
+        "saddle_verified": True,
+        "transition_state": pt2_atoms.copy(),
+    }
+    summary = write_final_unique_ts(
+        [res_high, res_low],
+        str(tmp_path),
+        ["Pt", "Pt"],
+        energy_tolerance=0.1,
+    )
+    assert len(summary) == 1
+    assert summary[0]["pair_id"] == "2_3"
+    assert summary[0]["minima_indices"] == [2, 3]
+    assert summary[0]["barrier_height"] == pytest.approx(0.4)
+
+
+def test_resume_completed_pair_rejects_mismatched_minima_provenance(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    a = pt2_atoms.copy()
+    b = Atoms("Pt2", positions=[[0, 0, 0], [2.8, 0, 0]])
+    set_tags(a, final_id="fid_old_0")
+    set_tags(b, final_id="fid_old_1")
+    result = {
+        "pair_id": "0_1",
+        "status": "success",
+        "neb_converged": True,
+        "n_images": 3,
+        "spring_constant": 0.1,
+        "reactant_energy": -1.0,
+        "product_energy": -0.9,
+        "ts_energy": -0.5,
+        "barrier_height": 0.5,
+        "n_imaginary_modes": 1,
+        "saddle_verified": True,
+        "error": None,
+        "transition_state": a.copy(),
+        "minima_indices": [0, 1],
+        "minima_provenance": [
+            {"final_id": "fid_old_0", "energy": -1.0},
+            {"final_id": "fid_old_1", "energy": -0.9},
+        ],
+    }
+    save_neb_result(result, str(tmp_path), "0_1", verbosity=0)
+
+    # Matching minima resume cleanly; different final_id rejects stale cached pair.
+    assert (
+        resume_completed_pair(
+            tmp_path,
+            "0_1",
+            [(-1.0, a.copy()), (-0.9, b.copy())],
+            0,
+            1,
+            system_type="gas_cluster",
+        )
+        is not None
+    )
+    a_new = a.copy()
+    set_tags(a_new, final_id="fid_new_0")
+    assert (
+        resume_completed_pair(
+            tmp_path,
+            "0_1",
+            [(-1.0, a_new), (-0.9, b.copy())],
+            0,
+            1,
+            system_type="gas_cluster",
+        )
+        is None
+    )
+
+
+def test_load_completed_neb_result_with_meta_empty_xyz_returns_none(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "neb_0_1_metadata.json").write_text(
+        json.dumps({"pair_id": "0_1", "status": "success", "neb_converged": True})
+    )
+    (tmp_path / "ts_0_1.xyz").write_text("")
+    res, meta_roles = _load_completed_neb_result_with_meta(tmp_path, "0_1")
+    assert res is None
+    assert meta_roles == set()

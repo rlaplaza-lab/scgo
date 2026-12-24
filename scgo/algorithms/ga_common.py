@@ -33,18 +33,20 @@ from scgo.ase_ga_patches.cutandsplicepairing import (
 from scgo.ase_ga_patches.mutations import (
     AnisotropicRattleMutation,
     BreathingMutation,
-    CustomPermutationMutation,
     FlatteningMutation,
     InPlaneRotateMutation,
     InPlaneSlideMutation,
     MirrorMutation,
+    PermutationMutation,
     RattleMutation,
     RotationalMutation,
     ShellSwapMutation,
 )
 from scgo.ase_ga_patches.mutations._common import (
-    _IDENTITY_ATOL,
-    _mobile_is_connected,
+    _CONNECTIVITY_CHECKED_KEY,
+    DEFAULT_LOCAL_RELIEF_MARGIN,
+    IDENTITY_ATOL,
+    mobile_is_connected,
     project_steric_and_connectivity,
 )
 from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
@@ -57,12 +59,14 @@ from scgo.cluster_adsorbate.hierarchical import (
 )
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.constants import (
+    DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
+    DEFAULT_REFERENCE_BOND_DIAMETER_A,
+    DEFAULT_SLAB_RATTLE_STRENGTH_A,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
     is_auto_sentinel,
 )
 from scgo.database import (
-    HPC_DATABASE_EXCEPTIONS,
     SCGODatabaseManager,
     database_retry,
 )
@@ -73,7 +77,10 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.initialization import create_initial_cluster, create_initial_cluster_batch
-from scgo.initialization.atomic_radii import build_blmin_from_zs
+from scgo.initialization.atomic_radii import (
+    build_blmin_from_zs,
+    mean_covalent_bond_length,
+)
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
@@ -123,7 +130,11 @@ from scgo.utils.fitness_strategies import (
     FitnessStrategy,
     get_fitness_from_atoms,
 )
-from scgo.utils.helpers import canonicalize_relaxed_for_storage, copy_atoms
+from scgo.utils.helpers import (
+    canonicalize_relaxed_for_storage,
+    copy_atoms,
+    normalize_atom_index,
+)
 from scgo.utils.logging import get_logger, log_info_v
 from scgo.utils.mutation_weights import scale_weights_by_operator_credit
 from scgo.utils.parallel_workers import resolve_n_jobs, validate_n_jobs
@@ -137,12 +148,15 @@ from scgo.utils.rng_helpers import (
 )
 from scgo.utils.site_counts import record_site_type
 from scgo.utils.validation import (
+    extract_fixatoms_indices,
     validate_in_range,
     validate_integer,
     validate_positive,
 )
 
 logger = get_logger(__name__)
+
+_SLAB_PROJECTION_MAX_STEPS: int = 8
 
 
 def _extract_cached_forces(atoms: Atoms) -> np.ndarray | None:
@@ -172,7 +186,6 @@ def bootstrap_unrelaxed_seed_candidate(
             candidate = database_retry(
                 da.get_an_unrelaxed_candidate,
                 config=PRESET_HPC,
-                exception_types=HPC_DATABASE_EXCEPTIONS,
             )
     if candidate is None:
         seed = copy_atoms(atoms)
@@ -184,13 +197,11 @@ def bootstrap_unrelaxed_seed_candidate(
         database_retry(
             lambda: da.add_unrelaxed_candidate(seed, description="initial: seed"),
             config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
         )
         seed_confid = int(seed.info["confid"])
         candidate = database_retry(
             lambda: da.get_atoms(seed_confid),
             config=PRESET_HPC,
-            exception_types=HPC_DATABASE_EXCEPTIONS,
         )
         candidate.info["confid"] = seed_confid
         candidate.info.setdefault("data", {})
@@ -258,10 +269,10 @@ def _copy_adsorbate_fragment_template(
     fragment_template: AdsorbateFragmentInput | None,
 ) -> AdsorbateFragmentInput | None:
     """Clone an adsorbate fragment template without duplicating the caller state."""
-    if isinstance(fragment_template, list):
-        return [frag.copy() for frag in fragment_template]
+    if isinstance(fragment_template, (list, tuple)):
+        return [copy_atoms(frag) for frag in fragment_template]
     if fragment_template is not None:
-        return fragment_template.copy()
+        return copy_atoms(fragment_template)
     return None
 
 
@@ -269,10 +280,12 @@ def _require_fragment_lengths(
     adsorbate_definition: AdsorbateDefinition, n_ads: int
 ) -> list[int]:
     """Parse fragment lengths and require they sum to ``n_ads`` when adsorbate atoms exist."""
+    if n_ads == 0:
+        return []
     fragment_lengths = parse_positive_fragment_lengths(
-        adsorbate_definition.adsorbate_fragment_lengths
+        adsorbate_definition.effective_fragment_lengths
     )
-    if n_ads > 0 and sum(fragment_lengths) != n_ads:
+    if sum(fragment_lengths) != n_ads:
         raise SCGOValidationError(
             "adsorbate_fragment_lengths sum "
             f"({sum(fragment_lengths)}) does not match adsorbate atom count "
@@ -362,7 +375,9 @@ def extract_constraint_index_lists(atoms: Atoms) -> dict[str, typing.Any]:
 
     Returns a JSON-serializable dict with:
       - ``fix_atoms_indices``: sorted unique positive indices fixed by any
-        ``FixAtoms`` constraint (negative indices normalized via ``i % len(atoms)``).
+        ``FixAtoms`` constraint (negative indices normalized via
+        ``normalize_atom_index``; out-of-range indices raise
+        :exc:`~scgo.exceptions.SCGOValidationError`).
       - ``fix_bond_lengths_pairs``: list of ``[i, j]`` pairs (each sorted,
         negatives normalized) from every ``FixBondLengths`` constraint.
 
@@ -371,16 +386,14 @@ def extract_constraint_index_lists(atoms: Atoms) -> dict[str, typing.Any]:
     n = len(atoms)
     if n == 0:
         return {"fix_atoms_indices": [], "fix_bond_lengths_pairs": []}
-    fix_atoms: set[int] = set()
+    fix_atoms = extract_fixatoms_indices(atoms)
     seen_pairs: set[tuple[int, int]] = set()
     bond_pairs: list[list[int]] = []
     for c in atoms.constraints:
-        if isinstance(c, ASEFixAtoms):
-            for i in c.index:
-                fix_atoms.add(int(i) % n)
-        elif isinstance(c, ASEFixBondLengths):
+        if isinstance(c, ASEFixBondLengths):
             for a, b in c.pairs:
-                aa, bb = int(a) % n, int(b) % n
+                aa = normalize_atom_index(int(a), n, context="FixBondLengths")
+                bb = normalize_atom_index(int(b), n, context="FixBondLengths")
                 pair = (min(aa, bb), max(aa, bb))
                 if pair not in seen_pairs:
                     seen_pairs.add(pair)
@@ -528,10 +541,9 @@ def core_adsorbate_partition_details(
         adsorbate_definition,
         allow_empty_core=allow_empty_core,
     )
-    if counts is None:
+    if counts is None or adsorbate_definition is None:
         return None
     n_core, n_ads = counts
-    assert adsorbate_definition is not None
     lengths = _require_fragment_lengths(adsorbate_definition, n_ads)
     return (n_core, lengths)
 
@@ -540,19 +552,13 @@ def resolve_neb_mobile_dims(
     system_type: SystemType,
     composition: list[str],
     adsorbate_definition: AdsorbateDefinition | None,
-    *,
-    neb_align_endpoints: bool,
 ) -> tuple[int | None, int | None, list[int] | None]:
     """Raise-style NEB block dims: ``(n_core, n_ads, fragment_lengths)``.
 
-    Empty-core adsorbates are allowed (``n_core=0``). Bare surface / no-align /
-    missing definition returns ``(None, None, None)``. Invalid definitions raise.
+    Empty-core adsorbates are allowed (``n_core=0``). Bare surface or missing
+    definition returns ``(None, None, None)``. Invalid definitions raise.
     """
-    if (
-        not neb_align_endpoints
-        or not get_system_policy(system_type).has_adsorbate
-        or adsorbate_definition is None
-    ):
+    if not get_system_policy(system_type).has_adsorbate or adsorbate_definition is None:
         return None, None, None
     core_list, ads_list = validate_composition_against_adsorbate(
         composition,
@@ -562,7 +568,7 @@ def resolve_neb_mobile_dims(
     if len(ads_list) == 0:
         return None, None, None
     n_core, n_ads = len(core_list), len(ads_list)
-    frag_lengths = list(adsorbate_definition.adsorbate_fragment_lengths)
+    frag_lengths = _require_fragment_lengths(adsorbate_definition, n_ads)
     return n_core, n_ads, frag_lengths
 
 
@@ -570,8 +576,18 @@ def apply_mobile_core_ads_tags(
     atoms: Atoms, n_slab: int, n_core: int, ads_fragment_lengths: list[int]
 ) -> None:
     """Tag mobile atoms: core=0; adsorbate fragments get tags 1..N."""
+    if n_slab < 0 or n_core < 0:
+        raise SCGOValidationError(
+            f"apply_mobile_core_ads_tags: n_slab={n_slab} and n_core={n_core} "
+            "must be non-negative"
+        )
+    lengths = (
+        parse_positive_fragment_lengths(ads_fragment_lengths)
+        if ads_fragment_lengths
+        else []
+    )
     n = len(atoms)
-    n_ads = int(sum(int(x) for x in ads_fragment_lengths))
+    n_ads = sum(lengths)
     if n_slab + n_core + n_ads != n:
         raise SCGOValidationError(
             f"apply_mobile_core_ads_tags: len(atoms)={n}, n_slab={n_slab}, "
@@ -579,10 +595,8 @@ def apply_mobile_core_ads_tags(
         )
     tags: np.ndarray = np.zeros(n, dtype=int)
     offset = n_slab + n_core
-    for frag_idx, frag_len in enumerate(ads_fragment_lengths):
-        next_offset = offset + int(frag_len)
-        if next_offset > n:
-            raise SCGOValidationError("adsorbate fragment lengths exceed atom count")
+    for frag_idx, frag_len in enumerate(lengths):
+        next_offset = offset + frag_len
         tags[offset:next_offset] = frag_idx + 1
         offset = next_offset
     atoms.set_tags(tags)
@@ -663,10 +677,11 @@ class ClusterStartGenerator(StartGenerator):
         adsorbate_definition: AdsorbateDefinition | None = None,
         adsorbate_fragment_template: AdsorbateFragmentInput | None = None,
         cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
-        max_hierarchical_attempts: int = 200,
+        max_hierarchical_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
         verbosity: int = 1,
         target_point_group: str | None = None,
         symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
         fixed_core: Atoms | None = None,
         sites_per_core: int = 1,
     ) -> None:
@@ -724,10 +739,7 @@ class ClusterStartGenerator(StartGenerator):
                 "system_type=gas_cluster_adsorbate"
             )
 
-        # Normalize RNG if provided; allow None (falls back to default RNG later)
-        self.rng: Generator | None = (
-            ensure_rng_or_create(rng) if rng is not None else None
-        )
+        self.rng: Generator = ensure_rng_or_create(rng)
         self.composition: list[str] = composition
         self.vacuum: float = vacuum
         self.calculator: Calculator | None = calculator
@@ -746,8 +758,9 @@ class ClusterStartGenerator(StartGenerator):
         self.verbosity: int = verbosity
         self.target_point_group = target_point_group
         self.symmetry_tol = float(symmetry_tol)
+        self.symmetry_rmsd_max = float(symmetry_rmsd_max)
         self.fixed_core: Atoms | None = (
-            fixed_core.copy() if fixed_core is not None else None
+            copy_atoms(fixed_core) if fixed_core is not None else None
         )
         self.sites_per_core: int = max(1, int(sites_per_core))
         self._batch_site_type_counts: dict[str, int] = {
@@ -763,7 +776,7 @@ class ClusterStartGenerator(StartGenerator):
         self._candidate_count = 0
         self._candidate_batch: list[Atoms] | None = None
 
-        if population_size is not None and self.rng is not None:
+        if population_size is not None:
             log_phase_header(
                 logger,
                 "Population initialization",
@@ -785,6 +798,7 @@ class ClusterStartGenerator(StartGenerator):
                     verbosity=verbosity,
                     target_point_group=self.target_point_group,
                     symmetry_tol=self.symmetry_tol,
+                    symmetry_rmsd_max=self.symmetry_rmsd_max,
                     fixed_core=self.fixed_core,
                     sites_per_core=self.sites_per_core,
                 )
@@ -800,6 +814,7 @@ class ClusterStartGenerator(StartGenerator):
                     verbosity=verbosity,
                     target_point_group=self.target_point_group,
                     symmetry_tol=self.symmetry_tol,
+                    symmetry_rmsd_max=self.symmetry_rmsd_max,
                 )
 
     def get_new_candidate(self) -> Atoms:
@@ -819,7 +834,7 @@ class ClusterStartGenerator(StartGenerator):
             if self._hierarchical and self.adsorbate_definition is not None:
                 atoms = build_hierarchical_core_fragment_cluster(
                     self.adsorbate_definition,
-                    ensure_rng_or_create(self.rng),
+                    self.rng,
                     self.previous_search_glob,
                     self.adsorbate_fragment_template,
                     self.cluster_adsorbate_config,
@@ -830,6 +845,7 @@ class ClusterStartGenerator(StartGenerator):
                     verbosity=self.verbosity,
                     target_point_group=self.target_point_group,
                     symmetry_tol=self.symmetry_tol,
+                    symmetry_rmsd_max=self.symmetry_rmsd_max,
                     fixed_core=self.fixed_core,
                 )
                 if atoms is None:
@@ -843,12 +859,13 @@ class ClusterStartGenerator(StartGenerator):
                 atoms = create_initial_cluster(
                     self.composition,
                     vacuum=self.vacuum,
-                    rng=ensure_rng_or_create(self.rng),
+                    rng=self.rng,
                     previous_search_glob=self.previous_search_glob,
                     mode=self.mode,
                     verbosity=self.verbosity,
                     target_point_group=self.target_point_group,
                     symmetry_tol=self.symmetry_tol,
+                    symmetry_rmsd_max=self.symmetry_rmsd_max,
                 )
 
         if atoms is None:
@@ -880,14 +897,13 @@ class SurfaceClusterStartGenerator(StartGenerator):
         verbosity: int = 1,
         target_point_group: str | None = None,
         symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+        symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
         fixed_deposited_core: Atoms | None = None,
         sites_per_core: int = 1,
     ) -> None:
-        self.rng: Generator | None = (
-            ensure_rng_or_create(rng) if rng is not None else None
-        )
+        self.rng: Generator = ensure_rng_or_create(rng)
         self.composition = composition
-        self.slab = slab.copy()
+        self.slab = copy_atoms(slab)
         self.surface_config = surface_config
         self.blmin = blmin
         self.calculator = calculator
@@ -902,8 +918,11 @@ class SurfaceClusterStartGenerator(StartGenerator):
         self.verbosity: int = verbosity
         self.target_point_group = target_point_group
         self.symmetry_tol = float(symmetry_tol)
+        self.symmetry_rmsd_max = float(symmetry_rmsd_max)
         self.fixed_deposited_core: Atoms | None = (
-            fixed_deposited_core.copy() if fixed_deposited_core is not None else None
+            copy_atoms(fixed_deposited_core)
+            if fixed_deposited_core is not None
+            else None
         )
         self.sites_per_core: int = max(1, int(sites_per_core))
         self._batch_site_type_counts: dict[str, int] = {
@@ -914,7 +933,7 @@ class SurfaceClusterStartGenerator(StartGenerator):
         self._candidate_count = 0
         self._candidate_batch: list[Atoms] | None = None
 
-        if population_size is not None and self.rng is not None:
+        if population_size is not None:
             log_phase_header(
                 logger,
                 "Population initialization",
@@ -936,6 +955,7 @@ class SurfaceClusterStartGenerator(StartGenerator):
                 verbosity=verbosity,
                 target_point_group=self.target_point_group,
                 symmetry_tol=self.symmetry_tol,
+                symmetry_rmsd_max=self.symmetry_rmsd_max,
                 fixed_deposited_core=self.fixed_deposited_core,
                 sites_per_core=self.sites_per_core,
             )
@@ -953,7 +973,7 @@ class SurfaceClusterStartGenerator(StartGenerator):
                 self.composition,
                 self.slab,
                 self.blmin,
-                ensure_rng_or_create(self.rng),
+                self.rng,
                 self.surface_config,
                 previous_search_glob=self.previous_search_glob,
                 adsorbate_definition=self.adsorbate_definition,
@@ -963,6 +983,7 @@ class SurfaceClusterStartGenerator(StartGenerator):
                 verbosity=self.verbosity,
                 target_point_group=self.target_point_group,
                 symmetry_tol=self.symmetry_tol,
+                symmetry_rmsd_max=self.symmetry_rmsd_max,
                 fixed_deposited_core=self.fixed_deposited_core,
             )
             if atoms is None:
@@ -988,7 +1009,7 @@ def rattle_mobile_slab_positions(
     check_connectivity: bool = False,
 ) -> Atoms:
     """Rattle mobile top-layer slab atoms with nearest-neighbor scaling + steric projection."""
-    atoms = slab.copy()
+    atoms = copy_atoms(slab)
     n_total = len(atoms)
     if n_fixed < 0 or n_fixed >= n_total or rattle_strength <= 0.0:
         return atoms
@@ -1028,8 +1049,8 @@ def rattle_mobile_slab_positions(
         test_dist_to_slab=n_fixed > 0,
         use_mic=use_mic,
         check_connectivity=check_connectivity,
-        max_steps=8,
-        margin=0.015,
+        max_steps=_SLAB_PROJECTION_MAX_STEPS,
+        margin=DEFAULT_LOCAL_RELIEF_MARGIN,
         rng=rng,
     )
     pos[n_fixed:] = projected_mob
@@ -1045,16 +1066,16 @@ class SurfaceSlabStartGenerator(StartGenerator):
         slab: Atoms,
         *,
         n_fixed: int,
-        rattle_strength: float = 0.35,
+        rattle_strength: float | None = None,
+        surface_normal_axis: int = 2,
         rng: np.random.Generator | None = None,
         calculator: Calculator | None = None,
         population_size: int | None = None,
         verbosity: int = 1,
     ) -> None:
         self.rng: Generator = ensure_rng_or_create(rng)
-        self.slab = slab.copy()
+        self.slab = copy_atoms(slab)
         self.n_fixed = int(n_fixed)
-        self.rattle_strength = float(rattle_strength)
         self.calculator = calculator
         self._candidate_count = 0
         self._candidate_batch: list[Atoms] = []
@@ -1063,6 +1084,15 @@ class SurfaceSlabStartGenerator(StartGenerator):
                 f"SurfaceSlabStartGenerator: n_fixed={self.n_fixed} invalid for "
                 f"len(slab)={len(self.slab)}"
             )
+        if rattle_strength is None:
+            mobile_syms = self.slab.get_chemical_symbols()[self.n_fixed :]
+            d_cov = mean_covalent_bond_length(mobile_syms)
+            self.rattle_strength = float(
+                DEFAULT_SLAB_RATTLE_STRENGTH_A
+                * (d_cov / DEFAULT_REFERENCE_BOND_DIAMETER_A)
+            )
+        else:
+            self.rattle_strength = float(rattle_strength)
         self._blmin = build_blmin_from_zs(self.slab.numbers, ratio=BLMIN_RATIO_DEFAULT)
         self._use_mic = bool(np.any(self.slab.pbc))
         self._mobile_numbers = self.slab.numbers[self.n_fixed :]
@@ -1070,7 +1100,7 @@ class SurfaceSlabStartGenerator(StartGenerator):
         self._check_mobile_clashes = not self._mobile_self_clashes(
             mobile_template.positions
         )
-        self._check_mobile_connectivity = _mobile_is_connected(
+        self._check_mobile_connectivity = mobile_is_connected(
             mobile_template,
             use_mic=self._use_mic,
             connectivity_factor=CONNECTIVITY_FACTOR,
@@ -1089,13 +1119,63 @@ class SurfaceSlabStartGenerator(StartGenerator):
             ):
                 self._slab_clash_checker = checker
         n_pop = int(population_size) if population_size is not None else 1
+        self._is_multimetallic = len(set(self._mobile_numbers.tolist())) > 1
+        self._surface_normal_axis = int(surface_normal_axis)
         log_phase_header(
             logger,
             "Population initialization",
             verbosity=verbosity,
         )
-        for _ in range(max(n_pop, 1)):
-            self._candidate_batch.append(self._make_candidate())
+        for slot_idx in range(max(n_pop, 1)):
+            self._candidate_batch.append(self._make_candidate(slot_idx=slot_idx))
+
+    def _diversify_alloy_ordering(self, atoms: Atoms, slot_idx: int) -> Atoms:
+        """Permute mobile lattice sites on multimetallic slabs (slot 0 keeps input)."""
+        n_mob = len(self._mobile_numbers)
+        if not self._is_multimetallic or slot_idx == 0 or n_mob < 2:
+            return atoms
+        cand = copy_atoms(atoms)
+        pos = cand.get_positions()
+        mob_pos = pos[self.n_fixed :].copy()
+        mob_nums = self._mobile_numbers
+        unique_z = sorted(set(mob_nums.tolist()))
+        mode = (slot_idx - 1) % 3
+        if mode == 0:
+            mob_pos = mob_pos[self.rng.permutation(n_mob)]
+        elif mode == 1:
+            target_z = unique_z[((slot_idx - 1) // 3) % len(unique_z)]
+            z_order = np.argsort(mob_pos[:, self._surface_normal_axis])[::-1]
+            target_idx = np.flatnonzero(mob_nums == target_z)
+            other_idx = np.flatnonzero(mob_nums != target_z)
+            self.rng.shuffle(target_idx)
+            self.rng.shuffle(other_idx)
+            reordered = np.empty_like(mob_pos)
+            reordered[target_idx] = mob_pos[z_order[: len(target_idx)]]
+            reordered[other_idx] = mob_pos[z_order[len(target_idx) :]]
+            mob_pos = reordered
+        else:
+            for _ in range(max(1, int(round(0.35 * n_mob)))):
+                i, j = self.rng.choice(n_mob, size=2, replace=False)
+                if mob_nums[int(i)] != mob_nums[int(j)]:
+                    mob_pos[[int(i), int(j)]] = mob_pos[[int(j), int(i)]]
+
+        projected = project_steric_and_connectivity(
+            mob_pos,
+            mob_nums,
+            self._blmin,
+            cell=cand.cell,
+            pbc=cand.pbc,
+            slab=self.slab[: self.n_fixed] if self.n_fixed > 0 else None,
+            test_dist_to_slab=self.n_fixed > 0,
+            use_mic=self._use_mic,
+            check_connectivity=self._check_mobile_connectivity,
+            max_steps=_SLAB_PROJECTION_MAX_STEPS,
+            margin=DEFAULT_LOCAL_RELIEF_MARGIN,
+            rng=self.rng,
+        )
+        pos[self.n_fixed :] = projected
+        cand.set_positions(pos)
+        return cand if self._mobile_candidate_ok(cand, projected) else atoms
 
     def _mobile_self_clashes(self, mobile_pos: np.ndarray) -> bool:
         return mobile_too_close_no_copy(
@@ -1110,15 +1190,16 @@ class SurfaceSlabStartGenerator(StartGenerator):
             and self._slab_clash_checker.is_too_close(self._mobile_numbers, mobile_pos)
         ):
             return False
-        return not self._check_mobile_connectivity or _mobile_is_connected(
+        return not self._check_mobile_connectivity or mobile_is_connected(
             atoms[self.n_fixed :],
             use_mic=self._use_mic,
             connectivity_factor=CONNECTIVITY_FACTOR,
         )
 
-    def _make_candidate(self) -> Atoms:
+    def _make_candidate(self, *, slot_idx: int = 0) -> Atoms:
+        base_slab = self._diversify_alloy_ordering(self.slab, slot_idx)
         atoms = rattle_mobile_slab_positions(
-            self.slab,
+            base_slab,
             n_fixed=self.n_fixed,
             rattle_strength=self.rattle_strength,
             rng=self.rng,
@@ -1129,7 +1210,7 @@ class SurfaceSlabStartGenerator(StartGenerator):
             return atoms
         # Final low-amplitude safety draw if parent geometry had tight connectivity
         atoms_small = rattle_mobile_slab_positions(
-            self.slab,
+            base_slab,
             n_fixed=self.n_fixed,
             rattle_strength=min(5e-3, max(0.0, self.rattle_strength)),
             rng=self.rng,
@@ -1140,7 +1221,7 @@ class SurfaceSlabStartGenerator(StartGenerator):
             atoms_small, atoms_small.get_positions()[self.n_fixed :]
         ):
             return atoms_small
-        fallback = self.slab.copy()
+        fallback = copy_atoms(base_slab)
         if self.rattle_strength > 0.0:
             pos = fallback.get_positions()
             pos[self.n_fixed :] += self.rng.normal(
@@ -1149,14 +1230,16 @@ class SurfaceSlabStartGenerator(StartGenerator):
             fallback.set_positions(pos)
             if self._mobile_candidate_ok(fallback, pos[self.n_fixed :]):
                 return fallback
-        return self.slab.copy()
+        return copy_atoms(base_slab)
 
     def get_new_candidate(self) -> Atoms:
         if self._candidate_count < len(self._candidate_batch):
             atoms = self._candidate_batch[self._candidate_count]
             self._candidate_count += 1
         else:
-            atoms = self._make_candidate()
+            slot_idx = self._candidate_count
+            self._candidate_count += 1
+            atoms = self._make_candidate(slot_idx=slot_idx)
         if self.calculator is not None:
             atoms.calc = self.calculator
         return atoms
@@ -1175,6 +1258,9 @@ def create_ga_pairing(
     exploratory_minfrac: float | None = None,
     surface_normal_axis: int = 2,
     blmin: dict | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
@@ -1214,6 +1300,9 @@ def create_ga_pairing(
         :class:`~scgo.symmetry.operators.DualSymmetricPairing` for exact bare-gas
         searches with a target point group.
     """
+    resolved_cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
+        CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
+    )
     pg = normalize_point_group(target_point_group)
     if pg is not None and enforce_exact_symmetry(system_type):
         n_core_exact = (
@@ -1231,6 +1320,7 @@ def create_ga_pairing(
                 n_core=n_core_exact,
                 adsorbate_definition=adsorbate_definition,
                 rng=get_child_rng_or_none(rng),
+                connectivity_factor=resolved_cf,
             ),
             SymmetricCorePairing(
                 system_type=system_type,
@@ -1241,9 +1331,11 @@ def create_ga_pairing(
                 n_core=n_core_exact,
                 adsorbate_definition=adsorbate_definition,
                 rng=get_child_rng_or_none(rng),
+                connectivity_factor=resolved_cf,
             ),
             primary_probability=0.5,
             rng=get_child_rng_or_none(rng),
+            connectivity_factor=resolved_cf,
         )
 
     if not uses_surface(system_type) and slab_atoms is not None and len(slab_atoms) > 0:
@@ -1279,9 +1371,8 @@ def create_ga_pairing(
         all_atom_types = get_all_atom_types(atoms_template, top_z)
         blmin = build_blmin_from_zs(all_atom_types, ratio=BLMIN_RATIO_DEFAULT)
 
-    if uses_surface(system_type):
-        assert slab_atoms is not None
-        slab = slab_atoms.copy()
+    if uses_surface(system_type) and slab_atoms is not None:
+        slab = copy_atoms(slab_atoms)
     else:
         slab = Atoms(cell=atoms_template.get_cell(), pbc=atoms_template.get_pbc())
     min_parent_fraction: float = min(0.5, max(0.3, 2.0 / max(1, n_to_optimize)))
@@ -1308,9 +1399,35 @@ def create_ga_pairing(
                     allow_empty_core=True,
                 )
                 if part is not None:
-                    _n_core, ads_fragment_lengths = part
+                    n_core_part, ads_fragment_lengths = part
                     ads_tags = list(range(1, len(ads_fragment_lengths) + 1))
-                    pairing_target_tags = ads_tags if ads_tags else None
+                    # For multimetallic surface_adsorbate (with mobile slab free),
+                    # cross both alloy slab atoms (per-atom via split_core_tag) and
+                    # adsorbates while preserve_periodic_sheet keeps lattice registry.
+                    if system_type == "surface_adsorbate":
+                        n_ads_total = sum(ads_fragment_lengths)
+                        slab_core_syms = atoms_template.get_chemical_symbols()[
+                            len(slab) : max(len(slab), n_template - n_ads_total)
+                        ]
+                    else:
+                        slab_core_syms = (
+                            list(adsorbate_definition.core_symbols)
+                            if (
+                                adsorbate_definition is not None
+                                and adsorbate_definition.core_symbols
+                            )
+                            else list(composition[:n_core_part])
+                        )
+                    is_multimetallic_slab_ads = (
+                        system_type == "surface_adsorbate"
+                        and not freeze_core_geometry
+                        and len(set(slab_core_syms)) > 1
+                    )
+                    pairing_target_tags = (
+                        None
+                        if is_multimetallic_slab_ads
+                        else (ads_tags if ads_tags else None)
+                    )
             else:
                 pairing_target_tags = None
 
@@ -1376,6 +1493,7 @@ def create_ga_pairing(
         n_slab=n_slab_sym,
         n_core=n_core_sym,
         adsorbate_definition=adsorbate_definition,
+        connectivity_factor=resolved_cf,
     )
     if freeze_core_geometry:
         return pairing
@@ -1388,6 +1506,7 @@ def create_ga_pairing(
         n_core=n_core_sym,
         adsorbate_definition=adsorbate_definition,
         rng=get_child_rng_or_none(rng),
+        connectivity_factor=resolved_cf,
     )
     return FragmentThenStructuralPairing(fragment, pairing)
 
@@ -1550,12 +1669,29 @@ def _append_partitioned_mutation(
         name_map[f"{base_name}_ads"] = len(operators) - 1
 
 
+def _core_symbols_for_operator_registration(
+    composition: Sequence[str],
+    *,
+    has_adsorbate: bool,
+    slab_is_search_target: bool,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> list[str]:
+    """Resolve core / mobile-slab species list for alloy mutation registration."""
+    if has_adsorbate and adsorbate_definition is not None:
+        if adsorbate_definition.core_symbols:
+            return [str(s) for s in adsorbate_definition.core_symbols]
+        if slab_is_search_target:
+            n_ads = len(adsorbate_definition.adsorbate_symbols)
+            return [str(s) for s in composition[: max(0, len(composition) - n_ads)]]
+        return []
+    return [str(s) for s in composition]
+
+
 def create_mutation_operators(
     composition: list[str],
     n_to_optimize: int,
     blmin: dict,
     rng: np.random.Generator | None = None,
-    use_adaptive: bool = True,
     system_type: SystemType = "gas_cluster",
     *,
     n_slab: int = 0,
@@ -1580,6 +1716,7 @@ def create_mutation_operators(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
     | None = None,
+    allow_cluster_fragmentation: bool = False,
     allow_adsorbate_surface_detachment: bool = False,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
@@ -1594,7 +1731,6 @@ def create_mutation_operators(
         n_to_optimize: Number of atoms to optimize.
         blmin: Bond length minimums dictionary.
         rng: Random number generator.
-        use_adaptive: Whether to include adaptive mutation operators.
         adsorbate_definition: Enables the two-block core/adsorbate mobile
             partition: tag-aware rattle plus ``_core``/``_ads`` variants of the
             flattening, breathing, and in-plane slide mutations, and (for
@@ -1672,6 +1808,10 @@ def create_mutation_operators(
     estimated_cluster_radius = n_to_optimize ** (1.0 / 3.0) * avg_blmin
     default_max_displacement = 3.0 * estimated_cluster_radius
 
+    resolved_cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
+        CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
+    )
+    split_core_for_ops = bool(use_partition_tags and not freeze_core_geometry)
     exact_pg = normalize_point_group(target_point_group)
     n_core_sym = (
         int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
@@ -1687,12 +1827,14 @@ def create_mutation_operators(
             "n_slab": n_slab_sym,
             "n_core": n_core_sym,
             "adsorbate_definition": adsorbate_definition,
+            "connectivity_factor": resolved_cf,
         }
         # Keep the "rattle" key so adaptive weight tables still resolve.
-        return [
+        exact_ops: list[typing.Any] = [
             SymmetricCoreMutation(**sym_kw, rng=get_child_rng_or_none(rng)),  # type: ignore[arg-type]
             SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng)),  # type: ignore[arg-type]
-        ], {"rattle": 0, "symmetry_fragment": 1}
+        ]
+        return exact_ops, {"rattle": 0, "symmetry_fragment": 1}
 
     eff_rattle_strength: float | str = (
         "auto"
@@ -1714,35 +1856,49 @@ def create_mutation_operators(
     operators.append(rattle)
     name_map["rattle"] = 0
 
+    def _add(name: str, op: typing.Any) -> None:
+        operators.append(op)
+        name_map[name] = len(operators) - 1
+
+    core_comp = _core_symbols_for_operator_registration(
+        composition,
+        has_adsorbate=policy.has_adsorbate,
+        slab_is_search_target=policy.slab_is_search_target,
+        adsorbate_definition=adsorbate_definition,
+    )
     if (
-        len(set(composition)) > 1
+        len(set(core_comp)) > 1
         and policy.allow_composition_permutations
         and not freeze_core_geometry
     ):
-        permutation: CustomPermutationMutation = CustomPermutationMutation(
-            n_to_optimize,
-            rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-            blmin=blmin,
-            test_dist_to_slab=uses_surface(system_type),
-            system_type=system_type,
+        alloy_kw: dict[str, typing.Any] = {
+            "blmin": blmin,
+            "test_dist_to_slab": uses_surface(system_type),
+            "use_tags": use_partition_tags,
+            "split_core_tag": use_partition_tags,
+            "target_tags": core_only_tags,
+            "system_type": system_type,
+            "surface_normal_axis": surface_normal_axis,
+        }
+        _add(
+            "permutation",
+            PermutationMutation(
+                n_to_optimize,
+                probability=0.4,
+                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+                **alloy_kw,
+            ),
         )
-        operators.append(permutation)
-        name_map["permutation"] = len(operators) - 1
-
-        if include_cluster_shape_ops:
-            shell_swap: ShellSwapMutation = ShellSwapMutation(
+        _add(
+            "shell_swap",
+            ShellSwapMutation(
                 n_to_optimize,
                 rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-                blmin=blmin,
-                test_dist_to_slab=uses_surface(system_type),
-                system_type=system_type,
-                surface_normal_axis=surface_normal_axis,
-            )
-            operators.append(shell_swap)
-            name_map["shell_swap"] = len(operators) - 1
+                **alloy_kw,
+            ),
+        )
 
-    if use_adaptive and include_cluster_shape_ops:
-
+    def _register_cluster_shape_ops() -> None:
         def _flattening_kwargs(variant: str) -> dict[str, typing.Any]:
             kw = _partitioned_mutation_kwargs_skeleton(
                 blmin=blmin,
@@ -1753,6 +1909,7 @@ def create_mutation_operators(
                 thickness_factor=flattening_thickness_factor,
                 max_inner_attempts=flattening_max_inner_attempts,
                 use_tags=(use_partition_tags and variant == "ads"),
+                split_core_tag=split_core_for_ops,
             )
             return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
 
@@ -1763,57 +1920,55 @@ def create_mutation_operators(
             mutation_cls=FlatteningMutation,
             use_partition_tags=use_partition_tags,
             ads_tags=ads_tags,
-            include_ads_variant=not freeze_adsorbate_internal_geometry,
+            include_ads_variant=(
+                not freeze_adsorbate_internal_geometry and len(ads_tags) >= 2
+            ),
             include_core_variant=not freeze_core_geometry,
             kwargs_for=_flattening_kwargs,
         )
-
         if not freeze_core_geometry:
-            rotational: RotationalMutation = RotationalMutation(
-                blmin,
-                system_type=system_type,
-                n_top=n_to_optimize,
-                target_tags=core_only_tags,
-                use_tags=use_partition_tags,
-                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-                max_inner_attempts=rotational_max_inner_attempts,
-                surface_normal_axis=surface_normal_axis,
-            )
-            operators.append(rotational)
-            name_map["rotational"] = len(operators) - 1
-
-            # Untagged gas-phase clusters have no leftover reference, so a
-            # full-cluster mirror is an isometry. Omit it from the factory
-            # (and mutate() still returns None as a safety net).
-            if use_partition_tags or uses_surface(system_type):
-                mirror: MirrorMutation = MirrorMutation(
+            _add(
+                "rotational",
+                RotationalMutation(
                     blmin,
-                    n_to_optimize,
-                    reflect=True,
                     system_type=system_type,
+                    n_top=n_to_optimize,
                     target_tags=core_only_tags,
+                    use_tags=use_partition_tags,
                     rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-                    max_tries=mirror_max_tries,
+                    max_inner_attempts=rotational_max_inner_attempts,
                     surface_normal_axis=surface_normal_axis,
+                ),
+            )
+            if use_partition_tags or uses_surface(system_type):
+                _add(
+                    "mirror",
+                    MirrorMutation(
+                        blmin,
+                        n_to_optimize,
+                        reflect=True,
+                        use_tags=use_partition_tags,
+                        system_type=system_type,
+                        target_tags=core_only_tags,
+                        rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+                        max_tries=mirror_max_tries,
+                        surface_normal_axis=surface_normal_axis,
+                    ),
                 )
-                operators.append(mirror)
-                name_map["mirror"] = len(operators) - 1
 
-        eff_aniso_in_plane: float | str = (
-            "auto"
-            if is_auto_sentinel(anisotropic_in_plane_strength)
-            else float(anisotropic_in_plane_strength) * shared_move_scale
-        )
-        eff_aniso_normal: float | str = (
-            "auto"
-            if is_auto_sentinel(anisotropic_normal_strength)
-            else float(anisotropic_normal_strength) * shared_move_scale
-        )
-        anisotropic: AnisotropicRattleMutation = AnisotropicRattleMutation(
+        anisotropic = AnisotropicRattleMutation(
             blmin,
             n_to_optimize,
-            in_plane_strength=eff_aniso_in_plane,
-            normal_strength=eff_aniso_normal,
+            in_plane_strength=(
+                "auto"
+                if is_auto_sentinel(anisotropic_in_plane_strength)
+                else float(anisotropic_in_plane_strength) * shared_move_scale
+            ),
+            normal_strength=(
+                "auto"
+                if is_auto_sentinel(anisotropic_normal_strength)
+                else float(anisotropic_normal_strength) * shared_move_scale
+            ),
             rattle_prop=min(0.5, 0.5 * shared_move_scale),
             use_tags=use_partition_tags,
             target_tags=ads_only_rattle_tags,
@@ -1822,16 +1977,14 @@ def create_mutation_operators(
             rng=get_child_rng_or_none(rng),
         )
         anisotropic._move_scale = shared_move_scale  # type: ignore[attr-defined]
-        operators.append(anisotropic)
-        name_map["anisotropic_rattle"] = len(operators) - 1
+        _add("anisotropic_rattle", anisotropic)
 
         def _breathing_kwargs(variant: str) -> dict[str, typing.Any]:
-            if variant == "ads":
-                scale = ads_move_scale
-            elif variant == "core":
-                scale = core_move_scale
-            else:
-                scale = shared_move_scale
+            scale = (
+                ads_move_scale
+                if variant == "ads"
+                else (core_move_scale if variant == "core" else shared_move_scale)
+            )
             kw = _partitioned_mutation_kwargs_skeleton(
                 blmin=blmin,
                 n_top=n_to_optimize,
@@ -1842,6 +1995,7 @@ def create_mutation_operators(
                 scale_max=1.0 + (breathing_scale_max - 1.0) * scale,
                 max_inner_attempts=breathing_max_inner_attempts,
                 use_tags=(use_partition_tags and variant == "ads"),
+                split_core_tag=split_core_for_ops,
             )
             return _apply_partition_variant_target_tags(kw, variant, ads_tags=ads_tags)
 
@@ -1852,12 +2006,14 @@ def create_mutation_operators(
             mutation_cls=BreathingMutation,
             use_partition_tags=use_partition_tags,
             ads_tags=ads_tags,
-            include_ads_variant=not freeze_adsorbate_internal_geometry,
+            include_ads_variant=(
+                not freeze_adsorbate_internal_geometry and len(ads_tags) >= 2
+            ),
             include_core_variant=not freeze_core_geometry,
             kwargs_for=_breathing_kwargs,
         )
 
-    if use_adaptive and uses_surface(system_type) and n_slab > 0:
+    def _register_surface_ops() -> None:
         slide_max_disp = max(in_plane_slide_max_displacement, default_max_displacement)
 
         def _slide_kwargs(variant: str) -> dict[str, typing.Any]:
@@ -1867,6 +2023,7 @@ def create_mutation_operators(
                 system_type=system_type,
                 rng=rng,
                 surface_normal_axis=surface_normal_axis,
+                use_tags=use_partition_tags,
                 max_inner_attempts=in_plane_slide_max_inner_attempts,
                 max_displacement=slide_max_disp,
             )
@@ -1877,44 +2034,50 @@ def create_mutation_operators(
             and use_partition_tags
             and ads_tags
         )
-        operators.append(
-            InPlaneSlideMutation(**_slide_kwargs("ads" if slab_target_ads else "plain"))
+        _add(
+            "in_plane_slide",
+            InPlaneSlideMutation(
+                **_slide_kwargs("ads" if slab_target_ads else "plain")
+            ),
         )
-        name_map["in_plane_slide"] = len(operators) - 1
         if use_partition_tags and not slab_target_ads:
-            operators.append(InPlaneSlideMutation(**_slide_kwargs("core")))
-            name_map["in_plane_slide_core"] = len(operators) - 1
+            _add("in_plane_slide_core", InPlaneSlideMutation(**_slide_kwargs("core")))
             if ads_tags:
-                operators.append(InPlaneSlideMutation(**_slide_kwargs("ads")))
-                name_map["in_plane_slide_ads"] = len(operators) - 1
-
-        # Bare slab-target searches keep in-plane rotation registered with
-        # zero table weight (pinned by tests); surface_adsorbate scopes it to
-        # the adsorbate tags so the periodic slab sheet is never rotated.
-        in_plane_rotate = InPlaneRotateMutation(
-            blmin,
-            n_to_optimize,
-            system_type=system_type,
-            surface_normal_axis=surface_normal_axis,
-            target_tags=ads_tags if slab_target_ads else None,
-            rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+                _add("in_plane_slide_ads", InPlaneSlideMutation(**_slide_kwargs("ads")))
+        _add(
+            "in_plane_rotate",
+            InPlaneRotateMutation(
+                blmin,
+                n_to_optimize,
+                system_type=system_type,
+                surface_normal_axis=surface_normal_axis,
+                use_tags=use_partition_tags,
+                target_tags=ads_tags if slab_target_ads else None,
+                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+            ),
         )
-        operators.append(in_plane_rotate)
-        name_map["in_plane_rotate"] = len(operators) - 1
+
+    if include_cluster_shape_ops:
+        _register_cluster_shape_ops()
+    if uses_surface(system_type) and n_slab > 0:
+        _register_surface_ops()
 
     if use_partition_tags and adsorbate_definition is not None:
-        reposition = FragmentRepositionMutation(
-            blmin,
-            n_to_optimize,
-            system_type=system_type,
-            adsorbate_definition=adsorbate_definition,
-            fragment_templates=adsorbate_fragment_template,
-            cluster_adsorbate_config=cluster_adsorbate_config,
-            rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-            surface_normal_axis=surface_normal_axis,
+        _add(
+            "fragment_reposition",
+            FragmentRepositionMutation(
+                blmin,
+                n_to_optimize,
+                system_type=system_type,
+                adsorbate_definition=adsorbate_definition,
+                fragment_templates=adsorbate_fragment_template,
+                cluster_adsorbate_config=cluster_adsorbate_config,
+                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+                surface_normal_axis=surface_normal_axis,
+                allow_cluster_fragmentation=allow_cluster_fragmentation,
+                allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+            ),
         )
-        operators.append(reposition)
-        name_map["fragment_reposition"] = len(operators) - 1
 
     if (
         allow_adsorbate_surface_detachment
@@ -1926,18 +2089,21 @@ def create_mutation_operators(
         and uses_surface(system_type)
         and not policy.slab_is_search_target
     ):
-        detach = FragmentDetachMutation(
-            blmin,
-            n_to_optimize,
-            system_type=system_type,
-            adsorbate_definition=adsorbate_definition,
-            fragment_templates=adsorbate_fragment_template,
-            cluster_adsorbate_config=cluster_adsorbate_config,
-            rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-            surface_normal_axis=surface_normal_axis,
+        _add(
+            "fragment_detach",
+            FragmentDetachMutation(
+                blmin,
+                n_to_optimize,
+                system_type=system_type,
+                adsorbate_definition=adsorbate_definition,
+                fragment_templates=adsorbate_fragment_template,
+                cluster_adsorbate_config=cluster_adsorbate_config,
+                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+                surface_normal_axis=surface_normal_axis,
+                allow_cluster_fragmentation=allow_cluster_fragmentation,
+                allow_adsorbate_surface_detachment=True,
+            ),
         )
-        operators.append(detach)
-        name_map["fragment_detach"] = len(operators) - 1
 
     if system_type == "gas_cluster":
         sym_kw = {
@@ -1948,20 +2114,17 @@ def create_mutation_operators(
             "n_slab": n_slab_sym,
             "n_core": n_core_sym,
             "adsorbate_definition": adsorbate_definition,
+            "connectivity_factor": resolved_cf,
         }
-        operators.append(
-            SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng))  # type: ignore[arg-type]
+        _add(
+            "symmetry_fragment",
+            SymmetryFragmentMutation(**sym_kw, rng=get_child_rng_or_none(rng)),  # type: ignore[arg-type]
         )
-        name_map["symmetry_fragment"] = len(operators) - 1
-        operators.append(
-            SymmetryOperatorMutation(**sym_kw, rng=get_child_rng_or_none(rng))  # type: ignore[arg-type]
+        _add(
+            "symmetry_operator",
+            SymmetryOperatorMutation(**sym_kw, rng=get_child_rng_or_none(rng)),  # type: ignore[arg-type]
         )
-        name_map["symmetry_operator"] = len(operators) - 1
 
-    resolved_cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
-        CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
-    )
-    split_core_for_ops = bool(use_partition_tags and not freeze_core_geometry)
     for op in operators:
         op.connectivity_factor = resolved_cf
         if split_core_for_ops and hasattr(op, "split_core_tag"):
@@ -1976,6 +2139,7 @@ def create_mutation_operators(
         n_slab=n_slab_sym,
         n_core=n_core_sym,
         adsorbate_definition=adsorbate_definition,
+        connectivity_factor=resolved_cf,
     )
 
     return operators, name_map
@@ -2108,7 +2272,7 @@ def _moved_past_identity(parent: Atoms, mutant: Atoms) -> bool:
     if len(parent) != len(mutant):
         return True
     delta = mutant.get_positions() - parent.get_positions()
-    return float(np.max(np.linalg.norm(delta, axis=1))) > _IDENTITY_ATOL
+    return float(np.max(np.linalg.norm(delta, axis=1))) > IDENTITY_ATOL
 
 
 def draw_successful_mutation(
@@ -2138,6 +2302,7 @@ def draw_successful_mutation(
         tried_names.append(name)
         mutant = operator.mutate(atoms)
         if mutant is not None:
+            mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, None)
             mutant = preserve_mutant_symmetry(mutant, creator=operator)
         if mutant is not None and not exact_operator_child_ok(operator, mutant):
             mutant = None
@@ -2166,6 +2331,7 @@ def apply_unary_exploration(
         )
         tried_names.append(name)
         if mutant is not None:
+            mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, None)
             mutant = preserve_mutant_symmetry(mutant, creator=operator)
         if mutant is not None and not exact_operator_child_ok(operator, mutant):
             mutant = None
@@ -2192,39 +2358,34 @@ def update_early_stopping_state_unified(
     min_delta: float = 0.0,
 ) -> tuple[float | None, int, bool]:
     """Update early stopping for energy-based and fitness-based strategies."""
+    if len(population.pop) == 0:
+        return best_value, generations_without_improvement, False
+
     fitness_strategy = _as_fitness_strategy(fitness_strategy)
     delta_req = max(0.0, float(min_delta))
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
-        if len(population.pop) == 0:
-            return best_value, generations_without_improvement, False
-
-        def _atom_fitness(atoms_obj: Atoms) -> float:
-            val = get_fitness_from_atoms(atoms_obj, default=-float("inf"))
-            return float(val) if val is not None else -float("inf")
-
-        current_best_fitness: float = max(
-            (_atom_fitness(atoms_obj) for atoms_obj in population.pop),
+        current = max(
+            (
+                float(val)
+                if (val := get_fitness_from_atoms(a, default=-float("inf"))) is not None
+                else -float("inf")
+                for a in population.pop
+            ),
             default=-float("inf"),
         )
+        improved = best_value is None or current > best_value + delta_req
+    else:
+        current = -float(get_tag(population.pop[0], "raw_score", default=0.0))
+        improved = best_value is None or current < best_value - delta_req
 
-        if best_value is None or current_best_fitness > best_value + delta_req:
-            return current_best_fitness, 0, False
-
-        updated_generations: int = generations_without_improvement + 1
-        should_stop: bool = updated_generations >= early_stopping_niter
-        return best_value, updated_generations, should_stop
-
-    if len(population.pop) == 0:
-        return best_value, generations_without_improvement, False
-
-    current_best_energy = -float(get_tag(population.pop[0], "raw_score", default=0.0))
-
-    if best_value is None or current_best_energy < best_value - delta_req:
-        return current_best_energy, 0, False
+    if improved:
+        return current, 0, False
 
     updated_generations = generations_without_improvement + 1
-    should_stop = updated_generations >= early_stopping_niter
+    should_stop = (
+        early_stopping_niter > 0 and updated_generations >= early_stopping_niter
+    )
     return best_value, updated_generations, should_stop
 
 
@@ -2242,13 +2403,15 @@ def setup_diversity_scorer(
     blocks: ComparatorBlocks | None = None,
     system_type: SystemType | None = None,
     verbosity: int = 1,
+    db_composition: list[str] | None = None,
+    comparator: PureInteratomicDistanceComparator | None = None,
 ) -> DiversityScorer | None:
     """Setup DiversityScorer for diversity fitness strategy.
 
     Args:
         fitness_strategy: Fitness strategy name.
         diversity_reference_db: Glob pattern for reference structure databases.
-        composition: List of atomic symbols.
+        composition: List of atomic symbols for the geometry comparator.
         n_to_optimize: Number of atoms to optimize.
         diversity_max_references: Maximum number of reference structures to load.
         logger: Logger instance for logging messages.
@@ -2256,6 +2419,8 @@ def setup_diversity_scorer(
         mic: Whether the diversity comparator uses the minimum-image convention.
         uniqueness: Geometry tolerances for diversity scoring (GO defaults when omitted).
         blocks: Optional block-aware partition mirroring the uniqueness comparator.
+        db_composition: Full-structure atomic symbols used to filter DB rows
+            (defaults to ``composition`` when omitted).
 
     Returns:
         DiversityScorer instance when fitness_strategy is "diversity".
@@ -2284,7 +2449,7 @@ def setup_diversity_scorer(
     with SCGODatabaseManager(base_dir=base_dir, enable_caching=True) as db_manager:
         reference_structures: list[Atoms] = db_manager.load_reference_structures(
             db_glob_pattern=diversity_reference_db,
-            composition=composition,
+            composition=db_composition if db_composition is not None else composition,
             max_structures=diversity_max_references,
         )
     log_info_v(
@@ -2300,16 +2465,20 @@ def setup_diversity_scorer(
             f"(pattern={diversity_reference_db!r} under {base_dir!r})"
         )
 
-    comparator_for_diversity = create_geometry_comparator(
-        n_top=n_to_optimize,
-        mic=mic,
-        settings=uniqueness,
-        blocks=blocks,
-        symbols=composition,
-        supported_deposit=(
-            blocks is not None
-            and system_type in {"surface_cluster", "surface_cluster_adsorbate"}
-        ),
+    comparator_for_diversity = (
+        comparator
+        if comparator is not None
+        else create_geometry_comparator(
+            n_top=n_to_optimize,
+            mic=mic,
+            settings=uniqueness,
+            blocks=blocks,
+            symbols=composition,
+            supported_deposit=(
+                blocks is not None
+                and system_type in {"surface_cluster", "surface_cluster_adsorbate"}
+            ),
+        )
     )
     return DiversityScorer(reference_structures, comparator_for_diversity)
 

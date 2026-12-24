@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from scgo.database.connection import get_connection
-from scgo.database.discovery import DatabaseDiscovery
+from scgo.database.discovery import discover_db_files
 from scgo.database.helpers import extract_minima_from_database_file
 from scgo.database.streaming import iter_relaxed_structures
 from scgo.metadata.db_stamp import get_db_stamp, is_scgo_db
@@ -47,8 +47,13 @@ def test_find_databases_skips_non_scgo_db(tmp_path: Path):
     db_path = run_dir / "ga_go.db"
     _create_dummy_db(db_path)
 
-    discovery = DatabaseDiscovery(tmp_path)
-    found = discovery.find_databases(db_filename="*.db")
+    found = discover_db_files(
+        tmp_path,
+        db_filename="*.db",
+        merge_registry=True,
+        require_scgo=True,
+        nested_under_run=True,
+    )
     # Should skip the non-SCGO DB created above
     assert db_path not in found
     assert found == []
@@ -111,12 +116,12 @@ def test_setup_database_raises_when_stamp_fails(tmp_path: Path, monkeypatch):
     run_dir = tmp_path / "run_stamp_fail"
     template = Atoms(["Pt", "Pt"], positions=[(0, 0, 0), (0, 0, 1)])
 
-    def _fail_stamp(_path):
+    def _fail_stamp(_conn, **_kwargs):
         raise OSError("simulated stamp failure")
 
-    monkeypatch.setattr("scgo.database.helpers.stamp_db", _fail_stamp)
+    monkeypatch.setattr("scgo.database.helpers._upsert_scgo_metadata_keys", _fail_stamp)
     monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
-    with pytest.raises(DatabaseSetupError, match="Failed to stamp"):
+    with pytest.raises(DatabaseSetupError, match="Failed to setup database"):
         setup_database(run_dir, "ga_go.db", template, initial_candidate=template)
 
 
@@ -178,8 +183,13 @@ def test_find_databases_includes_scgo_db(tmp_path: Path):
     # Create a proper SCGO DB
     da = setup_database(run_dir, "ga_go.db", template, initial_candidate=template)
     try:
-        discovery = DatabaseDiscovery(tmp_path)
-        found = discovery.find_databases(db_filename="*.db")
+        found = discover_db_files(
+            tmp_path,
+            db_filename="*.db",
+            merge_registry=True,
+            require_scgo=True,
+            nested_under_run=True,
+        )
         assert (run_dir / "ga_go.db") in found
     finally:
         from scgo.database.connection import close_data_connection

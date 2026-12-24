@@ -22,6 +22,11 @@ def ensure_rng(seed: int | None = None) -> np.random.Generator:
     return np.random.default_rng(seed)
 
 
+def derive_child_seed(parent_rng: np.random.Generator) -> int:
+    """Derive a non-negative 63-bit integer child seed from ``parent_rng``."""
+    return int(parent_rng.integers(0, 2**63 - 1))
+
+
 def create_child_rng(parent_rng: np.random.Generator) -> np.random.Generator:
     """Create a child RNG from parent for independent random streams.
 
@@ -31,8 +36,7 @@ def create_child_rng(parent_rng: np.random.Generator) -> np.random.Generator:
     Returns:
         New RNG with seed derived from parent.
     """
-    seed = parent_rng.integers(0, 2**63 - 1)
-    return np.random.default_rng(seed)
+    return np.random.default_rng(derive_child_seed(parent_rng))
 
 
 def offspring_rng_triple(
@@ -87,6 +91,7 @@ def get_child_rng_or_none(
 
 __all__ = [
     "create_child_rng",
+    "derive_child_seed",
     "ensure_rng",
     "ensure_rng_or_create",
     "get_child_rng_or_none",

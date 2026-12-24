@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Gas-phase Pt4–Pt11 recovery against reference minima.
 
 Campaign outputs go under
@@ -8,11 +9,19 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
-from benchmark.benchmark_common import (
+from scgo.utils.logging import get_logger
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from benchmark.benchmark_common import (  # noqa: E402
     DEFAULT_CLUSTERS,
     MIN_RECOVERY_RATE,
     NUM_GROUND_TRUTH,
@@ -22,7 +31,6 @@ from benchmark.benchmark_common import (
     get_benchmark_params,
     run_benchmark_suite,
 )
-from scgo.utils.logging import get_logger
 
 BENCHMARK_SEEDS = [42, 43, 44, 45]
 MODEL_NAME: str | None = None

@@ -250,8 +250,12 @@ TS results record endpoint lineage in ``minima_provenance`` (in
      - Meaning
    * - ``schema_version`` / ``scgo_version`` / ``created_at`` / ``python_version``
      - Shared output-JSON provenance header on summaries, metadata, and timing
-       files (``schema_version`` = 4). The SQLite ``scgo_metadata`` table stamp
-       uses ``schema_version`` = 2; see :mod:`scgo.metadata.db_stamp`.
+       files (``schema_version`` = 4). Optimizer databases use the pure ASE
+       SQLite layout plus an explicit ``scgo_metadata`` schema stamp
+       (``schema_version`` = 2); :func:`~scgo.metadata.db_stamp.is_scgo_db`
+       requires both ``created_by == 'scgo'`` and an explicit integer
+       ``schema_version`` in ``scgo_metadata`` (see
+       :mod:`scgo.metadata.db_stamp`).
    * - ``path_key``
      - Component-aware directory identity (for example ``Pt5``,
        ``Pt5_OH_OH_graphite``, ``defected_graphite``). For slab-target types

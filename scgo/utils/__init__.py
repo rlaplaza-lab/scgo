@@ -18,9 +18,7 @@ __all__ = [
     # comparators
     "PureInteratomicDistanceComparator",
     # helpers
-    "auto_niter",
     "auto_niter_local_relaxation",
-    "auto_population_size",
     "get_cluster_formula",
     "get_composition_counts",
     "get_ordered_formula",
@@ -52,12 +50,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "scgo.utils.comparators",
         "PureInteratomicDistanceComparator",
     ),
-    "auto_niter": ("scgo.utils.helpers", "auto_niter"),
     "auto_niter_local_relaxation": (
         "scgo.utils.helpers",
         "auto_niter_local_relaxation",
     ),
-    "auto_population_size": ("scgo.utils.helpers", "auto_population_size"),
     "get_cluster_formula": ("scgo.utils.helpers", "get_cluster_formula"),
     "get_composition_counts": ("scgo.utils.helpers", "get_composition_counts"),
     "get_ordered_formula": ("scgo.utils.helpers", "get_ordered_formula"),

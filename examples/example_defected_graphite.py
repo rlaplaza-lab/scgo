@@ -24,10 +24,6 @@ SYSTEM_TYPE: SystemType = "surface"
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent / "results"
 OUTPUT_STEM = "defected_graphite"
 
-# Bare-slab rearrangements are rare under low-effort budgets; oversample pairs
-# and climb so the demo still finds a usable band.
-MAX_PAIRS = 16
-
 
 def _resolve_output_stem() -> str:
     return (
@@ -41,7 +37,6 @@ def _build_go_params(surface_config: SurfaceSystemConfig) -> GLOptimizerParams:
         surface_config=surface_config,
         seed=SEED,
     )
-    go_params["connectivity_factor"] = 1.8
     go_params["optimizer_params"]["ga"].update(
         {
             "write_timing_json": True,
@@ -58,8 +53,6 @@ def _build_ts_params(surface_config: SurfaceSystemConfig) -> dict:
         surface_config=surface_config,
         seed=SEED,
     )
-    ts_params["max_pairs"] = MAX_PAIRS
-    ts_params["connectivity_factor"] = 1.8
     ts_params["write_timing_json"] = True
     return ts_params
 

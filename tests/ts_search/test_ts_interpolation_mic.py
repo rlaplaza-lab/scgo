@@ -11,13 +11,17 @@ from ase.build import fcc111
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
 
-from scgo.ts_search.transition_state import find_transition_state, interpolate_path
+from scgo.ts_search.transition_state import (
+    _slerp_rigid_fragment_about_com,
+    find_transition_state,
+    interpolate_path,
+)
 
 
 def test_find_transition_state_records_neb_interpolation_mic(
     h2_reactant: Atoms, h2_product: Atoms, tmp_path: Path
 ) -> None:
-    """Result dict includes `neb_interpolation_mic`; default matches gas-phase (False)."""
+    """MIC interpolation wraps across periodic cell boundaries and records the flag."""
     out = str(tmp_path / "neb_mic")
     result = find_transition_state(
         h2_reactant,
@@ -31,6 +35,35 @@ def test_find_transition_state_records_neb_interpolation_mic(
         verbosity=0,
     )
     assert result.get("neb_interpolation_mic") is False
+
+    # Periodic adatom hopping across x=0/x=10 boundary with a fixed anchor:
+    # MIC path crosses the boundary (~0.4 A hop, midpoint near x=0/10) instead
+    # of cutting 9.6 A through the middle of the cell (x ~ 5.0).
+    a_pbc = Atoms(
+        "Cu2",
+        positions=[[5.0, 5.0, 0.0], [0.2, 5.0, 3.0]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=(True, True, False),
+    )
+    b_pbc = Atoms(
+        "Cu2",
+        positions=[[5.0, 5.0, 0.0], [9.8, 5.0, 3.0]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=(True, True, False),
+    )
+    imgs_mic = interpolate_path(
+        a_pbc, b_pbc, n_images=3, method="linear", mic=True, align_endpoints=False
+    )
+    mid_mic_x = float(imgs_mic[2].positions[1, 0]) % 10.0
+    assert min(mid_mic_x, 10.0 - mid_mic_x) < 0.25
+    a_open = a_pbc.copy()
+    b_open = b_pbc.copy()
+    a_open.pbc = (False, False, False)
+    b_open.pbc = (False, False, False)
+    imgs_open = interpolate_path(
+        a_open, b_open, n_images=3, method="linear", mic=False, align_endpoints=False
+    )
+    assert abs(float(imgs_open[2].positions[1, 0]) - 5.0) < 0.25
 
     result_mic = find_transition_state(
         h2_reactant,
@@ -167,48 +200,6 @@ def test_interpolate_path_mic_with_n_slab_anchors_slab_prefix() -> None:
     assert abs(float(disp[-1, 0])) < 0.5
 
 
-def test_interpolate_path_mic_inplane_rotates_mobile_cluster() -> None:
-    """In-plane Kabsch on mobile atoms aligns rotated adsorbate to reactant."""
-    from ase.build import fcc111
-
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    n_slab = len(slab)
-    z0 = slab.get_positions()[:, 2].max() + 1.8
-
-    mobile = np.array(
-        [
-            [0.0, 0.0, z0],
-            [1.2, 0.0, z0],
-            [0.6, 1.0, z0 + 0.3],
-        ]
-    )
-    theta = np.deg2rad(35.0)
-    rot2 = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
-    mobile_rot = mobile.copy()
-    mobile_rot[:, :2] = (mobile[:, :2] - mobile[:, :2].mean(axis=0)) @ rot2.T
-    mobile_rot[:, :2] += mobile[:, :2].mean(axis=0)
-    mobile_rot[:, 0] += slab.cell[0, 0]
-
-    a = slab.copy() + Atoms("Pt3", positions=mobile)
-    b = slab.copy() + Atoms("Pt3", positions=mobile_rot)
-
-    images = interpolate_path(
-        a,
-        b,
-        n_images=2,
-        method="linear",
-        mic=True,
-        align_endpoints=True,
-        n_slab=n_slab,
-    )
-
-    aligned_mobile = images[-1].get_positions()[n_slab:]
-    ref_mobile = images[0].get_positions()[n_slab:]
-    rms = float(np.sqrt(np.mean((aligned_mobile - ref_mobile) ** 2)))
-    assert rms < 0.15
-
-
 # ---------------------------------------------------------------------------
 # Core RMS displacement uses ase.geometry.find_mic for skewed cells
 # ---------------------------------------------------------------------------
@@ -257,3 +248,28 @@ def test_core_rms_displacement_uses_find_mic_for_skewed_cell() -> None:
     dlt_naive = frac @ cell
     naive = float(np.sqrt(np.mean(np.sum(dlt_naive**2, axis=1))))
     assert naive > expected + 1e-3
+
+
+def test_slerp_rigid_fragment_about_com_mic_wraps_shortest_path() -> None:
+    react = Atoms(
+        "CO",
+        positions=[[0.2, 5.0, 5.0], [0.2, 5.0, 6.15]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, False],
+    )
+    prod = Atoms(
+        "CO",
+        positions=[[9.8, 5.0, 5.0], [9.8, 5.0, 6.15]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, False],
+    )
+    images = [react, react.copy(), prod]
+    _slerp_rigid_fragment_about_com(
+        images,
+        np.array([0, 1], dtype=int),
+        reactant_pos=react.get_positions(),
+        product_pos=prod.get_positions(),
+        mic=True,
+    )
+    # Shortest MIC path from x=0.2 to x=9.8 in 10 Å cell is -0.4 Å -> midpoint at x=0.0.
+    assert float(images[1].positions[:, 0].mean()) == pytest.approx(0.0, abs=1e-6)

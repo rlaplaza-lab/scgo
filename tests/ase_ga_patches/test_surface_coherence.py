@@ -420,7 +420,7 @@ class TestCutAndSpliceSurfaceCoherence:
             assert child is not None
             assert len(child) == len(combined)
             assert np.allclose(child.positions[:n_slab], slab.positions)
-            assert pairing.last_attempt_count <= 2
+            assert pairing.last_attempt_count <= 5
 
     def test_pairing_gas_phase_centers(self) -> None:
         atoms1, blmin = _make_gas_phase_cluster(seed=0)

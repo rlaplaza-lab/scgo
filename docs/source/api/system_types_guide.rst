@@ -82,6 +82,16 @@ For ``*_adsorbate`` runs, ``connectivity_factor`` and
   (strict template mode). Default ``False`` still preserves intra-fragment bonds
   via tag-rigid GA operators.
 
+Placement uses site-type-first selection with anti-repetition weights across
+top (``vertex``), bridge (``edge``), and hollow (``facet``) candidates so
+multi-coordinated hollow sites are sampled alongside on-top and bridge sites.
+Planar surface discovery includes Voronoi-ridge long bridges on open facets
+(such as ``fcc(110)``) and an unoccluded surface-atom fallback on stepped
+surfaces (such as ``fcc(211)``). On multimetallic clusters and slabs,
+candidates within each site type are inverse-frequency stratified by their
+coordinating element environment so minority-element sites are sampled
+alongside majority sites.
+
 Mechanism targeting and rigid-core mode
 ---------------------------------------
 
@@ -127,16 +137,11 @@ NEB path defaults come from each system type's
   (``neb_align_endpoints=True`` in TS presets).
 - Surface types enable lattice-image remapping before NEB
   (``neb_surface_cell_remap``).
-- Continuous in-plane lattice rotation (``neb_surface_lattice_rotation``) is
-  off across all surface system types so periodic slab boundaries and
-  cluster/adsorbate registries are preserved; discrete proper slab symmetries
-  remain active.
 - Remap search span is set by ``neb_surface_max_lattice_shift`` in TS presets
   (default ``1`` cell in each in-plane direction).
 - Surface bands apply path prep: moiety unwrap, discrete proper slab
   symmetries (a copy whose product energy drifts more than ``0.1`` eV is
-  skipped; Kabsch competes when lattice rotation is on), and diagnostic
-  fidelity.
+  skipped), and diagnostic fidelity.
   See **Surface NEB** in :doc:`/parameters` and
   :mod:`scgo.ts_search.neb_surface`.
 
@@ -145,10 +150,16 @@ When a system has adsorbates, the GA partitions the mobile region with ASE tags
 
 - Crossover uses cut-and-splice with ASE tags. For ``*_cluster_adsorbate`` types
   the core (tag ``0``) is cut per atom while each adsorbate fragment (tags
-  ``1..N``) stays rigid and may inherit from either parent. For
-  ``surface_adsorbate`` the mobile slab sheet (tag ``0``) stays on parent 0 while
-  adsorbate fragments mix.
+  ``1..N``) stays rigid and may inherit from either parent. For mono-metallic
+  ``surface_adsorbate`` the mobile slab sheet (tag ``0``) stays on parent 0
+  while adsorbate fragments mix; for multimetallic ``surface_adsorbate`` both
+  the alloy slab sheet (``split_core_tag=True``) and adsorbate fragments cross.
 - Mutations keep intra-fragment geometry unchanged.
+- Multimetallic compositions register core/slab-scoped ``permutation`` and
+  ``shell_swap`` operators (``target_tags=[0]``, ``split_core_tag=True`` when
+  adsorbates are present) with entropy-scaled adaptive weights across all six
+  system types—including ``*_adsorbate`` runs and surface↔subsurface
+  segregation swaps on alloy slabs.
 - Rotational, mirror, flattening, and breathing use core-only or adsorbate-scoped
   variants where noted; ``in_plane_slide`` and ``in_plane_rotate`` register
   whole-mobile variants on ``surface_cluster_adsorbate`` and adsorbate-scoped

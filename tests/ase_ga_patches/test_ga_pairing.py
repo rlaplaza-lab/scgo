@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -19,9 +18,8 @@ from scgo.ase_ga_patches._tag_gather import (
 from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
-    _assert_offspring_integrity,
     _max_feasible_both_parent_atoms,
-    _pop_closest_to_plane,
+    assert_offspring_integrity,
 )
 from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
 from scgo.exceptions import SCGOValidationError
@@ -202,7 +200,7 @@ def test_cut_and_splice_gas_cluster_uses_bounded_pairing_attempt_cap(
         system_type="gas_cluster",
         rng=rng,
     )
-    assert pairing.max_pairing_attempts == 36
+    assert pairing.max_pairing_attempts == 3
 
 
 def test_cut_and_splice_surface_uses_bounded_pairing_attempt_cap(
@@ -215,7 +213,7 @@ def test_cut_and_splice_surface_uses_bounded_pairing_attempt_cap(
         system_type="surface_cluster",
         rng=rng,
     )
-    assert pairing.max_pairing_attempts == 36
+    assert pairing.max_pairing_attempts == 3
 
 
 def test_cut_and_splice_target_tags_keeps_non_target_groups(rng: Generator) -> None:
@@ -526,14 +524,14 @@ def test_assert_offspring_integrity_rejects_dropped_atom() -> None:
     parent = Atoms("Au4", positions=np.zeros((4, 3)))
     child = Atoms("Au3", positions=np.zeros((3, 3)))
     with pytest.raises(SCGOValidationError, match="produced 3 atoms"):
-        _assert_offspring_integrity(child, parent)
+        assert_offspring_integrity(child, parent)
 
 
 def test_assert_offspring_integrity_rejects_changed_stoichiometry() -> None:
     parent = Atoms("Au4", positions=np.zeros((4, 3)))
     child = Atoms("Au3Pt", positions=np.zeros((4, 3)))
     with pytest.raises(SCGOValidationError, match="stoichiometry"):
-        _assert_offspring_integrity(child, parent)
+        assert_offspring_integrity(child, parent)
 
 
 def test_finalize_mutant_rejects_dropped_atom() -> None:
@@ -654,17 +652,6 @@ def test_unbalanced_preference_still_rejects_an_illegal_cut() -> None:
     )
 
 
-def test_stoichiometry_repair_drops_group_nearest_the_plane() -> None:
-    far, near, other = (
-        SimpleNamespace(distance=2.5),
-        SimpleNamespace(distance=-0.2),
-        SimpleNamespace(distance=1.1),
-    )
-    items = [far, near, other]
-    assert _pop_closest_to_plane(items) is near
-    assert items == [far, other]
-
-
 def test_second_pass_jitters_the_aligned_cuts() -> None:
     atoms = Atoms(
         "Pt4",
@@ -680,7 +667,7 @@ def test_second_pass_jitters_the_aligned_cuts() -> None:
         blmin={(78, 78): 0.5},
         system_type="gas_cluster",
         rng=np.random.default_rng(1),
-        fixed_cell_max_passes=2,
+        max_pairing_attempts=2,
     )
     jitter_calls = {"n": 0}
     original = op._jittered_cut_configurations
@@ -767,12 +754,6 @@ def test_pairing_surface_adsorbate_periodic_sheet_tag_zero_preserves_slab_coords
     None
 ):
     """Periodic-sheet tag 0 on surface_adsorbate keeps exact parent-0 coords in [0, L)."""
-    from scgo.ase_ga_patches.cutandsplicepairing import Positions
-
-    pos_obj = Positions(np.zeros((1, 3)), np.zeros(3), "C", 1.0, 0)
-    assert not hasattr(pos_obj, "tag")
-    assert not hasattr(pos_obj, "is_target_tag")
-
     cell = np.diag([10.0, 10.0, 20.0])
     pbc = [True, True, False]
     fixed_slab = Atoms(
@@ -859,17 +840,17 @@ def test_pairing_unsorted_interleaved_tags_preserves_species_coordinates() -> No
     assert child.get_distance(2, 3) > 2.0
 
 
-def test_pairing_variable_cell_pbc_straddling_oh_preserves_internal_bond() -> None:
-    """Variable-cell pairing of a PBC-straddling OH keeps its bond length and PBC."""
+def test_pairing_pbc_straddling_oh_preserves_internal_bond() -> None:
+    """Pairing of a PBC-straddling OH keeps its bond length and PBC."""
     p1 = Atoms(
         "Pt2OH",
         positions=[
             [3.0, 5.0, 5.0],
             [5.6, 5.0, 5.0],
-            [9.8, 5.0, 5.0],  # O near x=L
+            [13.8, 5.0, 5.0],  # O near x=L
             [0.76, 5.0, 5.0],  # H wrapped across x=0 (MIC O-H = 0.96 A)
         ],
-        cell=[10.0, 10.0, 10.0],
+        cell=[14.0, 10.0, 10.0],
         pbc=True,
         tags=[0, 0, 1, 1],
     )
@@ -892,7 +873,6 @@ def test_pairing_variable_cell_pbc_straddling_oh_preserves_internal_bond() -> No
         slab=Atoms(),
         n_top=4,
         blmin=_permissive_blmin(1, 8, 78),
-        number_of_variable_cell_vectors=1,
         use_tags=True,
         split_core_tag=True,
         system_type="gas_cluster_adsorbate",
@@ -961,7 +941,7 @@ class TestCutAndSpliceFixedCellBound:
             n_top=len(atoms1),
             blmin=_impossible_blmin(atoms1),
             rng=np.random.default_rng(3),
-            fixed_cell_max_passes=3,
+            max_pairing_attempts=3,
         )
         child = pairing.cross(atoms1, atoms2)
         assert child is None
@@ -976,8 +956,7 @@ class TestCutAndSpliceFixedCellBound:
             blmin={(78, 78): 2.0},
             rng=np.random.default_rng(0),
         )
-        assert pairing.fixed_cell_max_passes == 3
-        assert pairing.variable_cell_max_passes == 3
+        assert pairing.max_pairing_attempts == 3
 
     def test_jittered_configs_keep_normals_and_re_rank(
         self, au2pt2_atoms: Atoms
@@ -1022,47 +1001,6 @@ class TestCutAndSpliceFixedCellBound:
         scores = [score for score, _, _ in jittered]
         assert scores == sorted(scores)
         assert all(np.isfinite(part) for score in scores for part in score)
-
-
-class TestCutAndSpliceVariableCellBound:
-    def test_hopeless_parents_return_none_quickly(self, au2pt2_atoms: Atoms) -> None:
-        atoms1 = au2pt2_atoms.copy()
-        atoms2 = au2pt2_atoms.copy()
-        atoms2.positions += 0.4
-        pairing = CutAndSplicePairing(
-            slab=Atoms(cell=atoms1.get_cell(), pbc=atoms1.get_pbc()),
-            n_top=len(atoms1),
-            blmin=_impossible_blmin(atoms1),
-            number_of_variable_cell_vectors=1,
-            rng=np.random.default_rng(3),
-        )
-        child = pairing.cross(atoms1, atoms2)
-        assert child is None
-        # 3 passes x at most 12 ranked axis-aligned cuts per pass.
-        assert pairing.last_attempt_count <= 3 * 12
-        assert pairing.last_attempt_count > 0
-
-    def test_ranked_cuts_still_return_a_child(self, au2pt2_atoms: Atoms) -> None:
-        atoms1 = au2pt2_atoms.copy()
-        atoms2 = au2pt2_atoms.copy()
-        atoms2.positions += np.array([0.4, -0.2, 0.3])
-        cell = np.diag([14.0, 12.0, 12.0])
-        atoms2.set_cell(cell, scale_atoms=False)
-        atoms1.set_cell(np.diag([12.0, 12.0, 12.0]), scale_atoms=False)
-        pairing = CutAndSplicePairing(
-            slab=Atoms(cell=atoms1.get_cell(), pbc=False),
-            n_top=len(atoms1),
-            blmin=_blmin_for_atoms(atoms1, ratio=0.1),
-            number_of_variable_cell_vectors=1,
-            system_type="gas_cluster",
-            rng=np.random.default_rng(1),
-        )
-        child = pairing.cross(atoms1, atoms2)
-        assert child is not None
-        assert sorted(child.get_chemical_symbols()) == sorted(
-            atoms1.get_chemical_symbols()
-        )
-        assert pairing.last_attempt_count <= 3 * 12
 
 
 def test_gather_skips_tag_zero_and_does_not_raise_with_fix_bond_lengths() -> None:

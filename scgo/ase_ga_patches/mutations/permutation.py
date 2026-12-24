@@ -7,26 +7,17 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-)
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
-    _accept_connected_candidate,
-    _accept_connected_kwargs,
-    _mobile_clashes,
-    _preserves_mobile_connectivity,
-    _resolve_op_connectivity_factor,
+    _MutationContext,
+    _prepare_unwrapped_mobile,
     _select_target_group_tags,
-    is_blmin_projectable,
-    project_steric_and_connectivity,
-    split_slab_and_mobile,
+    _try_swap_with_local_relief,
     swap_tag_group_centroids,
 )
 from scgo.system_types import SystemType
 
-__all__ = ["CustomPermutationMutation", "PermutationMutation"]
+__all__ = ["PermutationMutation"]
 
 
 class PermutationMutation(MutationOperator):
@@ -68,10 +59,12 @@ class PermutationMutation(MutationOperator):
         probability: float = 0.33,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         blmin: Any = None,
         rng: Any = None,
         verbose: bool = False,
+        surface_normal_axis: int = 2,
     ) -> None:
         self._init_operator(
             verbose,
@@ -81,7 +74,9 @@ class PermutationMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
+            surface_normal_axis=surface_normal_axis,
         )
         self.probability = probability
 
@@ -93,21 +88,21 @@ class PermutationMutation(MutationOperator):
         than triggering a full redraw of the swap set. The mutation fails
         only when no pair can be applied without a clash.
         """
-        slab, mobile, N = split_slab_and_mobile(atoms, self.n_top)
+        slab, mobile_work, N = _prepare_unwrapped_mobile(
+            self,
+            atoms,
+            unwrap_pbc=False,
+            gather_tags=self.use_tags,
+            only_when_pbc=False,
+        )
         if N == 0:
             return None
-        mobile_work = mobile.copy()
-        mobile_work.set_constraint()
-        if self.use_tags:
-            gather_atoms_by_tag(
-                mobile_work,
-                skip_tag=periodic_sheet_tag_to_skip(self.system_type),
-            )
         orig_tags = mobile_work.get_tags()
         group_tags, unique_tags = _select_target_group_tags(
             orig_tags,
             use_tags=self.use_tags,
             target_tags=self.target_tags,
+            split_core_tag=self.split_core_tag,
         )
         if unique_tags is None:
             return None
@@ -140,8 +135,8 @@ class PermutationMutation(MutationOperator):
         ]
 
         pos = pos_ref.copy()
-        use_mic = bool(self._policy.uses_surface)
-        conn_factor = _resolve_op_connectivity_factor(self)
+        ctx = _MutationContext.from_operator(self, slab, mobile_work)
+        already_gathered = self.use_tags
 
         if self.blmin is None:
             # No steric model to validate against; apply the target number of
@@ -158,13 +153,7 @@ class PermutationMutation(MutationOperator):
                 ind1, ind2, shift1, shift2 = swap_tag_group_centroids(
                     pos, group_tags, unique_tags, i, j
                 )
-                top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
-                if not _preserves_mobile_connectivity(
-                    mobile_work,
-                    top,
-                    use_mic=use_mic,
-                    connectivity_factor=conn_factor,
-                ):
+                if not ctx.preserves_connectivity_pos(pos):
                     pos[ind1] -= shift1
                     pos[ind2] -= shift2
                     continue
@@ -176,14 +165,7 @@ class PermutationMutation(MutationOperator):
             # candidate pairs; dissimilar-radius swaps get a local radial
             # relief pass before reverting if infeasible.
             n_swaps = min(swaps, len(valid_pairs))
-            accept_kwargs = _accept_connected_kwargs(self, slab)
-            can_local_relax = is_blmin_projectable(
-                num,
-                self.blmin,
-                slab_numbers=slab.get_atomic_numbers()
-                if self.test_dist_to_slab and len(slab) > 0
-                else None,
-            )
+            can_local_relax = ctx.is_projectable(check_connectivity=False)
             applied = 0
             for pi_idx in self.rng.permutation(len(valid_pairs)):
                 if applied >= n_swaps:
@@ -193,98 +175,29 @@ class PermutationMutation(MutationOperator):
                 ind1, ind2, _shift1, _shift2 = swap_tag_group_centroids(
                     pos, group_tags, unique_tags, i, j
                 )
-
-                top = Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
-                if (
-                    _accept_connected_candidate(mobile_work, top, **accept_kwargs)
-                    is None
-                ):
-                    if can_local_relax and _mobile_clashes(
-                        top,
-                        blmin=self.blmin,
-                        slab=slab,
-                        test_dist_to_slab=self.test_dist_to_slab,
-                        use_tags=self.use_tags,
-                        system_type=self.system_type,
-                    ):
-                        swap_mask = np.zeros(len(pos), dtype=bool)
-                        swap_mask[ind1] = True
-                        swap_mask[ind2] = True
-                        relaxed_pos = project_steric_and_connectivity(
-                            pos,
-                            num,
-                            self.blmin,
-                            cell=cell,
-                            pbc=pbc,
-                            tags=orig_tags,
-                            use_tags=self.use_tags,
-                            movable_mask=swap_mask,
-                            slab=slab
-                            if self.test_dist_to_slab and len(slab) > 0
-                            else None,
-                            test_dist_to_slab=self.test_dist_to_slab,
-                            use_mic=use_mic,
-                            check_connectivity=False,
-                            connectivity_factor=conn_factor,
-                            max_steps=6,
-                            margin=0.015,
-                            rng=self.rng,
-                        )
-                        top_rel = Atoms(
-                            num,
-                            positions=relaxed_pos,
-                            cell=cell,
-                            pbc=pbc,
-                            tags=orig_tags,
-                        )
-                        if (
-                            _accept_connected_candidate(
-                                mobile_work, top_rel, **accept_kwargs
-                            )
-                            is not None
-                        ):
-                            pos = relaxed_pos
-                            applied += 1
-                            continue
+                accepted = _try_swap_with_local_relief(
+                    ctx,
+                    pos,
+                    num,
+                    cell,
+                    pbc,
+                    orig_tags,
+                    ind1,
+                    ind2,
+                    can_local_relax=can_local_relax,
+                    surface_normal_axis=self.surface_normal_axis,
+                    already_gathered=already_gathered,
+                )
+                if accepted is None:
                     pos = pos_before
                     continue
+                pos = accepted.get_positions()
                 applied += 1
 
             if applied < 1:
                 return None
 
-        mutant = slab + Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags)
-        # Apply centering only for gas-phase systems
-        if not self._policy.uses_surface:
-            mutant.center()
-        return mutant
-
-
-class CustomPermutationMutation(PermutationMutation):
-    """PermutationMutation preset with a higher default swap probability and
-    slab-distance testing disabled.
-    """
-
-    def __init__(
-        self,
-        n_top: int | None,
-        system_type: SystemType,
-        probability: float = 0.4,
-        test_dist_to_slab: bool = False,
-        use_tags: bool = False,
-        target_tags: Any = None,
-        blmin: Any = None,
-        rng: Any = None,
-        verbose: bool = False,
-    ) -> None:
-        super().__init__(
-            n_top,
-            probability=probability,
-            test_dist_to_slab=test_dist_to_slab,
-            use_tags=use_tags,
-            target_tags=target_tags,
-            blmin=blmin,
-            system_type=system_type,
-            rng=rng,
-            verbose=verbose,
+        return ctx.assemble_offspring(
+            Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags),
+            center_gas=True,
         )

@@ -33,16 +33,25 @@ deposition:
      - Grow from low-energy candidates in prior ``*.db`` searches (Boltzmann
        sampling by composition counts). Chain: DB combine+grow → random-seed
        growth → ``random_spherical`` when earlier stages yield no suitable
-       structure.
+       structure. When ``target_point_group`` is set, compatible seeds aligned
+       in the Cotton frame grow in ``target_point_group`` Wyckoff orbits,
+       small low-symmetry seeds (including ``C1`` seeds and relaxed dimers)
+       are rescued via Wyckoff coset replication (plus optional Wyckoff
+       completion), and incompatible seeds are discarded.
    * - ``random_spherical``
      - Iterative random placement with clash and connectivity checks; retries
        relax placement radii within user bounds.
    * - ``template``
      - Classic polyhedra at magic sizes (± ``MAGIC_NUMBER_TOLERANCE``, default
-       2) plus one Wyckoff-assembled seed per selected finite point group
-       (``symmetry:<PG>``). Discovery uses order ≥2 (order ≥4 above 24 atoms)
-       and a high-yield allowlist above 48 atoms. Explicit ``symmetry:<PG>``
-       still accepts any finite group molsymm can plan. Falls back to
+       2, with deterministic tie-breaking, coordination-balanced core-shell
+       alloy placement by default, and validated Janus/inverted/random homotop
+       variants on exact multi-element templates) plus one Wyckoff-assembled
+       seed per selected finite point group (``symmetry:<PG>``). Discovery uses order ≥2 (order ≥4 above 24
+       atoms) and a high-yield allowlist above 48 atoms. Explicit
+       ``symmetry:<PG>`` still accepts any finite group molsymm can plan with
+       bounded L-BFGS-B packing fallback. Under ``target_point_group``, only
+       PG-compliant exact polyhedra (including center-singleton alloys) and
+       ``symmetry:<target_point_group>`` are retained. Falls back to
        ``random_spherical`` when nothing usable is produced.
 
 Template slot reserve

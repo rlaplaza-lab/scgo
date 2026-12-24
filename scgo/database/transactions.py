@@ -25,7 +25,7 @@ _VALID_ISOLATION_LEVELS = frozenset({"DEFERRED", "IMMEDIATE", "EXCLUSIVE"})
 @contextmanager
 def database_transaction(
     db: DataConnection,
-    isolation_level: str = "DEFERRED",
+    isolation_level: str = "IMMEDIATE",
 ) -> Generator[sqlite3.Connection, None, None]:
     """Context manager for a transaction.
 
@@ -67,8 +67,17 @@ def database_transaction(
     depth = int(getattr(ase_db, _SCGO_TX_DEPTH_ATTR, 0))
     setattr(ase_db, _SCGO_TX_DEPTH_ATTR, depth + 1)
     try:
-        # Use managed_connection() to get actual SQLite connection
+        # When ``ase_db.connection`` is None (e.g. a DataConnection opened with
+        # ``close_after=True`` by ``setup_database``), ASE's ``managed_connection``
+        # yields an ephemeral handle without assigning ``ase_db.connection``.
+        # Bind it for the duration of the outer transaction so inner
+        # ``db.c.update(...)`` / nested ``database_transaction`` calls reuse the
+        # same SQLite handle (via SAVEPOINT) instead of self-deadlocking on a
+        # second connection.
+        bound_ephemeral = getattr(ase_db, "connection", None) is None
         with ase_db.managed_connection() as conn:
+            if bound_ephemeral:
+                ase_db.connection = conn
             started = False
             savepoint: str | None = None
             savepoint_active = False
@@ -107,6 +116,9 @@ def database_transaction(
                         conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                     logger.debug("Rolled back savepoint %s", savepoint)
                 raise
+            finally:
+                if bound_ephemeral:
+                    ase_db.connection = None
     finally:
         remaining = max(0, int(getattr(ase_db, _SCGO_TX_DEPTH_ATTR, 1)) - 1)
         setattr(ase_db, _SCGO_TX_DEPTH_ATTR, remaining)

@@ -2,28 +2,24 @@
 
 from __future__ import annotations
 
-import threading
-from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 from scipy.spatial.distance import pdist
 
-from scgo.utils.geometry_math import pairwise_distances
+from scgo.utils.geometry_math import BoundedLRUCache, pairwise_distances
 
 _STERIC_BLMIN_CACHE_MAX = 64
-_STERIC_BLMIN_LOCK = threading.Lock()
-_STERIC_BLMIN_CACHE: OrderedDict[
+_STERIC_BLMIN_CACHE: BoundedLRUCache[
     tuple[tuple[int, int, float], ...],
     tuple[dict[int, int], dict[int, int], np.ndarray],
-] = OrderedDict()
+] = BoundedLRUCache(_STERIC_BLMIN_CACHE_MAX)
 
 
 def clear_steric_blmin_cache() -> None:
     """Drop cached dense blmin tables used by steric deficit scoring."""
-    with _STERIC_BLMIN_LOCK:
-        _STERIC_BLMIN_CACHE.clear()
+    _STERIC_BLMIN_CACHE.clear()
 
 
 def get_blmin_distance(
@@ -63,11 +59,9 @@ def _blmin_lookup(
             for zj in unique_b
         )
 
-    with _STERIC_BLMIN_LOCK:
-        cached = _STERIC_BLMIN_CACHE.get(cache_key)
-        if cached is not None:
-            _STERIC_BLMIN_CACHE.move_to_end(cache_key)
-            return cached
+    cached = _STERIC_BLMIN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
     row_map = {z: i for i, z in enumerate(unique_a)}
     if symmetric:
@@ -89,16 +83,12 @@ def _blmin_lookup(
                 table[i, j] = cache_key[pos][2]
                 pos += 1
 
+    table.setflags(write=False)
     entry = (row_map, col_map, table)
-    with _STERIC_BLMIN_LOCK:
-        _STERIC_BLMIN_CACHE[cache_key] = entry
-        _STERIC_BLMIN_CACHE.move_to_end(cache_key)
-        if len(_STERIC_BLMIN_CACHE) > _STERIC_BLMIN_CACHE_MAX:
-            _STERIC_BLMIN_CACHE.popitem(last=False)
-    return entry
+    return _STERIC_BLMIN_CACHE.put(cache_key, entry)
 
 
-def _blmin_matrix(
+def blmin_matrix(
     atomic_numbers: Any,
     blmin: Mapping[tuple[int, int], float],
     other: Any = None,
@@ -141,6 +131,7 @@ def steric_deficit(
     if n_atoms <= 1:
         return 0.0
 
+    triu_idx: tuple[np.ndarray, np.ndarray] | None = None
     if cell is not None and pbc is not None and bool(np.any(pbc)):
         d_mat = pairwise_distances(
             np.asarray(positions, dtype=float),
@@ -149,7 +140,8 @@ def steric_deficit(
             use_mic=True,
             require_any_pbc=True,
         )
-        distances = d_mat[np.triu_indices(n_atoms, k=1)]
+        triu_idx = np.triu_indices(n_atoms, k=1)
+        distances = d_mat[triu_idx]
     else:
         distances = pdist(positions)
     numbers = np.asarray(atomic_numbers, dtype=int)
@@ -159,7 +151,7 @@ def steric_deficit(
         required_u: float | np.ndarray = float(table[0, 0])
     else:
         idx = np.fromiter((z_to_i[int(z)] for z in numbers), dtype=int, count=n_atoms)
-        iu, ju = np.triu_indices(n_atoms, k=1)
+        iu, ju = triu_idx if triu_idx is not None else np.triu_indices(n_atoms, k=1)
         required_u = table[idx[iu], idx[ju]]
     return float(np.maximum(required_u - distances, 0.0).sum())
 
@@ -191,7 +183,7 @@ def steric_deficit_two_sets(
         use_mic=True,
         require_any_pbc=True,
     )
-    required = _blmin_matrix(left_numbers, blmin, right_numbers)
+    required = blmin_matrix(left_numbers, blmin, right_numbers)
     deficit = float(np.maximum(required - distances, 0.0).sum())
     is_hard_clash = bool(np.any(distances < required))
     return deficit, is_hard_clash

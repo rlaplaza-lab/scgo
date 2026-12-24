@@ -2,24 +2,28 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
+from ase.calculators.emt import EMT
 from ase.data import atomic_numbers
 from ase.optimize import BFGS, FIRE, LBFGS
 
 from scgo import parse_composition_arg
 from scgo.exceptions import SCGOValidationError
+from scgo.minima_search import core as minima_core
+from scgo.runner_go import _run_go_campaign_compositions
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import resolve_slab_search_partition
 from scgo.utils import messages
 from scgo.utils.helpers import auto_niter_local_relaxation
-from scgo.utils.optimizer_utils import get_optimizer_class
 from scgo.utils.run_helpers import (
     diff_param_overrides,
+    get_optimizer_class,
     initialize_params,
     initialize_ts_params,
     prepare_algorithm_kwargs,
@@ -77,7 +81,7 @@ def test_validate_surface_normal_axis_returns_int() -> None:
 
 
 @pytest.mark.parametrize(
-    "bad", [True, False, 3.9, -1.2, float("nan"), float("inf"), "3.9"]
+    "bad", [True, False, np.bool_(True), 3.9, -1.2, float("nan"), float("inf"), "3.9"]
 )
 def test_as_int_like_rejects_bool_and_non_integral_floats(bad: Any) -> None:
     with pytest.raises(SCGOValidationError, match="must be int-like"):
@@ -463,3 +467,46 @@ def test_prepare_algorithm_kwargs_simple_drops_surface_and_adsorbate_keys() -> N
         "enforce_adsorbate_subgraph_integrity",
     ):
         assert forbidden not in prepared
+
+
+def test_calculator_directory_restored_and_simple_keys_aligned(tmp_path: Path) -> None:
+    """_temporary_calculator_directory restores .directory; simple keys match valid params."""
+    calc = EMT()
+    orig_dir = calc.directory
+    with minima_core._temporary_calculator_directory(calc, str(tmp_path / "sub")):
+        assert calc.directory == str(tmp_path / "sub")
+    assert calc.directory == orig_dir
+
+    prepared = prepare_algorithm_kwargs(
+        {
+            "optimizer": "FIRE",
+            "fmax": 0.05,
+            "energy_tolerance": 0.02,
+            "comparator_tol": 0.03,
+        },
+        {"fitness_strategy": "low_energy"},
+        ["Pt", "Pt"],
+        "simple",
+        system_type="gas_cluster",
+    )
+    assert prepared["energy_tolerance"] == pytest.approx(0.02)
+    assert prepared["comparator_tol"] == pytest.approx(0.03)
+    for_algo = minima_core._optimizer_kwargs_for_algorithm_call(
+        prepared, global_optimizer="simple"
+    )
+    assert "energy_tolerance" not in for_algo
+    assert "comparator_tol" not in for_algo
+
+
+def test_run_go_campaign_compositions_fails_fast_on_unknown_top_level_key(
+    tmp_path: Path,
+) -> None:
+    """Unknown top-level param keys raise SCGOValidationError before running any composition."""
+    with pytest.raises(SCGOValidationError, match="Unexpected parameter keys"):
+        _run_go_campaign_compositions(
+            [["Pt", "Pt"]],
+            "gas_cluster",
+            params={"calculator": "EMT", "bogus_top_level_knob": 42},
+            output_dir=tmp_path,
+            verbosity=0,
+        )

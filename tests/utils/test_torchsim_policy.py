@@ -104,20 +104,29 @@ def test_resolve_ts_mace_requires_torchsim_and_mace(
 
 
 def test_get_ts_search_params_uma_has_torchsim_when_available(monkeypatch):
-    real_find_spec = importlib.util.find_spec
-
-    def fake_spec(name: str):
-        if name in ("torch_sim", "fairchem.core"):
-            return object()
-        return real_find_spec(name)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
-
     ts = get_ts_search_params(
         calculator="UMA", calculator_kwargs={}, system_type="gas_cluster"
     )
     assert ts["use_torchsim"] is True
     assert ts["use_parallel_neb"] is True
+
+    real_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: (
+            object() if name in ("torch_sim", "fairchem.core") else real_find_spec(name)
+        ),
+    )
+    assert resolve_ts_torchsim_flags("UMA", True, True) == (True, True)
+
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: None if name == "fairchem.core" else object(),
+    )
+    with pytest.raises(SCGOConfigurationError, match="fairchem"):
+        resolve_ts_torchsim_flags("UMA", True, True)
 
 
 def test_resolve_ts_torchsim_flags_parallel_defaults_on_when_none(monkeypatch):

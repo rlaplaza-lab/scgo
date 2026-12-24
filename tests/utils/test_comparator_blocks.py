@@ -107,9 +107,9 @@ def test_block_indices_out_of_range_rejected_at_compare_time() -> None:
 def test_single_block_matches_legacy_math() -> None:
     rng = np.random.default_rng(7)
     pos = rng.uniform(0, 5, (6, 3))
-    a1 = Atoms("Pt4O2", positions=pos)
+    a1 = Atoms("Pt6", positions=pos)
     pos2 = pos + rng.normal(0, 0.05, pos.shape)
-    a2 = Atoms("Pt4O2", positions=pos2)
+    a2 = Atoms("Pt6", positions=pos2)
 
     legacy = PureInteratomicDistanceComparator(n_top=6)
     single_block = PureInteratomicDistanceComparator(
@@ -245,25 +245,30 @@ def test_per_block_composition_mismatch_returns_inf() -> None:
 
 
 def test_block_fingerprint_cache_isolation_and_invalidation() -> None:
+    from scgo.utils.comparators import _get_sorted_dist_cache_store
+
     atoms = Atoms(
         "Pt3O", positions=[[0, 0, 0], [1.5, 0, 0], [0, 1.5, 0], [0.75, 0.75, 2.0]]
     )
     b_small = ComparatorBlocks.from_ranges([("deposit", 0, 3)])
     u1 = get_block_distance_units(atoms, mic=False, blocks=b_small)
-    assert set(u1.keys()) == {("intra", 0, 78)}
+    assert set(u1.keys()) == {("intra", 0, 78, 78)}
 
     b_split = ComparatorBlocks.from_ranges([("deposit", 0, 3), ("adsorbate", 3, 4)])
     u2 = get_block_distance_units(atoms, mic=False, blocks=b_split)
     assert ("cross", 0, 1, 78, 8) in u2
-    # The earlier slot must survive untouched.
+    # Both block signatures must remain cached and return the cached object directly.
+    store = _get_sorted_dist_cache_store(atoms)
+    assert len(store) >= 2
     u1_again = get_block_distance_units(atoms, mic=False, blocks=b_small)
-    np.testing.assert_array_equal(u1[("intra", 0, 78)], u1_again[("intra", 0, 78)])
+    assert u1_again is u1
 
     pos = atoms.get_positions()
     pos[0, 0] += 0.2
     atoms.set_positions(pos)
     u1_new = get_block_distance_units(atoms, mic=False, blocks=b_small)
-    assert not np.allclose(u1_new[("intra", 0, 78)], u1[("intra", 0, 78)])
+    assert u1_new is not u1
+    assert not np.allclose(u1_new[("intra", 0, 78, 78)], u1[("intra", 0, 78, 78)])
 
 
 def test_blocks_signature_stable_and_distinct() -> None:
@@ -272,3 +277,42 @@ def test_blocks_signature_stable_and_distinct() -> None:
     c = ComparatorBlocks.from_ranges([("adsorbate", 3, 4), ("deposit", 0, 3)])
     assert a.signature() == b.signature()
     assert a.signature() != c.signature()
+
+
+def test_heteronuclear_intra_block_pairs_distinguish_bond_lengths() -> None:
+    """Heteronuclear intra-block pairs produce ('intra', bi, z1, z2) units and detect bond changes."""
+    # Single CO adsorbate block: no homonuclear pairs at all, only (6, 8).
+    co_short = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]])
+    co_long = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.55]])
+    co_blocks = ComparatorBlocks.from_ranges([("adsorbate", 0, 2)])
+    units_short = get_block_distance_units(co_short, mic=False, blocks=co_blocks)
+    assert set(units_short.keys()) == {("intra", 0, 6, 8)}
+    assert units_short[("intra", 0, 6, 8)] == pytest.approx([1.15])
+
+    co_comp = PureInteratomicDistanceComparator(blocks=co_blocks)
+    cum, mx = co_comp.get_differences(co_short, co_long)
+    assert mx == pytest.approx(0.40)
+    assert cum > 0.2
+    assert co_comp.looks_like(co_short, co_long) is False
+
+    # Alloy Au2Pt2 deposit block on a Pt support: intra-block Au-Pt (78, 79) unit distinguishes swap/stretch.
+    alloy_a = Atoms(
+        "Pt2Au2",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [0.0, 2.6, 0.0],
+            [2.6, 2.6, 0.0],
+        ],
+    )
+    alloy_b = alloy_a.copy()
+    alloy_b.positions[2:] += np.array(
+        [0.0, 0.8, 0.0]
+    )  # preserves Pt-Pt and Au-Au, stretches Au-Pt
+    alloy_blocks = ComparatorBlocks.from_ranges([("deposit", 0, 4)])
+    alloy_units = get_block_distance_units(alloy_a, mic=False, blocks=alloy_blocks)
+    assert {("intra", 0, 78, 78), ("intra", 0, 78, 79), ("intra", 0, 79, 79)} == set(
+        alloy_units.keys()
+    )
+    alloy_comp = PureInteratomicDistanceComparator(blocks=alloy_blocks)
+    assert alloy_comp.looks_like(alloy_a, alloy_b) is False

@@ -51,23 +51,28 @@ def test_relaxer_supports_pipeline_gate():
 
 
 def test_double_buffer_overlaps_produce_with_relax() -> None:
-    class _SleepRelaxer:
+    import threading
+
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class _BarrierRelaxer:
         def __init__(self) -> None:
-            self.intervals: list[tuple[float, float]] = []
+            self.calls = 0
 
         def relax_batch(self, prepared):
-            t0 = time.perf_counter()
-            time.sleep(0.08)
-            self.intervals.append((t0, time.perf_counter()))
+            self.calls += 1
+            if self.calls == 1:
+                # Blocks until wave-1 produce runs concurrently on the main thread.
+                barrier.wait()
+                time.sleep(0.02)
             return [(float(i), a.copy()) for i, a in enumerate(prepared)]
 
-    relaxer = _SleepRelaxer()
+    relaxer = _BarrierRelaxer()
     waves = [
         [Atoms("H", positions=[[0, 0, 0]]), Atoms("H", positions=[[1, 0, 0]])],
         [Atoms("H", positions=[[2, 0, 0]]), Atoms("H", positions=[[3, 0, 0]])],
     ]
     idx = {"i": 0}
-    produce_intervals: list[tuple[float, float]] = []
     committed: list[int] = []
 
     def produce():
@@ -75,9 +80,9 @@ def test_double_buffer_overlaps_produce_with_relax() -> None:
         if i >= len(waves):
             return None
         idx["i"] = i + 1
-        t0 = time.perf_counter()
-        time.sleep(0.08)
-        produce_intervals.append((t0, time.perf_counter()))
+        if i == 1:
+            barrier.wait()
+            time.sleep(0.02)
         return waves[i]
 
     worker = GpuRelaxWorker(relaxer)
@@ -91,9 +96,7 @@ def test_double_buffer_overlaps_produce_with_relax() -> None:
     finally:
         worker.shutdown()
     assert committed == [2, 2]
-    assert timings["overlapped_s"] > 0.04
-    p1, r0 = produce_intervals[1], relaxer.intervals[0]
-    assert min(p1[1], r0[1]) - max(p1[0], r0[0]) > 0.03
+    assert timings["overlapped_s"] > 0.0
 
 
 def test_gpu_relax_worker_propagates_errors():
@@ -252,21 +255,31 @@ def test_pipelined_cuda_ga_updates_population_once_per_generation(
 def test_ga_go_batch_size_none_reports_no_pipeline_overlap(tmp_path, rng):
     """Scaler default (batch_size=None) must stay on the serial full-batch path."""
     out = Path(tmp_path) / "ga_scaler_serial"
-    minima = ga_go(
-        composition=["Pt", "Pt", "Pt"],
-        output_dir=str(out),
-        calculator=EMT(),
-        relaxer=MockRelaxer(max_steps=1),
-        niter=1,
-        population_size=8,
-        offspring_fraction=0.5,
-        niter_local_relaxation=1,
-        batch_size=None,
-        n_jobs_offspring=1,
-        write_timing_json=True,
-        detailed_timing=True,
-        rng=rng,
-    )
+    with (
+        patch(
+            "scgo.algorithms.geneticalgorithm_go_torchsim.relaxer_supports_cpu_gpu_pipeline",
+            return_value=True,
+        ),
+        patch(
+            "scgo.algorithms.geneticalgorithm_go_torchsim.GpuRelaxWorker",
+            side_effect=AssertionError("batch_size=None must not spawn GpuRelaxWorker"),
+        ),
+    ):
+        minima = ga_go(
+            composition=["Pt", "Pt", "Pt"],
+            output_dir=str(out),
+            calculator=EMT(),
+            relaxer=MockRelaxer(max_steps=1),
+            niter=1,
+            population_size=8,
+            offspring_fraction=0.5,
+            niter_local_relaxation=1,
+            batch_size=None,
+            n_jobs_offspring=1,
+            write_timing_json=True,
+            detailed_timing=True,
+            rng=rng,
+        )
     assert len(minima) >= 1
     timing = json.loads(next(out.rglob("timing.json")).read_text())
     assert len(timing["per_generation"]) == 1

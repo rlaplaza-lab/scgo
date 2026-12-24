@@ -26,6 +26,7 @@ Explicit user knobs always win: ``comparator_component_weights`` /
 
 from __future__ import annotations
 
+import numbers
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -48,6 +49,7 @@ from scgo.utils.comparators import (
     PureInteratomicDistanceComparator,
     UniquenessSettings,
     _validate_block_role,
+    _validate_non_negative_weight,
     resolve_pair_cor_max,
 )
 from scgo.utils.logging import get_logger
@@ -108,6 +110,7 @@ def _mobile_support_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
             axis,
             n_relax_top_slab_layers=config.n_relax_top_slab_layers,
             n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
+            threshold=config.layer_cluster_threshold_ang,
         )
 
     return tuple(sorted(int(i) for i in mobile))
@@ -121,17 +124,9 @@ def _merge_component_weights(
     merged = {role: w for role, w in defaults.items() if role in present_roles}
     for role, weight in (overrides or {}).items():
         _validate_block_role(role)
-        if isinstance(weight, bool):
-            raise SCGOValidationError(
-                f"comparator_component_weights[{role!r}] must be a non-negative "
-                f"finite float, got {weight!r}."
-            )
-        weight_f = float(weight)
-        if not np.isfinite(weight_f) or weight_f < 0.0:
-            raise SCGOValidationError(
-                f"comparator_component_weights[{role!r}] must be a non-negative "
-                f"finite float, got {weight!r}."
-            )
+        weight_f = _validate_non_negative_weight(
+            f"comparator_component_weights[{role!r}]", weight
+        )
         if role not in present_roles:
             raise SCGOValidationError(
                 f"comparator_component_weights[{role!r}] given but this system "
@@ -153,22 +148,23 @@ def _validate_counts(
     if (
         isinstance(raw_dep, bool)
         or isinstance(raw_ads, bool)
-        or not isinstance(raw_dep, int)
-        or not isinstance(raw_ads, int)
+        or not isinstance(raw_dep, numbers.Integral)
+        or not isinstance(raw_ads, numbers.Integral)
     ):
         raise SCGOValidationError(
             f"counts must contain non-negative ints, got {counts!r}."
         )
-    if raw_dep < 0 or raw_ads < 0:
+    dep_int, ads_int = int(raw_dep), int(raw_ads)
+    if dep_int < 0 or ads_int < 0:
         raise SCGOValidationError(
             f"counts entries must be non-negative, got {counts!r}."
         )
-    if not get_system_policy(system_type).has_adsorbate and raw_ads != 0:
+    if not get_system_policy(system_type).has_adsorbate and ads_int != 0:
         raise SCGOValidationError(
             f"system_type={system_type!r} does not have adsorbates; "
             f"expected counts[1] == 0, got {counts!r}."
         )
-    return raw_dep, raw_ads
+    return dep_int, ads_int
 
 
 def _frozen_registry_support_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
@@ -183,6 +179,7 @@ def _frozen_registry_support_indices(config: SurfaceSystemConfig) -> tuple[int, 
         positions,
         axis,
         n_relax_top_slab_layers=2,
+        threshold=config.layer_cluster_threshold_ang,
     )
     if not top_two:
         return tuple(range(n_slab))
@@ -340,17 +337,9 @@ def resolve_uniqueness_geometry(
     weights = _merge_component_weights(
         defaults, user_settings.component_weights, present_roles
     )
-    if isinstance(user_settings.cross_weight, bool):
-        raise SCGOValidationError(
-            "comparator_cross_weight must be a non-negative finite float, "
-            f"got {user_settings.cross_weight!r}."
-        )
-    cross_weight = float(user_settings.cross_weight)
-    if not np.isfinite(cross_weight) or cross_weight < 0.0:
-        raise SCGOValidationError(
-            "comparator_cross_weight must be a non-negative finite float, "
-            f"got {user_settings.cross_weight!r}."
-        )
+    cross_weight = _validate_non_negative_weight(
+        "comparator_cross_weight", user_settings.cross_weight
+    )
 
     return ResolvedUniquenessGeometry(
         settings=UniquenessSettings(
@@ -393,6 +382,9 @@ def _slab_target_ranges(
 
     ranges: list[tuple[str, tuple[int, ...]]] = []
     if partition.n_fixed < n_slab:
+        # Slab-as-search-target DB structures are always stored in canonical
+        # [fixed][mobile_slab][adsorbates] order via prepare_slab_search_surface_config,
+        # even when callers pass the original unreordered surface_config here.
         ranges.append(("mobile_slab", tuple(range(partition.n_fixed, n_slab))))
     if n_ads > 0:
         ranges.append(("adsorbate", tuple(range(n_slab, n_atoms))))

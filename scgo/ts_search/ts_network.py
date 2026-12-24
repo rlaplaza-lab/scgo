@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import sqlite3
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms
 
-from scgo.database import get_connection
+from scgo.database import database_transaction, get_connection
 from scgo.database.discovery import list_discovered_db_paths_with_run
-from scgo.database.sync import PRESET_TS_NETWORK, database_retry
+from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGODatabaseError, SCGOValidationError
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.provenance import output_json_provenance
@@ -34,6 +36,33 @@ from scgo.utils.path_keys import resolve_run_path_key
 logger = get_logger(__name__)
 
 
+_STALE_MINIMUM_KVP_KEYS: frozenset[str] = frozenset(
+    {
+        "final_unique_minimum",
+        "final_id",
+        "final_rank",
+        "final_written",
+        "systems_row_id",
+        "generation",
+        "gaid",
+        "source_db",
+        "source_db_relpath",
+    }
+)
+
+
+def _strip_stale_ts_metadata(ts_atoms: Atoms) -> None:
+    """Remove inherited GO-minimum and transient NEB metadata before DB insert."""
+    kvp = ts_atoms.info.get("key_value_pairs")
+    if isinstance(kvp, dict):
+        for stale_key in [
+            k for k in kvp if k in _STALE_MINIMUM_KVP_KEYS or str(k).startswith("scgo_")
+        ]:
+            kvp.pop(stale_key, None)
+    for info_key in [k for k in ts_atoms.info if str(k).startswith("scgo_")]:
+        ts_atoms.info.pop(info_key, None)
+
+
 def _stamp_ts_metadata(
     ts_atoms: Atoms,
     *,
@@ -45,11 +74,13 @@ def _stamp_ts_metadata(
     neb_converged: bool,
     canonical_ts: bool,
     endpoint_provenance: list[dict[str, Any]] | None,
+    n_imaginary_modes: int | None = None,
 ) -> None:
     """Stamp TS annotations into structure tags (``key_value_pairs``).
 
     Non-scalars and ASE-ambiguous strings are handled by :func:`set_tags`.
     """
+    _strip_stale_ts_metadata(ts_atoms)
     tags: dict[str, Any] = {
         "source": "ts_search",
         "connects": [minima_idx_1, minima_idx_2],
@@ -64,6 +95,8 @@ def _stamp_ts_metadata(
     }
     if canonical_ts:
         tags["final_unique_ts"] = True
+    if n_imaginary_modes is not None:
+        tags["n_imaginary_modes"] = int(n_imaginary_modes)
 
     if endpoint_provenance is not None:
         tags["ts_endpoint_provenance_json"] = [dict(p) for p in endpoint_provenance]
@@ -99,6 +132,7 @@ def _write_ts_candidate(
     neb_converged: bool,
     canonical_ts: bool,
     endpoint_provenance: list[dict[str, Any]] | None,
+    n_imaginary_modes: int | None = None,
 ) -> bool:
     """Stamp metadata and insert one TS candidate through an open DB connection."""
     _stamp_ts_metadata(
@@ -111,17 +145,15 @@ def _write_ts_candidate(
         neb_converged=neb_converged,
         canonical_ts=canonical_ts,
         endpoint_provenance=endpoint_provenance,
+        n_imaginary_modes=n_imaginary_modes,
     )
-
-    run_id_src = get_tag(ts_atoms, "run_id")
-    if run_id_src is not None:
-        set_tags(ts_atoms, run_id=run_id_src)
 
     def _add() -> bool:
         ts_db_atoms = ts_atoms.copy()
+        for id_key in ("confid", "relax_id", "id"):
+            ts_db_atoms.info.pop(id_key, None)
         if not _is_periodic_or_surface_atoms(ts_db_atoms):
-            with contextlib.suppress(AttributeError, TypeError, RuntimeError):
-                ts_db_atoms.center()
+            ts_db_atoms.center()
         if "tags" in ts_db_atoms.arrays:
             del ts_db_atoms.arrays["tags"]
         da.add_relaxed_candidate(ts_db_atoms)
@@ -130,7 +162,7 @@ def _write_ts_candidate(
     return bool(
         database_retry(
             _add,
-            config=PRESET_TS_NETWORK,
+            config=PRESET_HPC,
             exception_types=(sqlite3.OperationalError, OSError),
         )
     )
@@ -148,6 +180,7 @@ def add_ts_to_database(
     *,
     canonical_ts: bool = False,
     neb_converged: bool = True,
+    n_imaginary_modes: int | None = None,
     connection: Any | None = None,
 ) -> bool:
     """Add a transition state structure to the minima database.
@@ -167,6 +200,7 @@ def add_ts_to_database(
             converged TS from the standard pipeline). Integrator-only writes
             should leave this False.
         neb_converged: Whether the NEB reached convergence; stored for queries.
+        n_imaginary_modes: Optional verified imaginary-mode count from Hessian.
         connection: Optional already-open ASE ``DataConnection`` to reuse.
 
     Returns:
@@ -178,11 +212,21 @@ def add_ts_to_database(
     if ts_structure is None:
         logger.error("Cannot add TS %s: transition-state structure is missing", pair_id)
         return False
+    ts_energy_f = float(ts_energy)
+    barrier_height_f = float(barrier_height)
+    if not math.isfinite(ts_energy_f):
+        raise SCGOValidationError(
+            f"Cannot add TS {pair_id}: ts_energy must be finite, got {ts_energy!r}"
+        )
+    if not math.isfinite(barrier_height_f):
+        raise SCGOValidationError(
+            f"Cannot add TS {pair_id}: barrier_height must be finite, got {barrier_height!r}"
+        )
 
-    if barrier_height < 0:
+    if barrier_height_f < 0:
         logger.warning(
             "TS barrier height is negative (%.4f eV) for pair %s; storing anyway.",
-            barrier_height,
+            barrier_height_f,
             pair_id,
         )
 
@@ -190,9 +234,14 @@ def add_ts_to_database(
         ts_atoms = ts_structure.copy()
         ts_atoms.calc = None
 
-        if connection is not None:
+        conn_ctx = (
+            contextlib.nullcontext(connection)
+            if connection is not None
+            else get_connection(db_file)
+        )
+        with conn_ctx as da:
             _write_ts_candidate(
-                connection,
+                da,
                 ts_atoms,
                 ts_energy=ts_energy,
                 minima_idx_1=minima_idx_1,
@@ -202,21 +251,8 @@ def add_ts_to_database(
                 neb_converged=neb_converged,
                 canonical_ts=canonical_ts,
                 endpoint_provenance=endpoint_provenance,
+                n_imaginary_modes=n_imaginary_modes,
             )
-        else:
-            with get_connection(db_file) as da:
-                _write_ts_candidate(
-                    da,
-                    ts_atoms,
-                    ts_energy=ts_energy,
-                    minima_idx_1=minima_idx_1,
-                    minima_idx_2=minima_idx_2,
-                    pair_id=pair_id,
-                    barrier_height=barrier_height,
-                    neb_converged=neb_converged,
-                    canonical_ts=canonical_ts,
-                    endpoint_provenance=endpoint_provenance,
-                )
 
         logger.debug(
             "Added TS %s (E=%.6f eV) to DB (minima %s-%s)",
@@ -233,20 +269,196 @@ def add_ts_to_database(
         return False
 
 
-def _existing_canonical_ts_pair_ids(da: Any) -> set[str]:
-    """Return ``ts_pair_id`` values already tagged as ``final_unique_ts=True``."""
-    existing: set[str] = set()
-    try:
-        rows = da.get_all_relaxed_candidates()
-    except (sqlite3.DatabaseError, SCGODatabaseError, OSError, ValueError):
-        return existing
+_TS_REPLACEMENT_ENERGY_TOL_EV: float = 1e-5
+
+
+class _TSWriteAborted(Exception):
+    """Internal sentinel to roll back a canonical TS transaction when insert returns False."""
+
+
+def _canonical_ts_pair_keys(
+    *,
+    pair_id: str | None,
+    minima_unique_ids: Any = None,
+    minima_confids: Any = None,
+) -> tuple[tuple[str, ...], ...]:
+    """Return canonical pair keys in priority order: ``unique_ids`` -> ``confids`` -> ``pair_id``."""
+    keys: list[tuple[str, ...]] = []
+    if (
+        isinstance(minima_unique_ids, (list, tuple))
+        and len(minima_unique_ids) == 2
+        and all(u is not None and str(u) != "" for u in minima_unique_ids)
+    ):
+        a, b = sorted((str(minima_unique_ids[0]), str(minima_unique_ids[1])))
+        keys.append(("unique_ids", a, b))
+    if (
+        isinstance(minima_confids, (list, tuple))
+        and len(minima_confids) == 2
+        and all(c is not None and str(c) != "" for c in minima_confids)
+    ):
+        a, b = sorted((str(minima_confids[0]), str(minima_confids[1])))
+        keys.append(("confids", a, b))
+    if pair_id is not None and str(pair_id) != "":
+        keys.append(("pair_id", str(pair_id)))
+    if not keys:
+        keys.append(("pair_id", ""))
+    return tuple(keys)
+
+
+def _row_ts_energy(row: Atoms) -> float | None:
+    """Extract a finite TS energy from a DB row's tags."""
+    pot = _finite_float_or_none(get_tag(row, "potential_energy"))
+    if pot is not None:
+        return pot
+    raw_score = _finite_float_or_none(get_tag(row, "raw_score"))
+    if raw_score is not None:
+        return -raw_score
+    return None
+
+
+_CANONICAL_TS_KEY_PRIORITY: tuple[str, ...] = ("unique_ids", "confids", "pair_id")
+
+
+@dataclass(frozen=True)
+class _CanonicalTsRow:
+    """Existing canonical TS row with its priority-ordered identity keys."""
+
+    row_id: int | None
+    energy: float | None
+    keys_by_kind: dict[str, tuple[str, ...]]
+
+    def all_keys(self) -> tuple[tuple[str, ...], ...]:
+        return tuple(self.keys_by_kind.values()) or (("pair_id", ""),)
+
+
+def _keys_by_kind(
+    keys: tuple[tuple[str, ...], ...],
+) -> dict[str, tuple[str, ...]]:
+    return {k[0]: k for k in keys if k}
+
+
+def _canonical_ts_keys_match(
+    cand_by_kind: dict[str, tuple[str, ...]],
+    existing: _CanonicalTsRow,
+) -> bool:
+    """Priority-ordered canonical identity match: stronger keys never fall back on mismatch."""
+    for kind in _CANONICAL_TS_KEY_PRIORITY:
+        c_key = cand_by_kind.get(kind)
+        e_key = existing.keys_by_kind.get(kind)
+        if c_key is not None and e_key is not None:
+            return c_key == e_key
+    return False
+
+
+def _existing_canonical_ts_entries(
+    da: Any,
+) -> dict[tuple[str, ...], list[_CanonicalTsRow]]:
+    """Return existing ``final_unique_ts=True`` rows keyed by canonical pair identity.
+
+    Reads through :func:`database_retry` with :data:`PRESET_HPC` and fails
+    closed on unrecoverable errors so callers never write duplicates blind.
+    """
+    rows = database_retry(
+        da.get_all_relaxed_candidates,
+        config=PRESET_HPC,
+        operation_name="read existing canonical TS entries",
+        exception_types=(sqlite3.OperationalError, OSError),
+    )
+    existing: dict[tuple[str, ...], list[_CanonicalTsRow]] = defaultdict(list)
     for row in rows:
         if not bool(get_tag(row, "final_unique_ts")):
             continue
         pid = get_tag(row, "ts_pair_id") or get_tag(row, "pair_id")
-        if pid is not None:
-            existing.add(str(pid))
-    return existing
+        unique_ids = get_tag(row, "minima_unique_ids")
+        confids = get_tag(row, "minima_confids")
+        if pid is None and unique_ids is None and confids is None:
+            continue
+        keys = _canonical_ts_pair_keys(
+            pair_id=str(pid) if pid is not None else None,
+            minima_unique_ids=unique_ids,
+            minima_confids=confids,
+        )
+        raw_row_id = row.info.get("relax_id")
+        if raw_row_id is None:
+            raw_row_id = get_tag(row, "systems_row_id")
+        if raw_row_id is None:
+            raw_row_id = row.info.get("id")
+        if raw_row_id is None:
+            logger.warning(
+                "Existing canonical TS row for key %s is missing row_id metadata; "
+                "cannot demote it automatically on supersession",
+                keys[0],
+            )
+            row_id = None
+        else:
+            row_id = int(raw_row_id)
+        entry_val = _CanonicalTsRow(
+            row_id=row_id,
+            energy=_row_ts_energy(row),
+            keys_by_kind=_keys_by_kind(keys),
+        )
+        for key in keys:
+            existing[key].append(entry_val)
+    return dict(existing)
+
+
+def _persist_canonical_ts_entry(
+    da: Any | None,
+    *,
+    atoms_for_db: Atoms | None,
+    entry: dict[str, Any],
+    db_candidate: str,
+    row_ids_to_demote: list[int],
+) -> bool:
+    """Insert a canonical TS (atomically demoting superseded rows when ``da`` is open)."""
+    if da is None:
+        return add_ts_to_database(
+            ts_structure=atoms_for_db,
+            ts_energy=float(entry["ts_energy"]),
+            minima_idx_1=entry["i"],
+            minima_idx_2=entry["j"],
+            db_file=db_candidate,
+            pair_id=entry["pair_id"],
+            barrier_height=entry["barrier"],
+            endpoint_provenance=entry["endpoint_prov"],
+            canonical_ts=True,
+            neb_converged=entry["neb_conv"],
+            n_imaginary_modes=entry["n_imaginary_modes"],
+        )
+
+    def _atomic_write() -> bool:
+        with database_transaction(da):
+            for row_id in row_ids_to_demote:
+                da.c.update(int(row_id), final_unique_ts=False)
+            ok = add_ts_to_database(
+                ts_structure=atoms_for_db,
+                ts_energy=float(entry["ts_energy"]),
+                minima_idx_1=entry["i"],
+                minima_idx_2=entry["j"],
+                db_file=db_candidate,
+                pair_id=entry["pair_id"],
+                barrier_height=entry["barrier"],
+                endpoint_provenance=entry["endpoint_prov"],
+                canonical_ts=True,
+                neb_converged=entry["neb_conv"],
+                n_imaginary_modes=entry["n_imaginary_modes"],
+                connection=da,
+            )
+            if not ok:
+                raise _TSWriteAborted()
+        return True
+
+    try:
+        return bool(
+            database_retry(
+                _atomic_write,
+                config=PRESET_HPC,
+                operation_name="persist canonical TS entry",
+                exception_types=(sqlite3.OperationalError, OSError),
+            )
+        )
+    except _TSWriteAborted:
+        return False
 
 
 def tag_unique_ts_in_databases(
@@ -318,9 +530,12 @@ def tag_unique_ts_in_databases(
             barrier = edge.get("barrier_height")
             neb_conv = edge.get("neb_converged")
             endpoint_prov = edge.get("minima_provenance")
-            if ts_energy is None or barrier is None:
+            ts_energy_f = _finite_float_or_none(ts_energy)
+            barrier_f = _finite_float_or_none(barrier)
+            if ts_energy_f is None or barrier_f is None:
                 logger.warning(
-                    "Skipping TS %s for DB tag due to missing energies: ts=%s barrier=%s",
+                    "Skipping TS %s for DB tag due to missing or non-finite energies: "
+                    "ts=%s barrier=%s",
                     pair_id,
                     ts_energy,
                     barrier,
@@ -332,15 +547,21 @@ def tag_unique_ts_in_databases(
                 missing_db_pairs.append(str(pair_id))
                 continue
 
+            raw_n_imag = edge.get("n_imaginary_modes")
+            if raw_n_imag is None:
+                raw_n_imag = item.get("n_imaginary_modes")
+            n_imag = int(raw_n_imag) if raw_n_imag is not None else None
+
             edges_by_db[db_candidate].append(
                 {
                     "pair_id": str(pair_id),
                     "i": i,
                     "j": j,
-                    "ts_energy": float(ts_energy),
-                    "barrier": float(barrier),
+                    "ts_energy": ts_energy_f,
+                    "barrier": barrier_f,
                     "neb_conv": bool(neb_conv),
                     "endpoint_prov": endpoint_prov,
+                    "n_imaginary_modes": n_imag,
                     "atoms_obj": atoms_obj,
                 }
             )
@@ -373,67 +594,121 @@ def tag_unique_ts_in_databases(
         )
         return atoms_for_db
 
-    for db_candidate, entries in edges_by_db.items():
+    def _entry_pair_keys(entry: dict[str, Any]) -> tuple[tuple[str, ...], ...]:
+        i, j = entry["i"], entry["j"]
+        return _canonical_ts_pair_keys(
+            pair_id=entry["pair_id"],
+            minima_unique_ids=[
+                _get_min_id(i, "unique_id"),
+                _get_min_id(j, "unique_id"),
+            ],
+            minima_confids=[
+                _get_min_id(i, "confid"),
+                _get_min_id(j, "confid"),
+            ],
+        )
+
+    for db_candidate, raw_entries in edges_by_db.items():
+        # Process lowest-energy candidates first (pair_id breaks ties deterministically).
+        entries = sorted(
+            raw_entries,
+            key=lambda e: (float(e["ts_energy"]), str(e["pair_id"])),
+        )
         has_populated_db = (
             os.path.isfile(db_candidate) and os.path.getsize(db_candidate) > 0
         )
         try:
-            if has_populated_db:
-                with get_connection(db_candidate) as da:
-                    existing_pair_ids = _existing_canonical_ts_pair_ids(da)
-                    for entry in entries:
-                        pid = entry["pair_id"]
-                        if pid in existing_pair_ids:
+            conn_ctx = (
+                get_connection(db_candidate)
+                if has_populated_db
+                else contextlib.nullcontext(None)
+            )
+            with conn_ctx as da:
+                existing_entries: dict[tuple[str, ...], list[_CanonicalTsRow]] = (
+                    _existing_canonical_ts_entries(da) if da is not None else {}
+                )
+                for entry in entries:
+                    pid = entry["pair_id"]
+                    candidate_keys = _entry_pair_keys(entry)
+                    cand_by_kind = _keys_by_kind(candidate_keys)
+                    new_e = float(entry["ts_energy"])
+                    prior: list[_CanonicalTsRow] = []
+                    seen_prior: set[int] = set()
+                    for ck in candidate_keys:
+                        for row_entry in existing_entries.get(ck) or ():
+                            if id(row_entry) in seen_prior:
+                                continue
+                            if _canonical_ts_keys_match(cand_by_kind, row_entry):
+                                seen_prior.add(id(row_entry))
+                                prior.append(row_entry)
+                    row_ids_to_demote: list[int] = []
+                    if prior:
+                        known_energies = [
+                            r.energy for r in prior if r.energy is not None
+                        ]
+                        best_existing = min(known_energies) if known_energies else None
+                        if (
+                            best_existing is not None
+                            and new_e < best_existing - _TS_REPLACEMENT_ENERGY_TOL_EV
+                        ):
+                            missing_row_ids = sum(1 for r in prior if r.row_id is None)
+                            if missing_row_ids:
+                                logger.warning(
+                                    "Skipping supersession of canonical TS %s in %s: "
+                                    "%d existing canonical row(s) missing row_id",
+                                    pid,
+                                    db_candidate,
+                                    missing_row_ids,
+                                )
+                                continue
+                            row_ids_to_demote = list(
+                                dict.fromkeys(
+                                    int(r.row_id) for r in prior if r.row_id is not None
+                                )
+                            )
+                            logger.info(
+                                "Replacing canonical TS %s in %s (%.6f eV < %.6f eV)",
+                                pid,
+                                db_candidate,
+                                new_e,
+                                best_existing,
+                            )
+                        else:
                             logger.debug(
                                 "Skipping already-tagged canonical TS %s in %s",
                                 pid,
                                 db_candidate,
                             )
                             continue
-                        atoms_for_db = _prepare_atoms(entry)
-                        success = add_ts_to_database(
-                            ts_structure=atoms_for_db,
-                            ts_energy=entry["ts_energy"],
-                            minima_idx_1=entry["i"],
-                            minima_idx_2=entry["j"],
-                            db_file=db_candidate,
-                            pair_id=pid,
-                            barrier_height=entry["barrier"],
-                            endpoint_provenance=entry["endpoint_prov"],
-                            canonical_ts=True,
-                            neb_converged=entry["neb_conv"],
-                            connection=da,
-                        )
-                        if success:
-                            existing_pair_ids.add(pid)
-                            added += 1
-                        else:
-                            logger.warning(
-                                "add_ts_to_database returned False for %s -> %s",
-                                pid,
-                                db_candidate,
-                            )
-            else:
-                seen_in_call: set[str] = set()
-                for entry in entries:
-                    pid = entry["pair_id"]
-                    if pid in seen_in_call:
-                        continue
                     atoms_for_db = _prepare_atoms(entry)
-                    success = add_ts_to_database(
-                        ts_structure=atoms_for_db,
-                        ts_energy=entry["ts_energy"],
-                        minima_idx_1=entry["i"],
-                        minima_idx_2=entry["j"],
-                        db_file=db_candidate,
-                        pair_id=pid,
-                        barrier_height=entry["barrier"],
-                        endpoint_provenance=entry["endpoint_prov"],
-                        canonical_ts=True,
-                        neb_converged=entry["neb_conv"],
+                    success = _persist_canonical_ts_entry(
+                        da,
+                        atoms_for_db=atoms_for_db,
+                        entry=entry,
+                        db_candidate=db_candidate,
+                        row_ids_to_demote=row_ids_to_demote,
                     )
                     if success:
-                        seen_in_call.add(pid)
+                        superseded_ids = {id(r) for r in prior}
+                        for superseded in prior:
+                            for sk in superseded.all_keys():
+                                bucket = existing_entries.get(sk)
+                                if not bucket:
+                                    continue
+                                remaining = [
+                                    r for r in bucket if id(r) not in superseded_ids
+                                ]
+                                if remaining:
+                                    existing_entries[sk] = remaining
+                                else:
+                                    existing_entries.pop(sk, None)
+                        new_row = _CanonicalTsRow(
+                            row_id=None,
+                            energy=new_e,
+                            keys_by_kind=cand_by_kind,
+                        )
+                        for ck in candidate_keys:
+                            existing_entries.setdefault(ck, []).append(new_row)
                         added += 1
                     else:
                         logger.warning(
@@ -495,14 +770,6 @@ def save_ts_network_metadata(
             "formula": formula,
             "num_minima": minima_count,
             "ts_connections": [],
-            "statistics": {
-                "total_ts_found": 0,
-                "converged_ts": 0,
-                "successful_ts": 0,
-                "min_barrier": None,
-                "max_barrier": None,
-                "avg_barrier": None,
-            },
         }
     )
 

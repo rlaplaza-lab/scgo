@@ -105,7 +105,6 @@ def _mutation_succeeds(
         n_opt,
         blmin,
         rng=np.random.default_rng(77),
-        use_adaptive=True,
         system_type=system_type,
         n_slab=n_slab,
         adsorbate_definition=ads,

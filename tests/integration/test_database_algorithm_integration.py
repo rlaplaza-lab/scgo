@@ -80,12 +80,6 @@ def test_ga_runs_store_run_id_in_key_value_pairs(tmp_path, rng):
     with get_connection(db_file) as da:
         rows = da.get_all_relaxed_candidates()
 
-    matched = []
+    assert rows, "No relaxed candidates written to ga_go.db"
     for r in rows:
-        try:
-            assert_run_id_persisted(r, run_id)
-            matched.append(r)
-        except AssertionError:
-            continue
-
-    assert matched, "No relaxed candidates had run_id stored in key_value_pairs"
+        assert_run_id_persisted(r, run_id)

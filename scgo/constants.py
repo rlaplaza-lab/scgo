@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import math
+from collections import Counter
+from collections.abc import Sequence
 from typing import Any
 
 
@@ -12,11 +15,48 @@ def is_auto_sentinel(value: Any, *, include_none: bool = False) -> bool:
     return isinstance(value, str) and value.strip().lower() == "auto"
 
 
+def normalize_calculator_name(name: object) -> str:
+    """Normalize a calculator family name to stripped uppercase."""
+    return str(name).strip().upper()
+
+
+def get_composition_counts(composition: Sequence[str]) -> Counter[str]:
+    """Return element counts for a composition."""
+    return Counter(composition)
+
+
 PENALTY_ENERGY: float = 1.0e6
 """Penalty energy (eV) for failed optimizations."""
 
+
+def is_penalty_energy(energy: float) -> bool:
+    """Return True when *energy* is non-finite or at the penalty-energy sentinel scale."""
+    return not math.isfinite(energy) or energy >= 0.5 * PENALTY_ENERGY
+
+
 MIN_ATOMIC_DISTANCE_WARNING: float = 0.5
 """Minimum atomic distance (Å) for warnings."""
+
+DEFAULT_MIN_SADDLE_PROMINENCE_EV: float = 0.05
+"""Default minimum NEB interior saddle prominence above endpoints (eV)."""
+
+MAX_SPURIOUS_NEB_BARRIER_EV: float = 8.0
+"""Default upper bound on plausible gas-phase NEB barrier heights (eV)."""
+
+MAX_SPURIOUS_SURFACE_NEB_BARRIER_EV: float = 12.0
+"""Default upper bound on plausible surface NEB barrier heights (eV)."""
+
+DEFAULT_MAX_HIERARCHICAL_ATTEMPTS: int = 200
+"""Default placement attempt cap for hierarchical cluster+adsorbate initialization."""
+
+DEFAULT_SLAB_RATTLE_STRENGTH_A: float = 0.35
+"""Reference slab rattle amplitude (Å at Pt bond scale) for bare surface initialization."""
+
+DEFAULT_SLAB_ADSORBATE_RATTLE_STRENGTH_A: float = 0.25
+"""Reference slab rattle amplitude (Å at Pt bond scale) for surface+adsorbate initialization."""
+
+DEFAULT_VDW_STACKING_SCALE: float = 1.25
+"""Default Alvarez vdW sum scale for layered-substrate physisorption stacking cutoffs."""
 
 DEFAULT_ENERGY_TOLERANCE: float = 0.1
 """Default energy tolerance (eV) for uniqueness / deduplication.

@@ -319,3 +319,29 @@ def test_add_reference_buffers_lazily_and_materializes_on_score():
     assert scorer._pending_rows == []
     assert scorer._ref_descriptors is not None
     assert scorer._ref_descriptors.shape == (3, 1)
+
+
+def test_diversity_scorer_isolates_caller_atoms_and_ignores_non_finite(
+    pt3_atoms: Atoms,
+) -> None:
+    ref1 = pt3_atoms.copy()
+    ref2 = Atoms("Pt3", positions=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [1.5, 2.5, 0.0]])
+    scorer = DiversityScorer(
+        reference_structures=[],
+        comparator=PureInteratomicDistanceComparator(),
+    )
+    scorer.add_reference(ref1)
+    # Mutating caller Atoms must not mutate stored reference.
+    ref1.positions[0, 0] = 999.0
+    assert scorer.reference_structures[0].positions[0, 0] == pytest.approx(0.0)
+
+    scorer.add_reference(ref2)
+    cand = Atoms("Pt3", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.3, 2.3, 0.0]])
+    finite_score = scorer.score(cand)
+    assert np.isfinite(finite_score) and finite_score > 0.0
+
+    # Inject a NaN reference descriptor row and verify score() ignores it.
+    assert scorer._ref_matrix is not None
+    scorer._ref_matrix[1, :] = float("nan")
+    score_with_nan = scorer.score(cand)
+    assert np.isfinite(score_with_nan) and score_with_nan > 0.0

@@ -7,33 +7,32 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 from ase.data import chemical_symbols
-from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.spatial.distance import pdist, squareform
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-    unwrap_mobile_cluster_pbc,
-)
+from scgo.ase_ga_patches.mutations import _common as _mutation_common
 from scgo.ase_ga_patches.mutations._common import (
+    DEFAULT_PROJECTION_MARGIN,
+    DEFAULT_RESCUE_MAX_STEPS,
+    IDENTITY_ATOL,
     MutationOperator,
-    _IDENTITY_ATOL,
+    _MutationContext,
     _accept_connected_candidate,
     _accept_connected_kwargs,
     _prepare_mobile_target,
-    _reanchor_positions_to_slab,
-    _resolve_op_connectivity_factor,
-    is_blmin_projectable,
+    _rescue_best_candidate,
+    _rigid_moiety_unit_groups,
+    iter_budgeted_candidates,
     project_steric_and_connectivity,
-    seat_positions_onto_slab,
+    resolve_op_connectivity_factor,
 )
 from scgo.initialization.atomic_radii import get_covalent_radius_by_z
-from scgo.initialization.steric_scoring import _blmin_matrix
+from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType
 from scgo.system_types.connectivity_factor import (
-    bond_threshold_cross_matrix,
+    bond_threshold_matrix,
     normalize_connectivity_factor,
 )
+from scgo.utils.geometry_math import dense_mst_from_weights
 
 __all__ = ["BreathingMutation"]
 
@@ -51,6 +50,7 @@ class BreathingMutation(MutationOperator):
         scale_max: float = 1.1,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         rng: Any = None,
         verbose: bool = False,
@@ -66,6 +66,7 @@ class BreathingMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
@@ -79,15 +80,15 @@ class BreathingMutation(MutationOperator):
         self, positions: np.ndarray, atomic_numbers: np.ndarray
     ) -> float:
         n_atoms = len(positions)
-        if n_atoms <= 1:
+        if n_atoms <= 1 or not self.blmin:
             return float(self.scale_min)
 
         distances = pdist(positions)
         if np.any(distances <= 1e-12):
             return float(np.inf)
 
-        blmin_matrix = _blmin_matrix(atomic_numbers, self.blmin)
-        required_condensed = blmin_matrix[np.triu_indices(n_atoms, k=1)]
+        req_blmin = blmin_matrix(atomic_numbers, self.blmin)
+        required_condensed = req_blmin[np.triu_indices(n_atoms, k=1)]
         lower_bound = float(np.max(required_condensed / distances))
         return max(float(self.scale_min), lower_bound * (1.0 + 1e-6))
 
@@ -101,39 +102,38 @@ class BreathingMutation(MutationOperator):
         z_list = [int(z) for z in atomic_numbers]
         radii = np.array([get_covalent_radius_by_z(z) for z in z_list], dtype=float)
         syms = [chemical_symbols[z] for z in z_list]
-        cf = normalize_connectivity_factor(_resolve_op_connectivity_factor(self))
-        b_mat = bond_threshold_cross_matrix(radii, syms, radii, syms, cf)
+        cf = normalize_connectivity_factor(resolve_op_connectivity_factor(self))
+        b_mat = bond_threshold_matrix(radii, syms, cf)
         d_mat = squareform(pdist(positions))
         ratios = d_mat / np.maximum(b_mat, 1e-8)
-        np.fill_diagonal(ratios, 0.0)
-        mst = minimum_spanning_tree(ratios)
-        if mst.nnz < n_atoms - 1:
+        np.fill_diagonal(ratios, np.inf)
+        bottleneck, mst_edges = dense_mst_from_weights(ratios)
+        if len(mst_edges) < n_atoms - 1 or not np.isfinite(bottleneck):
             return float(self.scale_max)
-        bottleneck = float(np.max(mst.data)) if mst.nnz > 0 else 0.0
         if bottleneck <= 1e-6 or bottleneck > 1.0:
             # Parent subset is already disconnected; do not artificially shrink scale_max.
             return float(self.scale_max)
         return 0.998 / bottleneck
 
-    def _candidate_scales(
+    def _candidate_scales_and_intervals(
         self,
         positions: np.ndarray,
         atomic_numbers: np.ndarray,
         slab: Atoms,
-    ) -> list[float]:
+    ) -> tuple[list[float], list[tuple[float, float]]]:
         feasible_lower = self._minimum_feasible_scale(positions, atomic_numbers)
         if not np.isfinite(feasible_lower):
-            return []
+            return [], []
         tol = 1e-9
         if feasible_lower > self.scale_max + tol:
-            return [float(feasible_lower)]
+            return [float(feasible_lower)], []
 
         feasible_lower = max(float(self.scale_min), float(feasible_lower))
         mst_upper = self._maximum_connected_scale(positions, atomic_numbers)
         feasible_upper = min(
             float(self.scale_max), max(feasible_lower, float(mst_upper))
         )
-        max_candidates = max(1, min(int(self.max_inner_attempts), 8))
+        max_candidates = max(1, int(self.max_inner_attempts))
         candidates: list[float] = []
 
         def append_candidate(scale: float) -> None:
@@ -180,38 +180,37 @@ class BreathingMutation(MutationOperator):
             for scale in group:
                 append_candidate(scale)
 
-        return candidates[:max_candidates]
+        intervals: list[tuple[float, float]] = []
+        if contraction_hi >= feasible_lower - tol:
+            intervals.append((feasible_lower, contraction_hi))
+        if feasible_upper >= expansion_lo - tol:
+            intervals.append((expansion_lo, feasible_upper))
+        return candidates[:max_candidates], intervals
+
+    def _candidate_scales(
+        self,
+        positions: np.ndarray,
+        atomic_numbers: np.ndarray,
+        slab: Atoms,
+    ) -> list[float]:
+        return self._candidate_scales_and_intervals(positions, atomic_numbers, slab)[0]
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        prepared = _prepare_mobile_target(self, atoms)
+        prepared = _prepare_mobile_target(self, atoms, unwrap=True)
         if prepared is None:
             return None
         slab, top, pos, num, cell, pbc, tags, mask = prepared
-        if bool(np.any(pbc)):
-            unwrapped = top.copy()
-            unwrapped.set_constraint()
-            gather_atoms_by_tag(
-                unwrapped, skip_tag=periodic_sheet_tag_to_skip(self.system_type)
-            )
-            if not self._policy.slab_is_search_target:
-                unwrap_mobile_cluster_pbc(unwrapped)
-            top = unwrapped
-            pos = top.get_positions()
         if int(np.sum(mask)) <= 1:
             self.last_attempt_count = 0
             return None
 
-        target_tag_vals = np.unique(tags[mask])
-        rigid_moiety_groups: list[np.ndarray] | None = None
-        if (
-            self.use_tags
-            and len(target_tag_vals) >= 2
-            and bool(np.all(target_tag_vals != 0))
-        ):
-            rigid_moiety_groups = [
-                np.flatnonzero(mask & (tags == int(t_val))) for t_val in target_tag_vals
-            ]
+        rigid_moiety_groups = _rigid_moiety_unit_groups(
+            tags, mask, use_tags=self.use_tags, split_core_tag=self.split_core_tag
+        )
         if rigid_moiety_groups is not None:
+            if len(rigid_moiety_groups) < 2:
+                self.last_attempt_count = 0
+                return None
             group_coms = np.array(
                 [np.mean(pos[g], axis=0) for g in rigid_moiety_groups], dtype=float
             )
@@ -225,26 +224,20 @@ class BreathingMutation(MutationOperator):
             cm = np.average(pos[mask], axis=0)
             scale_ref_pos = pos[mask]
             scale_ref_num = num[mask]
-        cf = _resolve_op_connectivity_factor(self)
-        accept_kw = _accept_connected_kwargs(self, slab)
+        ctx = _MutationContext.from_operator(self, slab, top)
+        already_gathered = bool(np.any(pbc))
 
         self.last_attempt_count = 0
-        scales = self._candidate_scales(scale_ref_pos, scale_ref_num, slab)
+        scales, intervals = self._candidate_scales_and_intervals(
+            scale_ref_pos, scale_ref_num, slab
+        )
         needs_proj = False
         if not scales:
             if not np.isfinite(
                 self._minimum_feasible_scale(scale_ref_pos, scale_ref_num)
             ):
                 return None
-            if not is_blmin_projectable(
-                num,
-                self.blmin,
-                slab_numbers=slab.get_atomic_numbers()
-                if self.test_dist_to_slab and len(slab) > 0
-                else None,
-                check_connectivity=accept_kw["check_connectivity"],
-                connectivity_factor=cf,
-            ):
+            if not ctx.is_projectable(check_connectivity=ctx.check_connectivity):
                 return None
             needs_proj = True
             d_s = max(float(self.min_scale_delta), 0.05)
@@ -252,8 +245,18 @@ class BreathingMutation(MutationOperator):
                 min(float(self.scale_max), 1.0 + d_s),
                 max(float(self.scale_min), 1.0 - d_s),
             ]
+            intervals = []
 
-        for scale in scales:
+        def _random_scale() -> float:
+            lo, hi = intervals[int(self.rng.integers(len(intervals)))]
+            return lo if hi <= lo + 1e-9 else float(self.rng.uniform(lo, hi))
+
+        failed_trials: list[tuple[bool, np.ndarray]] = []
+        for scale in iter_budgeted_candidates(
+            scales,
+            _random_scale if intervals else None,
+            max(1, int(self.max_inner_attempts)),
+        ):
             self.last_attempt_count += 1
             if abs(float(scale) - 1.0) < self.min_scale_delta:
                 continue
@@ -263,111 +266,53 @@ class BreathingMutation(MutationOperator):
                     new_pos[grp] += (float(scale) - 1.0) * (g_com - cm)
             else:
                 new_pos[mask] = cm + float(scale) * (pos[mask] - cm)
-            if self._policy.uses_surface:
-                new_pos = _reanchor_positions_to_slab(
-                    pos, new_pos, slab, self.surface_normal_axis
-                )
-                if self.test_dist_to_slab and len(slab) > 0:
-                    new_pos = seat_positions_onto_slab(
-                        new_pos,
-                        num,
-                        slab,
-                        self.blmin,
-                        connectivity_factor=cf,
-                        surface_normal_axis=self.surface_normal_axis,
-                        movable_mask=mask,
-                    )
-            if needs_proj:
-                new_pos = project_steric_and_connectivity(
-                    new_pos,
-                    num,
-                    self.blmin,
-                    cell=cell,
-                    pbc=pbc,
-                    tags=tags,
-                    use_tags=self.use_tags,
-                    split_tag_zero=accept_kw["split_tag_zero"],
-                    movable_mask=mask,
-                    slab=slab
-                    if (
-                        self._policy.uses_surface
-                        and self.test_dist_to_slab
-                        and len(slab) > 0
-                    )
-                    else None,
-                    test_dist_to_slab=self.test_dist_to_slab,
-                    use_mic=bool(self._policy.uses_surface),
-                    check_connectivity=accept_kw["check_connectivity"],
-                    connectivity_factor=cf,
-                    surface_normal_axis=self.surface_normal_axis,
-                    max_steps=10,
-                    margin=0.02,
-                    rng=self.rng,
-                )
-                if (
-                    self._policy.uses_surface
-                    and self.test_dist_to_slab
-                    and len(slab) > 0
-                ):
-                    new_pos = seat_positions_onto_slab(
-                        new_pos,
-                        num,
-                        slab,
-                        self.blmin,
-                        connectivity_factor=cf,
-                        surface_normal_axis=self.surface_normal_axis,
-                        movable_mask=mask,
-                    )
-                if np.allclose(new_pos, pos, rtol=0.0, atol=_IDENTITY_ATOL):
-                    continue
-            cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
-            accepted = _accept_connected_candidate(top, cand, **accept_kw)
-            if accepted is None and not needs_proj:
-                proj_pos = project_steric_and_connectivity(
-                    new_pos,
-                    num,
-                    self.blmin,
-                    cell=cell,
-                    pbc=pbc,
-                    tags=tags,
-                    use_tags=self.use_tags,
-                    movable_mask=mask,
-                    slab=slab
-                    if (
-                        self._policy.uses_surface
-                        and self.test_dist_to_slab
-                        and len(slab) > 0
-                    )
-                    else None,
-                    test_dist_to_slab=self.test_dist_to_slab,
-                    use_mic=bool(self._policy.uses_surface),
-                    check_connectivity=True,
-                    connectivity_factor=cf,
-                    surface_normal_axis=self.surface_normal_axis,
-                    max_steps=8,
-                    margin=0.02,
-                    rng=self.rng,
-                )
-                if (
-                    self._policy.uses_surface
-                    and self.test_dist_to_slab
-                    and len(slab) > 0
-                ):
-                    proj_pos = seat_positions_onto_slab(
-                        proj_pos,
-                        num,
-                        slab,
-                        self.blmin,
-                        connectivity_factor=cf,
-                        surface_normal_axis=self.surface_normal_axis,
-                        movable_mask=mask,
-                    )
-                if not np.allclose(proj_pos, pos, rtol=0.0, atol=_IDENTITY_ATOL):
-                    cand_p = Atoms(
-                        num, positions=proj_pos, cell=cell, pbc=pbc, tags=tags
-                    )
-                    accepted = _accept_connected_candidate(top, cand_p, **accept_kw)
-            if accepted is None:
+            new_pos = ctx.apply_surface_placement(
+                new_pos,
+                parent_pos=pos,
+                movable_mask=mask,
+                mode="seat",
+            )
+            if np.allclose(new_pos, pos, rtol=0.0, atol=IDENTITY_ATOL):
                 continue
-            return slab + accepted
+            if (
+                _accept_connected_candidate
+                is _mutation_common._ORIGINAL_ACCEPT_CANDIDATE
+            ):
+                has_clash = ctx.mobile_clashes_pos(
+                    new_pos, already_gathered=already_gathered
+                )
+                if not has_clash and ctx.preserves_connectivity_pos(new_pos):
+                    cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
+                    return ctx.assemble_offspring(cand)
+            else:
+                cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
+                accepted = _accept_connected_candidate(
+                    top, cand, **_accept_connected_kwargs(self, slab)
+                )
+                if accepted is not None:
+                    return ctx.assemble_offspring(accepted)
+                has_clash = ctx.mobile_clashes_pos(
+                    new_pos, already_gathered=already_gathered
+                )
+            failed_trials.append((has_clash, new_pos))
+
+        if failed_trials:
+            rescued = _rescue_best_candidate(
+                ctx,
+                failed_trials,
+                movable_mask=mask,
+                max_steps=DEFAULT_RESCUE_MAX_STEPS if needs_proj else 8,
+                margin=DEFAULT_PROJECTION_MARGIN,
+                surface_mode="seat",
+                try_fast_reconnect=False,
+                check_connectivity_proj=(
+                    ctx.check_connectivity if needs_proj else True
+                ),
+                require_projectable=not needs_proj and bool(self.blmin),
+                already_gathered=already_gathered,
+                project_fn=project_steric_and_connectivity,
+                accept_fn=_accept_connected_candidate,
+            )
+            if rescued is not None:
+                return ctx.assemble_offspring(rescued)
         return None

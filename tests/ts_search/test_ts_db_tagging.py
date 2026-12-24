@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
+import pytest
 from ase import Atoms
 
+from scgo.database import close_data_connection, get_connection, setup_database
+from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
-from scgo.ts_search.ts_network import tag_unique_ts_in_databases
+from scgo.ts_search.ts_network import (
+    _existing_canonical_ts_entries,
+    add_ts_to_database,
+    tag_unique_ts_in_databases,
+)
 
 
 def test_tag_unique_ts_uses_source_db_relpath(tmp_path, monkeypatch) -> None:
@@ -226,3 +234,269 @@ def test_tag_unique_ts_refuses_arbitrary_db_on_ambiguous_basename(
         }
     ]
     assert tag_unique_ts_in_databases(unique_ts, minima, str(tmp_path)) == 0
+
+
+def test_ts_network_supersedes_worse_ts_and_fails_closed_on_read_error(
+    tmp_path, monkeypatch
+) -> None:
+    """Lower-energy canonical TS demotes prior row; DB read failure skips writing."""
+    import sqlite3
+
+    import pytest
+    from ase.db import connect
+
+    import scgo.ts_search.ts_network as tsn
+    from scgo.database.connection import close_data_connection
+    from scgo.database.helpers import setup_database
+
+    run_dir = tmp_path / "run_001"
+    run_dir.mkdir()
+    tmpl = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    da = setup_database(run_dir, "ga_go.db", tmpl, initial_candidate=tmpl)
+    close_data_connection(da)
+    db_file = run_dir / "ga_go.db"
+
+    ts1 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.9, 0.0, 0.0]])
+    ts2 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+    item1 = {
+        "pair_id": "0_1",
+        "ts_energy": -1.0,
+        "barrier_height": 0.6,
+        "minima_indices": [0, 1],
+        "connected_edges": [
+            {"pair_id": "0_1", "minima_indices": [0, 1], "barrier_height": 0.6}
+        ],
+        "n_imaginary_modes": 1,
+        "_atoms_obj": ts1,
+    }
+    item2 = {
+        "pair_id": "0_1",
+        "ts_energy": -1.4,
+        "barrier_height": 0.2,
+        "minima_indices": [0, 1],
+        "connected_edges": [
+            {"pair_id": "0_1", "minima_indices": [0, 1], "barrier_height": 0.2}
+        ],
+        "n_imaginary_modes": 1,
+        "_atoms_obj": ts2,
+    }
+    m0, m1 = tmpl.copy(), tmpl.copy()
+    set_tags(
+        m0, run_id="run_001", source_db="ga_go.db", source_db_relpath="run_001/ga_go.db"
+    )
+    set_tags(
+        m1, run_id="run_001", source_db="ga_go.db", source_db_relpath="run_001/ga_go.db"
+    )
+    minima = [(-1.6, m0), (-1.6, m1)]
+    tag_unique_ts_in_databases([item1], minima, base_dir=str(tmp_path))
+    tag_unique_ts_in_databases([item2], minima, base_dir=str(tmp_path))
+
+    with connect(str(db_file)) as db:
+        canonical = [
+            r for r in db.select() if r.key_value_pairs.get("final_unique_ts") is True
+        ]
+    assert len(canonical) == 1
+    assert -float(canonical[0].key_value_pairs["raw_score"]) == pytest.approx(-1.4)
+    assert canonical[0].key_value_pairs["n_imaginary_modes"] == 1
+
+    # Fail closed on DB read error: do not insert duplicate rows.
+    monkeypatch.setattr(
+        tsn,
+        "_existing_canonical_ts_entries",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            sqlite3.OperationalError("simulated read failure")
+        ),
+    )
+    summary = tag_unique_ts_in_databases([item2], minima, base_dir=str(tmp_path))
+    assert summary == 0
+
+
+def test_legacy_pair_id_only_canonical_row_superseded_atomically(tmp_path) -> None:
+    """A legacy pair_id-only canonical row is demoted when a better TS with endpoint IDs arrives."""
+    import pytest
+    from ase.db import connect
+
+    from scgo.database.connection import close_data_connection
+    from scgo.database.helpers import setup_database
+    from scgo.ts_search.ts_network import add_ts_to_database
+
+    run_dir = tmp_path / "run_001"
+    run_dir.mkdir()
+    tmpl = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    da = setup_database(run_dir, "ga_go.db", tmpl, initial_candidate=tmpl)
+    close_data_connection(da)
+    db_file = run_dir / "ga_go.db"
+
+    # Seed legacy canonical row keyed only by pair_id (no minima_confids / minima_unique_ids).
+    legacy_ts = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.95, 0.0, 0.0]])
+    assert (
+        add_ts_to_database(
+            ts_structure=legacy_ts,
+            ts_energy=-1.0,
+            minima_idx_1=0,
+            minima_idx_2=1,
+            db_file=str(db_file),
+            pair_id="0_1",
+            barrier_height=0.6,
+            canonical_ts=True,
+            n_imaginary_modes=1,
+        )
+        is True
+    )
+
+    m0, m1 = tmpl.copy(), tmpl.copy()
+    set_tags(
+        m0,
+        run_id="run_001",
+        source_db="ga_go.db",
+        source_db_relpath="run_001/ga_go.db",
+        confid=10,
+    )
+    m0.info["key_value_pairs"]["unique_id"] = "u_0"
+    set_tags(
+        m1,
+        run_id="run_001",
+        source_db="ga_go.db",
+        source_db_relpath="run_001/ga_go.db",
+        confid=11,
+    )
+    m1.info["key_value_pairs"]["unique_id"] = "u_1"
+    better_ts = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
+    better_item = {
+        "pair_id": "0_1",
+        "ts_energy": -1.5,
+        "barrier_height": 0.1,
+        "minima_indices": [0, 1],
+        "connected_edges": [
+            {
+                "pair_id": "0_1",
+                "minima_indices": [0, 1],
+                "barrier_height": 0.1,
+                "neb_converged": True,
+            }
+        ],
+        "n_imaginary_modes": 1,
+        "_atoms_obj": better_ts,
+    }
+    added = tag_unique_ts_in_databases(
+        [better_item], [(-1.6, m0), (-1.6, m1)], base_dir=str(tmp_path)
+    )
+    assert added == 1
+
+    with connect(str(db_file)) as db:
+        all_ts = [
+            r
+            for r in db.select()
+            if r.key_value_pairs.get("is_transition_state") is True
+        ]
+        canonical = [
+            r for r in all_ts if r.key_value_pairs.get("final_unique_ts") is True
+        ]
+    assert len(all_ts) == 2
+    assert len(canonical) == 1
+    assert -float(canonical[0].key_value_pairs["raw_score"]) == pytest.approx(-1.5)
+
+
+def test_existing_canonical_ts_entries_indexes_all_canonical_keys(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    da_init = setup_database(
+        tmp_path, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms
+    )
+    close_data_connection(da_init)
+    db_file = tmp_path / "ga_go.db"
+    ts = pt2_atoms.copy()
+    set_tags(ts, minima_unique_ids=["u1", "u2"], minima_confids=[10, 20])
+    assert add_ts_to_database(
+        ts_structure=ts,
+        ts_energy=-0.5,
+        minima_idx_1=0,
+        minima_idx_2=1,
+        db_file=str(db_file),
+        pair_id="0_1",
+        barrier_height=0.4,
+        canonical_ts=True,
+        neb_converged=True,
+        n_imaginary_modes=1,
+    )
+    with get_connection(db_file) as da:
+        entries = _existing_canonical_ts_entries(da)
+    assert ("unique_ids", "u1", "u2") in entries
+    assert ("confids", "10", "20") in entries
+    assert ("pair_id", "0_1") in entries
+
+
+def test_add_ts_to_database_strips_inherited_tags_and_rejects_non_finite(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    da = setup_database(tmp_path, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms)
+    close_data_connection(da)
+    db_file = tmp_path / "ga_go.db"
+
+    with pytest.raises(SCGOValidationError, match="ts_energy"):
+        add_ts_to_database(
+            pt2_atoms.copy(), float("nan"), 0, 1, str(db_file), "0_1", 0.5
+        )
+    with pytest.raises(SCGOValidationError, match="barrier_height"):
+        add_ts_to_database(
+            pt2_atoms.copy(), -1.0, 0, 1, str(db_file), "0_1", float("inf")
+        )
+
+    ts = pt2_atoms.copy()
+    ts.info["confid"] = 55
+    set_tags(ts, final_unique_minimum=True, final_id="stale_fid", systems_row_id=99)
+    assert add_ts_to_database(
+        ts, -0.8, 0, 1, str(db_file), "0_1", 0.4, canonical_ts=True
+    )
+    with get_connection(db_file) as da_chk:
+        row = next(da_chk.c.select(is_transition_state=True))
+        assert row.get("final_unique_minimum") is None
+        assert row.get("final_id") is None
+        assert row.get("systems_row_id") is None
+        assert row.get("confid") != 55
+
+
+def test_tag_unique_ts_in_databases_distinct_unique_ids_same_pair_id(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    run_dir = tmp_path / "run_20260101_000000"
+    run_dir.mkdir(parents=True)
+    da = setup_database(run_dir, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms)
+    close_data_connection(da)
+
+    def _make_min(uid: str, cid: int) -> Atoms:
+        a = pt2_atoms.copy()
+        set_tags(
+            a,
+            source_db="ga_go.db",
+            source_db_relpath="run_20260101_000000/ga_go.db",
+            confid=cid,
+        )
+        # ASE DB loaders store unique_id directly in key_value_pairs (reserved key).
+        a.info.setdefault("key_value_pairs", {})["unique_id"] = uid
+        return a
+
+    def _make_ts(energy: float) -> list[dict[str, object]]:
+        return [
+            {
+                "ts_energy": energy,
+                "_atoms_obj": pt2_atoms.copy(),
+                "connected_edges": [
+                    {
+                        "pair_id": "0_1",
+                        "minima_indices": [0, 1],
+                        "barrier_height": 0.5,
+                        "neb_converged": True,
+                    }
+                ],
+            }
+        ]
+
+    # Two batches with distinct minima unique_ids but the same pair_id="0_1".
+    minima_1 = [(-1.0, _make_min("uA", 1)), (-0.9, _make_min("uB", 2))]
+    minima_2 = [(-1.2, _make_min("uC", 3)), (-1.1, _make_min("uD", 4))]
+    assert tag_unique_ts_in_databases(_make_ts(-0.5), minima_1, str(tmp_path)) == 1
+    assert tag_unique_ts_in_databases(_make_ts(-0.7), minima_2, str(tmp_path)) == 1
+
+    with get_connection(run_dir / "ga_go.db") as da_chk:
+        assert len(list(da_chk.c.select(final_unique_ts=True))) == 2

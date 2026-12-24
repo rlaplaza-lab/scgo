@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import numbers
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
@@ -48,13 +50,6 @@ class SystemPolicy:
         return self.uses_surface
 
     @property
-    def neb_surface_lattice_rotation(self) -> bool:
-        # Continuous in-plane Kabsch rotation breaks registry for supported
-        # clusters/adsorbates and tears boundary bonds on periodic covalent slabs;
-        # discrete lattice symmetry copies remain active via allow_symmetry_copies.
-        return False
-
-    @property
     def constrain_adsorbate_moves(self) -> bool:
         return self.has_adsorbate
 
@@ -64,7 +59,10 @@ class SystemPolicy:
 
     @property
     def allow_composition_permutations(self) -> bool:
-        return not self.has_adsorbate
+        # Core / mobile-slab atoms are isolated on tag == 0 when adsorbates are
+        # present, so alloy swaps remain safe across all system types (opt out
+        # via freeze_core_geometry=True).
+        return True
 
 
 SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
@@ -148,15 +146,20 @@ def select_scgo_minima_algorithm(
     :mod:`scgo.runner_params` can use it without importing :mod:`scgo.runner_go`,
     which avoids a circular import between those two modules.
     """
-    if isinstance(n_atoms, bool) or not isinstance(n_atoms, int) or n_atoms < 1:
+    if (
+        isinstance(n_atoms, bool)
+        or not isinstance(n_atoms, numbers.Integral)
+        or int(n_atoms) < 1
+    ):
         raise SCGOValidationError(
             f"select_scgo_minima_algorithm requires n_atoms >= 1, got {n_atoms!r}."
         )
+    n_atoms_int = int(n_atoms)
     policy = get_system_policy(system_type)
     simple_allowed = not policy.uses_surface and not policy.has_adsorbate
-    if n_atoms <= 2 and simple_allowed:
+    if n_atoms_int <= 2 and simple_allowed:
         return "simple"
-    if n_atoms == 3:
+    if n_atoms_int == 3:
         if policy.has_adsorbate:
             return "ga"
         return "bh"
@@ -172,7 +175,9 @@ def resolve_structure_mic(
     Gas types always return ``False``. Surface types require ``surface_config``
     and return ``surface_config.comparator_use_mic``.
 
-    TS pre-pair minima dedupe and NEB MIC use :func:`resolve_neb_mic` instead.
+    Physical clash, connectivity, and deposition validation use
+    :func:`resolve_physical_mic` based on actual slab PBC; TS pre-pair minima
+    dedupe and NEB MIC use :func:`resolve_neb_mic`.
     """
     if not get_system_policy(system_type).uses_surface:
         return False
@@ -182,6 +187,26 @@ def resolve_structure_mic(
             "structure MIC."
         )
     return bool(surface_config.comparator_use_mic)
+
+
+def resolve_physical_mic(
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None = None,
+    *,
+    atoms: Atoms | None = None,
+) -> bool:
+    """Resolve physical MIC for clash, connectivity, and deposition geometry checks.
+
+    Gas types always return ``False``. Surface types follow the actual periodic
+    boundary conditions of the slab (``any(slab.pbc)`` with a non-zero cell),
+    independent of :attr:`~scgo.surface.config.SurfaceSystemConfig.comparator_use_mic`.
+    """
+    if not get_system_policy(system_type).uses_surface:
+        return False
+    ref = surface_config.slab if surface_config is not None else atoms
+    if ref is None:
+        return False
+    return bool(np.any(ref.pbc) and float(np.linalg.norm(ref.cell.array)) > 0.0)
 
 
 def resolve_neb_mic(system_type: SystemType) -> bool:
@@ -244,8 +269,7 @@ def validate_system_type_settings(
             "surface_config must be a SurfaceSystemConfig instance, "
             f"got {type(surface_config).__name__}."
         )
-    if policy.slab_is_search_target:
-        assert surface_config is not None
+    if policy.slab_is_search_target and surface_config is not None:
         from scgo.surface.partition import validate_slab_search_config
 
         validate_slab_search_config(surface_config)

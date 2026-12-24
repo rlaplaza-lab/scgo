@@ -25,6 +25,7 @@ from scgo.initialization.geometry_helpers import (
     resolve_cluster_extent,
 )
 from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
     MIN_DISTANCE_FACTOR_DEFAULT,
     MULTI_ELEMENT_TEMPLATE_PENALTY,
@@ -178,12 +179,9 @@ class TestIcosahedronGeneration:
         }
 
     def test_generate_icosahedron_empty_composition(self, rng: Generator) -> None:
-        """Test that empty composition returns None (error is caught and logged)."""
-        # Empty composition causes ValueError which is caught and returns None
-        result = generate_template_structure(
-            [], 13, template_type="icosahedron", rng=rng
-        )
-        assert result is None
+        """Test that empty composition raises SCGOValidationError."""
+        with pytest.raises(SCGOValidationError, match="empty composition"):
+            generate_template_structure([], 13, template_type="icosahedron", rng=rng)
 
     def test_generate_icosahedron_zero_atoms(self, rng: Generator) -> None:
         """Test generation with zero atoms."""
@@ -361,7 +359,7 @@ class TestTemplateStructureProperties:
                 distance = np.linalg.norm(positions[i] - positions[j])
                 r_i = covalent_radii[atomic_numbers[symbols[i]]]
                 r_j = covalent_radii[atomic_numbers[symbols[j]]]
-                min_allowed = (r_i + r_j) * 0.3  # Very lenient
+                min_allowed = (r_i + r_j) * BLMIN_RATIO_DEFAULT
                 assert distance >= min_allowed, (
                     f"Atoms {i} and {j} too close: {distance:.3f} < {min_allowed:.3f}"
                 )
@@ -591,11 +589,14 @@ class TestGenerateAllExactTemplateMatches:
             _assert_template_ok(atoms, 13)
 
     def test_generate_all_exact_matches_non_magic(self, rng: Generator) -> None:
-        """Test generating all exact matches for non-magic number."""
+        """Non-magic sizes emit no exact polyhedral templates (only symmetry:* if any)."""
         matches = generate_template_matches(
             ["Pt"] * 25, 25, rng, include_exact=True, include_near=False
         )
-        assert matches == []
+        assert all(
+            str(m.info.get("template_type", "")).startswith("symmetry:")
+            for m in matches
+        )
 
     def test_generate_all_exact_matches_zero_atoms(self, rng: Generator) -> None:
         """Test generating all exact matches for zero atoms."""
@@ -1603,3 +1604,204 @@ def test_planar_shrink_does_not_use_pca_vertices(rng: Generator) -> None:
     """Planar magic shells cannot be shrunk via 2D extent vertices."""
     planar = _planar_co4_square()
     assert remove_atoms_from_vertices(planar, n_remove=1, rng=rng) is None
+
+
+class TestTemplateRobustnessRegressions:
+    """Regression tests for alloy placement, blmin enforcement, tie-breaking, and cache isolation."""
+
+    def test_high_mismatch_alloy_icosahedron_keeps_balanced_surface_placement(
+        self, rng: Generator
+    ) -> None:
+        """La2Ni11 exact icosahedron must keep La on outer shell (not overwritten into center)."""
+        from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+
+        comp = ["La"] * 2 + ["Ni"] * 11
+        ico = generate_template_structure(
+            comp, 13, template_type="icosahedron", rng=rng
+        )
+        assert ico is not None
+        assert_cluster_valid(ico, comp)
+        assert cluster_passes_ga_blmin(ico, 0.7)
+
+        # La atoms must be on the outer shell (farther from COM than the center atom).
+        pos = ico.get_positions()
+        com = pos.mean(axis=0)
+        radii = np.linalg.norm(pos - com, axis=1)
+        center_idx = int(np.argmin(radii))
+        assert ico.get_chemical_symbols()[center_idx] == "Ni"
+
+        matches = generate_template_matches(
+            comp, 13, rng=rng, cell_side=24.0, include_exact=True, include_near=False
+        )
+        assert any(m.info.get("template_type") == "icosahedron" for m in matches)
+
+    def test_template_matches_enforce_blmin_ratio_under_loose_min_distance_factor(
+        self, rng: Generator
+    ) -> None:
+        """Loose min_distance_factor=0.4 must still enforce GA blmin_ratio=0.7."""
+        from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+
+        comp = ["La"] * 2 + ["Ni"] * 11
+        matches = generate_template_matches(
+            comp,
+            13,
+            rng=rng,
+            cell_side=24.0,
+            min_distance_factor=0.4,
+            blmin_ratio=0.7,
+        )
+        assert matches
+        for atoms in matches:
+            assert cluster_passes_ga_blmin(atoms, 0.7)
+
+    def test_strict_min_distance_factor_rescales_polyhedra(
+        self, rng: Generator
+    ) -> None:
+        """Strict min_distance_factor=0.85 forwards into polyhedra and rescales cleanly."""
+        comp = ["Pt"] * 13
+        matches = generate_template_matches(
+            comp,
+            13,
+            rng=rng,
+            cell_side=24.0,
+            min_distance_factor=0.85,
+            include_exact=True,
+            include_near=False,
+        )
+        poly_types = {
+            m.info.get("template_type")
+            for m in matches
+            if not str(m.info.get("template_type", "")).startswith("symmetry:")
+        }
+        assert "icosahedron" in poly_types
+        for atoms in matches:
+            assert_cluster_valid(atoms, comp, min_distance_factor=0.85)
+
+    def test_nearest_magic_number_ties_are_deterministic(self) -> None:
+        """Equidistant sizes break ties deterministically toward the smaller magic number."""
+        assert get_nearest_magic_number(5) == 4
+        assert get_nearest_magic_number(9) == 8
+        assert get_nearest_magic_number(11) == 10
+        assert templates_module._get_nearest_magic_numbers(5) == [4, 6]
+        assert templates_module._get_nearest_magic_numbers(9) == [8, 10]
+
+    def test_near_match_alloy_shrink_and_order_independent_growth(
+        self, rng: Generator
+    ) -> None:
+        """Shrinking Pt1Au11 from 13->12 and growing La2Ni12 regardless of symbol order succeed."""
+        # Shrink: rare small Pt must not be trapped in interior when padding 12 -> 13
+        shrink_res = _generate_template_with_atom_adjustment(
+            base_template_type="icosahedron",
+            base_n_atoms=13,
+            target_n_atoms=12,
+            composition=["Pt"] + ["Au"] * 11,
+            rng=rng,
+            cell_side=24.0,
+        )
+        assert shrink_res is not None
+        assert_cluster_valid(shrink_res, ["Pt"] + ["Au"] * 11)
+
+        # Growth base composition must be independent of input symbol order
+        base_a = templates_module._select_adjustment_base_composition(
+            ["Pt"] * 10 + ["Au"] * 4, 13
+        )
+        base_b = templates_module._select_adjustment_base_composition(
+            ["Au"] * 4 + ["Pt"] * 10, 13
+        )
+        assert get_composition_counts(base_a) == get_composition_counts(base_b)
+
+    def test_rotated_variants_deep_copy_nested_info(self) -> None:
+        """Mutating nested info['key_value_pairs'] on a rotated template never pollutes cache."""
+        base = Atoms(
+            "Pt3",
+            positions=TRIANGLE_POSITIONS,
+            cell=[21.25, 21.25, 21.25],
+        )
+        base.center()
+        base.info["key_value_pairs"] = {"tag_a": 1}
+        v1 = _get_or_create_rotated_variants(base, 21.25)
+        v1[0].info["key_value_pairs"]["tag_a"] = 999
+        v2 = _get_or_create_rotated_variants(base, 21.25)
+        assert v2[0].info["key_value_pairs"]["tag_a"] == 1
+
+    def test_static_polyhedral_param_tables_match_ase_exactly(self) -> None:
+        """Static Decahedron/Octahedron/Icosahedron lookup tables match live ASE counts."""
+        from ase.cluster import Decahedron, Icosahedron, Octahedron
+
+        from scgo.symmetry.assembly import _ICO_SIZE_TO_SHELLS, _OCTA_SIZE_TO_PARAMS
+
+        deca_ref = tuple(
+            (len(Decahedron(symbol="Pt", p=p, q=q, r=r)), (p, q, r))
+            for p in range(1, 6)
+            for q in range(1, 6)
+            for r in (0, 1)
+        )
+        octa_ref = tuple(
+            (
+                len(Octahedron(symbol="Pt", length=length, cutoff=cutoff)),
+                (length, cutoff),
+            )
+            for length in range(1, 8)
+            for cutoff in range((length - 1) // 2 + 1)
+        )
+        assert templates_module._decahedron_param_table() == deca_ref
+        assert templates_module._octahedron_param_table() == octa_ref
+        for n_atoms, (length, cutoff) in _OCTA_SIZE_TO_PARAMS.items():
+            assert len(Octahedron("Pt", length=length, cutoff=cutoff)) == n_atoms
+        for n_atoms, shells in _ICO_SIZE_TO_SHELLS.items():
+            assert len(Icosahedron("Pt", noshells=shells)) == n_atoms
+
+    def test_multi_element_template_ordering_modes_and_homotop_diversity(
+        self, rng: Generator
+    ) -> None:
+        """Multi-element templates default to core_shell and emit validated extra homotops."""
+        comp = ["Pt"] * 6 + ["Au"] * 7
+        orderings: dict[str, tuple[str, ...]] = {}
+        for mode in ("core_shell", "inverted", "janus", "random"):
+            base = templates_module.generate_template_structure(
+                ["Pt"] * 13,
+                13,
+                template_type="icosahedron",
+                rng=np.random.default_rng(7),
+            )
+            assert base is not None
+            base.set_cell([24.0, 24.0, 24.0])
+            base.center()
+            templates_module._assign_balanced_composition_if_multi(
+                base,
+                comp,
+                ordering_mode=mode,
+                rng=np.random.default_rng(19),
+            )
+            assert_cluster_valid(base, comp)
+            orderings[mode] = tuple(base.get_chemical_symbols())
+        # core_shell and inverted must place different species at the high-CN center
+        assert orderings["core_shell"] != orderings["inverted"]
+        assert len(set(orderings.values())) >= 3
+
+        # Exact template matches for Pt6Au7 should include diversified chemical homotops
+        matches = generate_template_matches(
+            comp,
+            13,
+            rng=np.random.default_rng(11),
+            cell_side=24.0,
+            include_exact=True,
+            include_near=False,
+        )
+        ico_matches = [
+            m
+            for m in matches
+            if str(m.info.get("template_type", "")).startswith("icosahedron")
+        ]
+        assert len(ico_matches) >= 2
+        au_com_shifts: list[float] = []
+        for m in ico_matches:
+            assert_cluster_valid(m, comp)
+            pos = m.get_positions()
+            cen = pos.mean(axis=0)
+            au_idx = [i for i, s in enumerate(m.get_chemical_symbols()) if s == "Au"]
+            au_com_shifts.append(
+                round(float(np.linalg.norm(pos[au_idx].mean(axis=0) - cen)), 3)
+            )
+        # Canonical symbol order is sorted, so distinct homotops differ in spatial Au segregation
+        assert len(set(au_com_shifts)) >= 2

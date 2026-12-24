@@ -6,7 +6,8 @@ untouched. Does not change NEB ``status``; fidelity fields are diagnostic only.
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+import math
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Sequence
 from math import sqrt
 from typing import Any
@@ -20,16 +21,16 @@ from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.initialization.geometry_helpers import (
-    _bonded_pairs,
-    _union_find_components,
+    bonded_pairs,
+    union_find_components,
 )
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+from scgo.param_presets import HESSIAN_MAX_MOBILE as HESSIAN_MAX_MOBILE
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
-from scgo.utils.geometry_math import rotation_matrix_axis_angle
-from scgo.utils.helpers import _extract_fixatoms_indices, mass_frequency_scale
+from scgo.utils.helpers import extract_fixatoms_indices, mass_frequency_scale
 from scgo.utils.logging import get_logger
 
 # Symmetry-aligned product single-point may not match the GO minimum.
@@ -37,9 +38,18 @@ SYMMETRY_DRIFT_EV: float = 0.1
 # Finite-difference / analytical Hessian cutoff for imaginary-mode count.
 # Once rigid-body Eckart and constraint nullspaces are projected out, -15 cm^-1
 # separates heavy-metal (Pt/Au ~ -28..-47 cm^-1) reaction modes from numerical drift.
-HESSIAN_MAX_MOBILE: int = 12
+# ``HESSIAN_MAX_MOBILE`` is defined in ``scgo.param_presets`` and re-exported here.
 FD_DELTA_A: float = 0.002
 IMAGINARY_CUTOFF_CM: float = -15.0
+# Same-layer vertical band (Å) used to seed slab sublattice symmetry translations.
+_SYMMETRY_SAME_LAYER_TOL_A: float = 0.45
+# Mass-scaled Eckart rigid-body cutoff (cm^-1 at light-atom scale=1.0).
+_ECKART_RIGID_GATE_CM: float = 250.0
+_INPLANE_SYM_CACHE_MAX: int = 64
+_INPLANE_SYM_CACHE: OrderedDict[
+    tuple[bytes, bytes, bytes, bytes, tuple[int, ...], bytes],
+    list[tuple[np.ndarray, np.ndarray]],
+] = OrderedDict()
 # ASE Vibrations conversion (see ase.vibrations.data / vibrations.py).
 _HBAR_TO_ENERGY = units._hbar * units.m / sqrt(units._e * units._amu)
 
@@ -55,9 +65,7 @@ def _requires_surface_pbc_alignment(reactant: Atoms, *, n_slab: int) -> bool:
 
 
 def _cell_array(cell: Any) -> np.ndarray:
-    if hasattr(cell, "array"):
-        return np.asarray(cell.array, dtype=float)
-    return np.asarray(cell, dtype=float)
+    return np.asarray(getattr(cell, "array", cell), dtype=float)
 
 
 def _infer_surface_normal_axis(pbc: np.ndarray | list[bool]) -> int:
@@ -124,7 +132,7 @@ def _bond_edge_set(
     cf: ConnectivityFactorInput | NormalizedConnectivityFactor = (
         CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
     )
-    i_idx, j_idx = _bonded_pairs(atoms, cf, use_mic=use_mic)
+    i_idx, j_idx = bonded_pairs(atoms, cf, use_mic=use_mic)
     return {
         (int(i), int(j)) for i, j in zip(i_idx.tolist(), j_idx.tolist(), strict=True)
     }
@@ -212,6 +220,74 @@ def _component_is_periodic(
     )
 
 
+def _inplane_lattice_shifts(
+    cell: np.ndarray,
+    axis_a: int,
+    axis_b: int,
+    *,
+    max_shift: int = 1,
+) -> list[np.ndarray]:
+    """Return integer in-plane lattice translation vectors up to ``±max_shift``."""
+    if max_shift < 0:
+        raise SCGOValidationError("max_shift must be non-negative")
+    a_vec = cell[axis_a]
+    b_vec = cell[axis_b]
+    return [
+        np.asarray(n1 * a_vec + n2 * b_vec, dtype=float)
+        for n1 in range(-max_shift, max_shift + 1)
+        for n2 in range(-max_shift, max_shift + 1)
+    ]
+
+
+def _intact_nonperiodic_components_and_adjacency(
+    reactant: Atoms,
+    product_positions: np.ndarray,
+    *,
+    mobile_mask: np.ndarray,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+    react_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
+    prod_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
+) -> tuple[list[list[int]], dict[int, list[int]]]:
+    """Return multi-atom non-periodic intact mobile components and their adjacency."""
+    mobile_idx = [int(i) for i in np.flatnonzero(np.asarray(mobile_mask, dtype=bool))]
+    if not mobile_idx:
+        return [], {}
+    prod = np.asarray(product_positions, dtype=float)
+    mobile_set = set(mobile_idx)
+    if react_edges is None:
+        react_edges = _bond_edge_set(reactant, connectivity_factor, use_mic=True)
+    if prod_edges is None:
+        product = reactant.copy()
+        product.set_positions(prod, apply_constraint=False)
+        prod_edges = _bond_edge_set(product, connectivity_factor, use_mic=True)
+    intact = {
+        edge
+        for edge in (react_edges & prod_edges)
+        if edge[0] in mobile_set and edge[1] in mobile_set
+    }
+    if not intact:
+        return [], {}
+    components, adjacency = _components_and_adjacency_from_edges(len(reactant), intact)
+    has_pbc = any(bool(x) for x in reactant.pbc)
+    if has_pbc:
+        ref_pos = reactant.get_positions()
+        cell = _cell_array(reactant.cell)
+        pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
+    grouped: list[list[int]] = []
+    for members in components.values():
+        mob = [m for m in members if m in mobile_set]
+        if len(mob) < 2:
+            continue
+        if has_pbc and _component_is_periodic(ref_pos, mob, adjacency, cell, pbc_mic):
+            # Percolating 2D slab sheets are not finite moieties sharing one
+            # Cartesian translation; let each periodic-sheet atom wrap via MIC.
+            continue
+        grouped.append(mob)
+    return grouped, adjacency
+
+
 def consistent_product_positions(
     reactant: Atoms,
     product_positions: np.ndarray,
@@ -241,24 +317,13 @@ def consistent_product_positions(
     if n_slab_i >= n_atoms:
         return prod
 
-    product = reactant.copy()
-    product.set_positions(prod, apply_constraint=False)
-
-    fixed = _extract_fixatoms_indices(reactant)
+    fixed = extract_fixatoms_indices(reactant)
     anchor = set(range(n_slab_i)) | fixed
     pin = fixed if fixed else set(range(n_slab_i))
     ref_pos = reactant.get_positions()
     out = prod.copy()
     for idx in pin:
         out[idx] = ref_pos[idx]
-    if react_edges is None:
-        react_edges = _bond_edge_set(reactant, connectivity_factor, use_mic=True)
-    prod_edges = _bond_edge_set(product, connectivity_factor, use_mic=True)
-    intact = {
-        e
-        for e in (react_edges & prod_edges)
-        if e[0] not in anchor and e[1] not in anchor
-    }
     cell = _cell_array(reactant.cell)
     pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
     shift_span = max(0, int(max_lattice_shift))
@@ -269,9 +334,20 @@ def consistent_product_positions(
         )
         out[unpinned_anchor] = ref_pos[unpinned_anchor] + np.asarray(d_anc, dtype=float)
 
+    mobile_mask = np.array([idx not in anchor for idx in range(n_atoms)], dtype=bool)
     mobile_indices = [idx for idx in range(n_atoms) if idx not in anchor]
-    if not intact:
-        if shift_span >= 1 and mobile_indices:
+    if shift_span < 1:
+        return out
+
+    multi_components, adjacency = _intact_nonperiodic_components_and_adjacency(
+        reactant,
+        prod,
+        mobile_mask=mobile_mask,
+        connectivity_factor=connectivity_factor,
+        react_edges=react_edges,
+    )
+    if not multi_components:
+        if mobile_indices:
             d_lone, _ = find_mic(
                 out[mobile_indices] - ref_pos[mobile_indices], cell, pbc_mic
             )
@@ -280,77 +356,43 @@ def consistent_product_positions(
             )
         return out
 
-    i_list = np.array([e[0] for e in intact], dtype=int)
-    j_list = np.array([e[1] for e in intact], dtype=int)
-    components = _union_find_components(n_atoms, i_list, j_list)
-
     axis_a, axis_b = _inplane_periodic_axes(pbc_mic)
-    a_vec = cell[axis_a]
-    b_vec = cell[axis_b]
-    images = [
-        n1 * a_vec + n2 * b_vec
-        for n1 in range(-shift_span, shift_span + 1)
-        for n2 in range(-shift_span, shift_span + 1)
-    ]
-
-    adjacency: dict[int, list[int]] = defaultdict(list)
-    for i, j in intact:
-        adjacency[i].append(j)
-        adjacency[j].append(i)
+    images = _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=shift_span)
 
     handled_mobile: set[int] = set()
-    for members in components.values():
-        mobile_members = [m for m in members if m not in anchor]
-        if len(mobile_members) < 2:
-            continue
-        if _component_is_periodic(ref_pos, mobile_members, adjacency, cell, pbc_mic):
+    for mobile_members in multi_components:
+        # Anchor root on the atom with minimum MIC displacement from reactant,
+        # then unwrap intact product bonds around it (product MIC vectors keep
+        # bond lengths exact even under 180-deg rotations across PBC).
+        d_m, _ = find_mic(out[mobile_members] - ref_pos[mobile_members], cell, pbc_mic)
+        dists = np.linalg.norm(np.asarray(d_m, dtype=float), axis=1)
+        root_idx = min(
+            range(len(mobile_members)),
+            key=lambda idx_m: (round(float(dists[idx_m]), 12), mobile_members[idx_m]),
+        )
+        root_atom = mobile_members[root_idx]
+        unwrapped_comp = _unwrap_mic_component(
+            prod, mobile_members, adjacency, cell, pbc_mic, root=root_atom
+        )
+        if unwrapped_comp is None:
             continue
         handled_mobile.update(mobile_members)
-        # Anchor root on its nearest allowed image in [-shift_span, +shift_span]
-        # to reactant[root] so the whole moiety sits continuously in reactant's R^3 frame.
-        root = mobile_members[0]
-        best_d = float("inf")
-        for member in mobile_members:
-            d_mic, _ = find_mic(
-                (out[member] - ref_pos[member]).reshape(1, 3), cell, pbc_mic
-            )
-            dist = float(np.linalg.norm(d_mic))
-            if dist < best_d - 1e-12 or (abs(dist - best_d) <= 1e-12 and member < root):
-                best_d = dist
-                root = member
-        best_root_pos = out[root].copy()
-        best_root_err = float(np.linalg.norm(best_root_pos - ref_pos[root]))
+        best_shift = np.zeros(3, dtype=float)
+        best_root_err = float(
+            np.linalg.norm(unwrapped_comp[root_atom] - ref_pos[root_atom])
+        )
         for shift in images:
-            cand_root = out[root] + shift
-            err_root = float(np.linalg.norm(cand_root - ref_pos[root]))
+            err_root = float(
+                np.linalg.norm(unwrapped_comp[root_atom] + shift - ref_pos[root_atom])
+            )
             if err_root < best_root_err - 1e-12:
                 best_root_err = err_root
-                best_root_pos = cand_root
-        out[root] = best_root_pos
-        placed = {root}
-        queue: deque[int] = deque([root])
-        while queue:
-            parent = queue.popleft()
-            for nb in adjacency[parent]:
-                if nb in anchor or nb in placed:
-                    continue
-                delta = (ref_pos[nb] - ref_pos[parent]).reshape(1, 3)
-                target_mic, _ = find_mic(delta, cell, pbc_mic)
-                target_vec = np.asarray(target_mic, dtype=float).reshape(3)
-                best_pos = prod[nb].copy()
-                best_err = float("inf")
-                for shift in images:
-                    cand = prod[nb] + shift
-                    err = float(np.linalg.norm((cand - out[parent]) - target_vec))
-                    if err < best_err - 1e-12:
-                        best_err = err
-                        best_pos = cand
-                out[nb] = best_pos
-                placed.add(nb)
-                queue.append(nb)
+                best_shift = shift
+        for m in mobile_members:
+            out[m] = unwrapped_comp[m] + best_shift
 
     remaining_mobile = [idx for idx in mobile_indices if idx not in handled_mobile]
-    if shift_span >= 1 and remaining_mobile:
+    if remaining_mobile:
         d_rem, _ = find_mic(
             out[remaining_mobile] - ref_pos[remaining_mobile], cell, pbc_mic
         )
@@ -380,50 +422,36 @@ def _mobile_intact_components(
     mobile_idx = [int(i) for i in np.flatnonzero(np.asarray(mobile_mask, dtype=bool))]
     if not mobile_idx:
         return []
-    prod = np.asarray(product_positions, dtype=float)
-    mobile_set = set(mobile_idx)
-    if react_edges is None:
-        react_edges = _bond_edge_set(reactant, connectivity_factor, use_mic=True)
-    if prod_edges is None:
-        product = reactant.copy()
-        product.set_positions(prod, apply_constraint=False)
-        prod_edges = _bond_edge_set(product, connectivity_factor, use_mic=True)
-    intact = {
-        edge
-        for edge in (react_edges & prod_edges)
-        if edge[0] in mobile_set and edge[1] in mobile_set
-    }
-    grouped: list[list[int]] = []
-    seen: set[int] = set()
-    if intact:
-        i_list = np.array([edge[0] for edge in intact], dtype=int)
-        j_list = np.array([edge[1] for edge in intact], dtype=int)
-        components = _union_find_components(len(reactant), i_list, j_list)
-        has_pbc = any(bool(x) for x in reactant.pbc)
-        adjacency: dict[int, list[int]] = defaultdict(list)
-        if has_pbc:
-            for u, v in intact:
-                adjacency[u].append(v)
-                adjacency[v].append(u)
-            ref_pos = reactant.get_positions()
-            cell = _cell_array(reactant.cell)
-            pbc_mic = _pbc_for_mic_alignment(reactant.pbc)
-        for members in components.values():
-            mob = [m for m in members if m in mobile_set]
-            if len(mob) < 2:
-                continue
-            if has_pbc and _component_is_periodic(
-                ref_pos, mob, adjacency, cell, pbc_mic
-            ):
-                # Percolating 2D slab sheets are not finite moieties sharing one
-                # Cartesian translation; let each periodic-sheet atom wrap via MIC.
-                continue
-            grouped.append(mob)
-            seen.update(mob)
+    grouped, _adjacency = _intact_nonperiodic_components_and_adjacency(
+        reactant,
+        product_positions,
+        mobile_mask=mobile_mask,
+        connectivity_factor=connectivity_factor,
+        react_edges=react_edges,
+        prod_edges=prod_edges,
+    )
+    seen = {idx for comp in grouped for idx in comp}
     for idx in mobile_idx:
         if idx not in seen:
             grouped.append([idx])
     return grouped
+
+
+def _components_and_adjacency_from_edges(
+    n_atoms: int,
+    edges: set[tuple[int, int]] | frozenset[tuple[int, int]],
+) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
+    """Return ``(components, adjacency)`` from a non-empty covalent edge set."""
+    if not edges:
+        return {}, {}
+    i_list = np.array([edge[0] for edge in edges], dtype=int)
+    j_list = np.array([edge[1] for edge in edges], dtype=int)
+    components = union_find_components(n_atoms, i_list, j_list)
+    adjacency: dict[int, list[int]] = defaultdict(list)
+    for i, j in edges:
+        adjacency[i].append(j)
+        adjacency[j].append(i)
+    return components, adjacency
 
 
 def _bonded_components_and_adjacency(
@@ -434,16 +462,7 @@ def _bonded_components_and_adjacency(
 ) -> tuple[dict[int, list[int]], dict[int, list[int]]]:
     """Return ``(components, adjacency)`` from MIC covalent edges on ``probe``."""
     edges = _bond_edge_set(probe, connectivity_factor, use_mic=True)
-    if not edges:
-        return {}, {}
-    i_list = np.array([edge[0] for edge in edges], dtype=int)
-    j_list = np.array([edge[1] for edge in edges], dtype=int)
-    components = _union_find_components(len(probe), i_list, j_list)
-    adjacency: dict[int, list[int]] = defaultdict(list)
-    for i, j in edges:
-        adjacency[i].append(j)
-        adjacency[j].append(i)
-    return components, adjacency
+    return _components_and_adjacency_from_edges(len(probe), edges)
 
 
 def _compact_bonded_positions(
@@ -509,12 +528,6 @@ def _has_periodic_bonded_component(
     )
 
 
-def _rotation_about_normal(angle_deg: float, normal_axis: int) -> np.ndarray:
-    return rotation_matrix_axis_angle(
-        np.eye(3, dtype=float)[normal_axis], float(np.deg2rad(angle_deg))
-    )
-
-
 def _slab_maps_to_itself(
     slab_pos: np.ndarray,
     rot: np.ndarray,
@@ -551,22 +564,33 @@ def _slab_maps_to_itself(
     rotated = (slab_pos - center) @ rot.T + center
     if shift is not None:
         rotated = rotated + np.asarray(shift, dtype=float).reshape(1, 3)
-    if nums is None:
-        for atom in rotated:
-            disp, _ = find_mic(slab_pos - atom, cell=cell, pbc=pbc)
+    tol_sq = tol_eff * tol_eff
+    pbc_bool = np.asarray(pbc, dtype=bool)
+    use_frac = abs(float(np.linalg.det(cell))) > 1e-12
+    inv_cell = np.linalg.inv(cell) if use_frac else None
+
+    def _subset_maps(ref_pts: np.ndarray, rot_pts: np.ndarray) -> bool:
+        if use_frac and inv_cell is not None:
+            f_ref = ref_pts @ inv_cell
+            f_rot = rot_pts @ inv_cell
+            df = f_ref[None, :, :] - f_rot[:, None, :]
+            if bool(np.any(pbc_bool)):
+                df[:, :, pbc_bool] -= np.rint(df[:, :, pbc_bool])
+            d_cart = df @ cell
+            sq = np.einsum("ijk,ijk->ij", d_cart, d_cart)
+            return float(sq.min(axis=1).max()) <= tol_sq
+        for atom in rot_pts:
+            disp, _ = find_mic(ref_pts - atom, cell=cell, pbc=pbc)
             if float(np.linalg.norm(disp, axis=1).min()) > tol_eff:
                 return False
         return True
 
-    by_species: dict[int, np.ndarray] = {
-        int(z): slab_pos[nums == z] for z in np.unique(nums)
-    }
-    for atom, z in zip(rotated, nums, strict=True):
-        same_species = by_species[int(z)]
-        disp, _ = find_mic(same_species - atom, cell=cell, pbc=pbc)
-        if float(np.linalg.norm(disp, axis=1).min()) > tol_eff:
-            return False
-    return True
+    groups = (
+        [(slab_pos, rotated)]
+        if nums is None
+        else [(slab_pos[m], rotated[m]) for z in np.unique(nums) for m in (nums == z,)]
+    )
+    return all(_subset_maps(ref_pts, rot_pts) for ref_pts, rot_pts in groups)
 
 
 def _bravais_2d_proper_rotations(
@@ -635,12 +659,26 @@ def inplane_symmetry_operations(
     if center is None:
         return [(identity, zero_shift)]
 
+    fixed = extract_fixatoms_indices(reactant)
+    cache_key = (
+        slab_numbers.tobytes(),
+        np.round(slab_pos, 6).tobytes(),
+        np.round(cell, 6).tobytes(),
+        pbc_mic.tobytes(),
+        tuple(sorted(fixed)),
+        np.round(center, 6).tobytes(),
+    )
+    cached_ops = _INPLANE_SYM_CACHE.get(cache_key)
+    if cached_ops is not None:
+        _INPLANE_SYM_CACHE.move_to_end(cache_key)
+        return [(r.copy(), t.copy()) for r, t in cached_ops]
+
     kept: list[tuple[np.ndarray, np.ndarray]] = [(identity, zero_shift)]
-    fixed = _extract_fixatoms_indices(reactant)
     allow_sublattice_shifts = (not fixed) or all(i in fixed for i in range(n_slab_i))
     ref_z = int(slab_numbers[0])
     same_layer_mask = (slab_numbers == ref_z) & (
-        np.abs(slab_pos[:, normal_axis] - float(slab_pos[0, normal_axis])) <= 0.45
+        np.abs(slab_pos[:, normal_axis] - float(slab_pos[0, normal_axis]))
+        <= _SYMMETRY_SAME_LAYER_TOL_A
     )
     same_z_targets = slab_pos[same_layer_mask]
     if len(same_z_targets) == 0:
@@ -684,17 +722,10 @@ def inplane_symmetry_operations(
                         break
             if not is_dup:
                 kept.append((rot, tau.copy()))
+    _INPLANE_SYM_CACHE[cache_key] = [(r.copy(), t.copy()) for r, t in kept]
+    if len(_INPLANE_SYM_CACHE) > _INPLANE_SYM_CACHE_MAX:
+        _INPLANE_SYM_CACHE.popitem(last=False)
     return kept
-
-
-def inplane_symmetry_matrices(
-    reactant: Atoms,
-    *,
-    n_slab: int = 0,
-) -> list[np.ndarray]:
-    """Discrete point-group proper in-plane rotations fixing ``symmetry_anchor_center``."""
-    ops = inplane_symmetry_operations(reactant, n_slab=n_slab)
-    return [rot for rot, tau in ops if float(np.linalg.norm(tau)) <= 1e-6]
 
 
 def apply_inplane_symmetry(
@@ -779,16 +810,18 @@ def symmetry_product_rejected(
     *,
     used_symmetry_copy: bool,
 ) -> bool:
-    """True when a non-identity symmetry copy drifted above ``SYMMETRY_DRIFT_EV``."""
+    """True when a non-identity symmetry copy is non-finite or drifted above ``SYMMETRY_DRIFT_EV``."""
     if (
         not used_symmetry_copy
         or product_energy is None
         or reference_product_energy is None
     ):
         return False
-    return (
-        abs(float(product_energy) - float(reference_product_energy)) > SYMMETRY_DRIFT_EV
-    )
+    pe = float(product_energy)
+    re = float(reference_product_energy)
+    if not (math.isfinite(pe) and math.isfinite(re)):
+        return True
+    return abs(pe - re) > SYMMETRY_DRIFT_EV
 
 
 def ensure_symmetry_copy_energy(
@@ -805,20 +838,26 @@ def ensure_symmetry_copy_energy(
     Raises:
         SCGOValidationError: If the drift check fails.
     """
-    if not symmetry_product_rejected(
-        product_energy,
-        reference_product_energy,
-        used_symmetry_copy=used_symmetry_copy,
+    if (
+        not used_symmetry_copy
+        or product_energy is None
+        or reference_product_energy is None
     ):
         return
-    assert product_energy is not None
-    assert reference_product_energy is not None
-    drift = abs(float(product_energy) - float(reference_product_energy))
-    raise SCGOValidationError(
-        "Initial NEB path rejected (symmetry copy): "
-        f"aligned product energy drifted by {drift:.3f} eV "
-        f"(limit {SYMMETRY_DRIFT_EV:.3f} eV)"
-    )
+    pe = float(product_energy)
+    re = float(reference_product_energy)
+    if not (math.isfinite(pe) and math.isfinite(re)):
+        raise SCGOValidationError(
+            "Initial NEB path rejected (symmetry copy): "
+            f"non-finite product energy ({pe!r} vs reference {re!r})"
+        )
+    drift = abs(pe - re)
+    if drift > SYMMETRY_DRIFT_EV:
+        raise SCGOValidationError(
+            "Initial NEB path rejected (symmetry copy): "
+            f"aligned product energy drifted by {drift:.3f} eV "
+            f"(limit {SYMMETRY_DRIFT_EV:.3f} eV)"
+        )
 
 
 def bond_set(
@@ -905,7 +944,7 @@ def _mobile_hessian_indices(atoms: Atoms, *, n_slab: int = 0) -> list[int]:
     """Unfixed atom indices; falls back to ``>= n_slab`` only when no ``FixAtoms`` is attached."""
     has_fixatoms = any(isinstance(c, FixAtoms) for c in atoms.constraints)
     if has_fixatoms:
-        fixed = _extract_fixatoms_indices(atoms)
+        fixed = extract_fixatoms_indices(atoms)
         return [i for i in range(len(atoms)) if i not in fixed]
     n_slab_i = max(0, int(n_slab))
     return list(range(n_slab_i, len(atoms)))
@@ -961,42 +1000,6 @@ def _resolve_imaginary_cutoff_cm(
         )
         return float(IMAGINARY_CUTOFF_CM) * scale
     return float(cutoff_cm)
-
-
-def count_imaginary_frequencies(
-    omega2: np.ndarray,
-    *,
-    cutoff_cm: float | str = IMAGINARY_CUTOFF_CM,
-    masses: np.ndarray | Sequence[float] | None = None,
-) -> int:
-    """Count mass-weighted Hessian eigenvalues below ``cutoff_cm`` (cm^-1)."""
-    signed = _signed_frequencies_cm_from_omega2(omega2)
-    eff_cutoff = _resolve_imaginary_cutoff_cm(cutoff_cm, masses)
-    return int(np.sum(signed < eff_cutoff))
-
-
-def mass_weighted_hessian_omega2(
-    hessian: np.ndarray,
-    masses: np.ndarray,
-) -> np.ndarray:
-    """Return eigenvalues of symmetrized ``M^{-1/2} H M^{-1/2}`` (ASE convention)."""
-    masses_arr = np.asarray(masses, dtype=float)
-    if (
-        masses_arr.size == 0
-        or not np.all(np.isfinite(masses_arr))
-        or np.any(masses_arr <= 0.0)
-    ):
-        raise SCGOValidationError(
-            "Atomic masses for Hessian mass-weighting must be finite and positive."
-        )
-    h_arr = np.asarray(hessian, dtype=float)
-    if not np.all(np.isfinite(h_arr)):
-        raise SCGOValidationError("Hessian contains non-finite values.")
-    im = np.repeat(masses_arr**-0.5, 3)
-    mw = im[:, None] * h_arr * im
-    mw = 0.5 * (mw + mw.T)
-    omega2, _ = np.linalg.eigh(mw)
-    return omega2
 
 
 def finite_difference_hessian(
@@ -1133,8 +1136,11 @@ def constrained_vibrational_spectrum(
         elif len(f_raw) == n_mob:
             f_mob = f_raw.ravel()
         else:
-            f_mob = None
-        if f_mob is not None and np.all(np.isfinite(f_mob)):
+            raise SCGOValidationError(
+                f"forces length ({len(f_raw)}) must match total atoms ({n_total}) "
+                f"or mobile atoms ({n_mob})."
+            )
+        if np.all(np.isfinite(f_mob)):
             g_mat = np.vstack(grad_constraints_cart)
             lam, *_ = np.linalg.lstsq(g_mat.T, -f_mob, rcond=None)
             for k, (a_g, b_g, u, dist) in enumerate(bond_geom):
@@ -1160,7 +1166,7 @@ def constrained_vibrational_spectrum(
     if len(fixed_set) == 0 and n_mob >= 2:
         # Mass-scaled Eckart gate: 250 cm^-1 for light C/H/O/N/S (m_scale=1.0),
         # ~80 cm^-1 for heavy transition metals (e.g. Pt at ~195 amu -> ~0.32x).
-        rigid_gate_cm = 250.0 * m_scale
+        rigid_gate_cm = _ECKART_RIGID_GATE_CM * m_scale
         max_rigid_omega2 = float(((rigid_gate_cm * units.invcm) / _HBAR_TO_ENERGY) ** 2)
         pos_mob = pos[mobile]
         com = np.average(pos_mob, axis=0, weights=masses)
@@ -1269,26 +1275,3 @@ def constrained_vibrational_spectrum(
         "ts_mode_tangent_overlap": overlap,
         "lowest_mode_cartesian": lowest_mode_cartesian,
     }
-
-
-def count_imaginary_modes_from_forces(
-    atoms: Atoms,
-    force_fn: Callable[[list[Atoms]], list[np.ndarray]],
-    *,
-    n_slab: int = 0,
-) -> int:
-    """Finite-difference imaginary-mode count for mobile atoms."""
-    n_slab_i = max(0, int(n_slab))
-    mobile = _mobile_hessian_indices(atoms, n_slab=n_slab_i)
-    if not mobile:
-        return 0
-    hessian = finite_difference_hessian(atoms, force_fn, n_slab=n_slab_i)
-    has_fix_bonds = any(isinstance(c, FixBondLengths) for c in atoms.constraints)
-    base_forces = force_fn([atoms])[0] if has_fix_bonds else None
-    spec = constrained_vibrational_spectrum(
-        atoms,
-        hessian,
-        forces=base_forces,
-        n_slab=n_slab_i,
-    )
-    return int(spec["n_imaginary_modes"])

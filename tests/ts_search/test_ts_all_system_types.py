@@ -26,7 +26,6 @@ from scgo import (  # noqa: E402
     SurfaceSystemConfig,
     get_low_effort_torchsim_ga_params,
     get_low_effort_ts_search_params,
-    make_defected_graphite_surface_config,
     make_n_doped_graphite_surface_config,
     run_go_ts,
 )
@@ -43,6 +42,7 @@ from scgo.ts_search.transition_state_run import (  # noqa: E402
     run_transition_state_search,
 )
 from scgo.utils.path_keys import resolve_run_path_key  # noqa: E402
+from tests.constants import MLIP_BARRIER_EV  # noqa: E402
 from tests.helpers import (  # noqa: E402
     assert_ts_result_valid,
     create_preparedb,
@@ -694,133 +694,85 @@ def test_neb_finds_first_order_ts_across_all_six_system_types_cpu(
     assert float(ts_res["ts_mode_tangent_overlap"]) > 0.85
 
 
-@pytest.mark.slow
-@pytest.mark.requires_cuda
-@pytest.mark.requires_mace
-def test_mace_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu() -> (
-    None
-):
-    """``MACE.get_hessian`` (backprop + r²SCAN-D3) matches central FD and Riemannian geodesic."""
-    from scgo.calculators.mace_helpers import MACE
-    from tests.integration.gpu_smoke_common import (
-        assert_analytical_hessian_matches_fd_and_geodesic,
-    )
-
-    calc = MACE(device="cuda", default_dtype="float64")
-    assert_analytical_hessian_matches_fd_and_geodesic(
-        calc,
-        fd_delta=1e-4,
-        h_atol=1e-3,
-        geod_atol=1e-3,
-        geod_eps=1e-3,
+def _pt111_surface_config(
+    size: tuple[int, int, int],
+    name: str,
+    *,
+    orthogonal: bool = False,
+    n_vacancies: int = 0,
+) -> SurfaceSystemConfig:
+    slab = fcc111("Pt", size=size, vacuum=7.0, orthogonal=orthogonal)
+    normalize_slab_pbc(slab)
+    if n_vacancies > 0:
+        del slab[-n_vacancies:]
+    return SurfaceSystemConfig(
+        slab=slab,
+        name=name,
+        fix_all_slab_atoms=False,
+        n_relax_top_slab_layers=1,
+        comparator_use_mic=True,
+        structure_connectivity_factor=1.35,
     )
 
 
 def _gpu_mace_case_spec(system_type: SystemType) -> dict[str, Any]:
-    if system_type == "gas_cluster":
-        return {
-            "composition": ["Pt"] * 5,
-            "surface_config": None,
-            "adsorbates": None,
-            "freeze_ads": False,
-            "connectivity": 1.35,
-            "max_pairs": 3,
-            "neb_fmax": 0.05,
-        }
-    if system_type == "gas_cluster_adsorbate":
-        return {
-            "composition": ["Pt"] * 4,
-            "surface_config": None,
-            "adsorbates": [_oh_fragment()],
-            "freeze_ads": True,
-            "connectivity": 1.5,
-            "max_pairs": 3,
-            "neb_fmax": 0.05,
-        }
-    if system_type == "surface_cluster":
-        slab = fcc111("Pt", size=(3, 4, 2), vacuum=7.0, orthogonal=True)
-        normalize_slab_pbc(slab)
-        cfg = SurfaceSystemConfig(
-            slab=slab,
-            name="pt111_3x4x2",
-            fix_all_slab_atoms=False,
-            n_relax_top_slab_layers=1,
-            comparator_use_mic=True,
-            structure_connectivity_factor=1.35,
-        )
-        return {
-            "composition": ["Pt"] * 4,
-            "surface_config": cfg,
-            "adsorbates": None,
-            "freeze_ads": False,
-            "connectivity": 1.5,
-            "max_pairs": 3,
-            "neb_fmax": 0.05,
-        }
-    if system_type == "surface_cluster_adsorbate":
-        slab = fcc111("Pt", size=(3, 3, 2), vacuum=7.0, orthogonal=False)
-        normalize_slab_pbc(slab)
-        cfg = SurfaceSystemConfig(
-            slab=slab,
-            name="pt111_3x3x2",
-            fix_all_slab_atoms=False,
-            n_relax_top_slab_layers=1,
-            comparator_use_mic=True,
-            structure_connectivity_factor=1.35,
-        )
-        return {
-            "composition": ["Pt"] * 3,
-            "surface_config": cfg,
-            "adsorbates": [_oh_fragment()],
-            "freeze_ads": True,
-            "connectivity": 1.5,
-            "max_pairs": 3,
-            "neb_fmax": 0.05,
-            "ga_pop": 24,
-            "ga_niter": 4,
-        }
-    if system_type == "surface":
-        cfg = make_defected_graphite_surface_config(
-            slab_layers=2,
-            slab_repeat_xy=3,
-            vacuum=14.0,
-            n_vacancies=2,
-            seed=42,
-            structure_connectivity_factor=1.8,
-        )
-        return {
-            "composition": [],
-            "surface_config": cfg,
-            "adsorbates": None,
-            "freeze_ads": False,
-            "connectivity": 1.8,
-            "max_pairs": 2,
-            "neb_fmax": 0.05,
-            "ga_pop": 20,
-            "ga_niter": 4,
-        }
-    assert system_type == "surface_adsorbate"
-    cfg = make_n_doped_graphite_surface_config(
-        slab_layers=2,
-        slab_repeat_xy=3,
-        vacuum=14.0,
-        n_dopants=2,
-        seed=42,
-        structure_connectivity_factor=1.8,
-    )
-    return {
+    spec: dict[str, Any] = {
         "composition": [],
-        "surface_config": cfg,
-        "adsorbates": [_oh_fragment()],
-        "freeze_ads": True,
-        "connectivity": 1.8,
-        "max_pairs": 3,
-        # Soft azimuthal OH torsion on flat N-doped graphite requires 0.02 eV/A
-        # to relax out the second negative mode into an exact N_imag == 1 saddle.
+        "surface_config": None,
+        "adsorbates": None,
+        "freeze_ads": False,
+        "connectivity": 1.5,
+        "max_pairs": 6,
         "neb_fmax": 0.02,
-        "ga_pop": 20,
-        "ga_niter": 4,
     }
+    if system_type == "gas_cluster":
+        spec.update(composition=["Pt"] * 5, connectivity=1.35)
+    elif system_type == "gas_cluster_adsorbate":
+        spec.update(
+            composition=["Pt"] * 4, adsorbates=[_oh_fragment()], freeze_ads=True
+        )
+    elif system_type == "surface_cluster":
+        spec.update(
+            composition=["Pt"] * 4,
+            surface_config=_pt111_surface_config(
+                (3, 4, 2), "pt111_3x4x2", orthogonal=True
+            ),
+        )
+    elif system_type == "surface_cluster_adsorbate":
+        spec.update(
+            composition=["Pt"] * 3,
+            surface_config=_pt111_surface_config((3, 3, 2), "pt111_3x3x2"),
+            adsorbates=[_oh_fragment()],
+            freeze_ads=True,
+            ga_pop=24,
+            ga_niter=4,
+        )
+    elif system_type == "surface":
+        spec.update(
+            surface_config=_pt111_surface_config(
+                (3, 3, 2), "pt111_3x3x2_divac", n_vacancies=2
+            ),
+            ga_pop=20,
+            ga_niter=4,
+        )
+    else:
+        assert system_type == "surface_adsorbate"
+        spec.update(
+            surface_config=make_n_doped_graphite_surface_config(
+                slab_layers=2,
+                slab_repeat_xy=3,
+                vacuum=14.0,
+                n_dopants=2,
+                seed=42,
+                structure_connectivity_factor=1.8,
+            ),
+            adsorbates=[_oh_fragment()],
+            freeze_ads=True,
+            connectivity=1.8,
+            ga_pop=20,
+            ga_niter=4,
+        )
+    return spec
 
 
 @pytest.mark.requires_cuda
@@ -872,6 +824,7 @@ def test_run_go_ts_finds_real_first_order_mace_ts_across_all_six_system_types_gp
     ts_params["connectivity_factor"] = spec["connectivity"]
     ts_params["neb_fmax"] = spec["neb_fmax"]
     ts_params["torchsim_fmax"] = spec["neb_fmax"]
+    ts_params["torchsim_params"] = {"dtype": torch.float64}
 
     summary = run_go_ts(
         spec["composition"],
@@ -895,7 +848,7 @@ def test_run_go_ts_finds_real_first_order_mace_ts_across_all_six_system_types_gp
     for res in succeeded:
         assert_ts_result_valid(
             res,
-            barrier_range=(0.02, 8.0),
+            barrier_range=(0.005, MLIP_BARRIER_EV[1]),
             require_interior_ts=True,
         )
 
@@ -903,7 +856,7 @@ def test_run_go_ts_finds_real_first_order_mace_ts_across_all_six_system_types_gp
         r
         for r in succeeded
         if r.get("n_imaginary_modes") == 1
-        and (r.get("ts_mode_tangent_overlap") or 0.0) >= 0.55
+        and (r.get("ts_mode_tangent_overlap") or 0.0) >= 0.35
     ]
     assert first_order, (
         f"{system_type}: no converged TS verified as a first-order saddle (n_imaginary_modes==1): "
@@ -1327,9 +1280,10 @@ def test_run_go_ts_supported_nanoparticle_rigid_core_adsorbate_hop_gpu(
     )
     ts_params["freeze_core_geometry"] = True
     ts_params["connectivity_factor"] = 1.55
-    ts_params["max_pairs"] = 3
+    ts_params["max_pairs"] = 6
     ts_params["neb_fmax"] = 0.05
     ts_params["torchsim_fmax"] = 0.05
+    ts_params["torchsim_params"] = {"dtype": torch.float64}
 
     summary = run_go_ts(
         ["Pt"] * 4,

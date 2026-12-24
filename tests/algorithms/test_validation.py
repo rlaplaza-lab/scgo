@@ -26,8 +26,6 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster, random_spherical
 from scgo.initialization.geometry_helpers import validate_cluster_structure
 from scgo.utils.helpers import (
-    auto_niter,
-    auto_population_size,
     perform_local_relaxation,
 )
 from scgo.utils.validation import (
@@ -461,26 +459,6 @@ def test_ga_offspring_fraction_validation(tmp_path: Path, rng: Generator) -> Non
 
 class TestHelperFunctionValidationIntegration:
     """Tests for helper function parameter validation."""
-
-    def test_auto_niter_none_raises(self) -> None:
-        """Test auto_niter with None raises TypeError."""
-        with pytest.raises(TypeError, match="object of type 'NoneType' has no len()"):
-            auto_niter(None)  # type: ignore[arg-type]
-
-    @pytest.mark.parametrize("comp", [["Pt", "Pt"], "string"])
-    def test_auto_niter_valid(self, comp: Any) -> None:
-        """Test auto_niter with valid inputs."""
-        assert auto_niter(comp) > 0
-
-    def test_auto_population_size_none_raises(self) -> None:
-        """Test auto_population_size with None raises TypeError."""
-        with pytest.raises(TypeError, match="object of type 'NoneType' has no len()"):
-            auto_population_size(None)  # type: ignore[arg-type]
-
-    @pytest.mark.parametrize("comp", [["Pt", "Pt"], "string"])
-    def test_auto_population_size_valid(self, comp: Any) -> None:
-        """Test auto_population_size with valid inputs."""
-        assert auto_population_size(comp) > 0
 
     def test_perform_local_relaxation_invalid_calc(self, pt2_atoms: Atoms) -> None:
         """Test perform_local_relaxation with invalid calculator."""

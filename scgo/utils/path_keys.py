@@ -7,7 +7,7 @@ a path key.
 
 from __future__ import annotations
 
-from typing import Any, cast, get_args
+from typing import Any, cast
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
@@ -49,13 +49,9 @@ def resolve_run_path_key(
     if resolved_system_type is None and params is not None:
         raw_st = params.get("system_type")
         if raw_st is not None:
-            valid_system_types = get_args(SystemType)
-            if raw_st not in valid_system_types:
-                raise SCGOValidationError(
-                    f"Unsupported system_type={raw_st!r}; "
-                    f"expected one of {valid_system_types!r}."
-                )
-            resolved_system_type = cast(SystemType, raw_st)
+            resolved_system_type = get_system_policy(
+                cast(SystemType, raw_st)
+            ).system_type
 
     ads_def = adsorbate_definition
     if ads_def is None and params is not None:

@@ -41,8 +41,6 @@ def _parse_lowercase_single_element(comp_str: str) -> list[str] | None:
 
     raw, count_str = m.group(1), m.group(2)
     count = int(count_str) if count_str else 1
-    if count == 0:
-        raise _compact_formula_error(comp_str, "Zero atom count is not allowed.")
 
     sym = raw[0].upper() + raw[1:]
     if sym not in atomic_numbers:

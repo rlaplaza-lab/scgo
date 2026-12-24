@@ -3,7 +3,7 @@
 set -euo pipefail
 
 TORCH_SPEC="${TORCH_SPEC:-torch>=2.12.0,<2.13}"
-FALLBACK_TORCH_SPEC="${FALLBACK_TORCH_SPEC:-torch>=2.8.0,<2.15}"
+FALLBACK_TORCH_SPEC="${FALLBACK_TORCH_SPEC:-torch>=2.8.0,<2.16}"
 PYPI_INDEX="${PYPI_INDEX:-https://pypi.org/simple}"
 
 ok=0

@@ -339,3 +339,85 @@ def test_get_system_policy_rejects_unhashable_system_type() -> None:
 def test_normalize_cluster_adsorbate_target_mode_rejects_unknown_mode() -> None:
     with pytest.raises(SCGOValidationError, match="core_restructuring"):
         normalize_cluster_adsorbate_target_mode("core_restructuring")
+
+
+def test_adsorbate_effective_lengths_and_mobile_tag_validation() -> None:
+    """Default effective_fragment_lengths resolves via NEB dims; negative lengths rejected."""
+    from scgo.algorithms.ga_common import (
+        apply_mobile_core_ads_tags,
+        resolve_neb_mobile_dims,
+    )
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"], adsorbate_symbols=["O", "H"]
+    )
+    assert resolve_neb_mobile_dims(
+        "gas_cluster_adsorbate", ["Pt", "Pt", "O", "H"], ads_def
+    ) == (2, 2, [2])
+
+    atoms4 = Atoms(
+        "Pt2OH", positions=[[0, 0, 0], [2.5, 0, 0], [0, 0, 2.0], [0, 0, 3.0]]
+    )
+    with pytest.raises(SCGOValidationError):
+        apply_mobile_core_ads_tags(atoms4, 0, 2, [-1, 3])
+
+
+def test_adsorbate_definition_post_init_validation() -> None:
+    """Direct construction validates lengths, anchor, and bond axis; accepts tuple axis."""
+    with pytest.raises(SCGOValidationError, match="positive"):
+        AdsorbateDefinition(
+            core_symbols=["Pt"],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[0],
+        )
+    with pytest.raises(SCGOValidationError, match="positive"):
+        AdsorbateDefinition(
+            core_symbols=["Pt"],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[-1, 3],
+        )
+    with pytest.raises(SCGOValidationError, match="non-negative"):
+        AdsorbateDefinition(
+            core_symbols=["Pt"],
+            adsorbate_symbols=["O", "H"],
+            fragment_anchor_index=-1,
+        )
+    with pytest.raises(SCGOValidationError, match="distinct"):
+        AdsorbateDefinition(
+            core_symbols=["Pt"],
+            adsorbate_symbols=["O", "H"],
+            fragment_bond_axis=[0, 0],
+        )
+    with pytest.raises(SCGOValidationError, match="non-negative"):
+        AdsorbateDefinition(
+            core_symbols=["Pt"],
+            adsorbate_symbols=["O", "H"],
+            fragment_bond_axis=[-1, 1],
+        )
+
+    ads_tuple = AdsorbateDefinition(
+        core_symbols=["Pt"],
+        adsorbate_symbols=["O", "H"],
+        fragment_bond_axis=(0, 1),
+    )
+    assert ads_tuple.fragment_bond_axis == [0, 1]
+
+
+def test_resolve_physical_mic_decoupled_from_comparator_use_mic() -> None:
+    """Physical validation MIC follows slab.pbc, independent of comparator_use_mic."""
+    from ase.build import fcc111
+
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.system_types.policy import resolve_physical_mic, resolve_structure_mic
+
+    pbc_slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
+    pbc_slab.pbc = [True, True, False]
+    cfg_no_comp_mic = SurfaceSystemConfig(slab=pbc_slab, comparator_use_mic=False)
+
+    assert resolve_structure_mic("surface_cluster", cfg_no_comp_mic) is False
+    assert resolve_physical_mic("surface_cluster", cfg_no_comp_mic) is True
+    assert resolve_physical_mic("gas_cluster", cfg_no_comp_mic) is False
+
+    non_pbc_slab = pbc_slab.copy()
+    non_pbc_slab.pbc = False
+    assert resolve_physical_mic("surface_cluster", None, atoms=non_pbc_slab) is False

@@ -124,12 +124,11 @@ class TestMaceHelpers:
     @pytest.mark.slow
     def test_mace_calculator_initialization(self) -> None:
         from scgo.calculators.mace_helpers import MACE
-        from scgo.exceptions import SCGOConfigurationError
 
         try:
             calc = MACE(model_name="mace_mp_small")
-        except (FileNotFoundError, OSError, RuntimeError, SCGOConfigurationError) as e:
-            pytest.skip(f"MACE init failed (e.g. missing model or mixed MLIP env): {e}")
+        except (FileNotFoundError, ConnectionError, OSError) as e:
+            pytest.skip(f"MACE weights unavailable in this environment: {e}")
         assert calc is not None
         assert calc.model_name == "mace_mp_small"
         assert calc.default_dtype == "float64"
@@ -186,6 +185,21 @@ class TestAseBatchRelaxerSurfaceMode:
 
         # Gas-phase canonicalization translates every atom, slab included.
         assert not np.allclose(relaxed.get_positions()[:n_slab], original)
+
+    def test_ase_batch_relaxer_does_not_mutate_caller_key_value_pairs(self) -> None:
+        from ase.calculators.emt import EMT
+
+        from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
+
+        atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        atoms.info["key_value_pairs"] = {"origin": "caller", "raw_score": 123.0}
+        orig_kvp = dict(atoms.info["key_value_pairs"])
+
+        relaxer = AseBatchRelaxer(EMT(), force_tol=0.05, max_steps=1)
+        _energy, relaxed = relaxer.relax_batch([atoms], steps=1)[0]
+
+        assert atoms.info["key_value_pairs"] == orig_kvp
+        assert relaxed.info["key_value_pairs"] is not atoms.info["key_value_pairs"]
 
     def test_ga_passes_surface_mode_to_the_ase_relaxer(
         self,
@@ -378,14 +392,48 @@ def test_inner_delegating_calculator_guards_none_copies_results_and_resets() -> 
     ],
 )
 def test_resolve_torch_device_valid(
-    device: str, allow_mps: bool, expected: str
+    device: str,
+    allow_mps: bool,
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from types import SimpleNamespace
+
+    import torch
+
     from scgo.calculators.torch_device import resolve_torch_device
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 16)
+    if getattr(torch.backends, "mps", None) is not None:
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    else:
+        monkeypatch.setattr(
+            torch.backends, "mps", SimpleNamespace(is_available=lambda: True)
+        )
 
     assert (
         resolve_torch_device(device, allow_mps=allow_mps, backend_name="Test")
         == expected
     )
+
+
+def test_resolve_torch_device_unavailable_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    from scgo.calculators.torch_device import resolve_torch_device
+    from scgo.exceptions import SCGOConfigurationError
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(SCGOConfigurationError, match="CUDA is not available"):
+        resolve_torch_device("cuda", allow_mps=False, backend_name="Test")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(SCGOConfigurationError, match="only 1 CUDA device"):
+        resolve_torch_device("cuda:2", allow_mps=False, backend_name="Test")
 
 
 @pytest.mark.parametrize(
@@ -431,10 +479,10 @@ def test_mace_get_hessian_and_finalize_cuda_cleanup(
     from scgo.calculators import mace_helpers as mh
     from scgo.exceptions import SCGOConfigurationError
 
-    gpu_releases: list[int] = []
+    gpu_releases: list[object] = []
 
-    def _fake_release() -> str:
-        gpu_releases.append(1)
+    def _fake_release(*, device: object | None = None) -> str:
+        gpu_releases.append(device)
         return ""
 
     monkeypatch.setattr(ic, "release_gpu_memory", _fake_release)
@@ -442,7 +490,7 @@ def test_mace_get_hessian_and_finalize_cuda_cleanup(
         np.ones((3, 3), dtype=np.float64), 1, device="cuda:0"
     )
     assert h_cuda.shape == (3, 3)
-    assert gpu_releases == [1]
+    assert gpu_releases == ["cuda:0"]
 
     lin = torch.nn.Linear(2, 2)
     lin.weight.grad = torch.ones_like(lin.weight)
@@ -482,3 +530,95 @@ def test_mace_get_hessian_and_finalize_cuda_cleanup(
     assert lin.weight.grad is None
     assert calc_d3._inner is not None
     assert calc_d3._inner.results == {}
+
+
+def test_ase_batch_relaxer_non_finite_and_stale_tag_clearing(
+    monkeypatch: pytest.MonkeyPatch, pt2_atoms: Atoms
+) -> None:
+    import math
+
+    from ase.calculators.emt import EMT
+
+    from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
+    from scgo.metadata.atoms import get_tag, set_tags
+
+    monkeypatch.setattr(
+        "scgo.calculators.ase_batch_relaxer.perform_local_relaxation",
+        lambda *_a, **_kw: float("nan"),
+    )
+    nan_relaxer = AseBatchRelaxer(calculator=EMT(), force_tol=0.05, max_steps=2)
+    res_nan = nan_relaxer.relax_batch([pt2_atoms.copy()], steps=2)
+    assert len(res_nan) == 1
+    _e_nan, out_nan = res_nan[0]
+    assert get_tag(out_nan, "non_finite_energy") is True
+    assert get_tag(out_nan, "relax_converged") is False
+
+    monkeypatch.undo()
+    stale = pt2_atoms.copy()
+    set_tags(stale, non_finite_energy=True)
+    ok_relaxer = AseBatchRelaxer(calculator=EMT(), force_tol=0.5, max_steps=1)
+    res_ok = ok_relaxer.relax_batch([stale], steps=1)
+    assert len(res_ok) == 1
+    e_ok, out_ok = res_ok[0]
+    assert math.isfinite(e_ok)
+    assert get_tag(out_ok, "non_finite_energy") is None
+
+
+def test_finalize_analytical_hessian_grad_tensor_and_cleanup() -> None:
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from scgo.calculators.inner_calculator import finalize_analytical_hessian
+
+    reset_calls: list[bool] = []
+
+    class _DummyCalc:
+        results: dict[str, Any] = {"energy": -1.0}
+
+        def reset(self) -> None:
+            reset_calls.append(True)
+            self.results.clear()
+
+    mod = torch.nn.Linear(2, 2)
+    for param in mod.parameters():
+        param.grad = torch.ones_like(param)
+
+    raw = torch.tensor(
+        [[1.0, 2.0, 0.0], [4.0, 5.0, 0.0], [0.0, 0.0, 3.0]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    calc = _DummyCalc()
+    hess = finalize_analytical_hessian(
+        raw,
+        n_atoms=1,
+        calculator_to_reset=calc,
+        modules_to_zero_grad=[mod],
+    )
+    assert hess.dtype == np.float64
+    assert hess.shape == (3, 3)
+    assert np.allclose(hess, hess.T)
+    assert hess[0, 1] == pytest.approx(3.0)
+    assert reset_calls == [True]
+    assert all(p.grad is None for p in mod.parameters())
+    assert calc.results == {}
+
+
+@pytest.mark.requires_molsymm
+def test_ase_batch_relaxer_preserves_caller_point_group_constraint(
+    pt2_atoms: Atoms,
+) -> None:
+    from ase.calculators.emt import EMT
+
+    from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
+    from scgo.symmetry.constraints import PointGroupProjection
+
+    atoms = pt2_atoms.copy()
+    atoms.set_constraint(
+        PointGroupProjection(atoms, point_group="D2h", n_slab=0, tol=0.2)
+    )
+    relaxer = AseBatchRelaxer(calculator=EMT(), force_tol=0.5, max_steps=1)
+    results = relaxer.relax_batch([atoms], steps=1)
+    assert len(results) == 1
+    _e, out = results[0]
+    assert any(isinstance(c, PointGroupProjection) for c in out.constraints)

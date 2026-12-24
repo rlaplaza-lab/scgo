@@ -6,7 +6,6 @@ import io
 import logging
 import sys
 import warnings
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -24,6 +23,7 @@ from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.logging import (
     TRACE,
     VERBOSITY_LEVELS,
+    apply_scgo_runtime_warning_filters,
     configure_logging,
     drain_inductor_filelock_summary,
     get_logger,
@@ -33,41 +33,10 @@ from scgo.utils.logging import (
     should_show_progress,
     suppress_matching_stdout,
 )
-from scgo.utils.runtime_warnings import apply_scgo_runtime_warning_filters
 from tests.helpers import capture_logger_records
 from tests.ts_search.neb_fixtures import _gas_neb_cfg
 
 CORE_LOGGER_NAME = "scgo.minima_search.core"
-
-
-@pytest.fixture(autouse=True)
-def _restore_logging_and_warnings_state() -> Iterator[None]:
-    """Restore global logging and warnings state after every test."""
-    root_logger = logging.getLogger()
-    orig_root_level = root_logger.level
-    orig_root_handlers = list(root_logger.handlers)
-    orig_showwarning = warnings.showwarning
-
-    tracked_loggers = ("numpy", "filelock", "py.warnings")
-    orig_levels = {name: logging.getLogger(name).level for name in tracked_loggers}
-    orig_filters = {
-        name: list(logging.getLogger(name).filters) for name in tracked_loggers
-    }
-    orig_propagate = {
-        name: logging.getLogger(name).propagate for name in tracked_loggers
-    }
-
-    try:
-        yield
-    finally:
-        root_logger.setLevel(orig_root_level)
-        root_logger.handlers[:] = orig_root_handlers
-        for name in tracked_loggers:
-            lg = logging.getLogger(name)
-            lg.setLevel(orig_levels[name])
-            lg.filters[:] = orig_filters[name]
-            lg.propagate = orig_propagate[name]
-        warnings.showwarning = orig_showwarning
 
 
 @pytest.fixture

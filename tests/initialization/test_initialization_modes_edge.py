@@ -799,48 +799,21 @@ class TestSeedGrowthInitialization:
         )
 
 
-class TestThresholdRelaxationLegitimacy:
-    """Tests verifying threshold relaxation only occurs when needed."""
+class TestStericFloorEnforcement:
+    """Verify initializers enforce the requested steric floor without silent relaxation."""
 
-    def test_relaxation_produces_valid_clusters(self, rng):
-        """Verify that when relaxation occurs, it produces valid clusters."""
-        # Test with parameters that may trigger relaxation
-        comp = ["Pt"] * 15
-        # Use parameters that might need relaxation but should still produce valid clusters
-        atoms = create_initial_cluster(
-            comp,
-            rng=rng,
-            placement_radius_scaling=1.0,
-            min_distance_factor=0.4,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-
-        assert len(atoms) == len(comp)
-        assert is_cluster_connected(atoms)
-        # Verify no clashes
-        is_valid, msg = validate_cluster_structure(
-            atoms,
-            min_distance_factor=0.4,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-            check_clashes=True,
-            check_connectivity=True,
-        )
-        assert is_valid is True, f"Relaxation should produce valid clusters: {msg}"
-
-    def test_relaxation_bounds_safe(self, rng):
-        """Verify relaxation doesn't go below safe thresholds."""
-        # Test with various min_distance_factor values
+    def test_initial_cluster_respects_requested_steric_floor(self, rng):
+        """Clusters satisfy both connectivity and the requested min_distance_factor."""
         comp = ["Pt"] * 10
-        for min_dist in [0.3, 0.4, 0.5]:
+        for min_dist in (0.4, 0.55, 0.7):
             atoms = create_initial_cluster(
                 comp,
                 rng=rng,
                 min_distance_factor=min_dist,
                 connectivity_factor=CONNECTIVITY_FACTOR,
             )
-
             assert len(atoms) == len(comp)
-            # Verify no clashes even with relaxed parameters
+            assert is_cluster_connected(atoms)
             is_valid, msg = validate_cluster_structure(
                 atoms,
                 min_distance_factor=min_dist,
@@ -848,7 +821,7 @@ class TestThresholdRelaxationLegitimacy:
                 check_clashes=True,
                 check_connectivity=True,
             )
-            assert is_valid is True, f"Relaxation bounds should be safe: {msg}"
+            assert is_valid is True, f"Steric floor {min_dist} violated: {msg}"
 
 
 class TestLargeClusterConnectivitySeedGrowth:

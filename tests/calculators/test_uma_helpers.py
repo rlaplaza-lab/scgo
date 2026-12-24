@@ -22,6 +22,7 @@ def test_get_calculator_class_uma() -> None:
     assert cls.__name__ == "UMA"
 
 
+@pytest.mark.requires_uma
 def test_get_default_uma_params(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("fairchem.core")
     pytest.importorskip("torch_sim")
@@ -54,6 +55,7 @@ def test_get_default_uma_params(monkeypatch: pytest.MonkeyPatch) -> None:
     assert relaxer.max_steps is None
 
 
+@pytest.mark.requires_uma
 def test_get_ts_search_params_uma_default_torchsim_flags() -> None:
     pytest.importorskip("fairchem.core")
     from scgo.param_presets import get_ts_search_params
@@ -406,6 +408,16 @@ def test_ensure_fairchem_torchsim_pbc_compat_handles_2d_mixed_pbc(
     fake_fti.__dict__.pop("_scgo_pbc_070_patched", None)
     fake_fti.__dict__["_simstate_to_atomicdata_batch"] = lambda s: s
     assert ensure_fairchem_torchsim_pbc_compat() is False
+
+    # Real installed fairchem-core < 2.27 fails OPEN to patching on TypeError/AttributeError.
+    fake_fti.__file__ = (
+        "/fake/site-packages/fairchem/core/calculate/torchsim_interface.py"
+    )
+    monkeypatch.setattr(
+        "scgo.calculators.uma_helpers.package_version_at_least",
+        lambda dist, _min: False if dist == "fairchem-core" else None,
+    )
+    assert ensure_fairchem_torchsim_pbc_compat() is True
 
 
 def test_uma_hessian_helpers_dtype_task_and_cleanup(

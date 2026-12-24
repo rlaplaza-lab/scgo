@@ -369,7 +369,8 @@ The TorchSim/UMA/UPET benchmark presets default to ``-2``.
      - Weight of cross-block binding-geometry distance terms
    * - ``use_adaptive_mutations``
      - ``True``
-     - Auto-adjust mutation rate
+     - Auto-adjust mutation operator weights and strengths across generations
+       (``False`` keeps the same operator pool with constant initial weights)
    * - ``early_stopping_niter``
      - ``10``
      - Stop if no improvement for N generations
@@ -772,7 +773,7 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - ``"auto"``
      - Atom budget (sum of ``n_images * n_atoms``) for fused parallel NEB.
        ``"auto"`` and ``None`` delegate directly to ``TorchSimBatchRelaxer``'s
-       live-model VRAM calibrator (``target_vram_fraction=0.95`` of free CUDA
+       live-model VRAM calibrator (``target_vram_fraction=0.70`` of free CUDA
        VRAM with automatic ``0.85x`` verification and ``0.78x`` runtime scaler
        backoff); pass a positive integer to enforce a hard atom ceiling on
        shared multi-tenant GPUs.
@@ -807,11 +808,6 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
      - ``False`` (gas) / ``True`` (surface)
      - Remap product mobile fragments across in-plane periodic lattice images
        before NEB interpolation
-   * - ``neb_surface_lattice_rotation``
-     - ``False``
-     - Continuous in-plane Kabsch rotation during surface endpoint alignment
-       (policy AND-gated off across all system types; discrete lattice
-       symmetries remain active)
    * - ``neb_surface_max_lattice_shift``
      - ``1``
      - Maximum integer in-plane lattice shift searched per periodic axis during
@@ -850,7 +846,9 @@ logs include skip counts (energy gap, mismatch, core RMS, and so on).
 
 **NEB pre-screen gates:** path and energy-profile checks, plus per-type
 defaults, live in :doc:`/validation_and_constraints`. Bare ``gas_cluster``
-leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
+leaves ``max_endpoint_mismatch`` as ``None`` (disabling only the upper
+displacement cap) while still running the energy-profile screen whenever
+``min_saddle_prominence`` or ``neb_max_spurious_barrier`` is set.
 
 **Adsorbate NEB specifics** (beyond those gates):
 
@@ -868,12 +866,6 @@ leaves ``max_endpoint_mismatch`` as ``None`` and skips the energy screen.
 
 - ``neb_interpolation_mic=True`` (forced)
 - ``neb_surface_cell_remap=True``
-- ``neb_surface_lattice_rotation=False`` across all surface system types
-  (continuous Kabsch shifts clusters/adsorbates off registry and tears boundary
-  bonds on periodic covalent slabs; discrete lattice symmetries remain active).
-  :class:`~scgo.system_types.policy.SystemPolicy` AND-gates this flag: when
-  the policy default is off, an explicit ``True`` override stays off (same
-  gate applies to GO slab final-write alignment).
 - ``neb_surface_max_lattice_shift=1``
 - ``parallel_neb_max_bands=None`` and ``parallel_neb_max_batch_atoms="auto"``
   (sized dynamically to ~95% of free GPU VRAM via live-model calibration;
@@ -888,16 +880,22 @@ Surface path prep (always on for slab / 2D-PBC bands):
 - Discrete in-plane 2D Bravais :math:`SL_2(\mathbb{Z})` symmetries (proper
   rotations plus nonsymmorphic sublattice shifts, validated on slab atoms)
   compete with one shared lattice image per bonded fragment (lone adatoms wrap
-  by minimum image) and, when ``neb_surface_lattice_rotation`` is on, with
-  continuous Kabsch. A symmetry copy whose product single-point drifts more
+  by minimum image). A symmetry copy whose product single-point drifts more
   than ``0.1`` eV from the stored minimum is skipped.
-- Finalize writes diagnostic fidelity and vibrational characterization fields
-  (``fidelity_single_step``, ``fidelity_energy_at_bond_change``, optional
-  ``n_imaginary_modes``, ``ts_imaginary_freq_cm``, and
-  ``ts_mode_tangent_overlap``, evaluated analytically via backpropagation
-  Hessians on MACE + r²SCAN-D3, UMA, and UPET, or unconstrained ``0.002`` Å
-  central finite differences on classical/custom potentials); these do not
-  change ``status``. On ``*_cluster_adsorbate`` systems, finalize also records
+- Finalize writes vibrational characterization fields
+  (``fidelity_single_step``, ``fidelity_energy_at_bond_change``,
+  ``saddle_verified``, optional ``n_imaginary_modes``,
+  ``ts_imaginary_freq_cm``, and ``ts_mode_tangent_overlap``, evaluated
+  analytically via backpropagation Hessians on MACE + r²SCAN-D3, UMA, and UPET,
+  or unconstrained ``0.002`` Å central finite differences on classical/custom
+  potentials up to ``hessian_max_mobile`` mobile atoms, default ``12`` or
+  ``None`` for unlimited). When ``require_first_order_saddle=True`` (default),
+  finalize rejects candidates with ``n_imaginary_modes != 1`` as well as
+  unverified candidates when an evaluator is available (e.g., when
+  ``n_mobile > hessian_max_mobile`` without an analytical Hessian or when
+  Hessian evaluation fails); pass ``require_first_order_saddle=False`` or raise
+  ``hessian_max_mobile`` to override. On ``*_cluster_adsorbate`` systems,
+  finalize also records
   ``ts_mechanism``, ``endpoint_core_rms``, ``endpoint_ads_hop``, ``ts_core_rms``,
   and mass-independent Cartesian mode weights (``ts_mode_core_weight``,
   ``ts_mode_adsorbate_weight``)—purely diagnostic under ``ts_target_mode="any"``
@@ -1010,8 +1008,8 @@ Adsorbate Config
      - Steric floor. Placement does not go below ``0.7``.
    * - ``cell_margin``
      - ``6.0``
-     - Extra cubic cell padding (\ :math:`\AA`) around combined gas-phase
-       core + adsorbate structures.
+     - Per-side cubic cell clearance (\ :math:`\AA`) around combined gas-phase
+       core + adsorbate structures (cell side = ``span + 2 * cell_margin``).
    * - ``random_spin_about_normal``
      - ``True``
      - Randomly spin multi-atom fragments around the outward site normal during

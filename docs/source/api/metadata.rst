@@ -57,8 +57,12 @@ parent exists (never using the filename as a fake run id).
 SQLite DB stamp
 ---------------
 
-The ``scgo_metadata`` table marks SCGO-owned databases (``schema_version`` = 2).
-This integer is distinct from the output-JSON header version.
+SCGO uses the pure ASE SQLite layout plus an explicit ``scgo_metadata`` schema
+stamp (``schema_version`` = 2, distinct from the output-JSON header version).
+:func:`~scgo.metadata.db_stamp.is_scgo_db` requires **both**
+``created_by == 'scgo'`` and an explicit integer ``schema_version`` (in
+``1..2``) in ``scgo_metadata``; databases missing ``schema_version`` or
+carrying a non-integer / out-of-range value are rejected.
 
 .. automodule:: scgo.metadata.db_stamp
    :members:

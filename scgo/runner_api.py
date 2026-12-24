@@ -38,7 +38,6 @@ from typing import Any
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from scgo.exceptions import SCGOValidationError
 from scgo import runner_go
 from scgo.runner_composition import (
     CompositionInput,
@@ -49,13 +48,12 @@ from scgo.runner_composition import (
 from scgo.runner_go import select_scgo_minima_algorithm
 from scgo.runner_params import (
     _log_completion,
-    _log_validation_error,
     _prepare_run_go_campaign_context,
     _prepare_run_go_context,
+    _runner_boundary,
     format_completion_details,
     resolve_workflow_seed,
 )
-from scgo.utils.logging import configure_logging
 from scgo.runner_ts import (
     log_go_ts_summary,
     run_go_ts,
@@ -82,11 +80,7 @@ def run_go(
     log_summary: bool = True,
 ) -> list[tuple[float, Atoms]]:
     """Run global optimization trials for one composition."""
-    from scgo import configure
-
-    configure()
-    configure_logging(verbosity)
-    try:
+    with _runner_boundary(verbosity):
         context = _prepare_run_go_context(
             composition,
             params=params,
@@ -122,9 +116,6 @@ def run_go(
                 ),
             )
         return minima
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
 
 
 def run_go_campaign(
@@ -158,11 +149,7 @@ def run_go_campaign(
     (and ends pointing at the last composition's run dir after the campaign
     returns).
     """
-    from scgo import configure
-
-    configure()
-    configure_logging(verbosity)
-    try:
+    with _runner_boundary(verbosity):
         context = _prepare_run_go_campaign_context(
             compositions,
             params=params,
@@ -200,9 +187,6 @@ def run_go_campaign(
                 ),
             )
         return campaign
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
 
 
 __all__ = [

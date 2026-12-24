@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
@@ -173,7 +174,7 @@ def test_bare_surface_has_no_connectivity_gate() -> None:
     # bare ``surface`` type never invokes it.
     mobile = Atoms(
         symbols=["Pt", "Pt"],
-        positions=[[0.0, 0.0, z_top + 2.0], [5.0, 5.0, z_top + 2.0]],
+        positions=[[0.0, 0.0, z_top + 5.0], [2.77, 2.40, z_top + 5.0]],
         cell=slab.cell,
         pbc=slab.pbc,
     )
@@ -481,3 +482,50 @@ def test_validate_minimum_structure_forwards_binding_penetration_tolerance(
     forwarded = captured.get("validation")
     assert isinstance(forwarded, StructureValidationPolicy)
     assert forwarded.binding_penetration_tolerance_a == pytest.approx(0.35)
+
+
+def test_bare_surface_validation_enforces_steric_clash_without_n_slab_deposit() -> None:
+    slab = _pt_slab()
+    slab.pbc = [True, True, False]
+    cfg = SurfaceSystemConfig(
+        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+    )
+    clashing = slab.copy()
+    clashing.positions[-1] = clashing.positions[-2] + np.array([0.1, 0.0, 0.0])
+    with pytest.raises(SCGOValidationError):
+        validate_structure_for_system_type(
+            clashing,
+            system_type="surface",
+            surface_config=cfg,
+            n_slab=len(slab),
+        )
+
+
+def test_surface_adsorbate_mobile_top_slab_rejects_detached_top_layer() -> None:
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=10.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    cfg = SurfaceSystemConfig(
+        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+    )
+    z_top = float(slab.positions[:, 2].max())
+    ads = Atoms("CO", positions=[[1.0, 1.0, z_top + 1.8], [1.0, 1.0, z_top + 2.95]])
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["C", "O"],
+        adsorbate_fragment_lengths=[2],
+    )
+    combined = slab.copy() + ads
+    # Lift the mobile top slab layer + adsorbate by 6 Å so top slab detaches from bottom.
+    top_mask = combined.positions[: len(slab), 2] > (z_top - 0.5)
+    combined.positions[: len(slab)][top_mask, 2] += 6.0
+    combined.positions[len(slab) :, 2] += 6.0
+
+    with pytest.raises(SCGOValidationError):
+        validate_structure_for_system_type(
+            combined,
+            system_type="surface_adsorbate",
+            surface_config=cfg,
+            n_slab=len(slab),
+            adsorbate_definition=ads_def,
+            validation=StructureValidationPolicy(n_slab_deposit=None),
+        )

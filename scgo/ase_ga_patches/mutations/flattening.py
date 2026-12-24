@@ -7,26 +7,21 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-    unwrap_mobile_cluster_pbc,
-)
 from scgo.ase_ga_patches.mutations._common import (
+    IDENTITY_ATOL,
     MutationOperator,
-    _IDENTITY_ATOL,
-    _accept_connected_candidate,
-    _accept_connected_kwargs,
+    _MutationContext,
+    _closest_atom_pair,
     _geometry_candidate_directions,
     _pin_subset_contact_atom,
     _prepare_mobile_target,
-    _reanchor_positions_to_slab,
-    _resolve_op_connectivity_factor,
-    seat_positions_onto_slab,
+    _random_unit_vector,
+    _rigid_moiety_unit_groups,
+    iter_budgeted_candidates,
+    lift_positions_clear_of_slab,
 )
-from scgo.initialization.steric_scoring import _blmin_matrix
+from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType
 
 __all__ = ["FlatteningMutation"]
@@ -66,6 +61,7 @@ class FlatteningMutation(MutationOperator):
         thickness_factor: float = 0.5,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
+        split_core_tag: bool = False,
         target_tags: Any = None,
         rng: Any = None,
         verbose: bool = False,
@@ -80,6 +76,7 @@ class FlatteningMutation(MutationOperator):
             blmin=blmin,
             test_dist_to_slab=test_dist_to_slab,
             use_tags=use_tags,
+            split_core_tag=split_core_tag,
             target_tags=target_tags,
             surface_normal_axis=surface_normal_axis,
         )
@@ -93,13 +90,13 @@ class FlatteningMutation(MutationOperator):
         center_of_mass: np.ndarray,
         slab: Atoms,
     ) -> list[np.ndarray]:
-        max_candidates = max(1, min(int(self.max_inner_attempts), 6))
         return _geometry_candidate_directions(
             positions,
             center_of_mass,
             slab,
             self.rng,
-            max_candidates,
+            max(1, int(self.max_inner_attempts)),
+            fill_random=False,
         )
 
     def _resolve_normal_offsets(
@@ -123,17 +120,15 @@ class FlatteningMutation(MutationOperator):
         # Vectorize lateral distance calculations
         lateral_distances = squareform(pdist(ordered_positions))
 
-        # Vectorize blmin lookup (upper triangle only, matching the original double loop)
-        blmin_u = _blmin_matrix(ordered_numbers, self.blmin)
-        iu = np.triu_indices(n_atoms, k=1)
-        blmin_matrix = np.zeros((n_atoms, n_atoms), dtype=float)
-        blmin_matrix[iu] = blmin_u[iu]
+        # Vectorize blmin lookup (only upper triangle [:i, i] is read below).
+        required_distances = (
+            blmin_matrix(ordered_numbers, self.blmin) + clearance_margin
+        )
 
-        required_distances = blmin_matrix + clearance_margin
-
-        # Calculate required offsets only for upper triangle
-        required_offsets = np.zeros((n_atoms, n_atoms), dtype=float)
-        mask = lateral_distances + 1e-12 < required_distances
+        # Only laterally overlapping pairs constrain vertical separation;
+        # non-overlapping pairs use -inf so they never induce an artificial staircase.
+        required_offsets = np.full((n_atoms, n_atoms), -np.inf, dtype=float)
+        mask = np.triu(lateral_distances + 1e-12 < required_distances, k=1)
         sq_diff = required_distances**2 - lateral_distances**2
         required_offsets[mask] = np.sqrt(np.maximum(sq_diff[mask], 0.0))
 
@@ -196,34 +191,18 @@ class FlatteningMutation(MutationOperator):
     def mutate(self, atoms: Atoms) -> Atoms | None:
         if not self.blmin:
             return None
-        prepared = _prepare_mobile_target(self, atoms)
+        prepared = _prepare_mobile_target(self, atoms, unwrap=True)
         if prepared is None:
             return None
         slab, top, pos, atomic_numbers, cell, pbc, tags, mask = prepared
-        if bool(np.any(pbc)):
-            unwrapped = top.copy()
-            unwrapped.set_constraint()
-            gather_atoms_by_tag(
-                unwrapped, skip_tag=periodic_sheet_tag_to_skip(self.system_type)
-            )
-            if not self._policy.slab_is_search_target:
-                unwrap_mobile_cluster_pbc(unwrapped)
-            top = unwrapped
-            pos = top.get_positions()
-        mutant = top.copy()
-        mutant.set_constraint()
 
-        target_tag_vals = np.unique(tags[mask])
-        rigid_moiety_groups: list[np.ndarray] | None = None
-        if (
-            self.use_tags
-            and len(target_tag_vals) >= 2
-            and bool(np.all(target_tag_vals != 0))
-        ):
-            rigid_moiety_groups = [
-                np.flatnonzero(mask & (tags == int(t_val))) for t_val in target_tag_vals
-            ]
+        rigid_moiety_groups = _rigid_moiety_unit_groups(
+            tags, mask, use_tags=self.use_tags, split_core_tag=self.split_core_tag
+        )
         if rigid_moiety_groups is not None:
+            if len(rigid_moiety_groups) < 2:
+                self.last_attempt_count = 0
+                return None
             target_pos = np.array(
                 [np.mean(pos[g], axis=0) for g in rigid_moiety_groups], dtype=float
             )
@@ -238,8 +217,7 @@ class FlatteningMutation(MutationOperator):
         avg_blmin = np.mean(list(self.blmin.values()))
         desired_thickness = max(0.05 * avg_blmin, avg_blmin * self.thickness_factor)
 
-        candidate_positions = []
-        for normal in self._candidate_normals(target_pos, cm, slab):
+        def _apply_normal(normal: np.ndarray) -> tuple[float, np.ndarray]:
             score, flattened = self._build_flatten_candidate(
                 target_pos,
                 cm,
@@ -256,14 +234,21 @@ class FlatteningMutation(MutationOperator):
                     new_positions[grp] += flat_com - orig_com
             else:
                 new_positions[mask] = flattened
-            candidate_positions.append((score, new_positions))
+            return score, new_positions
+
+        candidate_positions = [
+            _apply_normal(normal)
+            for normal in self._candidate_normals(target_pos, cm, slab)
+        ]
 
         candidate_positions.sort(key=lambda item: item[0])
         self.last_attempt_count = 0
-        accept_kwargs = _accept_connected_kwargs(self, slab)
-        use_mic_pin = bool(accept_kwargs["use_mic"]) and bool(np.any(pbc))
+        ctx = _MutationContext.from_operator(self, slab, top)
+        already_gathered = bool(np.any(pbc))
+        use_mic_pin = bool(ctx.use_mic) and already_gathered
         pin_subset = not bool(np.all(mask))
-        for _score, new_positions in candidate_positions:
+
+        def _try_positions(new_positions: np.ndarray) -> Atoms | None:
             self.last_attempt_count += 1
             if pin_subset:
                 new_positions = _pin_subset_contact_atom(
@@ -274,61 +259,69 @@ class FlatteningMutation(MutationOperator):
                     pbc=pbc,
                     use_mic=use_mic_pin,
                 )
-                if tags is not None:
-                    leftover_mask = ~mask
-                    leftover_tags = np.asarray(tags, dtype=int)[leftover_mask]
-                    if leftover_tags.size > 0 and bool(np.all(leftover_tags > 0)):
-                        sub_idx = np.flatnonzero(mask)
-                        for frag_tag in np.unique(leftover_tags):
-                            frag_idx = np.flatnonzero(
-                                leftover_mask
-                                & (np.asarray(tags, dtype=int) == int(frag_tag))
-                            )
-                            raw_d = pos[sub_idx, None, :] - pos[None, frag_idx, :]
-                            if use_mic_pin:
-                                _, d_flat = find_mic(raw_d.reshape(-1, 3), cell, pbc)
-                                d2 = np.square(
-                                    np.asarray(d_flat, dtype=float).reshape(
-                                        len(sub_idx), len(frag_idx)
-                                    )
-                                )
-                            else:
-                                d2 = np.sum(raw_d * raw_d, axis=2)
-                            anchor = int(sub_idx[int(np.argmin(np.min(d2, axis=1)))])
-                            new_positions[frag_idx] += (
-                                new_positions[anchor] - pos[anchor]
-                            )
+            new_positions = ctx.apply_surface_placement(
+                new_positions,
+                parent_pos=pos,
+                movable_mask=mask,
+                mode="seat",
+            )
+            dragged_mask = np.zeros(len(new_positions), dtype=bool)
+            if pin_subset and tags is not None:
+                leftover_mask = ~mask
+                leftover_tags = np.asarray(tags, dtype=int)[leftover_mask]
+                if leftover_tags.size > 0 and bool(np.all(leftover_tags > 0)):
+                    sub_idx = np.flatnonzero(mask)
+                    for frag_tag in np.unique(leftover_tags):
+                        frag_idx = np.flatnonzero(
+                            leftover_mask
+                            & (np.asarray(tags, dtype=int) == int(frag_tag))
+                        )
+                        anchor_local, _ = _closest_atom_pair(
+                            pos[sub_idx],
+                            pos[frag_idx],
+                            cell=cell,
+                            pbc=pbc,
+                            use_mic=use_mic_pin,
+                        )
+                        anchor = int(sub_idx[anchor_local])
+                        new_positions[frag_idx] += new_positions[anchor] - pos[anchor]
+                        dragged_mask[frag_idx] = True
+            if (
+                bool(np.any(dragged_mask))
+                and self._policy.uses_surface
+                and self.test_dist_to_slab
+                and len(slab) > 0
+            ):
+                new_positions = lift_positions_clear_of_slab(
+                    new_positions,
+                    atomic_numbers,
+                    slab,
+                    self.blmin,
+                    surface_normal_axis=self.surface_normal_axis,
+                    movable_mask=mask | dragged_mask,
+                    req_matrix=ctx.slab_req_matrix(),
+                    is_projectable=ctx.is_projectable(check_connectivity=False)
+                    if self.blmin
+                    else False,
+                )
             rms = (
                 np.linalg.norm(new_positions - pos) / max(1, len(new_positions)) ** 0.5
             )
-            if rms <= _IDENTITY_ATOL:
-                continue
-            if self._policy.uses_surface:
-                new_positions = _reanchor_positions_to_slab(
-                    pos,
-                    new_positions,
-                    slab,
-                    self.surface_normal_axis,
-                )
-                if self.test_dist_to_slab and len(slab) > 0:
-                    new_positions = seat_positions_onto_slab(
-                        new_positions,
-                        atomic_numbers,
-                        slab,
-                        self.blmin,
-                        connectivity_factor=_resolve_op_connectivity_factor(self),
-                        surface_normal_axis=self.surface_normal_axis,
-                        movable_mask=mask,
-                    )
-            mutant.set_positions(new_positions, apply_constraint=False)
-            # Only center gas-phase clusters; surface adsorbates must keep
-            # their positions relative to the slab.
-            if not self._policy.uses_surface:
-                mutant.center()
-
-            accepted = _accept_connected_candidate(top, mutant, **accept_kwargs)
+            if rms <= IDENTITY_ATOL:
+                return None
+            accepted = ctx.accept_pos(new_positions, already_gathered=already_gathered)
             if accepted is None:
-                continue
-            return slab + accepted
+                return None
+            return ctx.assemble_offspring(accepted, center_gas=True)
+
+        max_attempts = max(1, int(self.max_inner_attempts))
+        for cand_pos in iter_budgeted_candidates(
+            (cand_pos for _score, cand_pos in candidate_positions),
+            lambda: _apply_normal(_random_unit_vector(self.rng))[1],
+            max_attempts,
+        ):
+            offspring = _try_positions(cand_pos)
+            if offspring is not None:
+                return offspring
 
         return None

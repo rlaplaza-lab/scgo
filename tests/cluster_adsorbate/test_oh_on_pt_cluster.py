@@ -133,7 +133,9 @@ def test_relax_metal_cluster_with_adsorbate_oh_placement_emt() -> None:
     assert info["structure_ok_initial"] is True
     assert info["structure_ok_final"] is True
     nearest_pt = min(range(len(core)), key=lambda idx: relaxed.get_distance(idx, 3))
-    assert_pt_o_distance_reasonable(relaxed, pt_idx=nearest_pt, o_idx=3)
+    # Site-type-first sampling also exercises the 3-fold hollow of the frozen Pt3
+    # triangle, where EMT relaxes Pt-O to ~2.41 A (still inside the 2.52 A cutoff).
+    assert_pt_o_distance_reasonable(relaxed, pt_idx=nearest_pt, o_idx=3, hi=2.5)
 
 
 def _periodic_pt_dimer() -> Atoms:
@@ -200,7 +202,7 @@ def test_relax_with_adsorbate_still_expands_gas_phase_cell() -> None:
     assert not np.isclose(lengths[0], core.get_cell().lengths()[0])
     positions = relaxed.get_positions()
     span = float(np.max(positions.max(axis=0) - positions.min(axis=0)))
-    assert lengths[0] == pytest.approx(span + cfg.cell_margin, abs=1e-6)
+    assert lengths[0] == pytest.approx(span + 2.0 * cfg.cell_margin, abs=1e-6)
 
 
 def test_preplaced_wrong_length_raises() -> None:

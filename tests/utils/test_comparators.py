@@ -16,13 +16,13 @@ from scgo.constants import (
     DEFAULT_REFERENCE_BOND_DIAMETER_A,
     DEFAULT_TS_PAIR_COR_BOND_FRACTION,
 )
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import resolve_neb_mic, resolve_structure_mic
 from scgo.utils.comparators import (
     _SORTED_DIST_FP_ATTR_KEY,
-    _SORTED_DIST_FP_INFO_KEY,
     ComparatorBlocks,
     EnergyAndStructureComparator,
     PureInteratomicDistanceComparator,
@@ -66,8 +66,8 @@ def test_pure_comparator_mic_false_does_not_fold_under_pbc() -> None:
     fp_no = get_sorted_dist_list(a1, mic=False)
     fp_yes = get_sorted_dist_list(a1, mic=True)
     # Without MIC the long in-cell Pt–Pt distance remains ~7.8 Å.
-    assert float(fp_no[78][0]) > 7.0
-    assert float(fp_yes[78][0]) < 1.0
+    assert float(fp_no[(78, 78)][0]) > 7.0
+    assert float(fp_yes[(78, 78)][0]) < 1.0
 
 
 def test_resolve_structure_mic_gas_vs_surface() -> None:
@@ -173,11 +173,13 @@ def test_get_sorted_dist_list() -> None:
     """Test the get_sorted_dist_list function with a simple H2O molecule."""
     atoms = Atoms("H2O", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
     dist_dict = get_sorted_dist_list(atoms)
-    assert 1 in dist_dict  # H
-    assert 8 in dist_dict  # O
-    assert len(dist_dict[1]) == 1  # H-H distance
-    assert len(dist_dict[8]) == 0  # No O-O distance
-    assert math.isclose(dist_dict[1][0], 1.0)
+    assert (1, 1) in dist_dict  # H-H
+    assert (8, 8) not in dist_dict  # single O has no O-O pair
+    assert (1, 8) in dist_dict  # H-O
+    assert len(dist_dict[(1, 1)]) == 1  # H-H distance
+    assert len(dist_dict[(1, 8)]) == 2  # Two H-O distances
+    assert math.isclose(dist_dict[(1, 1)][0], 1.0)
+    assert np.allclose(dist_dict[(1, 8)], [1.0, math.sqrt(2.0)])
 
 
 def test_comparator_identical_structures() -> None:
@@ -239,7 +241,7 @@ def test_sorted_dist_list_cache_hit_on_repeated_looks_like() -> None:
     atoms2.positions[2, 1] += 1e-4
 
     first = get_sorted_dist_list(atoms1)
-    assert _SORTED_DIST_FP_INFO_KEY in atoms1.info
+    assert "_scgo_sorted_dist_fp" not in atoms1.info
     cached_id = id(_fp_store(atoms1)["pair_cor"])
     second = get_sorted_dist_list(atoms1)
     assert second is first
@@ -248,8 +250,8 @@ def test_sorted_dist_list_cache_hit_on_repeated_looks_like() -> None:
     comp = PureInteratomicDistanceComparator()
     assert comp.looks_like(atoms1, atoms2)
     assert comp.looks_like(atoms1, atoms2)
-    assert _SORTED_DIST_FP_INFO_KEY in atoms1.info
-    assert _SORTED_DIST_FP_INFO_KEY in atoms2.info
+    assert "_scgo_sorted_dist_fp" not in atoms1.info
+    assert "_scgo_sorted_dist_fp" not in atoms2.info
 
     # Position change invalidates cache
     atoms1.positions[0, 0] += 0.5
@@ -276,27 +278,35 @@ def test_sorted_dist_list_mic_matches_nested_get_distance() -> None:
 
     # Reference: nested ASE get_distance (legacy path)
     numbers = atoms.numbers
-    ref: dict[int, list] = {}
-    for n in set(numbers):
-        i_un = [i for i, z in enumerate(numbers) if z == n]
+    ref: dict[tuple[int, int], list[float]] = {}
+    unique_z = sorted(int(z) for z in set(numbers))
+    for i_z, z1 in enumerate(unique_z):
+        i_un = [i for i, z in enumerate(numbers) if z == z1]
         d = [
             atoms.get_distance(n1, n2, mic=True)
             for i, n1 in enumerate(i_un)
             for n2 in i_un[i + 1 :]
         ]
         d.sort()
-        ref[n] = d
+        ref[(z1, z1)] = d
+        for z2 in unique_z[i_z + 1 :]:
+            j_un = [i for i, z in enumerate(numbers) if z == z2]
+            d_cross = [
+                atoms.get_distance(n1, n2, mic=True) for n1 in i_un for n2 in j_un
+            ]
+            d_cross.sort()
+            ref[(z1, z2)] = d_cross
 
     assert set(vectorized) == set(ref)
-    for n in ref:
-        assert np.allclose(vectorized[n], ref[n], atol=1e-10)
+    for key in ref:
+        assert np.allclose(vectorized[key], ref[key], atol=1e-10)
 
     # Non-MIC gas-phase fingerprint still works for the same geometry without PBC
     gas = atoms.copy()
     gas.set_pbc(False)
     gas_fp = _compute_sorted_dist_list(gas, mic=False)
-    assert 29 in gas_fp
-    assert len(gas_fp[29]) == 6
+    assert (29, 29) in gas_fp
+    assert len(gas_fp[(29, 29)]) == 6
 
 
 def _with_raw_score(atoms: Atoms, energy: float) -> Atoms:
@@ -382,7 +392,7 @@ def test_n_top_comparator_caches_on_original(n_top: int, expected_slot: int) -> 
     comp = PureInteratomicDistanceComparator(n_top=n_top)
 
     comp.looks_like(atoms, other)
-    assert _SORTED_DIST_FP_INFO_KEY in atoms.info
+    assert "_scgo_sorted_dist_fp" not in atoms.info
     first = _fp_store(atoms, n_top=expected_slot)["pair_cor"]
     comp.looks_like(atoms, other)
     assert _fp_store(atoms, n_top=expected_slot)["pair_cor"] is first
@@ -421,17 +431,18 @@ def test_old_flat_cache_format_gracefully_replaced() -> None:
     """An atoms.info with the old flat-dict cache must not crash; new entry wins."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
     # Simulate old flat-format cache with stale distance
-    atoms.info[_SORTED_DIST_FP_INFO_KEY] = {
+    atoms.info["_scgo_sorted_dist_fp"] = {
         "pair_cor": {78: np.array([9.9])},
         "mic": False,
         "dirty_token": (),
         "content_key": (),
     }
-    # Must not raise and must return a fresh fingerprint
+    # Must not raise and must return a fresh fingerprint without writing back
+    # to atoms.info (cache lives exclusively on private attribute).
     result = get_sorted_dist_list(atoms, mic=False)
-    assert list(result.keys()) == [78]
-    np.testing.assert_allclose(result[78], np.array([2.5]))
-    assert atoms.info[_SORTED_DIST_FP_INFO_KEY] == "cached"
+    assert list(result.keys()) == [(78, 78)]
+    np.testing.assert_allclose(result[(78, 78)], np.array([2.5]))
+    assert _fp_store(atoms, n_top=0)["pair_cor"] is result
 
 
 def _pt4_cluster() -> Atoms:
@@ -520,3 +531,115 @@ def test_block_distance_cache_invalidates_zero_sum_inplace_edit() -> None:
     assert set(refreshed) == set(forced)
     for key in forced:
         assert np.allclose(refreshed[key], forced[key])
+
+
+def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves() -> None:
+    """Non-block production comparator distinguishes heteronuclear geometries (F1)."""
+    from scgo.algorithms.ga_common import resolve_run_uniqueness_comparator
+
+    # All-singleton heteronuclear cluster
+    a1 = Atoms(
+        "PtPdCoAg",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 2.5]],
+    )
+    comp, _settings, blocks = resolve_run_uniqueness_comparator(
+        system_type="gas_cluster",
+        n_atoms=len(a1),
+        surface_config=None,
+        adsorbate_definition=None,
+        comparator_tol=0.05,
+        comparator_pair_cor_max="auto",
+        comparator_component_weights=None,
+        comparator_cross_weight=1.0,
+        comparator_n_top=None,
+        effective_n_top=len(a1),
+        mic=False,
+        symbols=a1.get_chemical_symbols(),
+    )
+    assert blocks is None
+    a2 = a1.copy()
+    a2.positions[3, 2] = 11.5
+    assert comp.looks_like(a1, a2) is False
+    cum_diff, max_diff = comp.get_differences(a1, a2)
+    assert cum_diff > 0.0
+    assert max_diff > 5.0
+
+    # Partial-singleton cluster with identical homonuclear Pt-Pt distance
+    b1 = Atoms(
+        "Pt2CoPd",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.2, 2.0, 0.0], [1.2, 0.0, 2.0]],
+    )
+    comp_b, _, blocks_b = resolve_run_uniqueness_comparator(
+        system_type="gas_cluster",
+        n_atoms=len(b1),
+        surface_config=None,
+        adsorbate_definition=None,
+        comparator_tol=0.05,
+        comparator_pair_cor_max="auto",
+        comparator_component_weights=None,
+        comparator_cross_weight=1.0,
+        comparator_n_top=None,
+        effective_n_top=len(b1),
+        mic=False,
+        symbols=b1.get_chemical_symbols(),
+    )
+    assert blocks_b is None
+    b2 = b1.copy()
+    b2.positions[2, 1] = 8.0
+    b2.positions[3, 2] = 8.0
+    assert comp_b.looks_like(b1, b2) is False
+    b_cum, b_max = comp_b.get_differences(b1, b2)
+    assert b_cum > 0.0
+    assert b_max > 3.0
+
+
+def test_comparator_parameter_guards_and_dedup_cache_marker_strip() -> None:
+    """Reject pair_cor_max <= 0 and n_top < 0; support n_top=0 dedup and strip legacy cache key."""
+    from scgo.utils.helpers import filter_unique_minima, prepare_atoms_for_xyz_export
+
+    with pytest.raises(SCGOValidationError):
+        resolve_pair_cor_max(0.0)
+    with pytest.raises(SCGOValidationError):
+        PureInteratomicDistanceComparator(pair_cor_max=0.0)
+    with pytest.raises(SCGOValidationError, match="n_top"):
+        PureInteratomicDistanceComparator(n_top=-1)
+
+    atoms4 = Atoms(
+        "Pt2OH", positions=[[0, 0, 0], [2.5, 0, 0], [0, 0, 2.0], [0, 0, 3.0]]
+    )
+    unique = filter_unique_minima(
+        [(-1.0, atoms4.copy())], n_top=0, comparator_pair_cor_max="auto"
+    )
+    assert len(unique) == 1
+
+    dirty = atoms4.copy()
+    dirty.info["_scgo_sorted_dist_fp"] = "cached"
+    exported = prepare_atoms_for_xyz_export(dirty)
+    assert "_scgo_sorted_dist_fp" not in exported.info
+
+
+def test_comparators_reject_nan_and_invalid_tolerances(pt2_atoms: Atoms) -> None:
+    comp = PureInteratomicDistanceComparator()
+    bad_atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]])
+    cum_diff, max_diff = comp.get_differences(pt2_atoms, bad_atoms)
+    assert math.isnan(max_diff)
+    assert math.isnan(cum_diff)
+    assert comp.looks_like(pt2_atoms, bad_atoms) is False
+
+    for bad_tol in (float("nan"), -0.1):
+        with pytest.raises(SCGOValidationError):
+            EnergyAndStructureComparator(
+                energy_tolerance=bad_tol,
+                structure_comparator=comp,
+            )
+
+    a1 = pt2_atoms.copy()
+    a2 = pt2_atoms.copy()
+    # Bypass set_tags (which rejects non-finite values) to test comparator guard.
+    a1.info["key_value_pairs"] = {"raw_score": float("nan")}
+    a2.info["key_value_pairs"] = {"raw_score": float("nan")}
+    e_comp = EnergyAndStructureComparator(
+        energy_tolerance=0.1,
+        structure_comparator=comp,
+    )
+    assert e_comp.looks_like(a1, a2) is False

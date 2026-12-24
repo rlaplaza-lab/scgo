@@ -253,3 +253,52 @@ def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
     )
     ts_proj.adjust_forces(st, forces_t)
     assert np.allclose(forces_t.numpy(), forces, atol=1e-12)
+
+
+def test_torchsim_point_group_omits_failed_system_and_preserves_nan() -> None:
+    """Mixed batch retains valid PG systems while omitting failed ones; NaN forces stay NaN."""
+    torch = pytest.importorskip("torch")
+    torch_sim = pytest.importorskip("torch_sim")
+    from scgo.calculators.torchsim_constraints import (
+        build_torchsim_point_group_from_ase_batch,
+    )
+
+    valid_td = _pt4_td_atoms()
+    asymmetric = Atoms(
+        "Pt4",
+        positions=[[0.0, 0.0, 0.0], [2.4, 0.1, 0.0], [0.2, 3.1, 0.4], [1.1, 0.7, 4.2]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+    # All-failing batch returns None.
+    assert (
+        build_torchsim_point_group_from_ase_batch(
+            [asymmetric],
+            point_group="Oh",
+            tol=1e-2,
+            device=torch.device("cpu"),
+        )
+        is None
+    )
+
+    # Mixed batch retains valid_td (system 0) and omits asymmetric (system 1).
+    mixed = build_torchsim_point_group_from_ase_batch(
+        [valid_td, asymmetric],
+        point_group="Td",
+        tol=1e-2,
+        device=torch.device("cpu"),
+    )
+    assert mixed is not None
+    assert mixed.system_idx.tolist() == [0]
+    assert mixed.system_offsets == [0]
+    assert mixed.atomic_numbers == [[78, 78, 78, 78]]
+
+    # Non-finite forces must never be zeroed into false fmax == 0 convergence.
+    state = torch_sim.initialize_state(
+        [valid_td, asymmetric], torch.device("cpu"), torch.float64
+    )
+    forces = torch.full((8, 3), float("nan"), dtype=torch.float64)
+    mixed.adjust_forces(state, forces)
+    assert bool(torch.isnan(forces[:4]).all().item())
+    assert bool(torch.isnan(forces[4:]).all().item())

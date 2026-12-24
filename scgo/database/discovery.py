@@ -12,20 +12,25 @@ import glob
 import os
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ase.data import chemical_symbols
 
 from scgo.database.connection import get_connection
-from scgo.database.registry import get_registry
+from scgo.database.registry import get_registry, resolve_registry_root
 from scgo.database.streaming import relaxed_rows_where_clause
+from scgo.database.sync import database_retry, is_retryable_error
 from scgo.metadata.db_stamp import is_scgo_db
 from scgo.metadata.run_dir import load_run_dir_record, resolve_run_id_from_db_path
 from scgo.utils.helpers import get_cluster_formula, get_composition_counts
 from scgo.utils.logging import get_logger
 from scgo.utils.messages import COULD_NOT_RESOLVE_RUN_ID_FOR_DATABASE
 from scgo.utils.validation import validate_safe_path_segment
+
+if TYPE_CHECKING:
+    from ase_ga.data import DataConnection
 
 logger = get_logger(__name__)
 
@@ -48,33 +53,50 @@ def _build_run_glob_pattern(
     return f"run_*/{nest}{db_filename}"
 
 
-def _first_relaxed_probe(db) -> tuple[Counter[str] | None, object | None]:
-    """``(counts, atoms)`` for the first relaxed row: prefer SQL ``species``, else ``get_atoms``.
+def probe_db_stoichiometry(
+    da: DataConnection,
+    *,
+    require_final_minimum: bool = False,
+    exclude_transition_states: bool = False,
+    fallback_to_atoms: bool = False,
+) -> Counter[str] | None:
+    """Return full-system stoichiometry of the first matching relaxed row.
 
-    Both are ``None`` when no relaxed row exists or the probe fails.
+    Queries SQLite ``species`` first to avoid deserializing full ASE ``Atoms``.
+    Returns an empty :class:`~collections.Counter` when no matching relaxed row
+    exists, or ``None`` if the ``species`` table could not be queried (and
+    ``fallback_to_atoms`` is disabled or also fails).
     """
-    where_sql = relaxed_rows_where_clause()
+    where_sql = relaxed_rows_where_clause(
+        require_final_minimum=require_final_minimum,
+        exclude_transition_states=exclude_transition_states,
+    )
     try:
-        with db.c.managed_connection() as conn:
-            cur = conn.execute(
+        with da.c.managed_connection() as conn:
+            row = conn.execute(
                 f"SELECT id FROM systems WHERE {where_sql} ORDER BY id ASC LIMIT 1"
-            )
-            row = cur.fetchone()
-            rowid = row[0] if row else None
-            if rowid is None:
-                return None, None
+            ).fetchone()
+            if row is None:
+                return Counter()
+            rowid = row[0]
             try:
                 species_rows = conn.execute(
                     "SELECT Z, n FROM species WHERE id = ?", (rowid,)
                 ).fetchall()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as e:
+                if isinstance(e, sqlite3.OperationalError) and is_retryable_error(e):
+                    raise
                 species_rows = []
         if species_rows:
             counts: Counter[str] = Counter()
             for z, n in species_rows:
                 counts[chemical_symbols[int(z)]] += int(n)
-            return counts, None
-        return None, db.get_atoms(rowid)
+            return counts
+        if fallback_to_atoms:
+            atoms = da.get_atoms(rowid)
+            if atoms:
+                return get_composition_counts(atoms.get_chemical_symbols())
+        return None
     except (
         AttributeError,
         IndexError,
@@ -82,8 +104,19 @@ def _first_relaxed_probe(db) -> tuple[Counter[str] | None, object | None]:
         TypeError,
         ValueError,
     ) as e:
-        logger.warning("Failed relaxed-candidate probe: %s", e)
-        return None, None
+        if isinstance(e, sqlite3.OperationalError) and is_retryable_error(e):
+            raise
+        if fallback_to_atoms:
+            logger.warning("Failed relaxed-candidate probe: %s", e)
+        return None
+
+
+def _run_ancestor_dir(db_path: Path, run_id: str) -> Path | None:
+    """Return the ancestor directory of ``db_path`` whose name matches ``run_id``."""
+    for parent in db_path.parents:
+        if parent.name == run_id:
+            return parent
+    return None
 
 
 def _filter_by_composition(
@@ -98,25 +131,28 @@ def _filter_by_composition(
     target_counts = get_composition_counts(composition)
     target_formula = get_cluster_formula(composition)
     filtered: list[Path] = []
-    # Cache (formula, path_key) per run_id to avoid re-reading metadata.json.
+    # Cache (formula, path_key) per actual run directory path so shared
+    # campaign run_ids under different *_searches directories never collide.
     run_record_cache: dict[str, tuple[str | None, str | None]] = {}
 
     for db_path in db_files:
         try:
             run_id = resolve_run_id_from_db_path(str(db_path), base_dir=str(base_dir))
             if run_id:
-                if run_id not in run_record_cache:
+                run_dir = _run_ancestor_dir(db_path, run_id) or (base_dir / run_id)
+                cache_key = str(run_dir)
+                if cache_key not in run_record_cache:
                     try:
-                        record = load_run_dir_record(str(base_dir / run_id))
+                        record = load_run_dir_record(cache_key)
                     except (KeyError, TypeError, OSError) as exc:
                         logger.debug(
-                            "Ignoring unreadable run record for %s: %s", run_id, exc
+                            "Ignoring unreadable run record for %s: %s", cache_key, exc
                         )
                         record = None
-                    run_record_cache[run_id] = (
+                    run_record_cache[cache_key] = (
                         (record.formula, record.path_key) if record else (None, None)
                     )
-                known_formula, known_path_key = run_record_cache[run_id]
+                known_formula, known_path_key = run_record_cache[cache_key]
                 # Only short-circuit when both formula AND component-aware path_key
                 # match target_formula; surface/slab runs carry mobile-only formula
                 # (e.g. Pt5) alongside a distinct path_key (e.g. Pt5_on_Cu111) and
@@ -129,18 +165,16 @@ def _filter_by_composition(
                     filtered.append(db_path)
                     continue
 
-            with get_connection(db_path) as db:
-                cand_counts, first_candidate = _first_relaxed_probe(db)
+            def _probe_db_comp(_db_path: Path = db_path) -> Counter[str] | None:
+                with get_connection(_db_path) as db:
+                    return probe_db_stoichiometry(db, fallback_to_atoms=True)
 
-                if cand_counts is None:
-                    if not first_candidate:
-                        continue
-                    cand_counts = get_composition_counts(
-                        first_candidate.get_chemical_symbols()  # type: ignore[attr-defined]
-                    )
-
-                if cand_counts == target_counts:
-                    filtered.append(db_path)
+            cand_counts = database_retry(
+                _probe_db_comp,
+                operation_name=f"probe composition for {db_path}",
+            )
+            if cand_counts and cand_counts == target_counts:
+                filtered.append(db_path)
 
         except (
             sqlite3.DatabaseError,
@@ -186,17 +220,23 @@ def discover_db_files(
     seen_glob: set[str] = set()
 
     if merge_registry and pattern is None and filename == "*.db":
-        registry = get_registry(root)
-        registry_files = registry.find_databases(
+        registry_root = resolve_registry_root(root)
+        registry = get_registry(registry_root)
+        registry_files_all = registry.find_databases(
             composition=composition,
             run_id=run_id,
         )
-        logger.debug("Registry found %d databases", len(registry_files))
-        for reg_path in registry_files:
+        registry_files: list[Path] = []
+        for reg_path in registry_files_all:
             try:
-                seen_glob.add(str(reg_path.resolve()))
+                reg_resolved = reg_path.resolve()
             except OSError:
                 continue
+            if not reg_resolved.is_relative_to(root_resolved):
+                continue
+            seen_glob.add(str(reg_resolved))
+            registry_files.append(reg_path)
+        logger.debug("Registry found %d databases", len(registry_files))
         if path_filter is not None:
             registry_files = [p for p in registry_files if path_filter(p)]
         filtered = (
@@ -281,59 +321,12 @@ def discover_db_files(
     return list(by_resolved.values())
 
 
-class DatabaseDiscovery:
-    """Service for discovering and indexing database files."""
-
-    def __init__(self, base_dir: str | Path):
-        """Initialize database discovery.
-
-        Args:
-            base_dir: Base directory to search (usually output directory)
-        """
-        self.base_dir = Path(base_dir)
-        logger.debug("Initialized DatabaseDiscovery for %s", self.base_dir)
-
-    def find_databases(
-        self,
-        composition: list[str] | None = None,
-        run_id: str | None = None,
-        db_filename: str = "*.db",
-    ) -> list[Path]:
-        """Find databases matching criteria.
-
-        Registry hits are always merged with a ``run_*/**/`` filesystem scan so a
-        DB on disk that is not yet registered is still found.
-        """
-        return discover_db_files(
-            self.base_dir,
-            db_filename=db_filename,
-            run_id=run_id,
-            composition=composition,
-            merge_registry=True,
-            require_scgo=True,
-            nested_under_run=True,
-        )
-
-
-def list_discovered_db_paths_with_run(
+def annotate_db_paths_with_run(
     base_dir: str | Path,
-    *,
-    composition: list[str] | None = None,
-    db_filename: str | None = None,
+    db_paths: Sequence[str | Path],
 ) -> list[tuple[str, str | None]]:
-    """List DB paths via :class:`~scgo.database.discovery.DatabaseDiscovery` with run parsed from layout.
-
-    Returns tuples ``(absolute_path, run_id)``. ``run_id`` is ``None`` if the path
-    is not under a recognizable ``run_*`` directory.
-    """
+    """Return ``(abspath, run_id)`` tuples, warning when ``run_id`` is absent."""
     base_s = os.path.abspath(str(base_dir))
-    discovery = DatabaseDiscovery(base_s)
-    filename_pattern = db_filename if db_filename else "*.db"
-    db_paths = discovery.find_databases(
-        composition=composition,
-        db_filename=filename_pattern,
-    )
-
     out: list[tuple[str, str | None]] = []
     for db_path in db_paths:
         db_path_str = os.path.abspath(str(db_path))
@@ -346,3 +339,27 @@ def list_discovered_db_paths_with_run(
             )
         out.append((db_path_str, run_id))
     return out
+
+
+def list_discovered_db_paths_with_run(
+    base_dir: str | Path,
+    *,
+    composition: list[str] | None = None,
+    db_filename: str | None = None,
+) -> list[tuple[str, str | None]]:
+    """List SCGO DB paths via :func:`discover_db_files` with run parsed from layout.
+
+    Returns tuples ``(absolute_path, run_id)``. ``run_id`` is ``None`` if the path
+    is not under a recognizable ``run_*`` directory.
+    """
+    base_s = os.path.abspath(str(base_dir))
+    filename_pattern = db_filename if db_filename else "*.db"
+    db_paths = discover_db_files(
+        base_s,
+        db_filename=filename_pattern,
+        composition=composition,
+        merge_registry=True,
+        require_scgo=True,
+        nested_under_run=True,
+    )
+    return annotate_db_paths_with_run(base_s, db_paths)

@@ -130,14 +130,10 @@ def test_register_database_best_effort_handles_bad_atoms_template(tmp_path):
     # so create the (empty) db file that the registration recorded.
     db_path.touch()
 
-    # Trial-level registry should now contain the entry (composition may be None)
-    trial_registry = get_registry(trial_dir)
-    entries = trial_registry.find_databases()
-    assert any(Path(p).resolve() == db_path.resolve() for p in entries)
-
-    # Also ensure the registry under the base tmp_path did not accidentally gain it
+    # Under the unified registry root policy, a run_* trial dir registers into
+    # its parent output directory so discover_db_files(tmp_path) gets a hit.
     base_entries = reg.find_databases()
-    assert all(p.resolve().name != db_path.name for p in base_entries)
+    assert any(Path(p).resolve() == db_path.resolve() for p in base_entries)
 
 
 def test_registry_eviction_and_clear(tmp_path):
@@ -226,3 +222,47 @@ def test_setup_database_context_manager(tmp_path, pt2_atoms):
     # After exiting the context, DB should be readable and contain the relaxed row
     with get_connection(tmp_path / "cm.db") as da2:
         assert len(da2.get_all_relaxed_candidates()) == 1
+
+
+def test_registry_root_non_searches_dir_and_bounded_ref_memory(
+    tmp_path: Path,
+) -> None:
+    """Registry hits work outside *_searches dirs; max_structures caps rows without raw_score."""
+    from ase import Atoms
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.database.connection import close_data_connection
+    from scgo.database.discovery import discover_db_files
+    from scgo.database.helpers import load_reference_structures, setup_database
+    from scgo.database.registry import clear_registry
+
+    clear_registry()
+    try:
+        run_dir = tmp_path / "run_001"
+        run_dir.mkdir()
+        tmpl = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        da = setup_database(
+            run_dir, "ga_go.db", tmpl, initial_candidate=tmpl, run_id="run_001"
+        )
+        close_data_connection(da)
+        db_file = run_dir / "ga_go.db"
+        # Insert 10 final rows without raw_score (energy column only).
+        with connect(str(db_file)) as db:
+            for idx in range(10):
+                a = tmpl.copy()
+                a.positions[1, 0] += 0.01 * idx
+                a.calc = SinglePointCalculator(a, energy=-10.0 - idx)
+                db.write(a, relaxed=True, final_unique_minimum=True)
+
+        found = discover_db_files(tmp_path, merge_registry=True)
+        assert any(p.resolve() == db_file.resolve() for p in found)
+
+        refs = load_reference_structures(
+            "run_*/*.db",
+            composition=["Pt", "Pt"],
+            max_structures=3,
+            base_dir=tmp_path,
+        )
+        assert len(refs) == 3
+    finally:
+        clear_registry()

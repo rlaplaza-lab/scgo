@@ -54,12 +54,34 @@ def resolve_torch_device(
     if device is None:
         if torch.cuda.is_available():
             return "cuda"
-        if allow_mps and torch.backends.mps.is_available():
+        mps_backend = getattr(torch.backends, "mps", None)
+        if allow_mps and mps_backend is not None and mps_backend.is_available():
             return "mps"
         return "cpu"
 
     selected = _normalize_device_str(device)
     if _is_supported(selected, allow_mps=allow_mps):
+        if selected == "cuda" or selected.startswith("cuda:"):
+            if not torch.cuda.is_available():
+                raise SCGOConfigurationError(
+                    f"{backend_name}: requested device {selected!r}, "
+                    "but CUDA is not available."
+                )
+            if selected.startswith("cuda:"):
+                idx = int(selected.split(":", 1)[1])
+                count = int(torch.cuda.device_count())
+                if idx >= count:
+                    raise SCGOConfigurationError(
+                        f"{backend_name}: requested device {selected!r}, "
+                        f"but only {count} CUDA device(s) available."
+                    )
+        elif selected in ("mps", "mps:0"):
+            mps_backend = getattr(torch.backends, "mps", None)
+            if mps_backend is None or not mps_backend.is_available():
+                raise SCGOConfigurationError(
+                    f"{backend_name}: requested device {selected!r}, "
+                    "but MPS is not available."
+                )
         return selected
 
     raise SCGOValidationError(
@@ -68,3 +90,41 @@ def resolve_torch_device(
         + (", or mps" if allow_mps else "")
         + "."
     )
+
+
+def normalize_torch_dtype_name(dtype: object, *, label: str = "torch") -> str:
+    """Validate and normalize a dtype or string to ``'float32'`` or ``'float64'``."""
+    name = str(dtype).removeprefix("torch.").strip().lower()
+    if name not in {"float32", "float64"}:
+        raise SCGOValidationError(
+            f"Unsupported {label} dtype {dtype!r}; expected float32 or float64."
+        )
+    return name
+
+
+def resolve_torch_dtype(dtype: object, *, label: str = "torch") -> Any:
+    """Resolve a torch dtype or ``'float32'``/``'float64'`` string to a ``torch.dtype``."""
+    if torch is None:
+        raise SCGOConfigurationError(
+            f"{label}: PyTorch is not installed. "
+            "Install an MLIP extra (e.g. pip install 'scgo[mace]', "
+            "'scgo[uma]', or 'scgo[upet]')."
+        )
+    if isinstance(dtype, torch.dtype) and dtype in (torch.float32, torch.float64):
+        return dtype
+    name = normalize_torch_dtype_name(dtype, label=label)
+    return torch.float64 if name == "float64" else torch.float32
+
+
+def normalize_pbc_tensor(raw_pbc: Any, n_systems: int, device: Any) -> Any:
+    """Normalize scalar/1D/2D ``pbc`` into a ``(n_systems, 3)`` boolean tensor."""
+    pbc = torch.as_tensor(raw_pbc, dtype=torch.bool, device=device)
+    if pbc.ndim == 0:
+        return pbc.reshape(1, 1).expand(n_systems, 3)
+    if pbc.ndim == 1:
+        if pbc.numel() == 1:
+            return pbc.reshape(1, 1).expand(n_systems, 3)
+        return pbc[:3].unsqueeze(0).expand(n_systems, 3)
+    if pbc.ndim == 2 and pbc.shape[0] == 1 and n_systems > 1:
+        return pbc[:, :3].expand(n_systems, 3)
+    return pbc

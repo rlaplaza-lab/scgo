@@ -128,6 +128,7 @@ NON_TEMPLATE_MIN_FRACTION = 0.25
 _FIND_SMALLER_CANDIDATES_CACHE_VERSION = 4
 _MAX_CANDIDATES_PER_FORMULA = 10000
 _MAX_VALID_SEED_COMBINATIONS = 200
+_SYMMETRY_SEED_SCREEN_LIMIT = 128
 _COMPOSITION_CACHE_NS = "composition"
 
 # Exact-match reuse tier scaling (mirrors SEED_* for the bounded additive tier)
@@ -166,6 +167,8 @@ TEMPLATE_DIVERSITY_BOOST_FACTOR = 0.15
 LINEAR_GEOMETRY_TOLERANCE = 1e-4  # Tolerance for linear geometry detection
 POSITION_COMPARISON_TOLERANCE_FACTOR = 0.05  # 5% of bond length for position comparison
 CONNECTIVITY_SUGGESTION_BUFFER = 1.05  # Buffer for connectivity factor suggestions
+SURFACE_ANCHOR_COORDINATION_FACTOR = 1.30  # Covalent-radii cutoff for anchor CN
+TEMPLATE_NN_COORDINATION_FACTOR = 1.22  # Nearest-neighbor cutoff for template CN
 
 # Physical and computational
 PACKING_EFFICIENCY_FCC_HCP = 0.74  # FCC/HCP packing efficiency

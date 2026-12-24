@@ -12,13 +12,20 @@ from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
 )
-from scgo.cluster_adsorbate.helpers import resolve_fragment_anchor_and_bond_axis
+from scgo.cluster_adsorbate.helpers import (
+    resolve_fragment_anchor_and_bond_axis,
+    resolve_fragment_local_anchor_and_bond_axis,
+)
 from scgo.cluster_adsorbate.placement import (
     place_fragment_on_cluster,
     place_fragments_on_core,
 )
 from scgo.cluster_adsorbate.sites import get_or_compute_surface_site_candidates
-from scgo.constants import DEFAULT_SYMMETRY_TOL
+from scgo.constants import (
+    DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+)
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization import (
     BatchInitPlan,
@@ -29,27 +36,18 @@ from scgo.initialization import (
     reset_init_diagnostics,
 )
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
-from scgo.metadata.atoms import set_tags
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
     resolve_adsorbate_fragments,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import format_count_summary
 from scgo.utils.rng_helpers import create_child_rng
-from scgo.utils.site_counts import record_site_type
+from scgo.utils.site_counts import record_site_types, stamp_site_metadata
 
 logger = get_logger(__name__)
-
-
-def _stamp_site_metadata(combined: Atoms, site_types: list[str]) -> None:
-    if site_types:
-        set_tags(
-            combined,
-            adsorbate_site_types_json=site_types,
-            adsorbate_site_type=site_types[-1],
-        )
 
 
 def _place_fragments_on_core(
@@ -93,7 +91,7 @@ def _place_fragments_on_core(
     if placed is None:
         return None
     combined, site_types = placed
-    _stamp_site_metadata(combined, site_types)
+    stamp_site_metadata(combined, site_types=site_types)
     return combined, site_types
 
 
@@ -103,7 +101,7 @@ def build_adsorbate_only_cluster(
     cluster_adsorbate_config: ClusterAdsorbateConfig | None,
     *,
     adsorbate_definition: AdsorbateDefinition | None = None,
-    max_placement_attempts: int = 200,
+    max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
     batch_site_counts: dict[str, int] | None = None,
     placement_metadata: dict[str, str] | None = None,
 ) -> Atoms | None:
@@ -127,26 +125,29 @@ def build_adsorbate_only_cluster(
         else (0, None)
     )
 
-    first = fragment_templates[0].copy()
+    first = copy_atoms(fragment_templates[0])
     first.center()
     if len(fragment_templates) == 1:
         return first
 
     for _ in range(max_placement_attempts):
-        combined = first.copy()
+        combined = copy_atoms(first)
         site_core = combined
         within_structure_site_counts: dict[str, int] = {}
         site_types: list[str] = []
         all_ok = True
         for frag_tmpl in fragment_templates[1:]:
             frag_metadata: dict[str, str] = {}
+            eff_anchor, eff_bond_axis = resolve_fragment_local_anchor_and_bond_axis(
+                frag_tmpl, anchor, bond_axis
+            )
             placed = place_fragment_on_cluster(
                 site_core,
                 frag_tmpl,
                 rng,
                 ca,
-                anchor_index=anchor,
-                bond_axis=None if len(frag_tmpl) == 1 else bond_axis,
+                anchor_index=eff_anchor,
+                bond_axis=eff_bond_axis,
                 site_core=site_core,
                 clash_atoms=combined,
                 within_structure_site_counts=within_structure_site_counts,
@@ -160,9 +161,9 @@ def build_adsorbate_only_cluster(
             combined = combine_core_adsorbate(combined, placed)
             site_core = combined
         if all_ok:
-            _stamp_site_metadata(combined, site_types)
+            stamp_site_metadata(combined, site_types=site_types)
             if site_types:
-                record_site_type(batch_site_counts, site_types[-1])
+                record_site_types(batch_site_counts, site_types)
                 if placement_metadata is not None:
                     placement_metadata["site_types"] = ",".join(site_types)
                     placement_metadata["site_type"] = site_types[-1]
@@ -183,7 +184,7 @@ def build_hierarchical_core_fragment_cluster(
     *,
     cluster_init_vacuum: float = 8.0,
     init_mode: str = "smart",
-    max_placement_attempts: int = 200,
+    max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
     batch_site_counts: dict[str, int] | None = None,
     placement_metadata: dict[str, str] | None = None,
     plan: BatchInitPlan | None = None,
@@ -192,6 +193,7 @@ def build_hierarchical_core_fragment_cluster(
     verbosity: int = 1,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     fixed_core: Atoms | None = None,
 ) -> Atoms | None:
     """Build core cluster, place rigid fragment(s), return gas-phase structure.
@@ -244,7 +246,7 @@ def build_hierarchical_core_fragment_cluster(
     )
     for _ in range(outer_attempts):
         if fixed_core is not None:
-            core = fixed_core.copy()
+            core = copy_atoms(fixed_core)
         else:
             core = create_initial_cluster(
                 list(core_list),
@@ -258,6 +260,7 @@ def build_hierarchical_core_fragment_cluster(
                 verbosity=verbosity,
                 target_point_group=target_point_group,
                 symmetry_tol=symmetry_tol,
+                symmetry_rmsd_max=symmetry_rmsd_max,
             )
             core = reorder_cluster_to_composition(core, core_list)
         placed = _place_fragments_on_core(
@@ -275,6 +278,7 @@ def build_hierarchical_core_fragment_cluster(
             continue
 
         combined, site_types = placed
+        record_site_types(batch_site_counts, site_types)
         if placement_metadata is not None and site_types:
             placement_metadata["site_types"] = ",".join(site_types)
             placement_metadata["site_type"] = site_types[-1]
@@ -296,13 +300,14 @@ def build_hierarchical_core_fragment_cluster_batch(
     cluster_init_vacuum: float = 8.0,
     init_mode: str = "smart",
     n_structures: int = 1,
-    max_placement_attempts: int = 200,
+    max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
     batch_site_counts: dict[str, int] | None = None,
     n_jobs: int | None = None,
     plan: BatchInitPlan | None = None,
     verbosity: int = 1,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
     fixed_core: Atoms | None = None,
     sites_per_core: int = 1,
 ) -> list[Atoms]:
@@ -366,7 +371,7 @@ def build_hierarchical_core_fragment_cluster_batch(
                 f"fixed_core symbols {fixed_core.get_chemical_symbols()} do not match "
                 f"expected core composition {core_list}."
             )
-        cores = [fixed_core.copy() for _ in range(n_structures)]
+        cores = [copy_atoms(fixed_core) for _ in range(n_structures)]
     else:
         sites_k = max(1, int(sites_per_core))
         n_unique_cores = max(1, (n_structures + sites_k - 1) // sites_k)
@@ -378,6 +383,10 @@ def build_hierarchical_core_fragment_cluster_batch(
                 vacuum=cluster_init_vacuum,
                 previous_search_glob=previous_search_glob,
                 mode=init_mode,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+                symmetry_rmsd_max=symmetry_rmsd_max,
+                verbosity=verbosity,
             )
         unique_cores = create_initial_cluster_batch(
             composition=list(core_list),
@@ -392,8 +401,11 @@ def build_hierarchical_core_fragment_cluster_batch(
             verbosity=verbosity,
             target_point_group=target_point_group,
             symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
         )
-        cores = [c.copy() for c in unique_cores for _ in range(sites_k)][:n_structures]
+        cores = [copy_atoms(c) for c in unique_cores for _ in range(sites_k)][
+            :n_structures
+        ]
 
     results: list[Atoms] = []
     placement_rng = create_child_rng(rng)
@@ -405,7 +417,11 @@ def build_hierarchical_core_fragment_cluster_batch(
         if core is None:
             if extra_cores >= max_extra_cores:
                 break
-            assert plan is not None
+            if plan is None:
+                raise SCGORuntimeError(
+                    "build_hierarchical_core_fragment_cluster_batch: missing "
+                    "BatchInitPlan during fresh-core retry."
+                )
             core = create_initial_cluster(
                 list(core_list),
                 rng=placement_rng,
@@ -418,6 +434,7 @@ def build_hierarchical_core_fragment_cluster_batch(
                 verbosity=verbosity,
                 target_point_group=target_point_group,
                 symmetry_tol=symmetry_tol,
+                symmetry_rmsd_max=symmetry_rmsd_max,
             )
             extra_cores += 1
         if fixed_core is None:
@@ -437,7 +454,7 @@ def build_hierarchical_core_fragment_cluster_batch(
             continue
         combined, site_types = placed
         if site_types:
-            record_site_type(batch_site_counts, site_types[-1])
+            record_site_types(batch_site_counts, site_types)
         results.append(combined)
 
     if len(results) < n_structures:

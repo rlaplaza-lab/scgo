@@ -21,7 +21,6 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.calculators.singlepoint import SinglePointCalculator
-from ase.constraints import FixAtoms as ASEFixAtoms
 from ase.constraints import FixBondLengths as ASEFixBondLengths
 from ase.geometry import wrap_positions
 from ase.optimize.optimize import Optimizer
@@ -35,6 +34,7 @@ from scgo.constants import (
     MIN_ATOMIC_DISTANCE_WARNING,
     PENALTY_ENERGY,
     SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+    get_composition_counts,
     is_auto_sentinel,
 )
 from scgo.exceptions import (
@@ -42,22 +42,30 @@ from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
 )
-from scgo.initialization.atomic_radii import covalent_radii_array
 from scgo.metadata.atoms import (
     get_tag,
     get_tags,
     set_tags,
 )
+from scgo.utils.combine_atoms import copy_atoms as copy_atoms
 from scgo.utils.comparators import (
     ComparatorBlocks,
     PureInteratomicDistanceComparator,
+    _resolve_fingerprint_window,
     resolve_pair_cor_max,
 )
-from scgo.utils.composition import get_composition_counts
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
-from scgo.utils.geometry_math import pairwise_distances
 from scgo.utils.logging import get_logger
-from scgo.utils.validation import validate_safe_path_segment
+from scgo.utils.validation import (
+    extract_fixatoms_indices as extract_fixatoms_indices,
+)
+from scgo.utils.validation import (
+    normalize_atom_index as normalize_atom_index,
+)
+from scgo.utils.validation import (
+    validate_positive,
+    validate_safe_path_segment,
+)
 
 logger = get_logger(__name__)
 
@@ -68,18 +76,6 @@ def finite_float_or_none(value: Any) -> float | None:
         return None
     val = float(value)
     return val if math.isfinite(val) else None
-
-
-def _extract_fixatoms_indices(atoms: Atoms) -> set[int]:
-    """Return normalized ``0 <= idx < len(atoms)`` indices frozen by ``FixAtoms``."""
-    n = len(atoms)
-    if n == 0:
-        return set()
-    out: set[int] = set()
-    for constraint in atoms.constraints:
-        if isinstance(constraint, ASEFixAtoms):
-            out.update(int(i) % n for i in constraint.get_indices())
-    return out
 
 
 def _assign_penalty_energy(atoms: Atoms) -> float:
@@ -95,6 +91,7 @@ def _assign_penalty_energy(atoms: Atoms) -> float:
         atoms,
         potential_energy=PENALTY_ENERGY,
         raw_score=-PENALTY_ENERGY,
+        relax_converged=False,
     )
     zero_forces = np.zeros((len(atoms), 3), dtype=np.float64)
     atoms.calc = SinglePointCalculator(atoms, energy=PENALTY_ENERGY, forces=zero_forces)
@@ -228,6 +225,7 @@ def perform_local_relaxation(
     surface_mode: bool = False,
     n_slab: int = 0,
     preserve_frame: bool = False,
+    assign_penalty_on_non_finite: bool = True,
 ) -> float:
     """Performs a local structure relaxation on an ASE Atoms object.
 
@@ -257,34 +255,43 @@ def perform_local_relaxation(
     )
 
     try:
-        positions = atoms.get_positions()
-        if len(positions) > 1 and int(steps) > 0:
-            use_mic = bool(np.any(atoms.get_pbc()))
-            dist_mat = pairwise_distances(
-                positions,
-                cell=atoms.get_cell(),
-                pbc=atoms.get_pbc(),
-                use_mic=use_mic,
+        if len(atoms) > 1 and int(steps) > 0:
+            from scgo.utils.geometric_prefilter import min_close_contact_distance
+
+            min_bad = min_close_contact_distance(
+                atoms,
+                n_slab=int(n_slab) if surface_mode else 0,
+                max_warning_dist=MIN_ATOMIC_DISTANCE_WARNING,
             )
-            radii = covalent_radii_array(atoms.get_chemical_symbols())
-            pair_cov_half = 0.5 * (radii[:, None] + radii[None, :])
-            thresholds = np.minimum(MIN_ATOMIC_DISTANCE_WARNING, pair_cov_half)
-            i_idx, j_idx = np.triu_indices(len(positions), k=1)
-            pair_dists = dist_mat[i_idx, j_idx]
-            too_close = pair_dists < thresholds[i_idx, j_idx]
-            if bool(np.any(too_close)):
-                min_distance = float(np.min(pair_dists[too_close]))
+            if min_bad is not None:
                 logger.warning(
-                    "Atoms dangerously close (min distance: %.3f Å)", min_distance
+                    "Atoms dangerously close (min distance: %.3f Å)", min_bad
                 )
                 logger.warning(
                     "This may cause numerical issues with some calculators (especially EMT)"
                 )
+        converged: bool | None = None
+        nsteps = 0
         if dyn is not None:
-            dyn.run(fmax=fmax, steps=steps)
-        energy = atoms.get_potential_energy()
+            converged = bool(dyn.run(fmax=fmax, steps=steps))
+            nsteps = int(getattr(dyn, "nsteps", 0))
+        energy = float(atoms.get_potential_energy())
+        if not math.isfinite(energy):
+            if assign_penalty_on_non_finite:
+                logger.warning(
+                    "Local relaxation produced non-finite energy (%r); assigning penalty energy.",
+                    energy,
+                )
+                return _assign_penalty_energy(atoms)
+            set_tags(atoms, relaxation_steps=nsteps)
+            if converged is not None:
+                set_tags(atoms, relax_converged=False)
+            return energy
         forces = ensure_float64_forces(atoms)
-        if center_after_relax and not preserve_frame:
+        final_fmax = (
+            float(np.linalg.norm(forces, axis=1).max()) if len(forces) > 0 else 0.0
+        )
+        if center_after_relax and not surface_mode and not preserve_frame:
             canonicalize_relaxed_for_storage(atoms)
         elif surface_mode:
             canonicalize_relaxed_for_storage(
@@ -296,7 +303,16 @@ def perform_local_relaxation(
         elif not preserve_frame and np.any(atoms.get_pbc()):
             atoms.wrap()
 
-        set_tags(atoms, potential_energy=energy, raw_score=-energy)
+        tag_kwargs: dict[str, Any] = {
+            "potential_energy": energy,
+            "raw_score": -energy,
+            "relaxation_steps": nsteps,
+        }
+        if math.isfinite(final_fmax):
+            tag_kwargs["final_fmax"] = final_fmax
+        if converged is not None:
+            tag_kwargs["relax_converged"] = converged
+        set_tags(atoms, **tag_kwargs)
 
         atoms.calc = SinglePointCalculator(atoms, energy=energy, forces=forces)
 
@@ -351,22 +367,6 @@ def ensure_float64_forces(atoms: Atoms) -> np.ndarray:
         atoms.calc.results["forces"] = forces_f64
 
     return forces_f64
-
-
-def copy_atoms(atoms: Atoms) -> Atoms:
-    """Copy ``Atoms`` with nested ``info`` dicts isolated from the source.
-
-    ASE's ``Atoms.copy()`` shallow-copies ``info``, so nested ``key_value_pairs``
-    remain shared. TorchSim single-points then write ``raw_score`` into those
-    shared dicts and corrupt minima used by later NEB pairs. Always use this
-    helper when an Atoms object may receive calculator tag writes.
-    """
-    out = atoms.copy()
-    out.info = dict(out.info)
-    tags = out.info.get("key_value_pairs")
-    if isinstance(tags, dict):
-        out.info["key_value_pairs"] = dict(tags)
-    return out
 
 
 @contextlib.contextmanager
@@ -428,6 +428,7 @@ def prepare_atoms_for_xyz_export(atoms: Atoms) -> Atoms:
     out.calc = None
     if "tags" in out.arrays:
         del out.arrays["tags"]
+    out.info.pop("_scgo_sorted_dist_fp", None)
     out.set_constraint([])
     if isinstance(out.info.get("key_value_pairs"), dict):
         # Decode ``"j:..."`` SQLite scalar strings into native JSON objects so
@@ -577,22 +578,19 @@ def get_system_path_key(
         ads = list(ads_def.adsorbate_symbols)
         if core:
             parts.append(get_cluster_formula(core))
-        lengths = list(ads_def.adsorbate_fragment_lengths)
+        lengths = ads_def.effective_fragment_lengths
         if ads:
-            if lengths:
-                if sum(lengths) != len(ads):
-                    raise SCGOValidationError(
-                        "adsorbate_fragment_lengths must sum to "
-                        f"len(adsorbate_symbols) ({len(ads)}), got {lengths}."
-                    )
-                offset = 0
-                for length in lengths:
-                    frag = ads[offset : offset + length]
-                    if frag:
-                        parts.append(get_ordered_formula(frag))
-                    offset += length
-            else:
-                parts.append(get_ordered_formula(ads))
+            if sum(lengths) != len(ads):
+                raise SCGOValidationError(
+                    "adsorbate_fragment_lengths must sum to "
+                    f"len(adsorbate_symbols) ({len(ads)}), got {lengths}."
+                )
+            offset = 0
+            for length in lengths:
+                frag = ads[offset : offset + length]
+                if frag:
+                    parts.append(get_ordered_formula(frag))
+                offset += length
         elif not core:
             formula = get_cluster_formula([str(s) for s in composition])
             if formula:
@@ -648,23 +646,8 @@ def resolve_imag_freq_threshold(
 ) -> float:
     """Resolve explicit numeric ``imag_freq_threshold`` or mass-scaled ``'auto'``."""
     if not is_auto_sentinel(imag_freq_threshold, include_none=True):
-        if isinstance(imag_freq_threshold, bool):
-            raise SCGOValidationError(
-                "imag_freq_threshold must be a non-negative float or 'auto', got bool."
-            )
-        try:
-            val = float(imag_freq_threshold)  # type: ignore[arg-type]
-        except (TypeError, ValueError) as exc:
-            raise SCGOValidationError(
-                "imag_freq_threshold must be a non-negative float or 'auto', "
-                f"got {imag_freq_threshold!r}."
-            ) from exc
-        if not math.isfinite(val) or val < 0.0:
-            raise SCGOValidationError(
-                "imag_freq_threshold must be a finite non-negative float or 'auto', "
-                f"got {imag_freq_threshold!r}."
-            )
-        return val
+        validate_positive("imag_freq_threshold", imag_freq_threshold, strict=False)  # type: ignore[arg-type]
+        return float(imag_freq_threshold)  # type: ignore[arg-type]
     eff_masses = masses
     if eff_masses is None and atoms is not None and len(atoms) > 0:
         all_m = atoms.get_masses()
@@ -680,28 +663,36 @@ def resolve_energy_tolerance(
 ) -> float:
     """Resolve explicit numeric ``energy_tolerance`` or second-order ``(fmax, N_mobile)``-coupled ``'auto'``."""
     if not is_auto_sentinel(energy_tolerance, include_none=True):
-        if isinstance(energy_tolerance, bool):
-            raise SCGOValidationError(
-                "energy_tolerance must be a positive float or 'auto', got bool."
-            )
-        try:
-            val = float(energy_tolerance)  # type: ignore[arg-type]
-        except (TypeError, ValueError) as exc:
-            raise SCGOValidationError(
-                "energy_tolerance must be a positive float or 'auto', "
-                f"got {energy_tolerance!r}."
-            ) from exc
-        if not math.isfinite(val) or val <= 0.0:
-            raise SCGOValidationError(
-                "energy_tolerance must be a finite positive float or 'auto', "
-                f"got {energy_tolerance!r}."
-            )
-        return val
+        validate_positive("energy_tolerance", energy_tolerance, strict=True)  # type: ignore[arg-type]
+        return float(energy_tolerance)  # type: ignore[arg-type]
     n_eff = max(1, int(n_mobile))
     f_eff = max(1e-4, float(fmax))
     # Near a stationary point, residual energy scales quadratically with force
     # residual: Delta E ~ 0.5 * ||F||^2 / k_eff ~ O(N_mobile * fmax^2).
     return float(min(0.12, max(0.015, 0.012 + 0.40 * float(n_eff) * (f_eff * f_eff))))
+
+
+def _try_analytical_hessian(
+    atoms_check: Atoms,
+    calculator: Calculator,
+) -> np.ndarray | None:
+    """Return a ``(3N, 3N)`` analytical Hessian from ``calculator.get_hessian``, or None."""
+    get_hessian_fn = getattr(calculator, "get_hessian", None)
+    if not callable(get_hessian_fn):
+        return None
+    with contextlib.suppress(
+        AttributeError,
+        NotImplementedError,
+        TypeError,
+    ):
+        raw_h = get_hessian_fn(atoms_check)
+        if raw_h is None:
+            return None
+        n_total = len(atoms_check)
+        h_arr = np.asarray(raw_h, dtype=np.float64)
+        if h_arr.size == (3 * n_total) ** 2:
+            return h_arr.reshape(3 * n_total, 3 * n_total)
+    return None
 
 
 def _frequencies_from_analytical_hessian(
@@ -710,25 +701,9 @@ def _frequencies_from_analytical_hessian(
     vib_indices: list[int],
 ) -> np.ndarray | None:
     """Compute mobile-subspace frequencies (cm-1, complex ASE convention) via ``calculator.get_hessian``."""
-    get_hessian_fn = getattr(calculator, "get_hessian", None)
-    if not callable(get_hessian_fn):
+    h_2d = _try_analytical_hessian(atoms_check, calculator)
+    if h_2d is None:
         return None
-    try:
-        raw_h = get_hessian_fn(atoms_check)
-    except (
-        AttributeError,
-        NotImplementedError,
-        TypeError,
-        SCGOConfigurationError,
-    ):
-        return None
-    if raw_h is None:
-        return None
-    n_total = len(atoms_check)
-    h_arr = np.asarray(raw_h, dtype=np.float64)
-    if h_arr.size != (3 * n_total) ** 2:
-        return None
-    h_2d = h_arr.reshape(3 * n_total, 3 * n_total)
     dof_idx = np.array(
         [3 * int(a) + k for a in vib_indices for k in range(3)], dtype=int
     )
@@ -825,7 +800,7 @@ def is_true_minimum(
     # independent of ASE Vibrations' internal constraint handling (which changed
     # across 3.22 → 3.28). All atoms free -> full range; all atoms fixed ->
     # nothing to displace, skip the analysis.
-    fixed_indices = _extract_fixatoms_indices(atoms)
+    fixed_indices = extract_fixatoms_indices(atoms)
     if fixed_indices:
         vib_indices = [i for i in range(len(atoms)) if i not in fixed_indices]
     else:
@@ -872,21 +847,7 @@ def is_true_minimum(
             raw_forces = np.asarray(
                 atoms_check.get_forces(apply_constraint=False), dtype=float
             )
-            hess_for_spec: np.ndarray | None = None
-            get_hessian_fn = getattr(calculator, "get_hessian", None)
-            if callable(get_hessian_fn):
-                with contextlib.suppress(
-                    AttributeError,
-                    NotImplementedError,
-                    TypeError,
-                    SCGOConfigurationError,
-                ):
-                    raw_h = get_hessian_fn(atoms_check)
-                    if raw_h is not None:
-                        h_arr = np.asarray(raw_h, dtype=np.float64)
-                        n_total = len(atoms_check)
-                        if h_arr.size == (3 * n_total) ** 2:
-                            hess_for_spec = h_arr.reshape(3 * n_total, 3 * n_total)
+            hess_for_spec = _try_analytical_hessian(atoms_check, calculator)
             if hess_for_spec is None:
 
                 def _eval_raw_fd_forces(displaced: list[Atoms]) -> list[np.ndarray]:
@@ -911,7 +872,12 @@ def is_true_minimum(
                 n_slab=0,
                 cutoff_cm=-float(resolved_imag_threshold),
             )
+        except (SCGORuntimeError, SCGOConfigurationError):
+            raise
         except (RuntimeError, OSError, ValueError, SCGOValidationError) as e:
+            if is_cuda_oom_error(e):
+                release_gpu_memory(logger=logger)
+                raise
             logger.warning("Constrained vibrational analysis failed with error: %s", e)
             return False
 
@@ -935,7 +901,12 @@ def is_true_minimum(
         analytical_freqs = _frequencies_from_analytical_hessian(
             atoms_check, calculator, vib_indices
         )
+    except (SCGORuntimeError, SCGOConfigurationError):
+        raise
     except (RuntimeError, OSError, ValueError) as e:
+        if is_cuda_oom_error(e):
+            release_gpu_memory(logger=logger)
+            raise
         logger.warning("Analytical Hessian evaluation failed with error: %s", e)
         return False
 
@@ -950,7 +921,12 @@ def is_true_minimum(
             vib = Vibrations(atoms_check, indices=vib_indices, name=vib_name)
             vib.run()
             frequencies = np.atleast_1d(np.asarray(vib.get_frequencies()))
+        except (SCGORuntimeError, SCGOConfigurationError):
+            raise
         except (RuntimeError, OSError, ValueError) as e:
+            if is_cuda_oom_error(e):
+                release_gpu_memory(logger=logger)
+                raise
             logger.warning("Vibrational analysis failed with error: %s", e)
             return False
         finally:
@@ -1158,13 +1134,36 @@ def filter_unique_minima(
     if not valid_minima:
         return []
 
+    if comparer is None and n_top is None:
+        raise SCGOValidationError("n_top is required when comparer is not provided")
+
+    sample_atoms = valid_minima[0][1]
+    if n_top is not None:
+        win_start, win_stop = _resolve_fingerprint_window(
+            len(sample_atoms), n_top=n_top
+        )
+        eff_n_mob = win_stop - win_start
+    elif comparer is not None and comparer.blocks is not None:
+        eff_n_mob = sum(
+            len(b.indices)
+            for b in comparer.blocks.blocks
+            if comparer.role_weight(b.role) > 0.0
+        ) or len(sample_atoms)
+        win_start, win_stop = 0, len(sample_atoms)
+    elif comparer is not None:
+        win_start, win_stop = _resolve_fingerprint_window(
+            len(sample_atoms),
+            n_top=comparer.n_top,
+            index_start=comparer.index_start,
+            index_stop=comparer.index_stop,
+        )
+        eff_n_mob = win_stop - win_start
+    else:
+        win_start, win_stop = 0, len(sample_atoms)
+        eff_n_mob = len(sample_atoms)
+
     if comparer is None:
-        if n_top is None:
-            raise TypeError("n_top is required when comparer is not provided")
-        sample_atoms = valid_minima[0][1]
-        tail_syms = sample_atoms.get_chemical_symbols()[
-            max(0, len(sample_atoms) - int(n_top)) :
-        ]
+        tail_syms = sample_atoms.get_chemical_symbols()[win_start:win_stop]
         resolved_pair_cor = resolve_pair_cor_max(
             comparator_pair_cor_max,
             symbols=tail_syms,
@@ -1180,8 +1179,6 @@ def filter_unique_minima(
             cross_weight=cross_weight,
         )
 
-    sample_atoms0 = valid_minima[0][1]
-    eff_n_mob = int(n_top) if n_top is not None else len(sample_atoms0)
     resolved_energy_tol = resolve_energy_tolerance(
         energy_tolerance,
         fmax=fmax,
@@ -1233,78 +1230,6 @@ def _scale_by_atom_count(
     return int(np.clip(scaled, min_val, max_val))
 
 
-def _auto_scale_parameter(
-    composition: list[str],
-    *,
-    base: int = POPULATION_OFFSET,
-    scaling: float = POPULATION_SLOPE,
-    min_val: int = POPULATION_MIN,
-    max_val: int = POPULATION_MAX,
-) -> int:
-    """Common scaling logic for auto parameters.
-
-    Scales parameter value with cluster size using log1p.
-
-    Args:
-        composition: Cluster definition.
-        base: Offset applied before scaling.
-        scaling: Multiplier applied to log1p(n_atoms).
-        min_val: Lower bound after scaling.
-        max_val: Upper bound after scaling.
-
-    Returns:
-        Scaled integer parameter value.
-    """
-    return _scale_by_atom_count(
-        len(composition),
-        base=base,
-        scaling=scaling,
-        min_val=min_val,
-        max_val=max_val,
-    )
-
-
-def auto_niter(
-    composition: list[str],
-    *,
-    base: int = POPULATION_OFFSET,
-    scaling: float = POPULATION_SLOPE,
-    min_niter: int = POPULATION_MIN,
-    max_niter: int = POPULATION_MAX,
-) -> int:
-    """Atom-count floor from ``len(composition)``.
-
-    GA generations and basin-hopping hops come from
-    :mod:`scgo.utils.search_budget`, which uses this atom-count floor. Local
-    relaxation and NEB steps use their own helpers on this length.
-    """
-    return _auto_scale_parameter(
-        composition, base=base, scaling=scaling, min_val=min_niter, max_val=max_niter
-    )
-
-
-def auto_population_size(
-    composition: list[str],
-    *,
-    base: int = POPULATION_OFFSET,
-    scaling: float = POPULATION_SLOPE,
-    min_population: int = POPULATION_MIN,
-    max_population: int = POPULATION_MAX,
-) -> int:
-    """Population size from the number of atoms.
-
-    Automatic GA runs use :func:`scgo.utils.search_budget.ga_auto_budget`.
-    That population is at least this count. Extra search slots widen it.
-    """
-    return _auto_scale_parameter(
-        composition,
-        base=base,
-        scaling=scaling,
-        min_val=min_population,
-        max_val=max_population,
-    )
-
-
 def auto_niter_local_relaxation(
     composition: list[str],
     *,
@@ -1322,10 +1247,7 @@ def auto_niter_local_relaxation(
     if system_type is not None:
         from scgo.system_types import SystemType, get_system_policy
 
-        try:
-            uses_surf = get_system_policy(cast(SystemType, system_type)).uses_surface
-        except SCGOValidationError:
-            uses_surf = False
+        uses_surf = get_system_policy(cast(SystemType, system_type)).uses_surface
     n_frags = 0
     n_ads_atoms = 0
     if adsorbate_definition is not None:
@@ -1366,8 +1288,8 @@ def auto_niter_ts(
     log1p-scaling shape used by other auto helpers but raises the multiplier
     and minimum so `neb_steps='auto'` is more conservative for difficult NEBs.
     """
-    return _auto_scale_parameter(
-        composition,
+    return _scale_by_atom_count(
+        len(composition),
         base=base,
         scaling=scaling,
         min_val=min_steps,

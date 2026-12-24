@@ -131,6 +131,20 @@ def test_requires_cuda_tests_pin_an_mlip_suite() -> None:
     )
 
 
+def test_tests_do_not_combine_mutually_exclusive_mlip_markers() -> None:
+    """MLIP stacks (MACE, UPET, UMA) are mutually exclusive; a test may pin at most one."""
+    offenders: list[str] = []
+    for path in sorted(TESTS_ROOT.rglob("test_*.py")):
+        for label, marks in _collect_test_items(path):
+            mlip_marks = marks & _MLIP_MARKERS
+            if len(mlip_marks) > 1:
+                offenders.append(f"{label}: {sorted(mlip_marks)}")
+    assert not offenders, (
+        "test carries >1 mutually-exclusive MLIP marker:\n"
+        + "\n".join(f"  - {o}" for o in offenders)
+    )
+
+
 def test_gpu_smoke_tests_require_cuda() -> None:
     """Every ``gpu_smoke`` test must also carry ``requires_cuda``."""
     offenders: list[str] = []
@@ -141,6 +155,25 @@ def test_gpu_smoke_tests_require_cuda() -> None:
     assert not offenders, (
         "gpu_smoke without requires_cuda (runs unskipped on CPU):\n"
         + "\n".join(f"  - {o}" for o in offenders)
+    )
+
+
+def test_benchmark_tests_are_also_marked_slow_and_excluded_from_ci() -> None:
+    """Every ``benchmark`` test must carry ``slow`` and CPU CI must exclude ``benchmark``."""
+    offenders: list[str] = []
+    for path in sorted(TESTS_ROOT.rglob("test_*.py")):
+        for label, marks in _collect_test_items(path):
+            if "benchmark" in marks and "slow" not in marks:
+                offenders.append(label)
+    assert not offenders, (
+        "benchmark without slow (could leak into fast CPU CI):\n"
+        + "\n".join(f"  - {o}" for o in offenders)
+    )
+    ci_text = (TESTS_ROOT.parent / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
+    assert ci_text.count("not benchmark") >= 2, (
+        "ci.yml must exclude 'not benchmark' in both fast_marker and slow_marker"
     )
 
 
@@ -268,4 +301,68 @@ def test_no_orphan_bytecode() -> None:
                 orphans.append(str(pyc.relative_to(repo_root)))
     assert not orphans, "orphan bytecode detected:\n" + "\n".join(
         f"  - {p}" for p in sorted(orphans)
+    )
+
+
+def _is_stored_validator_call(node: ast.AST) -> bool:
+    """Return True when ``node`` calls ``validate_stored_*`` or ``mod.validate_stored_*``."""
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id.startswith("validate_stored_")
+    if isinstance(func, ast.Attribute):
+        return func.attr.startswith("validate_stored_")
+    return False
+
+
+def _try_body_calls_stored_validator(body: list[ast.stmt]) -> bool:
+    """Return True if ``body`` calls ``validate_stored_*`` outside nested ``try`` blocks."""
+    stack: list[ast.AST] = list(body)
+    while stack:
+        cur = stack.pop()
+        if _is_stored_validator_call(cur):
+            return True
+        if isinstance(
+            cur,
+            (
+                ast.Try,
+                ast.TryStar,
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.ClassDef,
+            ),
+        ):
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
+def test_metadata_validation_except_handlers_include_scgo_validation_error() -> None:
+    """``except ValueError`` around ``validate_stored_*`` must also catch ``SCGOValidationError``.
+
+    ``SCGOValidationError`` subclasses ``SCGOError`` (not ``ValueError``), so a
+    handler catching only ``ValueError`` around stored-metadata validators is
+    dead code (F2).
+    """
+    scgo_root = TESTS_ROOT.parent / "scgo"
+    offenders: list[str] = []
+    for path in sorted(scgo_root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Try, ast.TryStar)):
+                continue
+            if not _try_body_calls_stored_validator(node.body):
+                continue
+            for handler in node.handlers:
+                if handler.type is None:
+                    continue
+                caught = {
+                    n.id for n in ast.walk(handler.type) if isinstance(n, ast.Name)
+                }
+                if "ValueError" in caught and "SCGOValidationError" not in caught:
+                    offenders.append(f"{path.relative_to(scgo_root)}:{handler.lineno}")
+    assert not offenders, (
+        "except handler catching ValueError without SCGOValidationError around "
+        "validate_stored_*:\n" + "\n".join(f"  - {o}" for o in offenders)
     )

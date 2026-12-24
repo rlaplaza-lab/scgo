@@ -9,7 +9,7 @@ import pytest
 from ase import Atoms
 
 from scgo.database import close_data_connection, setup_database
-from scgo.database.discovery import DatabaseDiscovery, discover_db_files
+from scgo.database.discovery import discover_db_files
 from scgo.database.registry import get_registry
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.db_stamp import stamp_db
@@ -52,10 +52,16 @@ def test_nested_db_under_run_is_discovered(tmp_path):
         require_scgo=True,
         nested_under_run=True,
     )
-    via_discovery = DatabaseDiscovery(tmp_path).find_databases()
+    via_registry = discover_db_files(
+        tmp_path,
+        db_filename="*.db",
+        merge_registry=True,
+        require_scgo=True,
+        nested_under_run=True,
+    )
     resolved = nested.resolve()
     assert resolved in {p.resolve() for p in via_helper}
-    assert resolved in {p.resolve() for p in via_discovery}
+    assert resolved in {p.resolve() for p in via_registry}
 
 
 def test_path_filter_applies_to_registry_and_glob_hits(tmp_path):
@@ -161,7 +167,13 @@ def test_discovery_falls_back_on_corrupt_metadata_and_surface_slab_formula(tmp_p
     )
 
     get_registry(tmp_path).clear()
-    found_pt2 = DatabaseDiscovery(tmp_path).find_databases(composition=["Pt", "Pt"])
+    found_pt2 = discover_db_files(
+        tmp_path,
+        composition=["Pt", "Pt"],
+        merge_registry=True,
+        require_scgo=True,
+        nested_under_run=True,
+    )
     resolved_pt2 = {p.resolve() for p in found_pt2}
     assert corrupt_db.resolve() in resolved_pt2
     assert slab_db.resolve() not in resolved_pt2

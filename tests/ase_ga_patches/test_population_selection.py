@@ -12,10 +12,14 @@ from numpy.random import Generator
 
 import scgo.algorithms.geneticalgorithm_go_torchsim as ga_mod
 from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
+from scgo.database import close_data_connection, setup_database
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.system_types.structure_validation import StructureValidationPolicy
-from scgo.utils.comparators import PureInteratomicDistanceComparator
+from scgo.utils.comparators import (
+    EnergyAndStructureComparator,
+    PureInteratomicDistanceComparator,
+)
 from scgo.utils.diversity_scorer import DiversityScorer
 from tests.helpers import create_paired_rngs, create_preparedb
 
@@ -85,16 +89,15 @@ def test_population_constructor_rejects_legacy_randomstate() -> None:
         Population(dc, population_size=2, rng=_np.random.RandomState(1))  # type: ignore[arg-type]
 
 
-def test_population_update_stable_tie_order() -> None:
+def test_population_update_stable_tie_order(rng: Generator) -> None:
     """Tied raw_score candidates are processed in relax_id/confid order."""
-    from scgo.ase_ga_patches.population import _population_candidate_sort_key
-
+    pop = Population(FakeDC([]), population_size=3, rng=rng)
     tie_high = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=20, relax_id=2)
     tie_low = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=10, relax_id=1)
 
     for input_order in ([tie_high, tie_low], [tie_low, tie_high]):
         ordered = list(input_order)
-        ordered.sort(key=_population_candidate_sort_key)
+        ordered.sort(key=pop._candidate_sort_key)
         assert [a.info["relax_id"] for a in ordered] == [1, 2]
 
 
@@ -755,3 +758,36 @@ def test_population_outlier_invariance_and_unused_pair_mask() -> None:
     assert fits[0] - fits[2] > 0.25
     p1, p2 = pop.get_two_candidates()
     assert {p1.info["confid"], p2.info["confid"]} == {1, 3}
+
+
+def test_fitness_population_selection_does_not_increment_generation_count(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    da = setup_database(tmp_path, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms)
+    try:
+        for idx, offset in enumerate((0.0, 0.5, 1.0)):
+            cand = Atoms(
+                "Pt2",
+                positions=[[0.0, 0.0, 0.0], [2.5 + offset, 0.0, 0.0]],
+                cell=[10, 10, 10],
+            )
+            cand.info["data"] = {}
+            set_tags(cand, raw_score=-(1.0 + 0.1 * idx), generation=0, ga_eligible=True)
+            da.add_unrelaxed_candidate(cand, description="mutation: init")
+            da.add_relaxed_step(cand)
+        pop = FitnessStrategyPopulation(
+            data_connection=da,
+            population_size=3,
+            comparator=EnergyAndStructureComparator(
+                energy_tolerance=0.01,
+                structure_comparator=PureInteratomicDistanceComparator(),
+            ),
+            fitness_strategy="high_energy",
+            rng=np.random.default_rng(0),
+        )
+        gen_before = pop._generation_count
+        p1, p2 = pop.get_two_candidates()
+        assert p1 is not None and p2 is not None
+        assert pop._generation_count == gen_before
+    finally:
+        close_data_connection(da)

@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 
 from ase import Atoms
 from ase.data import chemical_symbols
-from ase.geometry import find_mic
 from ase_ga.offspring_creator import OffspringCreator
 
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
+    build_same_moiety_mask,
+    mobile_self_clash_arrays,
     mobile_too_close_no_copy,
     mobile_too_close_tagged,
+)
+from scgo.ase_ga_patches._tag_gather import (
+    gather_atoms_by_tag,
+    periodic_sheet_tag_to_skip,
+    unwrap_mobile_cluster_pbc,
 )
 from scgo.initialization.atomic_radii import (
     get_covalent_radius,
@@ -24,60 +31,80 @@ from scgo.initialization.atomic_radii import (
     mean_covalent_bond_length_from_zs,
 )
 from scgo.initialization.geometry_helpers import (
-    _find_connected_components,
-    validate_cluster_structure,
+    find_connected_components,
+    is_cluster_connected,
 )
 from scgo.initialization.initialization_config import (
     BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
-    MIN_DISTANCE_FACTOR_DEFAULT,
 )
 from scgo.initialization.steric_scoring import (
-    _blmin_matrix,
+    blmin_matrix,
     steric_deficit as _steric_deficit,
     steric_deficit_two_sets as _steric_deficit_two_sets,
 )
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    bond_threshold_cross_matrix,
+    bond_threshold_matrix,
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
 from scgo.system_types.policy import SystemPolicy, SystemType, get_system_policy
 from scgo.utils.geometry_math import (
+    BoundedLRUCache,
     append_unique_unit_vector as _append_unique_unit_vector,
+    find_mic_fast,
     in_plane_mic_distance_sq,
     mic_displacement,
+    pairwise_distances as _geom_pairwise_distances,
     random_unit_vector as _random_unit_vector,
 )
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
+_CONNECTIVITY_CHECKED_KEY = "_scgo_connectivity_checked"
+
 __all__ = [
+    "DEFAULT_LOCAL_RELIEF_MARGIN",
+    "DEFAULT_LOCAL_RELIEF_MAX_STEPS",
+    "DEFAULT_PROJECTION_MARGIN",
+    "DEFAULT_PROJECTION_MAX_STEPS",
+    "DEFAULT_RESCUE_MAX_STEPS",
     "MAX_PROJECTABLE_BLMIN_COV_MULTIPLE",
-    "_IDENTITY_ATOL",
+    "IDENTITY_ATOL",
     "MutationOperator",
+    "_CONNECTIVITY_CHECKED_KEY",
+    "_MutationContext",
     "_accept_connected_candidate",
     "_accept_connected_kwargs",
+    "_analytical_axis_clearance_shift",
     "_append_unique_unit_vector",
-    "_classify_connected_candidate",
+    "_closest_atom_pair",
     "_disconnection_gap",
     "_ensure_rng",
     "_expand_atomic_tag_zero",
     "_filter_unique_tags",
     "_geometry_candidate_directions",
+    "_get_cached_slab_clash_checker",
     "_mobile_clashes",
-    "_mobile_is_connected",
+    "mobile_is_connected",
     "_mobile_self_clashes",
     "_mutation_steric_score",
     "_pca_sorted_eigenvectors",
     "_pin_subset_contact_atom",
-    "_preserves_mobile_connectivity",
+    "_prepare_unwrapped_mobile",
+    "preserves_mobile_connectivity",
     "_random_unit_vector",
     "_reanchor_positions_to_slab",
     "_reconnect_mobile_components",
-    "_resolve_op_connectivity_factor",
+    "_rescue_best_candidate",
+    "_rigid_moiety_unit_groups",
+    "resolve_op_connectivity_factor",
     "_select_target_group_tags",
+    "_try_swap_with_local_relief",
     "is_blmin_projectable",
+    "iter_budgeted_candidates",
     "lift_positions_clear_of_slab",
     "project_steric_and_connectivity",
     "seat_positions_onto_slab",
@@ -86,14 +113,21 @@ __all__ = [
 ]
 
 
-_IDENTITY_ATOL = 1e-8
+IDENTITY_ATOL = 1e-8
 MAX_PROJECTABLE_BLMIN_COV_MULTIPLE: float = 1.5
+DEFAULT_PROJECTION_MAX_STEPS: int = 12
+DEFAULT_RESCUE_MAX_STEPS: int = 10
+DEFAULT_LOCAL_RELIEF_MAX_STEPS: int = 6
+DEFAULT_PROJECTION_MARGIN: float = 0.02
+DEFAULT_LOCAL_RELIEF_MARGIN: float = 0.015
 
-_SLAB_CLASH_CHECKER_CACHE: dict[tuple[Any, ...], SlabClashChecker] = {}
-_SLAB_TOP_LAYER_CACHE: dict[
-    tuple[Any, ...], tuple[np.ndarray, list[str], np.ndarray]
-] = {}
 _SLAB_CACHE_MAX = 32
+_SLAB_CLASH_CHECKER_CACHE: BoundedLRUCache[tuple[Any, ...], SlabClashChecker] = (
+    BoundedLRUCache(_SLAB_CACHE_MAX)
+)
+_SLAB_TOP_LAYER_CACHE: BoundedLRUCache[
+    tuple[Any, ...], tuple[np.ndarray, list[str], np.ndarray]
+] = BoundedLRUCache(_SLAB_CACHE_MAX)
 
 
 def _expand_atomic_tag_zero(tags: np.ndarray) -> np.ndarray:
@@ -119,35 +153,33 @@ def _get_cached_slab_clash_checker(slab: Atoms, blmin: dict) -> SlabClashChecker
         slab.get_pbc(),
         blmin,
     )
-    if len(_SLAB_CLASH_CHECKER_CACHE) >= _SLAB_CACHE_MAX:
-        _SLAB_CLASH_CHECKER_CACHE.pop(next(iter(_SLAB_CLASH_CHECKER_CACHE)))
-    _SLAB_CLASH_CHECKER_CACHE[key] = checker
-    return checker
+    return _SLAB_CLASH_CHECKER_CACHE.put(key, checker)
 
 
 def _get_cached_slab_top_layer(
     slab: Atoms, axis: int
 ) -> tuple[np.ndarray, list[str], np.ndarray] | None:
-    from scgo.utils.combine_atoms import top_layer_indices
+    from scgo.surface.layers import slab_exposed_top_layer_indices
 
     pos = np.ascontiguousarray(slab.get_positions(), dtype=np.float64)
     nums = np.ascontiguousarray(slab.get_atomic_numbers(), dtype=np.int32)
-    key = (pos.shape, pos.tobytes(), nums.tobytes(), int(axis))
+    cell = np.ascontiguousarray(slab.cell.array, dtype=np.float64)
+    pbc = tuple(bool(x) for x in slab.get_pbc())
+    key = (pos.shape, pos.tobytes(), nums.tobytes(), cell.tobytes(), pbc, int(axis))
     cached = _SLAB_TOP_LAYER_CACHE.get(key)
     if cached is not None:
         return cached
-    top_idx = top_layer_indices(slab, axis)
+    top_idx = slab_exposed_top_layer_indices(slab, axis)
     if not top_idx:
         return None
     slab_syms = slab.get_chemical_symbols()
     top_pos = pos[top_idx].copy()
     top_syms = [slab_syms[j] for j in top_idx]
     r_top = np.array([get_covalent_radius(s) for s in top_syms], dtype=float)
+    top_pos.setflags(write=False)
+    r_top.setflags(write=False)
     entry = (top_pos, top_syms, r_top)
-    if len(_SLAB_TOP_LAYER_CACHE) >= _SLAB_CACHE_MAX:
-        _SLAB_TOP_LAYER_CACHE.pop(next(iter(_SLAB_TOP_LAYER_CACHE)))
-    _SLAB_TOP_LAYER_CACHE[key] = entry
-    return entry
+    return _SLAB_TOP_LAYER_CACHE.put(key, entry)
 
 
 def is_blmin_projectable(
@@ -238,7 +270,7 @@ class MutationOperator(OffspringCreator):
     Subclasses set ``descriptor`` to the class name. The GA description is
     ``mutation:`` plus that name in snake_case with the ``Mutation`` suffix
     removed. A subclass that does not override ``descriptor`` keeps its
-    parent's label (``CustomPermutationMutation`` stays ``permutation``).
+    parent's label.
     """
 
     descriptor: str
@@ -251,6 +283,7 @@ class MutationOperator(OffspringCreator):
     split_core_tag: bool
     target_tags: Any
     surface_normal_axis: int
+    last_attempt_count: int
     rng: np.random.Generator
 
     def _init_operator(
@@ -277,8 +310,10 @@ class MutationOperator(OffspringCreator):
         self.use_tags = use_tags
         self.split_core_tag = bool(split_core_tag)
         self.target_tags = target_tags
-        if surface_normal_axis is not None:
-            self.surface_normal_axis = surface_normal_axis
+        self.surface_normal_axis = (
+            2 if surface_normal_axis is None else int(surface_normal_axis)
+        )
+        self.last_attempt_count = 0
         self.descriptor = type(self).descriptor
         self.min_inputs = 1
 
@@ -388,7 +423,7 @@ def _select_target_group_tags(
     return group_tags, selected
 
 
-def _resolve_op_connectivity_factor(
+def resolve_op_connectivity_factor(
     creator: Any,
 ) -> ConnectivityFactorInput | NormalizedConnectivityFactor:
     """Connectivity factor stamped on a mutation operator, else the module default."""
@@ -400,11 +435,35 @@ def _pca_sorted_eigenvectors(
 ) -> list[np.ndarray]:
     """Return PCA eigenvectors of *centered* coords, sorted by eigenvalue."""
     covariance = np.dot(centered.T, centered)
-    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    try:
+        eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    except np.linalg.LinAlgError:
+        eye = np.eye(3, dtype=float)
+        return [eye[:, i] for i in range(3)]
     order = np.argsort(eigenvalues)
     if descending:
         order = order[::-1]
     return [eigenvectors[:, index] for index in order]
+
+
+def iter_budgeted_candidates[T](
+    seed_candidates: Iterable[T],
+    random_factory: Callable[[], T] | None,
+    max_attempts: int,
+) -> Iterator[T]:
+    """Yield deterministic seed candidates first, then lazy random draws up to ``max_attempts``."""
+    budget = max(1, int(max_attempts))
+    emitted = 0
+    for item in seed_candidates:
+        if emitted >= budget:
+            return
+        emitted += 1
+        yield item
+    if random_factory is None:
+        return
+    while emitted < budget:
+        emitted += 1
+        yield random_factory()
 
 
 def _geometry_candidate_directions(
@@ -413,8 +472,10 @@ def _geometry_candidate_directions(
     slab: Atoms,
     rng: Any,
     max_candidates: int,
+    *,
+    fill_random: bool = True,
 ) -> list[np.ndarray]:
-    """Ranked unit directions from slab normal, PCA axes, and random fill."""
+    """Ranked unit directions from slab normal, PCA axes, and optional random fill."""
     centered = positions - center_of_mass
     candidates: list[np.ndarray] = []
     outward: np.ndarray | None = None
@@ -453,15 +514,53 @@ def _geometry_candidate_directions(
     else:
         _append_unique_unit_vector(candidates, np.array([0.0, 0.0, 1.0]))
 
-    attempts = 0
-    while len(candidates) < max_candidates and attempts < 100:
-        axis = _random_unit_vector(rng)
-        if outward is not None and np.dot(axis, outward) < 0.0:
-            axis = -axis
-        _append_unique_unit_vector(candidates, axis)
-        attempts += 1
+    if fill_random:
+        attempts = 0
+        max_random_draws = max(100, 4 * min(max_candidates, 64))
+        while len(candidates) < max_candidates and attempts < max_random_draws:
+            axis = _random_unit_vector(rng)
+            if outward is not None and np.dot(axis, outward) < 0.0:
+                axis = -axis
+            _append_unique_unit_vector(candidates, axis)
+            attempts += 1
 
     return candidates[:max_candidates]
+
+
+def _closest_atom_pair_with_dist(
+    pos_a: np.ndarray,
+    pos_b: np.ndarray,
+    *,
+    cell=None,
+    pbc=None,
+    use_mic: bool = False,
+) -> tuple[int, int, float]:
+    """Return ``(idx_a, idx_b, distance)`` of the closest atom pair between ``pos_a`` and ``pos_b``."""
+    delta = pos_a[:, None, :] - pos_b[None, :, :]
+    if use_mic and cell is not None and pbc is not None and bool(np.any(pbc)):
+        _, dist_flat = find_mic_fast(delta.reshape(-1, 3), cell, pbc)
+        flat_idx = int(np.argmin(dist_flat))
+        idx_a, idx_b = divmod(flat_idx, len(pos_b))
+        return int(idx_a), int(idx_b), float(dist_flat[flat_idx])
+    dist2 = np.einsum("ijk,ijk->ij", delta, delta)
+    flat_idx = int(np.argmin(dist2))
+    idx_a, idx_b = divmod(flat_idx, len(pos_b))
+    return int(idx_a), int(idx_b), float(np.sqrt(dist2[idx_a, idx_b]))
+
+
+def _closest_atom_pair(
+    pos_a: np.ndarray,
+    pos_b: np.ndarray,
+    *,
+    cell=None,
+    pbc=None,
+    use_mic: bool = False,
+) -> tuple[int, int]:
+    """Return ``(idx_a, idx_b)`` of the closest atom pair between ``pos_a`` and ``pos_b``."""
+    idx_a, idx_b, _dist = _closest_atom_pair_with_dist(
+        pos_a, pos_b, cell=cell, pbc=pbc, use_mic=use_mic
+    )
+    return idx_a, idx_b
 
 
 def _pin_subset_contact_atom(
@@ -482,15 +581,9 @@ def _pin_subset_contact_atom(
     new_positions = np.asarray(new_positions, dtype=float).copy()
     parent_sub = parent_positions[subset_mask]
     leftover = parent_positions[leftover_mask]
-    delta = parent_sub[:, None, :] - leftover[None, :, :]
-    if use_mic and cell is not None and pbc is not None and bool(np.any(pbc)):
-        _, dist_flat = find_mic(delta.reshape(-1, 3), cell, pbc)
-        dist2 = np.square(
-            np.asarray(dist_flat, dtype=float).reshape(len(parent_sub), len(leftover))
-        )
-    else:
-        dist2 = np.einsum("ijk,ijk->ij", delta, delta)
-    bind_local = int(np.argmin(np.min(dist2, axis=1)))
+    bind_local, _ = _closest_atom_pair(
+        parent_sub, leftover, cell=cell, pbc=pbc, use_mic=use_mic
+    )
     bind_idx = int(np.flatnonzero(subset_mask)[bind_local])
     new_positions[subset_mask] += parent_positions[bind_idx] - new_positions[bind_idx]
     return new_positions
@@ -501,25 +594,119 @@ def _reanchor_positions_to_slab(
     candidate_positions: np.ndarray,
     slab: Atoms,
     surface_normal_axis: int,
+    *,
+    movable_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Snap ``candidate_positions`` back to the parent's height along the normal.
 
-    Translates ``candidate_positions`` only along ``surface_normal_axis`` so
-    that the lowest-atom coordinate matches ``parent_positions``. When
-    ``len(slab) == 0`` (gas phase) the helper returns a copy unchanged.
+    Translates only ``movable_mask`` atoms (or all mobile atoms when
+    ``movable_mask is None``) along ``surface_normal_axis`` so that the
+    lowest-atom coordinate matches ``parent_positions``. When ``len(slab) == 0``
+    (gas phase) the helper returns a copy unchanged.
     """
     positions = np.array(candidate_positions, dtype=float, copy=True)
     if len(slab) == 0 or len(positions) == 0 or len(parent_positions) == 0:
         return positions
 
     axis = int(surface_normal_axis)
+    if movable_mask is not None:
+        mask = np.asarray(movable_mask, dtype=bool)
+        if not np.any(mask):
+            return positions
+        if not np.all(mask):
+            parent_low = float(np.min(parent_positions[mask, axis]))
+            candidate_low = float(np.min(positions[mask, axis]))
+            positions[mask, axis] += parent_low - candidate_low
+            return positions
     parent_low = float(np.min(parent_positions[:, axis]))
     candidate_low = float(np.min(positions[:, axis]))
     positions[:, axis] += parent_low - candidate_low
     return positions
 
 
-def _mobile_is_connected(
+def _analytical_axis_clearance_shift(
+    moving_pos: np.ndarray,
+    moving_nums: np.ndarray,
+    stationary_pos: np.ndarray,
+    stationary_nums: np.ndarray,
+    axis: np.ndarray,
+    blmin: dict | None,
+    *,
+    margin: float = 1e-3,
+    req_matrix: np.ndarray | None = None,
+    is_projectable: bool | None = None,
+) -> float:
+    """Minimum forward shift along unit ``axis`` so ``moving`` clears ``stationary``."""
+    if (
+        len(moving_pos) == 0
+        or len(stationary_pos) == 0
+        or (req_matrix is None and not blmin)
+    ):
+        return 0.0
+    if is_projectable is None and req_matrix is None:
+        is_projectable = is_blmin_projectable(
+            moving_nums, blmin, slab_numbers=stationary_nums
+        )
+    if is_projectable is False:
+        return 0.0
+    req = (
+        blmin_matrix(moving_nums, blmin or {}, stationary_nums)
+        if req_matrix is None
+        else req_matrix
+    )
+    diff = moving_pos[:, None, :] - stationary_pos[None, :, :]
+    axial = np.einsum("ijk,k->ij", diff, axis)
+    perp_vec = diff - axial[:, :, None] * axis[None, None, :]
+    perp_sq = np.einsum("ijk,ijk->ij", perp_vec, perp_vec)
+    target = req + float(margin)
+    target_sq = target * target
+    overlap = perp_sq < target_sq
+    if not np.any(overlap):
+        return 0.0
+    needed = (
+        np.sqrt(np.maximum(0.0, target_sq[overlap] - perp_sq[overlap])) - axial[overlap]
+    )
+    shift = float(np.max(needed))
+    return shift if shift > 0.0 else 0.0
+
+
+def _rigid_moiety_unit_groups(
+    tags: np.ndarray,
+    mask: np.ndarray,
+    *,
+    use_tags: bool,
+    split_core_tag: bool,
+) -> list[np.ndarray] | None:
+    """Return rigid translation groups when ``use_tags=True`` protects ``tag != 0`` moieties.
+
+    Returns ``None`` when not in rigid-moiety mode (``use_tags=False`` or no
+    masked atom carries ``tag != 0``), allowing free per-atom deformation.
+    When ``use_tags=True`` and any masked atom carries ``tag != 0``, returns
+    the rigid translation groups (or ``[]`` when fewer than two rigid units
+    exist, signalling callers to decline the mutation instead of breaking
+    intramolecular bonds).
+    """
+    if not use_tags:
+        return None
+    masked_idx = np.flatnonzero(mask)
+    if masked_idx.size == 0:
+        return []
+    masked_tags = tags[masked_idx]
+    if not bool(np.any(masked_tags != 0)):
+        return None
+    groups: list[np.ndarray] = []
+    for t_val in np.unique(masked_tags):
+        t_int = int(t_val)
+        members = masked_idx[masked_tags == t_int]
+        if t_int == 0 and split_core_tag:
+            for idx in members:
+                groups.append(np.array([int(idx)], dtype=int))
+        else:
+            groups.append(members)
+    return groups if len(groups) >= 2 else []
+
+
+def mobile_is_connected(
     mobile: Atoms,
     *,
     use_mic: bool,
@@ -529,38 +716,36 @@ def _mobile_is_connected(
     """Return True when ``mobile`` is a single connected component (or has <2 atoms)."""
     if len(mobile) < 2:
         return True
-    ok, _msg = validate_cluster_structure(
-        mobile,
-        MIN_DISTANCE_FACTOR_DEFAULT,
-        connectivity_factor,
-        check_clashes=False,
-        check_connectivity=True,
-        use_mic=use_mic,
-    )
-    return bool(ok)
+    return bool(is_cluster_connected(mobile, connectivity_factor, use_mic=use_mic))
 
 
-def _preserves_mobile_connectivity(
+def preserves_mobile_connectivity(
     parent_mobile: Atoms,
     mutant_mobile: Atoms,
     *,
     use_mic: bool,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    parent_is_connected: bool | None = None,
 ) -> bool:
     """True when the mutant is connected, or the parent was already disconnected."""
-    if _mobile_is_connected(
+    if mobile_is_connected(
         mutant_mobile, use_mic=use_mic, connectivity_factor=connectivity_factor
     ):
         return True
-    return not _mobile_is_connected(
+    if parent_is_connected is not None:
+        return not parent_is_connected
+    return not mobile_is_connected(
         parent_mobile, use_mic=use_mic, connectivity_factor=connectivity_factor
     )
 
 
-def _prepare_mobile_target(operator, atoms):
+def _prepare_mobile_target(operator, atoms, *, unwrap: bool = False):
     """Return slab, mobile arrays, and tag mask, or ``None`` if nothing matches."""
-    slab, top, n_mobile = split_slab_and_mobile(atoms, operator.n_top)
+    if unwrap:
+        slab, top, n_mobile = _prepare_unwrapped_mobile(operator, atoms)
+    else:
+        slab, top, n_mobile = split_slab_and_mobile(atoms, operator.n_top)
     if n_mobile == 0:
         return None
     tags = top.get_tags()
@@ -589,14 +774,18 @@ def _mobile_self_clashes(
     use_tags: bool,
     system_type: SystemType = "gas_cluster",
     split_tag_zero: bool = True,
+    already_gathered: bool = False,
 ) -> bool:
     """True when ``mobile`` violates ``blmin`` internally."""
+    if not blmin or len(mobile) < 2:
+        return False
     if use_tags:
         return mobile_too_close_tagged(
             mobile,
             blmin,
             system_type=system_type,
             split_tag_zero=split_tag_zero,
+            already_gathered=already_gathered,
         )
     return mobile_too_close_no_copy(
         mobile.get_atomic_numbers(),
@@ -616,6 +805,8 @@ def _mobile_clashes(
     use_tags: bool,
     system_type: SystemType = "gas_cluster",
     split_tag_zero: bool = True,
+    slab_checker: SlabClashChecker | None = None,
+    already_gathered: bool = False,
 ) -> bool:
     """True when ``mobile`` violates blmin with itself or with ``slab``."""
     if _mobile_self_clashes(
@@ -624,20 +815,23 @@ def _mobile_clashes(
         use_tags=use_tags,
         system_type=system_type,
         split_tag_zero=split_tag_zero,
+        already_gathered=already_gathered,
     ):
         return True
+    if not (blmin and test_dist_to_slab and len(slab) > 0):
+        return False
+    checker = (
+        slab_checker
+        if slab_checker is not None
+        else _get_cached_slab_clash_checker(slab, blmin)
+    )
     return bool(
-        blmin
-        and test_dist_to_slab
-        and len(slab) > 0
-        and _get_cached_slab_clash_checker(slab, blmin).is_too_close(
-            mobile.get_atomic_numbers(), mobile.get_positions()
-        )
+        checker.is_too_close(mobile.get_atomic_numbers(), mobile.get_positions())
     )
 
 
 def _component_groups(mobile, connectivity_factor, use_mic):
-    components = _find_connected_components(mobile, connectivity_factor, use_mic)
+    components = find_connected_components(mobile, connectivity_factor, use_mic)
     return sorted(
         (np.asarray(idxs, dtype=int) for idxs in components.values() if idxs),
         key=len,
@@ -647,20 +841,14 @@ def _component_groups(mobile, connectivity_factor, use_mic):
 
 def _closest_pair_gap(positions, group_a, group_b, atoms, use_mic):
     """Shortest gap between two index groups, and the atom indices of that pair."""
-    delta = positions[group_a][:, None, :] - positions[group_b][None, :, :]
-    flat = np.ascontiguousarray(delta.reshape(-1, 3))
-    if use_mic:
-        _mic, dist = find_mic(flat, atoms.cell, atoms.pbc)
-        distances = np.asarray(dist, dtype=float)
-    else:
-        distances = np.linalg.norm(flat, axis=1)
-    flat_index = int(np.argmin(distances))
-    index_a, index_b = np.unravel_index(flat_index, (len(group_a), len(group_b)))
-    return (
-        float(distances[flat_index]),
-        int(group_a[index_a]),
-        int(group_b[index_b]),
+    index_a, index_b, dist = _closest_atom_pair_with_dist(
+        positions[group_a],
+        positions[group_b],
+        cell=atoms.cell,
+        pbc=atoms.pbc,
+        use_mic=bool(use_mic),
     )
+    return dist, int(group_a[index_a]), int(group_b[index_b])
 
 
 def _clamp_repair_step(atoms, step, use_mic):
@@ -776,49 +964,6 @@ def _reconnect_mobile_components(
     return work
 
 
-def _classify_connected_candidate(
-    parent_mobile: Atoms,
-    candidate_mobile: Atoms,
-    *,
-    blmin: Any,
-    slab: Atoms,
-    test_dist_to_slab: bool,
-    use_tags: bool,
-    use_mic: bool,
-    check_connectivity: bool = True,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    system_type: SystemType = "gas_cluster",
-    split_tag_zero: bool = True,
-) -> Literal["accepted", "slab_clash", "rejected"]:
-    """Classify candidate once without repeating clash or connectivity checks."""
-    if _mobile_self_clashes(
-        candidate_mobile,
-        blmin=blmin,
-        use_tags=use_tags,
-        system_type=system_type,
-        split_tag_zero=split_tag_zero,
-    ):
-        return "rejected"
-    if check_connectivity and not _preserves_mobile_connectivity(
-        parent_mobile,
-        candidate_mobile,
-        use_mic=use_mic,
-        connectivity_factor=connectivity_factor,
-    ):
-        return "rejected"
-    if (
-        blmin
-        and test_dist_to_slab
-        and len(slab) > 0
-        and _get_cached_slab_clash_checker(slab, blmin).is_too_close(
-            candidate_mobile.get_atomic_numbers(), candidate_mobile.get_positions()
-        )
-    ):
-        return "slab_clash"
-    return "accepted"
-
-
 def _mutation_steric_score(
     positions: np.ndarray,
     numbers: np.ndarray,
@@ -866,7 +1011,7 @@ def _accept_connected_kwargs(operator: Any, slab: Atoms) -> dict[str, Any]:
         "check_connectivity": not bool(
             getattr(operator, "allow_disconnected_mobile", False)
         ),
-        "connectivity_factor": _resolve_op_connectivity_factor(operator),
+        "connectivity_factor": resolve_op_connectivity_factor(operator),
         "system_type": operator.system_type,
         "split_tag_zero": split_zero,
     }
@@ -902,7 +1047,7 @@ def _accept_connected_candidate(
         split_tag_zero=split_tag_zero,
     ):
         return None
-    if not check_connectivity or _preserves_mobile_connectivity(
+    if not check_connectivity or preserves_mobile_connectivity(
         parent_mobile,
         candidate_mobile,
         use_mic=use_mic,
@@ -924,12 +1069,570 @@ def _pair_separation_vectors(
     if flat.size == 0:
         return flat.reshape(shape), np.zeros(shape[:-1], dtype=float)
     if use_mic and cell is not None and pbc is not None and bool(np.any(pbc)):
-        mic, distances = find_mic(flat, cell, pbc)
+        mic, distances = find_mic_fast(flat, cell, pbc)
         return (
-            np.asarray(mic, dtype=float).reshape(shape),
-            np.asarray(distances, dtype=float).reshape(shape[:-1]),
+            mic.reshape(shape),
+            distances.reshape(shape[:-1]),
         )
     return flat.reshape(shape), np.linalg.norm(flat, axis=1).reshape(shape[:-1])
+
+
+def _prepare_unwrapped_mobile(
+    operator: MutationOperator,
+    atoms: Atoms,
+    *,
+    unwrap_pbc: bool = True,
+    gather_tags: bool = True,
+    only_when_pbc: bool = True,
+) -> tuple[Atoms, Atoms, int]:
+    """Split slab/mobile and return a constraint-free, PBC-unwrapped mobile copy."""
+    slab, top, n_mobile = split_slab_and_mobile(atoms, operator.n_top)
+    if n_mobile == 0:
+        return slab, top, 0
+    has_pbc = bool(np.any(top.pbc))
+    if not only_when_pbc or has_pbc:
+        work = top.copy()
+        work.set_constraint()
+        if gather_tags and (operator.use_tags or has_pbc):
+            gather_atoms_by_tag(
+                work,
+                skip_tag=periodic_sheet_tag_to_skip(operator.system_type),
+            )
+        if unwrap_pbc and has_pbc and not operator._policy.slab_is_search_target:
+            unwrap_mobile_cluster_pbc(work)
+        return slab, work, n_mobile
+    return slab, top, n_mobile
+
+
+@dataclass
+class _MutationContext:
+    """Per-``mutate()`` validation cache avoiding repeated slab/connectivity/Atoms setup."""
+
+    operator: MutationOperator
+    slab: Atoms
+    parent_mobile: Atoms
+    blmin: Any
+    test_dist_to_slab: bool
+    use_tags: bool
+    use_mic: bool
+    check_connectivity: bool
+    cf: NormalizedConnectivityFactor
+    system_type: SystemType
+    split_tag_zero: bool
+    slab_checker: SlabClashChecker | None
+    num: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
+    tags: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=int))
+    cell: Any = None
+    pbc: Any = None
+    parent_pos: np.ndarray = field(
+        default_factory=lambda: np.empty((0, 3), dtype=float)
+    )
+    _parent_connected: bool | None = None
+    _projectable_cache: dict[bool, bool] = field(default_factory=dict)
+    _req_matrix_cache: np.ndarray | None = None
+    _same_moiety_cache: np.ndarray | None = None
+    _bond_thresh_cache: np.ndarray | None = None
+    _slab_req_cache: np.ndarray | None = None
+    _top_slab_bond_cache: np.ndarray | None = None
+    _top_slab_bond_axis: int | None = None
+
+    @classmethod
+    def from_operator(
+        cls,
+        operator: MutationOperator,
+        slab: Atoms,
+        parent_mobile: Atoms,
+        *,
+        use_mic_override: bool | None = None,
+    ) -> _MutationContext:
+        kw = _accept_connected_kwargs(operator, slab)
+        cf = normalize_connectivity_factor(kw["connectivity_factor"])
+        blmin = kw["blmin"]
+        test_slab = bool(kw["test_dist_to_slab"])
+        slab_checker = (
+            _get_cached_slab_clash_checker(slab, blmin)
+            if (blmin and test_slab and len(slab) > 0)
+            else None
+        )
+        return cls(
+            operator=operator,
+            slab=slab,
+            parent_mobile=parent_mobile,
+            blmin=blmin,
+            test_dist_to_slab=test_slab,
+            use_tags=bool(kw["use_tags"]),
+            use_mic=bool(kw["use_mic"])
+            if use_mic_override is None
+            else bool(use_mic_override),
+            check_connectivity=bool(kw["check_connectivity"]),
+            cf=cf,
+            system_type=kw["system_type"],
+            split_tag_zero=bool(kw["split_tag_zero"]),
+            slab_checker=slab_checker,
+            num=np.asarray(parent_mobile.get_atomic_numbers(), dtype=int),
+            tags=np.asarray(parent_mobile.get_tags(), dtype=int),
+            cell=parent_mobile.get_cell(),
+            pbc=parent_mobile.get_pbc(),
+            parent_pos=parent_mobile.get_positions(),
+        )
+
+    def req_matrix(self) -> np.ndarray:
+        if self._req_matrix_cache is None:
+            self._req_matrix_cache = blmin_matrix(self.num, self.blmin)
+        return self._req_matrix_cache
+
+    def same_moiety_mask(self) -> np.ndarray:
+        if self._same_moiety_cache is None:
+            self._same_moiety_cache = build_same_moiety_mask(
+                self.tags, split_tag_zero=self.split_tag_zero
+            )
+        return self._same_moiety_cache
+
+    def bond_thresh_matrix(self) -> np.ndarray:
+        if self._bond_thresh_cache is None:
+            z_list = [int(z) for z in self.num]
+            radii = np.array([get_covalent_radius_by_z(z) for z in z_list], dtype=float)
+            syms = [chemical_symbols[z] for z in z_list]
+            self._bond_thresh_cache = bond_threshold_matrix(radii, syms, self.cf)
+        return self._bond_thresh_cache
+
+    def slab_req_matrix(self) -> np.ndarray | None:
+        if not self.blmin or len(self.slab) == 0:
+            return None
+        if self._slab_req_cache is None:
+            self._slab_req_cache = blmin_matrix(
+                self.num, self.blmin, self.slab.get_atomic_numbers()
+            )
+        return self._slab_req_cache
+
+    def top_slab_bond_thresh(self, axis: int) -> np.ndarray | None:
+        if len(self.slab) == 0:
+            return None
+        if self._top_slab_bond_cache is not None and self._top_slab_bond_axis == axis:
+            return self._top_slab_bond_cache
+        top_layer_info = _get_cached_slab_top_layer(self.slab, axis)
+        if top_layer_info is None:
+            return None
+        _top_pos, top_syms, r_top = top_layer_info
+        z_all = [int(z) for z in self.num]
+        r_all = np.array([get_covalent_radius_by_z(z) for z in z_all], dtype=float)
+        all_syms = [chemical_symbols[z] for z in z_all]
+        self._top_slab_bond_cache = bond_threshold_cross_matrix(
+            r_all, all_syms, r_top, top_syms, self.cf
+        )
+        self._top_slab_bond_axis = axis
+        return self._top_slab_bond_cache
+
+    def is_connected_pos(self, pos: np.ndarray) -> bool:
+        """Fast array-first connectivity check using cached covalent bond matrix."""
+        n = len(pos)
+        if n < 2:
+            return True
+        d_mat = _geom_pairwise_distances(
+            pos, cell=self.cell, pbc=self.pbc, use_mic=self.use_mic
+        )
+        adj = d_mat <= self.bond_thresh_matrix()
+        visited = [False] * n
+        visited[0] = True
+        stack = [0]
+        count = 1
+        while stack:
+            u = stack.pop()
+            for v in np.flatnonzero(adj[u]).tolist():
+                if not visited[v]:
+                    visited[v] = True
+                    count += 1
+                    if count == n:
+                        return True
+                    stack.append(v)
+        return count == n
+
+    def parent_is_connected(self) -> bool:
+        if self._parent_connected is None:
+            self._parent_connected = self.is_connected_pos(self.parent_pos)
+        return self._parent_connected
+
+    def preserves_connectivity_pos(self, pos: np.ndarray) -> bool:
+        if not self.check_connectivity:
+            return True
+        if preserves_mobile_connectivity is _ORIGINAL_PRESERVES_CONNECTIVITY:
+            return self.is_connected_pos(pos) or not self.parent_is_connected()
+        cand = Atoms(
+            self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
+        )
+        return preserves_mobile_connectivity(
+            self.parent_mobile,
+            cand,
+            use_mic=self.use_mic,
+            connectivity_factor=self.cf,
+        )
+
+    def self_clashes_pos(
+        self, pos: np.ndarray, *, already_gathered: bool = False
+    ) -> bool:
+        if not self.blmin or len(pos) < 2:
+            return False
+        if _mobile_self_clashes is not _ORIGINAL_MOBILE_SELF_CLASHES:
+            cand = Atoms(
+                self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
+            )
+            return _mobile_self_clashes(
+                cand,
+                blmin=self.blmin,
+                use_tags=self.use_tags,
+                system_type=self.system_type,
+                split_tag_zero=self.split_tag_zero,
+                already_gathered=already_gathered,
+            )
+        if self.use_tags and not already_gathered and bool(np.any(self.pbc)):
+            cand = Atoms(
+                self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
+            )
+            return mobile_too_close_tagged(
+                cand,
+                self.blmin,
+                system_type=self.system_type,
+                split_tag_zero=self.split_tag_zero,
+                already_gathered=False,
+                req_matrix=self.req_matrix(),
+                same_moiety_mask=self.same_moiety_mask(),
+            )
+        return mobile_self_clash_arrays(
+            self.num,
+            pos,
+            self.pbc,
+            self.cell,
+            self.blmin,
+            req_matrix=self.req_matrix(),
+            skip_mask=self.same_moiety_mask() if self.use_tags else None,
+            tags=self.tags if self.use_tags else None,
+            split_tag_zero=self.split_tag_zero,
+        )
+
+    def slab_clashes_pos(self, pos: np.ndarray) -> bool:
+        return bool(
+            self.slab_checker is not None
+            and self.slab_checker.is_too_close(self.num, pos)
+        )
+
+    def mobile_clashes_pos(
+        self, pos: np.ndarray, *, already_gathered: bool = False
+    ) -> bool:
+        if _mobile_clashes is _ORIGINAL_MOBILE_CLASHES:
+            return self.self_clashes_pos(
+                pos, already_gathered=already_gathered
+            ) or self.slab_clashes_pos(pos)
+        cand = Atoms(
+            self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
+        )
+        return _mobile_clashes(
+            cand,
+            blmin=self.blmin,
+            slab=self.slab,
+            test_dist_to_slab=self.test_dist_to_slab,
+            use_tags=self.use_tags,
+            system_type=self.system_type,
+            split_tag_zero=self.split_tag_zero,
+        )
+
+    def classify_pos(
+        self, pos: np.ndarray, *, already_gathered: bool = False
+    ) -> Literal["accepted", "slab_clash", "rejected"]:
+        if self.self_clashes_pos(
+            pos, already_gathered=already_gathered
+        ) or not self.preserves_connectivity_pos(pos):
+            return "rejected"
+        return "slab_clash" if self.slab_clashes_pos(pos) else "accepted"
+
+    def accept_pos(
+        self, pos: np.ndarray, *, already_gathered: bool = False
+    ) -> Atoms | None:
+        if self.mobile_clashes_pos(
+            pos, already_gathered=already_gathered
+        ) or not self.preserves_connectivity_pos(pos):
+            return None
+        return Atoms(
+            self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
+        )
+
+    def apply_surface_placement(
+        self,
+        new_pos: np.ndarray,
+        *,
+        parent_pos: np.ndarray | None = None,
+        movable_mask: np.ndarray | None = None,
+        mode: Literal["seat", "lift", "reanchor"] = "seat",
+    ) -> np.ndarray:
+        """Re-anchor and seat/lift using cached projectability and blmin/bond tables."""
+        if not self.operator._policy.uses_surface:
+            return new_pos
+        ref_pos = self.parent_pos if parent_pos is None else parent_pos
+        axis = int(self.operator.surface_normal_axis)
+        out = _reanchor_positions_to_slab(
+            ref_pos, new_pos, self.slab, axis, movable_mask=movable_mask
+        )
+        if mode == "reanchor" or not (self.test_dist_to_slab and len(self.slab) > 0):
+            return out
+        proj = self.is_projectable(check_connectivity=False) if self.blmin else False
+        slab_req = self.slab_req_matrix()
+        if mode == "seat":
+            return seat_positions_onto_slab(
+                out,
+                self.num,
+                self.slab,
+                self.blmin,
+                connectivity_factor=self.cf,
+                surface_normal_axis=axis,
+                movable_mask=movable_mask,
+                top_bond_thresh=self.top_slab_bond_thresh(axis),
+                slab_req_matrix=slab_req,
+                is_projectable=proj,
+            )
+        return lift_positions_clear_of_slab(
+            out,
+            self.num,
+            self.slab,
+            self.blmin,
+            surface_normal_axis=axis,
+            movable_mask=movable_mask,
+            req_matrix=slab_req,
+            is_projectable=proj,
+        )
+
+    def assemble_offspring(
+        self,
+        accepted_mobile: Atoms,
+        *,
+        center_gas: bool = False,
+    ) -> Atoms:
+        mutant = self.slab + accepted_mobile
+        if center_gas and not self.operator._policy.uses_surface:
+            mutant.center()
+        if self.check_connectivity:
+            mutant.info[_CONNECTIVITY_CHECKED_KEY] = True
+        return mutant
+
+    def is_projectable(self, *, check_connectivity: bool = False) -> bool:
+        cached = self._projectable_cache.get(check_connectivity)
+        if cached is not None:
+            return cached
+        res = is_blmin_projectable(
+            self.num,
+            self.blmin,
+            slab_numbers=self.slab.get_atomic_numbers()
+            if (self.test_dist_to_slab and len(self.slab) > 0)
+            else None,
+            check_connectivity=check_connectivity,
+            connectivity_factor=self.cf,
+        )
+        self._projectable_cache[check_connectivity] = res
+        return res
+
+
+def _rescue_best_candidate(
+    ctx: _MutationContext,
+    failed_candidates: Sequence[tuple[bool, np.ndarray]],
+    *,
+    movable_mask: np.ndarray | None = None,
+    max_steps: int = DEFAULT_RESCUE_MAX_STEPS,
+    margin: float = DEFAULT_PROJECTION_MARGIN,
+    surface_mode: Literal["seat", "lift", "none"] = "seat",
+    try_fast_reconnect: bool = True,
+    check_connectivity_proj: bool = True,
+    require_projectable: bool = True,
+    already_gathered: bool = False,
+    reconnect_fn: Any = None,
+    project_fn: Any = None,
+    accept_fn: Any = None,
+) -> Atoms | None:
+    """Lazily rank failed trial positions and run one bounded steric/connectivity rescue."""
+    if not failed_candidates:
+        return None
+    parent = ctx.parent_mobile
+    parent_pos = parent.get_positions()
+    num = parent.get_atomic_numbers()
+    cell = parent.get_cell()
+    pbc = parent.get_pbc()
+    tags = parent.get_tags()
+    slab = ctx.slab
+    slab_for_score = slab if ctx.test_dist_to_slab else slab[:0]
+    eff_cell = cell if ctx.use_mic else None
+    eff_pbc = pbc if ctx.use_mic else None
+
+    best_rank: tuple[int, float] | None = None
+    best_pos: np.ndarray | None = None
+    best_has_clash = True
+    for has_clash, trial_pos in failed_candidates:
+        steric = (
+            _mutation_steric_score(
+                trial_pos,
+                num,
+                slab_for_score,
+                ctx.blmin,
+                cell=eff_cell,
+                pbc=eff_pbc,
+            )
+            if ctx.blmin
+            else 0.0
+        )
+        cand = Atoms(num, positions=trial_pos, cell=cell, pbc=pbc, tags=tags)
+        gap = _disconnection_gap(cand, use_mic=ctx.use_mic, connectivity_factor=ctx.cf)
+        rank = (1 if has_clash else 0, float(steric + gap))
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_pos = trial_pos
+            best_has_clash = bool(has_clash)
+
+    if best_pos is None:
+        return None
+
+    axis = int(getattr(ctx.operator, "surface_normal_axis", 2))
+    do_reconnect = (
+        reconnect_fn if reconnect_fn is not None else _reconnect_mobile_components
+    )
+    do_project = (
+        project_fn if project_fn is not None else project_steric_and_connectivity
+    )
+
+    def _run_accept(cand_atoms: Atoms) -> Atoms | None:
+        if accept_fn is not None and accept_fn is not _ORIGINAL_ACCEPT_CANDIDATE:
+            return accept_fn(
+                parent, cand_atoms, **_accept_connected_kwargs(ctx.operator, slab)
+            )
+        return ctx.accept_pos(
+            cand_atoms.get_positions(), already_gathered=already_gathered
+        )
+
+    if try_fast_reconnect and not best_has_clash:
+        cand = Atoms(num, positions=best_pos, cell=cell, pbc=pbc, tags=tags)
+        reconnected = do_reconnect(
+            cand,
+            use_mic=ctx.use_mic,
+            connectivity_factor=ctx.cf,
+            movable_mask=movable_mask,
+        )
+        if surface_mode == "seat" and ctx.test_dist_to_slab and len(slab) > 0:
+            reconnected.set_positions(
+                seat_positions_onto_slab(
+                    reconnected.get_positions(),
+                    num,
+                    slab,
+                    ctx.blmin,
+                    connectivity_factor=ctx.cf,
+                    surface_normal_axis=axis,
+                    movable_mask=movable_mask,
+                    top_bond_thresh=ctx.top_slab_bond_thresh(axis),
+                    slab_req_matrix=ctx.slab_req_matrix(),
+                    is_projectable=ctx.is_projectable(check_connectivity=False)
+                    if ctx.blmin
+                    else False,
+                ),
+                apply_constraint=False,
+            )
+        accepted = _run_accept(reconnected)
+        if accepted is not None:
+            return accepted
+
+    if (require_projectable or ctx.blmin) and not ctx.is_projectable(
+        check_connectivity=check_connectivity_proj
+    ):
+        return None
+
+    repaired_pos = do_project(
+        best_pos,
+        num,
+        ctx.blmin,
+        cell=cell,
+        pbc=pbc,
+        tags=tags,
+        use_tags=ctx.use_tags,
+        split_tag_zero=ctx.split_tag_zero,
+        movable_mask=movable_mask,
+        slab=slab if (ctx.test_dist_to_slab and len(slab) > 0) else None,
+        test_dist_to_slab=ctx.test_dist_to_slab,
+        use_mic=ctx.use_mic,
+        check_connectivity=check_connectivity_proj,
+        connectivity_factor=ctx.cf,
+        surface_normal_axis=axis,
+        max_steps=max_steps,
+        margin=margin,
+        rng=ctx.operator.rng,
+    )
+    if surface_mode == "seat" and ctx.test_dist_to_slab and len(slab) > 0:
+        repaired_pos = seat_positions_onto_slab(
+            repaired_pos,
+            num,
+            slab,
+            ctx.blmin,
+            connectivity_factor=ctx.cf,
+            surface_normal_axis=axis,
+            movable_mask=movable_mask,
+            top_bond_thresh=ctx.top_slab_bond_thresh(axis),
+            slab_req_matrix=ctx.slab_req_matrix(),
+            is_projectable=ctx.is_projectable(check_connectivity=False)
+            if ctx.blmin
+            else False,
+        )
+    elif surface_mode == "lift" and ctx.operator._policy.uses_surface:
+        repaired_pos = ctx.apply_surface_placement(
+            repaired_pos,
+            parent_pos=parent_pos,
+            movable_mask=movable_mask,
+            mode="lift",
+        )
+    if np.allclose(repaired_pos, parent_pos, rtol=0.0, atol=IDENTITY_ATOL):
+        return None
+    repaired = Atoms(num, positions=repaired_pos, cell=cell, pbc=pbc, tags=tags)
+    return _run_accept(repaired)
+
+
+def _try_swap_with_local_relief(
+    ctx: _MutationContext,
+    pos: np.ndarray,
+    num: np.ndarray,
+    cell: Any,
+    pbc: Any,
+    orig_tags: np.ndarray,
+    left_indices: np.ndarray | tuple[np.ndarray, ...],
+    right_indices: np.ndarray | tuple[np.ndarray, ...],
+    *,
+    can_local_relax: bool,
+    surface_normal_axis: int = 2,
+    already_gathered: bool = False,
+) -> Atoms | None:
+    """Accept a swapped geometry, running one bounded local relief pass on clash."""
+    accepted = ctx.accept_pos(pos, already_gathered=already_gathered)
+    if accepted is not None:
+        return accepted
+    if not (
+        can_local_relax
+        and ctx.mobile_clashes_pos(pos, already_gathered=already_gathered)
+    ):
+        return None
+    swap_mask = np.zeros(len(pos), dtype=bool)
+    swap_mask[left_indices] = True
+    swap_mask[right_indices] = True
+    relaxed_pos = project_steric_and_connectivity(
+        pos,
+        num,
+        ctx.blmin,
+        cell=cell,
+        pbc=pbc,
+        tags=orig_tags,
+        use_tags=ctx.use_tags,
+        split_tag_zero=ctx.split_tag_zero,
+        movable_mask=swap_mask,
+        slab=ctx.slab if (ctx.test_dist_to_slab and len(ctx.slab) > 0) else None,
+        test_dist_to_slab=ctx.test_dist_to_slab,
+        use_mic=ctx.use_mic,
+        check_connectivity=False,
+        connectivity_factor=ctx.cf,
+        surface_normal_axis=surface_normal_axis,
+        max_steps=DEFAULT_LOCAL_RELIEF_MAX_STEPS,
+        margin=DEFAULT_LOCAL_RELIEF_MARGIN,
+        rng=ctx.operator.rng,
+    )
+    return ctx.accept_pos(relaxed_pos, already_gathered=already_gathered)
 
 
 def lift_positions_clear_of_slab(
@@ -941,6 +1644,8 @@ def lift_positions_clear_of_slab(
     surface_normal_axis: int = 2,
     movable_mask: np.ndarray | None = None,
     margin: float = 1e-3,
+    req_matrix: np.ndarray | None = None,
+    is_projectable: bool | None = None,
 ) -> np.ndarray:
     """Analytically lift ``positions`` along ``surface_normal_axis`` to clear ``slab`` ``blmin``."""
     out = np.array(positions, dtype=float, copy=True)
@@ -960,21 +1665,39 @@ def lift_positions_clear_of_slab(
     mob_num = np.asarray(numbers, dtype=int)[mask]
     slab_pos = slab.get_positions()
     slab_num = slab.get_atomic_numbers()
-    if not is_blmin_projectable(mob_num, blmin, slab_numbers=slab_num):
+    if is_projectable is None:
+        is_projectable = is_blmin_projectable(mob_num, blmin, slab_numbers=slab_num)
+    if not is_projectable:
         return out
 
-    req = _blmin_matrix(mob_num, blmin, slab_num) + float(margin)
+    req_full = (
+        req_matrix[mask]
+        if req_matrix is not None
+        else blmin_matrix(mob_num, blmin, slab_num)
+    )
+    req = req_full + float(margin)
+
+    # Exact normal-coordinate pre-filter: slab atoms with slab_z <= min(mob_z) - max(req)
+    # always have dz >= req so sqrt(req^2 - d_xy^2) - dz <= 0 and cannot induce a positive lift.
+    max_req = float(np.max(req)) if req.size else 0.0
+    min_mob_z = float(np.min(mob_pos[:, axis]))
+    near_slab = slab_pos[:, axis] > min_mob_z - max_req
+    if not bool(np.any(near_slab)):
+        return out
+    slab_sub = slab_pos[near_slab]
+    req_sub = req[:, near_slab]
+
     cell_arr = np.asarray(slab.get_cell(), dtype=float)
     pbc_arr = np.asarray(slab.get_pbc(), dtype=bool)
     d_xy_sq = in_plane_mic_distance_sq(
-        mob_pos, slab_pos, cell_arr, pbc_arr, surface_normal_axis=axis
+        mob_pos, slab_sub, cell_arr, pbc_arr, surface_normal_axis=axis
     )
 
-    req_sq = req * req
+    req_sq = req_sub * req_sub
     hit = d_xy_sq < req_sq
     if not bool(np.any(hit)):
         return out
-    dz = mob_pos[:, None, axis] - slab_pos[None, :, axis]
+    dz = mob_pos[:, None, axis] - slab_sub[None, :, axis]
     needed = np.sqrt(np.maximum(0.0, req_sq[hit] - d_xy_sq[hit])) - dz[hit]
     lift = float(np.max(needed))
     if lift > 0.0:
@@ -1000,13 +1723,14 @@ def seat_positions_onto_slab(
     surface_normal_axis: int = 2,
     movable_mask: np.ndarray | None = None,
     margin: float = 1e-3,
+    top_bond_thresh: np.ndarray | None = None,
+    slab_req_matrix: np.ndarray | None = None,
+    is_projectable: bool | None = None,
 ) -> np.ndarray:
     """Seat mobile ``positions`` into contact with top slab layer while clearing ``blmin``."""
     out = np.array(positions, dtype=float, copy=True)
     if len(slab) == 0 or len(out) == 0:
         return out
-
-    from scgo.system_types.connectivity_factor import bond_threshold_cross_matrix
 
     axis = int(surface_normal_axis)
     mask = (
@@ -1020,11 +1744,14 @@ def seat_positions_onto_slab(
     top_layer_info = _get_cached_slab_top_layer(slab, axis)
     if top_layer_info is not None:
         top_pos, top_syms, r_top = top_layer_info
-        z_all = [int(z) for z in np.asarray(numbers, dtype=int)]
-        r_all = np.array([get_covalent_radius_by_z(z) for z in z_all], dtype=float)
-        all_syms = [chemical_symbols[z] for z in z_all]
-        cf = normalize_connectivity_factor(connectivity_factor)
-        b_all = bond_threshold_cross_matrix(r_all, all_syms, r_top, top_syms, cf)
+        if top_bond_thresh is not None:
+            b_all = top_bond_thresh
+        else:
+            z_all = [int(z) for z in np.asarray(numbers, dtype=int)]
+            r_all = np.array([get_covalent_radius_by_z(z) for z in z_all], dtype=float)
+            all_syms = [chemical_symbols[z] for z in z_all]
+            cf = normalize_connectivity_factor(connectivity_factor)
+            b_all = bond_threshold_cross_matrix(r_all, all_syms, r_top, top_syms, cf)
 
         d_xy_sq = in_plane_mic_distance_sq(
             out,
@@ -1036,7 +1763,6 @@ def seat_positions_onto_slab(
 
         dz_all = out[:, None, axis] - top_pos[None, :, axis]
         d_3d_sq_all = d_xy_sq + dz_all * dz_all
-        dropped = False
         if not bool(np.any(d_3d_sq_all <= b_all * b_all)):
             b_sub = b_all[mask]
             d_xy_sub = d_xy_sq[mask]
@@ -1049,10 +1775,7 @@ def seat_positions_onto_slab(
                 )
                 pos_drops = drops[drops > 0.0]
                 if pos_drops.size > 0:
-                    out[:, axis] -= float(np.min(pos_drops))
-                    dropped = True
-    else:
-        dropped = False
+                    out[mask, axis] -= float(np.min(pos_drops))
 
     return lift_positions_clear_of_slab(
         out,
@@ -1060,8 +1783,10 @@ def seat_positions_onto_slab(
         slab,
         blmin,
         surface_normal_axis=axis,
-        movable_mask=None if dropped else mask,
+        movable_mask=mask,
         margin=margin,
+        req_matrix=slab_req_matrix,
+        is_projectable=is_projectable,
     )
 
 
@@ -1083,8 +1808,8 @@ def project_steric_and_connectivity(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     surface_normal_axis: int = 2,
-    max_steps: int = 12,
-    margin: float = 0.02,
+    max_steps: int = DEFAULT_PROJECTION_MAX_STEPS,
+    margin: float = DEFAULT_PROJECTION_MARGIN,
     max_displacement: float | None = None,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
@@ -1111,15 +1836,15 @@ def project_steric_and_connectivity(
     if not bool(np.any(mov_mask)):
         return pos
 
-    if max_displacement is not None:
-        disp_cap = float(max_displacement)
-    else:
-        disp_cap = 2.5 * mean_covalent_bond_length_from_zs(num_arr)
-
+    disp_cap = (
+        float(max_displacement)
+        if max_displacement is not None
+        else 2.5 * mean_covalent_bond_length_from_zs(num_arr)
+    )
     eff_mic = bool(use_mic) and pbc is not None and bool(np.any(pbc))
     has_blmin = bool(blmin)
     req_matrix = (
-        _blmin_matrix(num_arr, blmin)
+        blmin_matrix(num_arr, blmin)
         if has_blmin and blmin is not None
         else np.zeros((n_mobile, n_mobile), dtype=float)
     )
@@ -1132,7 +1857,7 @@ def project_steric_and_connectivity(
     )
     if check_slab and slab is not None and blmin is not None:
         slab_pos = slab.get_positions()
-        req_cross = _blmin_matrix(num_arr, blmin, slab.get_atomic_numbers())
+        req_cross = blmin_matrix(num_arr, blmin, slab.get_atomic_numbers())
     else:
         slab_pos = np.zeros((0, 3), dtype=float)
         req_cross = np.zeros((n_mobile, 0), dtype=float)
@@ -1140,20 +1865,6 @@ def project_steric_and_connectivity(
     outward_normal = np.zeros(3, dtype=float)
     outward_normal[int(surface_normal_axis)] = 1.0
     local_rng = _ensure_rng(rng)
-
-    def _unit_dirs(
-        vecs: np.ndarray, dists: np.ndarray, use_outward: bool
-    ) -> np.ndarray:
-        dirs = np.zeros_like(vecs)
-        nz = dists > 1e-12
-        if np.any(nz):
-            dirs[nz] = vecs[nz] / dists[nz, None]
-        missing = np.flatnonzero(~nz)
-        for idx_m in missing:
-            dirs[idx_m] = (
-                outward_normal if use_outward else _random_unit_vector(local_rng)
-            )
-        return dirs
 
     iu_all, ju_all = np.triu_indices(n_mobile, k=1)
     if use_tags:
@@ -1163,6 +1874,28 @@ def project_steric_and_connectivity(
 
     pos_origin = pos.copy()
     steps = max(1, int(max_steps))
+
+    def _unit_dirs(
+        vecs: np.ndarray, dists: np.ndarray, *, use_outward: bool
+    ) -> np.ndarray:
+        dirs = np.zeros_like(vecs)
+        nz = dists > 1e-12
+        if np.any(nz):
+            dirs[nz] = vecs[nz] / dists[nz, None]
+        for idx_m in np.flatnonzero(~nz):
+            dirs[idx_m] = (
+                outward_normal if use_outward else _random_unit_vector(local_rng)
+            )
+        return dirs
+
+    def _add_shifts(
+        displacements: np.ndarray, indices: np.ndarray, shifts: np.ndarray
+    ) -> None:
+        if use_tags:
+            for ai, s_vec in zip(indices, shifts, strict=True):
+                displacements[(tag_arr == tag_arr[ai]) & mov_mask] += s_vec
+        else:
+            np.add.at(displacements, indices, shifts)
 
     def _clamp_to_origin(pos_arr: np.ndarray) -> None:
         if disp_cap <= 0.0:
@@ -1187,29 +1920,26 @@ def project_steric_and_connectivity(
             clash = (dists + 1e-12 < req) & (mov_mask[iu_all] | mov_mask[ju_all])
             if np.any(clash):
                 moved = True
-                ci = iu_all[clash]
-                cj = ju_all[clash]
-                cd = dists[clash]
-                creq = req[clash]
-                dirs = _unit_dirs(vecs[clash], cd, False)
-                mag = creq - cd + float(margin)
-                mi = mov_mask[ci]
-                mj = mov_mask[cj]
+                ci, cj, cd = iu_all[clash], ju_all[clash], dists[clash]
+                dirs = _unit_dirs(vecs[clash], cd, use_outward=False)
+                mag = req[clash] - cd + float(margin)
+                mi, mj = mov_mask[ci], mov_mask[cj]
                 wi = np.where(mi & mj, 0.5, np.where(mi, 1.0, 0.0))
                 wj = np.where(mi & mj, 0.5, np.where(mj, 1.0, 0.0))
-                if use_tags:
-                    for ai, aj, d_vec, m_val, w_i, w_j in zip(
-                        ci, cj, dirs, mag, wi, wj, strict=True
-                    ):
-                        if w_i > 0.0:
-                            grp_i = (tag_arr == tag_arr[ai]) & mov_mask
-                            displacements[grp_i] -= (w_i * m_val) * d_vec
-                        if w_j > 0.0:
-                            grp_j = (tag_arr == tag_arr[aj]) & mov_mask
-                            displacements[grp_j] += (w_j * m_val) * d_vec
-                else:
-                    np.add.at(displacements, ci, -(wi * mag)[:, None] * dirs)
-                    np.add.at(displacements, cj, (wj * mag)[:, None] * dirs)
+                nz_i = wi > 0.0
+                if np.any(nz_i):
+                    _add_shifts(
+                        displacements,
+                        ci[nz_i],
+                        -(wi[nz_i] * mag[nz_i])[:, None] * dirs[nz_i],
+                    )
+                nz_j = wj > 0.0
+                if np.any(nz_j):
+                    _add_shifts(
+                        displacements,
+                        cj[nz_j],
+                        (wj[nz_j] * mag[nz_j])[:, None] * dirs[nz_j],
+                    )
 
         if check_slab:
             vecs_s, dists_s = _pair_separation_vectors(
@@ -1220,15 +1950,12 @@ def project_steric_and_connectivity(
                 moved = True
                 ii, jj = np.nonzero(clash_s)
                 cd_s = dists_s[ii, jj]
-                creq_s = req_cross[ii, jj]
-                dirs_s = _unit_dirs(vecs_s[ii, jj], cd_s, True)
-                shifts_s = (creq_s - cd_s + float(margin))[:, None] * dirs_s
-                if use_tags:
-                    for ai, s_vec in zip(ii, shifts_s, strict=True):
-                        grp = (tag_arr == tag_arr[ai]) & mov_mask
-                        displacements[grp] += s_vec
-                else:
-                    np.add.at(displacements, ii, shifts_s)
+                dirs_s = _unit_dirs(vecs_s[ii, jj], cd_s, use_outward=True)
+                _add_shifts(
+                    displacements,
+                    ii,
+                    (req_cross[ii, jj] - cd_s + float(margin))[:, None] * dirs_s,
+                )
 
         if moved:
             pos += displacements
@@ -1248,13 +1975,12 @@ def project_steric_and_connectivity(
                 pbc=pbc if pbc is not None else False,
                 tags=tag_arr,
             )
-            reconnected = _reconnect_mobile_components(
+            rec_pos = _reconnect_mobile_components(
                 work,
                 use_mic=eff_mic,
                 connectivity_factor=connectivity_factor,
                 movable_mask=mov_mask,
-            )
-            rec_pos = reconnected.get_positions()
+            ).get_positions()
             if not np.allclose(rec_pos, pos, rtol=0.0, atol=1e-10):
                 pos = rec_pos
                 _clamp_to_origin(pos)
@@ -1263,3 +1989,9 @@ def project_steric_and_connectivity(
                 break
 
     return pos
+
+
+_ORIGINAL_PRESERVES_CONNECTIVITY = preserves_mobile_connectivity
+_ORIGINAL_MOBILE_CLASHES = _mobile_clashes
+_ORIGINAL_MOBILE_SELF_CLASHES = _mobile_self_clashes
+_ORIGINAL_ACCEPT_CANDIDATE = _accept_connected_candidate

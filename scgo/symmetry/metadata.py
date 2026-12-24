@@ -82,21 +82,24 @@ def apply_symmetry_tags(
             tags.pop(TAG_TARGET_POINT_GROUP, None)
 
 
+SYMMETRY_TAG_KEYS: tuple[str, ...] = (
+    TAG_POINT_GROUP,
+    TAG_POINT_GROUP_ORDER,
+    TAG_SYMMETRY_NUMBER,
+    TAG_TARGET_POINT_GROUP,
+    TAG_REPRESENTATIVES,
+    TAG_POINT_GROUP_BROKEN,
+    TAG_POINT_GROUP_SUBGROUPS,
+)
+
+
 def read_symmetry_tags(atoms: Atoms) -> dict[str, Any]:
     """Read symmetry-related tags; missing keys are omitted.
 
     ``point_group_subgroups_json`` is always returned as a ``list[str]``.
     """
     out: dict[str, Any] = {}
-    for key in (
-        TAG_POINT_GROUP,
-        TAG_POINT_GROUP_ORDER,
-        TAG_SYMMETRY_NUMBER,
-        TAG_TARGET_POINT_GROUP,
-        TAG_REPRESENTATIVES,
-        TAG_POINT_GROUP_BROKEN,
-        TAG_POINT_GROUP_SUBGROUPS,
-    ):
+    for key in SYMMETRY_TAG_KEYS:
         val = get_tag(atoms, key, None)
         if val is not None:
             if key == TAG_POINT_GROUP_SUBGROUPS:

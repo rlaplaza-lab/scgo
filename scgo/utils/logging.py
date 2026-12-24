@@ -12,7 +12,15 @@ from collections.abc import Iterator
 from typing import Any, TextIO
 
 from scgo.exceptions import SCGOValidationError
-from scgo.utils.runtime_warnings import apply_scgo_runtime_warning_filters
+
+
+def apply_scgo_runtime_warning_filters() -> None:
+    """Route Python warnings through logging (do not silence them)."""
+    logging.captureWarnings(True)
+    warnings_logger = logging.getLogger("py.warnings")
+    warnings_logger.propagate = True
+    warnings_logger.setLevel(logging.WARNING)
+
 
 # Define custom TRACE logging level (below DEBUG)
 TRACE = 5

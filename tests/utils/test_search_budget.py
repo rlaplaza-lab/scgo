@@ -16,16 +16,15 @@ from scgo.utils.helpers import (
     POPULATION_MIN,
     POPULATION_OFFSET,
     POPULATION_SLOPE,
-    auto_niter,
     auto_niter_local_relaxation,
     auto_niter_ts,
-    auto_population_size,
 )
 from scgo.utils.run_helpers import resolve_auto_params
 from scgo.utils.search_budget import (
     GROWTH_FACTOR,
     SYMMETRY_SUPPORTED,
     SYMMETRY_VACUUM,
+    _moving_atom_count,
     _split_slots,
     bh_auto_budget,
     estimate_search_complexity,
@@ -40,14 +39,14 @@ class TestGaBudget:
         n_atoms = 10
         raw = POPULATION_OFFSET + POPULATION_SLOPE * log1p(n_atoms)
         expected = int(min(POPULATION_MAX, max(POPULATION_MIN, raw)))
-        assert auto_population_size(["Pt"] * n_atoms) == expected
+        assert _moving_atom_count(n_atoms) == expected
         assert ga_auto_budget(["Pt"] * n_atoms) == (expected, expected)
         gas = estimate_search_complexity(["Pt"] * n_atoms)
         assert gas.evaluations == pytest.approx(expected * expected)
 
     @pytest.mark.parametrize("n_atoms", [4, 10, 11, 13, 20, 30])
-    def test_generations_stay_on_the_atom_count_curve(self, n_atoms):
-        floor = auto_niter(["Pt"] * n_atoms)
+    def test_generations_stay_on_the_moving_atom_count(self, n_atoms):
+        floor = _moving_atom_count(n_atoms)
         population, generations = ga_auto_budget(["Pt"] * n_atoms)
         assert generations == floor
         assert population >= floor
@@ -76,7 +75,7 @@ class TestGaBudget:
             population,
             generations,
         )
-        assert generations == auto_niter(composition)
+        assert generations == _moving_atom_count(len(composition))
 
     def test_population_cap_raises_generations_only_after_1000(self):
         population, generations, raised = _split_slots(1000 * 200, floor=80)
@@ -89,7 +88,7 @@ class TestGaBudget:
 
         population, generations = ga_auto_budget(["Pt"] * 75)
         assert population == 1000
-        assert generations > auto_niter(["Pt"] * 75)
+        assert generations > _moving_atom_count(75)
 
     def test_mixed_core_widens_the_population(self):
         composition = [
@@ -212,7 +211,7 @@ class TestBasinHopping:
     """A unary three-atom basin-hopping run uses the atom-count hop count."""
 
     def test_three_atom_hop_count_matches_the_size_curve(self):
-        assert bh_auto_budget(["Pt", "Pt", "Pt"]) == auto_niter(["Pt", "Pt", "Pt"])
+        assert bh_auto_budget(["Pt", "Pt", "Pt"]) == _moving_atom_count(3)
 
     def test_larger_cluster_gets_more_hops_without_passing_the_cap(self):
         small = bh_auto_budget(["Pt"] * 3)
@@ -233,7 +232,7 @@ class TestBasinHopping:
             system_type="gas_cluster_adsorbate",
             adsorbate_definition=definition,
         )
-        assert hops == auto_niter(composition)
+        assert hops == _moving_atom_count(len(composition))
 
 
 class TestSlabSearch:
@@ -253,9 +252,9 @@ class TestSlabSearch:
             system_type="surface",
             surface_config=config,
         )
-        expected = auto_niter(["Pt"] * n_mobile)
+        expected = _moving_atom_count(n_mobile)
         assert (population, generations) == (expected, expected)
-        assert expected != auto_niter([])
+        assert expected != _moving_atom_count(0)
         assert (
             bh_auto_budget([], system_type="surface", surface_config=config) == expected
         )
@@ -281,7 +280,7 @@ class TestSlabSearch:
         }
         bare_hops = bh_auto_budget([], system_type="surface", surface_config=config)
         estimate = estimate_search_complexity(composition, **kwargs)
-        floor = auto_niter(["Pt"] * estimate.n_mobile)
+        floor = _moving_atom_count(estimate.n_mobile)
         assert estimate.log_sites > 0.0
         assert estimate.evaluations / (floor * floor) == pytest.approx(
             exp(GROWTH_FACTOR * estimate.log_sites)
@@ -319,8 +318,7 @@ class TestResolver:
     def test_local_relaxation_and_neb_curves_are_unchanged(self):
         assert auto_niter_local_relaxation(["Pt"]) == 84
         assert auto_niter_ts(["Pt"]) == 174
-        assert auto_population_size(["Pt"] * 10) == 86
-        assert auto_niter(["Pt"] * 10) == 86
+        assert _moving_atom_count(10) == 86
 
 
 def test_bh_auto_budget_handles_huge_log_sites_without_overflow(monkeypatch):

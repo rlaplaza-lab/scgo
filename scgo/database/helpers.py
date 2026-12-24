@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import heapq
+import math
 import os
 import sqlite3
 from collections import Counter
@@ -11,30 +12,42 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from ase import Atoms
-from ase.data import chemical_symbols
 from ase.db import connect as ase_db_connect
 from ase_ga.data import DataConnection
 
+from scgo.constants import DEFAULT_DIVERSITY_MAX_REFERENCES
 from scgo.database.connection import (
     _open_ase_db_backend,
-    _run_sqlite,
     close_data_connection,
     get_connection,
     open_data_connection_for_setup,
 )
-from scgo.database.constants import SYSTEMS_JSON_COLUMN
+from scgo.database.constants import (
+    DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    DEFAULT_STREAM_CHUNK_SIZE,
+    SYSTEMS_JSON_COLUMN,
+)
 from scgo.database.discovery import (
     discover_db_files,
     list_discovered_db_paths_with_run,
+    probe_db_stoichiometry,
 )
 from scgo.database.exceptions import DatabaseSetupError
-from scgo.database.registry import get_registry
-from scgo.database.streaming import iter_relaxed_structures, relaxed_rows_where_clause
-from scgo.database.sync import PRESET_AGGRESSIVE, database_retry, is_retryable_error
+from scgo.database.registry import get_registry, resolve_registry_root
+from scgo.database.streaming import (
+    iter_relaxed_structures,
+    relaxed_rows_where_clause,
+)
+from scgo.database.sync import PRESET_HPC, database_retry, is_retryable_error
 from scgo.database.transactions import database_transaction
-from scgo.exceptions import SCGODatabaseError, SCGOValidationError
-from scgo.metadata.atoms import ensure_final_id, get_tag, set_tags
-from scgo.metadata.db_stamp import is_scgo_db, stamp_db
+from scgo.exceptions import SCGODatabaseError, SCGORuntimeError, SCGOValidationError
+from scgo.metadata.atoms import _encode_tag_value, ensure_final_id, get_tag, set_tags
+from scgo.metadata.db_stamp import (
+    CURRENT_DB_SCHEMA_VERSION,
+    _upsert_scgo_metadata_keys,
+    invalidate_db_stamp_cache,
+    is_scgo_db,
+)
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
 from scgo.utils.helpers import (
     _assign_penalty_energy,
@@ -69,13 +82,13 @@ class SCGODataConnection:
         return self
 
     def __exit__(self, exc_type, *_):
-        try:
-            close_data_connection(self._da, rollback=(exc_type is not None))
-        except (OSError, RuntimeError, AttributeError) as e:
-            # Close is best-effort: never let a close failure (whether the body
-            # raised or not) mask a successful run or propagate out of the
-            # context manager. Log and swallow.
-            logger.warning("Best-effort data connection close failed: %s", e)
+        if exc_type is not None:
+            try:
+                close_data_connection(self._da, rollback=True)
+            except (sqlite3.Error, OSError, RuntimeError, AttributeError) as e:
+                logger.warning("Best-effort rollback close failed: %s", e)
+            return
+        close_data_connection(self._da, rollback=False)
 
     def add_relaxed_step(self, a, *args, **kwargs):
         actual = Counter(int(x) for x in a.get_atomic_numbers())
@@ -87,16 +100,20 @@ class SCGODataConnection:
 
         if get_tag(a, "raw_score") is None:
             try:
-                energy = a.get_potential_energy()
-                set_tags(a, raw_score=-float(energy))
+                energy = float(a.get_potential_energy())
+                if not math.isfinite(energy):
+                    raise ValueError(f"Non-finite energy {energy!r}")
+                set_tags(a, raw_score=-energy)
+            except SCGORuntimeError:
+                raise
             except (AttributeError, RuntimeError, ValueError):
                 logger.warning(
                     "Candidate has no raw_score and its energy could not be "
-                    "computed; assigning PENALTY_ENERGY and continuing"
+                    "computed or was non-finite; assigning PENALTY_ENERGY and continuing"
                 )
                 _assign_penalty_energy(a)
 
-        ensure_final_id(a)
+        ensure_final_id(a, force_recompute=True)
         return self._da.add_relaxed_step(a, *args, **kwargs)
 
     def add_unrelaxed_candidate(self, a, *args, **kwargs):
@@ -106,51 +123,46 @@ class SCGODataConnection:
         return self._da.add_unrelaxed_candidate(a, *args, **kwargs)
 
 
-def _ensure_database_indices(
-    db_path: str,
+def _create_database_indices_on_conn(
+    conn: sqlite3.Connection,
     *,
+    db_path: str,
     enable_expression_indexes: bool = True,
 ) -> None:
-    """Create SQLite indices on ``systems``."""
+    """Create SQLite indices on ``systems`` using an already-open connection."""
+    # ``id`` is the INTEGER PRIMARY KEY (rowid alias -> implicit index) and
+    # ``unique_id`` already carries ASE's implicit unique index, so a
+    # second user index on either column is redundant. Drop them and the
+    # superseded single-column JSON indices on reused DBs too.
     try:
+        conn.execute("DROP INDEX IF EXISTS idx_id")
+        conn.execute("DROP INDEX IF EXISTS idx_unique_id")
+        conn.execute("DROP INDEX IF EXISTS idx_systems_relaxed_json")
+        conn.execute("DROP INDEX IF EXISTS idx_systems_raw_score_json")
+        conn.execute("DROP INDEX IF EXISTS idx_energy")
 
-        def _create_indices(conn: sqlite3.Connection) -> None:
-            # ``id`` is the INTEGER PRIMARY KEY (rowid alias -> implicit index) and
-            # ``unique_id`` already carries ASE's implicit unique index, so a
-            # second user index on either column is redundant. Drop them and the
-            # superseded single-column JSON indices on reused DBs too.
-            conn.execute("DROP INDEX IF EXISTS idx_id")
-            conn.execute("DROP INDEX IF EXISTS idx_unique_id")
-            conn.execute("DROP INDEX IF EXISTS idx_systems_relaxed_json")
-            conn.execute("DROP INDEX IF EXISTS idx_systems_raw_score_json")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_energy ON systems(energy)")
-
-            if enable_expression_indexes:
-                json_col = SYSTEMS_JSON_COLUMN
-                with contextlib.suppress(sqlite3.OperationalError):
-                    conn.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_systems_relaxed_raw_score_json "
-                        f"ON systems(json_extract({json_col}, '$.relaxed'), "
-                        f"CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC)"
-                    )
-                with contextlib.suppress(sqlite3.OperationalError):
-                    conn.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_systems_final_unique_json "
-                        f"ON systems(json_extract({json_col}, '$.final_unique_minimum'))"
-                    )
-
-        database_retry(
-            lambda: _run_sqlite(db_path, _create_indices),
-            config=PRESET_AGGRESSIVE,
-            operation_name=f"create indices on {db_path}",
-        )
+        if enable_expression_indexes:
+            json_col = SYSTEMS_JSON_COLUMN
+            expr_ddls = (
+                "CREATE INDEX IF NOT EXISTS idx_systems_relaxed_raw_score_json "
+                f"ON systems(json_extract({json_col}, '$.relaxed'), "
+                f"CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_systems_final_unique_json "
+                f"ON systems(json_extract({json_col}, '$.final_unique_minimum'))",
+                "CREATE INDEX IF NOT EXISTS idx_systems_final_id_json "
+                f"ON systems(CAST(json_extract({json_col}, '$.final_id') AS TEXT))",
+            )
+            for ddl in expr_ddls:
+                try:
+                    conn.execute(ddl)
+                except sqlite3.OperationalError as exc:
+                    if is_retryable_error(exc):
+                        raise
         logger.debug("Database indices created for %s", db_path)
     except sqlite3.OperationalError as e:
+        if is_retryable_error(e):
+            raise
         logger.debug("Could not create all indices on %s: %s", db_path, e)
-    except OSError as e:
-        raise DatabaseSetupError(
-            f"Unexpected error creating indices on {db_path}: {e}"
-        ) from e
 
 
 def _register_database_best_effort(
@@ -174,28 +186,20 @@ def _register_database_best_effort(
             )
             comp_list = None
 
-    base_path = Path(base_dir).resolve()
-
-    search_root = next(
-        (p for p in base_path.parents if p.name.endswith("_searches")), None
-    )
-    if search_root is not None:
-        registry_roots: list[Path] = [search_root]
-    else:
-        registry_roots = [base_path]
-
-    for root in registry_roots:
-        try:
-            get_registry(root).register_database(
-                Path(db_file),
-                composition=comp_list,
-                run_id=run_id,
-            )
-            logger.debug("Registered database in registry root %s: %s", root, db_file)
-        except (ValueError, OSError) as _e:
-            logger.debug(
-                "Registry registration failed for %s in %s: %s", db_file, root, _e
-            )
+    registry_root = resolve_registry_root(base_dir)
+    try:
+        get_registry(registry_root).register_database(
+            Path(db_file),
+            composition=comp_list,
+            run_id=run_id,
+        )
+        logger.debug(
+            "Registered database in registry root %s: %s", registry_root, db_file
+        )
+    except (ValueError, OSError) as _e:
+        logger.debug(
+            "Registry registration failed for %s in %s: %s", db_file, registry_root, _e
+        )
 
 
 def setup_database(
@@ -273,7 +277,7 @@ def setup_database(
         try:
             database_retry(
                 _remove_db,
-                config=PRESET_AGGRESSIVE,
+                config=PRESET_HPC,
                 operation_name=f"remove existing database {db_file}",
             )
         except OSError as e:
@@ -294,6 +298,10 @@ def setup_database(
     def _prepare_schema() -> list[int]:
         target_numbers = list(all_atom_numbers)
         with ase_db_connect(db_file) as prep_db:
+            if getattr(prep_db, "connection", None) is not None:
+                prep_db.connection.execute(
+                    f"PRAGMA busy_timeout = {int(DEFAULT_SQLITE_BUSY_TIMEOUT_MS)}"
+                )
             template_rows = list(prep_db.select(simulation_cell=True))
             n_templates = len(template_rows)
 
@@ -343,23 +351,28 @@ def setup_database(
     try:
         all_atom_numbers = database_retry(
             _prepare_schema,
-            config=PRESET_AGGRESSIVE,
+            config=PRESET_HPC,
             operation_name=f"prepare database schema for {db_file}",
         )
+
+        def _init_indices_and_stamp(conn: sqlite3.Connection) -> None:
+            _create_database_indices_on_conn(
+                conn,
+                db_path=db_file,
+                enable_expression_indexes=enable_expression_indexes,
+            )
+            _upsert_scgo_metadata_keys(conn, schema_version=CURRENT_DB_SCHEMA_VERSION)
 
         da = database_retry(
             lambda: open_data_connection_for_setup(
                 db_file,
                 wal_mode=enable_wal_mode,
+                on_open=_init_indices_and_stamp,
             ),
-            config=PRESET_AGGRESSIVE,
+            config=PRESET_HPC,
             operation_name=f"setup database connection for {db_file}",
         )
-
-        _ensure_database_indices(
-            db_file,
-            enable_expression_indexes=enable_expression_indexes,
-        )
+        invalidate_db_stamp_cache(db_file)
 
         db_path_obj = Path(db_file)
         try:
@@ -372,17 +385,6 @@ def setup_database(
             sz,
             enable_wal_mode,
         )
-
-        try:
-            database_retry(
-                lambda: stamp_db(db_file),
-                config=PRESET_AGGRESSIVE,
-                operation_name=f"stamp SCGO database {db_file}",
-            )
-        except (sqlite3.DatabaseError, OSError, ValueError) as e:
-            raise DatabaseSetupError(
-                f"Failed to stamp SCGO database {db_file}: {e}"
-            ) from e
 
         _register_database_best_effort(output_dir_str, db_file, atoms_template, run_id)
 
@@ -410,13 +412,13 @@ def _extract_structures_from_db(
         logger.debug("Skipping extract: not an SCGO database %s", db_path)
         return []
 
-    def _extract() -> list[tuple[float, Atoms]]:
+    def _extract() -> tuple[list[tuple[float, Atoms]], list[int]]:
         with get_connection(db_path) as da:
             out: list[tuple[float, Atoms]] = []
             for energy, atoms in iter_relaxed_structures(
                 da,
                 Path(db_path),
-                chunk_size=100,
+                chunk_size=DEFAULT_STREAM_CHUNK_SIZE,
                 **iter_relaxed_kwargs,
             ):
                 out.append((float(energy), atoms))
@@ -442,32 +444,10 @@ def _extract_structures_from_db(
             for _, atoms in out:
                 set_tags(atoms, **tag_kwargs)
 
-            if rows_to_persist:
-                try:
-                    with database_transaction(da):
-                        for row_id in rows_to_persist:
-                            # Go through ASE so ``run_id`` also lands in the
-                            # key-index tables (``keys`` / ``text_key_values``);
-                            # a raw JSON UPDATE leaves ``db.select(run_id=...)``
-                            # unable to find the row.
-                            da.c.update(row_id, run_id=run_id)
-                except sqlite3.OperationalError as e:
-                    if is_retryable_error(e):
-                        raise
-                    logger.debug("Failed to persist run_id to DB %s: %s", db_path, e)
-                except (
-                    sqlite3.DatabaseError,
-                    OSError,
-                    KeyError,
-                    ValueError,
-                    TypeError,
-                ) as e:
-                    logger.debug("Failed to persist run_id to DB %s: %s", db_path, e)
-
-            return out
+            return out, rows_to_persist
 
     try:
-        return database_retry(
+        extracted, rows_to_persist = database_retry(
             _extract,
             operation_name=f"extract structures from {db_path}",
         )
@@ -475,6 +455,36 @@ def _extract_structures_from_db(
         raise SCGODatabaseError(
             f"Failed to extract structures from {db_path}: {e}"
         ) from e
+
+    # Cosmetic run_id back-fill runs outside the read retry closure so a
+    # transient write lock never re-streams or discards already-loaded rows.
+    if rows_to_persist:
+
+        def _persist_run_ids() -> None:
+            with get_connection(db_path) as da, database_transaction(da):
+                encoded_run_id = _encode_tag_value("run_id", run_id)
+                for row_id in rows_to_persist:
+                    # Go through ASE so ``run_id`` also lands in the
+                    # key-index tables (``keys`` / ``text_key_values``);
+                    # a raw JSON UPDATE leaves ``db.select(run_id=...)``
+                    # unable to find the row.
+                    da.c.update(row_id, run_id=encoded_run_id)
+
+        try:
+            database_retry(
+                _persist_run_ids,
+                operation_name=f"persist run_id tags to {db_path}",
+            )
+        except (
+            sqlite3.DatabaseError,
+            OSError,
+            KeyError,
+            ValueError,
+            TypeError,
+        ) as e:
+            logger.debug("Failed to persist run_id to DB %s: %s", db_path, e)
+
+    return extracted
 
 
 def extract_minima_from_database_file(
@@ -519,7 +529,7 @@ def load_previous_run_results(
     Pass ``discovered_entries`` from ``list_discovered_db_paths_with_run`` to
     skip a second discovery scan.
     """
-    all_db_files: list[tuple[str, str | None]] = []
+    all_db_files: list[tuple[str, str]] = []
 
     if not os.path.exists(base_output_dir):
         return []
@@ -549,7 +559,7 @@ def load_previous_run_results(
     for db_path, run_id in all_db_files:
         try:
             minima = extract_minima_from_database_file(
-                db_path, run_id or "", require_final=prefer_final_unique
+                db_path, run_id, require_final=prefer_final_unique
             )
         except SCGODatabaseError as e:
             logger.warning(
@@ -575,42 +585,10 @@ def load_previous_run_results(
     return all_minima
 
 
-def _probe_db_stoichiometry(da: DataConnection) -> Counter[str] | None:
-    """Return stoichiometry of the first final minimum via SQL ``species``, or ``None``.
-
-    Returns an empty ``Counter`` if no matching final relaxed row exists at all,
-    or ``None`` if the ``species`` table could not be queried (caller falls back
-    to per-row checks).
-    """
-    where_sql = relaxed_rows_where_clause(
-        require_final_minimum=True,
-        exclude_transition_states=True,
-    )
-    try:
-        with da.c.managed_connection() as conn:
-            row = conn.execute(
-                f"SELECT id FROM systems WHERE {where_sql} ORDER BY id ASC LIMIT 1"
-            ).fetchone()
-            if row is None:
-                return Counter()
-            species_rows = conn.execute(
-                "SELECT Z, n FROM species WHERE id = ?", (row[0],)
-            ).fetchall()
-    except (sqlite3.DatabaseError, AttributeError, IndexError, TypeError, ValueError):
-        return None
-
-    if not species_rows:
-        return None
-    counts: Counter[str] = Counter()
-    for z, n in species_rows:
-        counts[chemical_symbols[int(z)]] += int(n)
-    return counts
-
-
 def load_reference_structures(
     db_glob_pattern: str,
     composition: list[str] | None = None,
-    max_structures: int = 100,
+    max_structures: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
     base_dir: str | Path | None = None,
     db_files: Sequence[str | Path] | None = None,
 ) -> list[Atoms]:
@@ -679,36 +657,76 @@ def load_reference_structures(
             ) -> list[tuple[float, Atoms]]:
                 with get_connection(_db_file) as da:
                     if target_counts is not None:
-                        probed = _probe_db_stoichiometry(da)
+                        probed = probe_db_stoichiometry(
+                            da,
+                            require_final_minimum=True,
+                            exclude_transition_states=True,
+                        )
                         if probed is not None and probed != target_counts:
                             return []
 
-                    local_candidates: list[tuple[float, Atoms]] = []
+                    # Check whether any matching rows lack raw_score (which
+                    # sort AFTER scored rows in SQLite DESC order). Only
+                    # early-break on scored rows when no NULL raw_score rows
+                    # follow; otherwise continue so lower-energy NULL rows are
+                    # still examined.
+                    where_sql = relaxed_rows_where_clause(
+                        require_final_minimum=True,
+                        exclude_transition_states=True,
+                    )
+                    with da.c.managed_connection() as conn:
+                        has_null_raw_score = (
+                            conn.execute(
+                                f"SELECT 1 FROM systems WHERE {where_sql} "
+                                f"AND json_extract({SYSTEMS_JSON_COLUMN}, '$.raw_score') IS NULL "
+                                "LIMIT 1"
+                            ).fetchone()
+                            is not None
+                        )
+
+                    local_heap: list[tuple[float, int, Atoms]] = []
+                    local_counter = 0
                     for energy, atoms in iter_relaxed_structures(
                         da,
                         Path(_db_file),
-                        chunk_size=200,
+                        chunk_size=DEFAULT_STREAM_CHUNK_SIZE,
                         require_final_minimum=True,
                         exclude_transition_states=True,
                     ):
+                        if not math.isfinite(energy):
+                            continue
                         if target_counts is not None and not _composition_matches(
                             atoms, target_counts
                         ):
                             continue
 
                         has_raw_score = get_tag(atoms, "raw_score") is not None
-                        # Stream is ordered by raw_score DESC (ascending energy).
                         if (
                             has_raw_score
                             and _worst_energy is not None
                             and energy >= _worst_energy
                         ):
-                            break
-                        if has_raw_score and len(local_candidates) >= max_structures:
-                            break
+                            if not has_null_raw_score:
+                                break
+                            continue
+                        if (
+                            has_raw_score
+                            and len(local_heap) >= max_structures
+                            and energy >= -local_heap[0][0]
+                        ):
+                            if not has_null_raw_score:
+                                break
+                            continue
 
-                        local_candidates.append((energy, atoms))
-                    return local_candidates
+                        if len(local_heap) < max_structures:
+                            heapq.heappush(local_heap, (-energy, local_counter, atoms))
+                            local_counter += 1
+                        elif energy < -local_heap[0][0]:
+                            heapq.heapreplace(
+                                local_heap, (-energy, local_counter, atoms)
+                            )
+                            local_counter += 1
+                    return [(-neg_e, a) for neg_e, _, a in local_heap]
 
             candidates = database_retry(
                 _read_db,
@@ -728,7 +746,7 @@ def load_reference_structures(
                         heapq.heappush(heap, entry)
                     else:
                         heapq.heapreplace(heap, entry)
-        except (sqlite3.DatabaseError, OSError, ValueError) as e:
+        except (SCGODatabaseError, sqlite3.DatabaseError, OSError, ValueError) as e:
             logger.warning("Failed to extract minima from %s: %s", db_file, e)
             continue
 

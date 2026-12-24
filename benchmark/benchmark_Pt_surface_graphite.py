@@ -12,9 +12,24 @@ wrapper before ``{path_key}_searches``). See
 from __future__ import annotations
 
 import argparse
+import sys
 import time
+from pathlib import Path
 
-from benchmark.benchmark_common import (
+from scgo.runner_api import run_go_campaign
+from scgo.surface import (
+    DEFAULT_GRAPHITE_SLAB_LAYERS,
+    DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
+    make_graphite_surface_config,
+)
+from scgo.utils.helpers import get_system_path_key
+from scgo.utils.logging import get_logger
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from benchmark.benchmark_common import (  # noqa: E402
     DEFAULT_CLUSTERS,
     PT_SURFACE_GRAPHITE_RESULTS_DIR,
     add_common_benchmark_cli,
@@ -24,14 +39,6 @@ from benchmark.benchmark_common import (
     load_latest_ga_profile,
     parse_atom_count,
 )
-from scgo.runner_api import run_go_campaign
-from scgo.surface import (
-    DEFAULT_GRAPHITE_SLAB_LAYERS,
-    DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
-    make_graphite_surface_config,
-)
-from scgo.utils.helpers import get_system_path_key
-from scgo.utils.logging import get_logger
 
 DEFAULT_OUTPUT_ROOT = PT_SURFACE_GRAPHITE_RESULTS_DIR.resolve()
 
@@ -53,6 +60,15 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_GRAPHITE_SLAB_REPEAT_XY,
         help="In-plane supercell repeats; default is large enough for Pt4-Pt11 adsorption.",
     )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Optional fixed TorchSim batch size override. Default: None "
+            "(use TorchSim VRAM autobatching)."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -73,14 +89,15 @@ def main() -> None:
         backend=args.backend,
         uma_task=args.uma_task,
         upet_version=args.upet_version,
+        system_type="surface_cluster",
+        surface_config=surface_config,
     )
     params = apply_ga_benchmark_overrides(
         base_params,
         niter=args.niter,
         population_size=args.population_size,
-        surface_config=surface_config,
         n_jobs_population_init=-2,
-        batch_size=4,
+        batch_size=args.batch_size,
     )
 
     t0 = time.perf_counter()

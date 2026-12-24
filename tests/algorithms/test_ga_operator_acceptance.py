@@ -292,7 +292,6 @@ def _mutation_operator_succeeds(
             n_opt,
             blmin,
             rng=op_rng,
-            use_adaptive=True,
             system_type="surface_cluster" if n_slab > 0 else "gas_cluster",
             n_slab=n_slab,
             surface_normal_axis=surface_normal_axis,
@@ -334,7 +333,6 @@ def test_mutations_gas_pt55_icosahedral_template_core_operators() -> None:
         55,
         blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
     )
     assert "permutation" not in name_map
     assert "mirror" not in name_map
@@ -372,7 +370,6 @@ def test_mutations_gas_pt55_random_spherical_all_factory_operators() -> None:
         55,
         blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         flattening_thickness_factor=_ACCEPTANCE_FLATTENING_THICKNESS,
     )
     assert "permutation" not in name_map
@@ -409,7 +406,6 @@ def test_mutations_surface_pt20_all_factory_operators() -> None:
         len(composition),
         blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type="surface_cluster",
         n_slab=n_slab,
         surface_normal_axis=2,
@@ -503,7 +499,6 @@ def test_crossover_gas_pt55_random_spherical_then_rattle_mutate() -> None:
             55,
             blmin,
             rng=op_rng,
-            use_adaptive=True,
             flattening_thickness_factor=_ACCEPTANCE_FLATTENING_THICKNESS,
             flattening_max_inner_attempts=_ACCEPTANCE_FLATTEN_MAX_INNER,
             rotational_max_inner_attempts=_ACCEPTANCE_ROT_MAX_INNER,
@@ -583,7 +578,6 @@ def _assert_alloy_ops_succeed(
         len(composition),
         blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type=system_type,
         n_slab=n_slab,
         surface_normal_axis=2,
@@ -650,7 +644,6 @@ def test_crossover_surface_pt20_then_rattle_mutate() -> None:
             len(composition),
             blmin,
             rng=op_rng,
-            use_adaptive=True,
             flattening_thickness_factor=_ACCEPTANCE_FLATTENING_THICKNESS,
             flattening_max_inner_attempts=_ACCEPTANCE_FLATTEN_MAX_INNER,
             rotational_max_inner_attempts=_ACCEPTANCE_ROT_MAX_INNER,
@@ -881,7 +874,6 @@ def _mutation_ten_of_ten(
             n_opt,
             blmin,
             rng=op_rng,
-            use_adaptive=True,
             system_type=system_type,
             n_slab=n_slab,
             surface_normal_axis=2,
@@ -966,7 +958,6 @@ def test_mutation_operators_pass_full_gate_ten_of_ten(setup, excluded) -> None:
         n_opt,
         blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type=system_type,
         n_slab=n_slab,
         surface_normal_axis=2,
@@ -997,4 +988,105 @@ def test_mutation_operators_pass_full_gate_ten_of_ten(setup, excluded) -> None:
             n_slab=n_slab,
             surface_config=surface_config,
             adsorbate_definition=ads,
+        )
+
+
+def test_multimetallic_alloy_adsorbate_and_ternary_mutation_acceptance() -> None:
+    """Core-scoped permutation & shell_swap pass full gate on alloy+adsorbate and ternary clusters."""
+    from scgo.cluster_adsorbate import ClusterAdsorbateConfig, place_fragment_on_cluster
+
+    # 1) Bimetallic Pt3Au3 + OH gas_cluster_adsorbate
+    core = create_initial_cluster(
+        ["Pt"] * 3 + ["Au"] * 3,
+        rng=np.random.default_rng(42),
+        mode="template",
+        vacuum=10.0,
+    )
+    oh = _oh_template()
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt"] * 3 + ["Au"] * 3,
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    placed = place_fragment_on_cluster(
+        core,
+        oh,
+        np.random.default_rng(43),
+        ClusterAdsorbateConfig(max_placement_attempts=300),
+        anchor_index=0,
+        bond_axis=(0, 1),
+    )
+    assert placed is not None
+    parent_ads = _prepare_ga_parent(core + placed, confid=1)
+    parent_ads.set_tags([0] * len(core) + [1, 1])
+    comp_ads = parent_ads.get_chemical_symbols()
+    blmin_ads = closest_distances_generator(
+        get_all_atom_types(
+            parent_ads, sorted({int(z) for z in parent_ads.get_atomic_numbers()})
+        ),
+        ratio_of_covalent_radii=0.7,
+    )
+    ops_ads, nm_ads = create_mutation_operators(
+        comp_ads,
+        len(comp_ads),
+        blmin_ads,
+        rng=np.random.default_rng(0),
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+    )
+    assert "permutation" in nm_ads
+    assert "shell_swap" in nm_ads
+    for op_name in ("permutation", "shell_swap"):
+        _mutation_ten_of_ten(
+            op_name,
+            nm_ads,
+            parent_ads,
+            comp_ads,
+            len(comp_ads),
+            blmin_ads,
+            "gas_cluster_adsorbate",
+            adsorbate_definition=ads_def,
+            n_runs=5,
+        )
+        mut, _desc = ops_ads[nm_ads[op_name]].get_new_individual([parent_ads])
+        assert mut is not None
+        # Adsorbate O-H stays intact at indices 6, 7 while metal core species swap
+        assert mut.get_chemical_symbols()[6:] == ["O", "H"]
+        assert mut.get_distance(6, 7) == pytest.approx(0.96, abs=1e-4)
+
+    # 2) Radius-mismatched ternary La1Pt5Cu7 gas_cluster
+    ternary_comp = ["La"] + ["Pt"] * 5 + ["Cu"] * 7
+    ternary_raw = create_initial_cluster(
+        ternary_comp,
+        rng=np.random.default_rng(55),
+        mode="template",
+        vacuum=10.0,
+    )
+    ternary_parent = _prepare_ga_parent(_plain_atoms(ternary_raw), confid=1)
+    blmin_tern = closest_distances_generator(
+        get_all_atom_types(
+            ternary_parent,
+            sorted({int(z) for z in ternary_parent.get_atomic_numbers()}),
+        ),
+        ratio_of_covalent_radii=0.7,
+    )
+    _, nm_tern = create_mutation_operators(
+        ternary_comp,
+        len(ternary_comp),
+        blmin_tern,
+        rng=np.random.default_rng(0),
+        system_type="gas_cluster",
+    )
+    assert "permutation" in nm_tern
+    assert "shell_swap" in nm_tern
+    for op_name in ("permutation", "shell_swap"):
+        _mutation_ten_of_ten(
+            op_name,
+            nm_tern,
+            ternary_parent,
+            ternary_comp,
+            len(ternary_comp),
+            blmin_tern,
+            "gas_cluster",
+            n_runs=5,
         )

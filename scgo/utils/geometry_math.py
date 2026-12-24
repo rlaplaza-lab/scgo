@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+import itertools
+import math
+import threading
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any, Generic, TypeVar
 
 import numpy as np
-from ase.geometry import find_mic, get_distances
+from ase.geometry import find_mic, minkowski_reduce, wrap_positions
 from numpy.random import Generator
 from scipy.spatial.distance import cdist
 
@@ -13,8 +20,363 @@ from scgo.exceptions import SCGOValidationError
 from scgo.utils.validation import validate_surface_normal_axis
 
 ROTATION_AXIS_TOLERANCE: float = 1e-10
+_ZERO_VEC_TOL: float = 1e-12
+_CELL_DET_TOL: float = 1e-10
+_ORTHO_REL_TOL: float = 1e-10
 
 DEGENERATE_AXIS: np.ndarray = np.array([0.0, 0.0, 1.0])
+
+_MIC_CACHE_MAX = 64
+
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+_CACHE_MISSING: Any = object()
+
+
+class BoundedLRUCache(Generic[_K, _V]):
+    """Thread-safe bounded LRU cache backed by ``OrderedDict``."""
+
+    def __init__(self, maxsize: int = 64) -> None:
+        self._maxsize = max(1, int(maxsize))
+        self._lock = threading.Lock()
+        self._data: OrderedDict[_K, _V] = OrderedDict()
+
+    def get(self, key: _K, default: Any = None) -> Any:
+        with self._lock:
+            val = self._data.get(key, _CACHE_MISSING)
+            if val is _CACHE_MISSING:
+                return default
+            self._data.move_to_end(key)
+            return val
+
+    def put(self, key: _K, value: _V) -> _V:
+        with self._lock:
+            self._data[key] = value
+            self._data.move_to_end(key)
+            while len(self._data) > self._maxsize:
+                self._data.popitem(last=False)
+        return value
+
+    def pop(self, key: _K, default: Any = None) -> Any:
+        with self._lock:
+            return self._data.pop(key, default)
+
+    def keys(self) -> list[_K]:
+        with self._lock:
+            return list(self._data.keys())
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+def atoms_has_periodic_cell(atoms: Any) -> bool:
+    """Return True if *atoms* has any periodic axis with a non-zero cell vector."""
+    pbc = np.asarray(atoms.get_pbc(), dtype=bool)
+    if not bool(np.any(pbc)):
+        return False
+    cell = np.asarray(atoms.get_cell(), dtype=float)
+    return bool(np.any(np.linalg.norm(cell[pbc], axis=1) > _ZERO_VEC_TOL))
+
+
+def perpendicular_unit(vec: np.ndarray) -> np.ndarray:
+    """Return a deterministic unit vector orthogonal to *vec*."""
+    v = np.asarray(vec, dtype=float)
+    n = float(np.linalg.norm(v))
+    if n <= _ZERO_VEC_TOL:
+        return np.array([1.0, 0.0, 0.0], dtype=float)
+    u = v / n
+    ref = np.array([1.0, 0.0, 0.0], dtype=float)
+    if abs(float(np.dot(u, ref))) > 0.9:
+        ref = np.array([0.0, 1.0, 0.0], dtype=float)
+    perp = np.cross(u, ref)
+    return perp / float(np.linalg.norm(perp))
+
+
+@dataclass(frozen=True)
+class _ReducedMicCell:
+    """Precomputed reduced basis and shift stencil for fast exact MIC queries."""
+
+    has_pbc: bool
+    n_pbc: int
+    use_ase_fallback: bool
+    is_orthogonal: bool
+    basis: np.ndarray  # (n_pbc, 3) for 1D/2D/3D reduced periodic basis
+    proj_inv: np.ndarray  # (3, n_pbc) mapping Cartesian deltas -> fractional coords
+    shifts_cart: (
+        np.ndarray
+    )  # (S, 3) nonzero Voronoi shift vectors (empty if orthogonal)
+    min_shift_len: (
+        float  # shortest nonzero periodic lattice vector length (inf if no PBC)
+    )
+    safe_radius_sq: (
+        float  # (0.5 * min_shift_len)^2: vectors within this need no shift loop
+    )
+
+
+_MIC_CELL_CACHE: BoundedLRUCache[
+    tuple[bytes, tuple[bool, bool, bool]], _ReducedMicCell
+] = BoundedLRUCache(_MIC_CACHE_MAX)
+_REDUCED_2D_CACHE: BoundedLRUCache[
+    bytes, tuple[np.ndarray, np.ndarray, bool, np.ndarray, float]
+] = BoundedLRUCache(_MIC_CACHE_MAX)
+_PREPARED_PBC_CACHE: BoundedLRUCache[
+    tuple[bytes, tuple[bool, bool, bool]], tuple[np.ndarray, np.ndarray, bool]
+] = BoundedLRUCache(_MIC_CACHE_MAX)
+
+
+def _normalize_cell_pbc(cell: Any, pbc: Any) -> tuple[np.ndarray, np.ndarray]:
+    cell_arr = np.ascontiguousarray(cell, dtype=np.float64)
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    if pbc_arr.ndim == 0:
+        pbc_arr = np.full(3, bool(pbc_arr), dtype=bool)
+    return cell_arr, pbc_arr
+
+
+def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _ReducedMicCell:
+    """Return cached reduced periodic basis for exact minimum-image evaluation."""
+    if cell_arr.shape != (3, 3) or pbc_arr.size != 3:
+        empty = np.zeros((0, 3), dtype=np.float64)
+        return _ReducedMicCell(
+            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+        )
+
+    pbc_tuple = (bool(pbc_arr[0]), bool(pbc_arr[1]), bool(pbc_arr[2]))
+    key = (cell_arr.tobytes(), pbc_tuple)
+    cached = _MIC_CELL_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    empty = np.zeros((0, 3), dtype=np.float64)
+    norms = np.linalg.norm(cell_arr, axis=1)
+    eff_pbc = pbc_arr & (norms > _ZERO_VEC_TOL)
+    pbc_axes = [k for k in range(3) if eff_pbc[k]]
+    n_pbc = len(pbc_axes)
+
+    if n_pbc == 0:
+        entry = _ReducedMicCell(
+            False, 0, False, True, empty, empty.T, empty, float("inf"), float("inf")
+        )
+    elif n_pbc == 1:
+        v = cell_arr[pbc_axes[0]]
+        l_sq = float(np.dot(v, v))
+        l_min = math.sqrt(l_sq)
+        basis = v.reshape(1, 3).copy()
+        proj_inv = (v / l_sq).reshape(3, 1).copy()
+        entry = _ReducedMicCell(
+            True, 1, False, True, basis, proj_inv, empty, l_min, 0.25 * l_sq
+        )
+    elif n_pbc == 2:
+        b_red, _ = gauss_reduce_2d_vectors(cell_arr[pbc_axes])
+        gram = b_red @ b_red.T
+        det_g = float(gram[0, 0] * gram[1, 1] - gram[0, 1] * gram[1, 0])
+        if det_g <= 1e-16:
+            entry = _ReducedMicCell(
+                True, 2, True, False, empty, empty.T, empty, 0.0, 0.0
+            )
+        else:
+            proj_inv = b_red.T @ np.linalg.inv(gram)
+            is_ortho = abs(float(gram[0, 1])) <= _ORTHO_REL_TOL * float(
+                np.sqrt(gram[0, 0] * gram[1, 1])
+            )
+            if is_ortho:
+                shifts = empty
+                min_s_sq = float(min(gram[0, 0], gram[1, 1]))
+            else:
+                shifts = np.array(
+                    [
+                        s0 * b_red[0] + s1 * b_red[1]
+                        for s0 in (-1, 0, 1)
+                        for s1 in (-1, 0, 1)
+                        if s0 != 0 or s1 != 0
+                    ],
+                    dtype=np.float64,
+                )
+                min_s_sq = float(np.min(np.einsum("ij,ij->i", shifts, shifts)))
+            entry = _ReducedMicCell(
+                True,
+                2,
+                False,
+                is_ortho,
+                b_red.copy(),
+                proj_inv,
+                shifts,
+                math.sqrt(min_s_sq),
+                0.25 * min_s_sq,
+            )
+    else:
+        if abs(float(np.linalg.det(cell_arr))) <= _CELL_DET_TOL:
+            entry = _ReducedMicCell(
+                True, 3, True, False, empty, empty.T, empty, 0.0, 0.0
+            )
+        else:
+            try:
+                rcell, _ = minkowski_reduce(cell_arr, eff_pbc)
+                rcell = np.asarray(rcell, dtype=np.float64)
+                rcell_inv = np.linalg.inv(rcell)
+            except (np.linalg.LinAlgError, ValueError, RuntimeError):
+                entry = _ReducedMicCell(
+                    True, 3, True, False, empty, empty.T, empty, 0.0, 0.0
+                )
+            else:
+                gram = rcell @ rcell.T
+                diag = np.sqrt(np.maximum(np.diag(gram), 1e-24))
+                off_tol = _ORTHO_REL_TOL
+                is_ortho = (
+                    abs(float(gram[0, 1])) <= off_tol * float(diag[0] * diag[1])
+                    and abs(float(gram[0, 2])) <= off_tol * float(diag[0] * diag[2])
+                    and abs(float(gram[1, 2])) <= off_tol * float(diag[1] * diag[2])
+                )
+                if is_ortho:
+                    shifts = empty
+                    min_s_sq = float(min(gram[0, 0], gram[1, 1], gram[2, 2]))
+                else:
+                    shifts = np.array(
+                        [
+                            s0 * rcell[0] + s1 * rcell[1] + s2 * rcell[2]
+                            for s0 in (-1, 0, 1)
+                            for s1 in (-1, 0, 1)
+                            for s2 in (-1, 0, 1)
+                            if s0 != 0 or s1 != 0 or s2 != 0
+                        ],
+                        dtype=np.float64,
+                    )
+                    min_s_sq = float(np.min(np.einsum("ij,ij->i", shifts, shifts)))
+                entry = _ReducedMicCell(
+                    True,
+                    3,
+                    False,
+                    is_ortho,
+                    rcell,
+                    rcell_inv,
+                    shifts,
+                    math.sqrt(min_s_sq),
+                    0.25 * min_s_sq,
+                )
+
+    return _MIC_CELL_CACHE.put(key, entry)
+
+
+def _get_reduced_2d_cell(
+    cell_2d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, bool, np.ndarray, float]:
+    """Cached 2D Gauss-reduced cell, inverse, orthogonality flag, nonzero shifts, and safe_radius_sq."""
+    arr = np.ascontiguousarray(cell_2d, dtype=np.float64)
+    key = arr.tobytes()
+    cached = _REDUCED_2D_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cell_red, _ = gauss_reduce_2d_vectors(arr)
+    inv_red = np.linalg.inv(cell_red)
+    n0_sq = float(np.dot(cell_red[0], cell_red[0]))
+    n1_sq = float(np.dot(cell_red[1], cell_red[1]))
+    is_ortho = abs(
+        float(np.dot(cell_red[0], cell_red[1]))
+    ) <= _ORTHO_REL_TOL * math.sqrt(max(n0_sq * n1_sq, 1e-24))
+    if is_ortho:
+        shifts = np.zeros((0, 2), dtype=np.float64)
+        min_s_sq = min(n0_sq, n1_sq)
+    else:
+        shifts = np.array(
+            [
+                s0 * cell_red[0] + s1 * cell_red[1]
+                for s0 in (-1, 0, 1)
+                for s1 in (-1, 0, 1)
+                if s0 != 0 or s1 != 0
+            ],
+            dtype=np.float64,
+        )
+        min_s_sq = float(np.min(np.einsum("ij,ij->i", shifts, shifts)))
+    entry = (cell_red, inv_red, is_ortho, shifts, 0.25 * min_s_sq)
+    return _REDUCED_2D_CACHE.put(key, entry)
+
+
+def find_mic_fast(
+    vectors: np.ndarray,
+    cell: Any,
+    pbc: Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact minimum-image vectors and lengths using a cached reduced periodic basis.
+
+    Accepts a ``(N, 3)`` array (or single ``(3,)`` vector, returned as ``(1, 3)``
+    and ``(1,)``) and matches ``ase.geometry.find_mic`` to floating-point
+    precision while avoiding repeated Minkowski/Gauss reductions and linear solves.
+    """
+    vecs = np.asarray(vectors, dtype=np.float64)
+    if vecs.ndim == 1:
+        vecs = vecs.reshape(1, 3)
+    if len(vecs) == 0:
+        return vecs.copy(), np.zeros(0, dtype=np.float64)
+    if cell is None or pbc is None:
+        return vecs.copy(), np.linalg.norm(vecs, axis=1)
+
+    cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
+    mic_cell = _get_reduced_mic_cell(cell_arr, pbc_arr)
+    if not mic_cell.has_pbc:
+        return vecs.copy(), np.linalg.norm(vecs, axis=1)
+    if mic_cell.use_ase_fallback:
+        mic_v, dists = find_mic(vecs, cell_arr, pbc_arr)
+        return np.asarray(mic_v, dtype=np.float64), np.asarray(dists, dtype=np.float64)
+
+    frac = vecs @ mic_cell.proj_inv
+    base = vecs - np.round(frac) @ mic_cell.basis
+    best_sq = np.einsum("ij,ij->i", base, base)
+    if mic_cell.is_orthogonal or float(best_sq.max()) <= mic_cell.safe_radius_sq:
+        return base, np.sqrt(best_sq)
+
+    best_vec = base.copy()
+    need = best_sq > mic_cell.safe_radius_sq
+    all_need = bool(np.all(need))
+    sub_base = base if all_need else base[need]
+    sub_vec = best_vec if all_need else sub_base.copy()
+    sub_sq = best_sq if all_need else best_sq[need].copy()
+    for shift in mic_cell.shifts_cart:
+        cand = sub_base + shift
+        cand_sq = np.einsum("ij,ij->i", cand, cand)
+        better = cand_sq < sub_sq
+        if np.any(better):
+            sub_sq[better] = cand_sq[better]
+            sub_vec[better] = cand[better]
+    if not all_need:
+        best_sq[need] = sub_sq
+        best_vec[need] = sub_vec
+    return best_vec, np.sqrt(best_sq)
+
+
+def _mic_lengths_fast(
+    vectors: np.ndarray,
+    cell_arr: np.ndarray,
+    pbc_arr: np.ndarray,
+) -> np.ndarray:
+    """Fast minimum-image lengths for ``(M, 3)`` vectors without tracking best vectors."""
+    if len(vectors) == 0:
+        return np.zeros(0, dtype=np.float64)
+    mic_cell = _get_reduced_mic_cell(cell_arr, pbc_arr)
+    if not mic_cell.has_pbc:
+        return np.linalg.norm(vectors, axis=1)
+    if mic_cell.use_ase_fallback:
+        _, dists = find_mic(vectors, cell_arr, pbc_arr)
+        return np.asarray(dists, dtype=np.float64)
+
+    frac = vectors @ mic_cell.proj_inv
+    base = vectors - np.round(frac) @ mic_cell.basis
+    best_sq = np.einsum("ij,ij->i", base, base)
+    if mic_cell.is_orthogonal or float(best_sq.max()) <= mic_cell.safe_radius_sq:
+        return np.sqrt(best_sq)
+    need = best_sq > mic_cell.safe_radius_sq
+    all_need = bool(np.all(need))
+    sub_base = base if all_need else base[need]
+    sub_sq = best_sq if all_need else best_sq[need].copy()
+    for shift in mic_cell.shifts_cart:
+        cand = sub_base + shift
+        np.minimum(sub_sq, np.einsum("ij,ij->i", cand, cand), out=sub_sq)
+    if not all_need:
+        best_sq[need] = sub_sq
+    return np.sqrt(best_sq)
 
 
 def normalize_or(
@@ -65,18 +427,31 @@ def pairwise_distances(
     require_any_pbc: bool = False,
 ) -> np.ndarray:
     """Pairwise distances. MIC requires ``use_mic`` and, if requested, some PBC."""
+    left_arr = np.asarray(left, dtype=np.float64)
     apply_mic = bool(use_mic) and cell is not None and pbc is not None
     if require_any_pbc:
         apply_mic = apply_mic and bool(np.any(pbc))
     if apply_mic:
+        cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
         if right is None:
-            _, dist = get_distances(left, cell=cell, pbc=pbc)
-        else:
-            _, dist = get_distances(left, right, cell=cell, pbc=pbc)
-        return dist
+            n = len(left_arr)
+            if n <= 1:
+                return np.zeros((n, n), dtype=np.float64)
+            iu, ju = np.triu_indices(n, k=1)
+            dists_u = _mic_lengths_fast(left_arr[ju] - left_arr[iu], cell_arr, pbc_arr)
+            out = np.zeros((n, n), dtype=np.float64)
+            out[iu, ju] = dists_u
+            out[ju, iu] = dists_u
+            return out
+        right_arr = np.asarray(right, dtype=np.float64)
+        n_l, n_r = len(left_arr), len(right_arr)
+        if n_l == 0 or n_r == 0:
+            return np.zeros((n_l, n_r), dtype=np.float64)
+        diffs = (right_arr[None, :, :] - left_arr[:, None, :]).reshape(-1, 3)
+        return _mic_lengths_fast(diffs, cell_arr, pbc_arr).reshape(n_l, n_r)
     if right is None:
-        return cdist(left, left)
-    return cdist(left, right)
+        return cdist(left_arr, left_arr)
+    return cdist(left_arr, np.asarray(right, dtype=np.float64))
 
 
 def rotation_matrix_axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
@@ -137,42 +512,61 @@ def kabsch_rotation_in_plane(
 
 def rotation_matrix_a_to_b(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Return rotation ``R`` with ``R @ a_hat == b_hat`` (3x3, unit vectors)."""
-    a = np.asarray(a, dtype=float).reshape(3)
-    b = np.asarray(b, dtype=float).reshape(3)
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
+    a_arr = np.asarray(a, dtype=float).reshape(3)
+    b_arr = np.asarray(b, dtype=float).reshape(3)
+    ax, ay, az = float(a_arr[0]), float(a_arr[1]), float(a_arr[2])
+    bx, by, bz = float(b_arr[0]), float(b_arr[1]), float(b_arr[2])
+    na = math.sqrt(ax * ax + ay * ay + az * az)
+    nb = math.sqrt(bx * bx + by * by + bz * bz)
     if na < 1e-14 or nb < 1e-14:
         return np.eye(3)
-    a = a / na
-    b = b / nb
-    v = np.cross(a, b)
-    s = float(np.linalg.norm(v))
-    c = float(np.dot(a, b))
+    ax /= na
+    ay /= na
+    az /= na
+    bx /= nb
+    by /= nb
+    bz /= nb
+    vx = ay * bz - az * by
+    vy = az * bx - ax * bz
+    vz = ax * by - ay * bx
+    s2 = vx * vx + vy * vy + vz * vz
+    s = math.sqrt(s2)
+    c = ax * bx + ay * by + az * bz
     if s < ROTATION_AXIS_TOLERANCE:
         if c > 0.0:
             return np.eye(3)
-        # 180°: rotate around any axis perpendicular to a
-        ortho = np.array([1.0, 0.0, 0.0], dtype=float)
-        if abs(float(np.dot(ortho, a))) > 0.9:
-            ortho = np.array([0.0, 1.0, 0.0], dtype=float)
-        ortho = ortho - np.dot(ortho, a) * a
-        ortho = ortho / np.linalg.norm(ortho)
-        kx = np.array(
+        # 180°: rotate around any axis perpendicular to a -> R = 2 u u^T - I
+        if abs(ax) > 0.9:
+            ox, oy, oz = -ay * ax, 1.0 - ay * ay, -ay * az
+        else:
+            ox, oy, oz = 1.0 - ax * ax, -ax * ay, -ax * az
+        on = math.sqrt(ox * ox + oy * oy + oz * oz)
+        ox /= on
+        oy /= on
+        oz /= on
+        return np.array(
             [
-                [0.0, -ortho[2], ortho[1]],
-                [ortho[2], 0.0, -ortho[0]],
-                [-ortho[1], ortho[0], 0.0],
-            ]
+                [2.0 * ox * ox - 1.0, 2.0 * ox * oy, 2.0 * ox * oz],
+                [2.0 * oy * ox, 2.0 * oy * oy - 1.0, 2.0 * oy * oz],
+                [2.0 * oz * ox, 2.0 * oz * oy, 2.0 * oz * oz - 1.0],
+            ],
+            dtype=float,
         )
-        return np.eye(3) + 2.0 * (kx @ kx)
-    vx = np.array(
+    k = (1.0 - c) / s2
+    kxx = k * vx * vx
+    kyy = k * vy * vy
+    kzz = k * vz * vz
+    kxy = k * vx * vy
+    kxz = k * vx * vz
+    kyz = k * vy * vz
+    return np.array(
         [
-            [0.0, -v[2], v[1]],
-            [v[2], 0.0, -v[0]],
-            [-v[1], v[0], 0.0],
-        ]
+            [1.0 - kyy - kzz, -vz + kxy, vy + kxz],
+            [vz + kxy, 1.0 - kxx - kzz, -vx + kyz],
+            [-vy + kxz, vx + kyz, 1.0 - kxx - kyy],
+        ],
+        dtype=float,
     )
-    return np.eye(3) + vx + vx @ vx * ((1.0 - c) / (s * s))
 
 
 def random_rotation_matrix(rng: Generator) -> np.ndarray:
@@ -227,7 +621,7 @@ def mic_displacement(
     delta = np.asarray(target, dtype=float) - np.asarray(origin, dtype=float)
     if not use_mic or pbc is None or cell is None or not np.any(pbc):
         return delta
-    mic, _dist = find_mic(delta.reshape(1, 3), cell, pbc)
+    mic, _dist = find_mic_fast(delta.reshape(1, 3), cell, pbc)
     return np.asarray(mic[0], dtype=float)
 
 
@@ -244,8 +638,8 @@ def unwrap_fragment_positions(
         return arr.copy()
     unwrapped = arr.copy()
     origin = arr[0]
-    mic_deltas, _ = find_mic(arr[1:] - origin, cell, pbc)
-    unwrapped[1:] = origin + np.asarray(mic_deltas, dtype=float)
+    mic_deltas, _ = find_mic_fast(arr[1:] - origin, cell, pbc)
+    unwrapped[1:] = origin + mic_deltas
     return unwrapped
 
 
@@ -324,8 +718,7 @@ def in_plane_mic_distance_sq(
         return np.zeros((len(a_2d), len(b_2d)), dtype=float)
 
     if cell is not None and pbc is not None:
-        cell_arr = np.asarray(cell, dtype=float)
-        pbc_arr = np.asarray(pbc, dtype=bool)
+        cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
         cell_2d = (
             cell_arr[np.ix_(in_plane, in_plane)]
             if cell_arr.shape == (3, 3)
@@ -338,37 +731,457 @@ def in_plane_mic_distance_sq(
                 k_ax = 0 if bool(pbc_2d[0]) else 1
                 v = cell_2d[k_ax]
                 l_sq = float(np.dot(v, v))
-                if l_sq > 1e-16:
+                if l_sq > _ZERO_VEC_TOL * _ZERO_VEC_TOL:
                     raw = a_2d[:, None, :] - b_2d[None, :, :]
                     n_shift = np.round((raw @ v) / l_sq)
                     diff = raw - n_shift[..., None] * v
                     return np.sum(diff * diff, axis=2)
-            elif n_pbc == 2 and abs(float(np.linalg.det(cell_2d))) > 1e-8:
-                cell_red, _ = gauss_reduce_2d_vectors(cell_2d)
-                inv_red = np.linalg.inv(cell_red)
+            elif n_pbc == 2 and abs(float(np.linalg.det(cell_2d))) > _CELL_DET_TOL:
+                cell_red, inv_red, is_ortho, shifts_2d, safe_r_sq = (
+                    _get_reduced_2d_cell(cell_2d)
+                )
                 df_red = (a_2d @ inv_red)[:, None, :] - (b_2d @ inv_red)[None, :, :]
                 df_red -= np.round(df_red)
                 base_cart = df_red @ cell_red
-                best_sq = np.sum(base_cart * base_cart, axis=2)
-                if abs(float(np.dot(cell_red[0], cell_red[1]))) <= 1e-8:
+                best_sq = np.einsum("ijk,ijk->ij", base_cart, base_cart)
+                if is_ortho or float(best_sq.max()) <= safe_r_sq:
                     return best_sq
-                for s0 in (-1, 0, 1):
-                    for s1 in (-1, 0, 1):
-                        if s0 == 0 and s1 == 0:
-                            continue
-                        shift_cart = s0 * cell_red[0] + s1 * cell_red[1]
-                        cand = base_cart + shift_cart
-                        best_sq = np.minimum(best_sq, np.sum(cand * cand, axis=2))
+                need = best_sq > safe_r_sq
+                all_need = bool(np.all(need))
+                sub_base = base_cart if all_need else base_cart[need]
+                sub_sq = best_sq if all_need else best_sq[need].copy()
+                ein_sub = "ijk,ijk->ij" if all_need else "ij,ij->i"
+                for shift_cart in shifts_2d:
+                    cand = sub_base + shift_cart
+                    np.minimum(sub_sq, np.einsum(ein_sub, cand, cand), out=sub_sq)
+                if not all_need:
+                    best_sq[need] = sub_sq
                 return best_sq
 
     diff_xy = a_2d[:, None, :] - b_2d[None, :, :]
     return np.sum(diff_xy * diff_xy, axis=2)
 
 
+def pbc_neighbour_ranges(
+    pbc: Any,
+    cell: np.ndarray | None = None,
+    max_cutoff: float | None = None,
+    *,
+    max_images: int = 4,
+) -> list[list[int]]:
+    """Periodic image stencil per axis derived from perpendicular periodic altitudes.
+
+    Uses the Gram matrix of the periodic sub-basis ``cell[pbc_axes]`` so both
+    2D slabs with zero non-periodic vector and slabs with tilted vacuum vectors
+    yield exact in-plane perpendicular altitudes.
+    """
+    pbc_arr = np.asarray(pbc, dtype=bool)
+    if pbc_arr.ndim == 0:
+        pbc_arr = np.full(3, bool(pbc_arr), dtype=bool)
+    pbc_axes = [i for i in range(3) if bool(pbc_arr[i])]
+
+    altitudes = np.full(3, np.inf, dtype=float)
+    if (
+        pbc_axes
+        and cell is not None
+        and max_cutoff is not None
+        and float(max_cutoff) > 0.0
+    ):
+        cell_arr = np.asarray(cell, dtype=float)
+        if cell_arr.shape == (3, 3):
+            basis = cell_arr[pbc_axes]
+            gram = basis @ basis.T
+            if abs(float(np.linalg.det(gram))) > _CELL_DET_TOL * _CELL_DET_TOL:
+                inv_diag = np.diag(np.linalg.inv(gram))
+                for k, ax in enumerate(pbc_axes):
+                    if inv_diag[k] > 1e-24:
+                        altitudes[ax] = 1.0 / math.sqrt(float(inv_diag[k]))
+            else:
+                vec_norms = np.linalg.norm(basis, axis=1)
+                for k, ax in enumerate(pbc_axes):
+                    if vec_norms[k] > _ZERO_VEC_TOL:
+                        altitudes[ax] = float(vec_norms[k])
+
+    ranges: list[list[int]] = []
+    for i in range(3):
+        if not bool(pbc_arr[i]):
+            ranges.append([0])
+            continue
+        n_img = 1
+        if max_cutoff is not None and np.isfinite(altitudes[i]) and altitudes[i] > 1e-8:
+            n_img = max(
+                1,
+                min(max_images, int(np.ceil(float(max_cutoff) / float(altitudes[i])))),
+            )
+        ranges.append(list(range(-n_img, n_img + 1)))
+    return ranges
+
+
+def prepare_reduced_pbc_cell(
+    cell: Any, pbc: Any
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Return ``(reduced_cell, effective_pbc, has_pbc)`` with 2D Gauss-reduced periodic axes."""
+    cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
+    if cell_arr.shape != (3, 3) or pbc_arr.size != 3:
+        return cell_arr, pbc_arr, False
+    pbc_tuple = (bool(pbc_arr[0]), bool(pbc_arr[1]), bool(pbc_arr[2]))
+    key = (cell_arr.tobytes(), pbc_tuple)
+    cached = _PREPARED_PBC_CACHE.get(key)
+    if cached is not None:
+        return cached[0].copy(), cached[1].copy(), cached[2]
+
+    eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > _ZERO_VEC_TOL)
+    has_pbc = bool(np.any(eff_pbc))
+    work_cell = cell_arr.copy()
+    if has_pbc:
+        pbc_axes = [k for k in range(3) if eff_pbc[k]]
+        if len(pbc_axes) == 2:
+            red_vecs, _ = gauss_reduce_2d_vectors(work_cell[pbc_axes])
+            work_cell[pbc_axes[0]] = red_vecs[0]
+            work_cell[pbc_axes[1]] = red_vecs[1]
+
+    work_cell.setflags(write=False)
+    eff_pbc.setflags(write=False)
+    _PREPARED_PBC_CACHE.put(key, (work_cell, eff_pbc, has_pbc))
+    return work_cell.copy(), eff_pbc.copy(), has_pbc
+
+
+@lru_cache(maxsize=_MIC_CACHE_MAX)
+def _cached_wrap_inv(cell_bytes: bytes) -> np.ndarray | None:
+    arr = np.frombuffer(cell_bytes, dtype=np.float64).reshape(3, 3)
+    if abs(float(np.linalg.det(arr))) <= 1e-10:
+        return None
+    try:
+        inv = np.linalg.inv(arr)
+        inv.setflags(write=False)
+        return inv
+    except np.linalg.LinAlgError:
+        return None
+
+
+def wrap_periodic_positions(
+    positions: np.ndarray,
+    cell_arr: np.ndarray,
+    eff_pbc: np.ndarray,
+    has_pbc: bool,
+    *,
+    tags: np.ndarray | None = None,
+    split_tag_zero: bool = True,
+) -> np.ndarray:
+    """Fold periodic coordinates into ``[0, 1)`` while keeping rigid tag groups intact.
+
+    When *split_tag_zero* is True (default), ``tag == 0`` atoms wrap
+    individually and ``tag != 0`` moieties wrap rigidly by their first atom.
+    When *split_tag_zero* is False, ``tag == 0`` also wraps rigidly as a unit.
+    """
+    pos = np.asarray(positions, dtype=float)
+    if not has_pbc or len(pos) == 0:
+        return pos
+    c_arr = np.ascontiguousarray(cell_arr, dtype=np.float64)
+    cell_inv = _cached_wrap_inv(c_arr.tobytes()) if c_arr.shape == (3, 3) else None
+    pbc_mask = np.asarray(eff_pbc, dtype=bool)
+
+    def _wrap_block(pts: np.ndarray) -> np.ndarray:
+        if cell_inv is None:
+            return np.asarray(wrap_positions(pts, c_arr, pbc=pbc_mask), dtype=float)
+        shifts = np.floor(pts @ cell_inv + 1e-7)
+        shifts[:, ~pbc_mask] = 0.0
+        return pts - shifts @ c_arr
+
+    if tags is None:
+        return _wrap_block(pos)
+    out = pos.copy()
+    tag_arr = np.asarray(tags, dtype=int)
+    if split_tag_zero:
+        zero_mask = tag_arr == 0
+        if bool(np.any(zero_mask)):
+            out[zero_mask] = _wrap_block(out[zero_mask])
+        rigid_tags = np.unique(tag_arr[~zero_mask])
+    else:
+        rigid_tags = np.unique(tag_arr)
+    for t_val in rigid_tags:
+        grp = np.flatnonzero(tag_arr == int(t_val))
+        if len(grp) == 0:
+            continue
+        delta = _wrap_block(out[grp[0] : grp[0] + 1])[0] - out[grp[0]]
+        if np.any(delta != 0.0):
+            out[grp] += delta
+    return out
+
+
+def unwrap_connected_pbc(
+    positions: np.ndarray,
+    cell: Any,
+    pbc: Any,
+    *,
+    anchor_index: int = 0,
+    max_edge_matrix: np.ndarray | None = None,
+    units: Sequence[np.ndarray] | None = None,
+) -> np.ndarray:
+    """Unwrap a periodic cluster along its minimum-image Prim's MST.
+
+    Walking the MIC MST preserves intact clusters whose total span exceeds
+    ``L / 2`` (provided individual bonds are shorter than ``L / 2``). When
+    *max_edge_matrix* is provided, edges exceeding the threshold are skipped so
+    disconnected components remain independent. When *units* is provided, each
+    atom index group is translated rigidly along the unit-level MIC MST so
+    multi-atom moieties are never split.
+    """
+    pos = np.asarray(positions, dtype=float)
+    n = len(pos)
+    if n <= 1:
+        return pos.copy()
+    cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
+    if cell_arr.shape != (3, 3) or not bool(np.any(pbc_arr)):
+        return pos.copy()
+    mic_cell = _get_reduced_mic_cell(cell_arr, pbc_arr)
+    if not mic_cell.has_pbc:
+        return pos.copy()
+
+    if mic_cell.safe_radius_sq > 0.0 and not mic_cell.use_ase_fallback:
+        proj_pos = (
+            pos if mic_cell.n_pbc == 3 else (pos @ mic_cell.proj_inv) @ mic_cell.basis
+        )
+        span = proj_pos.max(axis=0) - proj_pos.min(axis=0)
+        if float(np.dot(span, span)) <= mic_cell.safe_radius_sq:
+            return pos.copy()
+
+    unit_list: list[np.ndarray] | None = None
+    if units is not None:
+        raw_units = [np.asarray(u, dtype=int) for u in units if len(u) > 0]
+        if len(raw_units) <= 1:
+            return pos.copy()
+        if not (len(raw_units) == n and all(len(u) == 1 for u in raw_units)):
+            unit_list = raw_units
+
+    d_mat = pairwise_distances(
+        pos, cell=cell_arr, pbc=pbc_arr, use_mic=True, require_any_pbc=True
+    )
+    np.fill_diagonal(d_mat, np.inf)
+
+    best_pair: dict[tuple[int, int], tuple[int, int]] | None = None
+    if unit_list is None:
+        n_nodes = n
+        mst_weights = d_mat
+        start_node = int(anchor_index) % n
+    else:
+        n_nodes = len(unit_list)
+        mst_weights = np.full((n_nodes, n_nodes), np.inf, dtype=np.float64)
+        best_pair = {}
+        for u_idx, src in enumerate(unit_list):
+            for v_idx in range(u_idx + 1, n_nodes):
+                dst = unit_list[v_idx]
+                sub = d_mat[np.ix_(src, dst)]
+                flat_best = int(np.argmin(sub))
+                si, di = divmod(flat_best, len(dst))
+                mst_weights[u_idx, v_idx] = mst_weights[v_idx, u_idx] = float(
+                    sub.reshape(-1)[flat_best]
+                )
+                best_pair[(u_idx, v_idx)] = (int(src[si]), int(dst[di]))
+                best_pair[(v_idx, u_idx)] = (int(dst[di]), int(src[si]))
+        anchor_atom = int(anchor_index) % n
+        start_node = next(
+            (k for k, grp in enumerate(unit_list) if anchor_atom in grp), 0
+        )
+
+    _bn, edges = dense_mst_from_weights(mst_weights)
+    if not edges:
+        return pos.copy()
+
+    adj: list[list[int]] = [[] for _ in range(n_nodes)]
+    for u, v, w in edges:
+        if not math.isfinite(w):
+            continue
+        if max_edge_matrix is not None:
+            sa, da = best_pair[(u, v)] if best_pair is not None else (u, v)
+            if w > float(max_edge_matrix[sa, da]):
+                continue
+        adj[u].append(v)
+        adj[v].append(u)
+
+    unwrapped = pos.copy()
+    visited = np.zeros(n_nodes, dtype=bool)
+    node_shifts = np.zeros((n_nodes, 3), dtype=np.float64)
+    order = [start_node] + [i for i in range(n_nodes) if i != start_node]
+    for root in order:
+        if visited[root]:
+            continue
+        visited[root] = True
+        stack = [root]
+        while stack:
+            u = stack.pop()
+            nbrs = [v for v in adj[u] if not visited[v]]
+            if not nbrs:
+                continue
+            if best_pair is None:
+                raw_deltas = pos[nbrs] - pos[u]
+            else:
+                src_atoms = [best_pair[(u, v)][0] for v in nbrs]
+                dst_atoms = [best_pair[(u, v)][1] for v in nbrs]
+                raw_deltas = pos[dst_atoms] - pos[src_atoms]
+            mic_vecs, _ = find_mic_fast(raw_deltas, cell_arr, pbc_arr)
+            for idx_k, v in enumerate(nbrs):
+                total_shift = node_shifts[u] + (mic_vecs[idx_k] - raw_deltas[idx_k])
+                node_shifts[v] = total_shift
+                if float(np.dot(total_shift, total_shift)) > 1e-16:
+                    if unit_list is None:
+                        unwrapped[v] += total_shift
+                    else:
+                        unwrapped[unit_list[v]] += total_shift
+                visited[v] = True
+                stack.append(v)
+    return unwrapped
+
+
+def expand_periodic_images(
+    positions: np.ndarray,
+    cell: Any,
+    pbc: Any,
+    *,
+    max_cutoff: float | None = None,
+    max_images: int = 4,
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, bool]:
+    """Wrap *positions* and expand across the altitude-aware periodic stencil.
+
+    Returns ``(expanded_positions, n_images, reduced_cell, eff_pbc, has_pbc)``.
+    """
+    pos_raw = np.asarray(positions, dtype=float)
+    work_cell, eff_pbc, has_pbc = prepare_reduced_pbc_cell(cell, pbc)
+    wrapped = wrap_periodic_positions(pos_raw, work_cell, eff_pbc, has_pbc)
+    if not has_pbc or len(wrapped) == 0:
+        return wrapped, 1, work_cell, eff_pbc, has_pbc
+    ranges = pbc_neighbour_ranges(eff_pbc, work_cell, max_cutoff, max_images=max_images)
+    shifts = np.array(list(itertools.product(*ranges)), dtype=float)
+    displacements = shifts @ work_cell
+    expanded = (wrapped[None, :, :] + displacements[:, None, :]).reshape(-1, 3)
+    return expanded, int(len(shifts)), work_cell, eff_pbc, True
+
+
+def _prim_mst_py_rows(
+    rows: list[list[float]], n: int
+) -> tuple[float, list[tuple[int, int, float]]]:
+    """Pure-Python list-backed Prim's MST (4-6x faster than NumPy for n <= 40)."""
+    inf = float("inf")
+    in_tree = [False] * n
+    in_tree[0] = True
+    min_w = list(rows[0])
+    min_w[0] = inf
+    parent = [0] * n
+    edges: list[tuple[int, int, float]] = []
+    bottleneck = 0.0
+    for _ in range(n - 1):
+        best_w = inf
+        nxt = -1
+        for j in range(n):
+            wj = min_w[j]
+            if wj < best_w:
+                best_w = wj
+                nxt = j
+        if nxt < 0 or not math.isfinite(best_w):
+            break
+        if best_w > bottleneck:
+            bottleneck = best_w
+        edges.append((parent[nxt], nxt, best_w))
+        in_tree[nxt] = True
+        min_w[nxt] = inf
+        row = rows[nxt]
+        for j in range(n):
+            if not in_tree[j] and row[j] < min_w[j]:
+                min_w[j] = row[j]
+                parent[j] = nxt
+    if len(edges) < n - 1:
+        has_nan = any(math.isnan(w) for r in rows for w in r)
+        return (float("nan") if has_nan else inf), edges
+    return bottleneck, edges
+
+
+def dense_mst_from_weights(
+    weight_matrix: np.ndarray,
+) -> tuple[float, list[tuple[int, int, float]]]:
+    """Dense Prim's MST over a symmetric ``(n, n)`` weight matrix.
+
+    Returns ``(bottleneck_weight, edges)`` where ``edges`` is a list of
+    ``(u, v, weight)`` tuples. For ``n <= 1``, returns ``(0.0, [])``.
+    Disconnected graphs return ``(inf, partial_edges)``; graphs with unreachable
+    ``NaN`` weights return ``(nan, partial_edges)``.
+    """
+    n = int(weight_matrix.shape[0])
+    if n <= 1:
+        return 0.0, []
+    if n <= 40:
+        return _prim_mst_py_rows(weight_matrix.tolist(), n)
+    w_mat = np.asarray(weight_matrix, dtype=float)
+    has_nan = bool(np.isnan(w_mat).any())
+    if has_nan:
+        w_mat = np.where(np.isnan(w_mat), np.inf, w_mat)
+    in_tree = np.zeros(n, dtype=bool)
+    in_tree[0] = True
+    min_w = w_mat[0].copy()
+    parent = np.zeros(n, dtype=int)
+    min_w[0] = np.inf
+    edges: list[tuple[int, int, float]] = []
+    bottleneck = 0.0
+    for _ in range(n - 1):
+        nxt = int(min_w.argmin())
+        w = float(min_w[nxt])
+        if in_tree[nxt] or not math.isfinite(w):
+            break
+        if w > bottleneck:
+            bottleneck = w
+        edges.append((int(parent[nxt]), nxt, w))
+        in_tree[nxt] = True
+        min_w[nxt] = np.inf
+        row = w_mat[nxt]
+        better = (~in_tree) & (row < min_w)
+        min_w[better] = row[better]
+        parent[better] = nxt
+    if len(edges) < n - 1:
+        return (float("nan") if has_nan else float("inf")), edges
+    return bottleneck, edges
+
+
+def dense_mst_from_condensed(
+    weights_1d: np.ndarray,
+    n: int,
+) -> tuple[float, list[tuple[int, int, float]]]:
+    """Prim's MST directly from condensed upper-triangle weights (no ``squareform``).
+
+    Returns ``(bottleneck_weight, edges)`` where ``edges`` are ``(u, v, weight)``
+    with ``0 <= u, v < n``.
+    """
+    n_int = int(n)
+    if n_int <= 1:
+        return 0.0, []
+    if n_int <= 40:
+        inf = float("inf")
+        w_list = weights_1d.tolist()
+        rows: list[list[float]] = [[inf] * n_int for _ in range(n_int)]
+        pos = 0
+        for i in range(n_int - 1):
+            row_i = rows[i]
+            for j in range(i + 1, n_int):
+                val = w_list[pos]
+                row_i[j] = val
+                rows[j][i] = val
+                pos += 1
+        return _prim_mst_py_rows(rows, n_int)
+    iu, ju = np.triu_indices(n_int, k=1)
+    mat = np.full((n_int, n_int), np.inf, dtype=np.float64)
+    mat[iu, ju] = weights_1d
+    mat[ju, iu] = weights_1d
+    return dense_mst_from_weights(mat)
+
+
 __all__ = [
+    "BoundedLRUCache",
     "DEGENERATE_AXIS",
     "ROTATION_AXIS_TOLERANCE",
     "append_unique_unit_vector",
+    "atoms_has_periodic_cell",
+    "dense_mst_from_condensed",
+    "dense_mst_from_weights",
+    "expand_periodic_images",
+    "find_mic_fast",
     "gauss_reduce_2d_vectors",
     "in_plane_mic_distance_sq",
     "kabsch_rotation",
@@ -376,10 +1189,15 @@ __all__ = [
     "mic_displacement",
     "normalize_or",
     "pairwise_distances",
+    "pbc_neighbour_ranges",
+    "perpendicular_unit",
+    "prepare_reduced_pbc_cell",
     "random_rotation_matrix",
     "random_unit_vector",
     "rotate_positions_about_point",
     "rotation_matrix_a_to_b",
     "rotation_matrix_axis_angle",
+    "unwrap_connected_pbc",
     "unwrap_fragment_positions",
+    "wrap_periodic_positions",
 ]

@@ -13,15 +13,14 @@ Design note:
 
 from __future__ import annotations
 
-import importlib.util
-
 from ase.calculators.calculator import Calculator
 
+from scgo.constants import normalize_calculator_name
 from scgo.exceptions import (
     SCGOConfigurationError,
     SCGOValidationError,
 )
-from scgo.utils.calculator_names import normalize_calculator_name
+from scgo.utils.mlip_extras import is_module_available
 
 
 def _normalized_name_supports_torchsim_batched_neb(normalized_name: str) -> bool:
@@ -29,21 +28,13 @@ def _normalized_name_supports_torchsim_batched_neb(normalized_name: str) -> bool
     return normalized_name in ("MACE", "UMA", "UPET")
 
 
-def _find_spec_safe(name: str) -> object | None:
-    """Safely probe module availability without crashing on namespace errors."""
-    try:
-        return importlib.util.find_spec(name)
-    except (ImportError, ValueError):
-        return None
-
-
-def _require_torchsim() -> None:
+def require_torchsim() -> None:
     """Fail fast when TorchSim is requested but not installed.
 
     Raises :class:`~scgo.exceptions.SCGOConfigurationError`, matching the
     missing-backend convention in ``scgo.calculators`` helper modules.
     """
-    if _find_spec_safe("torch_sim") is None:
+    if not is_module_available("torch_sim"):
         raise SCGOConfigurationError(
             "TorchSim was requested but torch_sim is not installed. "
             "Install the appropriate extra (e.g., pip install 'scgo[uma]', "
@@ -52,33 +43,33 @@ def _require_torchsim() -> None:
 
 
 def _require_torchsim_mace() -> None:
-    _require_torchsim()
-    if _find_spec_safe("mace") is None:
+    require_torchsim()
+    if not is_module_available("mace"):
         raise SCGOConfigurationError(
             "TorchSim MACE support was requested but mace is not installed. "
             "Install with: pip install 'scgo[mace]'."
         )
 
 
-def _require_torchsim_fairchem() -> None:
-    _require_torchsim()
+def require_torchsim_fairchem() -> None:
+    require_torchsim()
     # torch_sim.models.fairchem requires fairchem-core; probe fairchem.core
     # rather than the bare fairchem namespace package.
-    if _find_spec_safe("fairchem.core") is None:
+    if not is_module_available("fairchem.core"):
         raise SCGOConfigurationError(
             "TorchSim FairChem/UMA support was requested but fairchem-core is not installed. "
             "Install with: pip install 'scgo[uma]'."
         )
 
 
-def _require_torchsim_upet() -> None:
-    _require_torchsim()
-    if _find_spec_safe("upet") is None:
+def require_torchsim_upet() -> None:
+    require_torchsim()
+    if not is_module_available("upet"):
         raise SCGOConfigurationError(
             "TorchSim UPET support was requested but upet is not installed. "
             "Install with: pip install 'scgo[upet]'."
         )
-    if _find_spec_safe("metatomic_torchsim") is None:
+    if not is_module_available("metatomic_torchsim"):
         raise SCGOConfigurationError(
             "TorchSim UPET support was requested but metatomic-torchsim is not installed. "
             "Install with: pip install 'scgo[upet]'."
@@ -100,6 +91,11 @@ def _calculator_class_named(calculator: Calculator | None, *names: str) -> bool:
     if calculator is None:
         return False
     return calculator.__class__.__name__ in names
+
+
+def is_mace_like_calculator(calculator: Calculator | None) -> bool:
+    """True for MACE ASE calculator instances (by class name)."""
+    return _calculator_class_named(calculator, "MACE", "MACECalculator")
 
 
 def is_uma_like_calculator(calculator: Calculator | None) -> bool:
@@ -135,13 +131,11 @@ def resolve_ts_torchsim_flags(
             f"Calculator {calculator_name!r} does not support TorchSim NEB."
         )
     if name == "UMA":
-        _require_torchsim_fairchem()
+        require_torchsim_fairchem()
     elif name == "UPET":
-        _require_torchsim_upet()
+        require_torchsim_upet()
     elif name == "MACE":
         _require_torchsim_mace()
-    else:
-        _require_torchsim()
 
     # None → parallel on (preset default); explicit False stays off.
     return True, True if use_parallel_neb is None else bool(use_parallel_neb)

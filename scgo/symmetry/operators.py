@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from ase import Atoms
@@ -11,21 +11,30 @@ from numpy.random import Generator
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry.metadata import (
+    SYMMETRY_TAG_KEYS,
     TAG_POINT_GROUP,
+    TAG_POINT_GROUP_BROKEN,
     TAG_POINT_GROUP_ORDER,
     apply_symmetry_tags,
     is_symmetry_broken,
     read_symmetry_tags,
 )
 from scgo.symmetry.policy import (
-    _INFINITE_POINT_GROUPS,
+    INFINITE_POINT_GROUPS,
     contains_required_point_group,
     enforce_exact_symmetry,
     normalize_point_group,
     point_group_applies,
+    resolve_active_point_group,
 )
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.system_types.policy import SystemType
+
+if TYPE_CHECKING:
+    from scgo.system_types.connectivity_factor import (
+        ConnectivityFactorInput,
+        NormalizedConnectivityFactor,
+    )
 
 
 def exact_operator_child_ok(operator: object, atoms: Atoms) -> bool:
@@ -51,7 +60,7 @@ def operator_symmetry_active(
     """
     if system_type is None or not point_group_applies(system_type):
         return False
-    if normalize_point_group(target_point_group) is None:
+    if resolve_active_point_group(target_point_group) is None:
         return False
     if enforce_exact_symmetry(system_type):
         return True
@@ -68,10 +77,13 @@ def stamp_pairing_symmetry(
     n_slab: int,
     n_core: int | None,
     adsorbate_definition: AdsorbateDefinition | None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> None:
     """Stamp a pairing operator (and dual inner operators) with symmetry context."""
     ops = [pairing]
-    for attr in ("primary", "exploratory", "fragment", "structural"):
+    for attr in ("primary", "secondary", "exploratory", "fragment", "structural"):
         inner = getattr(pairing, attr, None)
         if inner is not None and not any(inner is existing for existing in ops):
             ops.append(inner)
@@ -84,6 +96,7 @@ def stamp_pairing_symmetry(
         n_slab=n_slab,
         n_core=n_core,
         adsorbate_definition=adsorbate_definition,
+        connectivity_factor=connectivity_factor,
     )
 
 
@@ -97,20 +110,18 @@ def bh_uses_representative_moves(
     _ = atoms
     if system_type is None or not enforce_exact_symmetry(system_type):
         return False
-    return normalize_point_group(target_point_group) is not None
+    return resolve_active_point_group(target_point_group) is not None
 
 
 def _normalized_target_point_group(
     target_point_group: str | None, *, require: bool = False
 ) -> str | None:
-    normalized = normalize_point_group(target_point_group)
-    if target_point_group is not None and normalized is None:
+    resolved = resolve_active_point_group(target_point_group)
+    if require and resolved is None:
         raise SCGOValidationError(
-            f"Invalid or empty target_point_group={target_point_group!r}."
+            "A non-trivial target_point_group (not None or 'C1') is required."
         )
-    if require and normalized is None:
-        raise SCGOValidationError("target_point_group is required.")
-    return normalized
+    return resolved
 
 
 def stamp_operator_symmetry(
@@ -123,6 +134,9 @@ def stamp_operator_symmetry(
     n_slab: int,
     n_core: int | None,
     adsorbate_definition: AdsorbateDefinition | None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> None:
     """Attach symmetry context used by mutation post-hooks."""
     normalized_pg = _normalized_target_point_group(target_point_group)
@@ -134,6 +148,7 @@ def stamp_operator_symmetry(
         op.symmetry_n_slab = int(n_slab)
         op.symmetry_n_core = n_core
         op.symmetry_adsorbate_definition = adsorbate_definition
+        op.connectivity_factor = connectivity_factor
 
 
 def _symmetry_context_from_creator(
@@ -180,6 +195,9 @@ def _bind_symmetry_context(
     adsorbate_definition: AdsorbateDefinition | None,
     rng: Generator | None,
     require_point_group: bool = False,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> None:
     """Attach the stamped symmetry fields used by ``preserve_mutant_symmetry``."""
     obj.symmetry_system_type = system_type
@@ -191,6 +209,7 @@ def _bind_symmetry_context(
     obj.symmetry_n_slab = int(n_slab)
     obj.symmetry_n_core = n_core
     obj.symmetry_adsorbate_definition = adsorbate_definition
+    obj.connectivity_factor = connectivity_factor
     obj.rng = rng if rng is not None else np.random.default_rng()
     obj.last_attempt_count = 0
 
@@ -203,14 +222,41 @@ def _finish_individual(
     *,
     already_preserved: bool = False,
 ) -> tuple[Atoms | None, str]:
-    """Preserve symmetry, record parent confids, and return ``(child, desc)``."""
+    """Preserve symmetry, strip stale parent tags, record parent confids, return ``(child, desc)``."""
     if child is None:
         return None, desc
-    preserved = (
-        child if already_preserved else preserve_mutant_symmetry(child, creator=creator)
-    )
+    from scgo.ase_ga_patches.mutations._finalize import _EPHEMERAL_PARENT_INFO_KEYS
+
+    detached = child.copy()
+    detached.calc = None
+    for key in _EPHEMERAL_PARENT_INFO_KEYS:
+        detached.info.pop(key, None)
+    prev_kvp = detached.info.get("key_value_pairs")
+    detached.info["key_value_pairs"] = {"extinct": 0}
+    detached.info["data"] = {}
+    if already_preserved:
+        # Copy only symmetry tag keys stamped by the caller; never inherit
+        # parent raw_score, relaxed, final_unique_minimum, origin, or confid.
+        if isinstance(prev_kvp, dict):
+            for tag_key in SYMMETRY_TAG_KEYS:
+                if tag_key in prev_kvp:
+                    detached.info["key_value_pairs"][tag_key] = prev_kvp[tag_key]
+        preserved: Atoms | None = detached
+    else:
+        # Preserve broken-symmetry marker before calling preserve_mutant_symmetry
+        # so soft-mode operators honor an already-broken parent state.
+        if isinstance(prev_kvp, dict) and TAG_POINT_GROUP_BROKEN in prev_kvp:
+            detached.info["key_value_pairs"][TAG_POINT_GROUP_BROKEN] = prev_kvp[
+                TAG_POINT_GROUP_BROKEN
+            ]
+        preserved = preserve_mutant_symmetry(detached, creator=creator)
     if preserved is None:
         return None, desc
+    preserved.calc = None
+    origin = getattr(creator, "descriptor", None)
+    if isinstance(origin, str) and origin:
+        preserved.info.setdefault("key_value_pairs", {})
+        preserved.info["key_value_pairs"]["origin"] = origin
     if parents and "confid" in parents[0].info:
         preserved.info.setdefault("data", {})
         preserved.info["data"]["parents"] = [p.info.get("confid") for p in parents]
@@ -250,6 +296,7 @@ def preserve_mutant_symmetry(
         n_core=n_core,
         adsorbate_definition=adsorbate_definition,
     )
+    tgt = resolve_active_point_group(tgt)
     if (
         st is None
         or tgt is None
@@ -309,6 +356,7 @@ class _SymmetryOperatorBase:
     symmetry_n_slab: int
     symmetry_n_core: int | None
     symmetry_adsorbate_definition: AdsorbateDefinition | None
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor | None
     rng: Generator
     last_attempt_count: int
 
@@ -331,6 +379,9 @@ class SymmetricCoreMutation(_SymmetryOperatorBase):
         rng: Generator | None = None,
         move_strength: float = 0.25,
         move_frac: float = 0.75,
+        connectivity_factor: ConnectivityFactorInput
+        | NormalizedConnectivityFactor
+        | None = None,
     ) -> None:
         _bind_symmetry_context(
             self,
@@ -343,6 +394,7 @@ class SymmetricCoreMutation(_SymmetryOperatorBase):
             adsorbate_definition=adsorbate_definition,
             rng=rng,
             require_point_group=True,
+            connectivity_factor=connectivity_factor,
         )
         self.move_strength = float(move_strength)
         self.move_frac = float(move_frac)
@@ -403,6 +455,9 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
         rng: Generator | None = None,
+        connectivity_factor: ConnectivityFactorInput
+        | NormalizedConnectivityFactor
+        | None = None,
     ) -> None:
         _bind_symmetry_context(
             self,
@@ -415,6 +470,7 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
             adsorbate_definition=adsorbate_definition,
             rng=rng,
             require_point_group=True,
+            connectivity_factor=connectivity_factor,
         )
 
     def get_new_individual(self, parents):
@@ -432,6 +488,7 @@ class SymmetricCorePairing(_SymmetryOperatorBase):
             adsorbate_definition=self.symmetry_adsorbate_definition,
             tol=self.symmetry_tol,
             rmsd_max=self.symmetry_rmsd_max,
+            connectivity_factor=self.connectivity_factor,
         )
         self.last_attempt_count = int(n_tried)
         return _finish_individual(
@@ -459,6 +516,9 @@ class SymmetryFragmentPairing(_SymmetryOperatorBase):
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
         rng: Generator | None = None,
+        connectivity_factor: ConnectivityFactorInput
+        | NormalizedConnectivityFactor
+        | None = None,
     ) -> None:
         _bind_symmetry_context(
             self,
@@ -470,6 +530,7 @@ class SymmetryFragmentPairing(_SymmetryOperatorBase):
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
             rng=rng,
+            connectivity_factor=connectivity_factor,
         )
 
     def get_new_individual(self, parents):
@@ -488,6 +549,7 @@ class SymmetryFragmentPairing(_SymmetryOperatorBase):
             adsorbate_definition=self.symmetry_adsorbate_definition,
             tol=self.symmetry_tol,
             rmsd_max=self.symmetry_rmsd_max,
+            connectivity_factor=self.connectivity_factor,
         )
         label = self.target_point_group or "detected"
         return _finish_individual(
@@ -510,6 +572,7 @@ class DualSymmetricPairing:
     symmetry_n_slab: int
     symmetry_n_core: int | None
     symmetry_adsorbate_definition: AdsorbateDefinition | None
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor | None
 
     def __init__(
         self,
@@ -518,10 +581,14 @@ class DualSymmetricPairing:
         *,
         primary_probability: float = 0.5,
         rng: Generator | None = None,
+        connectivity_factor: ConnectivityFactorInput
+        | NormalizedConnectivityFactor
+        | None = None,
     ) -> None:
         self.primary = primary
         self.secondary = secondary
-        self.exploratory = secondary  # stamp_pairing_symmetry looks for this name
+        # Alias for secondary (used by child-RNG seeding & DualCutAndSplicePairing parity).
+        self.exploratory = secondary
         self.primary_probability = float(primary_probability)
         self.rng = rng if rng is not None else np.random.default_rng()
         self.last_attempt_count = 0
@@ -532,6 +599,15 @@ class DualSymmetricPairing:
         self.symmetry_n_slab = int(primary.symmetry_n_slab)
         self.symmetry_n_core = primary.symmetry_n_core
         self.symmetry_adsorbate_definition = primary.symmetry_adsorbate_definition
+        resolved_cf = connectivity_factor
+        if resolved_cf is None:
+            resolved_cf = getattr(primary, "connectivity_factor", None)
+        if resolved_cf is None:
+            resolved_cf = getattr(secondary, "connectivity_factor", None)
+        self.connectivity_factor = resolved_cf
+        if connectivity_factor is not None:
+            for inner in (primary, secondary):
+                inner.connectivity_factor = connectivity_factor
 
     def _accept_geometry(self, indi: Atoms | None) -> bool:
         return indi is not None and exact_operator_child_ok(self, indi)
@@ -564,7 +640,7 @@ def _fragment_attempt_allowed(parents) -> bool:
         if is_symmetry_broken(parent):
             return False
         pg = normalize_point_group(tags.get(TAG_POINT_GROUP))
-        if pg is None or pg in _INFINITE_POINT_GROUPS or pg == "C1":
+        if pg is None or pg in INFINITE_POINT_GROUPS or pg == "C1":
             return False
         order = tags.get(TAG_POINT_GROUP_ORDER)
         if order is not None and int(order) <= 1:
@@ -614,6 +690,9 @@ class SymmetryFragmentMutation(_SymmetryOperatorBase):
         n_core: int | None = None,
         adsorbate_definition: AdsorbateDefinition | None = None,
         rng: Generator | None = None,
+        connectivity_factor: ConnectivityFactorInput
+        | NormalizedConnectivityFactor
+        | None = None,
     ) -> None:
         _bind_symmetry_context(
             self,
@@ -625,6 +704,7 @@ class SymmetryFragmentMutation(_SymmetryOperatorBase):
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
             rng=rng,
+            connectivity_factor=connectivity_factor,
         )
         self.min_inputs = 1
 
@@ -641,6 +721,7 @@ class SymmetryFragmentMutation(_SymmetryOperatorBase):
             adsorbate_definition=self.symmetry_adsorbate_definition,
             tol=self.symmetry_tol,
             rmsd_max=self.symmetry_rmsd_max,
+            connectivity_factor=self.connectivity_factor,
         )
 
     def get_new_individual(self, parents):
@@ -674,6 +755,9 @@ class SymmetryOperatorMutation(_SymmetryOperatorBase):
         adsorbate_definition: AdsorbateDefinition | None = None,
         rng: Generator | None = None,
         displace_strength: float = 0.25,
+        connectivity_factor: ConnectivityFactorInput
+        | NormalizedConnectivityFactor
+        | None = None,
     ) -> None:
         _bind_symmetry_context(
             self,
@@ -685,6 +769,7 @@ class SymmetryOperatorMutation(_SymmetryOperatorBase):
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
             rng=rng,
+            connectivity_factor=connectivity_factor,
         )
         self.displace_strength = float(displace_strength)
         self.min_inputs = 1
@@ -708,4 +793,10 @@ class SymmetryOperatorMutation(_SymmetryOperatorBase):
         desc = "mutation: symmetry_operator"
         if len(parents) < 1:
             return None, self.descriptor
-        return _finish_individual(self, self.mutate(parents[0]), parents[:1], desc)
+        return _finish_individual(
+            self,
+            self.mutate(parents[0]),
+            parents[:1],
+            desc,
+            already_preserved=True,
+        )

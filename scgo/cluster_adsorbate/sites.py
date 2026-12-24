@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
@@ -24,9 +23,11 @@ from scgo.system_types.connectivity_factor import (
     pair_bond_threshold,
 )
 from scgo.utils.geometry_math import (
+    BoundedLRUCache,
     gauss_reduce_2d_vectors,
     kabsch_rotation,
     normalize_or,
+    perpendicular_unit,
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import validate_surface_normal_axis
@@ -44,12 +45,15 @@ class SurfaceSiteCandidate:
     site_index: int | None = None  # atom index when ``anchor`` is that atom's position
 
 
+_SITE_CACHE_MAX = 64
 # Call-stack / placement-session cache: identical site-core geometries reuse Qhull.
-_SITE_CANDIDATE_CACHE: dict[object, dict[SiteType, list[SurfaceSiteCandidate]]] = {}
+_SITE_CANDIDATE_CACHE: BoundedLRUCache[
+    object, dict[SiteType, list[SurfaceSiteCandidate]]
+] = BoundedLRUCache(_SITE_CACHE_MAX)
 # Planar-layer (graphene/graphite) hollow-site cache, keyed by raw positions,
 # surface normal axis, cell bytes, and PBC so the periodic Voronoi branch is
 # reproducible and reused across placement attempts per structure.
-_PLANAR_SITE_CACHE: dict[
+_PLANAR_SITE_CACHE: BoundedLRUCache[
     tuple[
         tuple[int, ...],
         bytes,
@@ -60,9 +64,7 @@ _PLANAR_SITE_CACHE: dict[
         object,
     ],
     dict[SiteType, list[SurfaceSiteCandidate]],
-] = {}
-_SITE_CACHE_LOCK = threading.Lock()
-_SITE_CACHE_MAX = 64
+] = BoundedLRUCache(_SITE_CACHE_MAX)
 
 _PERIODIC_SHIFTS_2D = np.array(
     [
@@ -120,28 +122,22 @@ def _planar_cache_key(
     return (pos.shape, pos.tobytes(), zs, int(axis), cell.tobytes(), pbc, cf_key)
 
 
-def _cached_sites(cache, key, factory):
-    with _SITE_CACHE_LOCK:
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
+def _cached_sites(
+    cache: BoundedLRUCache[Any, dict[SiteType, list[SurfaceSiteCandidate]]],
+    key: Any,
+    factory: Callable[[], dict[SiteType, list[SurfaceSiteCandidate]]],
+) -> dict[SiteType, list[SurfaceSiteCandidate]]:
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
     result = factory()
-    with _SITE_CACHE_LOCK:
-        cached = cache.get(key)
-        if cached is not None:
-            return cached
-        if len(cache) >= _SITE_CACHE_MAX:
-            # Drop the oldest inserted entry (dicts preserve insertion order).
-            cache.pop(next(iter(cache)))
-        cache[key] = result
-        return result
+    return cache.put(key, result)
 
 
 def clear_surface_site_cache() -> None:
     """Drop cached hull and planar-layer site candidates (e.g. between sessions)."""
-    with _SITE_CACHE_LOCK:
-        _SITE_CANDIDATE_CACHE.clear()
-        _PLANAR_SITE_CACHE.clear()
+    _SITE_CANDIDATE_CACHE.clear()
+    _PLANAR_SITE_CACHE.clear()
 
 
 def get_or_compute_surface_site_candidates(
@@ -217,22 +213,22 @@ def dedupe_sites_by_point_group_orbits(
     if mapped is None:
         return sites
     ops, to_frame = mapped
-    match_tol = float(tol) * 10.0
+    ops_arr = np.asarray(ops, dtype=np.float64)  # (|G|, 3, 3)
+    match_tol_sq = (float(tol) * 10.0) ** 2
 
     out = _empty_sites()
     for site_type, candidates in sites.items():
         kept: list[SurfaceSiteCandidate] = []
-        seen: list[np.ndarray] = []
+        seen_list: list[np.ndarray] = []
         for cand in candidates:
             anchor_f = to_frame(np.asarray(cand.anchor, dtype=np.float64))
-            orbit = [op @ anchor_f for op in ops]
-            if any(
-                float(np.linalg.norm(img - prev)) <= match_tol
-                for prev in seen
-                for img in orbit
-            ):
-                continue
-            seen.append(anchor_f)
+            orbit = np.einsum("gij,j->gi", ops_arr, anchor_f)  # (|G|, 3)
+            if seen_list:
+                seen_arr = np.asarray(seen_list, dtype=np.float64)  # (K, 3)
+                diffs = orbit[:, None, :] - seen_arr[None, :, :]
+                if bool(np.any(np.einsum("gki,gki->gk", diffs, diffs) <= match_tol_sq)):
+                    continue
+            seen_list.append(anchor_f)
             kept.append(cand)
         out[site_type] = kept
     return out
@@ -273,6 +269,7 @@ def compute_surface_site_candidates(
 
     if extent.kind == "linear" and extent.axis is not None:
         axis_u = normalize_or(extent.axis)
+        order = [int(i) for i in np.argsort((pos - com) @ axis_u)]
         for vidx in extent.vertices:
             anchor = pos[int(vidx)]
             outward = normalize_or(anchor - com)
@@ -285,16 +282,31 @@ def compute_surface_site_candidates(
                     site_index=int(vidx),
                 )
             )
-        if len(extent.vertices) >= 2:
-            i0, i1 = int(extent.vertices[0]), int(extent.vertices[1])
-            mid = 0.5 * (pos[i0] + pos[i1])
-            out["edge"].append(
-                SurfaceSiteCandidate(
-                    site_type="edge",
-                    anchor=mid,
-                    normal=normalize_or(extent.normal),
+        raw_perp = np.asarray(extent.normal, dtype=float)
+        raw_perp = raw_perp - float(np.dot(raw_perp, axis_u)) * axis_u
+        raw_perp_norm = float(np.linalg.norm(raw_perp))
+        perp = (
+            raw_perp / raw_perp_norm
+            if raw_perp_norm > 1e-12
+            else perpendicular_unit(axis_u)
+        )
+        if len(order) >= 2:
+            for a, b in zip(order[:-1], order[1:], strict=True):
+                mid = 0.5 * (pos[a] + pos[b])
+                out["edge"].append(
+                    SurfaceSiteCandidate(
+                        site_type="edge",
+                        anchor=mid,
+                        normal=perp.copy(),
+                    )
                 )
-            )
+                out["edge"].append(
+                    SurfaceSiteCandidate(
+                        site_type="edge",
+                        anchor=mid.copy(),
+                        normal=-perp,
+                    )
+                )
         return out
 
     if extent.kind == "planar":
@@ -421,8 +433,10 @@ class _PlanarPeriodicSetup:
     in_plane_cell: np.ndarray
     orig_in_plane_cell: np.ndarray
     periodic: bool
+    periodic_dim: int
     inv: np.ndarray | None
     orig_inv: np.ndarray | None
+    periodic_1d_vec: np.ndarray | None
     wrapped_proj: np.ndarray
     tiled: np.ndarray | None
     tree: cKDTree
@@ -434,49 +448,90 @@ def _planar_periodic_setup(
     pos: np.ndarray,
     axis: int,
 ) -> _PlanarPeriodicSetup:
-    """Extract in-plane projection, optional Gauss-reduced 3x3 periodic tiling, and cKDTree."""
+    """Extract in-plane projection, optional 1D/2D periodic tiling, and cKDTree."""
     in_plane = [i for i in (0, 1, 2) if i != axis]
     proj = pos[:, in_plane]
     cell = np.asarray(layer.cell.array, dtype=float)
     orig_in_plane_cell = cell[np.ix_(in_plane, in_plane)]
     det = float(np.linalg.det(orig_in_plane_cell))
     pbc = np.asarray(layer.get_pbc(), dtype=bool)
-    periodic = bool(pbc[in_plane[0]] and pbc[in_plane[1]]) and abs(det) > 1e-8
-    if not periodic:
-        tree = cKDTree(proj)
-        nn_dists, _ = tree.query(proj, k=2)
+    vec_norms = np.linalg.norm(orig_in_plane_cell, axis=1)
+    eff_pbc_in = (
+        bool(pbc[in_plane[0]]) and float(vec_norms[0]) > 1e-8,
+        bool(pbc[in_plane[1]]) and float(vec_norms[1]) > 1e-8,
+    )
+    if eff_pbc_in[0] and eff_pbc_in[1]:
+        if abs(det) > 1e-8:
+            orig_inv = np.linalg.inv(orig_in_plane_cell)
+            red_cell, _ = gauss_reduce_2d_vectors(orig_in_plane_cell)
+            inv = np.linalg.inv(red_cell)
+            wrapped_proj = _wrap_fractional_2d(proj @ inv) @ red_cell
+            tiled = np.vstack(
+                [wrapped_proj + s @ red_cell for s in _PERIODIC_SHIFTS_2D]
+            )
+            tree = cKDTree(tiled)
+            nn_dists, _ = tree.query(wrapped_proj, k=2)
+            return _PlanarPeriodicSetup(
+                in_plane=in_plane,
+                proj=proj,
+                in_plane_cell=red_cell,
+                orig_in_plane_cell=orig_in_plane_cell,
+                periodic=True,
+                periodic_dim=2,
+                inv=inv,
+                orig_inv=orig_inv,
+                periodic_1d_vec=None,
+                wrapped_proj=wrapped_proj,
+                tiled=tiled,
+                tree=tree,
+                nn_dists=np.asarray(nn_dists, dtype=float),
+            )
+    elif eff_pbc_in[0] or eff_pbc_in[1]:
+        p_idx = 0 if eff_pbc_in[0] else 1
+        v_1d = orig_in_plane_cell[p_idx].copy()
+        l_sq = float(np.dot(v_1d, v_1d))
+        shifts_n = np.floor((proj @ v_1d) / l_sq)
+        wrapped_proj = proj - shifts_n[:, None] * v_1d
+        tiled = np.vstack([wrapped_proj + s * v_1d for s in (-1.0, 0.0, 1.0)])
+        tree = cKDTree(tiled)
+        nn_dists, _ = tree.query(wrapped_proj, k=2)
         return _PlanarPeriodicSetup(
             in_plane=in_plane,
             proj=proj,
             in_plane_cell=orig_in_plane_cell,
             orig_in_plane_cell=orig_in_plane_cell,
-            periodic=False,
+            periodic=True,
+            periodic_dim=1,
             inv=None,
             orig_inv=None,
-            wrapped_proj=proj,
-            tiled=None,
+            periodic_1d_vec=v_1d,
+            wrapped_proj=wrapped_proj,
+            tiled=tiled,
             tree=tree,
             nn_dists=np.asarray(nn_dists, dtype=float),
         )
-    orig_inv = np.linalg.inv(orig_in_plane_cell)
-    red_cell, _ = gauss_reduce_2d_vectors(orig_in_plane_cell)
-    inv = np.linalg.inv(red_cell)
-    wrapped_proj = _wrap_fractional_2d(proj @ inv) @ red_cell
-    tiled = np.vstack([wrapped_proj + s @ red_cell for s in _PERIODIC_SHIFTS_2D])
-    tree = cKDTree(tiled)
-    nn_dists, _ = tree.query(wrapped_proj, k=2)
+    tree = cKDTree(proj)
+    if len(proj) >= 2:
+        nn_dists_raw, _ = tree.query(proj, k=2)
+        nn_dists = np.asarray(nn_dists_raw, dtype=float)
+    else:
+        nn_dists = np.full((len(proj), 2), np.inf, dtype=float)
+        if len(proj) == 1:
+            nn_dists[0, 0] = 0.0
     return _PlanarPeriodicSetup(
         in_plane=in_plane,
         proj=proj,
-        in_plane_cell=red_cell,
+        in_plane_cell=orig_in_plane_cell,
         orig_in_plane_cell=orig_in_plane_cell,
-        periodic=True,
-        inv=inv,
-        orig_inv=orig_inv,
-        wrapped_proj=wrapped_proj,
-        tiled=tiled,
+        periodic=False,
+        periodic_dim=0,
+        inv=None,
+        orig_inv=None,
+        periodic_1d_vec=None,
+        wrapped_proj=proj,
+        tiled=None,
         tree=tree,
-        nn_dists=np.asarray(nn_dists, dtype=float),
+        nn_dists=nn_dists,
     )
 
 
@@ -486,8 +541,9 @@ def _planar_hollow_sites(
     surface_normal_axis: int,
     _pos: np.ndarray | None = None,
     _setup: _PlanarPeriodicSetup | None = None,
+    _vor: Voronoi | None = None,
 ) -> list[SurfaceSiteCandidate]:
-    """Hollow (3-fold) adsorption sites for a flat slab layer via Voronoi.
+    """Hollow (3-fold/4-fold/6-fold) adsorption sites for a flat slab layer via Voronoi.
 
     A planar layer (graphene/graphite top) has no 3D convex hull, but its hollow
     sites are the vertices of the in-plane Voronoi diagram. For fully-periodic
@@ -514,9 +570,11 @@ def _planar_hollow_sites(
     axis = validate_surface_normal_axis(int(surface_normal_axis))
     out: list[SurfaceSiteCandidate] = []
     pos = np.asarray(layer.get_positions(), dtype=float) if _pos is None else _pos
-    if len(pos) < 4:
+    if len(pos) == 0:
         return out
     setup = _planar_periodic_setup(layer, pos, axis) if _setup is None else _setup
+    if not setup.periodic and len(pos) < 4:
+        return out
     in_plane = setup.in_plane
     proj = setup.proj
     in_plane_cell = setup.in_plane_cell
@@ -525,22 +583,43 @@ def _planar_hollow_sites(
     tiled = setup.tiled
 
     try:
-        if periodic and inv is not None and tiled is not None:
-            vor = Voronoi(tiled)
+        if setup.periodic_dim == 2 and inv is not None and tiled is not None:
+            vor = Voronoi(tiled) if _vor is None else _vor
             frac = vor.vertices @ inv
             keep = np.all((frac >= -1e-7) & (frac < 1.0 + 1e-7), axis=1)
             kept_frac = _wrap_fractional_2d(frac[keep])
-            vertices_red = kept_frac @ in_plane_cell
+            vertices_query = kept_frac @ in_plane_cell
             if setup.orig_inv is not None:
-                orig_frac = _wrap_fractional_2d(vertices_red @ setup.orig_inv)
+                orig_frac = _wrap_fractional_2d(vertices_query @ setup.orig_inv)
                 vertices = orig_frac @ setup.orig_in_plane_cell
             else:
-                vertices = vertices_red
+                vertices = vertices_query
+        elif (
+            setup.periodic_dim == 1
+            and setup.periodic_1d_vec is not None
+            and tiled is not None
+        ):
+            vor = Voronoi(tiled) if _vor is None else _vor
+            hull = Delaunay(tiled)
+            inside = hull.find_simplex(vor.vertices) >= 0
+            v_1d = setup.periodic_1d_vec
+            l_sq = float(np.dot(v_1d, v_1d))
+            t_vals = (vor.vertices @ v_1d) / l_sq
+            in_strip = (t_vals >= -1e-7) & (t_vals < 1.0 + 1e-7)
+            raw_v = vor.vertices[inside & in_strip]
+            if len(raw_v) > 0:
+                t_shift = np.floor((raw_v @ v_1d) / l_sq + 1e-7)
+                vertices = raw_v - t_shift[:, None] * v_1d
+            else:
+                vertices = raw_v
+            vertices_query = vertices
+            kept_frac = None
         else:
-            vor = Voronoi(proj)
+            vor = Voronoi(proj) if _vor is None else _vor
             hull = Delaunay(proj)
             inside = hull.find_simplex(vor.vertices) >= 0
             vertices = vor.vertices[inside]
+            vertices_query = vertices
             kept_frac = None
     except QhullError:
         # Degenerate / collinear point set: no hollow sites.
@@ -561,17 +640,35 @@ def _planar_hollow_sites(
     normal = np.zeros(3, dtype=float)
     normal[axis] = 1.0
     seen: set[tuple[float, float]] = set()
-    k_nn = min(3, n_atoms)
-    raw_d, raw_i = tree.query(vertices if not periodic else vertices_red, k=k_nn)
+    k_nn = min(3, len(tiled) if (periodic and tiled is not None) else n_atoms)
+    raw_d, raw_i = tree.query(vertices_query, k=k_nn)
     nn3_dists = np.asarray(raw_d, dtype=float).reshape(len(vertices), k_nn)
     nn3_idx = np.asarray(raw_i, dtype=np.intp).reshape(len(vertices), k_nn)
+    v_1d_unit_perp: np.ndarray | None = None
+    v_1d_lsq = 0.0
+    if setup.periodic_dim == 1 and setup.periodic_1d_vec is not None:
+        v_1d = setup.periodic_1d_vec
+        v_1d_lsq = float(np.dot(v_1d, v_1d))
+        v_1d_unit_perp = np.array([-v_1d[1], v_1d[0]], dtype=float) / float(
+            np.sqrt(v_1d_lsq)
+        )
+
     for v_i, v in enumerate(vertices):
         if float(nn3_dists[v_i, 0]) < min_dist:
             continue
         nearest3 = (nn3_idx[v_i] % n_atoms) if periodic else nn3_idx[v_i]
         mean_axis = float(np.mean(axis_coords[nearest3]))
-        if periodic and kept_frac is not None:
+        if setup.periodic_dim == 2 and kept_frac is not None:
             key = _periodic_frac_dedup_key(kept_frac[v_i])
+        elif (
+            setup.periodic_dim == 1
+            and setup.periodic_1d_vec is not None
+            and v_1d_unit_perp is not None
+        ):
+            t_key = round(float((v @ setup.periodic_1d_vec) / v_1d_lsq) % 1.0, 6)
+            if t_key >= 1.0:
+                t_key = 0.0
+            key = (t_key, round(float(v @ v_1d_unit_perp), 6))
         else:
             key = (round(float(v[0]), 6), round(float(v[1]), 6))
         if key in seen:
@@ -615,7 +712,8 @@ def planar_layer_site_candidates(
                 site_index=i,
             )
         )
-    if len(pos) < 2:
+    setup = _planar_periodic_setup(layer, pos, axis)
+    if not setup.periodic and len(pos) < 2:
         return out
 
     symbols = layer.get_chemical_symbols()
@@ -625,7 +723,6 @@ def planar_layer_site_candidates(
         str(sym): float(rad) for sym, rad in zip(symbols, radii, strict=True)
     }
 
-    setup = _planar_periodic_setup(layer, pos, axis)
     in_plane = setup.in_plane
     proj = setup.proj
     in_plane_cell = setup.in_plane_cell
@@ -633,95 +730,137 @@ def planar_layer_site_candidates(
     wrapped_proj = setup.wrapped_proj
     tree = setup.tree
     n_atoms = len(pos)
-    if setup.periodic and inv is not None and setup.tiled is not None:
-        periodic_edges: set[tuple[int, int, int, int]] = set()
-        for i in range(n_atoms):
-            d_min = float(setup.nn_dists[i, 1])
-            if d_min <= 0.0:
-                continue
-            max_i_bond = max(
-                pair_bond_threshold(float(radii[i]), r_other, symbols[i], sym_other, cf)
-                for sym_other, r_other in unique_species_radii.items()
+    vor_shared: Voronoi | None = None
+    if (setup.periodic and setup.tiled is not None) or len(pos) >= 4:
+        try:
+            vor_shared = (
+                Voronoi(setup.tiled)
+                if (setup.periodic and setup.tiled is not None)
+                else Voronoi(proj)
             )
-            query_r = min(max(max_i_bond, d_min * 1.05), d_min * 1.28)
-            for tiled_idx in tree.query_ball_point(wrapped_proj[i], r=query_r):
-                shift_idx, j = divmod(int(tiled_idx), n_atoms)
+        except QhullError:
+            vor_shared = None
+
+    max_bond_by_sym = {
+        sym: max(
+            pair_bond_threshold(rad, r_other, sym, sym_other, cf)
+            for sym_other, r_other in unique_species_radii.items()
+        )
+        for sym, rad in unique_species_radii.items()
+    }
+    pdim = setup.periodic_dim
+    is_2d = pdim == 2 and inv is not None and setup.tiled is not None
+    is_1d = pdim == 1 and setup.periodic_1d_vec is not None and setup.tiled is not None
+    v_1d = setup.periodic_1d_vec
+    v_1d_lsq = float(np.dot(v_1d, v_1d)) if (is_1d and v_1d is not None) else 0.0
+    query_pts = wrapped_proj if (is_2d or is_1d) else proj
+    zero_shift = np.zeros(2, dtype=float)
+
+    def _shift_vec(sx: int, sy: int) -> np.ndarray:
+        if is_2d:
+            return np.array([sx, sy], dtype=float) @ in_plane_cell
+        if is_1d and v_1d is not None:
+            return float(sx) * v_1d
+        return zero_shift
+
+    edges: set[tuple[int, int, int, int]] = set()
+
+    def _maybe_add_edge(
+        i: int, j: int, sx: int, sy: int, max_2d: float, allow_ridge: bool = False
+    ) -> None:
+        if j == i and sx == 0 and sy == 0:
+            return
+        d_2d = float(np.linalg.norm((query_pts[j] + _shift_vec(sx, sy)) - query_pts[i]))
+        if d_2d > max_2d:
+            return
+        d_3d = float(np.hypot(d_2d, float(pos[j, axis] - pos[i, axis])))
+        p_thresh = pair_bond_threshold(
+            float(radii[i]), float(radii[j]), symbols[i], symbols[j], cf
+        )
+        if d_3d > (max(p_thresh, max_2d) if allow_ridge else p_thresh):
+            return
+        if i < j:
+            key = (i, j, sx, sy)
+        elif i > j:
+            key = (j, i, -sx, -sy)
+        else:
+            key = (i, i, sx, sy) if (sx, sy) > (0, 0) else (i, i, -sx, -sy)
+        edges.add(key)
+
+    for i in range(n_atoms):
+        d_min = float(setup.nn_dists[i, 1])
+        if d_min <= 0.0 or not np.isfinite(d_min):
+            continue
+        # Do not truncate below max_i_bond on mixed-species surfaces where a
+        # short bond (e.g. O-H) would otherwise drop genuine metal-O bridges.
+        query_r = max(max_bond_by_sym[symbols[i]], d_min * 1.28)
+        for raw_idx in tree.query_ball_point(query_pts[i], r=query_r):
+            if is_2d:
+                shift_idx, j = divmod(int(raw_idx), n_atoms)
                 sx = int(_PERIODIC_SHIFTS_2D[shift_idx, 0])
                 sy = int(_PERIODIC_SHIFTS_2D[shift_idx, 1])
-                if j == i and sx == 0 and sy == 0:
-                    continue
-                shift_vec = np.array([sx, sy], dtype=float) @ in_plane_cell
-                d_2d = float(
-                    np.linalg.norm((wrapped_proj[j] + shift_vec) - wrapped_proj[i])
-                )
-                d_3d = float(np.hypot(d_2d, float(pos[j, axis] - pos[i, axis])))
-                p_thresh = pair_bond_threshold(
-                    float(radii[i]), float(radii[j]), symbols[i], symbols[j], cf
-                )
-                if d_3d > p_thresh or d_2d > d_min * 1.28:
-                    continue
-                if i < j:
-                    edge_key = (i, j, sx, sy)
-                elif i > j:
-                    edge_key = (j, i, -sx, -sy)
-                else:
-                    edge_key = (i, i, sx, sy) if (sx, sy) > (0, 0) else (i, i, -sx, -sy)
-                periodic_edges.add(edge_key)
-        for i, j, sx, sy in sorted(periodic_edges):
-            shift_vec = np.array([sx, sy], dtype=float) @ in_plane_cell
-            mid_2d = 0.5 * (wrapped_proj[i] + wrapped_proj[j] + shift_vec)
-            if setup.orig_inv is not None:
-                mid_wrapped = (
-                    _wrap_fractional_2d(mid_2d @ setup.orig_inv)
-                    @ setup.orig_in_plane_cell
-                )
+            elif is_1d:
+                shift_idx, j = divmod(int(raw_idx), n_atoms)
+                sx, sy = shift_idx - 1, 0
             else:
-                mid_wrapped = _wrap_fractional_2d(mid_2d @ inv) @ in_plane_cell
-            midpoint = np.zeros(3, dtype=float)
-            midpoint[in_plane] = mid_wrapped
-            midpoint[axis] = 0.5 * (pos[i, axis] + pos[j, axis])
-            out["edge"].append(
-                SurfaceSiteCandidate(
-                    site_type="edge", anchor=midpoint, normal=normal.copy()
-                )
-            )
-    else:
-        nn_pairs: set[tuple[int, int]] = set()
-        for i in range(n_atoms):
-            d_min = float(setup.nn_dists[i, 1])
-            if d_min <= 0.0:
-                continue
-            max_i_bond = max(
-                pair_bond_threshold(float(radii[i]), r_other, symbols[i], sym_other, cf)
-                for sym_other, r_other in unique_species_radii.items()
-            )
-            query_r = min(max(max_i_bond, d_min * 1.05), d_min * 1.28)
-            for j in tree.query_ball_point(proj[i], r=query_r):
-                j_int = int(j)
-                if j_int == i:
-                    continue
-                d_3d = float(np.linalg.norm(pos[j_int] - pos[i]))
-                p_thresh = pair_bond_threshold(
-                    float(radii[i]),
-                    float(radii[j_int]),
-                    symbols[i],
-                    symbols[j_int],
-                    cf,
-                )
-                if d_3d > p_thresh:
-                    continue
-                nn_pairs.add((min(i, j_int), max(i, j_int)))
-        for i, j in sorted(nn_pairs):
-            midpoint = 0.5 * (pos[i] + pos[j])
-            out["edge"].append(
-                SurfaceSiteCandidate(
-                    site_type="edge", anchor=midpoint, normal=normal.copy()
-                )
-            )
+                j, sx, sy = int(raw_idx), 0, 0
+            _maybe_add_edge(i, j, sx, sy, query_r)
 
-    # Hollow (facet) sites from the in-plane Voronoi vertices.
+    # Voronoi-ridge dual bridges (e.g. fcc(110) long bridges at sqrt(2)*d_min)
+    # while excluding zero-length diagonal ridges (fcc(100)) and 2nd-NN graphene pairs.
+    if is_2d and vor_shared is not None:
+        median_nn = float(np.median(setup.nn_dists[:, 1]))
+        if median_nn > 0.0:
+            center_tile = 4  # _PERIODIC_SHIFTS_2D[4] == [0, 0]
+            for (p_a, p_b), rv in zip(
+                vor_shared.ridge_points, vor_shared.ridge_vertices, strict=True
+            ):
+                if rv[0] < 0 or rv[1] < 0:
+                    continue
+                sa, ia = divmod(int(p_a), n_atoms)
+                sb, ib = divmod(int(p_b), n_atoms)
+                if sa != center_tile and sb != center_tile:
+                    continue
+                ridge_len = float(
+                    np.linalg.norm(
+                        vor_shared.vertices[rv[1]] - vor_shared.vertices[rv[0]]
+                    )
+                )
+                if ridge_len < 0.15 * median_nn:
+                    continue
+                i, j, s_idx = (ia, ib, sb) if sa == center_tile else (ib, ia, sa)
+                d_min_ij = max(
+                    min(float(setup.nn_dists[i, 1]), float(setup.nn_dists[j, 1])),
+                    1e-6,
+                )
+                _maybe_add_edge(
+                    i,
+                    j,
+                    int(_PERIODIC_SHIFTS_2D[s_idx, 0]),
+                    int(_PERIODIC_SHIFTS_2D[s_idx, 1]),
+                    1.55 * d_min_ij,
+                    allow_ridge=True,
+                )
+
+    orig_inv = setup.orig_inv
+    for i, j, sx, sy in sorted(edges):
+        mid_2d = 0.5 * (query_pts[i] + query_pts[j] + _shift_vec(sx, sy))
+        if is_2d and orig_inv is not None:
+            mid_2d = _wrap_fractional_2d(mid_2d @ orig_inv) @ setup.orig_in_plane_cell
+        elif is_1d and v_1d is not None:
+            mid_2d = mid_2d - np.floor((mid_2d @ v_1d) / v_1d_lsq + 1e-7) * v_1d
+        midpoint = np.zeros(3, dtype=float)
+        midpoint[in_plane] = mid_2d
+        midpoint[axis] = 0.5 * (pos[i, axis] + pos[j, axis])
+        out["edge"].append(
+            SurfaceSiteCandidate(
+                site_type="edge", anchor=midpoint, normal=normal.copy()
+            )
+        )
+
+    # Hollow (facet) sites from the in-plane Voronoi vertices (reusing shared Voronoi).
     out["facet"] = _planar_hollow_sites(
-        layer, surface_normal_axis=axis, _pos=pos, _setup=setup
+        layer, surface_normal_axis=axis, _pos=pos, _setup=setup, _vor=vor_shared
     )
     return out
 
@@ -772,6 +911,12 @@ def filter_sites_to_outward(
         ]
         out[site_type] = kept
     if count_site_candidates(out) == 0 and tol > 1e-6:
+        logger.debug(
+            "filter_sites_to_outward: no outward sites with normal[%d] > %.3g; "
+            "relaxing tolerance to 1e-6",
+            ax,
+            tol,
+        )
         for site_type, entries in sites.items():
             out[site_type] = [
                 candidate

@@ -149,6 +149,17 @@ class TestDeduplicateSeedCandidates:
         )
         assert len(deduped) == 2
 
+    def test_deduplicate_seed_candidates_handles_non_finite_energies(self) -> None:
+        a1 = _pt2_geometry(1)
+        a2 = _pt2_geometry(3)
+        entries = [
+            (float("nan"), a1.copy()),
+            (float("inf"), a1.copy()),
+            (-1.0, a1.copy()),
+            (-2.0, a2.copy()),
+        ]
+        assert len(deduplicate_seed_candidates(entries)) >= 2
+
 
 def test_db_candidate_cache_auto_invalidates_on_update(
     tmp_path: Path, pt2_atoms: Atoms

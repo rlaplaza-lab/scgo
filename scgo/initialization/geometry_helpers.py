@@ -10,7 +10,7 @@ import hashlib
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
@@ -24,6 +24,7 @@ from scgo.database.cache import get_global_cache
 from scgo.exceptions import (
     SCGOValidationError,
 )
+from scgo.metadata.atoms import get_tag, set_tags
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -40,8 +41,7 @@ from scgo.system_types.connectivity_factor import (
 from scgo.utils.geometry_math import (
     ROTATION_AXIS_TOLERANCE,
     normalize_or,
-    rotate_positions_about_point,
-    rotation_matrix_a_to_b,
+    perpendicular_unit,
 )
 from scgo.utils.geometry_math import (
     pairwise_distances as _pairwise_distances,
@@ -52,6 +52,7 @@ from scgo.utils.logging import get_logger
 from .atomic_radii import covalent_radii_array, get_covalent_radius
 from .initialization_config import (
     BLMIN_RATIO_DEFAULT,
+    CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
     CONNECTIVITY_SUGGESTION_BUFFER,
     CONVEX_HULL_PERTURBATION_SCALE,
@@ -142,7 +143,7 @@ def format_placement_error_message(
 
     suggestion_parts = [
         f"placement_radius_scaling→{placement_radius_scaling * 1.5:.2f}",
-        f"min_distance_factor→{max(min_distance_factor * 0.8, 0.3):.2f}",
+        f"min_distance_factor→{max(min_distance_factor * 0.8, CLASH_HARD_CAP_FACTOR):.2f}",
         f"connectivity_factor→{cf_scale * 1.2:.2f}",
     ]
     if cell_side is not None:
@@ -167,17 +168,43 @@ class ClusterExtent:
     axis: np.ndarray | None
     hull: ConvexHull | None = None
 
+    def __post_init__(self) -> None:
+        for attr in ("vertices", "normal", "axis"):
+            arr = getattr(self, attr)
+            if arr is not None:
+                arr.setflags(write=False)
+
 
 def _unit_vector(v: np.ndarray) -> np.ndarray:
     return normalize_or(v, tol=ROTATION_AXIS_TOLERANCE)
 
 
-def _perpendicular_unit(axis: np.ndarray) -> np.ndarray:
-    axis = _unit_vector(axis)
-    ref = np.array([0.0, 0.0, 1.0], dtype=float)
-    if abs(float(np.dot(axis, ref))) > 0.9:
-        ref = np.array([1.0, 0.0, 0.0], dtype=float)
-    return _unit_vector(np.cross(axis, ref))
+def _clean_seed_atoms(
+    raw_atoms: Atoms,
+    *,
+    preserve_provenance: bool = True,
+) -> Atoms:
+    """Return a clean, detached ``Atoms`` copy stripped of stale DB metadata and PBC.
+
+    Reconstructs ``Atoms(symbols=..., positions=..., pbc=False)`` so stale
+    calculators, constraints, atomic tags, ``confid``, score tags, and aliased
+    ``info`` dictionaries never leak from reused database seeds.
+    """
+    clean = Atoms(
+        symbols=raw_atoms.get_chemical_symbols(),
+        positions=raw_atoms.get_positions().copy(),
+        pbc=False,
+    )
+    if preserve_provenance:
+        source_db = get_tag(raw_atoms, "scgo_source_db")
+        source_run = get_tag(raw_atoms, "scgo_source_run_id")
+        if source_db is not None or source_run is not None:
+            set_tags(
+                clean,
+                scgo_source_db=source_db,
+                scgo_source_run_id=source_run,
+            )
+    return clean
 
 
 def _get_positions_hash(positions: np.ndarray) -> str:
@@ -237,7 +264,7 @@ def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
         return ClusterExtent(
             kind="linear",
             vertices=np.array([0, 1], dtype=np.intp),
-            normal=_perpendicular_unit(axis),
+            normal=perpendicular_unit(axis),
             axis=axis,
         )
 
@@ -255,7 +282,7 @@ def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
             vertices=np.array(
                 [int(np.argmin(proj)), int(np.argmax(proj))], dtype=np.intp
             ),
-            normal=_perpendicular_unit(axis),
+            normal=perpendicular_unit(axis),
             axis=axis,
         )
 
@@ -353,7 +380,7 @@ def _trilaterate_facet_cap(
 
     e10 = p1 - p0
     x1 = float(np.linalg.norm(e10))
-    u = e10 / x1 if x1 > 1e-12 else _perpendicular_unit(n_hat)
+    u = e10 / x1 if x1 > 1e-12 else perpendicular_unit(n_hat)
     v = normalize_or(np.cross(n_hat, u))
     if x1 <= 1e-12:
         centroid = (p0 + p1 + p2) / 3.0
@@ -553,70 +580,6 @@ def _facet_cap_target_distances(
     return np.clip(targets, np.minimum(floors, ceils), ceils)
 
 
-def _filter_safe_facets_for_placement(
-    facet_properties: list[tuple[np.ndarray, np.ndarray, float, tuple[float, float]]],
-    bond_distance: float,
-    min_connectivity_dist: float | None,
-    max_connectivity_dist: float | None,
-    min_distance_factor: float | None,
-    radii: np.ndarray | None,
-    positions: np.ndarray,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    bond_thresholds: np.ndarray | None = None,
-    *,
-    hull: ConvexHull | None = None,
-    facet_order: Sequence[int] | None = None,
-) -> list[int]:
-    """Filter facets whose trilaterated cap satisfies clash and connectivity bounds."""
-    if radii is None or min_distance_factor is None:
-        return list(range(len(facet_properties)))
-
-    cf = normalize_connectivity_factor(connectivity_factor)
-    cf_scale = max_connectivity_scale(cf)
-    clash_scale = effective_clash_factor(min_distance_factor)
-    safe_facet_indices = []
-
-    for idx, prop in enumerate(facet_properties):
-        centroid, normal, _area, _dists = prop
-        original_facet_idx = (
-            facet_order[idx]
-            if facet_order is not None and idx < len(facet_order)
-            else None
-        )
-        if (
-            hull is not None
-            and original_facet_idx is not None
-            and original_facet_idx < len(hull.simplices)
-        ):
-            simplex = hull.simplices[original_facet_idx]
-            v_targets = _facet_cap_target_distances(
-                simplex,
-                radii,
-                bond_distance,
-                min_connectivity_dist,
-                max_connectivity_dist,
-                bond_thresholds,
-                clash_scale,
-            )
-            expected_pos, _, _ = _trilaterate_facet_cap(
-                positions[simplex], v_targets, normal
-            )
-        else:
-            expected_pos = centroid + normal * bond_distance
-
-        dists = np.linalg.norm(positions - expected_pos, axis=1)
-        if np.any(dists < radii * clash_scale):
-            continue
-        connected = bond_thresholds if bond_thresholds is not None else radii * cf_scale
-        if max_connectivity_dist is not None and not np.any(dists <= connected):
-            continue
-
-        safe_facet_indices.append(idx)
-
-    return safe_facet_indices
-
-
 def _generate_batch_positions_on_convex_hull(
     atoms: Atoms,
     n_candidates: int,
@@ -627,7 +590,6 @@ def _generate_batch_positions_on_convex_hull(
     use_all_facets: bool = False,
     min_distance_factor: float | None = None,
     new_atom_symbol: str | None = None,
-    smart_facet_filtering: bool = False,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> list[np.ndarray]:
@@ -649,9 +611,7 @@ def _generate_batch_positions_on_convex_hull(
     if new_atom_symbol is not None:
         symbols_list = atoms.get_chemical_symbols()
         new_atom_radius = get_covalent_radius(new_atom_symbol)
-        existing_radii = np.array(
-            [get_covalent_radius(s) for s in symbols_list], dtype=float
-        )
+        existing_radii = covalent_radii_array(symbols_list)
         radii = new_atom_radius + existing_radii
         bond_thresholds = bond_thresholds_to_atom(
             existing_radii, symbols_list, new_atom_radius, new_atom_symbol, cf
@@ -689,9 +649,8 @@ def _generate_batch_positions_on_convex_hull(
 
     hull = extent.hull
 
-    # Compute facet properties once (a single list of
-    # (centroid, normal, area, (min_dist, max_dist)) tuples).
-    facet_properties = _compute_facet_properties(hull, atoms)
+    # Reuse cached facet properties keyed by (positions, masses).
+    facet_properties = _get_cached_facet_properties(hull, atoms)
     total_area = sum(prop[2] for prop in facet_properties)
     if total_area == 0:  # Handle degenerate cases
         return []
@@ -712,61 +671,19 @@ def _generate_batch_positions_on_convex_hull(
     sorted_areas = np.array([prop[2] for prop in sorted_facet_properties])
     n_facets = len(sorted_facet_properties)
 
-    # Pre-filter facets if smart filtering is enabled
-    if smart_facet_filtering and min_distance_factor is not None and radii is not None:
-        # Filter to safe facets (returns indices into sorted_facet_properties).
-        safe_sorted_indices = _filter_safe_facets_for_placement(
-            sorted_facet_properties,
-            bond_distance,
-            min_connectivity_dist,
-            max_connectivity_dist,
-            min_distance_factor,
-            radii,
-            positions,
-            connectivity_factor=cf,
-            bond_thresholds=bond_thresholds,
-            hull=hull,
-            facet_order=facet_order,
-        )
-        n_safe_facets = len(safe_sorted_indices)
-    else:
-        safe_sorted_indices = list(range(n_facets))
-        n_safe_facets = n_facets
-
     if use_all_facets:
-        # Use all safe facets (or all facets if not filtering)
-        selected_indices = safe_sorted_indices
-        n_to_select = len(selected_indices)
+        selected_indices = list(range(n_facets))
+        n_to_select = n_facets
     else:
-        n_to_select = min(n_candidates, n_safe_facets)
+        n_to_select = min(n_candidates, n_facets)
         if n_to_select <= 0:
             return []
-        if smart_facet_filtering and len(safe_sorted_indices) > 0:
-            # Select from safe facets based on area
-            sorted_safe_areas = sorted_areas[safe_sorted_indices]
-            safe_total_area = float(sorted_safe_areas.sum())
-            if safe_total_area > 0.0:
-                probabilities = sorted_safe_areas / safe_total_area
-                n_draw = min(n_to_select, int(np.count_nonzero(probabilities)))
-                selected_safe = rng.choice(
-                    len(safe_sorted_indices),
-                    size=n_draw,
-                    replace=False,
-                    p=probabilities,
-                )
-                selected_indices = [safe_sorted_indices[i] for i in selected_safe]
-            else:
-                selected_indices = safe_sorted_indices[:n_to_select]
-        else:
-            remaining_total_area = float(sorted_areas.sum())
-            if remaining_total_area > 0.0:
-                probabilities = sorted_areas / remaining_total_area
-                n_draw = min(n_to_select, int(np.count_nonzero(probabilities)))
-                selected_indices = rng.choice(
-                    len(sorted_areas), size=n_draw, replace=False, p=probabilities
-                ).tolist()
-            else:
-                selected_indices = list(range(n_to_select))
+        remaining_total_area = float(sorted_areas.sum())
+        probabilities = sorted_areas / remaining_total_area
+        n_draw = min(n_to_select, int(np.count_nonzero(probabilities)))
+        selected_indices = rng.choice(
+            len(sorted_areas), size=n_draw, replace=False, p=probabilities
+        ).tolist()
 
     # Generate candidate positions for selected facets via closed-form 3-sphere trilateration
     candidates = []
@@ -780,28 +697,22 @@ def _generate_batch_positions_on_convex_hull(
     )
 
     for idx in selected_indices:
-        chosen_centroid, chosen_normal, _area, (min_centroid_dist, _max_cd) = (
+        _chosen_centroid, chosen_normal, _area, (min_centroid_dist, _max_cd) = (
             sorted_facet_properties[idx]
         )
-        simplex_idx = facet_order[idx]
-        if simplex_idx < len(hull.simplices):
-            simplex = hull.simplices[simplex_idx]
-            v_targets = _facet_cap_target_distances(
-                simplex,
-                radii,
-                bond_distance,
-                min_connectivity_dist,
-                max_connectivity_dist,
-                bond_thresholds,
-                clash_scale_eff,
-            )
-            exact_cap, tan_u, tan_v = _trilaterate_facet_cap(
-                positions[simplex], v_targets, chosen_normal
-            )
-        else:
-            exact_cap = chosen_centroid + chosen_normal * bond_distance
-            tan_u = _perpendicular_unit(chosen_normal)
-            tan_v = normalize_or(np.cross(chosen_normal, tan_u))
+        simplex = hull.simplices[facet_order[idx]]
+        v_targets = _facet_cap_target_distances(
+            simplex,
+            radii,
+            bond_distance,
+            min_connectivity_dist,
+            max_connectivity_dist,
+            bond_thresholds,
+            clash_scale_eff,
+        )
+        exact_cap, tan_u, tan_v = _trilaterate_facet_cap(
+            positions[simplex], v_targets, chosen_normal
+        )
 
         jitter_2d = rng.standard_normal(2) * tangent_jitter_sigma
         candidate_pos = exact_cap + jitter_2d[0] * tan_u + jitter_2d[1] * tan_v
@@ -820,6 +731,24 @@ def _generate_batch_positions_on_convex_hull(
         candidates.append(candidate_pos)
 
     return candidates
+
+
+def _get_cached_facet_properties(hull: ConvexHull, atoms: Atoms) -> list[Any]:
+    """Return cached convex-hull facet properties keyed by ``(positions, masses)``."""
+    positions = np.ascontiguousarray(atoms.get_positions(), dtype=np.float64)
+    masses = np.ascontiguousarray(atoms.get_masses(), dtype=np.float64)
+    pos_hash, pos_bytes = _positions_cache_token(positions)
+    facet_key = (
+        "facets",
+        pos_hash,
+        pos_bytes,
+        masses.tobytes(),
+    )
+    return get_global_cache().get_or_compute(
+        _CONVEX_HULL_CACHE_NS,
+        facet_key,
+        lambda: _compute_facet_properties(hull, atoms),
+    )
 
 
 def get_largest_facets(
@@ -845,29 +774,20 @@ def get_largest_facets(
     extent = resolve_cluster_extent(atoms.get_positions())
     if extent.kind != "3d" or extent.hull is None:
         center = atoms.get_center_of_mass()
-        return [(center, np.asarray(extent.normal, dtype=float), 1.0)]
+        return [(center.copy(), extent.normal.copy(), 1.0)]
 
-    hull = extent.hull
-
-    # Facets share the hull cache namespace (keyed by positions + masses).
-    positions = np.ascontiguousarray(atoms.get_positions(), dtype=np.float64)
-    masses = np.ascontiguousarray(atoms.get_masses(), dtype=np.float64)
-    pos_hash, pos_bytes = _positions_cache_token(positions)
-    facet_key = (
-        "facets",
-        pos_hash,
-        pos_bytes,
-        masses.tobytes(),
-    )
-    facet_properties = get_global_cache().get_or_compute(
-        _CONVEX_HULL_CACHE_NS,
-        facet_key,
-        lambda: _compute_facet_properties(hull, atoms),
-    )
+    facet_properties = _get_cached_facet_properties(extent.hull, atoms)
     facets = [(prop[0].copy(), prop[1].copy(), prop[2]) for prop in facet_properties]
 
-    # Sort by area and return the largest ones
-    facets.sort(key=lambda x: x[2], reverse=True)
+    # Sort by area (descending) with deterministic rounded centroid tie-breaker
+    facets.sort(
+        key=lambda x: (
+            -x[2],
+            round(float(x[0][0]), 8),
+            round(float(x[0][1]), 8),
+            round(float(x[0][2]), 8),
+        )
+    )
     return facets[:n_facets]
 
 
@@ -877,50 +797,6 @@ def _classify_seed_geometry(atoms: Atoms) -> str:
         return "single"
     kind = resolve_cluster_extent(atoms.get_positions()).kind
     return "single" if kind == "insufficient" else kind
-
-
-def place_multi_atom_seed_on_facet(
-    seed_atoms: Atoms,
-    target_facet_centroid: np.ndarray,
-    target_facet_normal: np.ndarray,
-    bond_distance: float,
-) -> Atoms:
-    """Place a multi-atom seed so that its largest facet contacts the target facet.
-
-    Args:
-        seed_atoms: The seed to place
-        target_facet_centroid: Centroid of the target facet
-        target_facet_normal: Normal vector of the target facet
-        bond_distance: Desired bond distance between facets
-
-    Returns:
-        A copy of the seed with rotated and translated positions
-
-    """
-    placed_seed = seed_atoms.copy()
-    if len(placed_seed) == 0:
-        return placed_seed
-
-    # Largest seed facet (never empty; synthesizes a COM facet if needed).
-    seed_facet_centroid, seed_facet_normal, _ = get_largest_facets(
-        seed_atoms, n_facets=1
-    )[0]
-
-    # Step 1: Rotate the seed so its facet normal faces the target facet
-    target_normal = normalize_or(target_facet_normal)
-    R = rotation_matrix_a_to_b(seed_facet_normal, -target_normal)
-
-    center = placed_seed.get_center_of_mass()
-    placed_seed.set_positions(
-        rotate_positions_about_point(placed_seed.get_positions(), center, R)
-    )
-
-    # Step 2: Compute rotated facet centroid analytically and translate to contact
-    new_facet_centroid = rotate_positions_about_point(seed_facet_centroid, center, R)
-    target_position = target_facet_centroid + target_normal * bond_distance
-    placed_seed.translate(target_position - new_facet_centroid)
-
-    return placed_seed
 
 
 def pairwise_distances(
@@ -990,7 +866,7 @@ def union_find_components_from_edges(
     return components
 
 
-def _union_find_components(
+def union_find_components(
     n_atoms: int, i_idx: np.ndarray, j_idx: np.ndarray
 ) -> dict[int, list[int]]:
     """Build connected components from bonded pair index arrays (dense)."""
@@ -1000,7 +876,7 @@ def _union_find_components(
     )
 
 
-def _bonded_pairs(
+def bonded_pairs(
     atoms: Atoms,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     use_mic: bool,
@@ -1047,7 +923,7 @@ def _bonded_pairs(
     return i_idx[keep], j_idx[keep]
 
 
-def _find_connected_components(
+def find_connected_components(
     atoms: Atoms,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     use_mic: bool = False,
@@ -1071,10 +947,10 @@ def _find_connected_components(
         return {0: [0] if len(atoms) == 1 else []}
 
     n_atoms = len(atoms)
-    i_idx, j_idx = _bonded_pairs(
+    i_idx, j_idx = bonded_pairs(
         atoms, connectivity_factor, use_mic, dist=dist, radii=radii
     )
-    return _union_find_components(n_atoms, i_idx, j_idx)
+    return union_find_components(n_atoms, i_idx, j_idx)
 
 
 def is_cluster_connected(
@@ -1104,7 +980,7 @@ def is_cluster_connected(
     Returns:
         True if all atoms are in one connected component, False otherwise.
     """
-    components = _find_connected_components(atoms, connectivity_factor, use_mic)
+    components = find_connected_components(atoms, connectivity_factor, use_mic)
     return len(components) <= 1
 
 
@@ -1184,7 +1060,7 @@ def analyze_disconnection(
     symbols = atoms.get_chemical_symbols()
     radii = covalent_radii_array(symbols)
     dist = _distance_matrix(atoms, use_mic=use_mic)
-    components = _find_connected_components(atoms, cf, use_mic, dist=dist, radii=radii)
+    components = find_connected_components(atoms, cf, use_mic, dist=dist, radii=radii)
 
     gap = _closest_inter_component_gap(components, dist, radii)
     if gap is None:
@@ -1211,7 +1087,7 @@ def _build_connectivity_adjacency(
     if n <= 1:
         return adj
 
-    i_idx, j_idx = _bonded_pairs(
+    i_idx, j_idx = bonded_pairs(
         cluster, connectivity_factor, use_mic, dist=dist, radii=radii
     )
     for i, j in zip(i_idx.tolist(), j_idx.tolist(), strict=True):
@@ -1385,7 +1261,7 @@ def get_structure_diagnostics(
         )
     has_clashes = bool(clash_details)
 
-    components = _find_connected_components(
+    components = find_connected_components(
         atoms, cf, use_mic, dist=dist, radii=radii_arr
     )
     n_components = len(components)
@@ -1535,7 +1411,7 @@ def _validate_cluster_defaults(
         min_distance_factor,
         connectivity_factor,
         check_clashes=True,
-        check_connectivity=_should_check_connectivity(atoms),
+        check_connectivity=should_check_connectivity(atoms),
         use_mic=False,
     )
 
@@ -1572,7 +1448,8 @@ def reorder_cluster_to_composition(cluster: Atoms, composition: Sequence[str]) -
                 "Generated cluster symbols do not match requested composition."
             )
         selection.append(matching.pop(0))
-    return Atoms(cluster[selection])
+    sub = cluster[selection]
+    return sub if type(sub) is Atoms else Atoms(sub)
 
 
 def validate_cluster(
@@ -1622,7 +1499,7 @@ def validate_cluster(
     """
     # Auto-detect if we should check connectivity
     if check_connectivity is None:
-        check_connectivity = _should_check_connectivity(atoms)
+        check_connectivity = should_check_connectivity(atoms)
 
     # Use default min_distance_factor if not provided and checks are requested
     effective_min_distance = (
@@ -1704,14 +1581,15 @@ def _sort_atoms_by_element(atoms: Atoms) -> Atoms:
 
     # Extract sorted indices and preserve tags, constraints, cell, pbc, and info
     sorted_indices = [idx for _, idx in indexed_symbols]
-    sorted_atoms = Atoms(atoms[sorted_indices])
+    sub = atoms[sorted_indices]
+    sorted_atoms = sub if type(sub) is Atoms else Atoms(sub)
     if atoms.calc is not None:
         sorted_atoms.calc = atoms.calc
 
     return sorted_atoms
 
 
-def _should_check_connectivity(atoms: Atoms, *, uses_surface: bool = False) -> bool:
+def should_check_connectivity(atoms: Atoms, *, uses_surface: bool = False) -> bool:
     """Determine if connectivity check should be performed for a cluster.
 
     Connectivity checks are only meaningful for clusters with more than 2 atoms.

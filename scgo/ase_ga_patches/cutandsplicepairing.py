@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from scgo.exceptions import (
@@ -10,11 +11,11 @@ from scgo.exceptions import (
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
 from ase_ga.offspring_creator import OffspringCreator
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
-    mobile_too_close_no_copy,
+    build_same_moiety_mask,
+    mobile_self_clash_arrays,
     mobile_too_close_tagged,
 )
 from scgo.ase_ga_patches._tag_gather import (
@@ -23,12 +24,18 @@ from scgo.ase_ga_patches._tag_gather import (
     unwrap_mobile_cluster_pbc,
 )
 from scgo.ase_ga_patches.mutations._common import (
+    DEFAULT_LOCAL_RELIEF_MAX_STEPS,
+    DEFAULT_PROJECTION_MARGIN,
+    _get_cached_slab_clash_checker,
+    _pca_sorted_eigenvectors,
     is_blmin_projectable,
     project_steric_and_connectivity,
 )
+from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType, uses_surface
 from scgo.utils.geometry_math import (
     append_unique_unit_vector as _append_unique_unit_vector,
+    find_mic_fast,
     random_unit_vector as _random_unit_vector,
     rotation_matrix_axis_angle,
 )
@@ -36,7 +43,7 @@ from scgo.utils.helpers import get_composition_counts
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
 
-def _assert_offspring_integrity(child: Atoms, parent: Atoms) -> None:
+def assert_offspring_integrity(child: Atoms, parent: Atoms) -> None:
     """Post-crossover guard: offspring must keep parent atom count and stoichiometry.
 
     Catches bugs where cut-and-splice drops or duplicates atoms (e.g. the slab
@@ -57,17 +64,14 @@ def _assert_offspring_integrity(child: Atoms, parent: Atoms) -> None:
         )
 
 
-def _plane_distance_magnitude(distance) -> float:
-    """Smallest absolute distance of a group to the cutting plane."""
-    values = np.atleast_1d(np.asarray(distance, dtype=float)).reshape(-1)
-    return float(np.min(np.abs(values)))
-
-
 def _principal_axes(positions):
     """Orthonormal axes, largest variance first, with a positive determinant."""
     centered = np.asarray(positions, dtype=float)
     centered = centered - centered.mean(axis=0)
-    _values, vectors = np.linalg.eigh(centered.T @ centered)
+    try:
+        _values, vectors = np.linalg.eigh(centered.T @ centered)
+    except np.linalg.LinAlgError:
+        return np.eye(centered.shape[1], dtype=float)
     axes = vectors[:, np.argsort(_values)[::-1]]
     if float(np.linalg.det(axes)) < 0.0:
         axes = axes.copy()
@@ -87,15 +91,6 @@ def _proper_axis_signs(dimension):
     )
 
 
-def _pop_closest_to_plane(items):
-    """Remove and return the group whose center lies closest to the cut."""
-    index = min(
-        range(len(items)),
-        key=lambda i: (_plane_distance_magnitude(items[i].distance), i),
-    )
-    return items.pop(index)
-
-
 def _max_feasible_both_parent_atoms(group_sizes: list[int]) -> int:
     """Best min(parent0, parent1) atom count over bipartitions of ``group_sizes``."""
     if not group_sizes:
@@ -107,47 +102,31 @@ def _max_feasible_both_parent_atoms(group_sizes: list[int]) -> int:
     return max(min(s, total - s) for s in achievable)
 
 
-class Positions:
-    """Helper object to simplify the pairing process.
+@dataclass
+class _PreparedCutParents:
+    """Per-pass precomputed group centroids, scaled coords, and stoichiometry for fast cuts."""
 
-    Parameters
-    ----------
-    scaled_positions: (Nx3) array
-        Positions in scaled coordinates
-    cop: (1x3) array
-        Center-of-positions (also in scaled coordinates)
-    symbols: str
-        String with the atomic symbols
-    distance: float
-        Signed distance to the cutting plane
-    origin: int (0 or 1)
-        Determines at which side of the plane the position should be.
-
-    """
-
-    def __init__(
-        self,
-        scaled_positions: np.ndarray,
-        cop: np.ndarray,
-        symbols: str,
-        distance: float,
-        origin: int,
-        *,
-        n_atoms: int | None = None,
-    ) -> None:
-        self.scaled_positions = scaled_positions
-        self.cop = cop
-        self.symbols = symbols
-        self.distance = distance
-        self.origin = origin
-        self.n_atoms = len(scaled_positions) if n_atoms is None else int(n_atoms)
-
-    def to_use(self) -> bool:
-        """Tells whether this position is at the right side."""
-        return bool(
-            (self.distance > 0.0 and self.origin == 0)
-            or (self.distance < 0.0 and self.origin == 1)
-        )
+    a1: Atoms
+    a2: Atoms
+    cell: np.ndarray
+    spos1: np.ndarray
+    spos2: np.ndarray
+    orig_tags: np.ndarray
+    numbers: np.ndarray
+    pbc: np.ndarray
+    fixed_groups: list[np.ndarray]
+    target_groups: list[tuple[tuple[str, bool], np.ndarray, int]]
+    centers1: np.ndarray
+    centers2: np.ndarray
+    scops1: np.ndarray
+    scops2: np.ndarray
+    weights: np.ndarray
+    sym_to_group_indices: dict[tuple[str, bool], list[int]]
+    nmin: int
+    rel_vecs1: dict[int, np.ndarray]
+    rel_vecs2: dict[int, np.ndarray]
+    req_matrix: np.ndarray | None = None
+    same_moiety_mask: np.ndarray | None = None
 
 
 class CutAndSplicePairing(OffspringCreator):
@@ -207,34 +186,10 @@ class CutAndSplicePairing(OffspringCreator):
         to intermolecular distances (not the intramolecular
         ones).
 
-    number_of_variable_cell_vectors: int (default 0)
-        The number of variable cell vectors (0, 1, 2 or 3).
-        To keep things simple, it is the 'first' vectors which
-        will be treated as variable, i.e. the 'a' vector in the
-        univariate case, the 'a' and 'b' vectors in the bivariate
-        case, etc.
-
-    p1: float or int between 0 and 1
-        Probability that a parent is shifted over a random
-        distance along the normal of the cutting plane
-        (only operative if number_of_variable_cell_vectors > 0).
-
-    p2: float or int between 0 and 1
-        Same as p1, but for shifting along the directions
-        in the cutting plane (only operative if
-        number_of_variable_cell_vectors > 0).
-
     minfrac: float between 0 and 1, or None (default)
         Minimal fraction of atoms a parent must contribute
         to the child. If None, each parent must contribute
         at least one atom.
-
-    cellbounds: ase.ga.utilities.CellBounds instance
-        Describing limits on the cell shape, see
-        :class:`~ase.ga.utilities.CellBounds`.
-        Note that it only make sense to impose conditions
-        regarding cell vectors which have been marked as
-        variable (see number_of_variable_cell_vectors).
 
     use_tags: bool
         Whether to use the atomic tags to preserve
@@ -257,11 +212,7 @@ class CutAndSplicePairing(OffspringCreator):
         slab: Atoms,
         n_top: int,
         blmin: Any,
-        number_of_variable_cell_vectors: int = 0,
-        p1: float = 1,
-        p2: float = 0.05,
         minfrac: float | None = None,
-        cellbounds: Any = None,
         test_dist_to_slab: bool = True,
         use_tags: bool = False,
         target_tags: Any = None,
@@ -269,8 +220,6 @@ class CutAndSplicePairing(OffspringCreator):
         verbose: bool = False,
         system_type: SystemType = "gas_cluster",
         max_pairing_attempts: int | None = None,
-        fixed_cell_max_passes: int = 3,
-        variable_cell_max_passes: int = 3,
         prefer_unbalanced: bool = False,
         surface_normal_axis: int = 2,
         split_core_tag: bool = False,
@@ -280,15 +229,7 @@ class CutAndSplicePairing(OffspringCreator):
         self.slab = slab
         self.n_top = n_top
         self.blmin = blmin
-        if number_of_variable_cell_vectors not in range(4):
-            raise SCGOValidationError(
-                "number_of_variable_cell_vectors must be 0, 1, 2, or 3"
-            )
-        self.number_of_variable_cell_vectors = number_of_variable_cell_vectors
-        self.p1 = p1
-        self.p2 = p2
         self.minfrac = minfrac
-        self.cellbounds = cellbounds
         self.test_dist_to_slab = test_dist_to_slab
         self.use_tags = use_tags
         self.target_tags = target_tags
@@ -300,14 +241,11 @@ class CutAndSplicePairing(OffspringCreator):
                 f"system_type={system_type!r}. Set system_type to a surface_* type."
             )
         self.system_type = system_type
-        if max_pairing_attempts is None:
-            max_pairing_attempts = 36
-        self.max_pairing_attempts = int(max_pairing_attempts)
-        # Both cell modes walk a short chain of ranked cuts. Fixed-cell passes
-        # jitter then reorient; variable-cell passes translate and re-rank.
-        # ``max_pairing_attempts`` still caps the pass count.
-        self.fixed_cell_max_passes = max(1, int(fixed_cell_max_passes))
-        self.variable_cell_max_passes = max(1, int(variable_cell_max_passes))
+        # Fixed-cell retries walk a short chain: shape-aligned cuts, then
+        # jitter, then a new relative orientation (default 3 passes).
+        self.max_pairing_attempts = max(
+            1, int(3 if max_pairing_attempts is None else max_pairing_attempts)
+        )
         self.prefer_unbalanced = bool(prefer_unbalanced)
         self.surface_normal_axis = int(surface_normal_axis)
 
@@ -318,12 +256,8 @@ class CutAndSplicePairing(OffspringCreator):
         # images are expanded only once per pairing operator instance.
         # The checker is rebuilt if test_dist_to_slab is False or slab is empty.
         if self.test_dist_to_slab and len(self.slab) > 0:
-            self._slab_clash_checker: SlabClashChecker | None = SlabClashChecker(
-                slab_numbers=slab.get_atomic_numbers(),
-                slab_positions=slab.get_positions(),
-                cell=slab.get_cell(),
-                pbc=slab.get_pbc(),
-                blmin=blmin,
+            self._slab_clash_checker: SlabClashChecker | None = (
+                _get_cached_slab_clash_checker(slab, blmin)
             )
         else:
             self._slab_clash_checker = None
@@ -354,27 +288,46 @@ class CutAndSplicePairing(OffspringCreator):
                 weights.append(len(indices))
         return np.asarray(centers, dtype=float), np.asarray(weights, dtype=int)
 
-    def _candidate_cut_normals(self, a1: Atoms, a2: Atoms) -> list[np.ndarray]:
-        combined = np.vstack([a1.get_positions(), a2.get_positions()])
+    def _candidate_cut_normals(
+        self,
+        a1: Atoms,
+        a2: Atoms,
+        *,
+        centers_a1: np.ndarray | None = None,
+        centers_a2: np.ndarray | None = None,
+    ) -> list[np.ndarray]:
+        if self.target_tags is not None:
+            if centers_a1 is None or centers_a2 is None:
+                centers_a1, _ = self._group_centers_and_weights(a1)
+                centers_a2, _ = self._group_centers_and_weights(a2)
+            if (
+                centers_a1.ndim == 2
+                and len(centers_a1) > 0
+                and centers_a2.shape == centers_a1.shape
+            ):
+                pts1, pts2 = centers_a1, centers_a2
+            else:
+                pts1, pts2 = a1.get_positions(), a2.get_positions()
+        else:
+            pts1, pts2 = a1.get_positions(), a2.get_positions()
+
+        combined = np.vstack([pts1, pts2])
         centered = combined - np.mean(combined, axis=0)
         candidates: list[np.ndarray] = []
 
         _append_unique_unit_vector(
             candidates,
-            np.mean(a2.get_positions(), axis=0) - np.mean(a1.get_positions(), axis=0),
+            np.mean(pts2, axis=0) - np.mean(pts1, axis=0),
         )
 
         if len(centered) > 1:
-            covariance = np.dot(centered.T, centered)
-            eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-            order = np.argsort(eigenvalues)[::-1]
-            axes = [eigenvectors[:, index] for index in order]
+            axes = _pca_sorted_eigenvectors(centered, descending=True)
             for axis in axes:
                 _append_unique_unit_vector(candidates, axis)
             if len(axes) >= 2:
                 _append_unique_unit_vector(candidates, axes[0] + axes[-1])
 
-        parent_delta = a2.get_positions() - a1.get_positions()
+        parent_delta = pts2 - pts1
         if len(parent_delta) > 0:
             _append_unique_unit_vector(
                 candidates,
@@ -449,103 +402,59 @@ class CutAndSplicePairing(OffspringCreator):
             ordered.extend(group[int(index)] for index in order)
         return ordered
 
-    def _axis_cut_normal(self, cell_array: np.ndarray, axis: int) -> np.ndarray | None:
-        """Unit normal of the constant-fraction plane along ``axis``, or None."""
-        other = [index for index in range(3) if index != axis]
-        normal = np.cross(cell_array[other[0]], cell_array[other[1]])
-        norm = float(np.linalg.norm(normal))
-        if not np.isfinite(norm) or norm <= 1e-12:
-            return None
-        return normal / norm
-
-    def _variable_cell_cut_configurations(
-        self, a1: Atoms, a2: Atoms, cell: Any
+    def _candidate_cut_configurations(
+        self,
+        a1: Atoms,
+        a2: Atoms,
+        cell: Any,
+        *,
+        prepared: _PreparedCutParents | None = None,
     ) -> list[Any]:
-        """Up to 12 axis-aligned cuts, best balance first.
-
-        Only the fractional coordinate along the cut axis matters: the plane
-        normal is perpendicular to the other two cell vectors. Callers rebuild
-        the list every pass because translations move the groups.
-        """
-        centers_a1, weights = self._group_centers_and_weights(a1)
-        centers_a2, _ = self._group_centers_and_weights(a2)
+        if prepared is not None:
+            centers_a1 = prepared.centers1
+            centers_a2 = prepared.centers2
+            weights = prepared.weights
+        else:
+            centers_a1, weights = self._group_centers_and_weights(a1)
+            centers_a2, _ = self._group_centers_and_weights(a2)
         if (
             centers_a1.ndim != 2
             or len(centers_a1) == 0
             or centers_a2.shape != centers_a1.shape
         ):
             return []
+        if self.target_tags is not None:
+            base_cut_point = 0.5 * (
+                np.mean(centers_a1, axis=0) + np.mean(centers_a2, axis=0)
+            )
+        else:
+            base_cut_point = 0.5 * (
+                np.mean(a1.get_positions(), axis=0)
+                + np.mean(a2.get_positions(), axis=0)
+            )
         cell_array = np.asarray(cell, dtype=float)
         try:
-            scaled_a1 = np.linalg.solve(cell_array.T, centers_a1.T).T
-            scaled_a2 = np.linalg.solve(cell_array.T, centers_a2.T).T
+            cell_inv_T = np.linalg.inv(cell_array.T)
         except np.linalg.LinAlgError:
             return []
 
-        candidates = []
-        for axis in range(self.number_of_variable_cell_vectors):
-            normal = self._axis_cut_normal(cell_array, axis)
-            if normal is None:
-                continue
-            projections = np.concatenate((scaled_a1[:, axis], scaled_a2[:, axis]))
-            fractions = [0.25, 0.5, 0.75]
-            if len(projections) > 1:
-                proj_sorted = np.sort(projections)
-                gaps = np.diff(proj_sorted)
-                midpoints = proj_sorted[:-1] + gaps / 2.0
-                largest = np.argsort(gaps)[-min(3, len(gaps)) :]
-                fractions.extend(float(midpoints[int(idx)]) for idx in largest)
-                fractions.append(float(np.median(projections)))
-
-            unique_fractions: list[float] = []
-            for value in fractions:
-                if any(abs(value - existing) <= 1e-6 for existing in unique_fractions):
-                    continue
-                unique_fractions.append(float(value))
-
-            for frac in unique_fractions:
-                cut_p = np.zeros((1, 3))
-                cut_p[0, axis] = frac
-                cut_point_cart = np.dot(cut_p, cell_array)[0]
-                score = self._estimate_cut_balance(
-                    centers_a1,
-                    centers_a2,
-                    weights,
-                    cut_point_cart,
-                    normal,
-                )
-                candidates.append((score, cut_p, axis))
-
-        candidates.sort(key=lambda item: item[0])
-        return self._break_score_ties(candidates[:12])
-
-    def _candidate_cut_configurations(
-        self, a1: Atoms, a2: Atoms, cell: Any
-    ) -> list[Any]:
-        if self.number_of_variable_cell_vectors != 0:
-            return self._variable_cell_cut_configurations(a1, a2, cell)
-
-        centers_a1, weights = self._group_centers_and_weights(a1)
-        centers_a2, _ = self._group_centers_and_weights(a2)
-        if (
-            centers_a1.ndim != 2
-            or len(centers_a1) == 0
-            or centers_a2.shape != centers_a1.shape
-        ):
-            return []
-        base_cut_point = 0.5 * (
-            np.mean(a1.get_positions(), axis=0) + np.mean(a2.get_positions(), axis=0)
+        total_weight = int(np.sum(weights))
+        nmin = (
+            1
+            if self.minfrac is None
+            else max(1, int(np.ceil(self.minfrac * total_weight)))
         )
-        cell_array = np.asarray(cell, dtype=float)
+        target = 0.5 * total_weight
+        rel_a1 = centers_a1 - base_cut_point
+        rel_a2 = centers_a2 - base_cut_point
         cut_candidates = []
 
-        for cut_normal_cart in self._candidate_cut_normals(a1, a2):
-            projections = np.concatenate(
-                [
-                    np.dot(centers_a1 - base_cut_point, cut_normal_cart),
-                    np.dot(centers_a2 - base_cut_point, cut_normal_cart),
-                ]
-            )
+        for cut_normal_cart in self._candidate_cut_normals(
+            a1, a2, centers_a1=centers_a1, centers_a2=centers_a2
+        ):
+            proj1 = rel_a1 @ cut_normal_cart
+            proj2 = rel_a2 @ cut_normal_cart
+            projections = np.concatenate([proj1, proj2])
             shifts = [0.0]
             if len(projections) > 1:
                 proj_sorted = np.sort(projections)
@@ -561,32 +470,40 @@ class CutAndSplicePairing(OffspringCreator):
             elif len(projections) == 1:
                 shifts.append(float(projections[0]))
 
-            try:
-                cut_normal = np.linalg.solve(cell_array.T, cut_normal_cart)
-            except np.linalg.LinAlgError:
-                return []
-            for shift in shifts:
-                cut_point_cart = base_cut_point + shift * cut_normal_cart
-                try:
-                    cut_point = np.linalg.solve(cell_array.T, cut_point_cart)[
-                        np.newaxis, :
-                    ]
-                except np.linalg.LinAlgError:
-                    return []
-                score = self._estimate_cut_balance(
-                    centers_a1,
-                    centers_a2,
-                    weights,
-                    cut_point_cart,
-                    cut_normal_cart,
+            cut_normal = cell_inv_T @ cut_normal_cart
+            shifts_arr = np.asarray(shifts, dtype=float)
+            cut_points_cart = (
+                base_cut_point[None, :] + shifts_arr[:, None] * cut_normal_cart[None, :]
+            )
+            cut_points_scaled = cut_points_cart @ cell_inv_T.T
+            # Vectorized cut-balance evaluation reusing proj1/proj2 (distances = proj - shift).
+            counts1 = (proj1[None, :] > shifts_arr[:, None]) @ weights
+            counts2 = (proj2[None, :] < shifts_arr[:, None]) @ weights
+            for s_idx in range(len(shifts_arr)):
+                c1 = int(counts1[s_idx])
+                c2 = int(counts2[s_idx])
+                balance = abs(c1 - target) + abs(c2 - target)
+                deficit = max(0, nmin - c1) + max(0, nmin - c2)
+                score = (
+                    (deficit, -balance)
+                    if self.prefer_unbalanced
+                    else (deficit, balance)
                 )
-                cut_candidates.append((score, cut_point, cut_normal))
+                cut_candidates.append(
+                    (score, cut_points_scaled[s_idx : s_idx + 1], cut_normal)
+                )
 
         cut_candidates.sort(key=lambda item: item[0])
         return self._break_score_ties(cut_candidates[:12])
 
     def _jittered_cut_configurations(
-        self, configs: list[Any], a1: Atoms, a2: Atoms, cell: Any
+        self,
+        configs: list[Any],
+        a1: Atoms,
+        a2: Atoms,
+        cell: Any,
+        *,
+        prepared: _PreparedCutParents | None = None,
     ) -> list[Any]:
         """Randomly offset cached cut points along their normals and re-rank.
 
@@ -596,8 +513,13 @@ class CutAndSplicePairing(OffspringCreator):
         :meth:`_estimate_cut_balance` so the ranked-first-walk order is
         preserved. Configs with degenerate normals pass through unchanged.
         """
-        centers_a1, weights = self._group_centers_and_weights(a1)
-        centers_a2, _ = self._group_centers_and_weights(a2)
+        if prepared is not None:
+            centers_a1 = prepared.centers1
+            centers_a2 = prepared.centers2
+            weights = prepared.weights
+        else:
+            centers_a1, weights = self._group_centers_and_weights(a1)
+            centers_a2, _ = self._group_centers_and_weights(a2)
         if (
             centers_a1.ndim != 2
             or len(centers_a1) == 0
@@ -605,6 +527,10 @@ class CutAndSplicePairing(OffspringCreator):
         ):
             return []
         cell_array = np.asarray(cell, dtype=float)
+        try:
+            cell_inv_T = np.linalg.inv(cell_array.T)
+        except np.linalg.LinAlgError:
+            return []
         jittered = []
         for score, cut_point, cut_normal in configs:
             cut_normal_cart = np.asarray(cut_normal, dtype=float) @ cell_array
@@ -625,12 +551,7 @@ class CutAndSplicePairing(OffspringCreator):
                 np.dot(np.asarray(cut_point, dtype=float), cell_array)[0]
                 + offset * unit
             )
-            try:
-                new_cut_point = np.linalg.solve(cell_array.T, cut_point_cart)[
-                    np.newaxis, :
-                ]
-            except np.linalg.LinAlgError:
-                return []
+            new_cut_point = (cell_inv_T @ cut_point_cart)[np.newaxis, :]
             new_score = self._estimate_cut_balance(
                 centers_a1,
                 centers_a2,
@@ -688,7 +609,8 @@ class CutAndSplicePairing(OffspringCreator):
             if best_error is None or error < best_error:
                 best_error = error
                 best_aligned = aligned
-        assert best_aligned is not None
+        if best_aligned is None:
+            return
         if plane is None:
             moving.set_positions(best_aligned + reference_center)
             return
@@ -719,7 +641,7 @@ class CutAndSplicePairing(OffspringCreator):
         f, m = parents
 
         indi = self.cross(f, m)
-        desc = f"pairing: {f.info['confid']} {m.info['confid']}"
+        desc = f"pairing: {f.info.get('confid')} {m.info.get('confid')}"
         # It is ok for an operator to return None
         # It means that it could not make a legal offspring
         # within a reasonable amount of time
@@ -730,6 +652,141 @@ class CutAndSplicePairing(OffspringCreator):
 
         return self.finalize_individual(indi), desc
 
+    def _reset_and_unwrap_parent(self, target: Atoms, source: Atoms) -> None:
+        pos = source.get_positions().copy()
+        if not self.use_tags and not uses_surface(self.system_type):
+            if len(pos) > 0:
+                cell_mid = 0.5 * np.sum(target.cell.array, axis=0)
+                pos += cell_mid - 0.5 * (pos.min(axis=0) + pos.max(axis=0))
+            target.set_positions(pos, apply_constraint=False)
+            return
+        target.set_positions(pos, apply_constraint=False)
+        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
+        if self.use_tags:
+            gather_atoms_by_tag(target, skip_tag=skip_tag)
+            if (
+                uses_surface(self.system_type)
+                and skip_tag is None
+                and bool(np.any(target.get_pbc()))
+            ):
+                unwrap_mobile_cluster_pbc(target)
+        elif skip_tag is None and bool(np.any(target.get_pbc())):
+            unwrap_mobile_cluster_pbc(target)
+
+    def _positions_clash(
+        self,
+        numbers: np.ndarray,
+        positions: np.ndarray,
+        pbc: np.ndarray,
+        cell_arr: np.ndarray,
+        *,
+        req_matrix: np.ndarray | None = None,
+        skip_mask: np.ndarray | None = None,
+        tags: np.ndarray | None = None,
+    ) -> bool:
+        if mobile_self_clash_arrays(
+            numbers,
+            positions,
+            pbc,
+            cell_arr,
+            self.blmin,
+            req_matrix=req_matrix,
+            skip_mask=skip_mask if self.use_tags else None,
+            tags=tags if self.use_tags else None,
+            split_tag_zero=self.split_core_tag if self.use_tags else True,
+        ):
+            return True
+        return bool(
+            self._slab_clash_checker is not None
+            and self._slab_clash_checker.is_too_close(numbers, positions)
+        )
+
+    def _child_clashes(
+        self, cand_atoms: Atoms, *, already_gathered: bool = True
+    ) -> bool:
+        if (
+            self.use_tags
+            and not already_gathered
+            and bool(np.any(cand_atoms.get_pbc()))
+        ):
+            if mobile_too_close_tagged(
+                cand_atoms,
+                self.blmin,
+                system_type=self.system_type,
+                split_tag_zero=self.split_core_tag,
+                already_gathered=False,
+            ):
+                return True
+            return bool(
+                self._slab_clash_checker is not None
+                and self._slab_clash_checker.is_too_close(
+                    cand_atoms.get_atomic_numbers(), cand_atoms.get_positions()
+                )
+            )
+        tags = np.asarray(cand_atoms.get_tags(), dtype=int) if self.use_tags else None
+        skip_mask = (
+            build_same_moiety_mask(tags, split_tag_zero=self.split_core_tag)
+            if tags is not None
+            else None
+        )
+        return self._positions_clash(
+            cand_atoms.get_atomic_numbers(),
+            cand_atoms.get_positions(),
+            cand_atoms.get_pbc(),
+            np.asarray(cand_atoms.get_cell(), dtype=float),
+            skip_mask=skip_mask,
+            tags=tags,
+        )
+
+    def _finalize_child(
+        self, cand_atoms: Atoms, parent_full: Atoms, newcell: np.ndarray
+    ) -> Atoms:
+        out_child = self.slab + cand_atoms
+        assert_offspring_integrity(out_child, parent_full)
+        out_child.set_cell(newcell, scale_atoms=False)
+        out_child.set_pbc(parent_full.get_pbc())
+        if not uses_surface(self.system_type):
+            out_child.center()
+        return out_child
+
+    def _try_seam_projection(
+        self,
+        fallback_child: Atoms,
+        parent_full: Atoms,
+        newcell: np.ndarray,
+        *,
+        use_mic_seam: bool,
+    ) -> Atoms | None:
+        child_tags = fallback_child.get_tags()
+        movable_mask = (
+            None
+            if self.target_tags is None
+            else np.isin(child_tags, list(self.target_tags))
+        )
+        repaired_pos = project_steric_and_connectivity(
+            fallback_child.get_positions(),
+            fallback_child.get_atomic_numbers(),
+            self.blmin,
+            cell=fallback_child.get_cell(),
+            pbc=fallback_child.get_pbc(),
+            tags=child_tags,
+            use_tags=self.use_tags,
+            split_tag_zero=self.split_core_tag,
+            movable_mask=movable_mask,
+            slab=self.slab if self.test_dist_to_slab and len(self.slab) > 0 else None,
+            test_dist_to_slab=self.test_dist_to_slab,
+            use_mic=use_mic_seam,
+            check_connectivity=False,
+            surface_normal_axis=self.surface_normal_axis,
+            max_steps=DEFAULT_LOCAL_RELIEF_MAX_STEPS,
+            margin=DEFAULT_PROJECTION_MARGIN,
+            rng=self.rng,
+        )
+        fallback_child.set_positions(repaired_pos, apply_constraint=False)
+        if not self._child_clashes(fallback_child, already_gathered=True):
+            return self._finalize_child(fallback_child, parent_full, newcell)
+        return None
+
     def cross(self, a1: Atoms, a2: Atoms) -> Atoms | None:
         """Crosses the two atoms objects and returns one"""
         parent_full = a1
@@ -739,294 +796,402 @@ class CutAndSplicePairing(OffspringCreator):
             raise SCGOValidationError("The two structures do not have the same length")
 
         N = self.n_top
-
-        # Only consider the atoms to optimize
         a1 = a1[len(a1) - N : len(a1)]
         a2 = a2[len(a2) - N : len(a2)]
 
         if not np.array_equal(a1.numbers, a2.numbers):
-            err = "Trying to pair two structures with different stoichiometry"
-            raise SCGOValidationError(err)
-
+            raise SCGOValidationError(
+                "Trying to pair two structures with different stoichiometry"
+            )
         if self.use_tags and not np.array_equal(a1.get_tags(), a2.get_tags()):
-            err = "Trying to pair two structures with different tags"
-            raise SCGOValidationError(err)
+            raise SCGOValidationError(
+                "Trying to pair two structures with different tags"
+            )
 
-        cell1 = a1.get_cell()
-        cell2 = a2.get_cell()
-        for i in range(self.number_of_variable_cell_vectors, 3):
-            err = "Unit cells are supposed to be identical in direction %d"
-            if not np.allclose(cell1[i], cell2[i]):
-                raise SCGOValidationError(err % i)
+        newcell = self.generate_unit_cell(a1.get_cell(), a2.get_cell())
 
-        counter = 0
-        maxcount = self.max_pairing_attempts
-        if self.number_of_variable_cell_vectors == 0:
-            # Fixed-cell retries are a short chain: shape-aligned cuts, then
-            # jitter, then one new orientation. ``fixed_cell_max_passes`` caps it.
-            maxcount = min(maxcount, self.fixed_cell_max_passes)
-        else:
-            # Variable-cell retries re-rank axis-aligned cuts after each
-            # translation. ``variable_cell_max_passes`` caps that chain.
-            maxcount = min(maxcount, self.variable_cell_max_passes)
-        a1_copy = a1.copy()
-        a2_copy = a2.copy()
-        # Crossover builds cartesian coordinates. SHAKE/FixBondLengths belongs
-        # to local relaxation, not to pairing geometry.
+        a1_copy, a2_copy = a1.copy(), a2.copy()
         a1_copy.set_constraint()
         a2_copy.set_constraint()
         self.last_attempt_count = 0
 
-        # The cell is drawn once. Fixed-cell passes then vary the cut and, on
-        # the last pass, the relative orientation.
-        newcell = self.generate_unit_cell(cell1, cell2)
-        if newcell is None:
-            return None
+        preserve_periodic_sheet = (
+            periodic_sheet_tag_to_skip(self.system_type) is not None
+        )
+        can_project_seam = (not preserve_periodic_sheet) and is_blmin_projectable(
+            a1_copy.get_atomic_numbers(),
+            self.blmin,
+            slab_numbers=self.slab.get_atomic_numbers()
+            if self.test_dist_to_slab and len(self.slab) > 0
+            else None,
+        )
+        use_mic_seam = uses_surface(self.system_type) and bool(
+            np.any(parent_full.get_pbc())
+        )
+        newcell_arr = np.asarray(newcell, dtype=float)
+        use_fast_eval = (
+            type(self)._get_pairing is CutAndSplicePairing._get_pairing
+            and "_get_pairing" not in self.__dict__
+        )
+        pass1_pos: tuple[np.ndarray, np.ndarray] | None = None
+        pass1_prep: _PreparedCutParents | None = None
+        cached_configs: list[Any] = []
 
-        cached_cut_configs = None
-
-        # Run until a valid pairing is made or maxcount pairings are tested.
-        while counter < maxcount:
-            counter += 1
-
-            cut_n = None
-            if self.number_of_variable_cell_vectors != 0:
-                # Pick one of the 'variable' cell vectors.
-                cut_n = self.rng.choice(self.number_of_variable_cell_vectors)
-
-            # Randomly translate parent structures
-            for a_copy, a in zip([a1_copy, a2_copy], [a1, a2], strict=False):
-                a_copy.set_positions(a.get_positions())
-
-                cell = a_copy.get_cell()
-                for i in range(self.number_of_variable_cell_vectors):
-                    r = self.rng.random()
-                    cond1 = i == cut_n and r < self.p1
-                    cond2 = i != cut_n and r < self.p2
-                    if cond1 or cond2:
-                        a_copy.positions += self.rng.random() * cell[i]
-
-                if self.use_tags:
-                    # For correct determination of the center-
-                    # of-position of the multi-atom blocks,
-                    # we need to group their constituent atoms
-                    # together
-                    gather_atoms_by_tag(
-                        a_copy,
-                        skip_tag=periodic_sheet_tag_to_skip(self.system_type),
+        for counter in range(1, self.max_pairing_attempts + 1):
+            if counter == 1:
+                self._reset_and_unwrap_parent(a1_copy, a1)
+                self._reset_and_unwrap_parent(a2_copy, a2)
+                if not preserve_periodic_sheet:
+                    self._align_moving_to_reference(a1_copy, a2_copy)
+                pass1_pos = (
+                    a1_copy.get_positions().copy(),
+                    a2_copy.get_positions().copy(),
+                )
+                pass1_prep = self._build_cut_parent_cache(a1_copy, a2_copy)
+                prepared = pass1_prep
+                cached_configs = (
+                    self._candidate_cut_configurations(
+                        a1_copy, a2_copy, newcell, prepared=prepared
                     )
-                    if (
-                        uses_surface(self.system_type)
-                        and periodic_sheet_tag_to_skip(self.system_type) is None
-                        and bool(np.any(a_copy.get_pbc()))
-                    ):
-                        unwrap_mobile_cluster_pbc(a_copy, min_fractional_span=0.65)
-                else:
-                    # For clusters, just center without wrapping. For slab+adsorbate
-                    # unwrap finite clusters straddling PBC while keeping the parent frame.
-                    if not uses_surface(self.system_type):
-                        a_copy.center()
-                    elif periodic_sheet_tag_to_skip(self.system_type) is None and bool(
-                        np.any(a_copy.get_pbc())
-                    ):
-                        unwrap_mobile_cluster_pbc(a_copy, min_fractional_span=0.65)
-
-            preserve_periodic_sheet = (
-                periodic_sheet_tag_to_skip(self.system_type) is not None
-            )
-            if self.number_of_variable_cell_vectors == 0:
-                # Positions are reset above, so passes 1 and 2 align again unless
-                # the mobile slice carries a periodic 2D sheet that must stay
-                # aligned with the fixed cell.
-                if counter == 1:
-                    if not preserve_periodic_sheet:
-                        self._align_moving_to_reference(a1_copy, a2_copy)
-                    cut_configurations = self._candidate_cut_configurations(
-                        a1_copy, a2_copy, newcell
-                    )
-                    cached_cut_configs = cut_configurations
-                elif (counter == 2 or preserve_periodic_sheet) and cached_cut_configs:
-                    if not preserve_periodic_sheet:
-                        self._align_moving_to_reference(a1_copy, a2_copy)
-                    cut_configurations = self._jittered_cut_configurations(
-                        cached_cut_configs, a1_copy, a2_copy, newcell
-                    )
-                else:
-                    if not preserve_periodic_sheet:
-                        self._random_relative_rotation(a2_copy)
-                    cut_configurations = self._candidate_cut_configurations(
-                        a1_copy, a2_copy, newcell
-                    )
+                    if prepared is not None
+                    else []
+                )
+                cut_configurations = cached_configs
+            elif (
+                (counter == 2 or preserve_periodic_sheet)
+                and cached_configs
+                and pass1_prep is not None
+                and pass1_pos is not None
+            ):
+                a1_copy.set_positions(pass1_pos[0], apply_constraint=False)
+                a2_copy.set_positions(pass1_pos[1], apply_constraint=False)
+                prepared = pass1_prep
+                cut_configurations = self._jittered_cut_configurations(
+                    cached_configs, a1_copy, a2_copy, newcell, prepared=prepared
+                )
             else:
-                # Translations above move the groups, so the ranked cuts are
-                # rebuilt instead of replaying the first pass. Keep the
-                # periodic lattice orientation intact in variable-cell mode.
-                cut_configurations = self._candidate_cut_configurations(
-                    a1_copy, a2_copy, newcell
-                )
-
-            can_project_seam = (not preserve_periodic_sheet) and is_blmin_projectable(
-                a1_copy.get_atomic_numbers(),
-                self.blmin,
-                slab_numbers=self.slab.get_atomic_numbers()
-                if self.test_dist_to_slab and len(self.slab) > 0
-                else None,
-            )
-            use_mic_seam = uses_surface(self.system_type) and bool(
-                np.any(parent_full.get_pbc())
-            )
-
-            def _child_clashes(cand_atoms: Atoms) -> bool:
-                if self.use_tags:
-                    if mobile_too_close_tagged(
-                        cand_atoms,
-                        self.blmin,
-                        system_type=self.system_type,
-                        split_tag_zero=self.split_core_tag,
-                    ):
-                        return True
-                elif mobile_too_close_no_copy(
-                    cand_atoms.get_atomic_numbers(),
-                    cand_atoms.get_positions(),
-                    cand_atoms.get_pbc(),
-                    cand_atoms.get_cell(),
-                    self.blmin,
-                ):
-                    return True
-                return bool(
-                    self._slab_clash_checker is not None
-                    and self._slab_clash_checker.is_too_close(
-                        cand_atoms.get_atomic_numbers(), cand_atoms.get_positions()
+                if pass1_pos is not None:
+                    a1_copy.set_positions(pass1_pos[0], apply_constraint=False)
+                    a2_copy.set_positions(pass1_pos[1], apply_constraint=False)
+                if not preserve_periodic_sheet:
+                    self._random_relative_rotation(a2_copy)
+                prepared = self._build_cut_parent_cache(a1_copy, a2_copy)
+                cut_configurations = (
+                    self._candidate_cut_configurations(
+                        a1_copy, a2_copy, newcell, prepared=prepared
                     )
+                    if prepared is not None
+                    else []
                 )
+            if prepared is None:
+                continue
 
-            def _finalize_child(cand_atoms: Atoms) -> Atoms:
-                out_child = self.slab + cand_atoms
-                _assert_offspring_integrity(out_child, parent_full)
-                out_child.set_cell(newcell, scale_atoms=False)
-                out_child.set_pbc(parent_full.get_pbc())
-                if not uses_surface(self.system_type):
-                    out_child.center()
-                return out_child
-
-            fallback_clashing_child: Atoms | None = None
+            fallback_child: Atoms | None = None
+            fallback_pos: np.ndarray | None = None
             for _score, cut_p, cut_normal in cut_configurations:
                 self.last_attempt_count += 1
+                if use_fast_eval:
+                    newpos = self._evaluate_cut_positions(
+                        prepared, cut_p, cut_normal, newcell_arr
+                    )
+                    if newpos is None:
+                        continue
+                    clashes = self._positions_clash(
+                        prepared.numbers,
+                        newpos,
+                        prepared.pbc,
+                        newcell_arr,
+                        req_matrix=prepared.req_matrix,
+                        skip_mask=prepared.same_moiety_mask,
+                        tags=prepared.orig_tags,
+                    )
+                    if not clashes:
+                        cand = Atoms(
+                            numbers=prepared.numbers,
+                            positions=newpos,
+                            pbc=prepared.pbc,
+                            cell=newcell_arr,
+                            tags=prepared.orig_tags,
+                        )
+                        return self._finalize_child(cand, parent_full, newcell)
+                    if can_project_seam and fallback_pos is None:
+                        fallback_pos = newpos
+                else:
+                    pair_child = self._get_pairing(
+                        a1_copy, a2_copy, cut_p, cut_normal, newcell
+                    )
+                    if pair_child is None:
+                        continue
+                    if not self._child_clashes(pair_child, already_gathered=True):
+                        return self._finalize_child(pair_child, parent_full, newcell)
+                    if can_project_seam and fallback_child is None:
+                        fallback_child = pair_child
 
-                child = self._get_pairing(a1_copy, a2_copy, cut_p, cut_normal, newcell)
-                if child is None:
-                    continue
-
-                if not _child_clashes(child):
-                    return _finalize_child(child)
-                if can_project_seam and fallback_clashing_child is None:
-                    fallback_clashing_child = child
-
-            if fallback_clashing_child is not None:
-                repaired_pos = project_steric_and_connectivity(
-                    fallback_clashing_child.get_positions(),
-                    fallback_clashing_child.get_atomic_numbers(),
-                    self.blmin,
-                    cell=fallback_clashing_child.get_cell(),
-                    pbc=fallback_clashing_child.get_pbc(),
-                    tags=fallback_clashing_child.get_tags(),
-                    use_tags=self.use_tags,
-                    split_tag_zero=self.split_core_tag,
-                    slab=self.slab
-                    if self.test_dist_to_slab and len(self.slab) > 0
-                    else None,
-                    test_dist_to_slab=self.test_dist_to_slab,
-                    use_mic=use_mic_seam,
-                    check_connectivity=False,
-                    surface_normal_axis=self.surface_normal_axis,
-                    max_steps=6,
-                    margin=0.02,
-                    rng=self.rng,
+            if fallback_pos is not None:
+                fallback_child = Atoms(
+                    numbers=prepared.numbers,
+                    positions=fallback_pos,
+                    pbc=prepared.pbc,
+                    cell=newcell_arr,
+                    tags=prepared.orig_tags,
                 )
-                fallback_clashing_child.set_positions(
-                    repaired_pos, apply_constraint=False
+            if fallback_child is not None:
+                repaired = self._try_seam_projection(
+                    fallback_child, parent_full, newcell, use_mic_seam=use_mic_seam
                 )
-                if not _child_clashes(fallback_clashing_child):
-                    return _finalize_child(fallback_clashing_child)
+                if repaired is not None:
+                    return repaired
 
         return None
 
-    def generate_unit_cell(
-        self, cell1: Any, cell2: Any, maxcount: int = 32
+    def generate_unit_cell(self, cell1: Any, cell2: Any) -> np.ndarray:
+        """Validate and return the shared fixed child unit cell."""
+        if not np.allclose(cell1, cell2):
+            raise SCGOValidationError("Parent cells are not the same")
+        return np.copy(cell1)
+
+    def _build_cut_parent_cache(
+        self, a1: Atoms, a2: Atoms
+    ) -> _PreparedCutParents | None:
+        """Precompute group centroids, scaled positions, and internal MIC vectors once per pass."""
+        symbols = a1.get_chemical_symbols()
+        orig_tags = np.asarray(a1.get_tags(), dtype=int)
+        numbers = a1.get_atomic_numbers()
+        pbc = a1.get_pbc()
+        cell = np.asarray(a1.get_cell(), dtype=float)
+        spos1 = np.asarray(a1.get_scaled_positions(wrap=False), dtype=float)
+        spos2 = np.asarray(a2.get_scaled_positions(wrap=False), dtype=float)
+        pos1 = a1.positions
+        pos2 = a2.positions
+        target_tags_set = None if self.target_tags is None else set(self.target_tags)
+        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
+
+        target_groups: list[tuple[tuple[str, bool], np.ndarray, int]] = []
+        fixed_groups: list[np.ndarray] = []
+        rel_vecs1: dict[int, np.ndarray] = {}
+        rel_vecs2: dict[int, np.ndarray] = {}
+        sym_to_group_indices: dict[tuple[str, bool], list[int]] = {}
+
+        if not self.use_tags:
+            # Fast per-atom path: zero np.mean / np.unique calls.
+            n_atoms = len(a1)
+            target_idx_list: list[int] = []
+            for idx in range(n_atoms):
+                ot = int(orig_tags[idx])
+                if target_tags_set is not None and ot not in target_tags_set:
+                    fixed_groups.append(np.array([idx], dtype=int))
+                    continue
+                g_idx = len(target_groups)
+                s_key = (symbols[idx], False)
+                target_groups.append((s_key, np.array([idx], dtype=int), ot))
+                sym_to_group_indices.setdefault(s_key, []).append(g_idx)
+                target_idx_list.append(idx)
+            if not target_groups:
+                return None
+            t_arr = np.asarray(target_idx_list, dtype=int)
+            centers1 = np.ascontiguousarray(pos1[t_arr], dtype=float)
+            centers2 = np.ascontiguousarray(pos2[t_arr], dtype=float)
+            scops1 = np.ascontiguousarray(spos1[t_arr], dtype=float)
+            scops2 = np.ascontiguousarray(spos2[t_arr], dtype=float)
+            weights = np.ones(len(target_groups), dtype=int)
+        else:
+            centers1_list: list[np.ndarray] = []
+            centers2_list: list[np.ndarray] = []
+            scops1_list: list[np.ndarray] = []
+            scops2_list: list[np.ndarray] = []
+            weights_list: list[int] = []
+            has_pbc = bool(np.any(pbc))
+            for tag_value in np.unique(orig_tags):
+                for indices in self._cut_unit_index_groups(orig_tags, int(tag_value)):
+                    orig_tag = int(orig_tags[indices[0]])
+                    if target_tags_set is not None and orig_tag not in target_tags_set:
+                        fixed_groups.append(indices)
+                        continue
+                    g_idx = len(target_groups)
+                    # Keep tag-0 (core/periodic-sheet) groups separate from adsorbate
+                    # tags >= 1 even when both share the same chemical formula string.
+                    s_key = ("".join(symbols[j] for j in indices), orig_tag == 0)
+                    target_groups.append((s_key, indices, orig_tag))
+                    sym_to_group_indices.setdefault(s_key, []).append(g_idx)
+                    n_g = len(indices)
+                    weights_list.append(n_g)
+                    if n_g == 1:
+                        i0 = int(indices[0])
+                        centers1_list.append(pos1[i0])
+                        centers2_list.append(pos2[i0])
+                        scops1_list.append(spos1[i0])
+                        scops2_list.append(spos2[i0])
+                    else:
+                        p1_g = pos1[indices]
+                        p2_g = pos2[indices]
+                        c1 = np.mean(p1_g, axis=0)
+                        c2 = np.mean(p2_g, axis=0)
+                        sc1 = np.mean(spos1[indices], axis=0)
+                        sc2 = np.mean(spos2[indices], axis=0)
+                        centers1_list.append(c1)
+                        centers2_list.append(c2)
+                        scops1_list.append(sc1)
+                        scops2_list.append(sc2)
+                        is_sheet = skip_tag is not None and orig_tag == int(skip_tag)
+                        if not is_sheet:
+                            if has_pbc:
+                                v1, _ = find_mic_fast(p1_g - c1, cell, pbc)
+                                v2, _ = find_mic_fast(p2_g - c2, cell, pbc)
+                                rel_vecs1[g_idx] = v1
+                                rel_vecs2[g_idx] = v2
+                            else:
+                                rel_vecs1[g_idx] = p1_g - c1
+                                rel_vecs2[g_idx] = p2_g - c2
+            if not target_groups:
+                return None
+            centers1 = np.asarray(centers1_list, dtype=float)
+            centers2 = np.asarray(centers2_list, dtype=float)
+            scops1 = np.asarray(scops1_list, dtype=float)
+            scops2 = np.asarray(scops2_list, dtype=float)
+            weights = np.asarray(weights_list, dtype=int)
+
+        n_mix = int(np.sum(weights))
+        raw_nmin = (
+            1 if self.minfrac is None else max(1, int(np.ceil(self.minfrac * n_mix)))
+        )
+        nmin = min(raw_nmin, _max_feasible_both_parent_atoms(weights.tolist()))
+
+        req_matrix = blmin_matrix(numbers, self.blmin) if self.blmin else None
+        same_moiety_mask: np.ndarray | None = (
+            build_same_moiety_mask(orig_tags, split_tag_zero=self.split_core_tag)
+            if self.use_tags
+            else None
+        )
+
+        return _PreparedCutParents(
+            a1=a1,
+            a2=a2,
+            cell=cell,
+            spos1=spos1,
+            spos2=spos2,
+            orig_tags=orig_tags,
+            numbers=numbers,
+            pbc=pbc,
+            fixed_groups=fixed_groups,
+            target_groups=target_groups,
+            centers1=centers1,
+            centers2=centers2,
+            scops1=scops1,
+            scops2=scops2,
+            weights=weights,
+            sym_to_group_indices=sym_to_group_indices,
+            nmin=nmin,
+            rel_vecs1=rel_vecs1,
+            rel_vecs2=rel_vecs2,
+            req_matrix=req_matrix,
+            same_moiety_mask=same_moiety_mask,
+        )
+
+    def _evaluate_cut_positions(
+        self,
+        prep: _PreparedCutParents,
+        cutting_point: Any,
+        cutting_normal: Any,
+        cell: np.ndarray,
     ) -> np.ndarray | None:
-        """Generate a child unit cell by clamped cellpar/vector interpolation.
+        """Vectorized cut evaluation returning raw child positions without Atoms allocation."""
+        cut_p = np.dot(cutting_point, prep.cell).reshape(3)
+        cut_n = np.dot(cutting_normal, prep.cell).reshape(3)
 
-        Interpolates crystallographic parameters directly for 3D variable cells
-        (clamping to ``self.cellbounds`` when configured) and otherwise evaluates
-        a small shuffled grid of interpolation fractions over ``(0.1, 0.9)``.
-        """
-        if self.number_of_variable_cell_vectors == 0:
-            if not np.allclose(cell1, cell2):
-                raise SCGOValidationError("Parent cells are not the same")
-            return np.copy(cell1)
+        d1 = (prep.centers1 - cut_p) @ cut_n
+        d2 = (prep.centers2 - cut_p) @ cut_n
 
-        c1_arr = np.asarray(cell1, dtype=float)
-        c2_arr = np.asarray(cell2, dtype=float)
-        v1 = abs(float(np.linalg.det(c1_arr)))
-        v2 = abs(float(np.linalg.det(c2_arr)))
-        r_vol = float(self.rng.random())
-        v_ref = r_vol * v1 + (1.0 - r_vol) * v2
-        if not np.isfinite(v_ref) or v_ref <= 1e-12:
+        # Select target groups per (species, is_tag0) key, preserving closest-to-plane adjustments.
+        use_total: dict[tuple[str, bool], list[tuple[int, int]]] = {}
+        count1 = 0
+        count2 = 0
+        weights = prep.weights
+
+        for s, g_indices in prep.sym_to_group_indices.items():
+            need = len(g_indices)
+            used: list[tuple[int, int, float]] = []
+            not_used: list[tuple[int, int, float]] = []
+            for g in g_indices:
+                dist_val = float(d2[g])
+                if dist_val < 0.0:
+                    used.append((1, g, abs(dist_val)))
+                else:
+                    not_used.append((1, g, abs(dist_val)))
+            for g in g_indices:
+                dist_val = float(d1[g])
+                if dist_val > 0.0:
+                    used.append((0, g, abs(dist_val)))
+                else:
+                    not_used.append((0, g, abs(dist_val)))
+
+            if len(used) < need:
+                deficit = need - len(used)
+                not_used.sort(key=lambda item: item[2])
+                used.extend(not_used[:deficit])
+            elif len(used) > need:
+                excess = len(used) - need
+                drop_order = sorted(range(len(used)), key=lambda i: (used[i][2], i))
+                drop_set = set(drop_order[:excess])
+                used = [item for i, item in enumerate(used) if i not in drop_set]
+
+            chosen_pairs = [(origin, g) for origin, g, _ in used]
+            for origin, g in chosen_pairs:
+                if origin == 0:
+                    count1 += int(weights[g])
+                else:
+                    count2 += int(weights[g])
+            use_total[s] = chosen_pairs
+
+        if count1 < prep.nmin or count2 < prep.nmin:
             return None
 
-        nv = int(self.number_of_variable_cell_vectors)
-        if nv == 3:
-            from ase.geometry import cell_to_cellpar, cellpar_to_cell
+        n_total = len(prep.numbers)
+        newpos = np.empty((n_total, 3), dtype=float)
+        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
+        same_parent0_cell = np.array_equal(cell, prep.cell)
 
-            par1 = np.asarray(cell_to_cellpar(c1_arr), dtype=float)
-            par2 = np.asarray(cell_to_cellpar(c2_arr), dtype=float)
-            if np.all(np.isfinite(par1)) and np.all(np.isfinite(par2)):
-                r_par = float(self.rng.random())
-                par = r_par * par1 + (1.0 - r_par) * par2
-                bounds_dict = getattr(self.cellbounds, "bounds", None)
-                if isinstance(bounds_dict, dict):
-                    key_map = (
-                        ("a", 0),
-                        ("b", 1),
-                        ("c", 2),
-                        ("alpha", 3),
-                        ("beta", 4),
-                        ("gamma", 5),
-                    )
-                    angle_alias = (("phi", 3), ("chi", 4), ("psi", 5))
-                    for key, idx in key_map + angle_alias:
-                        lim = bounds_dict.get(key)
-                        if lim is not None and len(lim) == 2:
-                            par[idx] = float(
-                                np.clip(par[idx], float(lim[0]), float(lim[1]))
-                            )
-                cand_cell = np.asarray(cellpar_to_cell(par), dtype=float)
-                vol = abs(float(np.linalg.det(cand_cell)))
-                if np.isfinite(vol) and vol > 1e-12:
-                    cand_cell *= (v_ref / vol) ** (1.0 / 3.0)
-                    if self.cellbounds is None or self.cellbounds.is_within_bounds(
-                        cand_cell
-                    ):
-                        return cand_cell
+        for indices in prep.fixed_groups:
+            if same_parent0_cell:
+                newpos[indices] = prep.a1.positions[indices]
+            else:
+                newpos[indices] = np.dot(prep.spos1[indices], cell)
 
-        cap = max(1, min(int(maxcount), 9))
-        base_grid = (
-            np.array([0.5], dtype=float) if cap == 1 else np.linspace(0.15, 0.85, cap)
-        )
-        jitter = self.rng.uniform(-0.03, 0.03, size=cap)
-        fractions = np.clip(base_grid + jitter, 0.1, 0.9)
-        self.rng.shuffle(fractions)
-        for r_val in fractions:
-            r = float(r_val)
-            newcell = r * c1_arr + (1.0 - r) * c2_arr
-            vol = abs(float(np.linalg.det(newcell)))
-            if not np.isfinite(vol) or vol <= 1e-12:
+        for s, indices, orig_tag in prep.target_groups:
+            origin, g_src = use_total[s].pop()
+            is_sheet = skip_tag is not None and orig_tag == int(skip_tag)
+            src_indices = prep.target_groups[g_src][1]
+            if is_sheet:
+                spos_src = prep.spos1 if origin == 0 else prep.spos2
+                newpos[indices] = np.dot(spos_src[src_indices], cell)
                 continue
-            scaling = (v_ref / vol) ** (1.0 / nv)
-            newcell[:nv] *= scaling
-            if self.cellbounds is None or self.cellbounds.is_within_bounds(newcell):
-                return newcell
-        return None
+            scop = prep.scops1[g_src] if origin == 0 else prep.scops2[g_src]
+            newcop = np.dot(scop, cell)
+            if len(indices) == 1:
+                newpos[indices[0]] = newcop
+            else:
+                rel = prep.rel_vecs1[g_src] if origin == 0 else prep.rel_vecs2[g_src]
+                newpos[indices] = newcop + rel
+
+        return newpos
+
+    def _evaluate_cut(
+        self,
+        prep: _PreparedCutParents,
+        cutting_point: Any,
+        cutting_normal: Any,
+        cell: np.ndarray,
+    ) -> Atoms | None:
+        """Vectorized cut evaluation reusing precomputed parent group geometry."""
+        newpos = self._evaluate_cut_positions(prep, cutting_point, cutting_normal, cell)
+        if newpos is None:
+            return None
+        return Atoms(
+            numbers=prep.numbers,
+            positions=newpos,
+            pbc=prep.pbc,
+            cell=cell,
+            tags=prep.orig_tags,
+        )
 
     def _get_pairing(
         self,
@@ -1046,172 +1211,13 @@ class CutAndSplicePairing(OffspringCreator):
         Assumes the 'slab' parts have been removed from the parent
         structures and that these have been checked for equal
         lengths, stoichiometries, and tags (if self.use_tags).
-
-        Parameters
-        ----------
-        cutting_normal: int or (1x3) array
-
-        cutting_point: (1x3) array
-            In fractional coordinates
-
-        cell: (3x3) array
-            The unit cell for the child structure
-
         """
-        symbols = a1.get_chemical_symbols()
-        orig_tags = a1.get_tags()
-        group_tags = orig_tags if self.use_tags else np.arange(len(a1))
-        target_tags_set = None if self.target_tags is None else set(self.target_tags)
-
-        # Precompute parent cells, unwrapped scaled coordinates, and cut
-        # geometry once per parent so gathered multi-atom moieties are never
-        # re-wrapped across PBC and we avoid 2 * N_groups linear solves.
-        parent_cells = (a1.get_cell(), a2.get_cell())
-        parent_spos = (
-            a1.get_scaled_positions(wrap=False),
-            a2.get_scaled_positions(wrap=False),
+        prep = self._build_cut_parent_cache(a1, a2)
+        if prep is None:
+            return None
+        return self._evaluate_cut(
+            prep, cutting_point, cutting_normal, np.asarray(cell, dtype=float)
         )
-        parent_cut: list[tuple[np.ndarray, np.ndarray]] = []
-        for c in parent_cells:
-            cut_p = np.dot(cutting_point, c)
-            if isinstance(cutting_normal, int):
-                vecs = [c[j] for j in range(3) if j != cutting_normal]
-                cut_n = np.cross(vecs[0], vecs[1])
-            else:
-                cut_n = np.dot(cutting_normal, c)
-            parent_cut.append((cut_p, cut_n))
-
-        # Partition groups into target (cut-and-spliced) and fixed (parent 0).
-        p1: list[Positions] = []
-        p2: list[Positions] = []
-        target_groups: list[tuple[str, np.ndarray, int]] = []
-        fixed_groups: list[np.ndarray] = []
-        mix_group_sizes: list[int] = []
-        for tag_value in np.unique(group_tags):
-            for indices in self._cut_unit_index_groups(group_tags, int(tag_value)):
-                orig_tag = int(orig_tags[indices[0]])
-                is_target_tag = target_tags_set is None or orig_tag in target_tags_set
-                if not is_target_tag:
-                    # Keep non-target tag groups fixed to parent 0 outside the
-                    # symbol-matched pool so they can never swap slots with
-                    # target groups of identical chemical signature.
-                    fixed_groups.append(indices)
-                    continue
-
-                s = "".join(symbols[j] for j in indices)
-                target_groups.append((s, indices, orig_tag))
-                mix_group_sizes.append(len(indices))
-                for parent_idx, (a, p) in enumerate(
-                    zip([a1, a2], [p1, p2], strict=True)
-                ):
-                    cut_p, cut_n = parent_cut[parent_idx]
-                    cop = np.mean(a.positions[indices], axis=0)
-                    d = np.dot(cop - cut_p, cut_n)
-                    spos = parent_spos[parent_idx][indices]
-                    scop = np.mean(spos, axis=0)
-                    p.append(
-                        Positions(
-                            spos,
-                            scop,
-                            s,
-                            d,
-                            parent_idx,
-                            n_atoms=len(indices),
-                        )
-                    )
-
-        if not target_groups:
-            return None
-
-        target_syms = [s for s, _, _ in target_groups]
-        all_points = p1 + p2
-        unique_sym = sorted(set(target_syms))
-        types = {s: target_syms.count(s) for s in unique_sym}
-
-        # Sort these by chemical symbols:
-        all_points.sort(key=lambda x: x.symbols, reverse=True)
-
-        # For each atom type make the pairing
-        use_total: dict[str, list[Positions]] = {}
-        for s in unique_sym:
-            used: list[Positions] = []
-            not_used: list[Positions] = []
-            # The list is looked through in reverse order so atoms can be
-            # removed from the list along the way.
-            for i in reversed(range(len(all_points))):
-                if all_points[i].symbols != s:
-                    break
-                if all_points[i].to_use():
-                    used.append(all_points.pop(i))
-                else:
-                    not_used.append(all_points.pop(i))
-
-            if len(used) + len(not_used) != types[s] * 2:
-                raise SCGOValidationError(
-                    f"Internal pairing bookkeeping mismatch for type {s}"
-                )
-
-            # Too few or too many groups of this symbol: move the groups
-            # closest to the cutting plane so the geometric cut stays intact.
-            while len(used) < types[s]:
-                used.append(_pop_closest_to_plane(not_used))
-
-            while len(used) > types[s]:
-                not_used.append(_pop_closest_to_plane(used))
-
-            use_total[s] = used
-
-        n_tot = sum(len(ll) for ll in use_total.values())
-        if n_tot != len(target_groups):
-            raise SCGOValidationError("Internal pairing bookkeeping mismatch")
-
-        # Enough atoms from both parents (within the target subset).
-        count1 = sum(y.n_atoms for x in use_total.values() for y in x if y.origin == 0)
-        count2 = sum(y.n_atoms for x in use_total.values() for y in x if y.origin == 1)
-        N_mix = sum(mix_group_sizes)
-
-        nmin = 1 if self.minfrac is None else max(1, int(np.ceil(self.minfrac * N_mix)))
-        # Cap by what the cut-unit sizes can actually bipartition (covers odd N,
-        # single-group targets, and rigid tagged blocks like {4, 1}).
-        nmin = min(nmin, _max_feasible_both_parent_atoms(mix_group_sizes))
-        if count1 < nmin or count2 < nmin:
-            return None
-
-        # Construct the cartesian positions at each group's original atom indices
-        # so unsorted or interleaved tags never scramble coordinates across species.
-        N_total = len(a1)
-        newpos = np.empty((N_total, 3), dtype=float)
-        pbc = a1.get_pbc()
-        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
-
-        def _place_group(
-            p_obj: Positions, *, is_periodic_sheet: bool = False
-        ) -> np.ndarray:
-            if is_periodic_sheet:
-                return np.dot(p_obj.scaled_positions, cell)
-            newcop = np.dot(p_obj.cop, cell)
-            if p_obj.n_atoms == 1:
-                return newcop.reshape(1, 3)
-            c = parent_cells[p_obj.origin]
-            pos = np.dot(p_obj.scaled_positions, c)
-            cop = np.dot(p_obj.cop, c)
-            vectors, _lengths = find_mic(pos - cop, c, pbc)
-            return newcop + vectors
-
-        same_parent0_cell = np.array_equal(cell, parent_cells[0])
-        for indices in fixed_groups:
-            if same_parent0_cell:
-                newpos[indices] = a1.positions[indices]
-            else:
-                newpos[indices] = np.dot(parent_spos[0][indices], cell)
-
-        for s, indices, orig_tag in target_groups:
-            p_obj = use_total[s].pop()
-            is_sheet = skip_tag is not None and orig_tag == int(skip_tag)
-            newpos[indices] = _place_group(p_obj, is_periodic_sheet=is_sheet)
-
-        num = a1.get_atomic_numbers()
-        return Atoms(numbers=num, positions=newpos, pbc=pbc, cell=cell, tags=orig_tags)
 
 
 class DualCutAndSplicePairing:
@@ -1247,7 +1253,6 @@ class DualCutAndSplicePairing:
         self.last_attempt_count = 0
 
     def get_new_individual(self, parents: Any) -> tuple[Atoms | None, str]:
-        f, _ = parents
         use_exploratory = self.rng.random() < self.exploratory_probability
         first, second = (
             (self.exploratory, self.primary)
@@ -1255,15 +1260,10 @@ class DualCutAndSplicePairing:
             else (self.primary, self.exploratory)
         )
         indi, desc = first.get_new_individual(parents)
-        self.last_attempt_count = int(getattr(first, "last_attempt_count", 0))
+        self.last_attempt_count = int(first.last_attempt_count)
         # A failed exploratory (or primary) cut still gets one try of the other
         # operator. A child from the first choice is kept.
         if indi is None:
             indi, desc = second.get_new_individual(parents)
-            self.last_attempt_count += int(getattr(second, "last_attempt_count", 0))
-        if indi is not None and len(indi) != len(f):
-            raise SCGOValidationError(
-                "DualCutAndSplicePairing produced "
-                f"{len(indi)} atoms; expected {len(f)}."
-            )
+            self.last_attempt_count += int(second.last_attempt_count)
         return indi, desc

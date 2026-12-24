@@ -106,14 +106,29 @@ def test_find_transition_state_ase_runs_energy_prescreen(
         verbosity=0,
         dedupe_minima=False,
         neb_prescreen_clash_distance=None,
-        min_saddle_prominence=None,
-        neb_max_spurious_barrier=None,
     )
 
     assert calls, "find_transition_state was not called for gas_cluster"
     assert calls[0]["neb_cfg"].min_saddle_prominence == 0.05
     assert calls[0]["neb_cfg"].neb_prescreen_clash_distance == 0.4
     assert calls[0]["neb_cfg"].neb_max_spurious_barrier == 8.0
+
+    # Explicit None disables prominence and spurious-barrier gates.
+    calls.clear()
+    ts_run_mod.run_transition_state_search(
+        ["H", "H"],
+        system_type="gas_cluster",
+        output_dir=str(tmp_path / "gas_prescreen_disabled"),
+        params={"calculator": "EMT"},
+        seed=0,
+        verbosity=0,
+        dedupe_minima=False,
+        min_saddle_prominence=None,
+        neb_max_spurious_barrier=None,
+    )
+    assert calls
+    assert calls[0]["neb_cfg"].min_saddle_prominence is None
+    assert calls[0]["neb_cfg"].neb_max_spurious_barrier is None
 
 
 def test_find_transition_state_ase_rejects_discontinuous_band(
@@ -239,8 +254,6 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
             verbosity=0,
             dedupe_minima=False,
             neb_prescreen_clash_distance=None,
-            min_saddle_prominence=None,
-            neb_max_spurious_barrier=None,
             surface_config=surface_config,
             adsorbate_definition=ads_def,
         )
@@ -472,7 +485,6 @@ def test_frozen_slab_surface_adsorbate_hop_bucket_and_inferred_pair_scoring() ->
         neb_align_endpoints=False,
         neb_interpolation_mic=True,
         neb_surface_cell_remap=False,
-        neb_surface_lattice_rotation=False,
         neb_surface_max_lattice_shift=0,
         max_endpoint_mismatch=6.5,
         neb_prescreen_clash_distance=0.4,
@@ -600,7 +612,8 @@ def test_gas_adsorbate_direct_call_resolves_adsorbate_presets(
 
     cfg = captured["neb_cfg"]
     assert 0.25 <= float(cfg.neb_spring_constant) <= 1.0
-    assert int(cfg.neb_steps) >= 2500
+    assert cfg.neb_steps == "auto"
+    assert int((cfg.torchsim_params or {})["max_steps"]) >= 2500
     assert cfg.neb_n_images == "auto"
     assert cfg.neb_climb is True
     assert cfg.neb_interpolation_mic is False
@@ -647,10 +660,10 @@ def test_surface_adsorbate_direct_call_keeps_registry_safe_rotation(
 
     cfg = captured["neb_cfg"]
     assert 0.25 <= float(cfg.neb_spring_constant) <= 1.0
-    assert int(cfg.neb_steps) >= 2500
+    assert cfg.neb_steps == "auto"
+    assert int((cfg.torchsim_params or {})["max_steps"]) >= 2500
     assert cfg.neb_interpolation_mic is True
     assert cfg.neb_surface_cell_remap is True
-    assert cfg.neb_surface_lattice_rotation is False
 
 
 # ---------------------------------------------------------------------------

@@ -17,7 +17,6 @@ def collect_run_minima(
     run_id: str | None = None,
     ga_eligible_default: bool = True,
     operation_name: str | None = None,
-    exception_types: tuple[type[BaseException], ...] | None = None,
 ) -> list[tuple[float, Atoms]]:
     """Load relaxed candidates, filter by ``run_id`` / ``ga_eligible``, return minima.
 
@@ -26,8 +25,6 @@ def collect_run_minima(
     kwargs: dict[str, Any] = {"config": PRESET_HPC}
     if operation_name is not None:
         kwargs["operation_name"] = operation_name
-    if exception_types is not None:
-        kwargs["exception_types"] = exception_types
 
     candidates = database_retry(da.get_all_relaxed_candidates, **kwargs)
     if run_id is not None:

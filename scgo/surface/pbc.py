@@ -42,9 +42,9 @@ def normalize_slab_pbc(
     in_plane = [i for i in range(3) if i != surface_normal_axis]
 
     for axis in in_plane:
-        # Assign (not just set True): a degenerate/zero-length in-plane vector
-        # must also turn periodicity *off* when the caller requested pbc=True.
-        pbc[axis] = float(np.linalg.norm(slab.cell[axis])) > 1e-8
+        # Preserve explicit non-periodic axes (e.g. 1D-periodic nanoribbons),
+        # while turning periodicity off on degenerate/zero-length cell vectors.
+        pbc[axis] = bool(pbc[axis]) and float(np.linalg.norm(slab.cell[axis])) > 1e-8
 
     old = tuple(bool(x) for x in slab.pbc)
     pbc[surface_normal_axis] = False

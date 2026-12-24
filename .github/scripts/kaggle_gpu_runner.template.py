@@ -83,7 +83,13 @@ def _conda_exe() -> str | None:
         "/opt/conda/bin/conda",
         shutil.which("conda") or "",
     ):
-        if candidate and (candidate == "conda" or os.path.isfile(candidate)):
+        if not candidate:
+            continue
+        if candidate == "conda":
+            resolved = shutil.which(candidate)
+            if resolved:
+                return resolved
+        elif os.path.isfile(candidate):
             return candidate
     return None
 
@@ -255,7 +261,7 @@ def _numpy_requirement() -> str:
 
 
 def _install_numpy(py: list[str], pip: list[str]) -> None:
-    """Install project NumPy before torch/torchvision (Kaggle base image ships 2.0.x)."""
+    """Install project NumPy before torch (Kaggle base image ships 2.0.x)."""
     spec = _numpy_requirement()
     run([*pip, "install", "--no-cache-dir", spec])
 
@@ -268,7 +274,6 @@ def _install_torch_stack(py: list[str], pip: list[str]) -> None:
             "install",
             "--no-cache-dir",
             "torch>=2.12.0,<2.13",
-            "torchvision",
             "--index-url",
             PYTORCH_CUDA_INDEX,
             "--extra-index-url",
@@ -278,8 +283,7 @@ def _install_torch_stack(py: list[str], pip: list[str]) -> None:
             *pip,
             "install",
             "--no-cache-dir",
-            "torch>=2.8.0,<2.15",
-            "torchvision",
+            "torch>=2.8.0,<2.16",
             "--index-url",
             PYTORCH_CUDA_INDEX,
             "--extra-index-url",
@@ -295,6 +299,20 @@ def _install_torch_stack(py: list[str], pip: list[str]) -> None:
     raise subprocess.CalledProcessError(1, attempts[-1])
 
 
+def _requirement_name(dep: str) -> str:
+    return re.split(r"[<>=!~;\s\[]", dep.strip(), maxsplit=1)[0].lower()
+
+
+def _filter_install_deps(deps: list[str]) -> list[str]:
+    """Filter lint tooling and pre-installed torch while keeping packages like torch-sim-atomistic."""
+    skip_packages = ("ruff", "pre-commit", "mypy", "vulture")
+    return [
+        dep
+        for dep in deps
+        if not dep.startswith(skip_packages) and _requirement_name(dep) != "torch"
+    ]
+
+
 def _install_scgo_mlip(py: list[str], pip: list[str], *, mlip_extra: str) -> None:
     """Install SCGO + one MLIP extra (``mace`` or ``upet``); torch is pre-installed."""
     if mlip_extra not in ("mace", "upet"):
@@ -307,12 +325,7 @@ def _install_scgo_mlip(py: list[str], pip: list[str], *, mlip_extra: str) -> Non
     deps.extend(data["project"]["optional-dependencies"][mlip_extra])
     deps.extend(data["project"]["optional-dependencies"]["dev"])
     # Torch comes from Kaggle's CUDA index; lint tooling is not needed on the kernel.
-    skip_prefixes = ("ruff", "pre-commit", "mypy", "vulture")
-    install_deps = [
-        dep
-        for dep in deps
-        if not dep.startswith(skip_prefixes) and not dep.startswith("torch>=")
-    ]
+    install_deps = _filter_install_deps(deps)
 
     run([*pip, "install", "--no-cache-dir", "-e", f".[{mlip_extra},dev]", "--no-deps"])
     run([*pip, "install", "--no-cache-dir", *install_deps])

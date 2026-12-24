@@ -25,12 +25,15 @@ from scgo.constants import (
     DEFAULT_UPET_MODEL,
     DEFAULT_UPET_VERSION,
 )
+from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import (
     get_torchsim_ga_params,
     get_uma_ga_benchmark_params,
     get_upet_ga_benchmark_params,
 )
 from scgo.runner_api import run_go_campaign
+from scgo.surface.config import SurfaceSystemConfig
+from scgo.system_types import SystemType, get_system_policy
 from scgo.utils.comparators import (
     PureInteratomicDistanceComparator as InteratomicDistanceComparator,
 )
@@ -50,6 +53,9 @@ DEFAULT_CLUSTERS = [f"Pt{n}" for n in range(4, 12)]
 # "very close" recovery for regression and CLI summary.
 MIN_RECOVERY_RATE = 0.88
 NUM_GROUND_TRUTH = 50
+DEFAULT_BENCHMARK_NITER = 10
+DEFAULT_BENCHMARK_POPULATION_SIZE = 50
+DEFAULT_BENCHMARK_NITER_LOCAL_RELAXATION = 200
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARK_DIR = PROJECT_ROOT / "benchmark" / "benchmark_files_Pt"
@@ -149,13 +155,13 @@ def add_common_benchmark_cli(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--niter",
         type=int,
-        default=10,
+        default=DEFAULT_BENCHMARK_NITER,
         help="GA generations per benchmark campaign.",
     )
     parser.add_argument(
         "--population-size",
         type=int,
-        default=50,
+        default=DEFAULT_BENCHMARK_POPULATION_SIZE,
         help="GA population size per benchmark campaign.",
     )
 
@@ -409,8 +415,15 @@ def get_benchmark_params(
     backend: str = "mace",
     uma_task: str = DEFAULT_UMA_TASK,
     upet_version: str = DEFAULT_UPET_VERSION,
+    system_type: SystemType = "gas_cluster",
+    surface_config: SurfaceSystemConfig | None = None,
 ):
-    """Build benchmark params for TorchSim GA + MACE, UMA, or UPET."""
+    """Build benchmark params for TorchSim GA + MACE, UMA, or UPET.
+
+    All three backends share identical fixed benchmark GA budgets
+    (``niter=10``, ``population_size=50``, ``niter_local_relaxation=200``)
+    and enable detailed timing JSON output.
+    """
     if backend == "uma":
         mn = model_name or DEFAULT_UMA_MODEL
         params = get_uma_ga_benchmark_params(seed, model_name=mn, uma_task=uma_task)
@@ -419,9 +432,30 @@ def get_benchmark_params(
         params = get_upet_ga_benchmark_params(seed, model_name=mn, version=upet_version)
     else:
         params = get_torchsim_ga_params(
-            system_type="gas_cluster", seed=seed, model_name=model_name
+            system_type=system_type,
+            surface_config=surface_config,
+            seed=seed,
+            model_name=model_name,
         )
-        params["calculator"] = "MACE"
+        ga_mace = params["optimizer_params"]["ga"]
+        ga_mace["niter"] = DEFAULT_BENCHMARK_NITER
+        ga_mace["population_size"] = DEFAULT_BENCHMARK_POPULATION_SIZE
+        ga_mace["niter_local_relaxation"] = DEFAULT_BENCHMARK_NITER_LOCAL_RELAXATION
+
+    if backend in ("uma", "upet"):
+        policy = get_system_policy(system_type)
+        if policy.uses_surface:
+            if not isinstance(surface_config, SurfaceSystemConfig):
+                raise SCGOValidationError(
+                    f"system_type={system_type!r} requires surface_config to be "
+                    "provided as a SurfaceSystemConfig."
+                )
+            params["surface_config"] = surface_config
+        elif surface_config is not None:
+            raise SCGOValidationError(
+                f"system_type={system_type!r} does not allow surface_config."
+            )
+
     ga_params = params["optimizer_params"]["ga"]
     ga_params["write_timing_json"] = True
     ga_params["detailed_timing"] = True

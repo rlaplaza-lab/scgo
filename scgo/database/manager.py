@@ -12,21 +12,27 @@ from typing import Any, Literal
 
 from ase import Atoms
 
+from scgo.constants import DEFAULT_DIVERSITY_MAX_REFERENCES
 from scgo.database.cache import get_global_cache
-from scgo.database.discovery import discover_db_files, list_discovered_db_paths_with_run
+from scgo.database.connection import SqliteFileFingerprint, stat_sqlite_fingerprint
+from scgo.database.constants import DEFAULT_DB_MANAGER_CACHE_TTL_S
+from scgo.database.discovery import (
+    _filter_by_composition,
+    _filter_scgo_databases,
+    annotate_db_paths_with_run,
+    discover_db_files,
+)
 from scgo.database.helpers import (
     load_previous_run_results,
     load_reference_structures,
 )
-from scgo.utils.helpers import get_cluster_formula
+from scgo.metadata.run_dir import resolve_run_id_from_db_path
+from scgo.utils.helpers import copy_atoms, get_cluster_formula
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_FileFingerprintEntry = tuple[
-    str, int, int, tuple[int, int] | None, tuple[int, int] | None
-]
-_FilesFingerprint = tuple[_FileFingerprintEntry, ...]
+_FilesFingerprint = tuple[SqliteFileFingerprint, ...]
 
 
 class SCGODatabaseManager:
@@ -45,7 +51,7 @@ class SCGODatabaseManager:
         self,
         base_dir: str | Path,
         enable_caching: bool = True,
-        cache_ttl_seconds: int = 300,
+        cache_ttl_seconds: int = DEFAULT_DB_MANAGER_CACHE_TTL_S,
     ):
         """Initialize database manager.
 
@@ -74,40 +80,24 @@ class SCGODatabaseManager:
         return f"{self._cache_key_prefix}{kind}:{parts!r}"
 
     def _compute_files_fingerprint(self, paths: list[Path]) -> _FilesFingerprint:
-        entries: list[_FileFingerprintEntry] = []
+        entries: list[SqliteFileFingerprint] = []
         for path in paths:
-            try:
-                stat = path.stat()
-            except OSError:
+            fp = stat_sqlite_fingerprint(path)
+            if fp is None:
                 logger.debug("Skipping unreadable path in fingerprint: %s", path)
                 continue
-            wal_path = Path(f"{path}-wal")
-            wal_info: tuple[int, int] | None = None
-            try:
-                wal_stat = wal_path.stat()
-                wal_info = (int(wal_stat.st_mtime_ns), int(wal_stat.st_size))
-            except OSError:
-                wal_info = None
-            journal_path = Path(f"{path}-journal")
-            journal_info: tuple[int, int] | None = None
-            try:
-                journal_stat = journal_path.stat()
-                journal_info = (
-                    int(journal_stat.st_mtime_ns),
-                    int(journal_stat.st_size),
-                )
-            except OSError:
-                journal_info = None
-            entries.append(
-                (
-                    str(path.resolve()),
-                    int(stat.st_mtime_ns),
-                    int(stat.st_size),
-                    wal_info,
-                    journal_info,
-                )
-            )
+            entries.append(fp)
         return tuple(sorted(entries))
+
+    def _resolve_discovered_entries(
+        self,
+        candidate_paths: list[Path],
+        composition: list[str],
+    ) -> list[tuple[str, str | None]]:
+        """Filter already-discovered DB paths to SCGO + matching composition with run IDs."""
+        scgo_paths = _filter_scgo_databases(candidate_paths)
+        matching_paths = _filter_by_composition(self.base_dir, scgo_paths, composition)
+        return annotate_db_paths_with_run(self.base_dir, matching_paths)
 
     def _get_valid_cached(
         self, cache_key: str, fingerprint: _FilesFingerprint
@@ -129,7 +119,7 @@ class SCGODatabaseManager:
         if fp_stored != fingerprint:
             return False, None
 
-        age = time.time() - timestamp
+        age = time.monotonic() - timestamp
         if age >= self.cache_ttl_seconds:
             return False, None
         return True, value
@@ -139,7 +129,7 @@ class SCGODatabaseManager:
     ) -> None:
         """Store ``value`` alongside its ``fingerprint`` and a fresh timestamp."""
         self._cache.set(
-            self._cache_namespace, cache_key, (value, fingerprint, time.time())
+            self._cache_namespace, cache_key, (value, fingerprint, time.monotonic())
         )
 
     def clear_cache(self) -> None:
@@ -174,34 +164,42 @@ class SCGODatabaseManager:
         formula = get_cluster_formula(composition)
         cache_key = self._make_cache_key(
             "prev_results",
-            tuple(composition),
+            formula,
             current_run_id,
             db_filename,
             prefer_final_unique,
         )
         # Cheap file discovery (stat + glob only, no SQLite opens) to validate cache.
-        candidate_paths = discover_db_files(
+        # Exclude current_run_id BEFORE fingerprinting/probing so active writes to
+        # the current run's DB never bust the cache or open SQLite needlessly.
+        raw_candidates = discover_db_files(
             self.base_dir,
             db_filename=db_filename if db_filename else "*.db",
             merge_registry=True,
             require_scgo=False,
             nested_under_run=True,
         )
+        base_s = str(self.base_dir)
+        candidate_paths = [
+            p
+            for p in raw_candidates
+            if (
+                resolve_run_id_from_db_path(str(p), base_dir=base_s) != current_run_id
+                if current_run_id
+                else True
+            )
+        ]
         fp = self._compute_files_fingerprint(candidate_paths)
 
         if not force_reload:
             hit, cached = self._get_valid_cached(cache_key, fp)
             if hit:
                 logger.debug("Using cached previous results for %s", formula)
-                return cached
+                return [(float(e), copy_atoms(a)) for e, a in cached]
 
         logger.info("Attempting to load previous results for %s", formula)
 
-        discovered = list_discovered_db_paths_with_run(
-            self.base_dir,
-            composition=composition,
-            db_filename=db_filename,
-        )
+        discovered = self._resolve_discovered_entries(candidate_paths, composition)
         minima = load_previous_run_results(
             base_output_dir=str(self.base_dir),
             db_filename=db_filename,
@@ -211,17 +209,17 @@ class SCGODatabaseManager:
             discovered_entries=discovered,
         )
 
+        logger.debug("Loaded %s minima from previous runs", len(minima))
         if self.enable_caching:
             self._store_cached(cache_key, minima, fp)
-
-        logger.debug("Loaded %s minima from previous runs", len(minima))
+            return [(float(e), copy_atoms(a)) for e, a in minima]
         return minima
 
     def load_reference_structures(
         self,
         db_glob_pattern: str,
         composition: list[str] | None = None,
-        max_structures: int = 100,
+        max_structures: int = DEFAULT_DIVERSITY_MAX_REFERENCES,
         force_reload: bool = False,
     ) -> list[Atoms]:
         """Load reference structures for diversity calculation.
@@ -241,7 +239,7 @@ class SCGODatabaseManager:
         cache_key = self._make_cache_key(
             "ref_structs",
             db_glob_pattern,
-            tuple(composition) if composition else None,
+            get_cluster_formula(composition) if composition else None,
             max_structures,
         )
         matched_paths = discover_db_files(
@@ -260,7 +258,7 @@ class SCGODatabaseManager:
                     logger.debug("Using cached reference structures for %s", formula)
                 else:
                     logger.debug("Using cached reference structures")
-                return cached
+                return [copy_atoms(a) for a in cached]
 
         if composition:
             formula = get_cluster_formula(composition)
@@ -276,10 +274,10 @@ class SCGODatabaseManager:
             db_files=matched_paths,
         )
 
+        logger.debug("Loaded %s reference structures", len(structures))
         if self.enable_caching:
             self._store_cached(cache_key, structures, fp)
-
-        logger.debug("Loaded %s reference structures", len(structures))
+            return [copy_atoms(a) for a in structures]
         return structures
 
     def close(self) -> None:

@@ -11,6 +11,7 @@ import numpy as np
 from ase import Atoms
 from ase.db.core import now
 
+from scgo.constants import DEFAULT_DIVERSITY_UPDATE_INTERVAL
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag
 from scgo.symmetry.pair_selection import select_symmetric_parent_pair
@@ -21,6 +22,7 @@ from scgo.utils.fitness_strategies import (
     set_fitness_in_atoms,
     validate_fitness_strategy,
 )
+from scgo.utils.helpers import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
@@ -60,11 +62,6 @@ def _population_tie_id(a: Atoms) -> int:
     return 0
 
 
-def _population_candidate_sort_key(a: Atoms) -> tuple[float, int]:
-    """Stable default ordering for population candidates with tied raw_score."""
-    return (-_raw_score(a), _population_tie_id(a))
-
-
 def _normalized_rank_quantiles(values: list[float]) -> list[float]:
     """Outlier-invariant normalized rank quantiles in ``[0, 1]`` (1 = highest, ties equal)."""
     n = len(values)
@@ -74,9 +71,6 @@ def _normalized_rank_quantiles(values: list[float]) -> list[float]:
         return [1.0]
     arr = np.asarray(values, dtype=float)
     if float(np.max(arr) - np.min(arr)) <= 1e-12:
-        return [1.0] * n
-    unique_sorted = np.unique(arr)
-    if len(unique_sorted) <= 1:
         return [1.0] * n
     # Average rank per unique value so ties receive identical selection weights.
     ranks = np.empty(n, dtype=float)
@@ -101,12 +95,6 @@ def _pair_was_used(c1id: Any, c2id: Any, pairs: set[Any]) -> bool:
     """Check whether ``(c1id, c2id)`` appears in ``pairs`` regardless of ID type."""
     if c1id is None or c2id is None or not pairs:
         return False
-    try:
-        ordered = (min(c1id, c2id), max(c1id, c2id))
-        if ordered in pairs:
-            return True
-    except TypeError:
-        pass
     return (c1id, c2id) in pairs or (c2id, c1id) in pairs
 
 
@@ -251,7 +239,21 @@ class Population:
                     break
 
         self.all_cand = all_cand
+        self._max_generation: int | None = None
+        for c in all_cand:
+            self._record_generation(c)
         self.__calc_participation__()
+
+    def _record_generation(self, atoms: Atoms) -> None:
+        gen = get_tag(atoms, "generation", default=None)
+        if gen is None:
+            return
+        try:
+            gen_i = int(gen)
+        except (TypeError, ValueError):
+            return
+        if self._max_generation is None or gen_i > self._max_generation:
+            self._max_generation = gen_i
 
     def __calc_participation__(self):
         """Determines, from the database, how many times each
@@ -265,7 +267,9 @@ class Population:
                 a.info["n_paired"] = 0
         self.pairs = pairs
 
-    def update(self, new_cand=None):
+    def update(
+        self, new_cand=None, *, _write_log: bool = True, _from_selection: bool = False
+    ):
         """New candidates can be added to the database
         after the population object has been created.
         This method extracts these new candidates from the
@@ -297,8 +301,10 @@ class Population:
         for a in new_cand:
             self.__add_candidate__(a)
             self.all_cand.append(a)
+            self._record_generation(a)
         self.__calc_participation__()
-        self._write_log()
+        if _write_log:
+            self._write_log()
 
     def __add_candidate__(self, a):
         """Adds a single candidate to the population."""
@@ -335,7 +341,9 @@ class Population:
 
         # The newcomer is unique; check whether it beats the worst incumbent.
         if len(self.pop) == self.population_size:
-            if self._candidate_sort_key(a) >= self._candidate_sort_key(self.pop[-1]):
+            if (-score_a, _population_tie_id(a)) >= self._candidate_sort_key(
+                self.pop[-1]
+            ):
                 return
             # Remove the worst candidate (best-first).
             del self.pop[-1]
@@ -365,7 +373,7 @@ class Population:
     def get_two_candidates(self, with_history=True):
         """Select two distinct parent candidates in O(1) via masked upper-triangle weights."""
         if len(self.pop) < 2:
-            self.update()
+            self.update(_from_selection=True)
 
         n_pop = len(self.pop)
         if n_pop < 2:
@@ -401,7 +409,7 @@ class Population:
         i_sel, j_sel = int(iu[pair_idx]), int(ju[pair_idx])
         if self.rng.random() < 0.5:
             i_sel, j_sel = j_sel, i_sel
-        return (self.pop[i_sel].copy(), self.pop[j_sel].copy())
+        return (copy_atoms(self.pop[i_sel]), copy_atoms(self.pop[j_sel]))
 
     def get_two_symmetric_candidates(
         self,
@@ -435,17 +443,22 @@ class Population:
         if self.logfile is not None:
             ids = [str(a.info.get("relax_id", 0)) for a in self.pop]
             # Always touch the logfile so it exists even if the population is empty.
-            # If we have IDs, write a log entry; otherwise just create the file.
-            try:
-                gen_nums = [
-                    n
-                    for c in self.all_cand
-                    if (n := get_tag(c, "generation", default=None)) is not None
-                ]
-                max_gen = max(gen_nums) if gen_nums else " "
-            except (TypeError, ValueError):
-                logger.debug("Could not determine max generation for logfile entry")
-                max_gen = " "
+            # Track max generation incrementally in O(1) (falling back to all_cand
+            # only if external callers mutated pop.all_cand directly).
+            max_gen: int | str = (
+                self._max_generation if self._max_generation is not None else " "
+            )
+            if max_gen == " " and self.all_cand:
+                try:
+                    gen_nums = [
+                        n
+                        for c in self.all_cand
+                        if (n := get_tag(c, "generation", default=None)) is not None
+                    ]
+                    max_gen = max(gen_nums) if gen_nums else " "
+                except (TypeError, ValueError):
+                    logger.debug("Could not determine max generation for logfile entry")
+                    max_gen = " "
             # Opening in append mode will create the file if it doesn't exist.
             with open(self.logfile, "a") as fd:
                 if ids:
@@ -488,7 +501,7 @@ class FitnessStrategyPopulation(Population):
         population_size: int,
         fitness_strategy: str | FitnessStrategy = "low_energy",
         diversity_scorer: Any = None,
-        diversity_update_interval: int = 5,
+        diversity_update_interval: int = DEFAULT_DIVERSITY_UPDATE_INTERVAL,
         comparator: Any = None,
         logfile: str | None = None,
         use_extinct: bool = False,
@@ -569,18 +582,14 @@ class FitnessStrategyPopulation(Population):
         if self.fitness_strategy == FitnessStrategy.LOW_ENERGY:
             return super().__get_fitness__(indecies, with_history)
 
-        # Calculate fitness for each candidate
-        fitness_values = [self._candidate_rank_score(self.pop[i]) for i in indecies]
-
-        # Outlier-invariant rank-quantile normalization into [0.1, 1.0].
-        if len(fitness_values) > 1:
-            if max(fitness_values) > min(fitness_values) + 1e-12:
-                quantiles = _normalized_rank_quantiles(fitness_values)
-                fitness_values = [0.1 + 0.9 * q for q in quantiles]
-            else:
-                fitness_values = [1.0 for _ in fitness_values]
-        elif len(fitness_values) == 1:
-            fitness_values = [1.0]
+        # Normalize rank quantiles over the full population so single-index and
+        # subset queries stay consistent with full-population selection weights.
+        all_scores = [self._candidate_rank_score(a) for a in self.pop]
+        if len(all_scores) > 1 and max(all_scores) > min(all_scores) + 1e-12:
+            quantiles = _normalized_rank_quantiles(all_scores)
+            fitness_values = [0.1 + 0.9 * quantiles[i] for i in indecies]
+        else:
+            fitness_values = [1.0 for _ in indecies]
 
         # Apply history-based penalties if requested
         if with_history:
@@ -590,15 +599,23 @@ class FitnessStrategyPopulation(Population):
 
         return fitness_values
 
-    def update(self, new_cand=None):
+    def update(
+        self, new_cand=None, *, _write_log: bool = True, _from_selection: bool = False
+    ):
         """Update population and periodically add new references."""
-        super().update(new_cand=new_cand)
+        will_refresh = (
+            not _from_selection
+            and self.fitness_strategy == FitnessStrategy.DIVERSITY
+            and self.diversity_scorer is not None
+        )
+        super().update(
+            new_cand=new_cand,
+            _write_log=(_write_log and not will_refresh),
+            _from_selection=_from_selection,
+        )
 
         # Periodic reference update for diversity strategy
-        if (
-            self.fitness_strategy == FitnessStrategy.DIVERSITY
-            and self.diversity_scorer is not None
-        ):
+        if will_refresh:
             self._generation_count += 1
 
             if (
@@ -606,10 +623,12 @@ class FitnessStrategyPopulation(Population):
                 and self.pop
             ):
                 # Add best structure under the active strategy to references,
-                # then refresh fitnesses and population ordering immediately.
+                # then refresh fitnesses and population ordering before logging.
                 best = max(self.pop, key=self._candidate_rank_score)
                 self.diversity_scorer.add_reference(best)
                 self._diversity_epoch += 1
                 for atoms in self.pop:
                     self._candidate_rank_score(atoms)
                 self.pop.sort(key=self._candidate_sort_key)
+            if _write_log:
+                self._write_log()

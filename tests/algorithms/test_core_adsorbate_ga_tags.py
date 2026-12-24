@@ -212,7 +212,6 @@ def test_create_mutation_operators_two_block_tags_omit_distort() -> None:
         n_to_optimize=4,
         blmin=blmin,
         rng=np.random.default_rng(0),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
     )
@@ -239,7 +238,6 @@ def test_create_mutation_operators_freeze_omits_ads_distort_ops() -> None:
         n_to_optimize=6,
         blmin=blmin,
         rng=np.random.default_rng(1),
-        use_adaptive=True,
         system_type="gas_cluster_adsorbate",
         adsorbate_definition=ads,
         freeze_adsorbate_internal_geometry=True,

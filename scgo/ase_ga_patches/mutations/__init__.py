@@ -13,11 +13,7 @@ from scgo.ase_ga_patches.mutations.flattening import FlatteningMutation
 from scgo.ase_ga_patches.mutations.in_plane_rotate import InPlaneRotateMutation
 from scgo.ase_ga_patches.mutations.in_plane_slide import InPlaneSlideMutation
 from scgo.ase_ga_patches.mutations.mirror import MirrorMutation
-from scgo.ase_ga_patches.mutations.overlap_relief import OverlapReliefMutation
-from scgo.ase_ga_patches.mutations.permutation import (
-    CustomPermutationMutation,
-    PermutationMutation,
-)
+from scgo.ase_ga_patches.mutations.permutation import PermutationMutation
 from scgo.ase_ga_patches.mutations.rattle import (
     AnisotropicRattleMutation,
     RattleMutation,
@@ -28,12 +24,10 @@ from scgo.ase_ga_patches.mutations.shell_swap import ShellSwapMutation
 __all__ = [
     "AnisotropicRattleMutation",
     "BreathingMutation",
-    "CustomPermutationMutation",
     "FlatteningMutation",
     "InPlaneRotateMutation",
     "InPlaneSlideMutation",
     "MirrorMutation",
-    "OverlapReliefMutation",
     "PermutationMutation",
     "RattleMutation",
     "RotationalMutation",

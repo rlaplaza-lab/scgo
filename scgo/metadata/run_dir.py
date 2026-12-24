@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import asdict, dataclass, is_dataclass
@@ -23,6 +24,7 @@ logger = get_logger(__name__)
 
 _run_id_lock = threading.Lock()
 _last_run_id_us: int = 0
+_RUN_ID_RE = re.compile(r"run_\d{8}_\d{6}_\d{6}")
 
 
 class RunDirJSONEncoder(json.JSONEncoder):
@@ -229,13 +231,4 @@ def resolve_run_id_from_db_path(
 def get_run_id_from_dir(run_dir: str | Path) -> str | None:
     """Extract run ID from directory name, or None if it is not canonical."""
     dir_name = Path(run_dir).name
-    if dir_name.startswith("run_") and len(dir_name) == 26:
-        parts = dir_name.split("_")
-        if (
-            len(parts) == 4
-            and len(parts[1]) == 8
-            and len(parts[2]) == 6
-            and len(parts[3]) == 6
-        ):
-            return dir_name
-    return None
+    return dir_name if _RUN_ID_RE.fullmatch(dir_name) else None

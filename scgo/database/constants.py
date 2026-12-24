@@ -14,3 +14,15 @@ DEFAULT_DB_GLOB: str = "**/*.db"
 
 # Private attribute tracking nested SCGO transaction depth on ASE SQLite backends.
 _SCGO_TX_DEPTH_ATTR: str = "_scgo_tx_depth"
+
+# Default SQLite connection / streaming / caching parameters for HPC-safe access.
+DEFAULT_SQLITE_BUSY_TIMEOUT_MS: int = 30000
+DEFAULT_SQLITE_TIMEOUT_S: float = 30.0
+DEFAULT_SQLITE_CACHE_SIZE_MB: int = 64
+DEFAULT_SQLITE_WAL_AUTOCHECKPOINT: int = 1000
+DEFAULT_STREAM_CHUNK_SIZE: int = 100
+DEFAULT_UNIFIED_CACHE_MAX_SIZE: int = 4096
+DEFAULT_DB_MANAGER_CACHE_TTL_S: int = 300
+DEFAULT_DB_STAMP_CACHE_MAX_SIZE: int = 1024
+DEFAULT_REGISTRY_MAX_SIZE: int = 16
+DEFAULT_FINAL_ID_BATCH_SIZE: int = 500

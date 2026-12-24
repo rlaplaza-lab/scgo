@@ -1,11 +1,15 @@
 import contextlib
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 from ase import Atoms
 from ase.db import connect
 
+from scgo.database import close_data_connection, get_connection, setup_database
+from scgo.exceptions import SCGOValidationError
+from scgo.metadata.atoms import compute_final_id, set_tags
 from scgo.metadata.db_stamp import stamp_db
 from scgo.metadata.persist import mark_final_minima_in_db
 from tests.helpers import assert_db_final_row
@@ -89,10 +93,7 @@ def test_mark_final_minima_prefers_relaxed_row_when_final_id_duplicated(tmp_path
             "final_id": "dup-fid",
         }
     ]
-    from scgo.database.registry import get_registry
-
-    get_registry(tmp_path).register_database(dbpath)
-    mark_final_minima_in_db(final_info, base_dir=str(tmp_path))
+    mark_final_minima_in_db(final_info, base_dir=str(tmp_path), db_paths=[str(dbpath)])
 
     kvps = list(_iter_system_kvps(dbpath))
     assert len(kvps) == 2
@@ -106,8 +107,6 @@ def test_mark_final_minima_prefers_relaxed_row_when_final_id_duplicated(tmp_path
 
 
 def test_mark_final_minima_raises_without_final_id(tmp_path):
-    from scgo.exceptions import SCGOValidationError
-
     dbpath = tmp_path / "no-final-id.db"
     with connect(str(dbpath)) as db:
         db.write(
@@ -214,3 +213,88 @@ def test_mark_final_minima_accepts_db_paths_and_returns_summary(tmp_path):
     count_tagged = sum(1 for kv in kv_list if kv.get("final_unique_minimum"))
     assert count_tagged == 1
     assert summary["rows_updated"] == count_tagged
+
+
+def test_mark_final_minima_rejects_untagged_broad_discovery(tmp_path: Path) -> None:
+    """Missing both run_id and db_paths must fail instead of globbing foreign runs."""
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    info = [{"atoms": atoms, "final_id": "fid-1", "rank": 1, "final_written": "a.xyz"}]
+    with pytest.raises(SCGOValidationError, match="run_id"):
+        mark_final_minima_in_db(info, base_dir=tmp_path)
+
+
+def test_mark_final_minima_does_not_tag_foreign_run_on_final_id_collision(
+    tmp_path: Path,
+) -> None:
+    """Matching by final_id must not tag a row carrying a different run_id."""
+    db_a = tmp_path / "run_a" / "ga_go.db"
+    db_b = tmp_path / "run_b" / "ga_go.db"
+    db_a.parent.mkdir()
+    db_b.parent.mkdir()
+    a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    fid = compute_final_id(a, -5.0)
+    for dbp, rid in ((db_a, "run_a"), (db_b, "run_b")):
+        with connect(str(dbp)) as db:
+            db.write(a, relaxed=True, raw_score=5.0, final_id=fid, run_id=rid)
+        stamp_db(dbp)
+
+    tagged_atoms = a.copy()
+    set_tags(tagged_atoms, run_id="run_a")
+    summary = mark_final_minima_in_db(
+        [{"atoms": tagged_atoms, "final_id": fid, "rank": 1, "final_written": "m.xyz"}],
+        base_dir=tmp_path,
+        db_paths=[db_a, db_b],
+    )
+    assert summary["rows_updated"] == 1
+    with connect(str(db_a)) as db:
+        assert next(db.select()).key_value_pairs.get("final_unique_minimum") is True
+    with connect(str(db_b)) as db:
+        assert not next(db.select()).key_value_pairs.get("final_unique_minimum")
+
+
+def test_mark_final_minima_skips_unrelaxed_only_and_clears_stale_tags(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    da = setup_database(tmp_path, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms)
+    db_file = tmp_path / "ga_go.db"
+    try:
+        unrelaxed = pt2_atoms.copy()
+        unrelaxed.info["data"] = {}
+        set_tags(unrelaxed, final_id="fid_unrelaxed_only")
+        da.add_unrelaxed_candidate(unrelaxed, description="mutation: init")
+
+        relaxed = pt2_atoms.copy()
+        relaxed.info["data"] = {}
+        set_tags(
+            relaxed,
+            raw_score=-2.0,
+            final_id="fid_relaxed",
+            final_rank=5,
+            final_written="old.xyz",
+        )
+        da.add_relaxed_candidate(relaxed)
+    finally:
+        close_data_connection(da)
+
+    summary = mark_final_minima_in_db(
+        [
+            {"atoms": unrelaxed, "final_id": "fid_unrelaxed_only", "rank": 1},
+            {
+                "atoms": relaxed,
+                "final_id": "fid_relaxed",
+                "rank": None,
+                "final_written": None,
+            },
+        ],
+        base_dir=tmp_path,
+        db_paths=[db_file],
+    )
+    assert summary["rows_updated"] == 1
+    with get_connection(db_file) as da_chk:
+        unrel_rows = list(da_chk.c.select(final_id="fid_unrelaxed_only"))
+        assert len(unrel_rows) == 1
+        assert unrel_rows[0].get("final_unique_minimum") is None
+        rel_row = next(da_chk.c.select(final_id="fid_relaxed", relaxed=1))
+        assert bool(rel_row.get("final_unique_minimum")) is True
+        assert rel_row.get("final_rank") is None
+        assert rel_row.get("final_written") is None

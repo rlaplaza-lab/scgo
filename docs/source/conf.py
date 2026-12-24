@@ -68,6 +68,9 @@ nitpick_ignore = [
     ("py:class", "scgo.calculators.dispersion._DispersionUnset"),
     ("py:class", "scgo.surface.deposition._SlabDepositionContext"),
     ("py:class", "scgo.cluster_adsorbate._fragment_mutation._FragmentMutation"),
+    ("py:class", "scgo.ts_search.transition_state._Unset"),
+    ("py:obj", "scgo.utils.geometry_math._K"),
+    ("py:obj", "scgo.utils.geometry_math._V"),
 ]
 
 nitpick_ignore_regex = [

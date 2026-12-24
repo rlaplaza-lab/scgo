@@ -8,7 +8,15 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from scgo.metadata.atoms import filter_by_tags, get_tag, get_tags, set_tags
+from scgo.algorithms.basinhopping_go import _move_atoms
+from scgo.metadata.atoms import (
+    _encode_tag_value,
+    compute_final_id,
+    filter_by_tags,
+    get_tag,
+    get_tags,
+    set_tags,
+)
 from scgo.utils.logging import TRACE
 
 
@@ -165,3 +173,29 @@ def test_set_tags_emits_trace_per_call(caplog: pytest.LogCaptureFixture) -> None
         assert len(trace_msgs) == 2
     finally:
         root.setLevel(prev_level)
+
+
+def test_compute_final_id_signed_zero_and_bh_move_clears_final_id() -> None:
+    """Signed zero energy/coords hash identically and BH move clears parent final_id."""
+    a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    assert compute_final_id(a, 0.0) == compute_final_id(a, -0.0)
+
+    neg_tiny = Atoms("Pt2", positions=[[-1e-12, 0.0, 0.0], [2.5, -1e-12, 0.0]])
+    pos_tiny = Atoms("Pt2", positions=[[1e-12, 0.0, 0.0], [2.5, 1e-12, 0.0]])
+    assert compute_final_id(neg_tiny, -5.0) == compute_final_id(pos_tiny, -5.0)
+
+    set_tags(a, final_id="parent-fid")
+    moved, _desc = _move_atoms(
+        a, dr=0.2, move_fraction=1.0, rng=np.random.default_rng(1)
+    )
+    assert get_tag(moved, "final_id") is None
+    assert get_tag(a, "final_id") == "parent-fid"
+
+
+def test_encode_tag_value_rejects_non_finite() -> None:
+    with pytest.raises(ValueError, match="non-finite"):
+        _encode_tag_value("raw_score", float("nan"))
+    with pytest.raises(ValueError, match="non-finite"):
+        _encode_tag_value("raw_score", float("inf"))
+    with pytest.raises(ValueError):
+        _encode_tag_value("nested", [1.0, float("nan")])

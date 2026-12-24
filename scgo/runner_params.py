@@ -8,7 +8,8 @@ dataclasses consumed by :mod:`scgo.runner_api`'s public run functions.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Generator, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from typing import Any
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
+from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.runner_composition import (
     CompositionInput,
@@ -35,11 +37,10 @@ from scgo.system_types import (
     validate_cluster_adsorbate_targeting,
     validate_system_type_settings,
 )
-from scgo.utils.logging import get_logger
+from scgo.utils.logging import configure_logging, get_logger
 from scgo.utils.messages import NO_OUTPUT_DIR_CAMPAIGN_ROOT
 from scgo.utils.output_paths import (
     calculator_slug_from_go_params,
-    formula_searches_dir,
     resolve_campaign_root_from_args,
     resolve_go_searches_dir,
 )
@@ -119,7 +120,7 @@ class RunTSContext:
     composition: list[str]
     system_type: SystemType
     ts_params: dict[str, Any]
-    ts_base: dict[str, Any]
+    ts_base: dict[str, Any] | None
     ts_kwargs: dict[str, Any]
     seed: int | None
     verbosity: int
@@ -135,7 +136,6 @@ class _GOTSPreamble:
     go_mat: dict[str, Any]
     ts_mat: dict[str, Any]
     seed: int | None
-    go_prep: dict[str, Any]
     ts_kwargs: dict[str, Any]
 
 
@@ -144,9 +144,23 @@ class _TSPreamble:
     system_type: SystemType
     resolved_surface: SurfaceSystemConfig | None
     ts_mat: dict[str, Any]
-    ts_base: dict[str, Any]
+    ts_base: dict[str, Any] | None
     seed: int | None
     ts_kwargs: dict[str, Any]
+
+
+@contextmanager
+def _runner_boundary(verbosity: int) -> Generator[None, None, None]:
+    """Configure runtime & logging and log any ``SCGOValidationError`` uniformly."""
+    from scgo import configure
+
+    configure()
+    try:
+        configure_logging(verbosity)
+        yield
+    except SCGOValidationError as exc:
+        _log_validation_error(exc)
+        raise
 
 
 def _optimizer_write_timing_json_enabled(params: dict[str, Any]) -> bool:
@@ -317,6 +331,37 @@ def _resolve_go_then_ts_surface(
     return resolved
 
 
+def _resolve_adsorbate_composition_for_params(
+    composition: CompositionInput,
+    *,
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None,
+    params: Mapping[str, Any] | None,
+    adsorbates: AdsorbatesInput | None,
+    context: str,
+    connectivity_params: Mapping[str, Any] | None = None,
+) -> tuple[AdsorbateDefinition | None, list[Atoms] | None, list[str]]:
+    """Resolve core/adsorbate composition against validated system and params."""
+    policy = get_system_policy(system_type)
+    comp = _as_composition(composition, allow_empty=policy.slab_is_search_target)
+    preset_ads = (
+        extract_adsorbate_definition_from_params(params)
+        if adsorbates is None and params is not None
+        else None
+    )
+    conn_src = connectivity_params if connectivity_params is not None else params
+    return resolve_adsorbate_run_composition(
+        system_type=system_type,
+        composition=comp,
+        adsorbates=adsorbates,
+        preset_adsorbate_definition=preset_ads,
+        context=context,
+        connectivity_factor=_connectivity_for_adsorbate_inputs(
+            conn_src, surface_config
+        ),
+    )
+
+
 def _prepare_run_context(
     composition: CompositionInput,
     *,
@@ -339,23 +384,13 @@ def _prepare_run_context(
         params=params,
         context=context,
     )
-    policy = get_system_policy(st)
-    allow_empty = policy.slab_is_search_target
-    comp = _as_composition(composition, allow_empty=allow_empty)
-    preset_ads = (
-        extract_adsorbate_definition_from_params(params)
-        if adsorbates is None and params is not None
-        else None
-    )
-    ads_def, ads_template, full_comp = resolve_adsorbate_run_composition(
+    ads_def, ads_template, full_comp = _resolve_adsorbate_composition_for_params(
+        composition,
         system_type=st,
-        composition=comp,
+        surface_config=resolved_surface,
+        params=params,
         adsorbates=adsorbates,
-        preset_adsorbate_definition=preset_ads,
         context=context,
-        connectivity_factor=_connectivity_for_adsorbate_inputs(
-            params, resolved_surface
-        ),
     )
     params_prep = _with_surface_on_params(params, surface_config=resolved_surface)
     return st, params_prep, ads_def, ads_template, full_comp, resolved_surface
@@ -398,6 +433,29 @@ def _require_top_level_surface_consistency(
         )
 
 
+def _validate_and_merge_cluster_adsorbate_config(
+    go_ca: Any,
+    ts_ca: Any,
+) -> ClusterAdsorbateConfig | None:
+    """Validate optional GO/TS ``cluster_adsorbate_config`` values and return the merged config."""
+    if go_ca is not None and not isinstance(go_ca, ClusterAdsorbateConfig):
+        raise SCGOValidationError(
+            "go_params['cluster_adsorbate_config'] must be a ClusterAdsorbateConfig "
+            f"or None, got {type(go_ca).__name__}."
+        )
+    if ts_ca is not None and not isinstance(ts_ca, ClusterAdsorbateConfig):
+        raise SCGOValidationError(
+            "ts_params['cluster_adsorbate_config'] must be a ClusterAdsorbateConfig "
+            f"or None, got {type(ts_ca).__name__}."
+        )
+    if go_ca is not None and ts_ca is not None and go_ca != ts_ca:
+        raise SCGOValidationError(
+            "go_params['cluster_adsorbate_config'] and "
+            "ts_params['cluster_adsorbate_config'] must match when both are set."
+        )
+    return go_ca if go_ca is not None else ts_ca
+
+
 def _validate_go_ts_param_coherence(
     *,
     go_prepared: dict[str, Any],
@@ -436,6 +494,10 @@ def _validate_go_ts_param_coherence(
             "GO/TS coherence error: go_params['freeze_core_geometry']=True "
             "cannot be paired with ts_params['ts_target_mode']='nanoparticle_restructuring'."
         )
+    _validate_and_merge_cluster_adsorbate_config(
+        go_prepared.get("cluster_adsorbate_config"),
+        ts_params.get("cluster_adsorbate_config"),
+    )
 
 
 def _merge_adsorbate_context_into_params(
@@ -446,22 +508,6 @@ def _merge_adsorbate_context_into_params(
     out = _copy_params(base)
     out.update({k: v for k, v in kwargs.items() if v is not None})
     return out
-
-
-def _coerce_ts_for_runner(
-    ts_params: dict[str, Any] | None,
-    *,
-    fn_name: str,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-) -> dict[str, Any]:
-    if not ts_params:
-        raise SCGOValidationError(
-            f"ts_params is required for {fn_name}. Build with get_ts_search_params(...)."
-        )
-    return coerce_ts_params_to_runner_kwargs(
-        ts_params, system_type=system_type, surface_config=surface_config
-    )
 
 
 def _resolve_go_params(
@@ -607,6 +653,46 @@ def resolve_workflow_seed(
     return next(iter(values))
 
 
+def _resolve_campaign_compositions(
+    compositions: Iterable[CompositionInput],
+    *,
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None,
+    params: Mapping[str, Any] | None,
+    adsorbates: AdsorbatesInput | None,
+    context: str,
+    connectivity_params: Mapping[str, Any] | None = None,
+) -> tuple[
+    list[list[str]],
+    list[tuple[AdsorbateDefinition | None, Atoms | list[Atoms] | None]],
+]:
+    """Expand and validate campaign compositions + per-composition adsorbate tuples."""
+    preset_ads = (
+        extract_adsorbate_definition_from_params(params)
+        if adsorbates is None and params is not None
+        else None
+    )
+    conn_src = connectivity_params if connectivity_params is not None else params
+    conn_factor = _connectivity_for_adsorbate_inputs(conn_src, surface_config)
+    allow_empty = get_system_policy(system_type).slab_is_search_target
+    full_compositions: list[list[str]] = []
+    composition_adsorbate: list[
+        tuple[AdsorbateDefinition | None, Atoms | list[Atoms] | None]
+    ] = []
+    for item in _as_composition_list(compositions, allow_empty=allow_empty):
+        ads_def, ads_temp, full_comp = resolve_adsorbate_run_composition(
+            system_type=system_type,
+            composition=item,
+            adsorbates=adsorbates,
+            preset_adsorbate_definition=preset_ads,
+            context=context,
+            connectivity_factor=conn_factor,
+        )
+        full_compositions.append(full_comp)
+        composition_adsorbate.append((ads_def, ads_temp))
+    return full_compositions, composition_adsorbate
+
+
 def _reject_system_keys(
     params: Mapping[str, Any], *, context: str, kind: str = "go"
 ) -> None:
@@ -615,7 +701,7 @@ def _reject_system_keys(
     Top-level ``surface_config`` in params is allowed; only ``system_type`` remains
     forbidden here.
     """
-    if params.get("system_type") is not None:
+    if "system_type" in params:
         guidance = "Use the run function argument instead."
         if kind == "ts":
             guidance = (
@@ -664,14 +750,7 @@ def _prepare_run_go_context(
         surface_config=resolved_surface,
         params=eff_params,
     )
-    # ``run_go``'s ``output_dir`` *is* the ``{path_key}_searches`` directory; the
-    # shared campaign root is its parent.
-    campaign_root = resolve_campaign_root_from_args(output_dir, path_key=path_key)
-    searches_dir = str(
-        resolve_go_searches_dir(output_dir, path_key)
-        if output_dir is not None
-        else formula_searches_dir(campaign_root, path_key)
-    )
+    searches_dir = str(resolve_go_searches_dir(output_dir, path_key))
     return RunGOContext(
         composition=comp,
         system_type=st,
@@ -708,30 +787,14 @@ def _prepare_run_go_campaign_context(
     )
     params_prep = _with_surface_on_params(params, surface_config=resolved_surface)
     eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=params)
-    preset_ads_def = (
-        extract_adsorbate_definition_from_params(params_prep)
-        if adsorbates is None
-        else None
+    full_compositions, composition_adsorbate = _resolve_campaign_compositions(
+        compositions,
+        system_type=st,
+        surface_config=resolved_surface,
+        params=params_prep,
+        adsorbates=adsorbates,
+        context="run_go_campaign",
     )
-    full_compositions: list[list[str]] = []
-    composition_adsorbate: list[
-        tuple[AdsorbateDefinition | None, Atoms | list[Atoms] | None]
-    ] = []
-    allow_empty = get_system_policy(st).slab_is_search_target
-    for composition_item in _as_composition_list(compositions, allow_empty=allow_empty):
-        ads_def, ads_temp, full_comp = resolve_adsorbate_run_composition(
-            system_type=st,
-            composition=composition_item,
-            adsorbates=adsorbates,
-            preset_adsorbate_definition=preset_ads_def,
-            context="run_go_campaign",
-            connectivity_factor=_connectivity_for_adsorbate_inputs(
-                params_prep, resolved_surface
-            ),
-        )
-        full_compositions.append(full_comp)
-        composition_adsorbate.append((ads_def, ads_temp))
-    out_path = _resolved_path(output_dir)
     first_ads, _first_temp = composition_adsorbate[0]
     campaign_path_key = resolve_run_path_key(
         full_compositions[0],
@@ -740,8 +803,8 @@ def _prepare_run_go_campaign_context(
         surface_config=resolved_surface,
         params=params_prep,
     )
-    campaign_root = str(
-        resolve_campaign_root_from_args(output_dir, path_key=campaign_path_key)
+    campaign_root_path = resolve_campaign_root_from_args(
+        output_dir, path_key=campaign_path_key
     )
     return RunGOCampaignContext(
         compositions=full_compositions,
@@ -750,10 +813,10 @@ def _prepare_run_go_campaign_context(
         seed=eff_seed,
         run_id=run_id,
         clean=clean,
-        output_dir=out_path,
+        output_dir=campaign_root_path if output_dir is not None else None,
         verbosity=verbosity,
         calculator_for_global_optimization=calculator_for_global_optimization,
-        output_summary_dir=campaign_root,
+        output_summary_dir=str(campaign_root_path),
         composition_adsorbate=composition_adsorbate,
     )
 
@@ -779,15 +842,14 @@ def _prepare_go_ts_preamble(
         ts_params=ts_params,
     )
     eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=go_mat, ts_params=ts_mat)
-    go_prep = _with_surface_on_params(go_mat, surface_config=resolved_surface)
     _validate_go_ts_param_coherence(
-        go_prepared=go_prep,
+        go_prepared=go_mat,
         ts_params=ts_mat,
         system_type=st,
         surface_config=resolved_surface,
     )
-    ts_kwargs = _coerce_ts_for_runner(
-        ts_mat, fn_name=context, system_type=st, surface_config=resolved_surface
+    ts_kwargs = coerce_ts_params_to_runner_kwargs(
+        ts_mat, system_type=st, surface_config=resolved_surface
     )
     return _GOTSPreamble(
         system_type=st,
@@ -795,7 +857,6 @@ def _prepare_go_ts_preamble(
         go_mat=go_mat,
         ts_mat=ts_mat,
         seed=eff_seed,
-        go_prep=go_prep,
         ts_kwargs=ts_kwargs,
     )
 
@@ -807,6 +868,7 @@ def _prepare_ts_preamble(
     surface_config: SurfaceSystemConfig | None,
     ts_params: Mapping[str, Any] | None,
     seed: int | None,
+    verbosity: int = 1,
 ) -> _TSPreamble:
     """Resolve and validate TS params. Callers own adsorbate composition."""
     st = _require_system_type(system_type, context)
@@ -817,12 +879,14 @@ def _prepare_ts_preamble(
     ts_mat = _resolve_ts_params(
         ts_params, system_type=st, surface_config=resolved_surface
     )
-    ts_base = initialize_ts_params(
-        None, system_type=st, surface_config=resolved_surface
+    ts_base = (
+        initialize_ts_params(None, system_type=st, surface_config=resolved_surface)
+        if verbosity > 0
+        else None
     )
     eff_seed = resolve_workflow_seed(seed_kw=seed, ts_params=ts_mat)
-    ts_kwargs = _coerce_ts_for_runner(
-        ts_mat, fn_name=context, system_type=st, surface_config=resolved_surface
+    ts_kwargs = coerce_ts_params_to_runner_kwargs(
+        ts_mat, system_type=st, surface_config=resolved_surface
     )
     ts_kwargs.pop("system_type", None)
     return _TSPreamble(
@@ -860,25 +924,16 @@ def _prepare_run_go_ts_context(
     )
     st = prepared.system_type
     resolved_surface = prepared.resolved_surface
-    policy = get_system_policy(st)
-    core_comp = _as_composition(composition, allow_empty=policy.slab_is_search_target)
-    preset_ads = (
-        extract_adsorbate_definition_from_params(prepared.go_mat)
-        if adsorbates is None
-        else None
-    )
-    ads_def, ads_temp, comp = resolve_adsorbate_run_composition(
+    ads_def, ads_temp, comp = _resolve_adsorbate_composition_for_params(
+        composition,
         system_type=st,
-        composition=core_comp,
+        surface_config=resolved_surface,
+        params=prepared.go_mat,
         adsorbates=adsorbates,
-        preset_adsorbate_definition=preset_ads,
         context=context_name,
-        connectivity_factor=_connectivity_for_adsorbate_inputs(
-            prepared.go_prep, resolved_surface
-        ),
     )
     go_local = _merge_adsorbate_context_into_params(
-        prepared.go_prep,
+        prepared.go_mat,
         adsorbate_definition=ads_def,
         adsorbate_fragment_template=ads_temp,
     )
@@ -922,8 +977,9 @@ def _prepare_run_ts_search_context(
         surface_config=surface_config,
         ts_params=ts_params,
         seed=seed,
+        verbosity=verbosity,
     )
-    _, _, ads_def, _, comp, _ = _prepare_run_context(
+    ads_def, _, comp = _resolve_adsorbate_composition_for_params(
         composition,
         system_type=prepared.system_type,
         surface_config=prepared.resolved_surface,

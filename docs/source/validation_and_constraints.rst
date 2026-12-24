@@ -29,9 +29,15 @@ Surface systems (``surface_cluster`` and the ``*_adsorbate`` variants) require
 connectivity and slab contact for each mobile subgroup, through
 :func:`~scgo.system_types.validate_connectivity_policy`.
 
-The bare ``surface`` type skips the supported-deposit connectivity gate. It
-still checks the slab-prefix layout through
-:func:`~scgo.surface.partition.validate_slab_search_config`.
+The bare ``surface`` type checks the slab-prefix layout through
+:func:`~scgo.surface.partition.validate_slab_search_config` and always enforces
+MIC steric clash checks (``BLMIN_RATIO_DEFAULT = 0.7``), even when all slab
+atoms are fixed. On mobile-top-layer prefix slabs,
+:func:`~scgo.system_types.validate_structure_for_system_type` automatically
+infers ``n_slab_deposit = part.n_fixed`` (even when callers pass
+``n_slab_deposit=None``) so the mobile top layer(s) are checked against the
+frozen bottom prefix via
+:func:`~scgo.surface.validation.validate_supported_cluster_deposit`.
 
 All global optimizers use the same validation rule set when a ``system_type`` is
 supplied. Placement uses looser steric floors than the final check, so the
@@ -106,10 +112,18 @@ After global optimization,
 deduplicated unique candidates before the Hessian/vibration check. See
 :doc:`/uniqueness`. Surface candidates are checked against the prepared slab
 search config when the slab is the search target, and the frozen bottom-layer
-prefix is passed as the deposit boundary (``n_slab_deposit``) so a detached /
-migrated search-mobile sheet is rejected exactly like at GA storage time. The
-basin-hopping inline gates apply the same deposit-aware boundary to the relaxed
-seed and every trial.
+prefix is used as the deposit boundary (``n_slab_deposit``) — automatically
+inferred as ``part.n_fixed`` on mobile-top-layer prefix slabs even when callers
+pass ``n_slab_deposit=None`` — so a detached / migrated search-mobile sheet is
+rejected at every gate (GA, basin hopping, and post-GO).
+
+For ``surface_adsorbate`` with mobile top slab layers, validation runs in **two
+physical stages**: first checking the mobile top slab layer(s) against the
+frozen slab prefix (interlayer vdW stacking on layered crystals, covalent on
+metals), and then checking the adsorbate fragment(s) against the full slab
+including the relaxed top layer (penetration relative to the actual top layer,
+fragment integrity, and species-aware Alvarez vdW stacking or covalent
+adsorbate–surface contact).
 
 .. note::
 
@@ -175,11 +189,8 @@ alignment (not gas Kabsch):
   still wrap by minimum image. Discrete 2D Bravais :math:`SL_2(\mathbb{Z})`
   proper rotations (plus nonsymmorphic sublattice fractional shifts, centered
   on the circular fractional slab reference) validated on slab atoms then
-  compete, scored alongside Kabsch when ``neb_surface_lattice_rotation`` is on.
-  Policy defaults keep continuous in-plane Kabsch off across all surface system
-  types; the runner AND-gates the knob so an explicit ``True`` cannot re-enable
-  it when the policy default is off. In-plane Kabsch overlays both centers of
-  mass and leaves the surface-normal offset.
+  compete; continuous in-plane Kabsch is never applied on periodic slabs so
+  supported-cluster registry and covalent slab boundaries stay intact.
 - Continuous :math:`\mathbb{R}^3` unwrapping of intact mobile moieties, lone
   adatoms, and unfixed top-layer slab atoms into the reactant frame
   (:func:`~scgo.ts_search.neb_surface.consistent_product_positions`), paired
@@ -197,10 +208,11 @@ NEB pre-screen gates
 
 Before any NEB optimization,
 :func:`~scgo.ts_search.transition_state.validate_initial_neb_path` runs for
-every system type.
+every system type, and
 :func:`~scgo.ts_search.transition_state.validate_initial_neb_energy_profile`
-runs only when ``max_endpoint_mismatch`` is set (bare ``gas_cluster`` leaves it
-``None``):
+runs whenever any energy-profile or mismatch threshold
+(``max_endpoint_mismatch``, ``min_saddle_prominence``, or
+``neb_max_spurious_barrier``) is set:
 
 - ``validate_initial_neb_path`` always checks that the aligned endpoints are
   actually distinct (maximum mobile displacement at least
@@ -211,10 +223,10 @@ runs only when ``max_endpoint_mismatch`` is set (bare ``gas_cluster`` leaves it
   ``neb_prescreen_clash_distance`` times its covalent sum).
   An upper aligned endpoint-displacement gate also runs when
   ``max_endpoint_mismatch`` is set.
-- ``validate_initial_neb_energy_profile`` runs only when
-  ``max_endpoint_mismatch`` is set (barrier cap ``neb_max_spurious_barrier``;
-  drift and ``min_saddle_prominence`` checks when endpoint energies are
-  available).
+- ``validate_initial_neb_energy_profile`` checks the barrier cap
+  (``neb_max_spurious_barrier``) plus endpoint drift and
+  ``min_saddle_prominence`` when endpoint energies are available, on both
+  serial and parallel backends (including bare ``gas_cluster``).
 
 Per-system-type defaults:
 
@@ -231,7 +243,7 @@ Per-system-type defaults:
      - 0.4
      - 0.05
      - 8.0
-     - ``None`` (clash always; energy-profile skipped unless ``max_endpoint_mismatch`` is set)
+     - ``None`` (clash and energy-profile screens active; upper displacement cap disabled)
    * - Surface cluster
      - 0.4
      - 0.05
@@ -338,9 +350,17 @@ Adsorbate rigidity
 
 ``freeze_adsorbate_internal_geometry`` triggers
 :func:`~scgo.cluster_adsorbate.constraints.attach_adsorbate_internal_geometry_constraints`,
-which appends one multi-pair ``FixBondLengths`` per fragment. Those constraints
-survive slab re-freezing. On batched TorchSim GPU relaxations and NEB runs,
-ASE ``FixBondLengths`` is mapped to
+which attaches **one** combined ``FixBondLengths`` across all adsorbate
+fragments (replacing any prior ``FixBondLengths`` while preserving ``FixAtoms``
+and other constraint types). Per fragment, it selects a **full-row-rank greedy
+shortest-first independent distance basis** (``3n - 6`` pairs for non-planar 3D
+fragments, ``2n - 3`` for planar ``n >= 4``, and ``n - 1`` for linear
+``n >= 3``) so covalent bonds are prioritized and SHAKE avoids singular or
+redundant constraints. Note that collinear bending (linear ``n >= 3``) and
+planar out-of-plane modes (planar ``n >= 4``) have zero first-order distance
+gradient and therefore are not frozen to first order by pairwise distance
+constraints alone. Those constraints survive slab re-freezing. On batched
+TorchSim GPU relaxations and NEB runs, ASE ``FixBondLengths`` is mapped to
 :class:`~scgo.calculators.torchsim_constraints.TorchSimFixBondLengths`, which
 enforces coupled bond lengths via convergent iterative SHAKE (Newton-PCG
 Lagrange multipliers) and RATTLE force projection while honoring ``FixAtoms``

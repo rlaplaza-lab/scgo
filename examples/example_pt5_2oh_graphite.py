@@ -33,9 +33,6 @@ def _resolve_output_stem() -> str:
     )
 
 
-# Adsorbate bands are expensive (7 images, two-stage climb); keep the cap
-# moderate but high enough that the 8 eV IDPP screen still leaves survivors.
-MAX_PAIRS = 8
 ADSORBATES = [
     Atoms(symbols=["O", "H"], positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]]),
     Atoms(symbols=["O", "H"], positions=[[2.2, 0.0, 0.0], [2.2, 0.0, 0.96]]),
@@ -48,7 +45,6 @@ def _build_go_params(surface_config: SurfaceSystemConfig) -> GLOptimizerParams:
         surface_config=surface_config,
         seed=SEED,
     )
-    go_params["connectivity_factor"] = 1.8
     go_params["optimizer_params"]["ga"].update(
         {
             "write_timing_json": True,
@@ -66,8 +62,6 @@ def _build_ts_params(surface_config: SurfaceSystemConfig) -> dict:
         surface_config=surface_config,
         seed=SEED,
     )
-    ts_params["max_pairs"] = MAX_PAIRS
-    ts_params["connectivity_factor"] = 1.8
     ts_params["write_timing_json"] = True
     return ts_params
 

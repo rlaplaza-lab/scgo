@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import FrozenInstanceError
 from typing import Any
 
+import numpy as np
 import pytest
 from ase import Atoms
 
@@ -217,3 +218,24 @@ def test_validate_adsorbate_definition_keeps_gas_cores_valid() -> None:
         ),
         context="test",
     )
+
+
+def test_adsorbate_definition_isolation_and_np_int64() -> None:
+    core = ["Pt", "Pt"]
+    ads = ["C", "O"]
+    lengths: list[Any] = [np.int64(2)]
+    defn = AdsorbateDefinition(
+        core_symbols=core,
+        adsorbate_symbols=ads,
+        adsorbate_fragment_lengths=lengths,
+        fragment_anchor_index=np.int64(0),  # type: ignore[arg-type]
+    )
+    core.append("Au")
+    ads.append("H")
+    lengths.append(np.int64(1))
+    assert defn.core_symbols == ["Pt", "Pt"]
+    assert defn.adsorbate_symbols == ["C", "O"]
+    assert defn.adsorbate_fragment_lengths == [2]
+    assert defn.fragment_anchor_index == 0
+    assert type(defn.adsorbate_fragment_lengths[0]) is int
+    assert type(defn.fragment_anchor_index) is int

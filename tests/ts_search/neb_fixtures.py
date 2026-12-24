@@ -2,19 +2,101 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
+from ase.calculators.singlepoint import SinglePointCalculator
 
+from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
 from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
 from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
+from scgo.metadata.atoms import set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.system_types import AdsorbateDefinition
 from scgo.ts_search import transition_state_run as ts_run_mod
 from scgo.utils.ts_runner_kwargs import NebRunConfig
+
+
+class StubNebRelaxer:
+    """Configurable ``TorchSimBatchRelaxer`` stand-in for NEB/TS unit tests."""
+
+    def __init__(
+        self,
+        *,
+        sp_energy: float | Callable[[Atoms], float] = 0.0,
+        endpoint_energy: float = 0.0,
+        interior_energy: float = 0.0,
+        final_fmax: float = 0.0,
+        steps_taken: int = 1,
+        force_calls: int = 2,
+        assert_steps_zero: bool = False,
+        **_ignored: Any,
+    ) -> None:
+        self._sp_energy = sp_energy
+        self._endpoint_energy = float(endpoint_energy)
+        self._interior_energy = float(interior_energy)
+        self._final_fmax = float(final_fmax)
+        self._steps_taken = int(steps_taken)
+        self._force_calls = int(force_calls)
+        self._assert_steps_zero = bool(assert_steps_zero)
+        self.sp_calls = 0
+        self.sp_batch_sizes: list[int] = []
+        self.neb_calls: list[dict[str, Any]] = []
+
+    def relax_batch(
+        self, atoms_list: list[Atoms], steps: int = 0
+    ) -> list[tuple[float, Atoms]]:
+        if self._assert_steps_zero:
+            assert steps == 0
+        self.sp_calls += 1
+        self.sp_batch_sizes.append(len(atoms_list))
+        out: list[tuple[float, Atoms]] = []
+        for a in atoms_list:
+            ra = a.copy()
+            ra.arrays["forces"] = np.zeros((len(a), 3))
+            energy = (
+                float(self._sp_energy(a))
+                if callable(self._sp_energy)
+                else float(self._sp_energy)
+            )
+            out.append((energy, ra))
+        return out
+
+    def relax_neb_bands(
+        self, bands: list[list[Atoms]], **kwargs: Any
+    ) -> list[NebBandRelaxOutput]:
+        self.neb_calls.append({"n_bands": len(bands), **kwargs})
+        outs: list[NebBandRelaxOutput] = []
+        for band in bands:
+            imgs: list[Atoms] = []
+            energies: list[float] = []
+            for idx, img in enumerate(band):
+                e = (
+                    self._interior_energy
+                    if 0 < idx < len(band) - 1
+                    else self._endpoint_energy
+                )
+                c = img.copy()
+                c.calc = SinglePointCalculator(c, energy=e)
+                set_tags(c, potential_energy=e, raw_score=-e)
+                imgs.append(c)
+                energies.append(e)
+            outs.append(
+                NebBandRelaxOutput(
+                    images=imgs,
+                    energies=energies,
+                    converged=True,
+                    final_fmax=self._final_fmax,
+                    steps_taken=self._steps_taken,
+                    force_calls=self._force_calls,
+                )
+            )
+        return outs
 
 
 def _gas_neb_cfg(**overrides) -> NebRunConfig:
@@ -31,7 +113,6 @@ def _gas_neb_cfg(**overrides) -> NebRunConfig:
         "neb_interpolation_mic": False,
         "neb_tangent_method": DEFAULT_NEB_TANGENT_METHOD,
         "neb_surface_cell_remap": True,
-        "neb_surface_lattice_rotation": False,
         "neb_surface_max_lattice_shift": 1,
         "n_slab": 0,
         "n_core_mobile": None,

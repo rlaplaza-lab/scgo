@@ -428,3 +428,46 @@ def test_analyze_and_symmetrize_reject_nonfinite_and_invalid_tol() -> None:
 def test_decode_point_group_subgroups_tuple_and_whitespace() -> None:
     assert decode_point_group_subgroups(("C1", " C2v ", "")) == ["C1", "C2v"]
     assert decode_point_group_subgroups(" C1 , Cs , C2v ") == ["C1", "Cs", "C2v"]
+
+
+def test_symmetrize_escalates_past_incomplete_order_boundary() -> None:
+    """Boundary tolerances yielding an incomplete group order must advance the ladder."""
+    c2v_pt8 = Atoms(
+        "Pt8",
+        positions=[
+            [1.35, 0.0, 1.30],
+            [-1.35, 0.0, 1.30],
+            [0.0, 1.35, 0.0],
+            [0.0, -1.35, 0.0],
+            [1.35, 0.0, -1.30],
+            [-1.35, 0.0, -1.30],
+            [0.0, 1.95, 2.15],
+            [0.0, -1.95, 2.15],
+        ],
+    )
+    near_c2v = c2v_pt8.copy()
+    near_c2v.set_positions(
+        near_c2v.get_positions()
+        + np.random.default_rng(13).normal(scale=0.001, size=near_c2v.positions.shape)
+    )
+    assert analyze_cluster_symmetry(near_c2v, tol=1e-3).point_group == "C1"
+
+    rewritten, rms, sym = symmetrize_cluster_core(
+        near_c2v, point_group="C2v", tol=1e-3, rmsd_max=0.05
+    )
+    assert sym.point_group == "C2v"
+    assert sym.order >= 4
+    assert 0.0 < rms <= 0.05
+    assert analyze_cluster_symmetry(rewritten, tol=1e-6).point_group == "C2v"
+
+
+def test_symmetrize_cluster_core_linear_dinfh_to_d2h() -> None:
+    lin = Atoms(
+        "Pt3",
+        positions=[[-2.5, 0.0, 0.0], [0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        cell=[16.0, 16.0, 16.0],
+    )
+    sym_atoms, rms, sym_info = symmetrize_cluster_core(lin, point_group="D2h", tol=0.05)
+    assert len(sym_atoms) == 3
+    assert rms < 1e-6
+    assert sym_info.point_group == "Dinfh"

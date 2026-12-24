@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import numpy as np
+from ase import Atoms
 
 from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.geometry_math import in_plane_mic_distance_sq
 from scgo.utils.validation import validate_surface_normal_axis
 
 _LAYER_CLUSTER_THRESHOLD_ANG = 0.4
+_EXPOSED_OCCLUSION_NN_FRACTION = 0.72
+_EXPOSED_OCCLUSION_DZ_A = -0.30
+_EXPOSED_DEFAULT_NN_A = 2.5
+_COLLINEAR_IN_PLANE_TOL_A = 0.25
+
+
+def effective_layer_cluster_threshold(
+    override: float | str | None,
+    default: float | str | None,
+) -> float | str | None:
+    """Return ``default`` when ``override`` is ``None``/``'auto'``, else ``override``."""
+    return default if is_auto_sentinel(override, include_none=True) else override
 
 
 def resolve_layer_cluster_threshold(
@@ -21,13 +36,12 @@ def resolve_layer_cluster_threshold(
         raise SCGOValidationError(
             f"layer_cluster_threshold_ang must be a positive float, 'auto', or None, got {threshold!r}."
         )
-    if is_auto_sentinel(threshold, include_none=True):
+    if threshold is None or is_auto_sentinel(threshold, include_none=True):
         return None
     if isinstance(threshold, str):
         raise SCGOValidationError(
             f"layer_cluster_threshold_ang must be a positive float, 'auto', or None, got {threshold!r}."
         )
-    assert threshold is not None
     val = float(threshold)
     if not math.isfinite(val) or val <= 0.0:
         raise SCGOValidationError(
@@ -49,14 +63,16 @@ def _adaptive_interlayer_threshold(sorted_coord: np.ndarray) -> float:
         return max(0.25, 0.5 * val) if val >= 0.6 else _LAYER_CLUSTER_THRESHOLD_ANG
 
     ordered_gaps = np.sort(significant)
-    # Largest relative jump among genuine interlayer candidates (>= 0.55 Å)
-    # separates intra-layer rumpling/buckling from interlayer spacing without
-    # getting fooled by sub-0.05 Å numerical noise.
-    ratios = ordered_gaps[1:] / np.maximum(ordered_gaps[:-1], 0.08)
+    # Use a 0.25 Å denominator floor so small intra-layer coordinate noise
+    # (e.g. 0.06 Å) cannot manufacture an artificially large ratio against
+    # genuine intra-layer rumpling (~0.60 Å) and outscore the true interlayer
+    # jump (~2.2 Å). When multiple bimodal jumps qualify, prefer the highest
+    # separator so interlayer spacing wins over intra-layer sub-buckling.
+    ratios = ordered_gaps[1:] / np.maximum(ordered_gaps[:-1], 0.25)
     valid_mask = (ratios >= 2.2) & (ordered_gaps[1:] >= 0.55)
     if bool(np.any(valid_mask)):
         valid_indices = np.flatnonzero(valid_mask)
-        best_split = int(valid_indices[int(np.argmax(ratios[valid_indices]))])
+        best_split = int(valid_indices[-1])
         intra_max = float(ordered_gaps[best_split])
         inter_min = float(ordered_gaps[best_split + 1])
         return float(np.clip(np.sqrt(intra_max * inter_min), 0.25, 0.85 * inter_min))
@@ -67,6 +83,22 @@ def _adaptive_interlayer_threshold(sorted_coord: np.ndarray) -> float:
     return _LAYER_CLUSTER_THRESHOLD_ANG
 
 
+def _select_layer_indices(
+    layers: list[np.ndarray],
+    n_slab: int,
+    *,
+    n_layers: int,
+    from_top: bool,
+) -> set[int]:
+    """Slice ``n_layers`` from top or bottom of clustered layer index arrays."""
+    if n_layers < 1 or n_slab == 0:
+        return set()
+    if len(layers) <= n_layers:
+        return set(range(n_slab))
+    selected = layers[-n_layers:] if from_top else layers[:n_layers]
+    return {int(idx) for layer in selected for idx in layer}
+
+
 def resolve_slab_mobile_or_fixed_indices(
     positions: np.ndarray,
     axis: int,
@@ -74,6 +106,8 @@ def resolve_slab_mobile_or_fixed_indices(
     n_relax_top_slab_layers: int | None = None,
     n_fix_bottom_slab_layers: int | None = None,
     threshold: float | str | None = None,
+    validate_bounds: bool = False,
+    context: str = "",
 ) -> tuple[set[int], set[int]]:
     """Return ``(fixed_indices, mobile_indices)`` for a slab layer policy.
 
@@ -81,48 +115,45 @@ def resolve_slab_mobile_or_fixed_indices(
     ``n_fix_bottom_slab_layers`` and treat the remainder as mobile.
     """
     validate_surface_normal_axis(axis)
-    n_slab = len(positions)
-    if n_relax_top_slab_layers is not None:
-        mobile = _layer_indices_by_clustering(
-            positions,
-            axis,
-            n_layers=int(n_relax_top_slab_layers),
-            from_top=True,
-            threshold=threshold,
-        )
-        return set(range(n_slab)) - mobile, set(mobile)
-    if n_fix_bottom_slab_layers is None:
+    if n_relax_top_slab_layers is None and n_fix_bottom_slab_layers is None:
         raise SCGOValidationError(
             "One of n_relax_top_slab_layers or n_fix_bottom_slab_layers must be set"
         )
-    fixed = _layer_indices_by_clustering(
-        positions,
-        axis,
-        n_layers=int(n_fix_bottom_slab_layers),
+    n_slab = len(positions)
+    layers = _cluster_slab_layers(positions, axis, threshold=threshold)
+    if validate_bounds:
+        validate_slab_layer_count_bounds(
+            len(layers),
+            n_relax_top_slab_layers=n_relax_top_slab_layers,
+            n_fix_bottom_slab_layers=n_fix_bottom_slab_layers,
+            context=context,
+        )
+    if n_relax_top_slab_layers is not None:
+        mobile = _select_layer_indices(
+            layers, n_slab, n_layers=int(n_relax_top_slab_layers), from_top=True
+        )
+        return set(range(n_slab)) - mobile, mobile
+    fixed = _select_layer_indices(
+        layers,
+        n_slab,
+        n_layers=int(n_fix_bottom_slab_layers),  # type: ignore[arg-type]
         from_top=False,
-        threshold=threshold,
     )
-    return set(fixed), set(range(n_slab)) - fixed
+    return fixed, set(range(n_slab)) - fixed
 
 
-def _layer_indices_by_clustering(
+def _cluster_slab_layers(
     positions: np.ndarray,
     axis: int,
     *,
-    n_layers: int,
-    from_top: bool,
-    threshold: float | str | None = None,
-) -> set[int]:
-    """Return atom indices in ``n_layers`` distinct coordinate layers along ``axis``.
-
-    Uses O(N log N) 1D single-linkage clustering along ``axis`` with adaptive
-    bimodal rumple-vs-interlayer gap detection when ``threshold`` is ``None`` or ``"auto"``.
-    """
+    threshold: float | str | None = "auto",
+) -> list[np.ndarray]:
+    """Partition slab atom indices into bottom-to-top coordinate layers along ``axis``."""
     validate_surface_normal_axis(axis)
     resolved_thresh = resolve_layer_cluster_threshold(threshold)
     n = len(positions)
-    if n_layers < 1 or n == 0:
-        return set()
+    if n == 0:
+        return []
 
     coord = np.asarray(positions, dtype=float)[:, axis]
     order = np.argsort(coord, kind="mergesort")
@@ -133,9 +164,208 @@ def _layer_indices_by_clustering(
         else resolved_thresh
     )
     split_points = np.flatnonzero(np.diff(sorted_coord) > eff_thresh) + 1
-    layers = np.split(order, split_points)
+    return [np.asarray(layer, dtype=int) for layer in np.split(order, split_points)]
 
-    if len(layers) <= n_layers:
-        return set(range(n))
-    selected = layers[-n_layers:] if from_top else layers[:n_layers]
-    return {int(idx) for layer in selected for idx in layer}
+
+def detect_slab_layer_count(
+    positions: np.ndarray,
+    axis: int,
+    *,
+    threshold: float | str | None = "auto",
+) -> int:
+    """Return the number of distinct slab coordinate layers along ``axis``."""
+    return len(_cluster_slab_layers(positions, axis, threshold=threshold))
+
+
+def validate_slab_layer_count_bounds(
+    n_detected_layers: int,
+    *,
+    n_relax_top_slab_layers: int | None = None,
+    n_fix_bottom_slab_layers: int | None = None,
+    context: str = "",
+) -> None:
+    """Ensure requested layer-split counts leave both fixed and mobile layers."""
+    if (
+        n_relax_top_slab_layers is not None
+        and n_relax_top_slab_layers >= n_detected_layers
+    ):
+        raise SCGOValidationError(
+            f"{context}n_relax_top_slab_layers={n_relax_top_slab_layers} must be "
+            f"< detected slab layer count ({n_detected_layers}). To leave all slab "
+            "atoms mobile, set fix_all_slab_atoms=False, "
+            "n_relax_top_slab_layers=None, n_fix_bottom_slab_layers=None "
+            "(or set fix_all_slab_atoms=True to freeze all slab atoms)."
+        )
+    if (
+        n_fix_bottom_slab_layers is not None
+        and n_fix_bottom_slab_layers >= n_detected_layers
+    ):
+        raise SCGOValidationError(
+            f"{context}n_fix_bottom_slab_layers={n_fix_bottom_slab_layers} must be "
+            f"< detected slab layer count ({n_detected_layers}). To freeze all slab "
+            "atoms, set fix_all_slab_atoms=True (or set fix_all_slab_atoms=False, "
+            "n_relax_top_slab_layers=None, n_fix_bottom_slab_layers=None to leave "
+            "all slab atoms mobile)."
+        )
+
+
+def top_slab_layer_indices(
+    positions: np.ndarray,
+    axis: int,
+    *,
+    threshold: float | str | None = "auto",
+    max_layer_span: float | None = None,
+    fallback_thickness: float | None = None,
+) -> list[int]:
+    """Return sorted atom indices of the top distinct slab layer along ``axis``.
+
+    Backed by ``_cluster_slab_layers`` so constraints, search partitions,
+    validation, and deposition share one canonical top-layer definition. When
+    ``max_layer_span`` is set and single-linkage clustering collapses an
+    amorphous/non-layered slab into a cluster spanning more than
+    ``max_layer_span``, falls back to atoms within ``fallback_thickness``
+    (defaulting to ``max_layer_span``) of the upper surface extreme.
+    """
+    layers = _cluster_slab_layers(positions, axis, threshold=threshold)
+    indices = sorted(
+        _select_layer_indices(layers, len(positions), n_layers=1, from_top=True)
+    )
+    if max_layer_span is not None and len(indices) > 1:
+        coords = np.asarray(positions, dtype=float)[:, axis]
+        if np.all(np.isfinite(coords)):
+            top_coords = coords[indices]
+            span = float(np.max(top_coords) - np.min(top_coords))
+            if span > float(max_layer_span):
+                band = float(
+                    fallback_thickness
+                    if fallback_thickness is not None
+                    else max_layer_span
+                )
+                if math.isfinite(band) and band >= 0.0:
+                    cutoff = float(np.max(coords)) - band
+                    return [int(i) for i in np.flatnonzero(coords >= cutoff)]
+    return indices
+
+
+def slab_top_layer_indices(
+    positions: np.ndarray,
+    symbols: Sequence[str],
+    axis: int,
+    *,
+    threshold: float | str | None = "auto",
+) -> list[int]:
+    """Return top-layer slab atom indices with covalent-span fallback.
+
+    Wraps :func:`top_slab_layer_indices` with the canonical covalent-band
+    fallback (``1.25 * covalent_surface_layer_thickness(symbols)``) so
+    validation and deposition share one top-layer selection rule.
+    """
+    from scgo.initialization.atomic_radii import covalent_surface_layer_thickness
+
+    if len(positions) == 0:
+        return []
+    cov_thickness = covalent_surface_layer_thickness(symbols)
+    return top_slab_layer_indices(
+        positions,
+        axis,
+        threshold=threshold,
+        max_layer_span=1.25 * cov_thickness if cov_thickness > 0.0 else None,
+        fallback_thickness=cov_thickness if cov_thickness > 0.0 else None,
+    )
+
+
+def _exposed_surface_atom_indices(slab: Atoms, axis: int) -> list[int]:
+    """Return slab atom indices unoccluded from above along ``axis`` (for stepped surfaces)."""
+    pos = slab.get_positions()
+    n = len(pos)
+    if n <= 1:
+        return list(range(n))
+    cell = slab.cell.array
+    pbc = slab.get_pbc()
+    d_xy_sq = in_plane_mic_distance_sq(
+        pos, pos, cell=cell, pbc=pbc, surface_normal_axis=axis
+    )
+    dz = pos[:, None, axis] - pos[None, :, axis]
+    d_3d_sq = d_xy_sq + dz * dz
+    np.fill_diagonal(d_3d_sq, np.inf)
+    nn_d = np.sqrt(np.min(d_3d_sq, axis=1))
+    d_nn = (
+        float(np.median(nn_d[np.isfinite(nn_d)]))
+        if np.any(np.isfinite(nn_d))
+        else _EXPOSED_DEFAULT_NN_A
+    )
+    occ_r_sq = (_EXPOSED_OCCLUSION_NN_FRACTION * d_nn) ** 2
+    occluded = np.any((dz < _EXPOSED_OCCLUSION_DZ_A) & (d_xy_sq < occ_r_sq), axis=1)
+    exposed = np.flatnonzero(~occluded).tolist()
+    return exposed if exposed else list(range(n))
+
+
+def validate_slab_layer_policy(
+    *,
+    fix_all_slab_atoms: bool,
+    n_fix_bottom_slab_layers: int | None,
+    n_relax_top_slab_layers: int | None,
+    prefix: str = "",
+) -> None:
+    """Validate mutually exclusive slab layer fixing/relaxing counts."""
+    pfx = f"{prefix}: " if prefix else ""
+    if n_fix_bottom_slab_layers is not None and n_fix_bottom_slab_layers < 1:
+        raise SCGOValidationError(
+            f"{pfx}n_fix_bottom_slab_layers must be >= 1, got {n_fix_bottom_slab_layers}"
+        )
+    if n_relax_top_slab_layers is not None and n_relax_top_slab_layers < 1:
+        raise SCGOValidationError(
+            f"{pfx}n_relax_top_slab_layers must be >= 1, got {n_relax_top_slab_layers}"
+        )
+    if fix_all_slab_atoms and n_relax_top_slab_layers is not None:
+        raise SCGOValidationError(
+            f"{pfx}n_relax_top_slab_layers is incompatible with fix_all_slab_atoms=True"
+        )
+    if fix_all_slab_atoms and n_fix_bottom_slab_layers is not None:
+        raise SCGOValidationError(
+            f"{pfx}n_fix_bottom_slab_layers is incompatible with fix_all_slab_atoms=True"
+        )
+    if n_fix_bottom_slab_layers is not None and n_relax_top_slab_layers is not None:
+        raise SCGOValidationError(
+            f"{pfx}set at most one of n_fix_bottom_slab_layers and "
+            "n_relax_top_slab_layers"
+        )
+
+
+def _is_collinear_in_plane(
+    pos: np.ndarray, axis: int, tol: float = _COLLINEAR_IN_PLANE_TOL_A
+) -> bool:
+    """True when points collapse onto a 1D line in the surface plane (RMS deviation < tol)."""
+    if len(pos) < 3:
+        return True
+    in_plane = [ax for ax in (0, 1, 2) if ax != axis]
+    pts = pos[:, in_plane]
+    if not np.all(np.isfinite(pts)):
+        return False
+    centered = pts - np.mean(pts, axis=0)
+    svals = np.linalg.svd(centered, compute_uv=False)
+    rms_perp = float(svals[-1]) / float(np.sqrt(len(pts)))
+    return rms_perp < tol
+
+
+def slab_exposed_top_layer_indices(
+    slab: Atoms,
+    axis: int,
+    *,
+    threshold: float | str | None = "auto",
+) -> list[int]:
+    """Return top-layer slab indices, falling back to unoccluded atoms on stepped surfaces."""
+    pos = slab.get_positions()
+    if len(pos) == 0:
+        return []
+    indices = slab_top_layer_indices(
+        pos,
+        slab.get_chemical_symbols(),
+        axis,
+        threshold=threshold,
+    )
+    if len(pos) >= 6 and _is_collinear_in_plane(pos[indices], axis):
+        exposed = _exposed_surface_atom_indices(slab, axis)
+        if len(exposed) > len(indices):
+            return exposed
+    return indices

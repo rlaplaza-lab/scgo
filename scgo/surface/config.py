@@ -13,6 +13,12 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+from scgo.surface.layers import (
+    detect_slab_layer_count,
+    resolve_layer_cluster_threshold,
+    validate_slab_layer_count_bounds,
+    validate_slab_layer_policy,
+)
 from scgo.surface.pbc import normalize_slab_pbc
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -20,8 +26,13 @@ from scgo.system_types.connectivity_factor import (
     format_connectivity_factor,
     normalize_connectivity_factor,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
-from scgo.utils.validation import validate_positive, validate_surface_normal_axis
+from scgo.utils.validation import (
+    validate_in_range,
+    validate_positive,
+    validate_surface_normal_axis,
+)
 
 logger = get_logger(__name__)
 
@@ -96,13 +107,15 @@ class SurfaceSystemConfig:
         ConnectivityFactorInput | NormalizedConnectivityFactor
     ) = CONNECTIVITY_FACTOR
     defect_bias_probability: float = 0.0
+    layer_cluster_threshold_ang: float | str | None = "auto"
 
     def __post_init__(self) -> None:
         # Copy slab so post-init pbc adjustments do not mutate a shared Atoms.
-        object.__setattr__(self, "slab", self.slab.copy())
+        object.__setattr__(self, "slab", copy_atoms(self.slab))
         object.__setattr__(self, "name", _validate_surface_name(self.name))
         slab = self.slab
         validate_surface_normal_axis(self.surface_normal_axis)
+        resolve_layer_cluster_threshold(self.layer_cluster_threshold_ang)
         if self.adsorption_height_min is not None:
             validate_positive(
                 "adsorption_height_min", self.adsorption_height_min, strict=True
@@ -131,11 +144,9 @@ class SurfaceSystemConfig:
         if len(slab) == 0:
             raise SCGOValidationError("slab must contain at least one atom")
 
-        if not (0.0 <= self.defect_bias_probability <= 1.0):
-            raise SCGOValidationError(
-                "defect_bias_probability must be in [0, 1], "
-                f"got {self.defect_bias_probability}"
-            )
+        validate_in_range(
+            "defect_bias_probability", self.defect_bias_probability, 0.0, 1.0
+        )
 
         if not any(slab.pbc):
             raise SCGOValidationError("Slab must have at least one periodic dimension.")
@@ -154,7 +165,18 @@ class SurfaceSystemConfig:
                 f"max_placement_attempts must be >= 1, got {self.max_placement_attempts}"
             )
 
-        cell_height = float(slab.cell.lengths()[self.surface_normal_axis])
+        cell_arr = np.asarray(slab.cell.array, dtype=float)
+        in_plane = [i for i in range(3) if i != self.surface_normal_axis]
+        cross_norm = float(
+            np.linalg.norm(np.cross(cell_arr[in_plane[0]], cell_arr[in_plane[1]]))
+        )
+        vol = abs(float(np.linalg.det(cell_arr)))
+        if cross_norm > 1e-12 and vol > 1e-12:
+            cell_height = vol / cross_norm
+        else:
+            cell_height = abs(
+                float(cell_arr[self.surface_normal_axis, self.surface_normal_axis])
+            )
         slab_axis_coords = slab.get_positions()[:, self.surface_normal_axis]
         slab_thickness = (
             float(np.max(slab_axis_coords) - np.min(slab_axis_coords))
@@ -172,31 +194,24 @@ class SurfaceSystemConfig:
                 slab_thickness,
             )
 
-        if (
-            self.n_fix_bottom_slab_layers is not None
-            and self.n_fix_bottom_slab_layers < 1
-        ):
-            raise SCGOValidationError("n_fix_bottom_slab_layers must be >= 1 when set")
+        validate_slab_layer_policy(
+            fix_all_slab_atoms=self.fix_all_slab_atoms,
+            n_fix_bottom_slab_layers=self.n_fix_bottom_slab_layers,
+            n_relax_top_slab_layers=self.n_relax_top_slab_layers,
+        )
         if (
             self.n_relax_top_slab_layers is not None
-            and self.n_relax_top_slab_layers < 1
+            or self.n_fix_bottom_slab_layers is not None
         ):
-            raise SCGOValidationError("n_relax_top_slab_layers must be >= 1 when set")
-        if self.fix_all_slab_atoms and self.n_relax_top_slab_layers is not None:
-            raise SCGOValidationError(
-                "n_relax_top_slab_layers is incompatible with fix_all_slab_atoms=True"
+            n_detected_layers = detect_slab_layer_count(
+                slab.get_positions(),
+                self.surface_normal_axis,
+                threshold=self.layer_cluster_threshold_ang,
             )
-        if self.fix_all_slab_atoms and self.n_fix_bottom_slab_layers is not None:
-            raise SCGOValidationError(
-                "n_fix_bottom_slab_layers is incompatible with fix_all_slab_atoms=True"
-            )
-        if (
-            self.n_fix_bottom_slab_layers is not None
-            and self.n_relax_top_slab_layers is not None
-        ):
-            raise SCGOValidationError(
-                "set at most one of n_fix_bottom_slab_layers and "
-                "n_relax_top_slab_layers"
+            validate_slab_layer_count_bounds(
+                n_detected_layers,
+                n_relax_top_slab_layers=self.n_relax_top_slab_layers,
+                n_fix_bottom_slab_layers=self.n_fix_bottom_slab_layers,
             )
 
 
@@ -209,6 +224,7 @@ def make_surface_config(
     fix_all_slab_atoms: bool = True,
     comparator_use_mic: bool = True,
     max_placement_attempts: int = 200,
+    layer_cluster_threshold_ang: float | str | None = "auto",
 ) -> SurfaceSystemConfig:
     """Build a :class:`~scgo.surface.config.SurfaceSystemConfig` from an arbitrary ASE slab.
 
@@ -224,6 +240,7 @@ def make_surface_config(
         fix_all_slab_atoms=fix_all_slab_atoms,
         comparator_use_mic=comparator_use_mic,
         max_placement_attempts=max_placement_attempts,
+        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
     )
 
 
@@ -243,5 +260,6 @@ def describe_surface_config(cfg: SurfaceSystemConfig) -> str:
         f"cluster_init_vacuum={cfg.cluster_init_vacuum}, init_mode={cfg.init_mode!r}, "
         f"max_placement_attempts={cfg.max_placement_attempts}, "
         f"structure_connectivity_factor={cf_str}, "
-        f"defect_bias_probability={cfg.defect_bias_probability})"
+        f"defect_bias_probability={cfg.defect_bias_probability}, "
+        f"layer_cluster_threshold_ang={cfg.layer_cluster_threshold_ang!r})"
     )

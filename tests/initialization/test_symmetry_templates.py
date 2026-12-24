@@ -132,3 +132,95 @@ def test_include_exact_false_skips_symmetry(rng) -> None:
         ["Pt"] * 16, 16, rng=rng, include_exact=False, include_near=True
     )
     assert matches == []
+
+
+def test_symmetry_template_default_cell_scales_for_large_cluster() -> None:
+    """cell_side=None must scale dynamically via compute_cell_side, not clip at 20 Å."""
+    from scgo.initialization.initializers import compute_cell_side
+
+    comp = ["Pt"] * 55
+    atoms = generate_symmetry_template_for_group(comp, "Ih")
+    assert atoms is not None
+    expected = compute_cell_side(comp)
+    assert float(atoms.cell.lengths()[0]) == pytest.approx(expected, rel=1e-3)
+    assert float(atoms.cell.lengths()[0]) > 20.0
+
+
+def test_symmetry_template_cache_returns_deep_copied_info() -> None:
+    """Mutating nested info['key_value_pairs'] must not pollute cached symmetry templates."""
+    comp = ["Pt"] * 13
+    first = generate_symmetry_template_for_group(comp, "Oh")
+    assert first is not None
+    first.info.setdefault("key_value_pairs", {})["gaid"] = 999
+    second = generate_symmetry_template_for_group(comp, "Oh")
+    assert second is not None
+    assert "gaid" not in second.info.get("key_value_pairs", {})
+
+
+def test_symmetry_template_enforces_blmin_ratio() -> None:
+    """Even with loose min_distance_factor, GA blmin_ratio is enforced."""
+    from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+
+    comp = ["La"] * 2 + ["Ni"] * 6
+    atoms = generate_symmetry_template_for_group(
+        comp,
+        "D2h",
+        min_distance_factor=0.4,
+        blmin_ratio=0.7,
+    )
+    assert atoms is not None
+    assert cluster_passes_ga_blmin(atoms, 0.7)
+
+
+def test_target_point_group_template_matches_only_compatible_templates(rng) -> None:
+    """target_point_group filters polyhedra strictly and supports centered singleton alloys."""
+    # Pt6 Oh: octahedron + symmetry:Oh
+    matches_pt6 = generate_template_matches(
+        ["Pt"] * 6, 6, rng=rng, target_point_group="Oh", symmetry_tol=1e-2
+    )
+    assert matches_pt6
+    for atoms in matches_pt6:
+        sym = analyze_cluster_symmetry(atoms, tol=1e-2)
+        assert contains_required_point_group(
+            sym.point_group, "Oh", detected_subgroups=sym.subgroups
+        )
+
+    # Au1Pt12 Ih: center-singleton placement preserves Ih on icosahedron
+    comp_alloy = ["Au"] + ["Pt"] * 12
+    matches_alloy = generate_template_matches(
+        comp_alloy, 13, rng=rng, target_point_group="Ih", symmetry_tol=1e-2
+    )
+    assert any(a.info.get("template_type") == "icosahedron" for a in matches_alloy)
+    for atoms in matches_alloy:
+        sym = analyze_cluster_symmetry(atoms, tol=1e-2)
+        assert contains_required_point_group(
+            sym.point_group, "Ih", detected_subgroups=sym.subgroups
+        )
+
+
+def test_platonic_symmetry_templates_build_all_feasible_sizes() -> None:
+    """Regression for high-miss-rate Platonic groups (T, Td, Oh, Ih) across sizes."""
+    # Previously missed sizes in T (12, 17, 19, 20, 21, 23, 24, 25, 35, 45, 55)
+    for n in (12, 17, 19, 20, 21, 23, 24, 25, 35, 45, 55):
+        atoms = generate_symmetry_template_for_group(["Pt"] * n, "T")
+        assert atoms is not None, f"Expected T template for Pt{n}"
+        sym = analyze_cluster_symmetry(atoms, tol=1e-2)
+        assert contains_required_point_group(
+            sym.point_group, "T", detected_subgroups=sym.subgroups
+        )
+
+    for n in (12, 17, 20, 25):
+        atoms = generate_symmetry_template_for_group(["Pt"] * n, "Td")
+        assert atoms is not None, f"Expected Td template for Pt{n}"
+
+    # Oh: feasible sizes build; mathematically impossible Frobenius gaps (10, 11) return None
+    for n in (12, 13, 19, 24, 25):
+        assert generate_symmetry_template_for_group(["Pt"] * n, "Oh") is not None
+    for n in (10, 11):
+        assert generate_symmetry_template_for_group(["Pt"] * n, "Oh") is None
+
+    # Ih: feasible sizes build; mathematically impossible gaps (14, 15) return None
+    for n in (12, 13, 20, 21, 24, 25, 30, 55):
+        assert generate_symmetry_template_for_group(["Pt"] * n, "Ih") is not None
+    for n in (14, 15):
+        assert generate_symmetry_template_for_group(["Pt"] * n, "Ih") is None

@@ -319,3 +319,71 @@ def test_final_xyz_is_canonicalized_before_write(tmp_path, rng, monkeypatch):
     np.testing.assert_allclose(
         out_atoms.get_center_of_mass(), [5.0, 5.0, 5.0], atol=1e-8
     )
+
+
+def test_stale_surface_metadata_caught_by_loader_and_final_write(
+    tmp_path, rng, monkeypatch
+):
+    """F2: SCGOValidationError from stale surface metadata is caught by handlers."""
+    from ase.db import connect
+
+    from scgo.exceptions import SCGOValidationError
+    from scgo.minima_search import core as core_mod
+    from scgo.ts_search.transition_state_io import load_minima_by_composition
+
+    # 1. load_minima_by_composition warns and skips corrupt DB instead of crashing
+    db_dir = tmp_path / "db_root" / "run_001"
+    db_dir.mkdir(parents=True)
+    db_path = db_dir / "minima.db"
+    stale = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    set_tags(
+        stale,
+        system_type="surface_cluster",
+        n_slab_atoms=0,
+        raw_score=-1.0,
+        relaxed=1,
+    )
+    with connect(str(db_path)) as db:
+        db.write(stale, **stale.info["key_value_pairs"])
+
+    loaded = load_minima_by_composition(str(tmp_path / "db_root"), ["Pt", "Pt"])
+    assert loaded.get("Pt2", []) == []
+
+    # 2. run_trials honors allow_metadata_mismatch=True and raises on False
+    def fake_scgo(**kwargs):
+        return [(-1.0, stale.copy())]
+
+    monkeypatch.setattr(core_mod, "scgo", fake_scgo)
+
+    with pytest.raises(SCGOValidationError, match="Refusing to write minimum"):
+        run_trials(
+            composition=["Pt", "Pt"],
+            global_optimizer="bh",
+            global_optimizer_kwargs={
+                "niter": 1,
+                "niter_local_relaxation": 1,
+                "system_type": "gas_cluster",
+            },
+            output_dir=str(tmp_path / "out_false"),
+            calculator_for_global_optimization=EMT(),
+            validate_with_hessian=False,
+            allow_metadata_mismatch=False,
+            rng=rng,
+        )
+
+    out_true = str(tmp_path / "out_true")
+    run_trials(
+        composition=["Pt", "Pt"],
+        global_optimizer="bh",
+        global_optimizer_kwargs={
+            "niter": 1,
+            "niter_local_relaxation": 1,
+            "system_type": "gas_cluster",
+        },
+        output_dir=out_true,
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=False,
+        allow_metadata_mismatch=True,
+        rng=rng,
+    )
+    assert list((Path(out_true) / "final_unique_minima").glob("*.xyz"))

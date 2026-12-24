@@ -291,18 +291,28 @@ class TestReproducibility:
 class TestCacheBehavior:
     """Tests for cache behavior across initialization module."""
 
-    def test_convex_hull_cache_persistence(self, pt4_tetrahedron):
-        """Test that convex hull cache persists across function calls."""
+    def test_convex_hull_cache_persistence(self, pt4_tetrahedron, monkeypatch):
+        """Test that convex hull cache persists across function calls (1 hull compute)."""
+        from scgo.initialization import geometry_helpers as gh
+
         atoms = pt4_tetrahedron.copy()
+        gh.get_global_cache().clear_namespace(gh._CONVEX_HULL_CACHE_NS)
 
-        # First call
+        calls = 0
+        real_compute = gh._compute_facet_properties
+
+        def _spy_compute(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_compute(*args, **kwargs)
+
+        monkeypatch.setattr(gh, "_compute_facet_properties", _spy_compute)
+
         facets1 = get_largest_facets(atoms, n_facets=2)
-
-        # Second call should use cached hull
         facets2 = get_largest_facets(atoms, n_facets=2)
 
-        # Should have same results
-        assert len(facets1) == len(facets2)
+        assert calls == 1
+        assert len(facets1) == len(facets2) == 2
 
     def test_database_cache_mtime_based(self, tmp_path, monkeypatch, pt2_atoms):
         """Database cache hits on unchanged file and invalidates on file modification."""
@@ -588,7 +598,12 @@ class TestCacheBehavior:
         db_path = _discovery_db_path(tmp_path, "Pt2")
         with connect(str(db_path)) as db:
             pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
+            db.write(
+                pt2,
+                relaxed=True,
+                key_value_pairs={"raw_score": -10.0, "final_unique_minimum": True},
+                gaid=1,
+            )
         _stamp_init_test_db(db_path)
 
         target = ["Pt", "Pt", "Pt", "Pt"]
@@ -606,8 +621,9 @@ class TestCacheBehavior:
                 candidates = f.result()
                 results.append(len(candidates))
 
-        # All should succeed and return a value
-        assert len(results) == 10, "All threads should complete"
+        assert results == [1] * 10, (
+            f"Expected 1 cached candidate per thread, got {results}"
+        )
 
 
 class TestPerformanceOptimizations:
@@ -1333,15 +1349,24 @@ class TestAddAtomsToClusterIteratively:
         )
         assert result is None
 
-    def test_batch_mode_used_for_large_clusters(self, rng):
+    def test_batch_mode_used_for_large_clusters(self, rng, monkeypatch):
         """Test that batch mode is used for clusters with ≥4 atoms."""
-        # Start with 4 atoms (minimum for batch mode)
+        import importlib
+
+        rs = importlib.import_module("scgo.initialization.random_spherical")
+
+        batch_sizes: list[int] = []
+        real_batch = rs._generate_batch_positions_on_convex_hull
+
+        def _spy_batch(atoms, *args, **kwargs):
+            batch_sizes.append(len(atoms))
+            return real_batch(atoms, *args, **kwargs)
+
+        monkeypatch.setattr(rs, "_generate_batch_positions_on_convex_hull", _spy_batch)
         base = Atoms(
             "Pt4",
             positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
         )
-
-        # Add multiple atoms - should use batch mode
         result = _add_atoms_to_cluster_iteratively(
             base,
             ["Pt"] * 5,
@@ -1350,42 +1375,61 @@ class TestAddAtomsToClusterIteratively:
             rng=rng,
         )
 
-        assert result is not None
-        assert len(result) == 9  # 4 base + 5 added
+        assert result is not None and len(result) == 9
+        assert len(batch_sizes) >= 1 and all(n >= 4 for n in batch_sizes)
 
-    def test_single_mode_used_for_small_clusters(self, rng):
+    def test_single_mode_used_for_small_clusters(self, rng, monkeypatch):
         """Test that single mode is used for clusters with <4 atoms."""
-        # Start with 1 atom
-        base = Atoms("Pt", positions=[[0, 0, 0]])
+        import importlib
 
-        # Add atoms - should use single mode (cluster stays <4 until 4th atom)
+        rs = importlib.import_module("scgo.initialization.random_spherical")
+
+        calls = 0
+        real_batch = rs._generate_batch_positions_on_convex_hull
+
+        def _spy_batch(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_batch(*args, **kwargs)
+
+        monkeypatch.setattr(rs, "_generate_batch_positions_on_convex_hull", _spy_batch)
+        base = Atoms("Pt", positions=[[0, 0, 0]])
         result = _add_atoms_to_cluster_iteratively(
             base,
-            ["Pt", "Pt"],  # Will have 3 total, still single mode
+            ["Pt", "Pt"],
             min_distance_factor=0.5,
             placement_radius_scaling=1.2,
             rng=rng,
         )
 
-        assert result is not None
-        assert len(result) == 3
+        assert result is not None and len(result) == 3
+        assert calls == 0
 
-    def test_transition_from_single_to_batch_mode(self, rng):
-        """Test transition from single mode to batch mode when cluster grows."""
-        # Start with 1 atom
+    def test_transition_from_single_to_batch_mode(self, rng, monkeypatch):
+        """Test transition from single mode to batch mode once cluster reaches ≥4 atoms."""
+        import importlib
+
+        rs = importlib.import_module("scgo.initialization.random_spherical")
+
+        batch_sizes: list[int] = []
+        real_batch = rs._generate_batch_positions_on_convex_hull
+
+        def _spy_batch(atoms, *args, **kwargs):
+            batch_sizes.append(len(atoms))
+            return real_batch(atoms, *args, **kwargs)
+
+        monkeypatch.setattr(rs, "_generate_batch_positions_on_convex_hull", _spy_batch)
         base = Atoms("Pt", positions=[[0, 0, 0]])
-
-        # Add enough atoms to trigger batch mode (need ≥4 total)
         result = _add_atoms_to_cluster_iteratively(
             base,
-            ["Pt"] * 5,  # Will have 6 total, should use batch mode after 4th atom
+            ["Pt"] * 5,
             min_distance_factor=0.5,
             placement_radius_scaling=1.2,
             rng=rng,
         )
 
-        assert result is not None
-        assert len(result) == 6
+        assert result is not None and len(result) == 6
+        assert len(batch_sizes) >= 1 and min(batch_sizes) >= 4
 
     def test_batch_placement_produces_valid_cluster(self, rng):
         """Test that batch placement produces valid, connected clusters."""
@@ -1919,27 +1963,38 @@ class TestExactMatchReuse:
             assert stale_key not in reused.info
 
     def test_plan_short_circuits_and_validates_allocations(self, rng, monkeypatch):
-        """Verify n_atoms<=2 / target_point_group short-circuits, template batch caching, and guards."""
+        """Verify n_atoms<=2 short-circuits, PG-filtered planning, and guards."""
         from scgo.initialization import initializers as init_mod
         from scgo.utils.phase_logging import InitDiagnosticsCollector
 
-        # 1. n_atoms <= 2 skips DB and template discovery
+        # 1. n_atoms <= 2 skips DB and template discovery (with or without target_point_group)
         def _forbid_discovery(*_args, **_kwargs):
             raise AssertionError("Discovery should be skipped")
 
-        monkeypatch.setattr(init_mod, "_discover_all_candidates", _forbid_discovery)
-        monkeypatch.setattr(init_mod, "_prepare_template_candidates", _forbid_discovery)
+        with monkeypatch.context() as mp:
+            mp.setattr(init_mod, "_discover_all_candidates", _forbid_discovery)
+            mp.setattr(init_mod, "_prepare_template_candidates", _forbid_discovery)
 
-        plan_dimer = plan_batch_initialization(["Pt", "Pt"], 3, rng, mode="smart")
-        assert plan_dimer.allocations == [("random_spherical", None)] * 3
-        assert plan_dimer.discovery_templates is None
+            plan_dimer = plan_batch_initialization(["Pt", "Pt"], 3, rng, mode="smart")
+            assert plan_dimer.allocations == [("random_spherical", None)] * 3
+            assert plan_dimer.discovery_templates is None
 
-        # 2. target_point_group short-circuits before DB/template discovery even for n_atoms > 2
+            plan_dimer_pg = plan_batch_initialization(
+                ["Pt", "Pt"], 3, rng, mode="smart", target_point_group="Dinfh"
+            )
+            assert plan_dimer_pg.allocations == [("random_spherical", None)] * 3
+            assert plan_dimer_pg.discovery_templates is None
+
+        # 2. target_point_group for n_atoms > 2 uses symmetry-aware discovery (not blind skip)
         plan_pg = plan_batch_initialization(
             ["Pt"] * 6, 4, rng, mode="smart", target_point_group="Oh"
         )
-        assert plan_pg.allocations == [("random_spherical", None)] * 4
-        assert plan_pg.discovery_templates is None
+        assert len(plan_pg.allocations) == 4
+        assert all(
+            strat in {"random_spherical", "template"}
+            for strat, _ in plan_pg.allocations
+        )
+        assert plan_pg.discovery_templates is not None
 
         # 3. Empty BatchInitPlan.allocation_for raises SCGOValidationError
         empty_plan = BatchInitPlan(
@@ -2063,3 +2118,80 @@ class TestExactMatchReuse:
         assert len(reused) >= 1
         for a in reused:
             assert get_tag(a, "final_unique_minimum") is None
+
+
+def test_unknown_element_lattice_constant_and_point_group_validation() -> None:
+    """Unknown element raises SCGOValidationError; invalid Schoenflies & whitespace PG rejected."""
+    from scgo.initialization.templates import _get_ase_lattice_constant
+    from scgo.symmetry.policy import (
+        require_point_group_label,
+        resolve_active_point_group,
+    )
+    from scgo.symmetry.seed_symmetry import align_operations_to_target
+
+    with pytest.raises(SCGOValidationError, match="Unknown element"):
+        _get_ase_lattice_constant("Xx")
+
+    for bad_pg in ("0h", "D1h", "C0v", "foobar"):
+        with pytest.raises(SCGOValidationError, match="Invalid Schoenflies"):
+            require_point_group_label(bad_pg)
+
+    with pytest.raises(SCGOValidationError):
+        resolve_active_point_group("   ")
+    with pytest.raises(SCGOValidationError):
+        resolve_active_point_group("")
+    assert resolve_active_point_group(None) is None
+    assert resolve_active_point_group("C1") is None
+    assert resolve_active_point_group("td") == "Td"
+
+    c2z = np.diag([-1.0, -1.0, 1.0])
+    noisy_c2z = np.array(
+        [[-0.9994, 0.034, 0.0], [-0.034, -0.9994, 0.0], [0.0, 0.0, 1.0]]
+    )
+    rot = align_operations_to_target(
+        np.stack([np.eye(3), noisy_c2z]), np.stack([np.eye(3), c2z]), tol=0.05
+    )
+    assert rot is not None
+
+
+def test_get_or_create_rotated_variants_does_not_leak_atoms_info_tags() -> None:
+    """Rotation cache stores matrices only, never leaking Atoms.info tags across templates."""
+    from scgo.initialization.templates import _get_or_create_rotated_variants
+    from scgo.metadata.atoms import set_tags
+
+    pos = [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]]
+    first = Atoms("Pt3", positions=pos, cell=[12.0, 12.0, 12.0], pbc=False)
+    first.center()
+    first.info["template_type"] = "icosahedron"
+    set_tags(first, point_group="Ih")
+
+    variants_first = _get_or_create_rotated_variants(first, cell_side=12.0)
+    assert variants_first
+    variants_first[0].info["template_type"] = "mutated_tag"
+
+    second = Atoms("Pt3", positions=pos, cell=[12.0, 12.0, 12.0], pbc=False)
+    second.center()
+    second.info["template_type"] = "symmetry:Ih"
+    set_tags(second, point_group="Td")
+
+    variants_second = _get_or_create_rotated_variants(second, cell_side=12.0)
+    assert len(variants_second) == len(variants_first)
+    for variant in variants_second:
+        assert variant.info["template_type"] == "symmetry:Ih"
+        assert get_tag(variant, "point_group") == "Td"
+
+
+def test_deduplicate_template_structures_prefers_icosahedron_over_symmetry_ih() -> None:
+    """Higher-weight classic polyhedron ('icosahedron') wins over 'symmetry:Ih' regardless of order."""
+    from scgo.initialization.initializers import _deduplicate_template_structures
+
+    pos = [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0], [1.35, 0.78, 2.2]]
+    sym_tmpl = Atoms("Pt4", positions=pos)
+    sym_tmpl.info["template_type"] = "symmetry:Ih"
+
+    ico_tmpl = Atoms("Pt4", positions=pos)
+    ico_tmpl.info["template_type"] = "icosahedron"
+
+    deduped = _deduplicate_template_structures([sym_tmpl, ico_tmpl])
+    assert len(deduped) == 1
+    assert deduped[0].info["template_type"] == "icosahedron"

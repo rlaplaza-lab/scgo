@@ -6,6 +6,7 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial.distance import cdist
 
+from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -21,15 +22,21 @@ from scgo.utils.geometry_math import (
 )
 from scgo.utils.logging import get_logger
 
+from .atomic_radii import (
+    cluster_passes_ga_blmin,
+    covalent_radii_array,
+    resolve_steric_floor,
+)
 from .geometry_helpers import (
     _check_composition_feasibility,
+    _clean_seed_atoms,
     _set_cubic_cell_and_center,
-    get_covalent_radius,
     get_largest_facets,
     is_cluster_connected,
     validate_cluster,
 )
 from .initialization_config import (
+    BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
     PLACEMENT_RADIUS_SCALING_DEFAULT,
     SEED_CLASH_FACTOR,
@@ -73,10 +80,8 @@ def _is_valid_placement(
 
     if len(seed_positions) and len(existing_positions):
         distances = cdist(seed_positions, existing_positions)
-        r_seed = np.array([get_covalent_radius(s) for s in seed_symbols], dtype=float)
-        r_exist = np.array(
-            [get_covalent_radius(s) for s in existing_symbols], dtype=float
-        )
+        r_seed = covalent_radii_array(seed_symbols)
+        r_exist = covalent_radii_array(existing_symbols)
         clash_factor = effective_clash_factor(min_distance_factor)
         min_allowed = (r_seed[:, None] + r_exist[None, :]) * clash_factor
         if np.any(distances < min_allowed):
@@ -105,7 +110,7 @@ def _ray_cast_dock_seed(
 
     pos_a = np.asarray(combined_atoms.get_positions(), dtype=float)
     syms_a = combined_atoms.get_chemical_symbols()
-    radii_a = np.array([get_covalent_radius(s) for s in syms_a], dtype=float)
+    radii_a = covalent_radii_array(syms_a)
 
     cand = seed_to_add.copy()
     seed_com = cand.get_center_of_mass()
@@ -113,7 +118,7 @@ def _ray_cast_dock_seed(
     cand.translate(anchor_point - seed_com)
     pos_b0 = np.asarray(cand.get_positions(), dtype=float)
     syms_b = cand.get_chemical_symbols()
-    radii_b = np.array([get_covalent_radius(s) for s in syms_b], dtype=float)
+    radii_b = covalent_radii_array(syms_b)
 
     clash_factor = effective_clash_factor(min_distance_factor)
     d_min = (radii_a[:, None] + radii_b[None, :]) * clash_factor
@@ -186,12 +191,41 @@ def combine_seeds(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     min_distance_factor: float = SEED_CLASH_FACTOR,
+    *,
+    target_point_group: str | None = None,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
+    blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
 ) -> Atoms | None:
-    """Combine seed clusters using closed-form rigid-body ray-cast contact docking."""
-    non_empty_seeds = [seed for seed in seeds if len(seed) > 0]
+    """Combine seed clusters using ray-cast contact docking or symmetric assembly."""
+    non_empty_seeds = [
+        _clean_seed_atoms(seed, preserve_provenance=False)
+        for seed in seeds
+        if len(seed) > 0
+    ]
     if not non_empty_seeds:
         return Atoms(cell=[cell_side, cell_side, cell_side])
 
+    if target_point_group is not None:
+        from scgo.symmetry.policy import resolve_active_point_group
+
+        pg = resolve_active_point_group(target_point_group)
+        if pg is not None:
+            from scgo.symmetry.seed_symmetry import combine_seeds_symmetric
+
+            return combine_seeds_symmetric(
+                non_empty_seeds,
+                pg,
+                cell_side,
+                rng,
+                tol=symmetry_tol,
+                rmsd_max=symmetry_rmsd_max,
+                min_distance_factor=min_distance_factor,
+                connectivity_factor=connectivity_factor,
+                blmin_ratio=blmin_ratio,
+            )
+
+    steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     cf = normalize_connectivity_factor(connectivity_factor)
     combined_atoms = _apply_random_rotation(non_empty_seeds[0], rng)
 
@@ -215,7 +249,7 @@ def combine_seeds(
                 ray_dir,
                 separation_scaling=separation_scaling,
                 cf=cf,
-                min_distance_factor=min_distance_factor,
+                min_distance_factor=steric_floor,
             )
             if seed_to_add is not None:
                 break
@@ -229,7 +263,7 @@ def combine_seeds(
                 i + 1,
                 cf_txt,
                 separation_scaling,
-                min_distance_factor,
+                steric_floor,
             )
             return None
 
@@ -238,15 +272,29 @@ def combine_seeds(
 
     _set_cubic_cell_and_center(combined_atoms, cell_side)
 
-    validated_atoms, _, _ = validate_cluster(
+    validated_atoms, is_valid, _ = validate_cluster(
         combined_atoms,
         composition=None,
-        min_distance_factor=min_distance_factor,
+        min_distance_factor=steric_floor,
         connectivity_factor=connectivity_factor,
         sort_atoms=False,
-        raise_on_failure=True,
+        raise_on_failure=False,
         source="combine_seeds",
     )
+    if not is_valid:
+        logger.debug("combine_seeds output failed cluster validation; discarding")
+        return None
+
+    if (
+        blmin_ratio is not None
+        and bool(np.any(validated_atoms.pbc))
+        and not cluster_passes_ga_blmin(validated_atoms, blmin_ratio)
+    ):
+        logger.debug(
+            "combine_seeds output failed GA blmin validation (ratio=%s); discarding",
+            blmin_ratio,
+        )
+        return None
 
     return validated_atoms
 
@@ -260,6 +308,11 @@ def combine_and_grow(
     min_distance_factor: float = SEED_CLASH_FACTOR,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    *,
+    target_point_group: str | None = None,
+    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
+    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
+    blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
 ) -> Atoms | None:
     """Combine seeds and grow the result to the target composition.
 
@@ -271,11 +324,38 @@ def combine_and_grow(
         vdw_scaling: Placement radius scaling for combination and growth.
         min_distance_factor: Factor for minimum-distance (clash) checks.
         connectivity_factor: Factor for the connectivity threshold.
+        target_point_group: Optional Schönflies target point group. When set
+            (and non-``C1``), uses symmetry-preserving aligned combination,
+            coset replication, and Wyckoff orbit completion instead of
+            unconstrained random docking/growth.
+        symmetry_tol: Point-group tolerance (Å).
+        symmetry_rmsd_max: Max RMSD (Å) allowed when snapping slightly broken seeds.
+        blmin_ratio: GA steric floor enforced on symmetric outputs.
 
     Returns:
         Grown :class:`ase.Atoms` with the target composition, or ``None`` if
         the seed combination, the feasibility check, or the growth step failed.
     """
+    if target_point_group is not None:
+        from scgo.symmetry.policy import resolve_active_point_group
+
+        pg = resolve_active_point_group(target_point_group)
+        if pg is not None:
+            from scgo.symmetry.seed_symmetry import grow_or_combine_seeds_symmetric
+
+            return grow_or_combine_seeds_symmetric(
+                seeds,
+                target_composition,
+                pg,
+                cell_side,
+                rng,
+                tol=symmetry_tol,
+                rmsd_max=symmetry_rmsd_max,
+                min_distance_factor=min_distance_factor,
+                connectivity_factor=connectivity_factor,
+                blmin_ratio=blmin_ratio,
+                allow_growth=True,
+            )
     base_composition = [sym for seed in seeds for sym in seed.get_chemical_symbols()]
     is_feasible, error_message = _check_composition_feasibility(
         base_composition, target_composition, operation="grow"
@@ -297,6 +377,7 @@ def combine_and_grow(
         separation_scaling=vdw_scaling,
         connectivity_factor=connectivity_factor,
         min_distance_factor=min_distance_factor,
+        blmin_ratio=blmin_ratio,
     )
 
     if combined_seed is None:
@@ -319,4 +400,5 @@ def combine_and_grow(
         rng=rng,
         min_distance_factor=min_distance_factor,
         connectivity_factor=connectivity_factor,
+        blmin_ratio=blmin_ratio,
     )

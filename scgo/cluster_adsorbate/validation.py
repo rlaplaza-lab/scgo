@@ -6,10 +6,12 @@ from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
+from scipy.sparse.csgraph import connected_components
 
+from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.geometry_helpers import (
-    _find_connected_components,
     pairwise_distances,
     validate_cluster_structure,
 )
@@ -81,16 +83,10 @@ def validate_adsorbate_fragment_integrity(
         )
 
     ads_mobile_len = mobile_len - n_core_mobile
-    parsed_lengths: list[int] = []
-    for frag_idx, frag_len_raw in enumerate(adsorbate_fragment_lengths):
-        frag_len = int(frag_len_raw)
-        if frag_len <= 0:
-            return (
-                False,
-                f"Invalid adsorbate_fragment_lengths[{frag_idx}]={frag_len}: "
-                "fragment lengths must be positive.",
-            )
-        parsed_lengths.append(frag_len)
+    try:
+        parsed_lengths = parse_positive_fragment_lengths(adsorbate_fragment_lengths)
+    except SCGOValidationError as exc:
+        return False, str(exc)
 
     if sum(parsed_lengths) != ads_mobile_len:
         return (
@@ -99,69 +95,65 @@ def validate_adsorbate_fragment_integrity(
             f"(sum={sum(parsed_lengths)}, expected={ads_mobile_len})",
         )
 
-    mobile_start = n_slab
-    ads_start = mobile_start + n_core_mobile
-    fragment_index_ranges: list[list[int]] = []
+    ads_start = n_slab + n_core_mobile
+    ads_positions = atoms.get_positions()[ads_start : ads_start + ads_mobile_len]
+    all_symbols = atoms.get_chemical_symbols()
+    ads_symbols = all_symbols[ads_start : ads_start + ads_mobile_len]
+    cf = normalize_connectivity_factor(connectivity_factor)
+    ads_radii = np.array([get_covalent_radius(s) for s in ads_symbols], dtype=float)
+    full_ads_dist = (
+        pairwise_distances(ads_positions, ads_positions, atoms, use_mic=use_mic)
+        if ads_mobile_len >= 2
+        else np.zeros((ads_mobile_len, ads_mobile_len), dtype=float)
+    )
+    full_ads_thresh = (
+        bond_threshold_cross_matrix(ads_radii, ads_symbols, ads_radii, ads_symbols, cf)
+        if ads_mobile_len >= 2
+        else np.zeros((ads_mobile_len, ads_mobile_len), dtype=float)
+    )
+
+    frag_slices: list[tuple[int, int]] = []
     offset = 0
     for frag_idx, frag_len in enumerate(parsed_lengths):
-        frag_global_indices = list(
-            range(ads_start + offset, ads_start + offset + frag_len)
-        )
-        fragment_index_ranges.append(frag_global_indices)
+        start_loc = offset
+        stop_loc = offset + frag_len
+        frag_slices.append((start_loc, stop_loc))
+        offset = stop_loc
         if frag_len <= 1:
-            offset += frag_len
             continue
-        fragment = atoms[frag_global_indices]
-        components = _find_connected_components(
-            fragment,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
+        sub_d = full_ads_dist[start_loc:stop_loc, start_loc:stop_loc]
+        sub_t = full_ads_thresh[start_loc:stop_loc, start_loc:stop_loc]
+        n_components, _ = connected_components(
+            sub_d <= sub_t, directed=False, return_labels=True
         )
-        n_components = len(components)
-        if n_components > 1:
+        if int(n_components) > 1:
             return (
                 False,
                 "Adsorbate fragment integrity check failed: "
                 f"fragment {frag_idx} (size={frag_len}) split into {n_components} "
                 "components.",
             )
-        offset += frag_len
 
-    if len(fragment_index_ranges) < 2:
+    if len(frag_slices) < 2:
         return True, ""
 
-    symbols = atoms.get_chemical_symbols()
-    positions = atoms.get_positions()
-    cf = normalize_connectivity_factor(connectivity_factor)
-    frag_syms = [[symbols[k] for k in frag] for frag in fragment_index_ranges]
-    frag_radii = [
-        np.array([get_covalent_radius(s) for s in syms], dtype=float)
-        for syms in frag_syms
-    ]
-    for i, fragment_i in enumerate(fragment_index_ranges):
-        pos_i = positions[fragment_i]
-        radii_i = frag_radii[i]
-        sym_i = frag_syms[i]
-        for j in range(i + 1, len(fragment_index_ranges)):
-            fragment_j = fragment_index_ranges[j]
-            dist = pairwise_distances(
-                pos_i, positions[fragment_j], atoms, use_mic=use_mic
-            )
-            thresholds = bond_threshold_cross_matrix(
-                radii_i, sym_i, frag_radii[j], frag_syms[j], cf
-            )
-            violations = np.argwhere(dist <= thresholds)
+    for i, (si, ei) in enumerate(frag_slices):
+        for j in range(i + 1, len(frag_slices)):
+            sj, ej = frag_slices[j]
+            sub_d = full_ads_dist[si:ei, sj:ej]
+            sub_t = full_ads_thresh[si:ei, sj:ej]
+            violations = np.argwhere(sub_d <= sub_t)
             if violations.size == 0:
                 continue
             local_i, local_j = (int(x) for x in violations[0])
-            idx_i, idx_j = fragment_i[local_i], fragment_j[local_j]
-            threshold = float(thresholds[local_i, local_j])
+            idx_i, idx_j = ads_start + si + local_i, ads_start + sj + local_j
+            threshold = float(sub_t[local_i, local_j])
             return (
                 False,
                 "Adsorbate fragment integrity check failed: "
                 f"fragment {i} bonded to fragment {j} "
                 f"(atoms {idx_i}-{idx_j}, "
-                f"distance={float(dist[local_i, local_j]):.3f} Å, "
+                f"distance={float(sub_d[local_i, local_j]):.3f} Å, "
                 f"threshold={threshold:.3f} Å).",
             )
 

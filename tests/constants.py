@@ -47,6 +47,9 @@ RNG_SEED_RANGE = (0, 100000)
 
 # Geometry parameters
 MIN_DISTANCE_FACTOR_DEFAULT = 0.4
+# Production GA/initialization steric floor (pinned literal so loosening
+# production BLMIN_RATIO_DEFAULT below 0.7 fails CI).
+BLMIN_RATIO_DEFAULT = 0.7
 
 # EMT reference physics (shared across physics assertion helpers)
 EMT_PT2_BOND_ANG = 2.26
@@ -75,12 +78,13 @@ PT_O_DISTANCE_ANG = (1.8, 2.4)
 # 0.05 floor admitted near-zero (no real transition) barriers. Measured value
 # leaves margin at both ends.
 PT4_EMT_BARRIER_EV = (0.5, 3.0)
-# Generic MLIP barrier band (eV). Not an EMT accuracy reference: it only guards
-# against physically-implausible / negative barriers. Used by the GPU example
-# matrix (MACE + UPET), which runs a different PES than EMT. Tightened from
-# (0.0, 10.0): the 10 eV ceiling admitted absurd barriers. GPU-only (skipped in
-# local CPU runs) -- requires Kaggle GPU CI re-verification.
-MLIP_BARRIER_EV = (0.0, 6.0)
+# Generic MLIP barrier bands (eV). Not EMT accuracy references: they enforce
+# physical saddle bounds (strictly positive >= 5 meV matching
+# ``test_ts_all_system_types.py``, upper ceiling matching
+# ``neb_max_spurious_barrier``). Gas and adsorbate regimes cap at 8.0 eV;
+# covalent bare-surface and supported-cluster rearrangements cap at 12.0 eV.
+MLIP_BARRIER_EV = (0.005, 8.0)
+MLIP_SURFACE_REARRANGEMENT_BARRIER_EV = (0.005, 12.0)
 
 
 TEST_VACUUM_GAS = 5.0

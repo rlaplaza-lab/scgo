@@ -4,11 +4,17 @@ Point-group symmetry
 libmolsymm keeps a nanoparticle **core** inside a Schoenflies group.
 
 Set ``target_point_group`` (plus ``symmetry_tol`` / ``symmetry_rmsd_max``) in
-``go_params``. Initialization builds cores from Wyckoff plans (or
-``SubgroupAssembly``). Bare ``gas_cluster`` keeps exact enforcement through
-moves and local relaxation. Soft cluster modes may break the group after
-placement and record ``point_group_broken``. Bare ``surface`` /
-``surface_adsorbate`` ignore these keys.
+``go_params``. Initialization combines Wyckoff assembly with symmetry-aware
+prior-seed reuse and PG-filtered templates: exact-composition seeds keep
+supergroup/exact matches as-is, snap near-symmetric structures within
+``symmetry_rmsd_max``, and discard incompatible geometries; sub-composition
+seeds grow in ``target_point_group`` Wyckoff orbits around aligned cores or
+rescue small low-symmetry motifs (including ``C1`` seeds and relaxed dimers)
+via Wyckoff coset replication and aligned heterogeneous combination. Bare
+``gas_cluster`` keeps exact enforcement through moves and local relaxation.
+Soft cluster modes may break the group after placement and record
+``point_group_broken``. Bare ``surface`` / ``surface_adsorbate`` ignore these
+keys.
 
 Without a target, gas init still seeds selected finite groups via Wyckoff
 templates (see :doc:`/api/initialization`). User knobs:
@@ -47,6 +53,20 @@ Assembly and operators
 .. autofunction:: scgo.symmetry.assembly.build_symmetric_cluster
 .. autofunction:: scgo.symmetry.assembly.build_wyckoff_cluster
 .. autofunction:: scgo.symmetry.policy.iter_finite_point_groups
+
+.. autoclass:: scgo.symmetry.seed_symmetry.SymmetricSeedRole
+   :members:
+   :undoc-members:
+
+.. autoclass:: scgo.symmetry.seed_symmetry.ScreenedSeedCandidate
+   :members:
+   :undoc-members:
+
+.. autofunction:: scgo.symmetry.seed_symmetry.rescue_exact_seed_for_point_group
+.. autofunction:: scgo.symmetry.seed_symmetry.screen_sub_candidates_for_point_group
+.. autofunction:: scgo.symmetry.seed_symmetry.assemble_symmetric_seeds
+.. autofunction:: scgo.symmetry.seed_symmetry.combine_seeds_symmetric
+.. autofunction:: scgo.symmetry.seed_symmetry.grow_or_combine_seeds_symmetric
 
 .. autoclass:: scgo.symmetry.operators.DualSymmetricPairing
    :members:

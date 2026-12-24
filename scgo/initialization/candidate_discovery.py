@@ -46,6 +46,31 @@ _VALID_ELEMENT_SYMBOLS: frozenset[str] = frozenset(
     sym for sym in atomic_numbers if sym != "X"
 )
 _FORMULA_TOKEN_RE = re.compile(r"([A-Z][a-z]?)(\d*)")
+_NON_FORMULA_PATH_TOKENS: frozenset[str] = frozenset(
+    {
+        "BH",
+        "GA",
+        "GO",
+        "MC",
+        "MD",
+        "NEB",
+        "PSO",
+        "PT",
+        "TS",
+        "DFT",
+        "ML",
+        "MLIP",
+        "MACE",
+        "EMT",
+        "XTB",
+        "UMA",
+        "VASP",
+        "ORCA",
+    }
+)
+_SURFACE_FACET_SEGMENT_RE = re.compile(
+    r"^[A-Z][a-z]?(?:100|110|111|210|211|221|311|321|0001|1010|1120)$"
+)
 
 
 def _clone_atoms_safely(atom: Atoms) -> Atoms:
@@ -179,8 +204,8 @@ def _parse_composition_from_path(path: str) -> Counter[str] | None:
 
     Accepts component path keys (``Pt5_OH_OH_graphite_searches``) and pure
     cluster formulas (``Pt5_searches``, ``Au2Pt3_searches``). Non-formula tokens
-    such as surface names (``graphite``, ``slab``) or algorithm tags (``GA``)
-    are skipped.
+    such as surface names (``graphite``, ``slab``, ``Cu111``) or algorithm tags
+    (``GA``, ``BH``, ``PSO``) are skipped.
     """
     for part in reversed(Path(path).parts):
         if not part.endswith("_searches"):
@@ -190,9 +215,18 @@ def _parse_composition_from_path(path: str) -> Counter[str] | None:
             continue
         counts: Counter[str] = Counter()
         parsed_any = False
-        for segment in comp_str.split("_"):
+        segments = comp_str.split("_")
+        for seg_idx, segment in enumerate(segments):
+            if (len(segments) > 1 and segment in _NON_FORMULA_PATH_TOKENS) or (
+                seg_idx > 0 and _SURFACE_FACET_SEGMENT_RE.match(segment) is not None
+            ):
+                if parsed_any:
+                    break
+                continue
             seg_counts = _symbols_from_formula_segment(segment)
             if seg_counts is None:
+                if parsed_any:
+                    break
                 continue
             counts.update(seg_counts)
             parsed_any = True
@@ -316,13 +350,19 @@ def deduplicate_seed_candidates(
         return _dedup_signatures(entries)
 
     binned: dict[int, list[tuple[float, Atoms]]] = {}
+    non_finite: list[tuple[float, Atoms]] = []
     for energy, atoms in entries:
+        if not np.isfinite(energy):
+            non_finite.append((energy, atoms))
+            continue
         energy_key = energy_bin_index(energy, energy_bin, round_nearest=True)
         binned.setdefault(energy_key, []).append((energy, atoms))
 
     deduped: list[tuple[float, Atoms]] = []
     for bucket in binned.values():
         deduped.extend(_dedup_signatures(bucket))
+    if non_finite:
+        deduped.extend(_dedup_signatures(non_finite))
 
     return deduped
 
@@ -333,13 +373,16 @@ def _postprocess_candidate_bucket(
     """Sort, deduplicate and cap a formula->candidates bucket.
 
     Mirrors the ordering used by the historical ``_find_smaller_candidates``:
-    candidates are grouped by formula, sorted by energy, deduplicated by
-    geometry signature (energy-binned), re-sorted by energy, and truncated to
-    ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
+    candidates are grouped by formula, filtered to finite energies, sorted by
+    energy, deduplicated by geometry signature (energy-binned), re-sorted by
+    energy, and truncated to ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
     """
     processed: dict[str, list[tuple[float, Atoms]]] = {}
     for formula, entries in candidates_by_formula.items():
-        sorted_entries = sorted(entries, key=lambda e: e[0])
+        finite_entries = [(e, a) for e, a in entries if np.isfinite(e)]
+        if not finite_entries:
+            continue
+        sorted_entries = sorted(finite_entries, key=lambda e: e[0])
         deduped_entries = deduplicate_seed_candidates(sorted_entries)
 
         # Deduplication groups by energy bin and geometry signature, so the
@@ -463,13 +506,8 @@ def _discover_all_candidates(
     for db_file in filtered_matches:
         try:
             _mtime, entries = _load_db_candidates(db_file)
-        except (sqlite3.Error, OSError, RuntimeError) as e:
-            logger.debug(
-                "Failed to load candidates from %s during discovery scan: %s: %s",
-                db_file,
-                type(e).__name__,
-                e,
-            )
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            logger.debug("Skipping unreadable candidate DB %s: %s", db_file, exc)
             continue
 
         for symbols, energy, atoms in entries:

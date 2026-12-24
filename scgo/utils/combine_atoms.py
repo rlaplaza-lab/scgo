@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from copy import deepcopy
 
 import numpy as np
 from ase import Atoms
@@ -12,15 +13,59 @@ from scgo.utils.geometry_math import random_rotation_matrix
 
 __all__ = [
     "concatenate_inherit_cell_pbc",
+    "copy_atoms",
+    "detach_atoms_info",
     "random_rotation_matrix",
     "slab_surface_extreme",
     "top_layer_indices",
 ]
 
 
+_STALE_CONCAT_KVP_KEYS: frozenset[str] = frozenset(
+    {
+        "raw_score",
+        "potential_energy",
+        "final_id",
+        "relaxed",
+        "final_unique_minimum",
+        "final_rank",
+        "final_written",
+        "systems_row_id",
+        "fitness",
+        "fitness_strategy",
+        "final_fmax",
+        "relax_converged",
+        "relaxation_steps",
+    }
+)
+
+
+def detach_atoms_info(atoms: Atoms) -> Atoms:
+    """Detach ``info`` and nested ``key_value_pairs``/``data`` dicts in place."""
+    atoms.info = dict(atoms.info)
+    kvp = atoms.info.get("key_value_pairs")
+    if isinstance(kvp, dict):
+        atoms.info["key_value_pairs"] = dict(kvp)
+    data = atoms.info.get("data")
+    if isinstance(data, dict):
+        atoms.info["data"] = deepcopy(data)
+    return atoms
+
+
+def copy_atoms(atoms: Atoms) -> Atoms:
+    """Copy ``Atoms`` with nested ``info['key_value_pairs']`` and ``info['data']`` detached."""
+    return detach_atoms_info(atoms.copy())
+
+
 def concatenate_inherit_cell_pbc(base: Atoms, mobile: Atoms) -> Atoms:
     """Concatenate ``base`` then ``mobile``; inherit cell and PBC from ``base``."""
-    out = base.copy()
+    out = copy_atoms(base)
+    out.info.pop("fitness", None)
+    out.info.pop("fitness_strategy", None)
+    kvp = out.info.get("key_value_pairs")
+    if isinstance(kvp, dict):
+        for key in _STALE_CONCAT_KVP_KEYS:
+            kvp.pop(key, None)
     if len(mobile) == 0:
         return out
     out.extend(mobile)

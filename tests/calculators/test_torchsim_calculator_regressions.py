@@ -236,6 +236,15 @@ def test_vram_autocalibration_reprobes_when_incoming_batch_grows_past_clamp(
     assert calls == [1, 50]
     assert batcher.max_memory_scaler == pytest.approx(180.0)
     assert batcher._scgo_vram_clamped_groups is None
+
+    # Denser incoming group (e.g. contracted Stage-2 NEB band) exceeding the
+    # cached scaler triggers a proactive re-probe instead of a max_metric crash.
+    monkeypatch.setattr(relaxer, "_max_incoming_group_scaler", lambda *_a, **_k: 220.0)
+    relaxer._maybe_calibrate_batcher_vram(
+        batcher, one_item, relaxer.model, probe_cap=200
+    )
+    assert calls == [1, 50, 1]
+    assert batcher.max_memory_scaler == pytest.approx(4.0)
     _ = ts
 
 

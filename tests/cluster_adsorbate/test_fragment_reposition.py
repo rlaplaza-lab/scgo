@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
+from ase.constraints import FixAtoms
 from numpy.random import default_rng
 
 import scgo.cluster_adsorbate.reposition as reposition_mod
@@ -296,3 +297,34 @@ def test_fragment_reposition_succeeds_on_surface_adsorbate_graphite_omitted_leng
     raise AssertionError(
         "FragmentRepositionMutation did not succeed on graphite surface_adsorbate within 25 seeds"
     )
+
+
+def test_fragment_reposition_mutation_adsorbate_only_on_fixed_slab() -> None:
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=10.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    slab.set_constraint(FixAtoms(indices=list(range(len(slab)))))
+    z_top = float(slab.positions[:, 2].max())
+    ads = Atoms("CO", positions=[[0.0, 0.0, z_top + 1.85], [0.0, 0.0, z_top + 3.0]])
+    ads.set_tags([1, 1])
+    slab.set_tags([0] * len(slab))
+    combined = slab + ads
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["C", "O"],
+        adsorbate_fragment_lengths=[2],
+        fragment_anchor_index=0,
+    )
+    mut = FragmentRepositionMutation(
+        blmin={(78, 78): 1.5, (78, 6): 1.2, (78, 8): 1.2, (6, 8): 0.8},
+        n_top=2,
+        system_type="surface_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        rng=default_rng(7),
+    )
+    out = mut.mutate(combined.copy())
+    assert out is not None
+    assert len(out) == len(combined)
+    disp = np.linalg.norm(
+        out.positions[len(slab) :] - combined.positions[len(slab) :], axis=1
+    )
+    assert float(np.max(disp)) > 1e-2

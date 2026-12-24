@@ -30,7 +30,6 @@ from tests.helpers import (
 )
 
 SEED = 42
-CONNECTIVITY = 1.8
 
 
 def _pt111_surface_config() -> SurfaceSystemConfig:
@@ -131,7 +130,10 @@ EMT_E2E_CASES = [
         expected_mobile_atoms=5,
         n_core_mobile=3,
         adsorbate_fragment_lengths=[2],
-        connectivity_factor=CONNECTIVITY,
+        # EMT poorly describes O-H covalent bonding; freeze adsorbate internal
+        # geometry (matching sibling EMT adsorbate cases) while keeping default
+        # CONNECTIVITY_FACTOR=1.2.
+        freeze_adsorbate_internal_geometry=True,
         ga_overrides={"niter": 1, "population_size": 2, "niter_local_relaxation": 5},
         tag_final_minima=True,
         expect_xyz_export=True,
@@ -145,7 +147,6 @@ EMT_E2E_CASES = [
         expected_mobile_atoms=4,
         n_core_mobile=2,
         adsorbate_fragment_lengths=[2],
-        connectivity_factor=CONNECTIVITY,
         ga_overrides={
             "niter": 2,
             "population_size": 4,
@@ -164,7 +165,6 @@ EMT_E2E_CASES = [
         surface_config=_defected_graphite(),
         expected_mobile_atoms=0,
         n_core_mobile=0,
-        connectivity_factor=CONNECTIVITY,
         ga_overrides={"niter": 1, "population_size": 4, "niter_local_relaxation": 5},
         seed=0,
     ),
@@ -178,15 +178,11 @@ EMT_E2E_CASES = [
         n_core_mobile=0,
         adsorbate_fragment_lengths=[2],
         expected_formula="HO",
-        connectivity_factor=CONNECTIVITY,
         freeze_adsorbate_internal_geometry=True,
         ga_overrides={
             # EMT poorly describes the H-O bond and relaxes it apart during the
-            # adsorbate-only GO; the post-relaxation cluster validation ("Cluster
-            # is not connected") then rejects every candidate, emptying the GA
-            # population (0 minima). Freezing the adsorbate internal geometry
-            # keeps OH intact (mirrors the sibling surface_cluster_adsorbate
-            # case). The budget bump is secondary safety margin only.
+            # adsorbate-only GO; freezing the adsorbate internal geometry keeps
+            # OH intact at default CONNECTIVITY_FACTOR=1.2.
             "niter": 2,
             "population_size": 8,
             "niter_local_relaxation": 10,
@@ -195,7 +191,6 @@ EMT_E2E_CASES = [
             "max_pairs": 1,
             "neb_steps": 15,
             "write_timing_json": False,
-            "connectivity_factor": CONNECTIVITY,
         },
         seed=0,
     ),
@@ -263,6 +258,14 @@ def test_run_go_e2e_system_type_matrix(tmp_path: Path, case: EmtE2eCase) -> None
             output_dir=output_dir,
             expect_final_tag=case.tag_final_minima,
             expect_xyz_export=case.expect_xyz_export,
+            system_type=case.system_type,
+            surface_config=case.surface_config,
+            n_core_mobile=case.n_core_mobile,
+            adsorbates=case.adsorbates,
+            adsorbate_fragment_lengths=case.adsorbate_fragment_lengths,
+            connectivity_factor=case.connectivity_factor
+            or go_params.get("connectivity_factor"),
+            freeze_adsorbate_internal_geometry=case.freeze_adsorbate_internal_geometry,
         )
         if case.check_supported_binding and policy.needs_supported_deposit_validation:
             assert case.surface_config is not None
@@ -294,11 +297,14 @@ def test_run_go_e2e_system_type_matrix(tmp_path: Path, case: EmtE2eCase) -> None
             expected_formula=expected_case_formula(case),
             expected_mobile_atoms=case.expected_mobile_atoms,
             output_dir=output_dir,
+            system_type=case.system_type,
             surface_config=case.surface_config,
             n_core_mobile=case.n_core_mobile,
+            adsorbates=case.adsorbates,
             adsorbate_fragment_lengths=case.adsorbate_fragment_lengths,
             connectivity_factor=case.connectivity_factor
             or go_params.get("connectivity_factor"),
+            freeze_adsorbate_internal_geometry=case.freeze_adsorbate_internal_geometry,
             check_supported_binding=(
                 case.check_supported_binding
                 and policy.needs_supported_deposit_validation

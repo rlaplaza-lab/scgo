@@ -31,49 +31,9 @@ from tests.helpers import (
     create_preparedb,
     mark_test_minima_as_final,
 )
+from tests.ts_search.neb_fixtures import StubNebRelaxer
 
-
-class _FakeZeroRelaxer:
-    """Lightweight TorchSimBatchRelaxer stand-in returning zero energies and forces."""
-
-    def __init__(self, **kwargs: Any) -> None:
-        pass
-
-    def relax_batch(
-        self, atoms_list: list[Atoms], steps: int = 0
-    ) -> list[tuple[float, Atoms]]:
-        _ = steps
-        results = []
-        for a in atoms_list:
-            ra = a.copy()
-            ra.arrays["forces"] = np.zeros((len(a), 3))
-            results.append((0.0, ra))
-        return results
-
-    def relax_neb_bands(self, bands: list[list[Atoms]], **_kwargs: Any) -> list[Any]:
-        from ase.calculators.singlepoint import SinglePointCalculator
-
-        from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
-
-        outs = []
-        for band in bands:
-            imgs = []
-            for img in band:
-                c = img.copy()
-                c.calc = SinglePointCalculator(c, energy=0.0)
-                set_tags(c, potential_energy=0.0, raw_score=0.0)
-                imgs.append(c)
-            outs.append(
-                NebBandRelaxOutput(
-                    images=imgs,
-                    energies=[0.0] * len(imgs),
-                    converged=True,
-                    final_fmax=0.0,
-                    steps_taken=1,
-                    force_calls=2,
-                )
-            )
-        return outs
+_FakeZeroRelaxer = StubNebRelaxer
 
 
 @pytest.fixture
@@ -445,16 +405,12 @@ def test_interpolate_path_does_not_modify_endpoints() -> None:
 
 
 def test_find_transition_state_reports_final_fmax_and_neb_converged(
-    tmp_path: Path,
+    tmp_path: Path, cu3_triangle: Atoms, cu3_linear: Atoms
 ) -> None:
-    from ase.calculators.emt import EMT
-
     from scgo.ts_search.transition_state import find_transition_state
 
-    atoms1 = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    atoms2 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 1.8, 0]])
-    atoms1.center(vacuum=5.0)
-    atoms2.center(vacuum=5.0)
+    atoms1 = cu3_triangle.copy()
+    atoms2 = cu3_linear.copy()
 
     # Attach EMT calculators so energies/forces are available
     calc = EMT()
@@ -477,24 +433,16 @@ def test_find_transition_state_reports_final_fmax_and_neb_converged(
     )
 
     assert "final_fmax" in res
-    assert isinstance(res["final_fmax"], (float, type(None)))
-    # Steps taken must be reported when available (or None if ASE optimizer
-    # didn't expose the counter).
-    assert "steps_taken" in res
-    assert isinstance(res["steps_taken"], (int, type(None)))
-    if res["steps_taken"] is not None:
-        assert res["steps_taken"] >= 0
+    assert res["final_fmax"] is not None
+    assert isinstance(res["final_fmax"], float)
+    assert np.isfinite(res["final_fmax"])
+    assert res["steps_taken"] == 1
 
-    # neb_converged must reflect final_fmax < fmax when final_fmax is available
-    if res["final_fmax"] is not None:
-        # Endpoint-detection may override neb_converged even when final_fmax < fmax
-        if res.get("error") and "endpoint" in str(res.get("error")).lower():
-            assert res["neb_converged"] is False
-        else:
-            assert res["neb_converged"] == (res["final_fmax"] < 1e-6)
-    else:
-        # If final_fmax couldn't be computed we still expect neb_converged to be False
+    # neb_converged must reflect final_fmax < fmax (unless endpoint-detection overrides it)
+    if res.get("error") and "endpoint" in str(res.get("error")).lower():
         assert res["neb_converged"] is False
+    else:
+        assert res["neb_converged"] == (res["final_fmax"] < 1e-6)
 
 
 def test_run_transition_state_search_tags_non_ga_db_files(
@@ -563,6 +511,7 @@ def test_run_transition_state_search_tags_non_ga_db_files(
             "barrier_height": 0.5,
             "barrier_forward": 0.5,
             "barrier_reverse": 0.4,
+            "n_imaginary_modes": 1,
             "error": None,
             "transition_state": ts_atoms,
         }
@@ -741,6 +690,7 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(
             "barrier_height": 0.6,
             "barrier_forward": 0.6,
             "barrier_reverse": 0.5,
+            "n_imaginary_modes": 1,
             "error": None,
             "transition_state": ts_atoms,
         }
@@ -784,15 +734,13 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(
 def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The post-run deposit/connectivity gate bounds the mobile region by the frozen
-    prefix (``n_fixed``), not the total slab, for slab-as-search-target system types
-    (``surface_adsorbate``).
+    """The post-run deposit/connectivity gate validates ``surface_adsorbate`` in two stages.
 
     For ``surface_adsorbate`` the slab is reordered so fixed layers are ``0..n_fixed-1``
-    and the top layers (+ adsorbate) stay mobile. Passing the total slab count as the
-    deposit boundary shrinks the mobile region to the adsorbate-only slice, so
-    ``n_core_mobile`` (the mobile top-slab count) exceeds the mobile length and every
-    result is falsely rejected. The gate must instead forward the fixed prefix.
+    and the top layers (+ adsorbate) stay mobile. With ``n_slab_deposit=n_fixed``, the
+    gate must first validate the mobile top slab layer ``atoms[:total]`` against
+    ``n_fixed``, and then validate the adsorbate suffix against the full slab
+    ``total``. Without ``n_slab_deposit`` it only runs the single ``total`` stage.
     """
     from ase.build import fcc111
 
@@ -811,23 +759,20 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
     assert n_fixed < total  # mobile top layers exist for this system type
 
     adsorbate_definition = AdsorbateDefinition(
-        core_symbols=list(part.mobile_slab_symbols),
+        core_symbols=[],
         adsorbate_symbols=["O"],
     )
-    mobile = Atoms(
-        list(part.mobile_slab_symbols) + ["O"],
-        positions=np.zeros(((part.n_mobile_slab) + 1, 3)),
-    )
-    combined = cfg.slab.copy() + mobile
-    combined.set_tags([0] * total + [1] * part.n_mobile_slab + [2] * 1)
+    adsorbate = Atoms("O", positions=[[0.0, 0.0, 0.0]])
+    combined = cfg.slab.copy() + adsorbate
+    combined.set_tags([0] * total + [1])
 
-    captured: dict[str, int] = {}
+    captured: list[tuple[int, int]] = []
 
     def _fake_deposit(
         atoms: Atoms, n_slab: int, *, surface_normal_axis: int, **kw: Any
     ) -> tuple[bool, str]:
-        _ = atoms, surface_normal_axis, kw
-        captured["n_slab"] = int(n_slab)
+        _ = surface_normal_axis, kw
+        captured.append((len(atoms), int(n_slab)))
         return True, ""
 
     monkeypatch.setattr(
@@ -847,7 +792,8 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
         }
     ]
 
-    # With the fixed-prefix override the gate must forward n_fixed and not reject.
+    # With n_slab_deposit=n_fixed, each of (reactant, product, TS) runs both stages:
+    # (1) mobile slab [:total] against n_fixed, (2) full system against total.
     _apply_surface_ts_geometry_gate(
         ts_result,
         surface_config=cfg,
@@ -855,10 +801,10 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
         adsorbate_definition=adsorbate_definition,
         validation=StructureValidationPolicy(n_slab_deposit=n_fixed),
     )
-    assert captured["n_slab"] == n_fixed
+    assert captured == [(total, n_fixed), (len(combined), total)] * 3
     assert ts_result[0]["status"] == "success"
 
-    # Without the override the gate would fall back to the total slab (the bug).
+    # Even with n_slab_deposit=None, a mobile-top-layer slab still runs both stages.
     captured.clear()
     ts_result = [
         {
@@ -875,4 +821,25 @@ def test_surface_ts_geometry_gate_uses_fixed_prefix_for_slab_search(
         adsorbate_definition=adsorbate_definition,
         validation=StructureValidationPolicy(n_slab_deposit=None),
     )
-    assert captured["n_slab"] == total
+    assert captured == [(total, n_fixed), (len(combined), total)] * 3
+
+    # On a fully fixed slab (fix_all_slab_atoms=True), the gate runs only the
+    # total-slab adsorbate stage.
+    captured.clear()
+    cfg_fixed = SurfaceSystemConfig(slab=cfg.slab, fix_all_slab_atoms=True)
+    ts_result = [
+        {
+            "status": "success",
+            "reactant_structure": combined,
+            "product_structure": combined,
+            "transition_state": combined,
+        }
+    ]
+    _apply_surface_ts_geometry_gate(
+        ts_result,
+        surface_config=cfg_fixed,
+        system_type="surface_adsorbate",
+        adsorbate_definition=adsorbate_definition,
+        validation=StructureValidationPolicy(n_slab_deposit=None),
+    )
+    assert captured == [(len(combined), total)] * 3

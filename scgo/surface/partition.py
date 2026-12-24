@@ -18,7 +18,11 @@ from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.layers import resolve_slab_mobile_or_fixed_indices
+from scgo.surface.layers import (
+    effective_layer_cluster_threshold,
+    resolve_slab_mobile_or_fixed_indices,
+)
+from scgo.utils.combine_atoms import copy_atoms
 
 __all__ = [
     "SlabSearchPartition",
@@ -71,12 +75,15 @@ def resolve_slab_search_partition(
     positions = np.asarray(slab.get_positions())
     symbols = list(slab.get_chemical_symbols())
 
+    eff_threshold = effective_layer_cluster_threshold(
+        layer_cluster_threshold_ang, config.layer_cluster_threshold_ang
+    )
     _fixed, mobile = resolve_slab_mobile_or_fixed_indices(
         positions,
         axis,
         n_relax_top_slab_layers=config.n_relax_top_slab_layers,
         n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
-        threshold=layer_cluster_threshold_ang,
+        threshold=eff_threshold,
     )
 
     if not mobile:
@@ -114,7 +121,7 @@ def reorder_slab_fixed_then_mobile(
             f"partition.n_slab={partition.n_slab}"
         )
     order = list(partition.fixed_indices) + list(partition.mobile_slab_indices)
-    return slab[order]
+    return copy_atoms(slab[order])
 
 
 def prepare_slab_search_surface_config(
@@ -127,14 +134,20 @@ def prepare_slab_search_surface_config(
     Call once at GO/TS setup for ``slab_is_search_target`` system types so GA/BH
     trailing-``n_top`` operators and FixAtoms share the same layout.
     """
+    eff_threshold = effective_layer_cluster_threshold(
+        layer_cluster_threshold_ang, config.layer_cluster_threshold_ang
+    )
     partition = resolve_slab_search_partition(
-        config, layer_cluster_threshold_ang=layer_cluster_threshold_ang
+        config, layer_cluster_threshold_ang=eff_threshold
     )
     reordered = reorder_slab_fixed_then_mobile(config.slab, partition)
-    # Rebuild partition on the reordered slab (fixed are a contiguous prefix).
-    new_config = replace(config, slab=reordered)
+    # Propagate resolved threshold so downstream SurfaceSystemConfig validation
+    # and attach_slab_constraints_from_surface_config agree with the partition.
+    new_config = replace(
+        config, slab=reordered, layer_cluster_threshold_ang=eff_threshold
+    )
     new_partition = resolve_slab_search_partition(
-        new_config, layer_cluster_threshold_ang=layer_cluster_threshold_ang
+        new_config, layer_cluster_threshold_ang=eff_threshold
     )
     # After reorder, fixed indices must be 0..n_fixed-1.
     if list(new_partition.fixed_indices) != list(range(new_partition.n_fixed)):

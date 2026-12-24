@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
+from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 
@@ -28,6 +29,55 @@ def resolve_fragment_anchor_and_bond_axis(
         (int(bond_axis[0]), int(bond_axis[1])) if bond_axis is not None else None
     )
     return anchor, resolved_axis
+
+
+def resolve_fragment_local_anchor_and_bond_axis(
+    fragment: Atoms,
+    anchor: int,
+    bond_axis: tuple[int, int] | list[int] | None,
+) -> tuple[int, tuple[int, int] | None]:
+    """Resolve ``anchor`` and ``bond_axis`` for ``fragment`` in heterogeneous fragment lists.
+
+    Rejects empty fragments, negative/boolean anchor indices, and structurally
+    invalid bond-axis specs (wrong length, non-integer/boolean, negative, or
+    equal indices). Only falls back (``eff_anchor = 0`` / ``eff_bond_axis = None``)
+    when valid non-negative indices exceed ``len(fragment)`` for a genuinely
+    shorter fragment.
+    """
+    n_frag = len(fragment)
+    if n_frag == 0:
+        raise SCGOValidationError("fragment must contain at least one atom")
+    if isinstance(anchor, bool) or not isinstance(anchor, (int, np.integer)):
+        raise SCGOValidationError(
+            f"anchor must be a non-negative integer, got {anchor!r}"
+        )
+    anchor_int = int(anchor)
+    if anchor_int < 0:
+        raise SCGOValidationError(f"anchor must be non-negative, got {anchor_int}")
+    eff_anchor = anchor_int if anchor_int < n_frag else 0
+
+    eff_bond_axis: tuple[int, int] | None = None
+    if bond_axis is not None:
+        if (
+            isinstance(bond_axis, (str, bytes))
+            or not isinstance(bond_axis, Sequence)
+            or len(bond_axis) != 2
+            or any(
+                isinstance(x, bool) or not isinstance(x, (int, np.integer))
+                for x in bond_axis
+            )
+        ):
+            raise SCGOValidationError(
+                f"bond_axis must be a pair of distinct non-negative integers, got {bond_axis!r}"
+            )
+        ia, ja = int(bond_axis[0]), int(bond_axis[1])
+        if ia < 0 or ja < 0 or ia == ja:
+            raise SCGOValidationError(
+                f"bond_axis must be a pair of distinct non-negative integers, got {bond_axis!r}"
+            )
+        if n_frag >= 2 and ia < n_frag and ja < n_frag:
+            eff_bond_axis = (ia, ja)
+    return eff_anchor, eff_bond_axis
 
 
 def parse_positive_fragment_lengths(raw: object) -> list[int]:

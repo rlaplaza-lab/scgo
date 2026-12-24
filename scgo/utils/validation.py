@@ -10,8 +10,10 @@ import math
 import numbers
 from typing import Any
 
+import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
+from ase.constraints import FixAtoms as ASEFixAtoms
 
 from scgo.exceptions import (
     SCGOValidationError,
@@ -78,6 +80,35 @@ def validate_positive(name: str, value: float, strict: bool = False) -> None:
         raise SCGOValidationError(f"{name} must be positive, got {value}")
     if not strict and not (value >= 0):
         raise SCGOValidationError(f"{name} must be non-negative, got {value}")
+
+
+def normalize_atom_index(index: int, n_atoms: int, *, context: str = "Atom") -> int:
+    """Resolve an atom index in ``[-n_atoms, n_atoms)`` to ``[0, n_atoms)``.
+
+    Out-of-range indices raise :class:`~scgo.exceptions.SCGOValidationError`
+    instead of silently wrapping via modulo.
+    """
+    idx = int(index)
+    if idx < 0:
+        idx += n_atoms
+    if idx < 0 or idx >= n_atoms:
+        raise SCGOValidationError(
+            f"{context} index {index} out of range for structure with {n_atoms} atoms"
+        )
+    return idx
+
+
+def extract_fixatoms_indices(atoms: Atoms) -> set[int]:
+    """Return normalized ``0 <= idx < len(atoms)`` indices frozen by ``FixAtoms``."""
+    n = len(atoms)
+    if n == 0:
+        return set()
+    out: set[int] = set()
+    for constraint in atoms.constraints:
+        if isinstance(constraint, ASEFixAtoms):
+            for raw_idx in constraint.get_indices():
+                out.add(normalize_atom_index(int(raw_idx), n, context="FixAtoms"))
+    return out
 
 
 def validate_in_range(
@@ -153,7 +184,7 @@ def validate_surface_normal_axis(axis: int) -> int:
 
 def as_int_like(label: str, value: Any) -> int:
     """Coerce ``value`` to ``int`` or raise :class:`SCGOValidationError`."""
-    if isinstance(value, bool):
+    if isinstance(value, (bool, np.bool_)):
         raise SCGOValidationError(f"{label} must be int-like, got {value!r}")
     if isinstance(value, numbers.Integral):
         return int(value)

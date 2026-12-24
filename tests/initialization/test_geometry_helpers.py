@@ -9,6 +9,7 @@ from typing import Any, cast
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.calculators.emt import EMT
 from ase.cluster import Octahedron
 from ase.constraints import FixAtoms
 from ase.data import atomic_numbers, covalent_radii
@@ -20,6 +21,7 @@ from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.geometry_helpers import (
     _check_composition_feasibility,
     _classify_seed_geometry,
+    _clean_seed_atoms,
     _compute_composition_delta,
     _compute_facet_properties,
     _generate_batch_positions_on_convex_hull,
@@ -27,7 +29,6 @@ from scgo.initialization.geometry_helpers import (
     analyze_disconnection,
     compute_bond_distance_params,
     get_largest_facets,
-    place_multi_atom_seed_on_facet,
     reorder_cluster_to_composition,
     resolve_cluster_extent,
     try_convex_hull,
@@ -37,6 +38,7 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_SUGGESTION_BUFFER,
 )
 from scgo.initialization.initializers import compute_cell_side
+from scgo.metadata.atoms import get_tag, set_tags
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
 from tests.helpers import create_paired_rngs
 
@@ -293,180 +295,17 @@ class TestGetLargestFacets:
         assert facets
 
     def test_exception_handling(self) -> None:
-        """Test get_largest_facets exception handling for ConvexHull failures."""
-        # Try with degenerate case that might cause ConvexHull to fail
-        # The function should catch exceptions and return fallback
-        atoms = Atoms("Pt3", positions=[[0, 0, 0], [0, 0, 1e-10], [0, 1e-10, 0]])
-        # Should not raise exception, should return fallback facet
+        """Degenerate >=4-atom coplanar geometry falls back cleanly and returns copied normal."""
+        atoms = Atoms(
+            "Pt4",
+            positions=[[0, 0, 0], [2.5, 0, 0], [0, 2.5, 0], [2.5, 2.5, 0]],
+        )
         facets = get_largest_facets(atoms, n_facets=3)
-        assert facets
-
-
-class TestPlaceMultiAtomSeedOnFacet:
-    """Tests for place_multi_atom_seed_on_facet function."""
-
-    def test_single_atom_seed(self, rng: Generator) -> None:
-        """Test placing single atom seed."""
-        seed = Atoms("Pt", positions=[[0, 0, 0]])
-        target_centroid = np.array([5, 0, 0])
-        target_normal = np.array([1, 0, 0])
-
-        placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=2.5
-        )
-        assert isinstance(placed, Atoms)
-        assert len(placed) == 1
-        assert placed.get_chemical_symbols() == ["Pt"]
-
-    def test_multi_atom_seed(self, rng: Generator) -> None:
-        """Test placing multi-atom seed."""
-        seed = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        target_centroid = np.array([5, 0, 0])
-        target_normal = np.array([1, 0, 0])
-
-        placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=2.5
-        )
-        assert isinstance(placed, Atoms)
-        assert len(placed) == 2
-        # Seed should be translated/rotated, so positions should change
-        assert not np.allclose(placed.get_positions(), seed.get_positions())
-
-    def test_parallel_normals_edge_case(self) -> None:
-        """Multi-atom seed whose outward normal parallels target_normal rotates 180°."""
-        # Asymmetric Pt4 pyramid whose largest facet lies at x=0 with outward normal [1, 0, 0]
-        seed = Atoms(
-            "Pt4",
-            positions=[
-                [0.0, 0.0, 0.0],
-                [0.0, 3.0, 0.0],
-                [0.0, 1.5, 2.6],
-                [-1.0, 1.5, 0.87],
-            ],
-        )
-        _, seed_normal, _ = get_largest_facets(seed, n_facets=1)[0]
-        assert np.allclose(seed_normal, [1.0, 0.0, 0.0], atol=1e-6)
-
-        target_centroid = np.array([5.0, 0.0, 0.0])
-        target_normal = np.array([1.0, 0.0, 0.0])
-        bond_distance = 2.5
-
-        placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=bond_distance
-        )
-        assert isinstance(placed, Atoms)
-        assert len(placed) == 4
-        placed_pos = placed.get_positions()
-        assert np.all(np.isfinite(placed_pos))
-
-        # Rigid transformation preserves internal bond lengths while placing facet at bond_distance
-        seed_d01 = float(np.linalg.norm(seed.positions[1] - seed.positions[0]))
-        placed_d01 = float(np.linalg.norm(placed_pos[1] - placed_pos[0]))
-        assert placed_d01 == pytest.approx(seed_d01, abs=1e-6)
-
-        new_centroid, new_normal, _ = get_largest_facets(placed, n_facets=1)[0]
-        assert float(np.dot(new_normal, target_normal)) == pytest.approx(-1.0, abs=1e-6)
-        assert float(np.linalg.norm(new_centroid - target_centroid)) == pytest.approx(
-            bond_distance, abs=1e-6
-        )
-
-    def test_very_large_bond_distance(self, rng: Generator) -> None:
-        """Test placement with very large bond distance."""
-        seed = Atoms("Pt", positions=[[0, 0, 0]])
-        target_centroid = np.array([0, 0, 0])
-        target_normal = np.array([1, 0, 0])
-
-        placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=100.0
-        )
-        assert isinstance(placed, Atoms)
-        # Position should be far from target centroid
-        pos = placed.get_positions()[0]
-        distance = np.linalg.norm(pos - target_centroid)
-        assert distance > 50.0
-
-    def test_empty_seed_handling(self, rng: Generator) -> None:
-        """Test handling of empty seed returns an empty copy."""
-        seed = Atoms()
-        target_centroid = np.array([0, 0, 0])
-        target_normal = np.array([1, 0, 0])
-
-        placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=2.5
-        )
-        assert len(placed) == 0
-
-    def test_antiparallel_180_degree_rotation(self) -> None:
-        """When seed normal equals target normal (180° to -target), seed must rotate 180°."""
-        # Asymmetric pyramid whose largest facet is its base at z=0 with normal [0, 0, -1]
-        seed = Atoms(
-            "Pt4",
-            positions=[
-                [0.0, 0.0, 0.0],
-                [3.0, 0.0, 0.0],
-                [1.5, 2.6, 0.0],
-                [1.5, 0.87, 1.0],
-            ],
-        )
-        _, seed_normal, _ = get_largest_facets(seed, n_facets=1)[0]
-        # Target normal equals seed_normal, so -target_normal is 180° opposite to seed_normal
-        target_centroid = np.array([10.0, 0.0, 0.0])
-        target_normal = seed_normal.copy()
-        bond_distance = 2.5
-
-        placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=bond_distance
-        )
-        new_centroid, new_normal, _ = get_largest_facets(placed, n_facets=1)[0]
-
-        # Largest facet normal must now point opposite to target_normal (dot == -1)
-        assert float(np.dot(new_normal, target_normal)) == pytest.approx(-1.0, abs=1e-6)
-        # Rotated facet centroid must sit at target_centroid + target_normal * bond_distance
-        expected_centroid = target_centroid + target_normal * bond_distance
-        assert np.allclose(new_centroid, expected_centroid, atol=1e-6)
-
-        # Unnormalized target_normal must produce the exact same placement
-        placed_unnorm = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal * 4.0, bond_distance=bond_distance
-        )
-        assert np.allclose(
-            placed.get_positions(), placed_unnorm.get_positions(), atol=1e-6
-        )
-
-    def test_rotation_and_translation(self, rng: Generator) -> None:
-        """Test that seed is properly rotated and translated."""
-        # Create a seed with clear orientation
-        seed = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 1, 0]])
-
-        target_centroid = np.array([10, 10, 10])
-        target_normal = np.array([0, 0, 1])
-
-        placed = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=3.0
-        )
-
-        # Check that structure changed
-        assert not np.allclose(placed.get_positions(), seed.get_positions())
-        # Check that all atoms are still present
-        assert len(placed) == 3
-        assert placed.get_chemical_symbols() == seed.get_chemical_symbols()
-
-    @pytest.mark.reproducibility
-    def test_reproducibility(self, rng: Generator) -> None:
-        """Test that same RNG produces same placement."""
-        seed = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        target_centroid = np.array([5, 0, 0])
-        target_normal = np.array([1, 0, 0])
-
-        placed1 = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=2.5
-        )
-        placed2 = place_multi_atom_seed_on_facet(
-            seed, target_centroid, target_normal, bond_distance=2.5
-        )
-
-        # Positions should be identical
-        assert np.allclose(placed1.get_positions(), placed2.get_positions())
+        assert len(facets) == 1
+        orig_normal = facets[0][1].copy()
+        facets[0][1][:] = 999.0  # mutating returned normal must not poison cache
+        facets_again = get_largest_facets(atoms, n_facets=3)
+        assert np.allclose(facets_again[0][1], orig_normal)
 
 
 class TestGenerateBatchPositionsOnConvexHull:
@@ -634,13 +473,12 @@ class TestGenerateBatchPositionsOnConvexHull:
             max_connectivity_dist=max_connectivity_dist,
         )
 
-        # All candidates should be generated (constraints should be handled internally)
         assert len(candidates) > 0
-
-        # Verify candidates are reasonable
+        positions = atoms.get_positions()
         for candidate in candidates:
-            assert isinstance(candidate, np.ndarray)
-            assert candidate.shape == (3,)
+            assert isinstance(candidate, np.ndarray) and candidate.shape == (3,)
+            min_d = float(np.min(np.linalg.norm(positions - candidate, axis=1)))
+            assert min_connectivity_dist <= min_d <= max_connectivity_dist
 
 
 class TestResolveClusterExtentVertices:
@@ -789,6 +627,7 @@ class TestZeroAreaFacetsAndGuards:
             == []
         )
 
+    @pytest.mark.requires_cache_isolation
     def test_batch_positions_with_zero_area_facets_does_not_crash(
         self, monkeypatch: pytest.MonkeyPatch, rng: Generator
     ) -> None:
@@ -1067,3 +906,29 @@ def test_growth_places_off_linear_axis(rng: Generator) -> None:
         radial = cand - center
         off_axis = radial - float(np.dot(radial, axis)) * axis
         assert float(np.linalg.norm(off_axis)) > 0.5
+
+
+def test_clean_seed_atoms_strips_stale_db_metadata(pt2_atoms: Atoms) -> None:
+    raw = pt2_atoms.copy()
+    raw.pbc = True
+    raw.set_tags([1, 2])
+    raw.set_constraint(FixAtoms(indices=[0]))
+    raw.calc = EMT()
+    raw.info["confid"] = 77
+    set_tags(
+        raw,
+        raw_score=-5.0,
+        final_unique_minimum=True,
+        scgo_source_db="prev.db",
+        scgo_source_run_id="run_1",
+    )
+    cleaned = _clean_seed_atoms(raw)
+    assert cleaned.calc is None
+    assert cleaned.constraints == []
+    assert not any(cleaned.pbc)
+    assert list(cleaned.get_tags()) == [0, 0]
+    assert "confid" not in cleaned.info
+    assert get_tag(cleaned, "raw_score") is None
+    assert get_tag(cleaned, "final_unique_minimum") is None
+    assert get_tag(cleaned, "scgo_source_db") == "prev.db"
+    assert get_tag(cleaned, "scgo_source_run_id") == "run_1"

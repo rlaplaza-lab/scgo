@@ -15,7 +15,29 @@ from typing import Any
 from scgo.constants import is_auto_sentinel
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.system_types import SystemType
-from scgo.system_types.policy import effective_cluster_adsorbate_target_mode
+from scgo.system_types.policy import (
+    effective_cluster_adsorbate_target_mode,
+    get_system_policy,
+)
+
+# Endpoint-mismatch & pair-gate covalent-bond-length (d_cov) multipliers.
+_MISMATCH_REPOS_SURF = 0.28
+_MISMATCH_REPOS_GAS = 0.22
+_MISMATCH_RESTRUCT_SURF = 1.00
+_MISMATCH_RESTRUCT_GAS = 0.72
+_MISMATCH_GAS_ADS = 0.75
+_MISMATCH_SUPPORTED = 1.00
+_MISMATCH_SLAB_HOP_MULT = 2.00
+_MISMATCH_SLAB_D_COV_FLOOR = 1.50
+
+_CORE_RMS_MAX_DEFAULT_SURF = 0.88
+_CORE_RMS_MAX_DEFAULT_GAS = 0.72
+_CORE_RMS_MAX_REPOS_FROZEN = 0.14
+_CORE_RMS_MAX_REPOS_SURF = 0.22
+_CORE_RMS_MAX_REPOS_GAS = 0.18
+_CORE_RMS_MIN_RESTRUCT_SURF = 0.20
+_CORE_RMS_MIN_RESTRUCT_GAS = 0.18
+_ADS_HOP_MIN_REPOS = 0.32
 
 
 def resolve_max_endpoint_mismatch(
@@ -35,26 +57,28 @@ def resolve_max_endpoint_mismatch(
     eff_mode = effective_cluster_adsorbate_target_mode(
         target_mode, freeze_core_geometry=freeze_core_geometry
     )
-    surface_aware = system_type in {
-        "surface_cluster",
-        "surface_cluster_adsorbate",
-        "surface",
-        "surface_adsorbate",
-    }
+    surface_aware = (
+        get_system_policy(system_type).uses_surface
+        if system_type is not None
+        else False
+    )
     if eff_mode == "adsorbate_repositioning":
-        return float((0.28 if surface_aware else 0.22) * d_cov)
+        return float(
+            (_MISMATCH_REPOS_SURF if surface_aware else _MISMATCH_REPOS_GAS) * d_cov
+        )
     if eff_mode == "nanoparticle_restructuring":
-        return float((1.00 if surface_aware else 0.72) * d_cov)
-    if system_type == "gas_cluster":
+        return float(
+            (_MISMATCH_RESTRUCT_SURF if surface_aware else _MISMATCH_RESTRUCT_GAS)
+            * d_cov
+        )
+    if system_type is None or system_type == "gas_cluster":
         return None
     if system_type == "gas_cluster_adsorbate":
-        return float(0.75 * d_cov)
-    if system_type == "surface_cluster_adsorbate":
-        return float(1.00 * d_cov)
-    if system_type == "surface_cluster":
-        return float(1.00 * d_cov)
+        return float(_MISMATCH_GAS_ADS * d_cov)
+    if system_type in {"surface_cluster", "surface_cluster_adsorbate"}:
+        return float(_MISMATCH_SUPPORTED * d_cov)
     # Bare surface / surface_adsorbate: vacancy & slab-registry site hops span ~2 host bond lengths.
-    return float(2.00 * max(d_cov, 1.50))
+    return float(_MISMATCH_SLAB_HOP_MULT * max(d_cov, _MISMATCH_SLAB_D_COV_FLOOR))
 
 
 def targeted_max_endpoint_mismatch_default(
@@ -111,21 +135,29 @@ def resolve_pair_selection_gates(
             _res(pair_ads_hop_max, None),
         )
 
+    default_core_max = (
+        _CORE_RMS_MAX_DEFAULT_SURF if surface_aware else _CORE_RMS_MAX_DEFAULT_GAS
+    ) * d_core
     if eff_mode == "adsorbate_repositioning":
         auto_core_max = (
-            0.14 * d_core
+            _CORE_RMS_MAX_REPOS_FROZEN * d_core
             if freeze_core_geometry
-            else ((0.22 if surface_aware else 0.18) * d_core)
+            else (
+                (_CORE_RMS_MAX_REPOS_SURF if surface_aware else _CORE_RMS_MAX_REPOS_GAS)
+                * d_core
+            )
         )
         auto_core_min = None
-        auto_ads_min = 0.32 * d_hop_ref
+        auto_ads_min = _ADS_HOP_MIN_REPOS * d_hop_ref
     elif eff_mode == "nanoparticle_restructuring":
-        auto_core_min = (0.20 if surface_aware else 0.18) * d_core
-        auto_core_max = (0.88 if surface_aware else 0.72) * d_core
+        auto_core_min = (
+            _CORE_RMS_MIN_RESTRUCT_SURF if surface_aware else _CORE_RMS_MIN_RESTRUCT_GAS
+        ) * d_core
+        auto_core_max = default_core_max
         auto_ads_min = None
     else:
         auto_core_min = None
-        auto_core_max = (0.88 if surface_aware else 0.72) * d_core
+        auto_core_max = default_core_max
         auto_ads_min = None
 
     return (

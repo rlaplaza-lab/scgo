@@ -8,6 +8,7 @@ from ase import Atoms
 from ase.build import fcc111
 from ase.calculators.emt import EMT
 from ase.calculators.singlepoint import SinglePointCalculator
+from ase.constraints import FixAtoms
 from ase.mep import NEB
 
 from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
@@ -20,10 +21,10 @@ from scgo.ts_search.neb_surface import (
     bond_set,
     classify_band,
     consistent_product_positions,
-    count_imaginary_frequencies,
-    count_imaginary_modes_from_forces,
+    constrained_vibrational_spectrum,
     displaced_mobile_images,
-    inplane_symmetry_matrices,
+    finite_difference_hessian,
+    inplane_symmetry_operations,
     symmetry_anchor_center,
     symmetry_product_rejected,
 )
@@ -34,6 +35,7 @@ from scgo.ts_search.transition_state import (
     find_transition_state,
     interpolate_path,
 )
+from scgo.utils.geometry_math import rotation_matrix_axis_angle
 
 
 def _oh_on_slab_split_by_mic():
@@ -193,11 +195,25 @@ def test_interpolate_path_keeps_mic_after_tiny_moiety_polish():
 # --- Symmetry -----------------------------------------------------------------
 
 
+def _inplane_point_group_rotations(atoms: Atoms, *, n_slab: int) -> list[np.ndarray]:
+    return [
+        rot
+        for rot, tau in inplane_symmetry_operations(atoms, n_slab=n_slab)
+        if float(np.linalg.norm(tau)) <= 1e-6
+    ]
+
+
+def _rot_z(angle_deg: float) -> np.ndarray:
+    return rotation_matrix_axis_angle(
+        np.array([0.0, 0.0, 1.0], dtype=float), float(np.deg2rad(angle_deg))
+    )
+
+
 def test_hexagonal_symmetry_recovers_120_deg_dimer():
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
-    mats = inplane_symmetry_matrices(slab, n_slab=n_slab)
+    mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
     assert len(mats) > 1
 
     z0 = float(slab.get_positions()[:, 2].max()) + 1.5
@@ -224,7 +240,6 @@ def test_hexagonal_symmetry_recovers_120_deg_dimer():
         a,
         prod_pos,
         n_slab=n_slab,
-        enable_lattice_rotation=False,
         allow_symmetry_copies=True,
     )
     disp = np.linalg.norm(aligned[n_slab:] - a.get_positions()[n_slab:], axis=1)
@@ -235,7 +250,6 @@ def test_hexagonal_symmetry_recovers_120_deg_dimer():
         a,
         prod_pos,
         n_slab=n_slab,
-        enable_lattice_rotation=False,
         allow_symmetry_copies=False,
     )
     disp_off = np.linalg.norm(aligned_off[n_slab:] - a.get_positions()[n_slab:], axis=1)
@@ -257,7 +271,7 @@ def test_square_monolayer_90_deg_symmetry():
         pbc=[True, True, False],
     )
     n_slab = len(slab)
-    mats = inplane_symmetry_matrices(slab, n_slab=n_slab)
+    mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
     assert len(mats) > 1
 
     z0 = 2.0
@@ -289,7 +303,6 @@ def test_square_monolayer_90_deg_symmetry():
         a,
         prod_pos,
         n_slab=n_slab,
-        enable_lattice_rotation=False,
         allow_symmetry_copies=True,
     )
     disp = np.linalg.norm(aligned[n_slab:] - a.get_positions()[n_slab:], axis=1)
@@ -306,7 +319,7 @@ def test_broken_slab_symmetry_falls_back_to_identity():
         pbc=[True, True, False],
     )
     n_slab = len(slab)
-    mats = inplane_symmetry_matrices(slab, n_slab=n_slab)
+    mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
     assert len(mats) == 1
     z0 = 2.0
     a = slab.copy() + Atoms("Pt", positions=[[0.5, 0.5, z0]])
@@ -325,7 +338,7 @@ def test_orthogonal_fcc111_proposes_c2():
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
     slab.pbc = [True, True, False]
     n_slab = len(slab)
-    mats = inplane_symmetry_matrices(slab, n_slab=n_slab)
+    mats = _inplane_point_group_rotations(slab, n_slab=n_slab)
     assert len(mats) == 2  # identity + C2
 
     z0 = float(slab.get_positions()[:, 2].max()) + 1.5
@@ -351,7 +364,6 @@ def test_orthogonal_fcc111_proposes_c2():
         a,
         prod_pos,
         n_slab=n_slab,
-        enable_lattice_rotation=False,
         allow_symmetry_copies=True,
     )
     disp = np.linalg.norm(aligned[n_slab:] - a.get_positions()[n_slab:], axis=1)
@@ -362,58 +374,10 @@ def test_orthogonal_fcc111_proposes_c2():
 def test_hex_symmetry_matrices_exclude_reflections():
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
     slab.pbc = [True, True, False]
-    mats = inplane_symmetry_matrices(slab, n_slab=len(slab))
+    mats = _inplane_point_group_rotations(slab, n_slab=len(slab))
     assert len(mats) > 1
     for m in mats:
         assert abs(float(np.linalg.det(m)) - 1.0) < 1e-8
-
-
-def test_hex_kabsch_competes_with_discrete_when_rotation_on():
-    """Continuous Kabsch must beat discrete ops for a non-lattice rotation."""
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
-    slab.pbc = [True, True, False]
-    n_slab = len(slab)
-    assert len(inplane_symmetry_matrices(slab, n_slab=n_slab)) > 1
-
-    z0 = float(slab.get_positions()[:, 2].max()) + 1.5
-    a = slab.copy() + Atoms(
-        "PtPt",
-        positions=[[1.0, 1.0, z0], [2.5, 1.0, z0]],
-    )
-    rot20 = ns._rotation_about_normal(20.0, 2)
-    prod_pos = a.get_positions().copy()
-    mobile = prod_pos[n_slab:]
-    com = mobile.mean(axis=0)
-    prod_pos[n_slab:] = (mobile - com) @ rot20.T + com
-
-    aligned, used = _align_product_surface_pbc(
-        a,
-        prod_pos,
-        n_slab=n_slab,
-        enable_lattice_rotation=True,
-        allow_symmetry_copies=True,
-    )
-    disp = float(
-        np.max(np.linalg.norm(aligned[n_slab:] - a.get_positions()[n_slab:], axis=1))
-    )
-    assert disp < 0.05
-    assert used is False
-
-    aligned_no_kabsch, _ = _align_product_surface_pbc(
-        a,
-        prod_pos,
-        n_slab=n_slab,
-        enable_lattice_rotation=False,
-        allow_symmetry_copies=True,
-    )
-    disp_no = float(
-        np.max(
-            np.linalg.norm(
-                aligned_no_kabsch[n_slab:] - a.get_positions()[n_slab:], axis=1
-            )
-        )
-    )
-    assert disp_no > 10.0 * disp
 
 
 def test_symmetry_product_rejected_thresholds():
@@ -421,6 +385,12 @@ def test_symmetry_product_rejected_thresholds():
     assert symmetry_product_rejected(0.05, 0.0, used_symmetry_copy=True) is False
     assert symmetry_product_rejected(0.2, 0.0, used_symmetry_copy=False) is False
     assert symmetry_product_rejected(0.2, None, used_symmetry_copy=True) is False
+    assert (
+        symmetry_product_rejected(float("nan"), -1.0, used_symmetry_copy=True) is True
+    )
+    assert (
+        symmetry_product_rejected(-1.0, float("nan"), used_symmetry_copy=True) is True
+    )
     assert SYMMETRY_DRIFT_EV == 0.1
 
 
@@ -499,6 +469,8 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
         n_slab=n_slab,
         allow_cluster_fragmentation=True,
         neb_prescreen_clash_distance=0.7,
+        min_saddle_prominence=None,
+        neb_max_spurious_barrier=None,
     )
 
     def _fake_interpolate(a1, a2, **_kwargs):
@@ -640,7 +612,7 @@ def test_finalize_writes_fidelity_without_clearing_status():
     assert result["neb_converged"] is True
 
 
-def test_count_imaginary_frequencies_cutoff():
+def test_signed_frequencies_cutoff_in_constrained_spectrum():
     from ase import units
 
     s = ns._HBAR_TO_ENERGY
@@ -649,8 +621,11 @@ def test_count_imaginary_frequencies_cutoff():
     e10 = 1j * 10.0 * invcm
     o100 = complex(e100 / s) ** 2
     o10 = complex(e10 / s) ** 2
-    omega2 = np.array([o100.real, o10.real, 1.0], dtype=float)
-    assert count_imaginary_frequencies(omega2) == 1
+    atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    m = float(atoms.get_masses()[0])
+    h = np.diag([o100.real * m, o10.real * m, 1.0 * m])
+    spec = constrained_vibrational_spectrum(atoms, h, n_slab=0)
+    assert spec["n_imaginary_modes"] == 1
 
 
 def test_displaced_mobile_images_shape():
@@ -676,7 +651,8 @@ def test_imaginary_modes_from_negative_curvature_force_fn():
             out.append(c * x)
         return out
 
-    n_im = count_imaginary_modes_from_forces(atoms, force_fn, n_slab=0)
+    h_im = finite_difference_hessian(atoms, force_fn, n_slab=0)
+    n_im = constrained_vibrational_spectrum(atoms, h_im, n_slab=0)["n_imaginary_modes"]
     assert n_im == 3
 
     images = [atoms.copy() for _ in range(3)]
@@ -694,8 +670,27 @@ def test_imaginary_modes_from_negative_curvature_force_fn():
         n_slab=0,
         force_fn=force_fn,
     )
-    assert result["status"] == "success"
+    # 3 imaginary modes (higher-order saddle) must be rejected by default.
+    assert result["status"] == "failed"
+    assert result["neb_converged"] is False
     assert result["n_imaginary_modes"] == 3
+
+    # Opting out of first-order saddle gating preserves success while recording count.
+    result_opt_out = {
+        "pair_id": "im_opt_out",
+        "neb_converged": True,
+        "reactant_energy": 0.0,
+        "product_energy": 0.0,
+    }
+    _finalize_neb_result(
+        result_opt_out,
+        images,
+        n_slab=0,
+        force_fn=force_fn,
+        require_first_order_saddle=False,
+    )
+    assert result_opt_out["status"] == "success"
+    assert result_opt_out["n_imaginary_modes"] == 3
 
     def boom(_imgs):
         raise RuntimeError("no hessian")
@@ -707,8 +702,41 @@ def test_imaginary_modes_from_negative_curvature_force_fn():
         "product_energy": 0.0,
     }
     _finalize_neb_result(result2, images, n_slab=0, force_fn=boom)
-    assert result2["status"] == "success"
+    assert result2["status"] == "failed"
     assert result2["n_imaginary_modes"] is None
+    assert result2["saddle_verified"] is False
+    assert "could not be verified" in (result2.get("error") or "")
+
+    # Opting out of require_first_order_saddle allows unverified candidates through.
+    result2_opt_out = {
+        "pair_id": "im2_opt_out",
+        "neb_converged": True,
+        "reactant_energy": 0.0,
+        "product_energy": 0.0,
+    }
+    _finalize_neb_result(
+        result2_opt_out,
+        images,
+        n_slab=0,
+        force_fn=boom,
+        require_first_order_saddle=False,
+    )
+    assert result2_opt_out["status"] == "success"
+    assert result2_opt_out["n_imaginary_modes"] is None
+    assert result2_opt_out["saddle_verified"] is False
+
+    # Exceeding hessian_max_mobile without an analytical Hessian also rejects under strict gate.
+    result_cap = {
+        "pair_id": "im_cap",
+        "neb_converged": True,
+        "reactant_energy": 0.0,
+        "product_energy": 0.0,
+    }
+    _finalize_neb_result(
+        result_cap, images, n_slab=0, force_fn=force_fn, hessian_max_mobile=0
+    )
+    assert result_cap["status"] == "failed"
+    assert "hessian_max_mobile" in (result_cap.get("error") or "")
 
 
 def test_interpolate_path_unwraps_full_cell_dimer_while_keeping_periodic_idpp():
@@ -738,7 +766,6 @@ def test_interpolate_path_unwraps_full_cell_dimer_while_keeping_periodic_idpp():
             n_slab=n_slab,
             n_core_mobile=0,
             n_adsorbate_mobile=2,
-            neb_surface_lattice_rotation=False,
             allow_symmetry_copies=False,
         )
         assert images[-1].info.get("scgo_moiety_unwrapped") is True
@@ -751,7 +778,7 @@ def test_interpolate_path_unwraps_full_cell_dimer_while_keeping_periodic_idpp():
 
 def test_alloy_slab_maps_to_itself_rejects_species_swap():
     """An alloy slab must not accept rotations that map one element onto another."""
-    from scgo.ts_search.neb_surface import _rotation_about_normal, _slab_maps_to_itself
+    from scgo.ts_search.neb_surface import _slab_maps_to_itself
 
     # 2x2 square grid with alternating Pt (78) and Au (79) along x vs y:
     # 90° rotation maps Pt onto Au, whereas 180° maps Pt->Pt and Au->Au.
@@ -768,8 +795,8 @@ def test_alloy_slab_maps_to_itself_rejects_species_swap():
     )
     # Row y=0 is Pt, row y=2 is Au -> 90° maps (2,0)[Pt] -> (0,2)[Au]!
     slab_nums = np.array([78, 78, 79, 79], dtype=int)
-    rot90 = _rotation_about_normal(90.0, 2)
-    rot180 = _rotation_about_normal(180.0, 2)
+    rot90 = _rot_z(90.0)
+    rot180 = _rot_z(180.0)
     center = slab_pos[0]
 
     assert (
@@ -789,7 +816,7 @@ def test_alloy_slab_maps_to_itself_rejects_species_swap():
         cell=cell,
         pbc=pbc,
     )
-    mats = inplane_symmetry_matrices(alloy, n_slab=4)
+    mats = _inplane_point_group_rotations(alloy, n_slab=4)
     # 90° and 270° must be excluded; only identity and 180° remain.
     assert len(mats) == 2
     assert any(np.allclose(m, rot180, atol=1e-6) for m in mats)
@@ -797,12 +824,7 @@ def test_alloy_slab_maps_to_itself_rejects_species_swap():
 
 
 def test_hessian_symmetrization_and_mass_validation():
-    """finite_difference_hessian symmetrizes H; mass_weighted_hessian_omega2 validates masses."""
-    from scgo.ts_search.neb_surface import (
-        finite_difference_hessian,
-        mass_weighted_hessian_omega2,
-    )
-
+    """finite_difference_hessian symmetrizes H; constrained_vibrational_spectrum validates masses."""
     atoms = Atoms("O", positions=[[0.0, 0.0, 0.0]])
     # Deliberately asymmetric linear force field F = -A x with A != A^T.
     a_mat = np.array(
@@ -822,10 +844,14 @@ def test_hessian_symmetrization_and_mass_validation():
     np.testing.assert_allclose(h, 0.5 * (a_mat + a_mat.T), atol=1e-8)
 
     # Non-positive or non-finite masses must raise SCGOValidationError.
+    zero_mass = atoms.copy()
+    zero_mass.set_masses([0.0])
     with pytest.raises(SCGOValidationError, match="finite and positive"):
-        mass_weighted_hessian_omega2(h, np.array([0.0]))
+        constrained_vibrational_spectrum(zero_mass, h, n_slab=0)
+    nan_mass = atoms.copy()
+    nan_mass.set_masses([float("nan")])
     with pytest.raises(SCGOValidationError, match="finite and positive"):
-        mass_weighted_hessian_omega2(h, np.array([float("nan")]))
+        constrained_vibrational_spectrum(nan_mass, h, n_slab=0)
 
 
 def test_consistent_product_positions_pins_slab_when_no_intact_bonds():
@@ -896,7 +922,9 @@ def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():
     h = finite_difference_hessian(atoms, _force_fn, n_slab=1)
     assert h.shape == (3, 3)
     np.testing.assert_allclose(np.diag(h), [-10.0, 10.0, 10.0], atol=1e-8)
-    assert count_imaginary_modes_from_forces(atoms, _force_fn, n_slab=1) == 1
+    assert (
+        constrained_vibrational_spectrum(atoms, h, n_slab=1)["n_imaginary_modes"] == 1
+    )
 
     # When all atoms >= n_slab are fixed, return empty displaced list, (0, 0) Hessian, 0 modes.
     all_fixed = atoms.copy()
@@ -909,13 +937,9 @@ def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():
     )
     assert h_empty.shape == (0, 0)
     assert (
-        count_imaginary_modes_from_forces(
-            all_fixed,
-            lambda _imgs: (_ for _ in ()).throw(
-                AssertionError("force_fn must not run")
-            ),
-            n_slab=1,
-        )
+        constrained_vibrational_spectrum(all_fixed, h_empty, n_slab=1)[
+            "n_imaginary_modes"
+        ]
         == 0
     )
 
@@ -1117,3 +1141,85 @@ def test_reflection_seeded_gas_alignment_and_2d_bravais_nonsymmorphic_shift() ->
             shift=tau_v,
         )
         np.testing.assert_allclose(mapped[:2], ns_slab_pos, atol=1e-12)
+
+
+def test_consistent_product_positions_unwraps_180_rotated_dimer_across_pbc() -> None:
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.positions[:, 2].max()) + 1.8
+    a_vec = np.asarray(slab.cell[0], dtype=float)
+
+    # Reactant OH points +x; product OH rotated 180 deg (-x) and H wraps across PBC.
+    o_pos = np.array([0.4, 1.0, z0])
+    react = slab.copy() + Atoms("OH", positions=[o_pos, o_pos + [0.98, 0.0, 0.0]])
+    prod_pos = react.get_positions().copy()
+    prod_pos[n_slab] = o_pos
+    prod_pos[n_slab + 1] = o_pos + np.array([-0.98, 0.0, 0.0]) + a_vec
+
+    unwrapped = consistent_product_positions(react, prod_pos, n_slab=n_slab)
+    oh_bond = float(np.linalg.norm(unwrapped[n_slab + 1] - unwrapped[n_slab]))
+    assert oh_bond == pytest.approx(0.98, abs=1e-6)
+
+
+def test_surface_symmetry_alignment_transforms_unfixed_top_slab_layer() -> None:
+    # 2-layer AA-stacked square slab has exact C4/C2 proper rotations fixing the
+    # slab even when only the bottom layer is constrained by FixAtoms.
+    a0 = 2.8
+    slab = Atoms(
+        "Pt8",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [a0, 0.0, 0.0],
+            [0.0, a0, 0.0],
+            [a0, a0, 0.0],
+            [0.0, 0.0, 2.5],
+            [a0, 0.0, 2.5],
+            [0.0, a0, 2.5],
+            [a0, a0, 2.5],
+        ],
+        cell=[2 * a0, 2 * a0, 12.0],
+        pbc=[True, True, False],
+    )
+    bottom = slab.positions[:, 2] < 1.0
+    slab.set_constraint(FixAtoms(mask=bottom))
+    n_slab = len(slab)
+    z0 = float(slab.positions[:, 2].max()) + 1.8
+    react = slab.copy() + Atoms("Pt2", positions=[[1.0, 1.0, z0], [2.5, 1.0, z0]])
+
+    rot_ops = [
+        (r, t)
+        for r, t in inplane_symmetry_operations(react, n_slab=n_slab)
+        if not np.allclose(r, np.eye(3), atol=1e-6) and np.linalg.norm(t) <= 1e-6
+    ]
+    assert rot_ops
+    rot, _ = rot_ops[0]
+    center = symmetry_anchor_center(react, n_slab=n_slab)
+    assert center is not None
+
+    # Create a relaxed indentation on an unfixed top-slab atom beneath the deposit,
+    # then rotate BOTH the deposit and the unfixed top-slab layer by C2.
+    unfixed_top = np.flatnonzero(~bottom)
+    indented = react.get_positions().copy()
+    indented[unfixed_top[0], 2] -= 0.18
+    transform_mask = np.zeros(len(react), dtype=bool)
+    transform_mask[unfixed_top] = True
+    transform_mask[n_slab:] = True
+    anchor_mask = np.zeros(len(react), dtype=bool)
+    anchor_mask[:n_slab] = bottom
+    prod_pos = apply_inplane_symmetry(
+        indented,
+        rot,
+        center=center,
+        mobile_mask=transform_mask,
+        anchor_mask=anchor_mask,
+        ref_pos=react.get_positions(),
+    )
+
+    aligned, used_sym = _align_product_surface_pbc(
+        react, prod_pos, n_slab=n_slab, allow_symmetry_copies=True
+    )
+    assert used_sym is True
+    assert aligned[unfixed_top[0], 2] == pytest.approx(
+        indented[unfixed_top[0], 2], abs=1e-4
+    )

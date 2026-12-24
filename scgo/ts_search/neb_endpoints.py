@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 from ase import Atoms
+from ase.constraints import FixBondLengths
 
 from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
@@ -30,7 +31,7 @@ def prepare_neb_endpoints(
     searchable top-layer atoms are treated as mobile core, not adsorbate.
 
     Raises:
-        ValueError: Propagated from :func:`validate_structure_for_system_type`
+        SCGOValidationError: Propagated from :func:`validate_structure_for_system_type`
             when an endpoint fails system-type checks.
     """
     react = copy_atoms(atoms_i)
@@ -104,6 +105,9 @@ def apply_endpoint_constraints_to_band(
 
     Each image receives independent deep copies of the constraints so mutable
     constraints (such as ``FixBondLengths``) are never shared across images.
+    When ``images[-1]`` was aligned into ``react_ep``'s atom-index order,
+    ``FixBondLengths`` are taken from ``react_ep`` rather than unpermuted
+    ``prod_ep`` so frozen bond pairs stay attached to the aligned atoms.
     """
     react_constraints = list(react_ep.constraints)
     prod_constraints = list(prod_ep.constraints)
@@ -112,4 +116,16 @@ def apply_endpoint_constraints_to_band(
         for img in images[1:-1]:
             img.set_constraint([deepcopy(c) for c in react_constraints])
     if prod_constraints:
-        images[-1].set_constraint([deepcopy(c) for c in prod_constraints])
+        react_fbl = [c for c in react_constraints if isinstance(c, FixBondLengths)]
+        prod_has_fbl = any(isinstance(c, FixBondLengths) for c in prod_constraints)
+        if prod_has_fbl and react_fbl:
+            aligned_prod = [
+                deepcopy(c)
+                for c in prod_constraints
+                if not isinstance(c, FixBondLengths)
+            ] + [deepcopy(c) for c in react_fbl]
+            images[-1].set_constraint(aligned_prod)
+        else:
+            images[-1].set_constraint([deepcopy(c) for c in prod_constraints])
+    elif react_constraints and not images[-1].constraints:
+        images[-1].set_constraint([deepcopy(c) for c in react_constraints])

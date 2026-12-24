@@ -12,24 +12,27 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import (
+    CAMPAIGN_RECOVERABLE_ERRORS,
+    SCGOConfigurationError,
+)
 from scgo.metadata.run_dir import get_run_directories, get_run_id_from_dir
-from scgo.runner_composition import CompositionInput, _as_composition_list
+from scgo.runner_composition import CompositionInput
 from scgo.runner_go import _run_go_trials
 from scgo.runner_params import (
     RunGOTSContext,
-    _connectivity_for_adsorbate_inputs,
     _default_go_ts_output_path,
     _log_completion,
-    _log_validation_error,
     _merge_adsorbate_context_into_params,
     _optimizer_write_timing_json_enabled,
     _prepare_go_ts_preamble,
     _prepare_run_go_ts_context,
     _prepare_run_ts_search_context,
     _prepare_ts_preamble,
+    _resolve_campaign_compositions,
     _resolved_path,
+    _runner_boundary,
+    _validate_and_merge_cluster_adsorbate_config,
     format_completion_details,
     resolve_run_path_key,
 )
@@ -40,7 +43,6 @@ from scgo.system_types import (
     SystemType,
     extract_adsorbate_definition_from_params,
     get_system_policy,
-    resolve_adsorbate_run_composition,
     resolve_connectivity_factor,
 )
 from scgo.ts_search.transition_state_run import (
@@ -58,7 +60,7 @@ from scgo.utils.output_paths import (
     resolve_go_ts_pipeline_paths,
 )
 from scgo.utils.phase_logging import format_count_of
-from scgo.utils.rng_helpers import ensure_rng
+from scgo.utils.rng_helpers import derive_child_seed, ensure_rng
 from scgo.utils.run_helpers import (
     get_calculator_class,
     log_ts_configuration,
@@ -75,6 +77,20 @@ from scgo.utils.timing_report import (
 from scgo.utils.validation import validate_composition
 
 logger = get_logger(__name__)
+
+
+def _latest_run_timing_info(
+    phase_dir: Path, root: Path
+) -> tuple[str | None, str | None]:
+    run_dirs = get_run_directories(str(phase_dir))
+    if not run_dirs:
+        return None, None
+    rid = get_run_id_from_dir(run_dirs[-1])
+    if not rid:
+        return None, None
+    timing_path = phase_dir / rid / "timing.json"
+    relpath = os.path.relpath(timing_path, root) if timing_path.is_file() else None
+    return rid, relpath
 
 
 def _run_go_ts_pipeline(
@@ -110,11 +126,14 @@ def _run_go_ts_pipeline(
         if isinstance(go_params.get("surface_config"), SurfaceSystemConfig)
         else None
     )
+    effective_ads = adsorbate_definition or extract_adsorbate_definition_from_params(
+        go_params
+    )
     formula = resolve_run_formula(composition, surface_config=surface_cfg)
     path_key = resolve_run_path_key(
         composition,
         system_type=system_type,
-        adsorbate_definition=extract_adsorbate_definition_from_params(go_params),
+        adsorbate_definition=effective_ads,
         surface_config=surface_cfg,
         params=go_params,
     )
@@ -127,7 +146,7 @@ def _run_go_ts_pipeline(
             output_stem=path_key,
             output_root=None,
             system_type=system_type,
-            adsorbate_definition=extract_adsorbate_definition_from_params(go_params),
+            adsorbate_definition=effective_ads,
             surface_config=surface_cfg,
         )
     )
@@ -136,8 +155,8 @@ def _run_go_ts_pipeline(
 
     if seed is not None:
         stage_rng = ensure_rng(seed)
-        go_seed: int | None = int(stage_rng.integers(0, 2**63 - 1))
-        ts_seed: int | None = int(stage_rng.integers(0, 2**63 - 1))
+        go_seed: int | None = derive_child_seed(stage_rng)
+        ts_seed: int | None = derive_child_seed(stage_rng)
     else:
         go_seed = None
         ts_seed = None
@@ -172,32 +191,12 @@ def _run_go_ts_pipeline(
 
     connectivity_factor_raw = ts_kwargs_local.pop("connectivity_factor", None)
     surface_config_ts = ts_kwargs_local.get("surface_config")
-    surface_cfg = (
-        surface_config_ts
-        if isinstance(surface_config_ts, SurfaceSystemConfig)
-        else None
+    if isinstance(surface_config_ts, SurfaceSystemConfig):
+        surface_cfg = surface_config_ts
+    cluster_cfg = _validate_and_merge_cluster_adsorbate_config(
+        go_params.get("cluster_adsorbate_config"),
+        ts_cluster_cfg_raw,
     )
-    go_cluster_cfg_raw = go_params.get("cluster_adsorbate_config")
-    go_cluster_cfg = (
-        go_cluster_cfg_raw
-        if isinstance(go_cluster_cfg_raw, ClusterAdsorbateConfig)
-        else None
-    )
-    ts_cluster_cfg = (
-        ts_cluster_cfg_raw
-        if isinstance(ts_cluster_cfg_raw, ClusterAdsorbateConfig)
-        else None
-    )
-    if (
-        go_cluster_cfg is not None
-        and ts_cluster_cfg is not None
-        and go_cluster_cfg != ts_cluster_cfg
-    ):
-        raise SCGOValidationError(
-            "go_params['cluster_adsorbate_config'] and "
-            "ts_params['cluster_adsorbate_config'] must match when both are set."
-        )
-    cluster_cfg = go_cluster_cfg if go_cluster_cfg is not None else ts_cluster_cfg
     connectivity_factor = resolve_connectivity_factor(
         connectivity_factor_raw,
         cluster_adsorbate_config=cluster_cfg,
@@ -212,7 +211,7 @@ def _run_go_ts_pipeline(
         write_timing_json=write_ts_json,
         connectivity_factor=connectivity_factor,
         cluster_adsorbate_config=cluster_cfg,
-        adsorbate_definition=adsorbate_definition,
+        adsorbate_definition=effective_ads,
         system_type=system_type,
         **ts_kwargs_local,
     )
@@ -230,24 +229,12 @@ def _run_go_ts_pipeline(
     log_timing_summary(logger, "go_ts", go_ts_timings, verbosity=verbosity)
     write_go_json = _optimizer_write_timing_json_enabled(go_params)
     if write_ts_json or write_go_json:
-        go_run_dirs = get_run_directories(str(searches_dir))
-        ts_run_dirs = get_run_directories(str(ts_results_dir))
-        current_go_run_id = (
-            get_run_id_from_dir(go_run_dirs[-1]) if go_run_dirs else None
+        current_go_run_id, go_timing_relpath = _latest_run_timing_info(
+            searches_dir, output_path
         )
-        current_ts_run_id = (
-            get_run_id_from_dir(ts_run_dirs[-1]) if ts_run_dirs else None
+        current_ts_run_id, ts_timing_relpath = _latest_run_timing_info(
+            ts_results_dir, output_path
         )
-        go_timing_relpath = None
-        if current_go_run_id:
-            go_timing_path = searches_dir / current_go_run_id / "timing.json"
-            if go_timing_path.is_file():
-                go_timing_relpath = os.path.relpath(go_timing_path, output_path)
-        ts_timing_relpath = None
-        if current_ts_run_id:
-            ts_timing_path = ts_results_dir / current_ts_run_id / "timing.json"
-            if ts_timing_path.is_file():
-                ts_timing_relpath = os.path.relpath(ts_timing_path, output_path)
         write_timing_file(
             str(output_path),
             build_timing_payload(
@@ -303,11 +290,7 @@ def run_go_ts(
     log_summary: bool = True,
 ) -> dict[str, Any]:
     """Run global optimization then transition-state search for one composition."""
-    from scgo import configure
-
-    configure()
-    configure_logging(verbosity)
-    try:
+    with _runner_boundary(verbosity):
         context = _prepare_run_go_ts_context(
             composition,
             go_params=go_params,
@@ -335,9 +318,6 @@ def run_go_ts(
         if log_summary:
             log_go_ts_summary(logger, summary, wall_time_s=perf_counter() - t0)
         return summary
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
 
 
 def run_go_ts_campaign(
@@ -360,11 +340,7 @@ def run_go_ts_campaign(
     Each composition gets a reproducible sub-seed derived from ``seed`` /
     resolved workflow seed (same pattern as ``run_go_campaign``).
     """
-    from scgo import configure
-
-    configure()
-    configure_logging(verbosity)
-    try:
+    with _runner_boundary(verbosity):
         prepared = _prepare_go_ts_preamble(
             context="run_go_ts_campaign",
             system_type=system_type,
@@ -376,59 +352,40 @@ def run_go_ts_campaign(
         st = prepared.system_type
         resolved_surface = prepared.resolved_surface
         go_mat = prepared.go_mat
-        go_prep = prepared.go_prep
         ts_kwargs = prepared.ts_kwargs
         rng = ensure_rng(prepared.seed)
 
-        full_compositions: list[list[str]] = []
-        composition_adsorbate: list = []
-        ads_def, ads_temp = None, None
-        preset_ads = (
-            extract_adsorbate_definition_from_params(go_mat)
-            if adsorbates is None
-            else None
-        )
-        allow_empty = get_system_policy(st).slab_is_search_target
-        for core_comp in _as_composition_list(compositions, allow_empty=allow_empty):
-            ads_def, ads_temp, full_comp = resolve_adsorbate_run_composition(
-                system_type=st,
-                composition=core_comp,
-                adsorbates=adsorbates,
-                preset_adsorbate_definition=preset_ads,
-                context="run_go_ts_campaign",
-                connectivity_factor=_connectivity_for_adsorbate_inputs(
-                    go_prep, resolved_surface
-                ),
-            )
-            full_compositions.append(full_comp)
-            composition_adsorbate.append((ads_def, ads_temp))
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
-
-    campaign_root = resolve_campaign_root_from_args(
-        output_dir,
-        output_root=output_root,
-        output_stem=output_stem or "go_ts_campaign",
-        path_key=resolve_run_path_key(
-            full_compositions[0],
+        full_compositions, composition_adsorbate = _resolve_campaign_compositions(
+            compositions,
             system_type=st,
-            adsorbate_definition=composition_adsorbate[0][0],
             surface_config=resolved_surface,
-            params=go_prep,
-        ),
-        calc_slug=calculator_slug_from_go_params(go_mat),
-    )
-    if output_dir is None and output_root is None:
-        logger.info(NO_OUTPUT_DIR_CAMPAIGN_ROOT, campaign_root)
-    out: dict[str, dict[str, Any]] = {}
-    t0 = perf_counter()
-    try:
-        for comp, (ads_def, ads_temp) in zip(
-            full_compositions, composition_adsorbate, strict=True
+            params=go_mat,
+            adsorbates=adsorbates,
+            context="run_go_ts_campaign",
+        )
+        campaign_root = resolve_campaign_root_from_args(
+            output_dir,
+            output_root=output_root,
+            output_stem=output_stem or "go_ts_campaign",
+            path_key=resolve_run_path_key(
+                full_compositions[0],
+                system_type=st,
+                adsorbate_definition=composition_adsorbate[0][0],
+                surface_config=resolved_surface,
+                params=go_mat,
+            ),
+            calc_slug=calculator_slug_from_go_params(go_mat),
+        )
+        if output_dir is None and output_root is None:
+            logger.info(NO_OUTPUT_DIR_CAMPAIGN_ROOT, campaign_root)
+        out: dict[str, dict[str, Any]] = {}
+        t0 = perf_counter()
+        num_compositions = len(full_compositions)
+        for i, (comp, (ads_def, ads_temp)) in enumerate(
+            zip(full_compositions, composition_adsorbate, strict=True)
         ):
             go_local = _merge_adsorbate_context_into_params(
-                go_prep,
+                go_mat,
                 adsorbate_definition=ads_def,
                 adsorbate_fragment_template=ads_temp,
             )
@@ -439,7 +396,7 @@ def run_go_ts_campaign(
                 surface_config=resolved_surface,
                 params=go_local,
             )
-            comp_seed = int(rng.integers(0, 2**63 - 1))
+            comp_seed = derive_child_seed(rng)
             context = RunGOTSContext(
                 composition=comp,
                 system_type=st,
@@ -453,33 +410,47 @@ def run_go_ts_campaign(
                 output_dir=campaign_root,
                 adsorbate_definition=ads_def,
             )
-            out[path_key] = _run_go_ts_pipeline(
-                context.composition,
-                context.system_type,
-                go_params=context.go_params,
-                ts_kwargs=context.ts_kwargs,
-                adsorbate_definition=context.adsorbate_definition,
-                seed=context.seed,
-                verbosity=context.verbosity,
-                output_dir=context.output_dir,
-                timing_filename=f"{path_key}_{GO_TS_TIMING_JSON_FILENAME}",
+            try:
+                out[path_key] = _run_go_ts_pipeline(
+                    context.composition,
+                    context.system_type,
+                    go_params=context.go_params,
+                    ts_kwargs=context.ts_kwargs,
+                    adsorbate_definition=context.adsorbate_definition,
+                    seed=context.seed,
+                    verbosity=context.verbosity,
+                    output_dir=context.output_dir,
+                    timing_filename=f"{path_key}_{GO_TS_TIMING_JSON_FILENAME}",
+                )
+            except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+                raise
+            except CAMPAIGN_RECOVERABLE_ERRORS as exc:
+                logger.error(
+                    "run_go_ts_campaign failed for %s: %s",
+                    path_key,
+                    exc,
+                    exc_info=(verbosity >= 2),
+                )
+                logger.warning(
+                    "Skipping %s and continuing run_go_ts_campaign (%s)",
+                    path_key,
+                    format_count_of(i + 1, num_compositions, after="compositions"),
+                )
+                out[path_key] = {}
+                continue
+        if log_summary:
+            total = sum(int(s.get("ts_total_count") or 0) for s in out.values())
+            ok = sum(int(s.get("ts_success_count") or 0) for s in out.values())
+            _log_completion(
+                "run_go_ts_campaign",
+                elapsed_s=perf_counter() - t0,
+                details=format_completion_details(
+                    compositions=len(out),
+                    successful_nebs=(ok, total),
+                    output_dir=campaign_root,
+                ),
             )
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
-    if log_summary:
-        total = sum(int(s.get("ts_total_count") or 0) for s in out.values())
-        ok = sum(int(s.get("ts_success_count") or 0) for s in out.values())
-        _log_completion(
-            "run_go_ts_campaign",
-            elapsed_s=perf_counter() - t0,
-            details=format_completion_details(
-                compositions=len(out),
-                successful_nebs=(ok, total),
-                output_dir=campaign_root,
-            ),
-        )
-    return out
+        return out
 
 
 def run_ts_search(
@@ -503,11 +474,7 @@ def run_ts_search(
     ``run_*/pair_*/`` subdirectories. If ``output_dir`` points at an existing
     ``*_searches`` directory, its parent is treated as the campaign root.
     """
-    from scgo import configure
-
-    configure()
-    try:
-        configure_logging(verbosity)
+    with _runner_boundary(verbosity):
         context = _prepare_run_ts_search_context(
             composition,
             ts_params=ts_params,
@@ -519,38 +486,36 @@ def run_ts_search(
             system_type=system_type,
             adsorbates=adsorbates,
         )
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
-    log_ts_configuration(
-        context.ts_params,
-        context.ts_kwargs,
-        verbosity=verbosity,
-        user_params=ts_params,
-        base=context.ts_base,
-    )
-    t0 = perf_counter()
-    results = _ts_search(
-        context.composition,
-        output_dir=context.output_dir,
-        searches_dir=context.searches_dir,
-        seed=context.seed,
-        verbosity=verbosity,
-        adsorbate_definition=context.adsorbate_definition,
-        system_type=context.system_type,
-        **context.ts_kwargs,
-    )
-    if log_summary:
-        ok = sum(1 for r in results if r.get("status") == "success")
-        _log_completion(
-            "run_ts_search",
-            elapsed_s=perf_counter() - t0,
-            details=format_completion_details(
-                successful_nebs=(ok, len(results)),
-                output_dir=context.output_dir,
-            ),
+        if context.ts_base is not None:
+            log_ts_configuration(
+                context.ts_params,
+                context.ts_kwargs,
+                verbosity=verbosity,
+                user_params=ts_params,
+                base=context.ts_base,
+            )
+        t0 = perf_counter()
+        results = _ts_search(
+            context.composition,
+            output_dir=context.output_dir,
+            searches_dir=context.searches_dir,
+            seed=context.seed,
+            verbosity=verbosity,
+            adsorbate_definition=context.adsorbate_definition,
+            system_type=context.system_type,
+            **context.ts_kwargs,
         )
-    return results
+        if log_summary:
+            ok = sum(1 for r in results if r.get("status") == "success")
+            _log_completion(
+                "run_ts_search",
+                elapsed_s=perf_counter() - t0,
+                details=format_completion_details(
+                    successful_nebs=(ok, len(results)),
+                    output_dir=context.output_dir,
+                ),
+            )
+        return results
 
 
 def run_ts_campaign(
@@ -596,96 +561,83 @@ def run_ts_campaign(
         SCGOValidationError: If ``verbosity``, ``system_type``, ``ts_params``,
             ``surface_config``, ``compositions``, or ``adsorbates`` are invalid.
     """
-    from scgo import configure
-
-    configure()
-    try:
-        configure_logging(verbosity)
+    with _runner_boundary(verbosity):
         prepared = _prepare_ts_preamble(
             context="run_ts_campaign",
             system_type=system_type,
             surface_config=surface_config,
             ts_params=ts_params,
             seed=seed,
+            verbosity=verbosity,
         )
         st = prepared.system_type
         resolved_surface = prepared.resolved_surface
         ts_mat = prepared.ts_mat
         ts_kwargs = prepared.ts_kwargs
 
-        resolved_compositions: list[tuple[list[str], AdsorbateDefinition | None]] = []
-        preset_ads = (
-            extract_adsorbate_definition_from_params(ts_mat)
-            if adsorbates is None
-            else None
+        full_compositions, composition_adsorbate = _resolve_campaign_compositions(
+            compositions,
+            system_type=st,
+            surface_config=resolved_surface,
+            params=ts_mat,
+            adsorbates=adsorbates,
+            context="run_ts_campaign",
         )
-        allow_empty = get_system_policy(st).slab_is_search_target
-        for core in _as_composition_list(compositions, allow_empty=allow_empty):
-            ads_def, _, full = resolve_adsorbate_run_composition(
-                system_type=st,
-                composition=core,
-                adsorbates=adsorbates,
-                preset_adsorbate_definition=preset_ads,
-                context="run_ts_campaign",
-                connectivity_factor=_connectivity_for_adsorbate_inputs(
-                    ts_mat, resolved_surface
+        if prepared.ts_base is not None:
+            log_ts_configuration(
+                ts_mat,
+                ts_kwargs,
+                verbosity=verbosity,
+                user_params=ts_params,
+                base=prepared.ts_base,
+            )
+        # ``params`` (calculator name/kwargs) is a named argument of the campaign
+        # runner, which forwards it to ``run_transition_state_search`` alongside
+        # ``**ts_kwargs``; pop it after logging so ``log_ts_configuration`` sees it.
+        ts_calc_params = ts_kwargs.pop("params", None)
+
+        out_path = _resolved_path(output_dir)
+        rng = ensure_rng(prepared.seed)
+        t0 = perf_counter()
+        campaign: dict[str, list[dict[str, Any]]] = {}
+        for comp, (comp_ads_def, _) in zip(
+            full_compositions, composition_adsorbate, strict=True
+        ):
+            comp_seed = derive_child_seed(rng)
+            comp_ts_kwargs = (
+                {**ts_kwargs, "adsorbate_definition": comp_ads_def}
+                if comp_ads_def is not None
+                else ts_kwargs
+            )
+            campaign.update(
+                _ts_campaign(
+                    [comp],
+                    st,
+                    output_dir=out_path,
+                    params=ts_calc_params,
+                    seed=comp_seed,
+                    verbosity=verbosity,
+                    ts_kwargs=comp_ts_kwargs,
+                )
+            )
+        if log_summary:
+            total = sum(len(v) for v in campaign.values())
+            ok = sum(
+                1
+                for rl in campaign.values()
+                for r in rl
+                if r.get("status") == "success"
+            )
+            _log_completion(
+                "run_ts_campaign",
+                elapsed_s=perf_counter() - t0,
+                details=format_completion_details(
+                    compositions=len(campaign),
+                    successful_nebs=(ok, total),
+                    output_dir=out_path,
                 ),
             )
-            resolved_compositions.append((full, ads_def))
-    except SCGOValidationError as exc:
-        _log_validation_error(exc)
-        raise
-
-    log_ts_configuration(
-        ts_mat,
-        ts_kwargs,
-        verbosity=verbosity,
-        user_params=ts_params,
-        base=prepared.ts_base,
-    )
-    # ``params`` (calculator name/kwargs) is a named argument of the campaign
-    # runner, which forwards it to ``run_transition_state_search`` alongside
-    # ``**ts_kwargs``; pop it after logging so ``log_ts_configuration`` sees it.
-    ts_calc_params = ts_kwargs.pop("params", None)
-    ts_kwargs.pop("adsorbate_definition", None)
-
-    out_path = _resolved_path(output_dir)
-    rng = ensure_rng(prepared.seed)
-    t0 = perf_counter()
-    campaign: dict[str, list[dict[str, Any]]] = {}
-    for comp, comp_ads_def in resolved_compositions:
-        comp_seed = int(rng.integers(0, 2**63 - 1))
-        comp_ts_kwargs = (
-            {**ts_kwargs, "adsorbate_definition": comp_ads_def}
-            if comp_ads_def is not None
-            else ts_kwargs
-        )
-        campaign.update(
-            _ts_campaign(
-                [comp],
-                st,
-                output_dir=out_path,
-                params=ts_calc_params,
-                seed=comp_seed,
-                verbosity=verbosity,
-                ts_kwargs=comp_ts_kwargs,
-            )
-        )
-    if log_summary:
-        total = sum(len(v) for v in campaign.values())
-        ok = sum(
-            1 for rl in campaign.values() for r in rl if r.get("status") == "success"
-        )
-        _log_completion(
-            "run_ts_campaign",
-            elapsed_s=perf_counter() - t0,
-            details=format_completion_details(
-                compositions=len(campaign),
-                successful_nebs=(ok, total),
-                output_dir=out_path,
-            ),
-        )
-    return campaign
+        return campaign
 
 
 def log_go_ts_summary(
