@@ -10,6 +10,7 @@ import pytest
 from ase import Atoms
 from numpy.random import Generator
 
+from scgo.symmetry._frames import principal_axis, validated_linear_axis
 from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.pair_selection import (
     _matched_coords,
@@ -18,10 +19,8 @@ from scgo.symmetry.pair_selection import (
     select_symmetric_parent_pair,
 )
 from scgo.symmetry.representatives import (
-    _principal_axis,
     blend_core_representatives,
     displace_core_representatives_along_free_axes,
-    validated_linear_axis,
 )
 from scgo.utils.comparators import PureInteratomicDistanceComparator
 from tests.symmetry_fixtures import (
@@ -353,8 +352,8 @@ def test_dinfh_perpendicular_blending_and_center_cutoff() -> None:
 
 
 def test_principal_axis_none_for_coincident_points() -> None:
-    assert _principal_axis(np.zeros((4, 3))) is None
-    assert _principal_axis(np.full((3, 3), 2.5)) is None
+    assert principal_axis(np.zeros((4, 3))) is None
+    assert principal_axis(np.full((3, 3), 2.5)) is None
 
 
 def test_kabsch_rmsd_zero_on_90_degree_rotation() -> None:
@@ -391,7 +390,7 @@ def test_infinite_groups_reject_nonfinite_planar_square_and_bent_triangles(
     )
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         bad_pos = np.array([[0.0, 0.0, 0.0], [bad_val, 0.0, 2.7]])
-        assert _principal_axis(bad_pos) is None
+        assert principal_axis(bad_pos) is None
         assert (
             validated_linear_axis(
                 bad_pos, point_group=pg, tol=tol, atomic_numbers=[78, 78]

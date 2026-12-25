@@ -9,12 +9,11 @@ import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
-from scgo.exceptions import SCGOValidationError
+from scgo.symmetry._frames import validated_linear_axis, world_group_ops_and_center
 from scgo.symmetry.analyze import (
     _atomic_numbers_from_atoms,
-    _select_point_group_on_analysis,
-    molsymm_analysis_for_core,
     resolve_core_bounds,
+    try_molsymm_analysis_for_core,
 )
 from scgo.symmetry.policy import INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.symmetry.representatives import (
@@ -23,8 +22,6 @@ from scgo.symmetry.representatives import (
     _match_infinite_group_cores,
     _match_reps_by_element_and_shell,
     _representative_multiplicities,
-    _world_group_ops_and_center,
-    validated_linear_axis,
 )
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.cache import BoundedLRUCache
@@ -115,24 +112,27 @@ def au_record(
                 com=_freeze(com),
             )
     else:
+        ctx = try_molsymm_analysis_for_core(
+            atoms,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol_f,
+            point_group=pg,
+        )
+        if ctx is None:
+            return _AU_RECORD_CACHE.put(cache_key, None)
+        analysis, _s, _e = ctx
         try:
-            analysis, _s, _e = molsymm_analysis_for_core(
-                atoms,
-                n_slab=n_slab,
-                n_core=n_core,
-                adsorbate_definition=adsorbate_definition,
-                tol=tol_f,
-            )
-            _select_point_group_on_analysis(analysis, pg)
             frag = analysis.fragmentation()
-        except (RuntimeError, SCGOValidationError):
+        except RuntimeError:
             return _AU_RECORD_CACHE.put(cache_key, None)
         reps = [int(i) for i in frag.representatives]
         if reps:
             com = pos.mean(axis=0)
             shell_radii = np.linalg.norm(pos[reps] - com, axis=1)
             mults = _representative_multiplicities(analysis, frag, tol=tol_f)
-            ops_world, sym_center = _world_group_ops_and_center(analysis, pos)
+            ops_world, sym_center = world_group_ops_and_center(analysis, pos)
             record = AuRecord(
                 positions=_freeze(pos),
                 atomic_numbers=_atomic_numbers_from_atoms(core),

@@ -49,6 +49,11 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
 )
 from scgo.metadata.atoms import get_tag, set_tags
+from scgo.symmetry._frames import (
+    project_orthogonal_to_basis,
+    validated_linear_axis,
+    verify_positions_invariant_under_ops,
+)
 from scgo.symmetry.analyze import (
     ClusterSymmetry,
     _atomic_numbers_from_atoms,
@@ -72,6 +77,7 @@ from scgo.symmetry.assembly import (
 from scgo.symmetry.metadata import TAG_POINT_GROUP, apply_symmetry_tags
 from scgo.symmetry.policy import (
     INFINITE_POINT_GROUPS,
+    cached_wyckoff_positions,
     contains_required_point_group,
     normalize_point_group,
     require_point_group_label,
@@ -80,7 +86,6 @@ from scgo.symmetry.representatives import (
     _extract_operation_axes,
     align_operations_to_target,
     symmetrize_cluster_core,
-    validated_linear_axis,
 )
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -207,7 +212,7 @@ def _cotton_group_data(point_group: str) -> _CottonGroupData:
         raise SCGOValidationError(
             f"Cotton Wyckoff data requires a non-trivial finite group, got {pg!r}."
         )
-    raw_sites = list(molsymm.wyckoff_positions(pg))
+    raw_sites = list(cached_wyckoff_positions(pg))
     if not raw_sites:
         raise SCGOValidationError(f"molsymm returned no Wyckoff sites for {pg!r}.")
 
@@ -344,19 +349,6 @@ def align_seed_to_cotton_frame(
     return cotton_xyz, _origin_occupied(cotton_xyz, _atomic_numbers_from_atoms(atoms))
 
 
-def _verify_positions_invariant_under_ops(
-    zs: Sequence[int], positions: np.ndarray, ops: np.ndarray, *, tol: float = 1e-2
-) -> bool:
-    z_arr = np.asarray(zs, dtype=np.int64)
-    same_z = z_arr[:, None] == z_arr[None, :]
-    for op in ops:
-        mapped = positions @ op.T
-        dists = np.linalg.norm(mapped[:, None, :] - positions[None, :, :], axis=2)
-        if float(np.max(np.min(np.where(same_z, dists, np.inf), axis=1))) > tol:
-            return False
-    return True
-
-
 def _orient_linear_seed_for_stabilizer(
     seed: Atoms,
     seed_pg: str,
@@ -402,7 +394,7 @@ def _orient_linear_seed_for_stabilizer(
 
     for idx in rng.permutation(len(dirs)):
         oriented = rel @ rotation_matrix_a_to_b(axis, dirs[int(idx)]).T
-        if _verify_positions_invariant_under_ops(
+        if verify_positions_invariant_under_ops(
             zs, oriented, stabilizer_ops, tol=max(tol * 5.0, 1e-2)
         ):
             return oriented
@@ -449,7 +441,7 @@ def _orient_seed_for_stabilizer(
             return None
 
     orient_xyz = _align_atoms_to_ops(work, stab, stabilizer_ops, tol=tol, rng=rng)
-    if orient_xyz is None or not _verify_positions_invariant_under_ops(
+    if orient_xyz is None or not verify_positions_invariant_under_ops(
         zs, orient_xyz, stabilizer_ops, tol=max(tol * 5.0, 1e-2)
     ):
         return None
@@ -825,17 +817,12 @@ def _has_feasible_wyckoff_completion(
     if not delta_symbols:
         return True
     delta_zs = _symbols_to_z(list(delta_symbols))
-    if _estimate_wyckoff_plan_count(gdata.ordered_sites, delta_zs) <= 0:
-        return False
-    if not origin_blocked:
-        return True
-    non_origin_sites = [
-        s for s in gdata.ordered_sites if int(s.degrees_of_freedom) != 0
-    ]
-    return (
-        bool(non_origin_sites)
-        and _estimate_wyckoff_plan_count(non_origin_sites, delta_zs) > 0
+    sites = (
+        [s for s in gdata.ordered_sites if int(s.degrees_of_freedom) != 0]
+        if origin_blocked
+        else gdata.ordered_sites
     )
+    return bool(sites) and _estimate_wyckoff_plan_count(sites, delta_zs) > 0
 
 
 def screen_sub_candidates_for_point_group(
@@ -1024,6 +1011,44 @@ def _append_polar_params(
         )
 
 
+def _append_coset_radial_and_polar_params(
+    params: list[_ParamBlock],
+    start: int,
+    end: int,
+    unit_dir: np.ndarray,
+    cosets: np.ndarray,
+    inv_basis: np.ndarray,
+    rng: Generator,
+    *,
+    atoms_per_copy: int,
+    min_radius: float,
+    max_span: float,
+    r_init: float,
+    add_polar: bool,
+    polar_scale: float,
+    proj: np.ndarray | None = None,
+) -> bool:
+    """Append radial coset basis (if orthogonal component exists) and optional polar params."""
+    u_perp = project_orthogonal_to_basis(unit_dir, inv_basis)
+    u_nrm = float(np.linalg.norm(u_perp))
+    if u_nrm <= 1e-6:
+        return False
+    u_hat = u_perp / u_nrm
+    if atoms_per_copy == 1:
+        rad_basis = np.stack([g @ u_hat for g in cosets], axis=0)
+    else:
+        rad_basis = np.vstack(
+            [np.broadcast_to(g @ u_hat, (atoms_per_copy, 3)).copy() for g in cosets]
+        )
+    params.append((start, end, rad_basis, (min_radius, max_span), r_init))
+    if add_polar and len(inv_basis) > 0:
+        inits = [
+            float(rng.uniform(-polar_scale, polar_scale)) for _ in range(len(inv_basis))
+        ]
+        _append_polar_params(params, start, end, inv_basis, max_span, inits, proj)
+    return True
+
+
 def _build_seed_blocks(
     seed_specs: Sequence[tuple[Atoms, SymmetricSeedRole]],
     gdata: _CottonGroupData,
@@ -1108,39 +1133,35 @@ def _build_seed_blocks(
                 rmsd_max=rmsd_max,
                 rng=rng,
             )
-            u_perp = (
-                unit_dir - (unit_dir @ inv_basis.T) @ inv_basis
-                if n_inv > 0
-                else unit_dir
-            )
-            u_nrm = float(np.linalg.norm(u_perp))
-            if oriented is None or u_nrm < 1e-6:
+            if oriented is None:
                 return None
-            u_hat = u_perp / u_nrm
             k_mult = len(cosets)
             ext = max(float(np.max(np.linalg.norm(oriented, axis=1))), 0.35 * target_nn)
-            blocks_const.append(np.vstack([oriented @ g.T for g in cosets]))
-            rad_basis = np.vstack(
-                [np.broadcast_to(g @ u_hat, (n_s, 3)).copy() for g in cosets]
-            )
-            for _ in range(k_mult):
-                blocks_syms.extend(syms_s)
-                blocks_rigid.append(np.full(n_s, rigid_id, dtype=np.int64))
-                rigid_id += 1
             end = cursor + k_mult * n_s
             r_hint = max(
                 _orbit_radius_hint(k_mult, target_nn), ext + 0.55 * target_nn
             ) * (0.85 + 0.35 * float(rng.random()))
-            param_blocks.append(
-                (cursor, end, rad_basis, (0.15 * target_nn, max_span), r_hint)
-            )
-            if n_inv > 0 and (len(seed_specs) > 1 or has_delta):
-                inits = [
-                    float(rng.uniform(-1.0, 1.0)) * target_nn for _ in range(n_inv)
-                ]
-                _append_polar_params(
-                    param_blocks, cursor, end, inv_basis, max_span, inits
-                )
+            if not _append_coset_radial_and_polar_params(
+                param_blocks,
+                cursor,
+                end,
+                unit_dir,
+                cosets,
+                inv_basis,
+                rng,
+                atoms_per_copy=n_s,
+                min_radius=0.15 * target_nn,
+                max_span=max_span,
+                r_init=r_hint,
+                add_polar=len(seed_specs) > 1 or has_delta,
+                polar_scale=target_nn,
+            ):
+                return None
+            blocks_const.append(np.vstack([oriented @ g.T for g in cosets]))
+            for _ in range(k_mult):
+                blocks_syms.extend(syms_s)
+                blocks_rigid.append(np.full(n_s, rigid_id, dtype=np.int64))
+                rigid_id += 1
             cursor = end
 
     return (
@@ -1194,26 +1215,29 @@ def _append_delta_orbit_blocks(
             if sampled_o is None:
                 return None
             u_orb, _, orb_cosets = sampled_o
-            u_perp = u_orb - (u_orb @ inv_basis.T) @ inv_basis if n_inv > 0 else u_orb
-            p_nrm = float(np.linalg.norm(u_perp))
             proj = np.asarray(site.projector, dtype=np.float64)
-            if p_nrm > 1e-6:
-                u_hat = u_perp / p_nrm
-                b_orb = np.stack([g @ u_hat for g in orb_cosets], axis=0)
-                r_init = max(_orbit_radius_hint(mult, target_nn), 0.95 * target_nn) * (
-                    0.8 + 0.4 * float(rng.random())
+            r_init = max(_orbit_radius_hint(mult, target_nn), 0.95 * target_nn) * (
+                0.8 + 0.4 * float(rng.random())
+            )
+            if (
+                not _append_coset_radial_and_polar_params(
+                    d_params,
+                    start,
+                    end,
+                    u_orb,
+                    orb_cosets,
+                    inv_basis,
+                    rng,
+                    atoms_per_copy=1,
+                    min_radius=0.18 * target_nn,
+                    max_span=max_span,
+                    r_init=r_init,
+                    add_polar=True,
+                    polar_scale=1.2 * target_nn,
+                    proj=proj,
                 )
-                d_params.append(
-                    (start, end, b_orb, (0.18 * target_nn, max_span), r_init)
-                )
-                if n_inv > 0:
-                    inits = [
-                        float(rng.uniform(-1.2, 1.2)) * target_nn for _ in range(n_inv)
-                    ]
-                    _append_polar_params(
-                        d_params, start, end, inv_basis, max_span, inits, proj
-                    )
-            elif n_inv > 0:
+                and n_inv > 0
+            ):
                 sgn = 1.0 if ((o_idx + trial) % 2 == 0) else -1.0
                 inits = [sgn * (0.95 + 0.45 * o_idx) * target_nn] * n_inv
                 _append_polar_params(

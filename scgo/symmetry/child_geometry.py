@@ -6,12 +6,12 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial.distance import pdist
 
-from scgo.initialization.atomic_radii import get_covalent_radius_by_z
 from scgo.initialization.geometry_helpers import union_find_components
 from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
+from scgo.symmetry._frames import pair_radii_and_sums
 from scgo.symmetry.policy import enforce_exact_symmetry, resolve_active_point_group
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -20,7 +20,6 @@ from scgo.system_types.connectivity_factor import (
     effective_clash_factor,
     normalize_connectivity_factor,
 )
-from scgo.utils.geometry_math import triu_indices_cached
 
 
 def _is_graph_connected(n: int, edge_i: np.ndarray, edge_j: np.ndarray) -> bool:
@@ -49,10 +48,8 @@ def positions_geometry_ok(
     arr = np.asarray(pos, dtype=np.float64)
     if not np.all(np.isfinite(arr)):
         return False
-    radii = np.asarray([get_covalent_radius_by_z(int(z)) for z in zs], dtype=np.float64)
-    iu, ju = triu_indices_cached(n)
+    radii, iu, ju, r_sum = pair_radii_and_sums(zs)
     dists = pdist(arr)
-    r_sum = radii[iu] + radii[ju]
     clash_scale = effective_clash_factor(float(clash_factor))
     if bool(np.any(dists < r_sum * clash_scale)):
         return False

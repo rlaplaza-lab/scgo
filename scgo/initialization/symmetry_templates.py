@@ -34,6 +34,7 @@ from scgo.symmetry.assembly import (
     has_enumerable_wyckoff_plans,
 )
 from scgo.symmetry.policy import (
+    cached_wyckoff_positions,
     group_order_hint,
     iter_finite_point_groups,
     normalize_point_group,
@@ -72,10 +73,8 @@ def _wyckoff_plan_exists(point_group: str, composition: Sequence[str]) -> bool:
     """True when ``point_group`` admits enumerable Wyckoff plans for ``composition``."""
     if point_group in ("Cinfv", "Dinfh"):
         return True
-    import molsymm
-
     try:
-        sites = list(molsymm.wyckoff_positions(point_group))
+        sites = cached_wyckoff_positions(point_group)
         zs = _symbols_to_z(list(composition))
     except (RuntimeError, TypeError, ValueError):
         return False

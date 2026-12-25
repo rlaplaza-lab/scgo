@@ -31,6 +31,7 @@ from scgo.initialization.initialization_config import (
 from scgo.initialization.initialization_config import (
     OCTA_SIZE_TO_PARAMS as _OCTA_SIZE_TO_PARAMS,
 )
+from scgo.symmetry._frames import pair_radii_and_sums
 from scgo.symmetry.analyze import (
     ClusterSymmetry,
     _select_point_group_on_analysis,
@@ -39,6 +40,7 @@ from scgo.symmetry.analyze import (
 from scgo.symmetry.child_geometry import positions_geometry_ok
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
+    cached_wyckoff_positions,
     contains_required_point_group,
     group_order_hint,
     normalize_point_group,
@@ -53,7 +55,7 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
 )
 from scgo.utils.cache import BoundedLRUCache
-from scgo.utils.geometry_math import dense_mst_from_condensed, triu_indices_cached
+from scgo.utils.geometry_math import dense_mst_from_condensed
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -440,11 +442,7 @@ def _rescale_min_pairwise(
     if float(dists.min()) < 1e-12:
         raise RuntimeError("assembled positions have coincident atoms")
     if zs is not None and len(zs) == len(xyz):
-        radii = np.asarray(
-            [get_covalent_radius_by_z(int(z)) for z in zs], dtype=np.float64
-        )
-        iu, ju = triu_indices_cached(len(xyz))
-        r_sum = radii[iu] + radii[ju]
+        _radii, _iu, _ju, r_sum = pair_radii_and_sums(zs)
         min_ratio = float(np.min(dists / np.maximum(r_sum, 1e-9)))
         if min_ratio < 1e-12:
             raise RuntimeError("assembled positions have coincident atoms")
@@ -513,9 +511,7 @@ def pack_affine_symmetric_basis(
         else normalize_connectivity_factor(CONNECTIVITY_FACTOR)
     )
     zs = _symbols_to_z(symbols)
-    radii = np.asarray([get_covalent_radius_by_z(z) for z in zs], dtype=np.float64)
-    iu, ju = triu_indices_cached(n)
-    r_sum = radii[iu] + radii[ju]
+    radii, iu, ju, r_sum = pair_radii_and_sums(zs)
     hard_clash = effective_clash_factor(float(steric_floor)) * r_sum
     bond_cutoffs = bond_thresholds_for_pairs(radii, symbols, iu, ju, cf_resolved)
     inv_bond_cutoffs = 1.0 / bond_cutoffs
@@ -725,6 +721,25 @@ def _initial_free_scales(
 _WYCKOFF_GEOMETRY_POOL_SIZE = 4
 
 
+def _assemble_plan_reordered(
+    plan: Any,
+    au_rows: Sequence[np.ndarray],
+    zs: Sequence[int],
+    perm: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Assemble ``plan`` at ``au_rows`` and reorder coordinates to match ``zs``."""
+    analysis = plan.assemble(np.asfortranarray(np.vstack(au_rows), dtype=np.float64))
+    raw = np.asarray(analysis.frame_xyz, dtype=np.float64)
+    if perm is None:
+        assembled_zs = [int(z) for z in analysis.atomic_numbers]
+        if len(assembled_zs) != len(raw):
+            raise SCGOValidationError(
+                "Wyckoff assemble size mismatch vs requested composition"
+            )
+        perm = _z_reorder_indices(assembled_zs, zs)
+    return raw[perm], perm
+
+
 def _pack_wyckoff_plan_connected(
     plan: Any,
     sites: dict[str, Any],
@@ -798,18 +813,8 @@ def _pack_wyckoff_plan_connected(
                 else:
                     au_rows.append(d_vec * float(scale_vec[k_i]))
                     k_i += 1
-            analysis = plan.assemble(
-                np.asfortranarray(np.vstack(au_rows), dtype=np.float64)
-            )
-            raw = np.asarray(analysis.frame_xyz, dtype=np.float64)
-            if perm is None:
-                assembled_zs = [int(z) for z in analysis.atomic_numbers]
-                if len(assembled_zs) != len(raw):
-                    raise SCGOValidationError(
-                        "Wyckoff assemble size mismatch vs requested composition"
-                    )
-                perm = _z_reorder_indices(assembled_zs, zs)
-            return raw[perm]
+            xyz_out, perm = _assemble_plan_reordered(plan, au_rows, zs, perm)
+            return xyz_out
 
         s_ref = _initial_free_scales(orbits, free_dirs, sites, target_nn, rng)
         delta_probe = 0.05 * max(float(target_nn), 1.0)
@@ -1219,18 +1224,9 @@ def _progressive_try_wyckoff(
                     )
                 free_i += 1
                 au_rows.append(_sample_wyckoff_au_position(site, radius, rng))
-            au = np.asfortranarray(np.vstack(au_rows), dtype=np.float64)
-            analysis = plan.assemble(au)
-            raw = np.asarray(analysis.frame_xyz, dtype=np.float64)
-            if perm is None:
-                assembled_zs = [int(z) for z in analysis.atomic_numbers]
-                if len(assembled_zs) != len(raw):
-                    raise SCGOValidationError(
-                        "Wyckoff assemble size mismatch vs requested composition"
-                    )
-                perm = _z_reorder_indices(assembled_zs, zs)
+            raw_reordered, perm = _assemble_plan_reordered(plan, au_rows, zs, perm)
             xyz = _rescale_min_pairwise(
-                raw[perm], target_nn, zs, clash_factor=clash_factor, cf_min=cf_min
+                raw_reordered, target_nn, zs, clash_factor=clash_factor, cf_min=cf_min
             )
             atoms = _finalize_symmetric_atoms(
                 zs,
@@ -1353,7 +1349,7 @@ def _try_build_via_wyckoff(
     """Construct via ``wyckoff_plans`` + AU sampling, or ``None`` if exhausted."""
     pg = require_point_group_label(point_group)
     try:
-        raw_sites = list(molsymm.wyckoff_positions(pg))
+        raw_sites = list(cached_wyckoff_positions(pg))
     except (RuntimeError, ValueError):
         return None
     sample_cap = (
@@ -1553,6 +1549,90 @@ def _ensure_assembled_point_group(
     raise SCGOValidationError(f"assembled {sym.point_group!r} missing {point_group!r}")
 
 
+def _dispatch_special_or_wyckoff(
+    zs: list[int],
+    symbols: list[str],
+    pg: str,
+    rng: Generator,
+    *,
+    cell_side: float,
+    tol: float,
+    max_attempts: int,
+    validate_fn: Callable[[Atoms], bool] | None,
+    plan_budget_cap: int | None,
+    apply_tags: bool,
+    enable_pack_search: bool,
+    allow_c1_random: bool,
+    clash_factor: float,
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
+) -> Atoms | None:
+    """Shared linear / single-atom / C1 / Wyckoff builder path."""
+    if pg in ("Cinfv", "Dinfh"):
+        return _build_linear_axial_cluster(
+            zs,
+            symbols,
+            pg,
+            rng,
+            cell_side=cell_side,
+            tol=tol,
+            validate_fn=validate_fn,
+            apply_tags=apply_tags,
+            clash_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
+        )
+    if pg == "Kh" and len(zs) == 1:
+        return _finalize_symmetric_atoms(
+            zs,
+            symbols,
+            np.zeros((1, 3), dtype=np.float64),
+            pg,
+            cell_side=cell_side,
+            tol=tol,
+            validate_fn=validate_fn,
+            apply_tags=apply_tags,
+            clash_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
+        )
+    if allow_c1_random and pg == "C1":
+        from scgo.initialization.random_spherical import random_spherical
+
+        atoms = random_spherical(
+            symbols,
+            cell_side=cell_side,
+            rng=rng,
+            min_distance_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
+        )
+        return _finalize_symmetric_atoms(
+            zs,
+            symbols,
+            atoms.get_positions(),
+            pg,
+            cell_side=cell_side,
+            tol=tol,
+            validate_fn=validate_fn,
+            apply_tags=apply_tags,
+            clash_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
+        )
+    return _try_build_via_wyckoff(
+        zs,
+        symbols,
+        rng,
+        pg,
+        cell_side=cell_side,
+        tol=tol,
+        target_nn=_typical_bond(zs),
+        max_attempts=max_attempts,
+        validate_fn=validate_fn,
+        plan_budget_cap=plan_budget_cap,
+        apply_tags=apply_tags,
+        enable_pack_search=enable_pack_search,
+        clash_factor=clash_factor,
+        connectivity_factor=connectivity_factor,
+    )
+
+
 def build_wyckoff_cluster(
     composition: list[str],
     point_group: str,
@@ -1584,54 +1664,25 @@ def build_wyckoff_cluster(
 
     symbols = list(composition)
     zs = _symbols_to_z(symbols)
-    if pg in ("Cinfv", "Dinfh"):
-        try:
-            return _build_linear_axial_cluster(
-                zs,
-                symbols,
-                pg,
-                rng,
-                cell_side=cell_side,
-                tol=tol,
-                validate_fn=validate_fn,
-                apply_tags=apply_tags,
-                clash_factor=clash_factor,
-                connectivity_factor=connectivity_factor,
-            )
-        except SCGOValidationError:
-            return None
-    if pg == "Kh" and len(zs) == 1:
-        try:
-            return _finalize_symmetric_atoms(
-                zs,
-                symbols,
-                np.zeros((1, 3), dtype=np.float64),
-                pg,
-                cell_side=cell_side,
-                tol=tol,
-                validate_fn=validate_fn,
-                apply_tags=apply_tags,
-                clash_factor=clash_factor,
-                connectivity_factor=connectivity_factor,
-            )
-        except SCGOValidationError:
-            return None
-    return _try_build_via_wyckoff(
-        zs,
-        symbols,
-        rng,
-        pg,
-        cell_side=cell_side,
-        tol=tol,
-        target_nn=_typical_bond(zs),
-        max_attempts=max(1, max_attempts),
-        validate_fn=validate_fn,
-        plan_budget_cap=plan_budget_cap,
-        apply_tags=apply_tags,
-        enable_pack_search=enable_pack_search,
-        clash_factor=clash_factor,
-        connectivity_factor=connectivity_factor,
-    )
+    try:
+        return _dispatch_special_or_wyckoff(
+            zs,
+            symbols,
+            pg,
+            rng,
+            cell_side=cell_side,
+            tol=tol,
+            max_attempts=max(1, max_attempts),
+            validate_fn=validate_fn,
+            plan_budget_cap=plan_budget_cap,
+            apply_tags=apply_tags,
+            enable_pack_search=enable_pack_search,
+            allow_c1_random=False,
+            clash_factor=clash_factor,
+            connectivity_factor=connectivity_factor,
+        )
+    except SCGOValidationError:
+        return None
 
 
 def build_symmetric_cluster(
@@ -1663,58 +1714,25 @@ def build_symmetric_cluster(
     symbols = list(composition)
     zs = _symbols_to_z(symbols)
     n = len(zs)
-    if pg in ("Cinfv", "Dinfh"):
-        return _build_linear_axial_cluster(
-            zs,
-            symbols,
-            pg,
-            rng,
-            cell_side=cell_side,
-            tol=tol,
-            validate_fn=validate_fn,
-            apply_tags=True,
-            clash_factor=clash_factor,
-            connectivity_factor=connectivity_factor,
-        )
-    if pg == "C1" or (pg == "Kh" and n == 1):
-        from scgo.initialization.random_spherical import random_spherical
-
-        atoms = random_spherical(
-            symbols,
-            cell_side=cell_side,
-            rng=rng,
-            min_distance_factor=clash_factor,
-            connectivity_factor=connectivity_factor,
-        )
-        return _finalize_symmetric_atoms(
-            zs,
-            symbols,
-            atoms.get_positions(),
-            pg,
-            cell_side=cell_side,
-            tol=tol,
-            validate_fn=validate_fn,
-            clash_factor=clash_factor,
-            connectivity_factor=connectivity_factor,
-        )
-    target_nn = _typical_bond(zs)
-    last_err: Exception | None = None
-
-    wyckoff_atoms = _try_build_via_wyckoff(
+    built = _dispatch_special_or_wyckoff(
         zs,
         symbols,
-        rng,
         pg,
+        rng,
         cell_side=cell_side,
         tol=tol,
-        target_nn=target_nn,
         max_attempts=max(max_attempts, 48),
         validate_fn=validate_fn,
+        plan_budget_cap=None,
+        apply_tags=True,
+        enable_pack_search=True,
+        allow_c1_random=True,
         clash_factor=clash_factor,
         connectivity_factor=connectivity_factor,
     )
-    if wyckoff_atoms is not None:
-        return wyckoff_atoms
+    if built is not None:
+        return built
+    last_err: Exception | None = None
 
     # Ideal molecular seeds keep Ångström bonds; keep AU rattling modest.
     ideal_seed = _mono_metal_ase_seed_positions(zs, pg)

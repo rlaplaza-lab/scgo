@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
 import re
+from functools import lru_cache
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from scgo.exceptions import SCGOValidationError
 
@@ -209,11 +211,20 @@ def resolve_active_point_group(target_point_group: str | None) -> str | None:
     return None if canonical == "C1" else canonical
 
 
-def _molsymm_accepts_point_group(point_group: str) -> bool:
+@lru_cache(maxsize=128)
+def cached_wyckoff_positions(point_group: str) -> tuple[Any, ...]:
+    """Return cached ``molsymm.wyckoff_positions(point_group)`` tuple."""
     import molsymm
 
+    return tuple(molsymm.wyckoff_positions(point_group))
+
+
+atexit.register(cached_wyckoff_positions.cache_clear)
+
+
+def _molsymm_accepts_point_group(point_group: str) -> bool:
     try:
-        molsymm.wyckoff_positions(point_group)
+        cached_wyckoff_positions(point_group)
     except (RuntimeError, ValueError):
         return False
     return True

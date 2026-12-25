@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import molsymm
@@ -14,6 +15,14 @@ from scipy.spatial.distance import cdist
 
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
+from scgo.symmetry._frames import (
+    dinfh_inversion_pairs,
+    orthonormal_free_basis,
+    project_onto_basis,
+    signed_step,
+    validated_linear_axis,
+    world_group_ops_and_center,
+)
 from scgo.symmetry.analyze import (
     ClusterSymmetry,
     _atomic_numbers_from_atoms,
@@ -23,9 +32,9 @@ from scgo.symmetry.analyze import (
     analyze_cluster_symmetry,
     molsymm_analysis_for_core,
     resolve_core_bounds,
+    try_molsymm_analysis_for_core,
 )
 from scgo.symmetry.child_geometry import child_geometry_ok
-from scgo.symmetry.constraints import _fit_world_frame
 from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
     INFINITE_POINT_GROUPS,
@@ -50,30 +59,6 @@ _BLEND_WEIGHTS = (0.5, 0.35, 0.65)
 _LOOSENED_TOL_CAP = 0.5
 _OP_MATCH_TOL = DEFAULT_SYMMETRY_TOL
 _AXIS_DOT_TOL = 1e-2
-
-
-def _principal_axis(positions: np.ndarray) -> np.ndarray | None:
-    """Return the unit principal axis of ``positions``, or ``None`` if undefined."""
-    pos = np.asarray(positions, dtype=np.float64)
-    if (
-        pos.ndim != 2
-        or pos.shape[1] != 3
-        or pos.shape[0] < 2
-        or not np.all(np.isfinite(pos))
-    ):
-        return None
-    centered = pos - pos.mean(axis=0)
-    try:
-        _u, s, vt = np.linalg.svd(centered, full_matrices=False)
-    except np.linalg.LinAlgError:
-        return None
-    if s.size == 0 or float(s[0]) < 1e-12:
-        return None
-    axis = np.asarray(vt[0], dtype=np.float64)
-    nrm = float(np.linalg.norm(axis))
-    if nrm < 1e-12:
-        return None
-    return axis / nrm
 
 
 def _representative_orbits(
@@ -125,136 +110,46 @@ def _representative_multiplicities(
     return [len(orbit) for orbit in _representative_orbits(analysis, frag, tol=tol)]
 
 
-def _dinfh_inversion_pairs(
-    positions: np.ndarray,
-    atomic_numbers: Sequence[int] | None,
+def symmetrize_or_tag_core(
+    atoms: Atoms,
     *,
-    tol: float,
-) -> list[tuple[int, int]] | None:
-    """Return inversion-through-COM pairs for ``Dinfh``, matched by element.
-
-    Near-miss partners within ``tol`` are accepted. Returns ``None`` when any
-    off-center atom lacks an opposite partner of the same atomic number.
-    """
-    pos = np.asarray(positions, dtype=np.float64)
-    n = len(pos)
-    zs: list[int] | None = None
-    if atomic_numbers is not None:
-        zs = [int(z) for z in atomic_numbers]
-        if len(zs) != n:
-            return None
-    com = pos.mean(axis=0)
-    used: set[int] = set()
-    pairs: list[tuple[int, int]] = []
-    pair_tol = float(tol)
-    if not np.isfinite(pair_tol) or pair_tol <= 0.0:
-        return None
-    center_tol = 0.5 * pair_tol
-    for i in range(n):
-        if i in used:
-            continue
-        ri = pos[i] - com
-        if float(np.linalg.norm(ri)) < center_tol:
-            used.add(i)
-            continue
-        target = 2.0 * com - pos[i]
-        best_j: int | None = None
-        best_d = float("inf")
-        for j in range(n):
-            if j == i or j in used:
-                continue
-            if zs is not None and zs[j] != zs[i]:
-                continue
-            d = float(np.linalg.norm(pos[j] - target))
-            if d < best_d:
-                best_d = d
-                best_j = j
-        if best_j is None or best_d > pair_tol:
-            return None
-        pairs.append((i, best_j))
-        used.add(i)
-        used.add(best_j)
-    return pairs
-
-
-def validated_linear_axis(
-    pos: np.ndarray,
-    *,
-    point_group: str,
-    tol: float,
-    atomic_numbers: Sequence[int] | None = None,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Validate finite collinearity (and ``Dinfh`` inversion) and return ``(com, axis)``."""
-    pg = normalize_point_group(point_group)
-    if pg not in {"Cinfv", "Dinfh"}:
-        return None
-    tol_f = float(tol)
-    if not np.isfinite(tol_f) or tol_f <= 0.0:
-        return None
-    arr = np.asarray(pos, dtype=np.float64)
-    if (
-        arr.ndim != 2
-        or arr.shape[1] != 3
-        or len(arr) == 0
-        or not np.all(np.isfinite(arr))
-    ):
-        return None
-    com = arr.mean(axis=0)
-    centered = arr - com
-    if len(arr) <= 1 or float(np.max(np.linalg.norm(centered, axis=1))) <= tol_f:
-        axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-    else:
-        pa = _principal_axis(arr)
-        if pa is None:
-            return None
-        axis = pa
-    if len(arr) > 1:
-        radial_err = float(
-            np.max(np.linalg.norm(centered - (centered @ axis)[:, None] * axis, axis=1))
-        )
-        if radial_err > tol_f:
-            return None
-    if pg == "Dinfh" and _dinfh_inversion_pairs(arr, atomic_numbers, tol=tol_f) is None:
-        return None
-    return com, axis
-
-
-def _signed_step(rng: Generator, strength: float, *, min_frac: float = 0.5) -> float:
-    """Signed step with magnitude in ``[min_frac, 1] * |strength|`` (no near-zeros)."""
-    s = abs(float(strength))
-    if s < 1e-12:
-        return 0.0
-    lo = max(0.0, float(min_frac)) * s
-    mag = float(rng.uniform(lo, s)) if lo < s else s
-    return mag if rng.random() < 0.5 else -mag
-
-
-def _symmetrize_blended_child(
-    child: Atoms,
-    *,
-    point_group: str,
-    n_slab: int,
-    n_core: int | None,
-    adsorbate_definition: AdsorbateDefinition | None,
-    tol: float,
-    rmsd_max: float | None,
+    point_group: str | None,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    rmsd_max: float | None = None,
 ) -> Atoms | None:
-    """Project a blended child onto ``point_group``, or ``None`` if snap fails."""
+    """Symmetrize onto ``point_group`` when set, else tag the detected group."""
+    pg = normalize_point_group(point_group)
+    if pg is not None and pg != "C1":
+        try:
+            rewritten, _rms, _sym = symmetrize_cluster_core(
+                atoms,
+                point_group=pg,
+                n_slab=n_slab,
+                n_core=n_core,
+                adsorbate_definition=adsorbate_definition,
+                tol=tol,
+                rmsd_max=rmsd_max,
+                target_point_group=pg,
+                update_tags=True,
+            )
+        except SCGOValidationError:
+            return None
+        return rewritten
     try:
-        rewritten, _rms, _sym = symmetrize_cluster_core(
-            child,
-            point_group=point_group,
+        sym = analyze_cluster_symmetry(
+            atoms,
             n_slab=n_slab,
             n_core=n_core,
             adsorbate_definition=adsorbate_definition,
             tol=tol,
-            rmsd_max=rmsd_max,
-            target_point_group=point_group,
-            update_tags=True,
         )
     except SCGOValidationError:
         return None
-    return rewritten
+    apply_symmetry_tags(atoms, sym, target_point_group=None, broken=False)
+    return atoms
 
 
 def _displace_infinite_group_core(
@@ -284,10 +179,10 @@ def _displace_infinite_group_core(
         n_move = max(1, round(n * float(move_frac)))
         idxs = list(rng.choice(n, size=min(n_move, n), replace=False))
         for i in idxs:
-            out[i] = out[i] + _signed_step(rng, strength) * axis
+            out[i] = out[i] + signed_step(rng, strength) * axis
         return out
     if pg == "Dinfh":
-        pairs = _dinfh_inversion_pairs(out, atomic_numbers, tol=tol)
+        pairs = dinfh_inversion_pairs(out, atomic_numbers, tol=tol)
         if pairs is None or not pairs:
             return None
         n_move = max(1, round(len(pairs) * float(move_frac)))
@@ -295,7 +190,7 @@ def _displace_infinite_group_core(
         chosen = list(rng.choice(len(pairs), size=n_move, replace=False))
         for pair_i in chosen:
             i, j = pairs[int(pair_i)]
-            s = _signed_step(rng, strength)
+            s = signed_step(rng, strength)
             pi = float(np.dot(out[i] - com, axis))
             pj = float(np.dot(out[j] - com, axis))
             si = 1.0 if abs(pi) < 1e-12 else float(np.sign(pi))
@@ -345,7 +240,7 @@ def _displace_along_free_axes(
     for i in range(min(n, len(free_axes))):
         if not free_axes[i]:
             continue
-        basis_i = _orthonormal_free_basis(free_axes[i])
+        basis_i = orthonormal_free_basis(free_axes[i])
         if len(basis_i) > 0:
             site_bases.append((i, basis_i))
     if not site_bases:
@@ -367,7 +262,7 @@ def _displace_along_free_axes(
         site_map: list[tuple[int, np.ndarray]] = []
         for site_idx, basis_i in active_sites:
             for e_vec in basis_i:
-                q_draws.append(_signed_step(rng, strength))
+                q_draws.append(signed_step(rng, strength))
                 pert = out.copy()
                 pert[site_idx] = pert[site_idx] + e_vec
                 try:
@@ -414,7 +309,7 @@ def _displace_along_free_axes(
 
     for site_idx, basis_i in chosen:
         for e_vec in basis_i:
-            out[site_idx] = out[site_idx] + _signed_step(rng, strength) * e_vec
+            out[site_idx] = out[site_idx] + signed_step(rng, strength) * e_vec
     return out
 
 
@@ -762,8 +657,8 @@ def _dinfh_shell_matches(
     side of their respective principal axis, and each center entry is
     ``(center_a, center_b)``.
     """
-    pairs_a = _dinfh_inversion_pairs(pos_a, zs_a, tol=tol)
-    pairs_b = _dinfh_inversion_pairs(pos_b, zs_b, tol=tol)
+    pairs_a = dinfh_inversion_pairs(pos_a, zs_a, tol=tol)
+    pairs_b = dinfh_inversion_pairs(pos_b, zs_b, tol=tol)
     if pairs_a is None or pairs_b is None or len(pairs_a) != len(pairs_b):
         return None
 
@@ -810,7 +705,7 @@ def _dinfh_shell_matches(
     return matched, center_matches
 
 
-def _match_infinite_group_cores(
+def _validate_linear_pair(
     pos_a: np.ndarray,
     zs_a: Sequence[int],
     pos_b: np.ndarray,
@@ -818,8 +713,8 @@ def _match_infinite_group_cores(
     *,
     point_group: str,
     tol: float,
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return ordered core coords of A and matched coords of B, or ``None``."""
+) -> tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Validate two linear ``Cinfv``/``Dinfh`` cores and return ``(pg, com_a, axis_a, com_b, axis_b)``."""
     pg = normalize_point_group(point_group)
     if pg not in {"Cinfv", "Dinfh"}:
         return None
@@ -839,6 +734,25 @@ def _match_infinite_group_cores(
         return None
     com_a, axis_a = linear_a
     com_b, axis_b = linear_b
+    return pg, com_a, axis_a, com_b, axis_b
+
+
+def _match_infinite_group_cores(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    *,
+    point_group: str,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return ordered core coords of A and matched coords of B, or ``None``."""
+    validated = _validate_linear_pair(
+        pos_a, zs_a, pos_b, zs_b, point_group=point_group, tol=tol
+    )
+    if validated is None:
+        return None
+    pg, com_a, axis_a, com_b, axis_b = validated
 
     if pg == "Cinfv":
         aligned = _cinfv_axial_alignment(
@@ -907,27 +821,29 @@ def _blend_infinite_group_cores(
     | None = None,
 ) -> tuple[Atoms | None, int]:
     """Interpolate axial coordinates for ``Cinfv`` / ``Dinfh`` parents."""
-    pg = normalize_point_group(point_group)
-    if pg not in {"Cinfv", "Dinfh"}:
-        return None, 0
     core_a = parent_a[start_a:end_a]
     core_b = parent_b[start_b:end_b]
     zs_a = _atomic_numbers_from_atoms(core_a)
     zs_b = _atomic_numbers_from_atoms(core_b)
     pos_a = np.asarray(core_a.get_positions(), dtype=np.float64)
     pos_b = np.asarray(core_b.get_positions(), dtype=np.float64)
-    if len(pos_a) != len(pos_b) or len(pos_a) == 0 or sorted(zs_a) != sorted(zs_b):
-        return None, 0
-    linear_a = validated_linear_axis(
-        pos_a, point_group=pg, tol=tol, atomic_numbers=zs_a
+    validated = _validate_linear_pair(
+        pos_a, zs_a, pos_b, zs_b, point_group=point_group, tol=tol
     )
-    linear_b = validated_linear_axis(
-        pos_b, point_group=pg, tol=tol, atomic_numbers=zs_b
-    )
-    if linear_a is None or linear_b is None:
+    if validated is None:
         return None, 0
-    com_a, axis_a = linear_a
-    com_b, axis_b = linear_b
+    pg, com_a, axis_a, com_b, axis_b = validated
+
+    def _finish_linear(out_pos: np.ndarray) -> Atoms | None:
+        return symmetrize_or_tag_core(
+            _write_core_positions(parent_a, start_a, end_a, out_pos),
+            point_group=pg,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+            rmsd_max=rmsd_max,
+        )
 
     if pg == "Cinfv":
         aligned = _cinfv_axial_alignment(
@@ -951,15 +867,7 @@ def _blend_infinite_group_cores(
             for ia, ib in zip(order_a, order_b, strict=True):
                 p = (1.0 - weight) * float(proj_a[ia]) + weight * float(proj_b[ib])
                 out[ia] = com_a + p * axis_a
-            return _symmetrize_blended_child(
-                _write_core_positions(parent_a, start_a, end_a, out),
-                point_group=pg,
-                n_slab=n_slab,
-                n_core=n_core,
-                adsorbate_definition=adsorbate_definition,
-                tol=tol,
-                rmsd_max=rmsd_max,
-            )
+            return _finish_linear(out)
 
         return _first_geometry_ok_blend(
             rng,
@@ -994,15 +902,7 @@ def _blend_infinite_group_cores(
             out[j] = com_a - p * axis_a
         for ca, _cb in center_matches:
             out[ca] = com_a
-        return _symmetrize_blended_child(
-            _write_core_positions(parent_a, start_a, end_a, out),
-            point_group=pg,
-            n_slab=n_slab,
-            n_core=n_core,
-            adsorbate_definition=adsorbate_definition,
-            tol=tol,
-            rmsd_max=rmsd_max,
-        )
+        return _finish_linear(out)
 
     return _first_geometry_ok_blend(
         rng,
@@ -1010,6 +910,91 @@ def _blend_infinite_group_cores(
         start=start_a,
         end=end_a,
         connectivity_factor=connectivity_factor,
+    )
+
+
+@dataclass(frozen=True)
+class AlignedAuPair:
+    """Matched and symmetry-frame-aligned finite-group AU pair for two parents."""
+
+    frag_a: Any
+    reps_a: list[int]
+    pos_a: np.ndarray
+    zs_a: list[int]
+    mults_a: list[int]
+    aligned_b_reps: np.ndarray
+    start_a: int
+    end_a: int
+
+
+def align_finite_au_analyses(
+    parent_a: Atoms,
+    parent_b: Atoms,
+    analysis_a: Any,
+    analysis_b: Any,
+    *,
+    start_a: int,
+    end_a: int,
+    start_b: int,
+    end_b: int,
+    tol: float,
+    min_reps: int = 1,
+) -> AlignedAuPair | None:
+    """Fragment, match by ``(Z, multiplicity, shell)``, and align Parent B's AU onto A."""
+    try:
+        frag_a = analysis_a.fragmentation()
+        frag_b = analysis_b.fragmentation()
+    except RuntimeError:
+        return None
+
+    reps_a = [int(i) for i in frag_a.representatives]
+    reps_b = [int(i) for i in frag_b.representatives]
+    if len(reps_a) < min_reps or len(reps_a) != len(reps_b):
+        return None
+
+    pos_a = np.asarray(parent_a.get_positions()[start_a:end_a], dtype=np.float64)
+    pos_b = np.asarray(parent_b.get_positions()[start_b:end_b], dtype=np.float64)
+    zs_a = _atomic_numbers_from_atoms(parent_a[start_a:end_a])
+    zs_b = _atomic_numbers_from_atoms(parent_b[start_b:end_b])
+    mults_a = _representative_multiplicities(analysis_a, frag_a, tol=tol)
+    mults_b = _representative_multiplicities(analysis_b, frag_b, tol=tol)
+    matched_b = _match_reps_by_element_and_shell(
+        pos_a,
+        zs_a,
+        reps_a,
+        pos_b,
+        zs_b,
+        reps_b,
+        mults_a=mults_a,
+        mults_b=mults_b,
+    )
+    if matched_b is None:
+        return None
+
+    ops_a, center_a = world_group_ops_and_center(analysis_a, pos_a)
+    ops_b, center_b = world_group_ops_and_center(analysis_b, pos_b)
+    aligned_b_reps = _align_matched_reps(
+        pos_b,
+        matched_b,
+        pos_a,
+        reps_a,
+        ops_a=ops_a,
+        ops_b=ops_b,
+        center_a=center_a,
+        center_b=center_b,
+        zs_a=zs_a,
+        mults_a=mults_a,
+        zs_b=zs_b,
+    )
+    return AlignedAuPair(
+        frag_a=frag_a,
+        reps_a=reps_a,
+        pos_a=pos_a,
+        zs_a=zs_a,
+        mults_a=mults_a,
+        aligned_b_reps=aligned_b_reps,
+        start_a=start_a,
+        end_a=end_a,
     )
 
 
@@ -1072,82 +1057,56 @@ def blend_core_representatives(
             connectivity_factor=connectivity_factor,
         )
 
-    try:
-        analysis_a, start_a, end_a = molsymm_analysis_for_core(
-            parent_a,
-            n_slab=n_slab,
-            n_core=n_core,
-            adsorbate_definition=adsorbate_definition,
-            tol=tol,
-        )
-        analysis_b, start_b, end_b = molsymm_analysis_for_core(
-            parent_b,
-            n_slab=n_slab,
-            n_core=n_core,
-            adsorbate_definition=adsorbate_definition,
-            tol=tol,
-        )
-        _select_point_group_on_analysis(analysis_a, pg)
-        _select_point_group_on_analysis(analysis_b, pg)
-        frag_a = analysis_a.fragmentation()
-        frag_b = analysis_b.fragmentation()
-    except (RuntimeError, SCGOValidationError):
-        return None, 0
-
-    reps_a = [int(i) for i in frag_a.representatives]
-    reps_b = [int(i) for i in frag_b.representatives]
-    if len(reps_a) == 0 or len(reps_a) != len(reps_b):
-        return None, 0
-
-    pos_a = np.asarray(parent_a.get_positions()[start_a:end_a], dtype=np.float64)
-    pos_b = np.asarray(parent_b.get_positions()[start_b:end_b], dtype=np.float64)
-    zs_a = _atomic_numbers_from_atoms(parent_a[start_a:end_a])
-    zs_b = _atomic_numbers_from_atoms(parent_b[start_b:end_b])
-    mults_a = _representative_multiplicities(analysis_a, frag_a, tol=tol)
-    mults_b = _representative_multiplicities(analysis_b, frag_b, tol=tol)
-    matched_b = _match_reps_by_element_and_shell(
-        pos_a,
-        zs_a,
-        reps_a,
-        pos_b,
-        zs_b,
-        reps_b,
-        mults_a=mults_a,
-        mults_b=mults_b,
+    ctx_a = try_molsymm_analysis_for_core(
+        parent_a,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+        tol=tol,
+        point_group=pg,
     )
-    if matched_b is None:
+    ctx_b = try_molsymm_analysis_for_core(
+        parent_b,
+        n_slab=n_slab,
+        n_core=n_core,
+        adsorbate_definition=adsorbate_definition,
+        tol=tol,
+        point_group=pg,
+    )
+    if ctx_a is None or ctx_b is None:
+        return None, 0
+    analysis_a, start_a, end_a = ctx_a
+    analysis_b, start_b, end_b = ctx_b
+    pair = align_finite_au_analyses(
+        parent_a,
+        parent_b,
+        analysis_a,
+        analysis_b,
+        start_a=start_a,
+        end_a=end_a,
+        start_b=start_b,
+        end_b=end_b,
+        tol=tol,
+    )
+    if pair is None:
         return None, 0
 
-    ops_a, center_a = _world_group_ops_and_center(analysis_a, pos_a)
-    ops_b, center_b = _world_group_ops_and_center(analysis_b, pos_b)
     aligned_b_reps = _project_aligned_reps_to_free_manifold(
-        pos_a,
-        reps_a,
-        _align_matched_reps(
-            pos_b,
-            matched_b,
-            pos_a,
-            reps_a,
-            ops_a=ops_a,
-            ops_b=ops_b,
-            center_a=center_a,
-            center_b=center_b,
-            zs_a=zs_a,
-            mults_a=mults_a,
-            zs_b=zs_b,
-        ),
-        list(frag_a.free_axes),
-        mults_a=mults_a,
+        pair.pos_a,
+        pair.reps_a,
+        pair.aligned_b_reps,
+        list(pair.frag_a.free_axes),
+        mults_a=pair.mults_a,
     )
 
     def _build_finite(weight: float) -> Atoms | None:
-        blended = (1.0 - weight) * pos_a[reps_a] + weight * aligned_b_reps
+        blended = (1.0 - weight) * pair.pos_a[pair.reps_a] + weight * aligned_b_reps
         try:
-            full = np.asarray(frag_a.reconstruct(blended), dtype=np.float64)
+            full = np.asarray(pair.frag_a.reconstruct(blended), dtype=np.float64)
         except RuntimeError:
             return None
-        return _symmetrize_blended_child(
-            _write_core_positions(parent_a, start_a, end_a, full),
+        return symmetrize_or_tag_core(
+            _write_core_positions(parent_a, pair.start_a, pair.end_a, full),
             point_group=pg,
             n_slab=n_slab,
             n_core=n_core,
@@ -1159,25 +1118,10 @@ def blend_core_representatives(
     return _first_geometry_ok_blend(
         rng,
         _build_finite,
-        start=start_a,
-        end=end_a,
+        start=pair.start_a,
+        end=pair.end_a,
         connectivity_factor=connectivity_factor,
     )
-
-
-def _orthonormal_free_basis(raw_axes: Sequence[Sequence[float]]) -> np.ndarray:
-    """Gram-Schmidt orthonormal rows ``(d, 3)`` spanning a site's Wyckoff tangent space."""
-    basis: list[np.ndarray] = []
-    for ax in raw_axes:
-        vec = np.asarray(ax, dtype=np.float64).copy()
-        for prev in basis:
-            vec = vec - float(np.dot(vec, prev)) * prev
-        nrm = float(np.linalg.norm(vec))
-        if nrm > 1e-10:
-            basis.append(vec / nrm)
-    if not basis:
-        return np.zeros((0, 3), dtype=np.float64)
-    return np.vstack(basis)
 
 
 def _project_aligned_reps_to_free_manifold(
@@ -1193,7 +1137,7 @@ def _project_aligned_reps_to_free_manifold(
     projected = a_reps.copy()
     for k in range(len(a_reps)):
         raw_axes = free_axes[k] if k < len(free_axes) else []
-        basis = _orthonormal_free_basis(raw_axes)
+        basis = orthonormal_free_basis(raw_axes)
         if len(basis) == 0:
             continue
         if len(basis) == 1:
@@ -1217,7 +1161,7 @@ def _project_aligned_reps_to_free_manifold(
             projected[k] = com_a + fixed_perp + target_proj * e_hat
         else:
             delta = aligned_b_reps[k] - a_reps[k]
-            projected[k] = a_reps[k] + (delta @ basis.T) @ basis
+            projected[k] = a_reps[k] + project_onto_basis(delta, basis)
     return projected
 
 
@@ -1462,21 +1406,6 @@ def align_operations_to_target(
         ):
             return composed
     return rot
-
-
-def _world_group_ops_and_center(
-    analysis: Any, pos: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return world-frame symmetry operations ``(G, 3, 3)`` and symmetry origin."""
-    pos_arr = np.asarray(pos, dtype=np.float64)
-    f_xyz = np.asarray(analysis.frame_xyz, dtype=np.float64)
-    q_mat, center = _fit_world_frame(f_xyz, pos_arr)
-    raw_ops = np.asarray(analysis.operations, dtype=np.float64)
-    if raw_ops.ndim == 3 and len(raw_ops) > 0:
-        ops_world = np.einsum("ij,njk,lk->nil", q_mat, raw_ops, q_mat)
-    else:
-        ops_world = np.eye(3, dtype=np.float64)[None, :, :]
-    return ops_world, center
 
 
 def _principal_frame_rotations(

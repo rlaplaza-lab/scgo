@@ -257,3 +257,28 @@ def _select_point_group_on_analysis(analysis: Any, point_group: str | None) -> N
             f"Failed to select subgroup {matched_raw!r} on detected "
             f"{analysis.point_group!r}: {exc}"
         ) from exc
+
+
+def try_molsymm_analysis_for_core(
+    atoms: Atoms,
+    *,
+    n_slab: int = 0,
+    n_core: int | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    tol: float = DEFAULT_SYMMETRY_TOL,
+    point_group: str | None = None,
+) -> tuple[Any, int, int] | None:
+    """Return ``(analysis, start, end)`` narrowed to ``point_group``, or ``None`` on error."""
+    try:
+        analysis, start, end = molsymm_analysis_for_core(
+            atoms,
+            n_slab=n_slab,
+            n_core=n_core,
+            adsorbate_definition=adsorbate_definition,
+            tol=tol,
+        )
+        if point_group is not None:
+            _select_point_group_on_analysis(analysis, point_group)
+    except (RuntimeError, SCGOValidationError):
+        return None
+    return analysis, start, end
