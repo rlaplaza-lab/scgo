@@ -7,22 +7,28 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._common import (
-    DEFAULT_LOCAL_RELIEF_MARGIN,
-    DEFAULT_LOCAL_RELIEF_MAX_STEPS,
-    MutationOperator,
+from scgo.ase_ga_patches.mutations._context import (
     _MutationContext,
+    _rescue_best_candidate,
+)
+from scgo.ase_ga_patches.mutations._geometry import (
     _analytical_axis_clearance_shift,
     _geometry_candidate_directions,
-    _prepare_unwrapped_mobile,
-    _random_unit_vector,
-    _rescue_best_candidate,
     is_blmin_projectable,
     iter_budgeted_candidates,
     moved_past_identity,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_unwrapped_mobile,
+)
+from scgo.ase_ga_patches.mutations._projection import (
+    DEFAULT_LOCAL_RELIEF_MARGIN,
+    DEFAULT_LOCAL_RELIEF_MAX_STEPS,
     project_steric_and_connectivity,
 )
 from scgo.system_types import SystemType
+from scgo.utils.geometry_math import random_unit_vector as _random_unit_vector
 
 __all__ = ["MirrorMutation"]
 

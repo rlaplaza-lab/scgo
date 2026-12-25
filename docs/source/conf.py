@@ -64,7 +64,7 @@ nitpick_ignore = [
     ("py:func", "ase.Atoms.get_distance"),
     ("py:class", "scipy.spatial._qhull.ConvexHull"),
     ("py:class", "scgo.calculators.inner_calculator.InnerDelegatingCalculator"),
-    ("py:class", "scgo.ase_ga_patches.mutations._common.MutationOperator"),
+    ("py:class", "scgo.ase_ga_patches.mutations._operator_base.MutationOperator"),
     ("py:class", "scgo.calculators.dispersion._DispersionUnset"),
     ("py:class", "scgo.surface.deposition._SlabDepositionContext"),
     ("py:class", "scgo.cluster_adsorbate._fragment_mutation._FragmentMutation"),

@@ -7,7 +7,7 @@ import pytest
 from ase import Atoms
 from ase_ga.utilities import atoms_too_close, atoms_too_close_two_sets
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     create_ga_pairing,
     create_mutation_operators,
 )

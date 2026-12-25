@@ -343,7 +343,7 @@ def test_normalize_cluster_adsorbate_target_mode_rejects_unknown_mode() -> None:
 
 def test_adsorbate_effective_lengths_and_mobile_tag_validation() -> None:
     """Default effective_fragment_lengths resolves via NEB dims; negative lengths rejected."""
-    from scgo.algorithms.ga_common import (
+    from scgo.algorithms.partition_metadata import (
         apply_mobile_core_ads_tags,
         resolve_neb_mobile_dims,
     )

@@ -7,18 +7,21 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._common import (
-    MutationOperator,
-    _MutationContext,
-    _append_unique_unit_vector,
+from scgo.ase_ga_patches.mutations._context import _MutationContext
+from scgo.ase_ga_patches.mutations._geometry import (
     _pca_sorted_eigenvectors,
-    _prepare_mobile_target,
     iter_budgeted_candidates,
-    lift_positions_clear_of_slab,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_mobile_target,
 )
 from scgo.exceptions import SCGOValidationError
 from scgo.system_types import SystemType
-from scgo.utils.geometry_math import find_mic_fast
+from scgo.utils.geometry_math import (
+    append_unique_unit_vector as _append_unique_unit_vector,
+    find_mic_fast,
+)
 
 __all__ = ["InPlaneSlideMutation"]
 
@@ -203,30 +206,19 @@ class InPlaneSlideMutation(MutationOperator):
         prepared = _prepare_mobile_target(self, atoms, unwrap=True)
         if prepared is None:
             return None
-        slab, top, pos, num, cell, pbc, tags, mask = prepared
+        slab, top, pos, _num, cell, pbc, _tags, mask = prepared
 
         in_plane = [i for i in range(3) if i != self.surface_normal_axis]
         ctx = _MutationContext.from_operator(self, slab, top)
         already_gathered = bool(np.any(pbc))
         can_lift = bool(self.test_dist_to_slab and len(slab) > 0)
-        lift_proj = ctx.is_projectable(check_connectivity=False) if can_lift else False
-        slab_req = ctx.slab_req_matrix() if can_lift else None
 
         def _try_shift(shift: np.ndarray) -> Atoms | None:
             self.last_attempt_count += 1
             new_pos = pos.copy()
             new_pos[mask] += shift
             if can_lift:
-                new_pos = lift_positions_clear_of_slab(
-                    new_pos,
-                    num,
-                    slab,
-                    self.blmin,
-                    surface_normal_axis=self.surface_normal_axis,
-                    movable_mask=mask,
-                    req_matrix=slab_req,
-                    is_projectable=lift_proj,
-                )
+                new_pos = ctx.lift_clear_of_slab(new_pos, movable_mask=mask)
             accepted = ctx.accept_pos(new_pos, already_gathered=already_gathered)
             if accepted is None:
                 return None

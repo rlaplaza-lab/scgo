@@ -11,7 +11,7 @@ from ase.build import fcc111
 from ase.data import atomic_numbers
 from numpy.random import default_rng
 
-from scgo.algorithms.ga_common import create_ga_pairing
+from scgo.algorithms.ga_operators import create_ga_pairing
 from scgo.ase_ga_patches.cutandsplicepairing import DualCutAndSplicePairing
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs, get_covalent_radius

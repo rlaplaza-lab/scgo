@@ -9,19 +9,25 @@ from ase import Atoms
 from ase.data import chemical_symbols
 from scipy.spatial.distance import pdist, squareform
 
-from scgo.ase_ga_patches.mutations._common import (
+from scgo.ase_ga_patches.mutations._context import (
+    _MutationContext,
+    _rescue_best_candidate,
+)
+from scgo.ase_ga_patches.mutations._geometry import (
+    extract_rigid_moiety_targets,
+    iter_budgeted_candidates,
+    moved_past_identity,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_mobile_target,
+    resolve_op_connectivity_factor,
+)
+from scgo.ase_ga_patches.mutations._projection import (
     DEFAULT_PROJECTION_MARGIN,
     DEFAULT_RESCUE_MAX_STEPS,
     DEFAULT_SOFT_RELIEF_MAX_STEPS,
-    MutationOperator,
-    _MutationContext,
-    _prepare_mobile_target,
-    _rescue_best_candidate,
-    _rigid_moiety_unit_groups,
-    iter_budgeted_candidates,
-    moved_past_identity,
     project_steric_and_connectivity,
-    resolve_op_connectivity_factor,
 )
 from scgo.initialization.atomic_radii import get_covalent_radius_by_z
 from scgo.initialization.steric_scoring import blmin_matrix
@@ -203,26 +209,18 @@ class BreathingMutation(MutationOperator):
             self.last_attempt_count = 0
             return None
 
-        rigid_moiety_groups = _rigid_moiety_unit_groups(
-            tags, mask, use_tags=self.use_tags, split_core_tag=self.split_core_tag
+        rigid_targets = extract_rigid_moiety_targets(
+            pos,
+            num,
+            tags,
+            mask,
+            use_tags=self.use_tags,
+            split_core_tag=self.split_core_tag,
         )
-        if rigid_moiety_groups is not None:
-            if len(rigid_moiety_groups) < 2:
-                self.last_attempt_count = 0
-                return None
-            group_coms = np.array(
-                [np.mean(pos[g], axis=0) for g in rigid_moiety_groups], dtype=float
-            )
-            group_nums = np.array(
-                [int(num[g[0]]) for g in rigid_moiety_groups], dtype=int
-            )
-            cm = np.average(group_coms, axis=0)
-            scale_ref_pos = group_coms
-            scale_ref_num = group_nums
-        else:
-            cm = np.average(pos[mask], axis=0)
-            scale_ref_pos = pos[mask]
-            scale_ref_num = num[mask]
+        if rigid_targets is None:
+            self.last_attempt_count = 0
+            return None
+        rigid_moiety_groups, scale_ref_pos, scale_ref_num, cm = rigid_targets
         ctx = _MutationContext.from_operator(self, slab, top)
         already_gathered = bool(np.any(pbc))
 

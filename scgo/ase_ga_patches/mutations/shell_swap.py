@@ -8,16 +8,19 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._common import (
-    IDENTITY_ATOL,
-    MutationOperator,
+from scgo.ase_ga_patches.mutations._context import (
     _MutationContext,
-    _get_slab_top_layer,
-    _prepare_unwrapped_mobile,
-    _select_target_group_tags,
     _try_swap_with_local_relief,
-    resolve_op_connectivity_factor,
+)
+from scgo.ase_ga_patches.mutations._geometry import (
+    IDENTITY_ATOL,
+    _get_slab_top_layer,
     swap_tag_group_centroids,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_swap_groups,
+    resolve_op_connectivity_factor,
 )
 from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.system_types import SystemType
@@ -71,25 +74,18 @@ class ShellSwapMutation(MutationOperator):
         self.max_pair_trials = max_pair_trials
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        slab, top, N = _prepare_unwrapped_mobile(
-            self,
-            atoms,
-            unwrap_pbc=True,
-            gather_tags=self.use_tags,
-            only_when_pbc=False,
-        )
-        if N == 0:
+        prepared = _prepare_swap_groups(self, atoms, unwrap_pbc=True)
+        if prepared is None:
             return None
-
-        orig_tags = top.get_tags()
-        group_tags, unique_tags = _select_target_group_tags(
+        (
+            slab,
+            top,
             orig_tags,
-            use_tags=self.use_tags,
-            target_tags=self.target_tags,
-            split_core_tag=self.split_core_tag,
-        )
-        if unique_tags is None:
-            return None
+            group_tags,
+            unique_tags,
+            group_indices,
+            group_symbols,
+        ) = prepared
 
         positions = top.get_positions().copy()
         numbers = top.get_atomic_numbers()
@@ -97,19 +93,9 @@ class ShellSwapMutation(MutationOperator):
         cell = top.get_cell()
         pbc = top.get_pbc()
 
-        group_indices = []
-        group_symbols = []
-        group_centers = []
-        for tag in unique_tags:
-            indices = np.where(group_tags == tag)[0]
-            group_indices.append(indices)
-            group_symbols.append("".join(symbols[idx] for idx in indices))
-            group_centers.append(np.mean(positions[indices], axis=0))
-
-        if len(np.unique(group_symbols)) <= 1:
-            return None
-
-        centers = np.asarray(group_centers)
+        centers = np.asarray(
+            [np.mean(positions[indices], axis=0) for indices in group_indices]
+        )
         radial_center = np.mean(centers, axis=0)
         com_dists = np.linalg.norm(centers - radial_center, axis=1)
         if len(slab) > 0:

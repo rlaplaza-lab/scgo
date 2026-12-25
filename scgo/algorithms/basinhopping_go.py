@@ -7,8 +7,7 @@ local minimizations, with Metropolis acceptance criteria.
 
 from __future__ import annotations
 
-import functools
-import os
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -19,25 +18,33 @@ from ase.optimize import LBFGS
 from ase.optimize.optimize import Optimizer
 from tqdm import tqdm
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.partition_metadata import (
+    ga_run_metadata_extras,
+    maybe_apply_mobile_core_ads_tags,
+)
+from scgo.algorithms.search_context import (
     _extract_cached_forces,
     _restore_frozen_core_frame,
     bootstrap_unrelaxed_seed_candidate,
     collect_run_minima,
-    ga_run_metadata_extras,
-    maybe_apply_mobile_core_ads_tags,
+    emit_search_timing,
+    is_failed_relaxation,
+    kill_candidate_if_present,
+    open_search_db,
     resolve_run_uniqueness_comparator,
     setup_diversity_scorer,
     sort_minima_by_fitness,
     validate_and_resolve_run_context,
 )
-from scgo.ase_ga_patches.mutations._common import (
+from scgo.ase_ga_patches.mutations._geometry import (
+    _expand_atomic_tag_zero,
+    drag_attached_adsorbate_fragments,
+)
+from scgo.ase_ga_patches.mutations._operator_base import strip_parent_db_tags
+from scgo.ase_ga_patches.mutations._projection import (
     DEFAULT_LOCAL_RELIEF_MARGIN,
     DEFAULT_SOFT_RELIEF_MAX_STEPS,
-    _closest_atom_pair,
-    _expand_atomic_tag_zero,
     project_steric_and_connectivity,
-    strip_parent_db_tags,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
@@ -51,9 +58,8 @@ from scgo.constants import (
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
     is_auto_sentinel,
-    is_penalty_energy,
 )
-from scgo.database import close_data_connection, setup_database
+from scgo.database import setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import (
@@ -109,13 +115,7 @@ from scgo.utils.logging import (
     log_info_v,
     should_show_progress,
 )
-from scgo.utils.timing_report import (
-    accumulate_timing,
-    build_timing_payload,
-    cpu_non_relax_seconds_from_timings,
-    emit_timing_data,
-    log_timing_summary,
-)
+from scgo.utils.timing_report import accumulate_timing
 from scgo.utils.validation import (
     validate_atoms,
     validate_calculator_attached,
@@ -211,26 +211,27 @@ def _move_atoms(
             cached_forces = np.asarray(atoms.get_forces(), dtype=float)
         return cached_forces
 
-    def _select_atom_indices(
+    def _select_by_force_or_random(
         pool: list[int],
         fraction: float,
+        *,
+        min_count: int,
+        score_fn: Callable[[np.ndarray, list[int]], np.ndarray],
     ) -> list[int]:
-        n_atoms = len(pool)
-        if n_atoms == 0:
+        n_items = len(pool)
+        if n_items == 0:
             return []
-        min_to_move = 1 if n_atoms == 1 else 2
-        n_to_move_calculated = int(n_atoms * fraction)
-        n_to_move = min(n_atoms, max(min_to_move, n_to_move_calculated))
+        n_to_move = min(n_items, max(min_count, int(n_items * fraction)))
         if move_strategy == "random":
             return list(rng.choice(pool, size=n_to_move, replace=False))
         if move_strategy in ("highest_force", "lowest_force"):
-            f_arr = _get_forces()
-            force_magnitudes = np.linalg.norm(f_arr[pool], axis=1)
-            sorted_local = np.argsort(force_magnitudes)
-            sorted_indices = np.asarray(pool, dtype=int)[sorted_local]
-            if move_strategy == "highest_force":
-                return list(sorted_indices[-n_to_move:])
-            return list(sorted_indices[:n_to_move])
+            order = np.argsort(score_fn(_get_forces(), pool))
+            ordered = [pool[int(i)] for i in order]
+            return (
+                ordered[-n_to_move:]
+                if move_strategy == "highest_force"
+                else ordered[:n_to_move]
+            )
         raise SCGOValidationError(f"Unknown move_strategy: {move_strategy}")
 
     positions = atoms_new.get_positions()
@@ -239,29 +240,6 @@ def _move_atoms(
     indices_to_move: list[int] = []
 
     groups: dict[int, list[int]] = {}
-
-    def _choose_groups(pool: list[int], fraction: float) -> list[int]:
-        n_groups = len(pool)
-        if n_groups == 0:
-            return []
-        n_to_move_groups = min(n_groups, max(1, int(n_groups * fraction)))
-        if move_strategy == "random":
-            return list(rng.choice(pool, size=n_to_move_groups, replace=False))
-        if move_strategy in ("highest_force", "lowest_force"):
-            f_arr = _get_forces()
-            group_mags = np.array(
-                [
-                    float(np.mean(np.linalg.norm(f_arr[groups[g]], axis=1)))
-                    for g in pool
-                ],
-                dtype=float,
-            )
-            sorted_local = np.argsort(group_mags)
-            sorted_groups = [pool[int(i)] for i in sorted_local]
-            if move_strategy == "highest_force":
-                return sorted_groups[-n_to_move_groups:]
-            return sorted_groups[:n_to_move_groups]
-        raise SCGOValidationError(f"Unknown move_strategy: {move_strategy}")
 
     # Build (candidates, fraction, scale, is_group) pools. Tag-group pools move a
     # whole group rigidly (one shared displacement vector); atom pools move each
@@ -297,14 +275,31 @@ def _move_atoms(
     else:
         pools = [(list(movable_indices), move_fraction, dr, False)]
 
+    def _group_force_scores(f_arr: np.ndarray, pool: list[int]) -> np.ndarray:
+        return np.array(
+            [float(np.mean(np.linalg.norm(f_arr[groups[g]], axis=1))) for g in pool],
+            dtype=float,
+        )
+
+    def _atom_force_scores(f_arr: np.ndarray, pool: list[int]) -> np.ndarray:
+        return np.linalg.norm(f_arr[pool], axis=1)
+
     for candidates, fraction, scale, is_group in pools:
         if is_group:
-            for group_id in _choose_groups(candidates, fraction):
+            chosen_groups = _select_by_force_or_random(
+                candidates, fraction, min_count=1, score_fn=_group_force_scores
+            )
+            for group_id in chosen_groups:
                 group_indices = groups[group_id]
                 disp[group_indices, :] = scale * rng.uniform(-1.0, 1.0, 3)
                 indices_to_move.extend(group_indices)
         else:
-            chosen = _select_atom_indices(candidates, fraction)
+            chosen = _select_by_force_or_random(
+                candidates,
+                fraction,
+                min_count=1 if len(candidates) == 1 else 2,
+                score_fn=_atom_force_scores,
+            )
             if chosen:
                 disp[chosen, :] = rng.uniform(-1.0, 1.0, (len(chosen), 3)) * scale
                 indices_to_move.extend(chosen)
@@ -582,9 +577,6 @@ def bh_go(
                 attach_slab_constraints_from_surface_config(
                     bare_core_bh, surface_config
                 )
-            orig_core_pos = bare_core_bh.get_positions()[
-                eff_slab_bh : eff_slab_bh + n_core_bh
-            ].copy()
             e_bare_core = perform_local_relaxation(
                 bare_core_bh,
                 calculator,
@@ -600,35 +592,29 @@ def bh_go(
             relaxed_core_pos = bare_core_bh.get_positions()[
                 eff_slab_bh : eff_slab_bh + n_core_bh
             ]
-            if is_penalty_energy(float(e_bare_core)) or not bool(
-                np.all(np.isfinite(relaxed_core_pos))
-            ):
+            if is_failed_relaxation(e_bare_core, bare_core_bh):
                 raise SCGORuntimeError(
                     "freeze_core_geometry=True failed to relax bare core template "
                     f"(energy={e_bare_core!r})."
                 )
-            pos_bh = atoms.get_positions().copy()
+            orig_pos_bh = atoms.get_positions()
+            pos_bh = orig_pos_bh.copy()
             use_mic_shift = bool(surface_mode) and bool(np.any(atoms.pbc))
             pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = relaxed_core_pos
-            tags_bh = atoms.get_tags()
-            for t_val in sorted(
-                {int(t) for t in tags_bh[eff_slab_bh + n_core_bh :] if int(t) > 0}
-            ):
-                frag_idx = [
-                    idx
-                    for idx in range(eff_slab_bh + n_core_bh, len(atoms))
-                    if int(tags_bh[idx]) == t_val
-                ]
-                if not frag_idx:
-                    continue
-                _, near_k = _closest_atom_pair(
-                    pos_bh[frag_idx],
-                    orig_core_pos,
-                    cell=atoms.cell,
-                    pbc=atoms.pbc,
-                    use_mic=use_mic_shift,
-                )
-                pos_bh[frag_idx] += relaxed_core_pos[near_k] - orig_core_pos[near_k]
+            core_mask_bh = np.zeros(len(atoms), dtype=bool)
+            core_mask_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = True
+            frag_mask_bh = np.zeros(len(atoms), dtype=bool)
+            frag_mask_bh[eff_slab_bh + n_core_bh :] = True
+            drag_attached_adsorbate_fragments(
+                orig_pos_bh,
+                pos_bh,
+                atoms.get_tags(),
+                core_mask_bh,
+                cell=atoms.cell,
+                pbc=atoms.pbc,
+                use_mic=use_mic_shift,
+                fragment_mask=frag_mask_bh,
+            )
             atoms.set_positions(pos_bh)
         movable_indices = [i for i in movable_indices if i >= eff_slab_bh + n_core_bh]
         if not movable_indices:
@@ -769,8 +755,8 @@ def bh_go(
         comparator=comparator,
     )
 
-    db_file = str((Path(output_dir).resolve() / "bh_go.db").resolve())
-    db_preexisted = not clean and os.path.exists(db_file)
+    db_file = (Path(output_dir).resolve() / "bh_go.db").resolve()
+    db_preexisted = not clean and db_file.exists()
     # Detach calculator temporarily for DB setup to avoid pickling issues
     with calculator_detached(atoms):
         da = setup_database(
@@ -783,8 +769,7 @@ def bh_go(
             run_id=run_id,
         )
 
-    exc_occurred = False
-    try:
+    with open_search_db(da):
         profile_t0 = perf_counter()
         profile_timings: dict[str, Any] = {}
         profile_counters: dict[str, int] = {
@@ -795,37 +780,27 @@ def bh_go(
         per_iteration: list[dict[str, Any]] | None = [] if detailed_timing else None
 
         def _finish_bh_timing() -> None:
-            total = perf_counter() - profile_t0
-            profile_timings["total_wall_s"] = total
-            profile_timings["kind"] = "bh"
-            profile_timings["local_relaxation_s"] = float(
-                profile_timings.get("initial_local_relaxation_s", 0.0)
-            ) + float(profile_timings.get("offspring_local_relaxation_s", 0.0))
-            profile_timings["cpu_non_relax_s"] = cpu_non_relax_seconds_from_timings(
-                profile_timings
-            )
-            log_timing_summary(
-                logger, "basin_hopping", profile_timings, verbosity=verbosity
-            )
-            timing_dir = (
-                timing_output_dir if timing_output_dir is not None else output_dir
-            )
-            run_id_for_timing = os.path.basename(str(timing_dir).rstrip(os.sep))
             extra: dict[str, Any] = {"counters": profile_counters}
             if per_iteration is not None:
                 extra["per_iteration"] = per_iteration
-            out = build_timing_payload(
+            emit_search_timing(
                 backend="basin_hopping",
-                timings_s=profile_timings,
-                run_id=run_id_for_timing,
-                extra=extra,
-            )
-            emit_timing_data(
-                out,
-                write_timing_json=write_timing_json,
+                kind="bh",
+                profile_t0=profile_t0,
+                profile_timings=profile_timings,
+                extra_payload=extra,
                 output_dir=output_dir,
                 timing_output_dir=timing_output_dir,
+                write_timing_json=write_timing_json,
                 timing_collector=timing_collector,
+                log=logger,
+                verbosity=verbosity,
+                extra_timings={
+                    "local_relaxation_s": float(
+                        profile_timings.get("initial_local_relaxation_s", 0.0)
+                    )
+                    + float(profile_timings.get("offspring_local_relaxation_s", 0.0))
+                },
             )
 
         a_current = bootstrap_unrelaxed_seed_candidate(
@@ -892,13 +867,7 @@ def bh_go(
             adsorbate_fragment_templates=adsorbate_fragment_template,
         )
         if not _attach_exact_pg(a_current):
-            seed_confid_rejected = a_current.info.get("confid")
-            if seed_confid_rejected is not None:
-                seed_cid = int(seed_confid_rejected)
-                database_retry(
-                    lambda: da.kill_candidate(seed_cid),
-                    config=PRESET_HPC,
-                )
+            kill_candidate_if_present(da, a_current)
             logger.warning(
                 "bh_go rejecting run: cannot attach point-group projection to "
                 "the initial seed."
@@ -922,16 +891,8 @@ def bh_go(
         finally:
             _strip_exact_pg(a_current)
         profile_timings["initial_local_relaxation_s"] = perf_counter() - t_rel0
-        if is_penalty_energy(float(e_current)) or not bool(
-            np.all(np.isfinite(a_current.get_positions()))
-        ):
-            seed_confid_failed = a_current.info.get("confid")
-            if seed_confid_failed is not None:
-                seed_cid_failed = int(seed_confid_failed)
-                database_retry(
-                    lambda: da.kill_candidate(seed_cid_failed),
-                    config=PRESET_HPC,
-                )
+        if is_failed_relaxation(e_current, a_current):
+            kill_candidate_if_present(da, a_current)
             logger.warning(
                 "bh_go aborting run: initial seed relaxation produced failed/"
                 "non-finite output (energy=%r).",
@@ -1230,17 +1191,10 @@ def bh_go(
                 _strip_exact_pg(a_trial)
             dt_rel = perf_counter() - t_rel0
             accumulate_timing(profile_timings, "offspring_local_relaxation_s", dt_rel)
-            if is_penalty_energy(float(e_trial)) or not bool(
-                np.all(np.isfinite(a_trial.get_positions()))
-            ):
+            if is_failed_relaxation(e_trial, a_trial):
                 profile_counters["rejected_invalid"] += 1
                 _shrink_dr()
-                trial_confid = a_trial.info.get("confid")
-                if trial_confid is not None:
-                    database_retry(
-                        functools.partial(da.kill_candidate, int(trial_confid)),
-                        config=PRESET_HPC,
-                    )
+                kill_candidate_if_present(da, a_trial)
                 logger.warning(
                     "Iteration %d: rejecting trial with failed/non-finite relaxation "
                     "output (energy=%r)",
@@ -1253,12 +1207,7 @@ def bh_go(
                 # A single invalid trial must not abort the whole run: count it as
                 # rejected and continue with the next move.
                 profile_counters["rejected_invalid"] += 1
-                trial_confid = a_trial.info.get("confid")
-                if trial_confid is not None:
-                    database_retry(
-                        functools.partial(da.kill_candidate, int(trial_confid)),
-                        config=PRESET_HPC,
-                    )
+                kill_candidate_if_present(da, a_trial)
                 log_debug_v(
                     logger,
                     "Iteration %d: rejecting invalid trial structure (%s)",
@@ -1402,10 +1351,3 @@ def bh_go(
 
         _finish_bh_timing()
         return result_minima
-
-    except BaseException:
-        exc_occurred = True
-        raise
-
-    finally:
-        close_data_connection(da, rollback=exc_occurred)

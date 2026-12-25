@@ -521,7 +521,7 @@ def test_block_distance_cache_invalidates_zero_sum_inplace_edit() -> None:
 
 def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves() -> None:
     """Non-block production comparator distinguishes heteronuclear geometries (F1)."""
-    from scgo.algorithms.ga_common import resolve_run_uniqueness_comparator
+    from scgo.algorithms.search_context import resolve_run_uniqueness_comparator
 
     # All-singleton heteronuclear cluster
     a1 = Atoms(

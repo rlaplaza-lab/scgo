@@ -216,7 +216,9 @@ def _finish_individual(
     """Preserve symmetry, strip stale parent tags, record parent confids, return ``(child, desc)``."""
     if child is None:
         return None, desc
-    from scgo.ase_ga_patches.mutations._common import _EPHEMERAL_PARENT_INFO_KEYS
+    from scgo.ase_ga_patches.mutations._operator_base import (
+        _EPHEMERAL_PARENT_INFO_KEYS,
+    )
 
     detached = child.copy()
     detached.calc = None

@@ -10,13 +10,13 @@ from ase.build import fcc111
 from ase.constraints import FixAtoms, FixBondLengths
 from ase.io import write as ase_write
 
-from scgo.algorithms.ga_common import (
-    extract_constraint_index_lists,
-    reconstruct_constraints_from_index_lists,
-)
 from scgo.algorithms.geneticalgorithm_go_torchsim import (
     GAWriteContext,
     _write_relaxed_candidate,
+)
+from scgo.algorithms.partition_metadata import (
+    extract_constraint_index_lists,
+    reconstruct_constraints_from_index_lists,
 )
 from scgo.database import close_data_connection, setup_database
 from scgo.metadata.atoms import get_tag

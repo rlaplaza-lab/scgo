@@ -12,7 +12,7 @@ from ase_ga.offspring_creator import OperationSelector
 
 from scgo.algorithms import ga_go
 from scgo.algorithms.basinhopping_go import bh_go
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     apply_adaptive_operator_params,
     apply_unary_exploration,
     compute_mutation_weights,
@@ -119,7 +119,7 @@ def test_ga_mutation_operators_child_rngs_reproducible():
     from ase import Atoms
     from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
-    from scgo.algorithms.ga_common import create_mutation_operators
+    from scgo.algorithms.ga_operators import create_mutation_operators
 
     composition = ["Pt", "Pt", "Pt"]
     n_to_optimize = 3

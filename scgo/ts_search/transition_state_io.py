@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.partition_metadata import (
     reconstruct_constraints_from_index_lists,
 )
 from scgo.constants import (

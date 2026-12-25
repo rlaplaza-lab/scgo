@@ -15,7 +15,7 @@ import pytest
 from ase import Atoms
 from ase.calculators.emt import EMT
 
-from scgo.algorithms.ga_common import ClusterStartGenerator
+from scgo.algorithms.start_generators import ClusterStartGenerator
 from scgo.exceptions import SCGOValidationError
 from scgo.runner_api import run_go, run_go_campaign
 from scgo.ts_search.parallel_neb import run_parallel_neb_search
@@ -526,7 +526,7 @@ def test_cluster_start_generator_forwards_verbosity_to_batch(
         return [Atoms("Pt2") for _ in range(n)]
 
     monkeypatch.setattr(
-        "scgo.algorithms.ga_common.create_initial_cluster_batch", _fake_batch
+        "scgo.algorithms.start_generators.create_initial_cluster_batch", _fake_batch
     )
 
     ClusterStartGenerator(

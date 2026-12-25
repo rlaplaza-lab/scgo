@@ -19,12 +19,16 @@ from scgo.ase_ga_patches._slab_clash import (
     mobile_too_close_tagged,
     unwrap_ga_mobile_pbc,
 )
-from scgo.ase_ga_patches.mutations._common import (
-    DEFAULT_LOCAL_RELIEF_MAX_STEPS,
-    DEFAULT_PROJECTION_MARGIN,
+from scgo.ase_ga_patches.mutations._geometry import (
     _get_cached_slab_clash_checker,
     _pca_sorted_eigenvectors,
+    center_positions_in_cell,
     is_blmin_projectable,
+)
+from scgo.ase_ga_patches.mutations._operator_base import assert_offspring_integrity
+from scgo.ase_ga_patches.mutations._projection import (
+    DEFAULT_LOCAL_RELIEF_MAX_STEPS,
+    DEFAULT_PROJECTION_MARGIN,
     project_steric_and_connectivity,
 )
 from scgo.initialization.steric_scoring import blmin_matrix
@@ -35,29 +39,7 @@ from scgo.utils.geometry_math import (
     random_unit_vector as _random_unit_vector,
     rotation_matrix_axis_angle,
 )
-from scgo.utils.helpers import get_composition_counts
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
-
-
-def assert_offspring_integrity(child: Atoms, parent: Atoms) -> None:
-    """Post-crossover guard: offspring must keep parent atom count and stoichiometry.
-
-    Catches bugs where cut-and-splice drops or duplicates atoms (e.g. the slab
-    prepend, the mobile-slice selection, or the symbol-ordering reconstruction).
-    """
-    if len(child) != len(parent):
-        raise SCGOValidationError(
-            f"{parent.info.get('key', 'CutAndSplicePairing')} produced "
-            f"{len(child)} atoms; expected {len(parent)} "
-            f"(slab + n_top)."
-        )
-    child_counts = get_composition_counts(child.get_chemical_symbols())
-    parent_counts = get_composition_counts(parent.get_chemical_symbols())
-    if child_counts != parent_counts:
-        raise SCGOValidationError(
-            f"CutAndSplicePairing changed stoichiometry: "
-            f"{dict(child_counts)} vs {dict(parent_counts)}."
-        )
 
 
 def _principal_axes(positions):
@@ -352,6 +334,13 @@ class CutAndSplicePairing(OffspringCreator):
             else max(1, int(np.ceil(self.minfrac * total_weight)))
         )
 
+    def _score_cut_counts(
+        self, count1: int, count2: int, nmin: int, target: float
+    ) -> tuple[int, float]:
+        balance = abs(count1 - target) + abs(count2 - target)
+        deficit = max(0, nmin - count1) + max(0, nmin - count2)
+        return (deficit, -balance) if self.prefer_unbalanced else (deficit, balance)
+
     def _estimate_cut_balance(
         self,
         centers_a1: np.ndarray,
@@ -362,17 +351,12 @@ class CutAndSplicePairing(OffspringCreator):
     ) -> tuple[int, float]:
         distances_a1 = np.dot(centers_a1 - cut_point_cart, cut_normal_cart)
         distances_a2 = np.dot(centers_a2 - cut_point_cart, cut_normal_cart)
-
         count1 = int(np.sum(weights[distances_a1 > 0.0]))
         count2 = int(np.sum(weights[distances_a2 < 0.0]))
         total_weight = int(np.sum(weights))
-        nmin = self._effective_nmin(total_weight)
-        target = 0.5 * total_weight
-        balance = abs(count1 - target) + abs(count2 - target)
-        deficit = max(0, nmin - count1) + max(0, nmin - count2)
-        if self.prefer_unbalanced:
-            return (deficit, -balance)
-        return (deficit, balance)
+        return self._score_cut_counts(
+            count1, count2, self._effective_nmin(total_weight), 0.5 * total_weight
+        )
 
     def _break_score_ties(self, configs: list[Any]) -> list[Any]:
         """Shuffle equal scores. A legal cut still stays ahead of an illegal one."""
@@ -471,14 +455,8 @@ class CutAndSplicePairing(OffspringCreator):
             counts1 = (proj1[None, :] > shifts_arr[:, None]) @ weights
             counts2 = (proj2[None, :] < shifts_arr[:, None]) @ weights
             for s_idx in range(len(shifts_arr)):
-                c1 = int(counts1[s_idx])
-                c2 = int(counts2[s_idx])
-                balance = abs(c1 - target) + abs(c2 - target)
-                deficit = max(0, nmin - c1) + max(0, nmin - c2)
-                score = (
-                    (deficit, -balance)
-                    if self.prefer_unbalanced
-                    else (deficit, balance)
+                score = self._score_cut_counts(
+                    int(counts1[s_idx]), int(counts2[s_idx]), nmin, target
                 )
                 cut_candidates.append(
                     (score, cut_points_scaled[s_idx : s_idx + 1], cut_normal)
@@ -646,10 +624,10 @@ class CutAndSplicePairing(OffspringCreator):
     def _reset_and_unwrap_parent(self, target: Atoms, source: Atoms) -> None:
         pos = source.get_positions().copy()
         if not self.use_tags and not uses_surface(self.system_type):
-            if len(pos) > 0:
-                cell_mid = 0.5 * np.sum(target.cell.array, axis=0)
-                pos += cell_mid - 0.5 * (pos.min(axis=0) + pos.max(axis=0))
-            target.set_positions(pos, apply_constraint=False)
+            target.set_positions(
+                center_positions_in_cell(pos, target.cell.array),
+                apply_constraint=False,
+            )
             return
         target.set_positions(pos, apply_constraint=False)
         unwrap_ga_mobile_pbc(

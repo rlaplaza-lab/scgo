@@ -12,7 +12,7 @@ from typing import Any, cast
 import numpy as np
 
 from scgo import pair_selection_defaults as _psd
-from scgo.algorithms.ga_common import resolve_neb_mobile_dims
+from scgo.algorithms.partition_metadata import resolve_neb_mobile_dims
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,

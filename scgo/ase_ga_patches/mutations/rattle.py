@@ -9,21 +9,27 @@ import numpy as np
 from ase import Atoms
 
 from scgo.ase_ga_patches._slab_clash import unwrap_ga_mobile_pbc
-from scgo.ase_ga_patches.mutations._common import (
-    DEFAULT_PROJECTION_MARGIN,
-    DEFAULT_RESCUE_MAX_STEPS,
-    MutationOperator,
+from scgo.ase_ga_patches.mutations._context import (
     _MutationContext,
-    _random_unit_vector,
-    _reconnect_mobile_components,
     _rescue_best_candidate,
+)
+from scgo.ase_ga_patches.mutations._geometry import (
+    _reconnect_mobile_components,
     _select_target_group_tags,
     split_slab_and_mobile,
+)
+from scgo.ase_ga_patches.mutations._operator_base import MutationOperator
+from scgo.ase_ga_patches.mutations._projection import (
+    DEFAULT_PROJECTION_MARGIN,
+    DEFAULT_RESCUE_MAX_STEPS,
 )
 from scgo.constants import DEFAULT_REFERENCE_BOND_DIAMETER_A, is_auto_sentinel
 from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
 from scgo.system_types import SystemType
-from scgo.utils.geometry_math import perpendicular_unit
+from scgo.utils.geometry_math import (
+    perpendicular_unit,
+    random_unit_vector as _random_unit_vector,
+)
 
 # Interleaved 16-attempt schedule (8 full-strength + 8 half-strength single-group)
 # so crowded surface/adsorbate clusters reach half-strength after 4 misses instead of 8.

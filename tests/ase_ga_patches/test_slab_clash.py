@@ -28,7 +28,7 @@ from ase_ga.utilities import (
     get_all_atom_types,
 )
 
-from scgo.algorithms.ga_common import create_mutation_operators
+from scgo.algorithms.ga_operators import create_mutation_operators
 from scgo.algorithms.geneticalgorithm_go_torchsim import (
     _OFFSPRING_WORKER_STATE,
     OffspringBuildContext,

@@ -17,9 +17,12 @@ from ase import Atoms
 from ase.optimize import LBFGS
 from ase.optimize.optimize import Optimizer
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.search_context import (
     bootstrap_unrelaxed_seed_candidate,
     collect_run_minima,
+    is_failed_relaxation,
+    kill_candidate_if_present,
+    open_search_db,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
@@ -28,9 +31,8 @@ from scgo.constants import (
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
     is_auto_sentinel,
-    is_penalty_energy,
 )
-from scgo.database import close_data_connection, setup_database
+from scgo.database import setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
@@ -201,8 +203,7 @@ def simple_go(
         verbosity=verbosity,
     )
 
-    exc_occurred = False
-    try:
+    with open_search_db(da):
         a_optimized = bootstrap_unrelaxed_seed_candidate(
             da,
             atoms,
@@ -229,13 +230,7 @@ def simple_go(
                     adsorbate_definition=adsorbate_definition,
                 )
             except SCGOValidationError as exc:
-                pg_confid = a_optimized.info.get("confid")
-                if pg_confid is not None:
-                    cid = int(pg_confid)
-                    database_retry(
-                        lambda: da.kill_candidate(cid),
-                        config=PRESET_HPC,
-                    )
+                kill_candidate_if_present(da, a_optimized)
                 logger.warning(
                     "simple_go rejecting structure: cannot attach point-group "
                     "projection (%s)",
@@ -267,9 +262,7 @@ def simple_go(
         )
 
         is_valid = True
-        if is_penalty_energy(float(energy)) or not bool(
-            np.all(np.isfinite(a_optimized.get_positions()))
-        ):
+        if is_failed_relaxation(energy, a_optimized):
             is_valid = False
             logger.warning(
                 "simple_go rejecting failed/non-finite relaxation output (energy=%r)",
@@ -321,24 +314,10 @@ def simple_go(
                 config=PRESET_HPC,
             )
         else:
-            rejected_confid = a_optimized.info.get("confid")
-            if rejected_confid is not None:
-                cid = int(rejected_confid)
-                database_retry(
-                    lambda: da.kill_candidate(cid),
-                    config=PRESET_HPC,
-                )
+            kill_candidate_if_present(da, a_optimized)
 
-        all_minima = collect_run_minima(
+        return collect_run_minima(
             da,
             run_id=run_id,
             ga_eligible_default=True,
         )
-        return all_minima
-
-    except BaseException:
-        exc_occurred = True
-        raise
-
-    finally:
-        close_data_connection(da, rollback=exc_occurred)

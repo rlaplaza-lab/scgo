@@ -10,7 +10,7 @@ import pytest
 from ase import Atoms
 from ase_ga.utilities import get_rotation_matrix
 
-from scgo.ase_ga_patches.mutations._common import lift_positions_clear_of_slab
+from scgo.ase_ga_patches.mutations._projection import lift_positions_clear_of_slab
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import _unit_vector
 from scgo.utils import geometry_math

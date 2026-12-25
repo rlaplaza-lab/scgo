@@ -8,10 +8,8 @@ import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
-from scgo.ase_ga_patches.mutations._common import (
-    MutationOperator,
-    _get_cached_slab_clash_checker,
-)
+from scgo.ase_ga_patches.mutations._geometry import _get_cached_slab_clash_checker
+from scgo.ase_ga_patches.mutations._operator_base import MutationOperator
 from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,

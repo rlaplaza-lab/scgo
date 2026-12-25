@@ -246,7 +246,7 @@ def test_offspring_build_context_picklable(rng: Generator) -> None:
     from ase.calculators.emt import EMT
     from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
-    from scgo.algorithms.ga_common import create_mutation_operators
+    from scgo.algorithms.ga_operators import create_mutation_operators
     from scgo.algorithms.geneticalgorithm_go_torchsim import (
         OffspringBuildContext,
         _picklable_atoms_copy,
@@ -766,7 +766,7 @@ def test_offspring_worker_reuses_pairing_across_epochs(
     """Advancing operators_epoch refreshes weights without rebuilding pairing/operators."""
     from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
-    from scgo.algorithms.ga_common import create_mutation_operators
+    from scgo.algorithms.ga_operators import create_mutation_operators
     from scgo.utils.mutation_weights import get_adaptive_mutation_config
 
     comp = ["Pt", "Pt", "Pt"]
@@ -1198,13 +1198,13 @@ def test_use_adaptive_mutations_false_keeps_weights_constant(
     """F36/T12: use_adaptive_mutations=False must not adapt weights via operator_credit."""
     from ase.calculators.emt import EMT
 
-    from scgo.algorithms import ga_common
+    from scgo.algorithms import ga_operators
     from scgo.algorithms import geneticalgorithm_go_torchsim as ga_mod
     from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
     from scgo.utils.rng_helpers import ensure_rng
 
     seen_credits: list[object] = []
-    orig_compute = ga_common.compute_mutation_weights
+    orig_compute = ga_operators.compute_mutation_weights
 
     def _spy_compute(operators_list, name_map, adaptive_config, **kwargs):
         seen_credits.append(adaptive_config.get("operator_credit"))

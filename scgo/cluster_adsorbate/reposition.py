@@ -5,11 +5,13 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._common import (
-    _CONNECTIVITY_CHECKED_KEY,
+from scgo.ase_ga_patches.mutations._geometry import (
     preserves_mobile_connectivity,
-    resolve_op_connectivity_factor,
     split_slab_and_mobile,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    _CONNECTIVITY_CHECKED_KEY,
+    resolve_op_connectivity_factor,
 )
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
 from scgo.cluster_adsorbate.helpers import (

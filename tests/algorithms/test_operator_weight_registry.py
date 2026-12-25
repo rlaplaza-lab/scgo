@@ -12,7 +12,7 @@ import pytest
 from ase import Atoms
 from ase.build import fcc111
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     create_mutation_operators,
     unmatched_operator_weight_keys,
 )

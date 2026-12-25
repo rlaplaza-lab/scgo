@@ -6,7 +6,7 @@ import numpy as np
 from ase import Atoms
 from ase.build import fcc111
 
-from scgo.algorithms.ga_common import apply_mobile_core_ads_tags
+from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
 from scgo.cluster_adsorbate.hierarchical import build_hierarchical_core_fragment_cluster
 from scgo.initialization.atomic_radii import build_blmin, build_blmin_from_zs
 from scgo.surface.config import SurfaceSystemConfig

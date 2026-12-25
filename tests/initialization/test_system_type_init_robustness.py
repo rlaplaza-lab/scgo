@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from ase import Atoms
 
-from scgo.algorithms.ga_common import maybe_apply_mobile_core_ads_tags
+from scgo.algorithms.partition_metadata import maybe_apply_mobile_core_ads_tags
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster
 from scgo.minima_search.core import (

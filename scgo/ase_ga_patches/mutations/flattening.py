@@ -8,21 +8,22 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._common import (
-    MutationOperator,
-    _MutationContext,
-    _closest_atom_pair,
+from scgo.ase_ga_patches.mutations._context import _MutationContext
+from scgo.ase_ga_patches.mutations._geometry import (
     _geometry_candidate_directions,
     _pin_subset_contact_atom,
-    _prepare_mobile_target,
-    _random_unit_vector,
-    _rigid_moiety_unit_groups,
+    drag_attached_adsorbate_fragments,
+    extract_rigid_moiety_targets,
     iter_budgeted_candidates,
-    lift_positions_clear_of_slab,
     moved_past_identity,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_mobile_target,
 )
 from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType
+from scgo.utils.geometry_math import random_unit_vector as _random_unit_vector
 
 __all__ = ["FlatteningMutation"]
 
@@ -196,23 +197,18 @@ class FlatteningMutation(MutationOperator):
             return None
         slab, top, pos, atomic_numbers, cell, pbc, tags, mask = prepared
 
-        rigid_moiety_groups = _rigid_moiety_unit_groups(
-            tags, mask, use_tags=self.use_tags, split_core_tag=self.split_core_tag
+        rigid_targets = extract_rigid_moiety_targets(
+            pos,
+            atomic_numbers,
+            tags,
+            mask,
+            use_tags=self.use_tags,
+            split_core_tag=self.split_core_tag,
         )
-        if rigid_moiety_groups is not None:
-            if len(rigid_moiety_groups) < 2:
-                self.last_attempt_count = 0
-                return None
-            target_pos = np.array(
-                [np.mean(pos[g], axis=0) for g in rigid_moiety_groups], dtype=float
-            )
-            target_numbers = np.array(
-                [int(atomic_numbers[g[0]]) for g in rigid_moiety_groups], dtype=int
-            )
-        else:
-            target_pos = pos[mask]
-            target_numbers = atomic_numbers[mask]
-        cm = np.average(target_pos, axis=0)
+        if rigid_targets is None:
+            self.last_attempt_count = 0
+            return None
+        rigid_moiety_groups, target_pos, target_numbers, cm = rigid_targets
 
         avg_blmin = np.mean(list(self.blmin.values()))
         desired_thickness = max(0.05 * avg_blmin, avg_blmin * self.thickness_factor)
@@ -265,44 +261,28 @@ class FlatteningMutation(MutationOperator):
                 movable_mask=mask,
                 mode="seat",
             )
-            dragged_mask = np.zeros(len(new_positions), dtype=bool)
-            if pin_subset and tags is not None:
-                leftover_mask = ~mask
-                leftover_tags = np.asarray(tags, dtype=int)[leftover_mask]
-                if leftover_tags.size > 0 and bool(np.all(leftover_tags > 0)):
-                    sub_idx = np.flatnonzero(mask)
-                    for frag_tag in np.unique(leftover_tags):
-                        frag_idx = np.flatnonzero(
-                            leftover_mask
-                            & (np.asarray(tags, dtype=int) == int(frag_tag))
-                        )
-                        anchor_local, _ = _closest_atom_pair(
-                            pos[sub_idx],
-                            pos[frag_idx],
-                            cell=cell,
-                            pbc=pbc,
-                            use_mic=use_mic_pin,
-                        )
-                        anchor = int(sub_idx[anchor_local])
-                        new_positions[frag_idx] += new_positions[anchor] - pos[anchor]
-                        dragged_mask[frag_idx] = True
+            dragged_mask = (
+                drag_attached_adsorbate_fragments(
+                    pos,
+                    new_positions,
+                    tags,
+                    mask,
+                    cell=cell,
+                    pbc=pbc,
+                    use_mic=use_mic_pin,
+                    require_all_positive=True,
+                )
+                if pin_subset
+                else np.zeros(len(new_positions), dtype=bool)
+            )
             if (
                 bool(np.any(dragged_mask))
                 and self._policy.uses_surface
                 and self.test_dist_to_slab
                 and len(slab) > 0
             ):
-                new_positions = lift_positions_clear_of_slab(
-                    new_positions,
-                    atomic_numbers,
-                    slab,
-                    self.blmin,
-                    surface_normal_axis=self.surface_normal_axis,
-                    movable_mask=mask | dragged_mask,
-                    req_matrix=ctx.slab_req_matrix(),
-                    is_projectable=ctx.is_projectable(check_connectivity=False)
-                    if self.blmin
-                    else False,
+                new_positions = ctx.lift_clear_of_slab(
+                    new_positions, movable_mask=mask | dragged_mask
                 )
             if not moved_past_identity(pos, new_positions, cell=cell, pbc=pbc):
                 return None

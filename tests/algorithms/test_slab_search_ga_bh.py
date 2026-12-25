@@ -5,11 +5,11 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
-from scgo.algorithms.ga_common import (
-    SurfaceSlabStartGenerator,
+from scgo.algorithms.ga_operators import (
     create_ga_pairing,
     create_mutation_operators,
 )
+from scgo.algorithms.start_generators import SurfaceSlabStartGenerator
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import (
     prepare_slab_search_surface_config,
@@ -349,7 +349,7 @@ def test_defected_graphite_start_generator_pairing_and_storage_validation() -> N
     """Defected-graphite slab search keeps clash-free seeds, unrotated pairing, and delamination gates."""
     from ase.geometry import find_mic
 
-    from scgo.algorithms.ga_common import validate_structure_for_ga_storage
+    from scgo.algorithms.partition_metadata import validate_structure_for_ga_storage
     from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
     from scgo.initialization.atomic_radii import build_blmin_from_zs
     from scgo.surface.presets import make_defected_graphite_surface_config
@@ -448,11 +448,11 @@ def test_alloy_slab_start_generator_shell_swap_permutation_and_adsorbate_crossov
     import pytest
     from ase.build import fcc111
 
-    from scgo.algorithms.ga_common import (
+    from scgo.algorithms.ga_operators import (
         create_ga_pairing,
         create_mutation_operators,
-        validate_structure_for_ga_storage,
     )
+    from scgo.algorithms.partition_metadata import validate_structure_for_ga_storage
     from scgo.initialization.atomic_radii import build_blmin_from_zs
     from scgo.surface.config import SurfaceSystemConfig
     from scgo.system_types import AdsorbateDefinition, StructureValidationPolicy

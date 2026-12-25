@@ -77,6 +77,37 @@ def gather_atoms_by_tag(atoms: Atoms, *, skip_tag: int | None = None) -> None:
         atoms.set_positions(pos, apply_constraint=False)
 
 
+def build_mobile_units(
+    tags: np.ndarray,
+    eligible_indices: np.ndarray | None = None,
+    *,
+    use_tags: bool = True,
+    split_core_tag: bool = False,
+) -> list[np.ndarray]:
+    """Partition ``eligible_indices`` (or all atoms) into atomic or rigid-moiety index arrays."""
+    tag_arr = np.asarray(tags, dtype=int)
+    idxs = (
+        np.arange(len(tag_arr), dtype=int)
+        if eligible_indices is None
+        else np.asarray(eligible_indices, dtype=int)
+    )
+    if idxs.size == 0:
+        return []
+    if not use_tags:
+        return [np.array([int(i)], dtype=int) for i in idxs]
+    units: list[np.ndarray] = []
+    seen: set[int] = set()
+    for idx in idxs:
+        i_int = int(idx)
+        t_val = int(tag_arr[i_int])
+        if t_val == 0 and split_core_tag:
+            units.append(np.array([i_int], dtype=int))
+        elif t_val not in seen:
+            seen.add(t_val)
+            units.append(idxs[tag_arr[idxs] == t_val])
+    return units
+
+
 def unwrap_ga_mobile_pbc(
     atoms: Atoms,
     system_type: SystemType,
@@ -95,18 +126,7 @@ def unwrap_ga_mobile_pbc(
     if not unwrap_cluster or is_sheet or n <= 1:
         return
     pos, tags = atoms.get_positions(), np.asarray(atoms.get_tags())
-    units: list[np.ndarray] = []
-    seen_multi: set[int] = set()
-    for idx, tag in enumerate(tags):
-        t = int(tag)
-        if t != 0 and t not in seen_multi:
-            group = np.flatnonzero(tags == t)
-            if len(group) > 1:
-                seen_multi.add(t)
-                units.append(group)
-                continue
-        if t == 0 or t not in seen_multi:
-            units.append(np.array([idx], dtype=int))
+    units = build_mobile_units(tags, use_tags=True, split_core_tag=True)
     if len(units) <= 1:
         return
     unwrapped = unwrap_connected_pbc(

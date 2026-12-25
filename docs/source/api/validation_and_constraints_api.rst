@@ -31,7 +31,25 @@ and local relaxation helpers (:mod:`scgo.cluster_adsorbate.validation`,
 and :func:`~scgo.cluster_adsorbate.relax.relax_metal_cluster_with_adsorbate`)
 are documented in :doc:`cluster_adsorbate`.
 
-.. automodule:: scgo.algorithms.ga_common
+.. automodule:: scgo.algorithms.partition_metadata
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.algorithms.search_context
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.algorithms.start_generators
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.algorithms.ga_operators
    :members:
    :undoc-members:
    :show-inheritance:

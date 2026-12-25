@@ -32,33 +32,6 @@ from ase_ga.offspring_creator import OperationSelector
 from ase_ga.utilities import get_all_atom_types
 from tqdm import tqdm
 
-from scgo.algorithms.ga_common import (
-    ClusterStartGenerator,
-    SurfaceClusterStartGenerator,
-    SurfaceSlabStartGenerator,
-    _extract_cached_forces,
-    _restore_frozen_core_frame,
-    apply_adaptive_operator_params,
-    apply_unary_exploration,
-    collect_run_minima,
-    compute_mutation_weights,
-    create_ga_pairing,
-    create_mutation_operators,
-    draw_successful_mutation,
-    extract_constraint_index_lists,
-    ga_run_metadata_extras,
-    log_early_stopping_info,
-    maybe_apply_mobile_core_ads_tags,
-    reseed_mutation_operator_rngs,
-    resolve_run_uniqueness_comparator,
-    select_population_class,
-    setup_diversity_scorer,
-    sort_minima_by_fitness,
-    update_early_stopping_state_unified,
-    validate_and_resolve_run_context,
-    validate_ga_common_params,
-    validate_structure_for_ga_storage,
-)
 from scgo.algorithms.ga_cpu_gpu_pipeline import (
     TORCHSIM_BATCH_SIZE_MISMATCH,
     GpuRelaxResult,
@@ -67,12 +40,48 @@ from scgo.algorithms.ga_cpu_gpu_pipeline import (
     resolve_pipeline_chunk,
     run_double_buffered_with_worker,
 )
+from scgo.algorithms.ga_operators import (
+    apply_adaptive_operator_params,
+    apply_unary_exploration,
+    compute_mutation_weights,
+    create_ga_pairing,
+    create_mutation_operators,
+    draw_successful_mutation,
+    reseed_mutation_operator_rngs,
+)
+from scgo.algorithms.partition_metadata import (
+    extract_constraint_index_lists,
+    ga_run_metadata_extras,
+    maybe_apply_mobile_core_ads_tags,
+    validate_structure_for_ga_storage,
+)
+from scgo.algorithms.search_context import (
+    _extract_cached_forces,
+    _restore_frozen_core_frame,
+    collect_run_minima,
+    emit_search_timing,
+    log_early_stopping_info,
+    resolve_run_uniqueness_comparator,
+    select_population_class,
+    setup_diversity_scorer,
+    sort_minima_by_fitness,
+    update_early_stopping_state_unified,
+    validate_and_resolve_run_context,
+    validate_ga_common_params,
+)
+from scgo.algorithms.start_generators import (
+    ClusterStartGenerator,
+    SurfaceClusterStartGenerator,
+    SurfaceSlabStartGenerator,
+)
 from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
-    assert_offspring_integrity,
 )
-from scgo.ase_ga_patches.mutations._common import strip_parent_db_tags
+from scgo.ase_ga_patches.mutations._operator_base import (
+    assert_offspring_integrity,
+    strip_parent_db_tags,
+)
 from scgo.ase_ga_patches.population import Population
 from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
 from scgo.calculators.torchsim_helpers import (
@@ -191,11 +200,7 @@ from scgo.utils.rng_helpers import (
 )
 from scgo.utils.timing_report import (
     accumulate_timing,
-    build_timing_payload,
-    cpu_non_relax_seconds_from_timings,
-    emit_timing_data,
     ga_relax_seconds_from_timings,
-    log_timing_summary,
 )
 from scgo.utils.torchsim_policy import (
     is_ml_calculator,
@@ -469,6 +474,34 @@ def _pairing_last_attempt_count(pairing: Any) -> int:
     return int(getattr(pairing, "last_attempt_count", 0))
 
 
+def _enforce_cand_frozen_geometries(
+    cand: Atoms,
+    *,
+    n_slab: int,
+    surface_mode: bool,
+    freeze_core_geometry: bool,
+    reference_core_positions: np.ndarray | None,
+    freeze_adsorbate_internal_geometry: bool,
+    adsorbate_definition: AdsorbateDefinition | None,
+    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+) -> None:
+    """Apply frozen-core frame restoration and frozen-adsorbate internal constraints."""
+    if freeze_core_geometry and reference_core_positions is not None:
+        _restore_frozen_core_frame(
+            cand,
+            n_slab=n_slab,
+            reference_core_positions=reference_core_positions,
+            surface_mode=surface_mode,
+        )
+    if freeze_adsorbate_internal_geometry:
+        enforce_frozen_adsorbate_geometry(
+            cand,
+            n_slab=n_slab,
+            adsorbate_definition=adsorbate_definition,
+            fragment_templates=adsorbate_fragment_templates,
+        )
+
+
 def _build_offspring_worker(
     job: dict[str, Any],
 ) -> dict[str, Any]:
@@ -568,20 +601,16 @@ def _build_offspring_worker(
         return result
 
     def _enforce_frozen_geometries(cand: Atoms) -> None:
-        if ctx.freeze_core_geometry and ctx.reference_core_positions is not None:
-            _restore_frozen_core_frame(
-                cand,
-                n_slab=ctx.n_slab,
-                reference_core_positions=ctx.reference_core_positions,
-                surface_mode=uses_surface(ctx.system_type),
-            )
-        if ctx.freeze_adsorbate_internal_geometry:
-            enforce_frozen_adsorbate_geometry(
-                cand,
-                n_slab=ctx.n_slab,
-                adsorbate_definition=ctx.adsorbate_definition,
-                fragment_templates=ctx.adsorbate_fragment_templates,
-            )
+        _enforce_cand_frozen_geometries(
+            cand,
+            n_slab=ctx.n_slab,
+            surface_mode=uses_surface(ctx.system_type),
+            freeze_core_geometry=ctx.freeze_core_geometry,
+            reference_core_positions=ctx.reference_core_positions,
+            freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
+            adsorbate_definition=ctx.adsorbate_definition,
+            adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
+        )
 
     forced_mutation_only = bool(job.get("forced_mutation_only", False))
     if job.get("mutation_only") or forced_mutation_only:
@@ -2293,25 +2322,33 @@ def ga_go(
     else:
         slab_for_pairing = None
 
-    adaptive_config = get_adaptive_mutation_config(
-        composition=search_composition,
-        current_generation=0,
-        total_generations=niter,
-        use_adaptive=use_adaptive_mutations,
-        generations_without_improvement=0,
-        stagnation_trigger=stagnation_trigger,
-        stagnation_full_trigger=stagnation_full_trigger,
-        aggressive_burst_multiplier=aggressive_burst_multiplier,
-        max_mutation_probability=max_mutation_probability,
-        system_type=system_type,
-        adsorbate_definition=adsorbate_definition,
-        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-        freeze_core_geometry=freeze_core_geometry,
-        go_target_mode=resolved_go_target,
-        target_point_group=target_point_group,
-        base_mutation_probability=mutation_probability,
-    )
+    def _make_adaptive_config(
+        current_generation: int,
+        gens_without_improvement: int,
+        *,
+        use_adaptive: bool,
+    ) -> dict[str, Any]:
+        return get_adaptive_mutation_config(
+            composition=search_composition,
+            current_generation=current_generation,
+            total_generations=niter,
+            use_adaptive=use_adaptive,
+            generations_without_improvement=gens_without_improvement,
+            stagnation_trigger=stagnation_trigger,
+            stagnation_full_trigger=stagnation_full_trigger,
+            aggressive_burst_multiplier=aggressive_burst_multiplier,
+            max_mutation_probability=max_mutation_probability,
+            system_type=system_type,
+            adsorbate_definition=adsorbate_definition,
+            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=freeze_core_geometry,
+            go_target_mode=resolved_go_target,
+            target_point_group=target_point_group,
+            base_mutation_probability=mutation_probability,
+        )
+
+    adaptive_config = _make_adaptive_config(0, 0, use_adaptive=use_adaptive_mutations)
 
     idx_top = (
         range(n_fixed, n_fixed + n_to_optimize)
@@ -2569,38 +2606,27 @@ def ga_go(
         )
 
         def _emit_ga_timing() -> None:
-            profile_timings["total_wall_s"] = perf_counter() - profile_t0
-            profile_timings["kind"] = "ga"
-            relax_total = ga_relax_seconds_from_timings(profile_timings)
-            profile_timings["relax_total_s"] = relax_total
-            profile_timings["cpu_non_relax_s"] = cpu_non_relax_seconds_from_timings(
-                profile_timings
-            )
-            log_timing_summary(
-                logger, "torchsim_ga", profile_timings, verbosity=verbosity
-            )
             extra_payload: dict[str, Any] = {
                 "counters": profile_counters,
                 "retry_failures": profile_retry_failures,
             }
             if per_generation is not None:
                 extra_payload["per_generation"] = per_generation
-            timing_dir = (
-                timing_output_dir if timing_output_dir is not None else output_dir
-            )
-            run_id_for_timing = os.path.basename(str(timing_dir).rstrip(os.sep))
-            out_payload = build_timing_payload(
+            emit_search_timing(
                 backend="torchsim_ga",
-                timings_s=profile_timings,
-                run_id=run_id_for_timing,
-                extra=extra_payload,
-            )
-            emit_timing_data(
-                out_payload,
-                write_timing_json=write_timing_json,
+                kind="ga",
+                profile_t0=profile_t0,
+                profile_timings=profile_timings,
+                extra_payload=extra_payload,
                 output_dir=output_dir,
                 timing_output_dir=timing_output_dir,
+                write_timing_json=write_timing_json,
                 timing_collector=timing_collector,
+                log=logger,
+                verbosity=verbosity,
+                extra_timings={
+                    "relax_total_s": ga_relax_seconds_from_timings(profile_timings)
+                },
             )
 
         log_info_v(
@@ -2653,20 +2679,16 @@ def ga_go(
                 adsorbate_definition,
                 system_type,
             )
-            if freeze_core_geometry and reference_core_positions is not None:
-                _restore_frozen_core_frame(
-                    cand,
-                    n_slab=n_slab,
-                    reference_core_positions=reference_core_positions,
-                    surface_mode=surface_mode,
-                )
-            if freeze_adsorbate_internal_geometry:
-                enforce_frozen_adsorbate_geometry(
-                    cand,
-                    n_slab=n_slab,
-                    adsorbate_definition=adsorbate_definition,
-                    fragment_templates=adsorbate_fragment_template,
-                )
+            _enforce_cand_frozen_geometries(
+                cand,
+                n_slab=n_slab,
+                surface_mode=surface_mode,
+                freeze_core_geometry=freeze_core_geometry,
+                reference_core_positions=reference_core_positions,
+                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+                adsorbate_definition=adsorbate_definition,
+                adsorbate_fragment_templates=adsorbate_fragment_template,
+            )
             validation_error = validate_structure_for_ga_storage(
                 cand,
                 surface_mode=surface_mode,
@@ -2887,24 +2909,8 @@ def ga_go(
             disable=not should_show_progress(verbosity),
         ):
             if use_adaptive_mutations:
-                adaptive_config = get_adaptive_mutation_config(
-                    composition=search_composition,
-                    current_generation=generation,
-                    total_generations=niter,
-                    use_adaptive=True,
-                    generations_without_improvement=generations_without_improvement,
-                    stagnation_trigger=stagnation_trigger,
-                    stagnation_full_trigger=stagnation_full_trigger,
-                    aggressive_burst_multiplier=aggressive_burst_multiplier,
-                    max_mutation_probability=max_mutation_probability,
-                    system_type=system_type,
-                    adsorbate_definition=adsorbate_definition,
-                    allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                    freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                    freeze_core_geometry=freeze_core_geometry,
-                    go_target_mode=resolved_go_target,
-                    target_point_group=target_point_group,
-                    base_mutation_probability=mutation_probability,
+                adaptive_config = _make_adaptive_config(
+                    generation, generations_without_improvement, use_adaptive=True
                 )
                 current_mutation_probability = adaptive_config["mutation_probability"]
             if use_adaptive_mutations and operator_credit is not None:

@@ -26,7 +26,7 @@ structures for ``surface_cluster`` and ``surface_cluster_adsorbate``:
 For ``surface`` / ``surface_adsorbate``, GA/BH search the top slab layers
 (see :mod:`scgo.surface.partition`). Bare ``surface`` seeds rattle top-layer
 atoms (and diversify chemical orderings across mobile lattice sites on
-multimetallic slabs via :class:`~scgo.algorithms.ga_common.SurfaceSlabStartGenerator`);
+multimetallic slabs via :class:`~scgo.algorithms.start_generators.SurfaceSlabStartGenerator`);
 ``surface_adsorbate`` deposits adsorbate fragments onto the slab and searches
 top layers plus adsorbates. Planar metal and graphite/graphene top layers use
 :func:`~scgo.cluster_adsorbate.sites.planar_layer_site_candidates` (including

@@ -27,7 +27,7 @@ from ase_ga.utilities import (
 )
 from scipy.spatial.distance import pdist
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     create_ga_pairing,
     create_mutation_operators,
 )
@@ -789,7 +789,7 @@ def _bare_surface_setup():
 
 
 def _surface_adsorbate_setup():
-    from scgo.algorithms.ga_common import maybe_apply_mobile_core_ads_tags
+    from scgo.algorithms.partition_metadata import maybe_apply_mobile_core_ads_tags
     from scgo.surface.partition import prepare_slab_search_surface_config
     from scgo.surface.presets import make_n_doped_graphite_surface_config
 

@@ -16,7 +16,7 @@ from ase_ga.utilities import (
 )
 from numpy.random import Generator, default_rng
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     _mutation_draw_probabilities,
     create_mutation_operators,
     draw_successful_mutation,
@@ -34,17 +34,19 @@ from scgo.ase_ga_patches.mutations import (
     RotationalMutation,
     ShellSwapMutation,
 )
-from scgo.ase_ga_patches.mutations._common import (
-    _finalize_mutant,
+from scgo.ase_ga_patches.mutations._context import (
     _MutationContext,
+    _rescue_best_candidate,
+)
+from scgo.ase_ga_patches.mutations._geometry import (
     _pin_subset_contact_atom,
     _reconnect_mobile_components,
-    _rescue_best_candidate,
     is_blmin_projectable,
     mobile_is_connected,
     preserves_mobile_connectivity,
-    project_steric_and_connectivity,
 )
+from scgo.ase_ga_patches.mutations._operator_base import _finalize_mutant
+from scgo.ase_ga_patches.mutations._projection import project_steric_and_connectivity
 from scgo.cluster_adsorbate import reposition as reposition_mod
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.exceptions import SCGOValidationError

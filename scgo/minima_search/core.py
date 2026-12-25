@@ -28,10 +28,8 @@ from ase.calculators.calculator import Calculator
 from ase.data import atomic_numbers
 
 from scgo.algorithms import bh_go, ga_go, simple_go
-from scgo.algorithms.ga_common import (
-    rattle_mobile_slab_positions,
-    sort_minima_by_fitness,
-)
+from scgo.algorithms.search_context import sort_minima_by_fitness
+from scgo.algorithms.start_generators import rattle_mobile_slab_positions
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.hierarchical import (
     build_hierarchical_core_fragment_cluster,

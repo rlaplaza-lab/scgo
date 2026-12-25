@@ -7,12 +7,14 @@ import pytest
 from ase import Atoms
 from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
+    create_ga_pairing,
+    create_mutation_operators,
+)
+from scgo.algorithms.partition_metadata import (
     apply_mobile_core_ads_tags,
     core_adsorbate_partition_counts,
     core_adsorbate_partition_details,
-    create_ga_pairing,
-    create_mutation_operators,
     maybe_apply_mobile_core_ads_tags,
 )
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
@@ -90,7 +92,7 @@ def test_core_adsorbate_partition_details_rejects_length_mismatch() -> None:
 
 
 def test_adsorbate_partition_metadata_rejects_length_mismatch() -> None:
-    from scgo.algorithms.ga_common import adsorbate_partition_metadata
+    from scgo.algorithms.partition_metadata import adsorbate_partition_metadata
     from scgo.exceptions import SCGOValidationError
 
     ads: AdsorbateDefinition = AdsorbateDefinition(

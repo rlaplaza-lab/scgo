@@ -7,13 +7,14 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from scgo.ase_ga_patches.mutations._common import (
-    MutationOperator,
+from scgo.ase_ga_patches.mutations._context import (
     _MutationContext,
-    _prepare_unwrapped_mobile,
-    _select_target_group_tags,
     _try_swap_with_local_relief,
-    swap_tag_group_centroids,
+)
+from scgo.ase_ga_patches.mutations._geometry import swap_tag_group_centroids
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_swap_groups,
 )
 from scgo.system_types import SystemType
 
@@ -88,43 +89,20 @@ class PermutationMutation(MutationOperator):
         than triggering a full redraw of the swap set. The mutation fails
         only when no pair can be applied without a clash.
         """
-        slab, mobile_work, N = _prepare_unwrapped_mobile(
-            self,
-            atoms,
-            unwrap_pbc=False,
-            gather_tags=self.use_tags,
-            only_when_pbc=False,
-        )
-        if N == 0:
+        prepared = _prepare_swap_groups(self, atoms, unwrap_pbc=False)
+        if prepared is None:
             return None
-        orig_tags = mobile_work.get_tags()
-        group_tags, unique_tags = _select_target_group_tags(
-            orig_tags,
-            use_tags=self.use_tags,
-            target_tags=self.target_tags,
-            split_core_tag=self.split_core_tag,
+        slab, mobile_work, orig_tags, group_tags, unique_tags, _group_indices, sym = (
+            prepared
         )
-        if unique_tags is None:
-            return None
 
         pos_ref = mobile_work.get_positions()
         num = mobile_work.get_atomic_numbers()
         cell = mobile_work.get_cell()
         pbc = mobile_work.get_pbc()
-        symbols = mobile_work.get_chemical_symbols()
 
         n = len(unique_tags)
         swaps = int(np.ceil(n * self.probability / 2.0))
-
-        sym = []
-        for tag in unique_tags:
-            indices = np.where(group_tags == tag)[0]
-            s = "".join([symbols[j] for j in indices])
-            sym.append(s)
-
-        # Permutations with one atom type are not valid - return None
-        if len(np.unique(sym)) <= 1:
-            return None
 
         # Pre-compute valid swap pairs: indices (i, j) where sym[i] != sym[j].
         valid_pairs = [

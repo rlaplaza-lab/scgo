@@ -9,12 +9,12 @@ from ase.build import fcc111
 from numpy.random import default_rng
 
 import scgo.cluster_adsorbate.detach as detach_mod
-from scgo.algorithms.ga_common import (
-    apply_mobile_core_ads_tags,
+from scgo.algorithms.ga_operators import (
     create_mutation_operators,
     unmatched_operator_weight_keys,
 )
-from scgo.ase_ga_patches.mutations._common import resolve_op_connectivity_factor
+from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
+from scgo.ase_ga_patches.mutations._operator_base import resolve_op_connectivity_factor
 from scgo.cluster_adsorbate.detach import FragmentDetachMutation
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.validation import validate_supported_cluster_deposit

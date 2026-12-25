@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._common import resolve_op_connectivity_factor
+from scgo.ase_ga_patches.mutations._operator_base import resolve_op_connectivity_factor
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
 from scgo.cluster_adsorbate.feasibility import estimate_fragment_footprint_radius
 from scgo.cluster_adsorbate.helpers import (

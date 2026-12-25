@@ -9,7 +9,7 @@ import pytest
 from ase import Atoms
 from ase.build import fcc111
 
-from scgo.algorithms.ga_common import validate_structure_for_ga_storage
+from scgo.algorithms.partition_metadata import validate_structure_for_ga_storage
 from scgo.cluster_adsorbate import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR

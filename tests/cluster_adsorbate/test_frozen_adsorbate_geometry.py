@@ -10,7 +10,7 @@ from ase.constraints import FixAtoms, FixBondLengths
 from ase.optimize import LBFGS
 from numpy.random import default_rng
 
-from scgo.algorithms.ga_common import create_mutation_operators
+from scgo.algorithms.ga_operators import create_mutation_operators
 from scgo.ase_ga_patches.mutations import MirrorMutation
 from scgo.cluster_adsorbate.constraints import (
     attach_adsorbate_internal_geometry_constraints,

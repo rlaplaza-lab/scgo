@@ -7,13 +7,14 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._common import (
-    MutationOperator,
-    _MutationContext,
+from scgo.ase_ga_patches.mutations._context import _MutationContext
+from scgo.ase_ga_patches.mutations._geometry import (
     _filter_unique_tags,
-    _prepare_unwrapped_mobile,
     iter_budgeted_candidates,
-    lift_positions_clear_of_slab,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_unwrapped_mobile,
 )
 from scgo.system_types import SystemType
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
@@ -84,7 +85,6 @@ class InPlaneRotateMutation(MutationOperator):
             self.last_attempt_count = 0
             return None
         pos = mutant.get_positions()
-        numbers = mutant.get_atomic_numbers()
         tags = mutant.get_tags()
         unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
         if unique_tags is None:
@@ -100,8 +100,6 @@ class InPlaneRotateMutation(MutationOperator):
         can_lift = bool(
             self._policy.uses_surface and self.test_dist_to_slab and len(slab) > 0
         )
-        lift_proj = ctx.is_projectable(check_connectivity=False) if can_lift else False
-        slab_req = ctx.slab_req_matrix() if can_lift else None
 
         def _try_angle(angle: float) -> Atoms | None:
             self.last_attempt_count += 1
@@ -114,20 +112,9 @@ class InPlaneRotateMutation(MutationOperator):
                 return ctx.assemble_offspring(accepted)
 
             if can_lift:
-                lifted = lift_positions_clear_of_slab(
-                    newpos,
-                    numbers,
-                    slab,
-                    self.blmin,
-                    surface_normal_axis=self.surface_normal_axis,
-                    movable_mask=mask,
-                    req_matrix=slab_req,
-                    is_projectable=lift_proj,
+                return ctx.try_with_slab_lift(
+                    newpos, movable_mask=mask, already_gathered=True, atol=0.0
                 )
-                if not np.array_equal(lifted, newpos):
-                    accepted = ctx.accept_pos(lifted, already_gathered=True)
-                    if accepted is not None:
-                        return ctx.assemble_offspring(accepted)
             return None
 
         self.last_attempt_count = 0

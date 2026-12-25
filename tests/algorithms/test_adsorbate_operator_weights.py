@@ -8,7 +8,7 @@ from ase.build import fcc111
 from ase_ga.offspring_creator import OperationSelector
 from numpy.random import Generator, default_rng
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     _effective_operator_weight,
     apply_adaptive_operator_params,
     compute_mutation_weights,

@@ -14,7 +14,7 @@ from ase.db import connect
 from numpy.random import Generator
 
 from scgo.algorithms import ga_go
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     apply_unary_exploration,
     create_ga_pairing,
     create_mutation_operators,
@@ -25,7 +25,7 @@ from scgo.ase_ga_patches.mutations import (
     RattleMutation,
     ShellSwapMutation,
 )
-from scgo.ase_ga_patches.mutations._common import _finalize_mutant
+from scgo.ase_ga_patches.mutations._operator_base import _finalize_mutant
 from scgo.initialization.atomic_radii import build_blmin
 from scgo.metadata.atoms import set_tags
 from scgo.symmetry.analyze import analyze_cluster_symmetry
@@ -558,7 +558,7 @@ def test_finalize_rejects_identity_after_preserve(
     mutant.positions[0] += 0.2
 
     monkeypatch.setattr(
-        "scgo.ase_ga_patches.mutations._common.preserve_mutant_symmetry",
+        "scgo.ase_ga_patches.mutations._operator_base.preserve_mutant_symmetry",
         lambda _m, creator=None, **_k: parent.copy(),
     )
     child, _desc = _finalize_mutant(_DummyFinalizeOp(), parent, mutant, "dummy")
@@ -573,7 +573,8 @@ def test_unary_exploration_calls_preserve(monkeypatch: pytest.MonkeyPatch) -> No
         return mutant
 
     monkeypatch.setattr(
-        "scgo.algorithms.ga_common.preserve_mutant_symmetry", _fake_preserve
+        "scgo.ase_ga_patches.mutations._operator_base.preserve_mutant_symmetry",
+        _fake_preserve,
     )
 
     class _KickOp:
@@ -1736,8 +1737,8 @@ def test_draw_successful_mutation_skips_geometry_miss(
 ) -> None:
     from ase_ga.offspring_creator import OperationSelector
 
-    import scgo.algorithms.ga_common as ga_mod
-    from scgo.algorithms.ga_common import draw_successful_mutation
+    import scgo.ase_ga_patches.mutations._operator_base as ga_mod
+    from scgo.algorithms.ga_operators import draw_successful_mutation
 
     parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
     good = parent.copy()
@@ -2061,8 +2062,8 @@ def test_finish_individual_and_finalize_mutant_break_metadata_aliasing(
     """Children must not alias parent info dicts or lose symmetry tags."""
     from ase import Atoms
 
-    import scgo.ase_ga_patches.mutations._common as common_mod
-    from scgo.ase_ga_patches.mutations._common import _finalize_mutant
+    import scgo.ase_ga_patches.mutations._operator_base as common_mod
+    from scgo.ase_ga_patches.mutations._operator_base import _finalize_mutant
     from scgo.symmetry.operators import _finish_individual
 
     parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])

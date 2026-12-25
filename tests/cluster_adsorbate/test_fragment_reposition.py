@@ -10,7 +10,7 @@ from ase.constraints import FixAtoms
 from numpy.random import default_rng
 
 import scgo.cluster_adsorbate.reposition as reposition_mod
-from scgo.algorithms.ga_common import apply_mobile_core_ads_tags
+from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.initialization.atomic_radii import build_blmin_from_zs

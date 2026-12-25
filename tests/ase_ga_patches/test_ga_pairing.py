@@ -16,9 +16,11 @@ from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
     _max_feasible_both_parent_atoms,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    _finalize_mutant,
     assert_offspring_integrity,
 )
-from scgo.ase_ga_patches.mutations._common import _finalize_mutant
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.partition import prepare_slab_search_surface_config
@@ -157,7 +159,7 @@ def test_create_ga_pairing_returns_single_operator_when_explore_probability_zero
 ) -> None:
     from numpy.random import default_rng
 
-    from scgo.algorithms.ga_common import create_ga_pairing
+    from scgo.algorithms.ga_operators import create_ga_pairing
 
     pairing = create_ga_pairing(
         pt3_atoms,
@@ -359,7 +361,7 @@ def test_cut_and_splice_all_moieties_can_mix_adsorbate_from_second_parent() -> N
 
 
 def test_create_ga_pairing_cluster_adsorbate_mixes_all_moieties() -> None:
-    from scgo.algorithms.ga_common import create_ga_pairing
+    from scgo.algorithms.ga_operators import create_ga_pairing
     from scgo.system_types import AdsorbateDefinition
 
     p1, _p2 = _tagged_parents_with_distinct_adsorbates()

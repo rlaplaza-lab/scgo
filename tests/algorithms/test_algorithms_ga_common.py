@@ -11,11 +11,13 @@ from ase.build import fcc111
 from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
-from scgo.algorithms.ga_common import (
-    collect_run_minima,
-    setup_diversity_scorer,
+from scgo.algorithms.partition_metadata import (
     slab_ga_metadata_extras,
     validate_structure_for_ga_storage,
+)
+from scgo.algorithms.search_context import (
+    collect_run_minima,
+    setup_diversity_scorer,
 )
 from scgo.constants import DEFAULT_VDW_STACKING_SCALE
 from scgo.database import close_data_connection, setup_database
@@ -119,7 +121,7 @@ def test_validate_structure_for_ga_storage_uses_canonical_frame() -> None:
 
 
 def test_core_adsorbate_partition_allow_empty_core() -> None:
-    from scgo.algorithms.ga_common import (
+    from scgo.algorithms.partition_metadata import (
         core_adsorbate_partition_counts,
         core_adsorbate_partition_details,
     )
@@ -476,7 +478,7 @@ def test_mutation_draw_probabilities_zero_weight_stays_zero() -> None:
     """Uniform exploration floor applies only to positive-weight operators."""
     from ase_ga.offspring_creator import OperationSelector
 
-    from scgo.algorithms.ga_common import (
+    from scgo.algorithms.ga_operators import (
         _mutation_draw_probabilities,
         draw_successful_mutation,
     )
@@ -513,7 +515,7 @@ def test_mutation_draw_probabilities_zero_weight_stays_zero() -> None:
 
 def test_apply_adaptive_operator_params_preserves_adsorbate_move_scale() -> None:
     """Adaptive parameter updates keep policy.adsorbate_move_scale on non-partitioned ads ops."""
-    from scgo.algorithms.ga_common import (
+    from scgo.algorithms.ga_operators import (
         apply_adaptive_operator_params,
         create_mutation_operators,
     )
@@ -568,7 +570,7 @@ def test_extract_constraint_index_lists_empty_and_deduplicates_bonds() -> None:
     """Empty Atoms does not ZeroDivisionError; duplicate FixBondLengths pairs deduplicate."""
     from ase.constraints import FixBondLengths
 
-    from scgo.algorithms.ga_common import extract_constraint_index_lists
+    from scgo.algorithms.partition_metadata import extract_constraint_index_lists
 
     assert extract_constraint_index_lists(Atoms()) == {
         "fix_atoms_indices": [],
@@ -672,7 +674,7 @@ def test_slab_ga_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
 
 def test_in_plane_slide_max_displacement_honors_explicit_small_cap() -> None:
     """Explicit in_plane_slide_max_displacement overrides the 10 Å auto default."""
-    from scgo.algorithms.ga_common import create_mutation_operators
+    from scgo.algorithms.ga_operators import create_mutation_operators
 
     blmin = {(78, 78): 1.9}
     ops_default, names_default = create_mutation_operators(

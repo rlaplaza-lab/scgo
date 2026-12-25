@@ -167,7 +167,7 @@ def test_batch_allocation_single_strategy(rng):
 
 def test_cluster_start_generator_allocation():
     """Test that ClusterStartGenerator uses Metropolis allocation when population_size is provided."""
-    from scgo.algorithms.ga_common import ClusterStartGenerator
+    from scgo.algorithms.start_generators import ClusterStartGenerator
 
     # Test large cluster (30 atoms) but with fewer structures for speed
     composition = ["Pt"] * 30  # Large cluster

@@ -14,7 +14,7 @@ from scgo.ase_ga_patches._slab_clash import (
     build_same_moiety_mask,
     mobile_self_clash_arrays,
 )
-from scgo.ase_ga_patches.mutations._common import _get_cached_slab_clash_checker
+from scgo.ase_ga_patches.mutations._geometry import _get_cached_slab_clash_checker
 from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,

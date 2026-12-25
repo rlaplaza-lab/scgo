@@ -13,15 +13,15 @@ from ase.calculators.emt import EMT
 from ase.db import connect as ase_db_connect
 from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.ga_operators import (
     create_ga_pairing,
     create_mutation_operators,
-    maybe_apply_mobile_core_ads_tags,
 )
 from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
+from scgo.algorithms.partition_metadata import maybe_apply_mobile_core_ads_tags
 from scgo.ase_ga_patches._slab_clash import SlabClashChecker, mobile_too_close_tagged
 from scgo.ase_ga_patches.mutations import BreathingMutation, FlatteningMutation
-from scgo.ase_ga_patches.mutations._common import project_steric_and_connectivity
+from scgo.ase_ga_patches.mutations._projection import project_steric_and_connectivity
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.sites import (
     clear_surface_site_cache,

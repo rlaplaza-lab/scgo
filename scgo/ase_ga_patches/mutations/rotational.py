@@ -8,25 +8,29 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches._slab_clash import unwrap_ga_mobile_pbc
-from scgo.ase_ga_patches.mutations._common import (
-    MutationOperator,
-    _MutationContext,
+from scgo.ase_ga_patches._slab_clash import build_mobile_units, unwrap_ga_mobile_pbc
+from scgo.ase_ga_patches.mutations._context import _MutationContext
+from scgo.ase_ga_patches.mutations._geometry import (
     _analytical_axis_clearance_shift,
-    _append_unique_unit_vector,
     _closest_atom_pair,
     _filter_unique_tags,
     _geometry_candidate_directions,
     _mutation_steric_score,
     _pca_sorted_eigenvectors,
-    _prepare_unwrapped_mobile,
-    _random_unit_vector,
     _reanchor_positions_to_slab,
-    lift_positions_clear_of_slab,
+    center_positions_in_cell,
     split_slab_and_mobile,
 )
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    _prepare_unwrapped_mobile,
+)
 from scgo.system_types import SystemType
-from scgo.utils.geometry_math import rotation_matrix_axis_angle
+from scgo.utils.geometry_math import (
+    append_unique_unit_vector as _append_unique_unit_vector,
+    random_unit_vector as _random_unit_vector,
+    rotation_matrix_axis_angle,
+)
 
 __all__ = ["RotationalMutation"]
 
@@ -255,13 +259,7 @@ class RotationalMutation(MutationOperator):
                 self.surface_normal_axis,
                 movable_mask=movable_mask,
             )
-        if len(positions) == 0:
-            return positions
-        cell_arr = np.asarray(cell, dtype=float)
-        p0 = positions.min(axis=0)
-        p1 = positions.max(axis=0)
-        translation = 0.5 * ((np.sum(cell_arr, axis=0) - p1) - p0)
-        return positions + translation
+        return center_positions_in_cell(positions, cell)
 
     def _twist_angles(self) -> list[float]:
         """Descending twist magnitudes; smaller angles recover when large ones clash."""
@@ -327,24 +325,17 @@ class RotationalMutation(MutationOperator):
         if len(eligible_indices) < 3:
             return None
 
+        units = build_mobile_units(
+            orig_tags,
+            eligible_indices,
+            use_tags=self.use_tags,
+            split_core_tag=self.split_core_tag,
+        )
         if self.use_tags:
-            if self.split_core_tag:
-                units = []
-                seen_moieties: set[int] = set()
-                for idx in eligible_indices:
-                    t_val = int(orig_tags[int(idx)])
-                    if t_val == 0:
-                        units.append(np.array([int(idx)], dtype=int))
-                    elif t_val not in seen_moieties:
-                        seen_moieties.add(t_val)
-                        units.append(np.flatnonzero(orig_tags == t_val))
-            else:
-                units = [np.flatnonzero(orig_tags == tag) for tag in unique_tags]
             if len(units) < 2:
                 return None
             n_cap_units = min(max(1, len(units) // 2), 4, len(units) - 1)
         else:
-            units = [np.array([int(idx)], dtype=int) for idx in eligible_indices]
             n_cap_units = min(4, len(units) - 2)
             if n_cap_units < 2:
                 n_cap_units = min(2, len(units) - 1)
@@ -392,25 +383,14 @@ class RotationalMutation(MutationOperator):
                 if best_slab is None or score < best_slab[0]:
                     best_slab = (score, trial_pos.copy())
 
-        if best_slab is None or not self.blmin or len(slab) == 0:
+        if best_slab is None:
             return None
-        shifted = lift_positions_clear_of_slab(
+        return ctx.try_with_slab_lift(
             best_slab[1],
-            numbers,
-            slab,
-            self.blmin,
-            surface_normal_axis=self.surface_normal_axis,
             movable_mask=eligible_mask,
-            req_matrix=ctx.slab_req_matrix(),
-            is_projectable=ctx.is_projectable(check_connectivity=False),
+            already_gathered=True,
+            count_attempt=True,
         )
-        if np.allclose(shifted, best_slab[1], rtol=0.0, atol=1e-12):
-            return None
-        self.last_attempt_count += 1
-        accepted = ctx.accept_pos(shifted, already_gathered=True)
-        if accepted is not None:
-            return ctx.assemble_offspring(accepted)
-        return None
 
     def mutate_twist(self, atoms: Atoms) -> Atoms | None:
         """Twist the mobile cluster even when multi-atom tags are present."""
@@ -514,22 +494,11 @@ class RotationalMutation(MutationOperator):
                 if best_slab is None or score < best_slab[0]:
                     best_slab = (score, newpos.copy())
 
-        if best_slab is None or not self.blmin or len(slab) == 0:
+        if best_slab is None:
             return None
-        shifted = lift_positions_clear_of_slab(
+        return ctx.try_with_slab_lift(
             best_slab[1],
-            numbers,
-            slab,
-            self.blmin,
-            surface_normal_axis=self.surface_normal_axis,
             movable_mask=movable_mask,
-            req_matrix=ctx.slab_req_matrix(),
-            is_projectable=ctx.is_projectable(check_connectivity=False),
+            already_gathered=True,
+            count_attempt=True,
         )
-        if np.allclose(shifted, best_slab[1], rtol=0.0, atol=1e-12):
-            return None
-        self.last_attempt_count += 1
-        accepted = ctx.accept_pos(shifted, already_gathered=True)
-        if accepted is not None:
-            return ctx.assemble_offspring(accepted)
-        return None

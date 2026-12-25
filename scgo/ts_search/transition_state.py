@@ -32,11 +32,11 @@ from ase.optimize.optimize import Optimizer
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.transform import Rotation, Slerp
 
-from scgo.algorithms.ga_common import (
+from scgo.algorithms.partition_metadata import (
     extract_constraint_index_lists,
     reconstruct_constraints_from_index_lists,
 )
-from scgo.ase_ga_patches.mutations._common import project_steric_and_connectivity
+from scgo.ase_ga_patches.mutations._projection import project_steric_and_connectivity
 from scgo.calculators import torchsim_helpers as _tsh
 from scgo.calculators.inner_calculator import InnerDelegatingCalculator
 from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
