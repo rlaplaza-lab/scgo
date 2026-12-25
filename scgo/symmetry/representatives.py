@@ -925,6 +925,7 @@ class AlignedAuPair:
     aligned_b_reps: np.ndarray
     start_a: int
     end_a: int
+    center_a: np.ndarray | None = None
 
 
 def align_finite_au_analyses(
@@ -995,6 +996,7 @@ def align_finite_au_analyses(
         aligned_b_reps=aligned_b_reps,
         start_a=start_a,
         end_a=end_a,
+        center_a=center_a,
     )
 
 
@@ -1097,6 +1099,7 @@ def blend_core_representatives(
         pair.aligned_b_reps,
         list(pair.frag_a.free_axes),
         mults_a=pair.mults_a,
+        center_a=pair.center_a,
     )
 
     def _build_finite(weight: float) -> Atoms | None:
@@ -1130,9 +1133,14 @@ def _project_aligned_reps_to_free_manifold(
     aligned_b_reps: np.ndarray,
     free_axes: Sequence[Sequence[Sequence[float]]],
     mults_a: Sequence[int] | None = None,
+    center_a: np.ndarray | None = None,
 ) -> np.ndarray:
     """Project matched Parent-B AU targets onto Parent-A's exact Wyckoff free subspace."""
-    com_a = pos_a.mean(axis=0)
+    origin_a = (
+        np.asarray(center_a, dtype=np.float64)
+        if center_a is not None
+        else pos_a.mean(axis=0)
+    )
     a_reps = pos_a[list(reps_a)].copy()
     projected = a_reps.copy()
     for k in range(len(a_reps)):
@@ -1142,8 +1150,8 @@ def _project_aligned_reps_to_free_manifold(
             continue
         if len(basis) == 1:
             e_hat = basis[0]
-            ra_vec = a_reps[k] - com_a
-            rb_vec = aligned_b_reps[k] - com_a
+            ra_vec = a_reps[k] - origin_a
+            rb_vec = aligned_b_reps[k] - origin_a
             ra_proj = float(np.dot(ra_vec, e_hat))
             fixed_perp = ra_vec - ra_proj * e_hat
             is_polar_site = (
@@ -1158,7 +1166,7 @@ def _project_aligned_reps_to_free_manifold(
                 target_proj = sgn * float(np.linalg.norm(rb_vec))
             else:
                 target_proj = float(np.dot(rb_vec, e_hat))
-            projected[k] = com_a + fixed_perp + target_proj * e_hat
+            projected[k] = origin_a + fixed_perp + target_proj * e_hat
         else:
             delta = aligned_b_reps[k] - a_reps[k]
             projected[k] = a_reps[k] + project_onto_basis(delta, basis)

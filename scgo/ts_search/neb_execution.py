@@ -10,11 +10,11 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
+from scgo.exceptions import SCGOValidationError
+from scgo.system_types import SystemType
 from scgo.ts_search.neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
     UnexpectedPairErrorTracker,
-    _detach_calc,
     _detach_result_calculators,
     record_pair_result,
     record_skipped_pair,
@@ -37,7 +37,7 @@ from scgo.ts_search.neb_interpolation import (
 )
 from scgo.ts_search.neb_surface import ensure_symmetry_copy_energy
 from scgo.utils.cuda import release_gpu_memory
-from scgo.utils.logging import get_logger
+from scgo.utils.logging import get_logger, log_debug_v
 from scgo.utils.ts_runner_kwargs import NebRunConfig
 
 logger = get_logger(__name__)
@@ -151,6 +151,35 @@ class PairExecutionSession:
         )
 
 
+def validate_prescreened_band_energy(
+    band_energies: list[float] | None,
+    *,
+    product_energy: float | None,
+    reference_reactant_energy: float | None,
+    reference_product_energy: float | None,
+    used_symmetry_copy: bool,
+    min_saddle_prominence: float | None,
+    max_spurious_barrier: float | None,
+    energy_already_verified: bool,
+) -> None:
+    """Run symmetry-copy drift and initial energy-profile validation when not yet verified."""
+    if energy_already_verified:
+        return
+    ensure_symmetry_copy_energy(
+        product_energy,
+        reference_product_energy,
+        used_symmetry_copy=used_symmetry_copy,
+    )
+    if band_energies is not None:
+        validate_initial_neb_energy_profile(
+            band_energies,
+            reference_reactant_energy=reference_reactant_energy,
+            reference_product_energy=reference_product_energy,
+            min_saddle_prominence=min_saddle_prominence,
+            max_spurious_barrier=max_spurious_barrier,
+        )
+
+
 def prescreen_single_band_energy(
     images: list[Atoms],
     result: dict[str, Any],
@@ -166,7 +195,6 @@ def prescreen_single_band_energy(
     climb: bool,
     steps_budget: int,
     n_adsorbate_mobile: int | None,
-    ensure_sym_energy_fn: Callable[..., Any] = ensure_symmetry_copy_energy,
 ) -> tuple[list[float] | None, bool]:
     """Run initial energy prescreening and return ``(band_energies, use_two_stage)``."""
     used_sym_copy = bool(images[-1].info.get("scgo_symmetry_copy"))
@@ -176,6 +204,7 @@ def prescreen_single_band_energy(
         max_spurious_barrier,
     )
     band_energies: list[float] | None = None
+    prod_e_check: float | None = None
 
     if use_torchsim:
         if prescreen_energy:
@@ -204,44 +233,27 @@ def prescreen_single_band_energy(
                     result["product_energy"] = float(
                         _image_potential_energy(images[-1])
                     )
-        if not energy_already_verified:
-            ensure_sym_energy_fn(
-                result.get("product_energy"),
-                reference_product_energy,
-                used_symmetry_copy=used_sym_copy,
-            )
-            if band_energies is not None:
-                validate_initial_neb_energy_profile(
-                    band_energies,
-                    reference_reactant_energy=reference_reactant_energy,
-                    reference_product_energy=reference_product_energy,
-                    min_saddle_prominence=min_saddle_prominence,
-                    max_spurious_barrier=max_spurious_barrier,
-                )
+        prod_e_check = result.get("product_energy")
     else:
         if prescreen_energy:
             if not energy_already_verified:
                 band_energies = evaluate_neb_image_energies_ase(images)
-                ensure_sym_energy_fn(
-                    band_energies[-1],
-                    reference_product_energy,
-                    used_symmetry_copy=used_sym_copy,
-                )
-                validate_initial_neb_energy_profile(
-                    band_energies,
-                    reference_reactant_energy=reference_reactant_energy,
-                    reference_product_energy=reference_product_energy,
-                    min_saddle_prominence=min_saddle_prominence,
-                    max_spurious_barrier=max_spurious_barrier,
-                )
+                prod_e_check = band_energies[-1]
             elif all(_image_has_cached_forces(img) for img in images):
                 band_energies = [float(_image_potential_energy(img)) for img in images]
         elif used_sym_copy and not energy_already_verified:
-            ensure_sym_energy_fn(
-                float(images[-1].get_potential_energy()),
-                reference_product_energy,
-                used_symmetry_copy=True,
-            )
+            prod_e_check = float(images[-1].get_potential_energy())
+
+    validate_prescreened_band_energy(
+        band_energies,
+        product_energy=prod_e_check,
+        reference_reactant_energy=reference_reactant_energy,
+        reference_product_energy=reference_product_energy,
+        used_symmetry_copy=used_sym_copy,
+        min_saddle_prominence=min_saddle_prominence,
+        max_spurious_barrier=max_spurious_barrier,
+        energy_already_verified=energy_already_verified,
+    )
 
     use_two_stage = neb_uses_two_stage_climb(
         climb,
@@ -250,6 +262,130 @@ def prescreen_single_band_energy(
         min_interior_barrier=neb_two_stage_barrier_floor(n_adsorbate_mobile),
     )
     return band_energies, use_two_stage
+
+
+def finalize_neb_band_result(
+    result: dict[str, Any],
+    final_images: list[Atoms],
+    *,
+    final_fmax: float | None,
+    neb_converged: bool,
+    steps_taken: int,
+    force_calls: int | None = None,
+    band_unusable: bool = False,
+    unusable_reason: str | None = None,
+    band_runtime_failure: bool = False,
+    neb_cfg: NebRunConfig,
+    system_type: SystemType | None = None,
+    force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None,
+    hessian_fn: Callable[[Atoms], np.ndarray | None] | None,
+    require_first_order_saddle: bool,
+    hessian_max_mobile: int | None,
+    error_tracker: UnexpectedPairErrorTracker | None = None,
+    verbosity: int = 1,
+    log: Any = None,
+    label: str = "NEB",
+) -> None:
+    """Stamp convergence fields, guard unusable bands, and run post-NEB finalization."""
+    active_log = logger if log is None else log
+    pair_id = result.get("pair_id")
+    result["final_fmax"] = final_fmax
+    result["neb_converged"] = bool(neb_converged)
+    result["steps_taken"] = int(steps_taken)
+    if force_calls is not None:
+        result["force_calls"] = int(force_calls)
+
+    if band_unusable:
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        if result.get("error") is None:
+            result["error"] = (
+                f"NEB forces are non-finite (final_fmax={final_fmax!r})"
+                if unusable_reason == "non-finite forces"
+                else f"{label} band unusable ({unusable_reason or 'failed'})"
+            )
+        if band_runtime_failure:
+            err_exc = RuntimeError(
+                str(result["error"] or f"{label} band unusable ({unusable_reason})")
+            )
+            if error_tracker is not None:
+                error_tracker.record(err_exc)
+            else:
+                result["_unexpected_error"] = err_exc
+        active_log.warning(
+            "Skipping %s finalization for pair %s (%s): %s",
+            label,
+            pair_id,
+            unusable_reason or "unusable",
+            result["error"],
+        )
+        return
+
+    if not result["neb_converged"] and result.get("error") is None:
+        result["error"] = (
+            f"NEB did not converge (final_fmax={final_fmax}, fmax={neb_cfg.neb_fmax})"
+        )
+    fmax_str = f"{final_fmax:.6f}" if final_fmax is not None else "None"
+    if result["neb_converged"]:
+        log_debug_v(
+            active_log,
+            "NEB converged in %d steps (final_fmax=%s < %.6f)",
+            result["steps_taken"],
+            fmax_str,
+            neb_cfg.neb_fmax,
+            verbosity=verbosity,
+        )
+    else:
+        active_log.warning(
+            "NEB not converged after %d steps (final_fmax=%s, target_fmax=%.6f)",
+            result["steps_taken"],
+            fmax_str,
+            neb_cfg.neb_fmax,
+        )
+
+    try:
+        _finalize_neb_result(
+            result,
+            final_images,
+            logger=active_log,
+            neb_cfg=neb_cfg,
+            system_type=neb_cfg.system_type if system_type is None else system_type,
+            force_fn=force_fn,
+            hessian_fn=hessian_fn,
+            require_first_order_saddle=require_first_order_saddle,
+            hessian_max_mobile=hessian_max_mobile,
+        )
+    except SCGOValidationError as exc:
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        result["error"] = str(exc)
+        _detach_result_calculators(result)
+    except _UNEXPECTED_PAIR_ERRORS as exc:
+        if error_tracker is None:
+            raise
+        error_tracker.record(exc)
+        active_log.error(
+            "Unexpected error finalizing %s pair %s: %s: %s",
+            label,
+            pair_id,
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
+        release_gpu_memory(logger=active_log)
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        result["error"] = str(exc)
+        _detach_result_calculators(result)
+
+    if result["neb_converged"] and result.get("status") != "success":
+        result["status"] = "failed"
+        result["neb_converged"] = False
+        active_log.warning(
+            "%s converged but no usable TS for pair %s; marking failed",
+            label,
+            pair_id,
+        )
 
 
 def apply_torchsim_band_output(
@@ -263,71 +399,28 @@ def apply_torchsim_band_output(
     hessian_max_mobile: int | None,
     error_tracker: UnexpectedPairErrorTracker | None = None,
     log: Any = None,
+    verbosity: int = 1,
 ) -> None:
     """Apply a ``NebBandRelaxOutput`` onto ``band_res`` and run NEB finalization."""
-    active_log = logger if log is None else log
-    band_res["neb_converged"] = bool(out.converged)
     band_res["error"] = out.error
-    band_res["final_fmax"] = out.final_fmax
-    band_res["force_calls"] = int(out.force_calls)
-    band_res["steps_taken"] = int(out.steps_taken)
-
-    error_text = str(band_res.get("error") or "")
     band_unusable, unusable_reason, is_runtime_failure = _is_torchsim_band_unusable(out)
-    if band_unusable:
-        band_res["status"] = "failed"
-        band_res["neb_converged"] = False
-        if is_runtime_failure and error_tracker is not None:
-            error_tracker.record(
-                RuntimeError(
-                    error_text or f"Parallel NEB band unusable ({unusable_reason})"
-                )
-            )
-        active_log.warning(
-            "Parallel NEB band unusable for pair %s (%s): %s",
-            band_res.get("pair_id"),
-            unusable_reason,
-            error_text,
-        )
-    else:
-        try:
-            _finalize_neb_result(
-                band_res,
-                out.images,
-                logger=active_log,
-                neb_cfg=neb_cfg,
-                force_fn=force_fn,
-                hessian_fn=hessian_fn,
-                require_first_order_saddle=require_first_order_saddle,
-                hessian_max_mobile=hessian_max_mobile,
-            )
-        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-            raise
-        except SCGOValidationError as exc:
-            band_res["status"] = "failed"
-            band_res["neb_converged"] = False
-            band_res["error"] = str(exc)
-            _detach_calc(band_res.get("transition_state"))
-        except _UNEXPECTED_PAIR_ERRORS as exc:
-            if error_tracker is not None:
-                error_tracker.record(exc)
-            active_log.error(
-                "Unexpected error finalizing parallel NEB pair %s: %s: %s",
-                band_res.get("pair_id"),
-                type(exc).__name__,
-                exc,
-                exc_info=True,
-            )
-            release_gpu_memory(logger=active_log)
-            band_res["status"] = "failed"
-            band_res["neb_converged"] = False
-            band_res["error"] = str(exc)
-            _detach_result_calculators(band_res)
-
-    if band_res["neb_converged"] and band_res.get("status") != "success":
-        band_res["status"] = "failed"
-        band_res["neb_converged"] = False
-        active_log.warning(
-            "Parallel NEB converged but no usable TS for pair %s; marking failed",
-            band_res.get("pair_id"),
-        )
+    finalize_neb_band_result(
+        band_res,
+        out.images,
+        final_fmax=out.final_fmax,
+        neb_converged=False if band_unusable else bool(out.converged),
+        steps_taken=int(out.steps_taken),
+        force_calls=int(out.force_calls),
+        band_unusable=band_unusable,
+        unusable_reason=unusable_reason,
+        band_runtime_failure=is_runtime_failure,
+        neb_cfg=neb_cfg,
+        force_fn=force_fn,
+        hessian_fn=hessian_fn,
+        require_first_order_saddle=require_first_order_saddle,
+        hessian_max_mobile=hessian_max_mobile,
+        error_tracker=error_tracker,
+        verbosity=verbosity,
+        log=log,
+        label="Parallel NEB",
+    )

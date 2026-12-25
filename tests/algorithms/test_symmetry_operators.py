@@ -580,7 +580,7 @@ def test_unary_exploration_calls_preserve(monkeypatch: pytest.MonkeyPatch) -> No
     class _KickOp:
         def mutate_few_atom_kick(self, atoms: Atoms) -> Atoms:
             out = atoms.copy()
-            out.positions[0] += 0.2
+            out.positions[0, 0] += 0.05
             return out
 
         def mutate_twist(self, atoms: Atoms) -> Atoms | None:

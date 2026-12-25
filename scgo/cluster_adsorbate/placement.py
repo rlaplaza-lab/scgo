@@ -43,6 +43,7 @@ from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc as combine_core_adsorbate,
 )
 from scgo.utils.geometry_math import (
+    atoms_has_periodic_cell,
     normalize_or,
     random_rotation_matrix,
     random_unit_vector,
@@ -820,9 +821,14 @@ def place_fragment_on_cluster(
         else None
     )
 
-    cell = core.get_cell()
-    pbc = core.get_pbc()
-    use_mic = bool(uses_surface or np.any(pbc))
+    cell_source = (
+        clash_target
+        if not atoms_has_periodic_cell(core) and atoms_has_periodic_cell(clash_target)
+        else core
+    )
+    cell = cell_source.get_cell()
+    pbc = cell_source.get_pbc()
+    use_mic = bool(atoms_has_periodic_cell(cell_source))
 
     forbid_pos: np.ndarray | None = None
     forbid_thresholds: np.ndarray | None = None

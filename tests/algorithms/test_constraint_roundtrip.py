@@ -12,6 +12,7 @@ from ase.io import write as ase_write
 
 from scgo.algorithms.geneticalgorithm_go_torchsim import (
     GAWriteContext,
+    _build_ga_write_context,
     _write_relaxed_candidate,
 )
 from scgo.algorithms.partition_metadata import (
@@ -55,7 +56,7 @@ def _surface_config(combined: Atoms) -> SurfaceSystemConfig:
 
 
 def _write_context(combined: Atoms) -> GAWriteContext:
-    return GAWriteContext(
+    return _build_ga_write_context(
         n_slab=6,
         n_frozen_prefix=6,
         composition=None,
@@ -302,3 +303,48 @@ def test_reconstruct_prepends_fix_atoms_before_existing_fix_bonds() -> None:
     assert isinstance(atoms.constraints[0], FixAtoms)
     assert isinstance(atoms.constraints[1], FixBondLengths)
     assert sorted(atoms.constraints[0].index) == [0, 1]
+
+
+def test_bh_go_persists_constraint_index_lists(tmp_path) -> None:
+    """bh_go writes fix_atoms_indices_json and fix_bond_lengths_pairs_json on DB rows."""
+    from ase.calculators.emt import EMT
+
+    from scgo.algorithms.basinhopping_go import bh_go
+    from scgo.system_types import AdsorbateDefinition
+
+    atoms = Atoms(
+        "Pt3OH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.05],
+            [1.3, 0.75, 3.02],
+        ],
+        cell=[16.0, 16.0, 16.0],
+        pbc=False,
+    )
+    atoms.calc = EMT()
+    ads = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    minima = bh_go(
+        atoms,
+        output_dir=str(tmp_path / "bh_constraints"),
+        niter=1,
+        niter_local_relaxation=2,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads,
+        freeze_core_geometry=True,
+        freeze_adsorbate_internal_geometry=True,
+        reference_core=atoms[:3].copy(),
+        verbosity=0,
+        clean=True,
+        rng=np.random.default_rng(11),
+    )
+    assert minima
+    _e, row_atoms = minima[0]
+    assert get_tag(row_atoms, "fix_atoms_indices_json") == [0, 1, 2]
+    assert get_tag(row_atoms, "fix_bond_lengths_pairs_json") == [[3, 4]]

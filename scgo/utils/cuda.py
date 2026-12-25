@@ -64,12 +64,15 @@ def _exception_text_is_cuda_oom(exc: BaseException) -> bool:
 def _resolve_cuda_device_index(device: object | None) -> int | None:
     if device is None:
         return None
+    if isinstance(device, int) and not isinstance(device, bool):
+        return device if device >= 0 else None
     text = str(device).strip().lower()
     if text == "cuda":
         return None
     if text.startswith("cuda:"):
         with contextlib.suppress(ValueError):
-            return int(text.split(":", 1)[1])
+            idx = int(text.split(":", 1)[1])
+            return idx if idx >= 0 else None
     return None
 
 
@@ -154,7 +157,11 @@ def _release_warp_mempool(device: object | None = None) -> None:
     try:
         if previous != 0:
             warp.set_mempool_release_threshold(wp_dev, 0)
-        warp.synchronize()
+        sync_dev = getattr(warp, "synchronize_device", None)
+        if dev_idx is not None and callable(sync_dev):
+            sync_dev(wp_dev)
+        else:
+            warp.synchronize()
     except (AttributeError, RuntimeError, ValueError):
         return
     finally:
@@ -169,37 +176,43 @@ _CUDA_FRAGMENTATION_WARN_BYTES = 100_000_000
 def _release_torch_cache(logger: Any | None, device: object | None = None) -> None:
     """Drop PyTorch's caching allocator."""
     torch = sys.modules.get("torch")
-    if torch is not None and torch.cuda.is_available():
-        dev_idx = _resolve_cuda_device_index(device)
+    if torch is None:
+        return
+    try:
+        if not torch.cuda.is_available():
+            return
+    except (AttributeError, RuntimeError, OSError):
+        return
+    dev_idx = _resolve_cuda_device_index(device)
+    with contextlib.suppress(RuntimeError):
+        if dev_idx is None:
+            torch.cuda.synchronize()
+        else:
+            torch.cuda.synchronize(dev_idx)
+    with contextlib.suppress(RuntimeError):
+        torch.cuda.empty_cache()
+    if logger is not None:
         with contextlib.suppress(RuntimeError):
-            if dev_idx is None:
-                torch.cuda.synchronize()
-            else:
-                torch.cuda.synchronize(dev_idx)
-        with contextlib.suppress(RuntimeError):
-            torch.cuda.empty_cache()
-        if logger is not None:
-            with contextlib.suppress(RuntimeError):
-                allocated = (
-                    torch.cuda.memory_allocated()
-                    if dev_idx is None
-                    else torch.cuda.memory_allocated(dev_idx)
-                )
-                reserved = (
-                    torch.cuda.memory_reserved()
-                    if dev_idx is None
-                    else torch.cuda.memory_reserved(dev_idx)
-                )
+            allocated = (
+                torch.cuda.memory_allocated()
+                if dev_idx is None
+                else torch.cuda.memory_allocated(dev_idx)
+            )
+            reserved = (
+                torch.cuda.memory_reserved()
+                if dev_idx is None
+                else torch.cuda.memory_reserved(dev_idx)
+            )
+            logger.debug(
+                "Post-cleanup CUDA memory: allocated=%s reserved=%s",
+                allocated,
+                reserved,
+            )
+            if reserved - allocated > _CUDA_FRAGMENTATION_WARN_BYTES:
                 logger.debug(
-                    "Post-cleanup CUDA memory: allocated=%s reserved=%s",
-                    allocated,
-                    reserved,
+                    "CUDA fragmentation detected: reserved-allocated=%s bytes",
+                    reserved - allocated,
                 )
-                if reserved - allocated > _CUDA_FRAGMENTATION_WARN_BYTES:
-                    logger.debug(
-                        "CUDA fragmentation detected: reserved-allocated=%s bytes",
-                        reserved - allocated,
-                    )
 
 
 def release_gpu_memory(

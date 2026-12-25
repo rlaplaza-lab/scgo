@@ -474,22 +474,6 @@ def kabsch_rotation(reference: np.ndarray, moving: np.ndarray) -> np.ndarray:
     return left @ np.diag(signs) @ right
 
 
-def kabsch_rotation_in_plane(
-    reference: np.ndarray,
-    moving: np.ndarray,
-    surface_normal_axis: int = 2,
-) -> np.ndarray:
-    """3x3 rotation that aligns ``moving`` to ``reference`` in the surface plane."""
-    validate_surface_normal_axis(surface_normal_axis)
-    plane_axes = [i for i in range(3) if i != surface_normal_axis]
-    planar = kabsch_rotation(reference[:, plane_axes], moving[:, plane_axes])
-    rotation = np.eye(3)
-    for row, row_axis in enumerate(plane_axes):
-        for col, col_axis in enumerate(plane_axes):
-            rotation[row_axis, col_axis] = planar[row, col]
-    return rotation
-
-
 def rotation_matrix_a_to_b(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """Return rotation ``R`` with ``R @ a_hat == b_hat`` (3x3, unit vectors)."""
     a_arr = np.asarray(a, dtype=float).reshape(3)
@@ -652,7 +636,7 @@ def gauss_reduce_2d_vectors(vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray
             b[1] = b[1] - mu * b[0]
             u_mat[1] = u_mat[1] - mu * u_mat[0]
         if (
-            float(np.dot(b[1], b[1])) >= n0 - 1e-12
+            float(np.dot(b[1], b[1])) >= n0 * (1.0 - 1e-12)
             and int(np.round(float(np.dot(b[0], b[1])) / n0)) == 0
         ):
             break
@@ -1174,7 +1158,6 @@ __all__ = [
     "gauss_reduce_2d_vectors",
     "in_plane_mic_distance_sq",
     "kabsch_rotation",
-    "kabsch_rotation_in_plane",
     "mic_displacement",
     "normalize_or",
     "pairwise_distances",

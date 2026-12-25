@@ -19,6 +19,7 @@ from ase.formula import Formula
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.helpers import get_composition_counts
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import validate_element_symbol, validate_int_bounds
 
 logger = get_logger(__name__)
 
@@ -125,14 +126,6 @@ def parse_composition_arg(comp_str: str) -> list[str]:
     return composition
 
 
-def _validate_element_symbol(symbol: object, label: str) -> str:
-    if not isinstance(symbol, str) or not symbol.strip():
-        raise SCGOValidationError(f"{label} must be a non-empty string")
-    if symbol not in atomic_numbers:
-        raise SCGOValidationError(f"{label} contains unknown element symbol {symbol!r}")
-    return symbol
-
-
 def _as_composition(
     composition: CompositionInput, *, allow_empty: bool = False
 ) -> list[str]:
@@ -149,12 +142,7 @@ def _as_composition(
         if not composition and not allow_empty:
             raise SCGOValidationError("composition list must not be empty")
         for symbol in composition:
-            if not isinstance(symbol, str):
-                raise SCGOValidationError(
-                    "composition list must contain only string element symbols, "
-                    f"got {type(symbol).__name__}"
-                )
-            _validate_element_symbol(symbol, "composition")
+            validate_element_symbol(symbol, label="composition")
         return list(composition)
     raise SCGOValidationError(
         f"composition must be str, list[str], or Atoms, got {type(composition).__name__}"
@@ -170,31 +158,30 @@ def _as_composition_list(
     return out
 
 
-def _validate_size_scan_bounds(min_atoms: int, max_atoms: int) -> None:
-    if min_atoms < 1:
-        raise SCGOValidationError("min_atoms must be >= 1")
-    if max_atoms < min_atoms:
-        raise SCGOValidationError("max_atoms must be >= min_atoms")
+def _validate_size_scan_bounds(min_atoms: int, max_atoms: int) -> tuple[int, int]:
+    min_val = validate_int_bounds("min_atoms", min_atoms, min_val=1)
+    max_val = validate_int_bounds("max_atoms", max_atoms, min_val=min_val)
+    return min_val, max_val
 
 
 def build_one_element_compositions(
     element: str, min_atoms: int, max_atoms: int
 ) -> list[list[str]]:
     """Composition list for mono-element size scans (min_atoms..max_atoms)."""
-    _validate_element_symbol(element, "element")
-    _validate_size_scan_bounds(min_atoms, max_atoms)
-    return [[element] * n_atoms for n_atoms in range(min_atoms, max_atoms + 1)]
+    validate_element_symbol(element, label="element")
+    min_val, max_val = _validate_size_scan_bounds(min_atoms, max_atoms)
+    return [[element] * n_atoms for n_atoms in range(min_val, max_val + 1)]
 
 
 def build_two_element_compositions(
     element1: str, element2: str, min_atoms: int, max_atoms: int
 ) -> list[list[str]]:
     """Composition list for bimetallic size scans (min_atoms..max_atoms)."""
-    _validate_element_symbol(element1, "element1")
-    _validate_element_symbol(element2, "element2")
-    _validate_size_scan_bounds(min_atoms, max_atoms)
+    validate_element_symbol(element1, label="element1")
+    validate_element_symbol(element2, label="element2")
+    min_val, max_val = _validate_size_scan_bounds(min_atoms, max_atoms)
     compositions: list[list[str]] = []
-    for n_atoms in range(min_atoms, max_atoms + 1):
+    for n_atoms in range(min_val, max_val + 1):
         for i in range(n_atoms + 1):
             compositions.append([element1] * i + [element2] * (n_atoms - i))
     return compositions

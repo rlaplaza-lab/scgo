@@ -46,9 +46,8 @@ from scgo.constants import (
 )
 from scgo.database import SCGODatabaseManager
 from scgo.database.constants import DEFAULT_DB_GLOB
-from scgo.database.discovery import discover_db_files
+from scgo.database.discovery import _filter_by_composition, discover_db_files
 from scgo.exceptions import (
-    SCGOConfigurationError,
     SCGODatabaseError,
     SCGOFileError,
     SCGORuntimeError,
@@ -69,6 +68,7 @@ from scgo.metadata.provenance import output_json_provenance
 from scgo.metadata.run_dir import (
     RunDirJSONEncoder,
     ensure_run_id,
+    resolve_run_id_from_db_path,
     save_run_dir_record,
 )
 from scgo.surface.config import SurfaceSystemConfig, full_adsorbate_slab_composition
@@ -82,7 +82,9 @@ from scgo.surface.validation import (
     validate_stored_slab_adsorbate_metadata,
 )
 from scgo.system_types import (
+    AdsorbateDefinition,
     StructureValidationPolicy,
+    SystemPolicy,
     SystemType,
     as_adsorbate_definition,
     get_system_policy,
@@ -91,9 +93,9 @@ from scgo.system_types import (
     resolve_structure_mic,
     validate_adsorbate_definition,
     validate_minimum_structure,
-    validate_system_type_settings,
 )
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
+from scgo.system_types.policy import resolve_and_validate_surface_config
 from scgo.ts_search.neb_alignment import align_product_for_neb
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
 from scgo.utils.comparators import ComparatorBlocks, uniqueness_settings_from_mapping
@@ -103,7 +105,6 @@ from scgo.utils.helpers import (
     adsorbate_primary_cell_shift,
     apply_primary_cell_shift,
     canonicalize_storage_frame,
-    ensure_directory_exists,
     filter_unique_minima,
     get_cluster_formula,
     is_true_minimum,
@@ -139,10 +140,10 @@ _SYSTEM_TYPE_REQUIRED_MSG = (
 )
 
 
-def _require_system_type(system_type: object) -> SystemType:
+def _resolve_system_policy(system_type: object) -> SystemPolicy:
     if not isinstance(system_type, str):
         raise SCGOValidationError(_SYSTEM_TYPE_REQUIRED_MSG)
-    return get_system_policy(cast(SystemType, system_type)).system_type
+    return get_system_policy(cast(SystemType, system_type))
 
 
 def _validate_run_id(run_id: str) -> str:
@@ -216,7 +217,7 @@ def _validate_minimum_worker(
     with ExitStack() as stack:
         if hasattr(_VALIDATION_CALCULATOR, "directory"):
             base_dir = str(_VALIDATION_CALCULATOR.directory or ".")
-            ensure_directory_exists(base_dir)
+            os.makedirs(base_dir, exist_ok=True)
             work_dir = stack.enter_context(
                 tempfile.TemporaryDirectory(prefix="cand_", dir=base_dir)
             )
@@ -339,12 +340,6 @@ def _validate_candidates_parallel(
             for idx, future in enumerate(futures):
                 try:
                     validated = future.result()
-                except (
-                    KeyboardInterrupt,
-                    SystemExit,
-                    SCGOConfigurationError,
-                ):
-                    raise
                 except SCGORuntimeError:
                     # Systematic worker initialization / runtime failure must
                     # trigger the outer sequential fallback instead of silently
@@ -535,11 +530,10 @@ def _is_slab_surface_minimum(atoms: Atoms) -> tuple[bool, int]:
 
 
 def _resolve_surface_alignment_kwargs(
+    policy: SystemPolicy,
     global_optimizer_kwargs: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Resolve slab final-write alignment knobs from GO kwargs and system policy."""
-    system_type = _require_system_type(global_optimizer_kwargs.get("system_type"))
-    policy = get_system_policy(system_type)
     if not policy.uses_surface:
         return None
 
@@ -549,9 +543,8 @@ def _resolve_surface_alignment_kwargs(
         )
     )
     max_shift = int(global_optimizer_kwargs.get("neb_surface_max_lattice_shift", 1))
-    cell_remap = policy.neb_surface_cell_remap and cell_remap
     return {
-        "enable_cell_remap": cell_remap,
+        "enable_cell_remap": policy.neb_surface_cell_remap and cell_remap,
         "max_lattice_shift": max_shift,
     }
 
@@ -671,13 +664,8 @@ def _sanitize_global_optimizer_kwargs_for_metadata(
     gok.pop("relaxer", None)
     gok.pop("adsorbate_fragment_template", None)
     gok.pop("cluster_adsorbate_config", None)
-    ref_core = gok.pop("reference_core", None)
-    if isinstance(ref_core, Atoms):
-        gok["reference_core"] = {
-            "present": True,
-            "n_atoms": len(ref_core),
-            "symbols": ref_core.get_chemical_symbols(),
-        }
+    if not isinstance(gok.get("reference_core"), Atoms):
+        gok.pop("reference_core", None)
     surface_config = gok.pop("surface_config", None)
     if surface_config is not None:
         if not isinstance(surface_config, SurfaceSystemConfig):
@@ -734,21 +722,23 @@ def _validate_common_run_inputs(
     rng: np.random.Generator,
     verbosity: int,
     require_system_type: bool = False,
-) -> None:
+) -> SystemPolicy | None:
     """Validate arguments shared by :func:`scgo` and :func:`run_trials`."""
     raw_system_type = global_optimizer_kwargs.get("system_type")
-    allow_empty = False
+    policy: SystemPolicy | None = None
     if isinstance(raw_system_type, str):
         try:
             policy = get_system_policy(cast(SystemType, raw_system_type))
         except SCGOValidationError:
-            pass
-        else:
-            allow_empty = policy.slab_is_search_target and not policy.has_adsorbate
+            if require_system_type:
+                raise
+    allow_empty = bool(
+        policy is not None and policy.slab_is_search_target and not policy.has_adsorbate
+    )
     validate_composition(composition, allow_empty=allow_empty, allow_tuple=False)
 
-    if require_system_type:
-        _require_system_type(raw_system_type)
+    if require_system_type and policy is None:
+        policy = _resolve_system_policy(raw_system_type)
 
     if not isinstance(output_dir, str) or not output_dir:
         raise SCGOValidationError("output_dir must be a non-empty string")
@@ -757,6 +747,7 @@ def _validate_common_run_inputs(
         raise SCGOValidationError("rng must be a numpy.random.Generator")
 
     validate_verbosity(verbosity)
+    return policy
 
 
 def _compact_structural_gate_reason(message: str) -> str:
@@ -773,6 +764,7 @@ def _gate_structurally_valid_candidates(
     global_optimizer_kwargs: dict[str, Any],
     cluster_adsorbate_config: ClusterAdsorbateConfig | None,
     *,
+    adsorbate_definition: AdsorbateDefinition | None = None,
     n_slab_deposit: int | None = None,
     verbosity: int = 1,
 ) -> list[tuple[float, Atoms]]:
@@ -808,8 +800,12 @@ def _gate_structurally_valid_candidates(
             global_optimizer_kwargs.get("symmetry_rmsd_max", DEFAULT_SYMMETRY_RMSD_MAX)
         ),
     )
-    coerced_ads_def = as_adsorbate_definition(
-        global_optimizer_kwargs.get("adsorbate_definition")
+    coerced_ads_def = (
+        adsorbate_definition
+        if adsorbate_definition is not None
+        else as_adsorbate_definition(
+            global_optimizer_kwargs.get("adsorbate_definition")
+        )
     )
     for energy, atoms in candidates:
         resolved_n_slab = (
@@ -953,25 +949,18 @@ def _run_scgo_body(
         )
     if run_id is not None:
         _validate_run_id(run_id)
-    system_type = _require_system_type(optimizer_kwargs.get("system_type"))
-    policy = get_system_policy(system_type)
-    surface_cfg = optimizer_kwargs.get("surface_config")
-    if surface_cfg is not None and not isinstance(surface_cfg, SurfaceSystemConfig):
-        raise SCGOValidationError(
-            "surface_config must be a SurfaceSystemConfig instance or None, "
-            f"got {type(surface_cfg).__name__}."
-        )
-    validate_system_type_settings(
-        system_type=system_type,
-        surface_config=surface_cfg,
+    policy = _resolve_system_policy(optimizer_kwargs.get("system_type"))
+    system_type = policy.system_type
+    surface_cfg = resolve_and_validate_surface_config(
+        system_type,
+        [("surface_config", optimizer_kwargs.get("surface_config"))],
     )
     ads_def = as_adsorbate_definition(optimizer_kwargs.get("adsorbate_definition"))
-    if ads_def is not None:
-        optimizer_kwargs["adsorbate_definition"] = ads_def
     if ads_def is not None and policy.has_adsorbate:
         composition, ads_def = resolve_mobile_composition(
             composition, ads_def, context="scgo"
         )
+    if ads_def is not None:
         optimizer_kwargs["adsorbate_definition"] = ads_def
     validate_adsorbate_definition(
         system_type=system_type,
@@ -992,7 +981,7 @@ def _run_scgo_body(
         )
         return []
 
-    ensure_directory_exists(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
 
     algo_function = _ALGORITHM_REGISTRY[optimizer_name_lower]
 
@@ -1012,50 +1001,39 @@ def _run_scgo_body(
         freeze_core_init = bool(optimizer_kwargs.get("freeze_core_geometry", False))
         ref_core_raw = optimizer_kwargs.get("reference_core")
         resolved_ref_core: Atoms | None = None
-        if freeze_core_init and ref_core_raw is not None:
-            ads_def_ref = as_adsorbate_definition(
-                optimizer_kwargs.get("adsorbate_definition")
+        if (
+            freeze_core_init
+            and ref_core_raw is not None
+            and ads_def is not None
+            and ads_def.core_symbols
+        ):
+            from scgo.cluster_adsorbate.constraints import (
+                resolve_reference_core_atoms,
             )
-            if ads_def_ref is not None and ads_def_ref.core_symbols:
-                from scgo.cluster_adsorbate.constraints import (
-                    resolve_reference_core_atoms,
-                )
 
-                surf_cfg_ref = optimizer_kwargs.get("surface_config")
-                resolved_ref_core = resolve_reference_core_atoms(
-                    ref_core_raw,
-                    core_symbols=ads_def_ref.core_symbols,
-                    slab_ref=(
-                        surf_cfg_ref.slab
-                        if (
-                            policy.uses_surface
-                            and isinstance(surf_cfg_ref, SurfaceSystemConfig)
-                        )
-                        else None
-                    ),
-                )
-        if policy.uses_surface:
-            surface_config = optimizer_kwargs.get("surface_config")
-            if not isinstance(surface_config, SurfaceSystemConfig):
-                raise SCGOValidationError(
-                    f"system_type={system_type!r} requires surface_config for "
-                    f"{optimizer_name_lower.upper()} initialization."
-                )
+            resolved_ref_core = resolve_reference_core_atoms(
+                ref_core_raw,
+                core_symbols=ads_def.core_symbols,
+                slab_ref=(
+                    surface_cfg.slab
+                    if (policy.uses_surface and surface_cfg is not None)
+                    else None
+                ),
+            )
+        if policy.uses_surface and surface_cfg is not None:
             prepared_partition: SlabSearchPartition | None = None
+            surface_config = surface_cfg
             if policy.slab_is_search_target:
-                prepared, prepared_partition = prepare_slab_search_surface_config(
+                surface_config, prepared_partition = prepare_slab_search_surface_config(
                     surface_config
                 )
-                surface_config = prepared
-                optimizer_kwargs["surface_config"] = prepared
-                optimizer_kwargs.setdefault("n_slab", len(prepared.slab))
-            else:
-                optimizer_kwargs.setdefault("n_slab", len(surface_config.slab))
+                optimizer_kwargs["surface_config"] = surface_config
+            optimizer_kwargs.setdefault("n_slab", len(surface_config.slab))
             atoms = _create_surface_initialized_atoms(
                 composition=composition,
                 surface_config=surface_config,
                 rng=rng,
-                adsorbate_definition=optimizer_kwargs.get("adsorbate_definition"),
+                adsorbate_definition=ads_def,
                 adsorbate_fragment_template=optimizer_kwargs.get(
                     "adsorbate_fragment_template"
                 ),
@@ -1073,16 +1051,7 @@ def _run_scgo_body(
                 fixed_deposited_core=resolved_ref_core,
                 prepared_partition=prepared_partition,
             )
-        elif policy.has_adsorbate:
-            ads_def = as_adsorbate_definition(
-                optimizer_kwargs.get("adsorbate_definition")
-            )
-            if ads_def is None:
-                raise SCGOValidationError(
-                    f"system_type={system_type!r} requires adsorbate_definition in "
-                    f"global_optimizer_kwargs for {optimizer_name_lower.upper()}."
-                )
-            optimizer_kwargs["adsorbate_definition"] = ads_def
+        elif policy.has_adsorbate and ads_def is not None:
             if optimizer_kwargs.get("adsorbate_fragment_template") is None:
                 raise SCGOValidationError(
                     f"system_type={system_type!r} requires adsorbate_fragment_template "
@@ -1172,25 +1141,34 @@ def _collect_scoped_db_paths(
     clean: bool,
 ) -> list[Path]:
     """Collect DB files scoped to this run (plus matching prior runs if not clean)."""
-    paths: dict[str, Path] = {}
-    for db_path in discover_db_files(
-        output_dir,
-        run_id=run_id,
-        merge_registry=True,
-        require_scgo=True,
-        nested_under_run=True,
-    ):
-        paths[str(db_path.resolve())] = db_path
-    if not clean:
-        for db_path in discover_db_files(
+    if clean:
+        return discover_db_files(
             output_dir,
-            composition=prev_comp,
+            run_id=run_id,
             merge_registry=True,
             require_scgo=True,
             nested_under_run=True,
-        ):
-            paths.setdefault(str(db_path.resolve()), db_path)
-    return list(paths.values())
+        )
+    all_dbs = discover_db_files(
+        output_dir,
+        merge_registry=True,
+        require_scgo=True,
+        nested_under_run=True,
+    )
+    base_dir_str = str(output_dir)
+    current_dbs: list[Path] = []
+    other_dbs: list[Path] = []
+    for db_path in all_dbs:
+        if resolve_run_id_from_db_path(str(db_path), base_dir=base_dir_str) == run_id:
+            current_dbs.append(db_path)
+        else:
+            other_dbs.append(db_path)
+    matching_prior = (
+        _filter_by_composition(Path(output_dir), other_dbs, prev_comp)
+        if other_dbs
+        else []
+    )
+    return current_dbs + matching_prior
 
 
 def _tag_final_minima_in_scoped_dbs(
@@ -1212,7 +1190,7 @@ def _tag_final_minima_in_scoped_dbs(
         tag_summary = mark_final_minima_in_db(
             final_minima_info,
             base_dir=output_dir,
-            db_paths=scoped_db_paths or None,
+            db_paths=scoped_db_paths,
             clear_db_paths=scoped_db_paths,
         )
         rows_updated = int(tag_summary.get("rows_updated", 0))
@@ -1287,7 +1265,7 @@ def run_trials(
     Returns:
         List of (energy, Atoms) for unique minima.
     """
-    _validate_common_run_inputs(
+    policy = _validate_common_run_inputs(
         composition=composition,
         global_optimizer_kwargs=global_optimizer_kwargs,
         output_dir=output_dir,
@@ -1295,6 +1273,9 @@ def run_trials(
         verbosity=verbosity,
         require_system_type=True,
     )
+    if policy is None:
+        raise SCGOValidationError(_SYSTEM_TYPE_REQUIRED_MSG)
+    system_type = policy.system_type
 
     if not isinstance(validate_with_hessian, bool):
         raise SCGOValidationError("validate_with_hessian must be a boolean")
@@ -1320,9 +1301,8 @@ def run_trials(
             f"Invalid run_id {run_id!r}: resolved path escapes output_dir."
         )
 
-    # Validate system_type and metadata payload before creating directories.
+    # Validate metadata payload before creating directories.
     composition_str = get_cluster_formula(composition)
-    system_type = _require_system_type(global_optimizer_kwargs.get("system_type"))
     gok_for_metadata = _sanitize_global_optimizer_kwargs_for_metadata(
         global_optimizer_kwargs
     )
@@ -1337,11 +1317,11 @@ def run_trials(
 
     # Create run-specific output directory
     run_output_dir = os.path.join(output_dir, run_id)
-    ensure_directory_exists(run_output_dir)
+    os.makedirs(run_output_dir, exist_ok=True)
 
     # Ensure final unique minima directory exists even if no minima are found
     final_xyz_dir = os.path.join(output_dir, "final_unique_minima")
-    ensure_directory_exists(final_xyz_dir)
+    os.makedirs(final_xyz_dir, exist_ok=True)
 
     # Save run metadata (include formula and run parameters for traceability)
     params = {
@@ -1364,12 +1344,12 @@ def run_trials(
     )
 
     surface_cfg = global_optimizer_kwargs.get("surface_config")
+    ads_def = as_adsorbate_definition(
+        global_optimizer_kwargs.get("adsorbate_definition")
+    )
     prev_comp = (
         full_adsorbate_slab_composition(composition, surface_cfg)
-        if (
-            get_system_policy(system_type).uses_surface
-            and isinstance(surface_cfg, SurfaceSystemConfig)
-        )
+        if (policy.uses_surface and isinstance(surface_cfg, SurfaceSystemConfig))
         else composition
     )
 
@@ -1476,9 +1456,6 @@ def run_trials(
     uniqueness = uniqueness_settings_from_mapping(global_optimizer_kwargs)
     raw_energy_tol = global_optimizer_kwargs.get("energy_tolerance")
     algo_fmax = float(global_optimizer_kwargs.get("fmax") or fmax_threshold)
-    ads_def_for_dedupe = as_adsorbate_definition(
-        global_optimizer_kwargs.get("adsorbate_definition")
-    )
     comparator_n_top = global_optimizer_kwargs.get("comparator_n_top")
     if comparator_n_top is not None:
         if search_mobile_count is not None and int(comparator_n_top) != int(
@@ -1493,15 +1470,13 @@ def run_trials(
         dedupe_n_top = int(comparator_n_top)
     elif search_mobile_count is not None:
         dedupe_n_top = int(search_mobile_count)
-    elif get_system_policy(system_type).slab_is_search_target and isinstance(
-        surface_cfg, SurfaceSystemConfig
-    ):
+    elif policy.slab_is_search_target and isinstance(surface_cfg, SurfaceSystemConfig):
         dedupe_n_top = len(
             resolve_search_mobile_composition(
                 system_type=system_type,
                 composition=list(composition),
                 surface_config=surface_cfg,
-                adsorbate_definition=ads_def_for_dedupe,
+                adsorbate_definition=ads_def,
             )
         )
     else:
@@ -1510,8 +1485,8 @@ def run_trials(
         global_optimizer_kwargs.get("freeze_core_geometry", False)
     )
     n_mobile_for_etol = (
-        max(1, dedupe_n_top - int(ads_def_for_dedupe.n_core))
-        if (freeze_core_dedupe and ads_def_for_dedupe is not None)
+        max(1, dedupe_n_top - int(ads_def.n_core))
+        if (freeze_core_dedupe and ads_def is not None)
         else max(1, dedupe_n_top)
     )
     energy_tol = resolve_energy_tolerance(
@@ -1527,17 +1502,14 @@ def run_trials(
     dedupe_weights: dict[str, float] | None = None
     dedupe_cross_weight = DEFAULT_CROSS_WEIGHT
     dedupe_settings = uniqueness
-    ads_info_available = (
-        not get_system_policy(system_type).has_adsorbate
-        or ads_def_for_dedupe is not None
-    )
+    ads_info_available = not policy.has_adsorbate or ads_def is not None
     if comparator_n_top is None and ads_info_available:
         sample_min_atoms = all_minima_for_filtering[0][1]
         resolved_geo = resolve_uniqueness_geometry(
             system_type=system_type,
             n_atoms=len(sample_min_atoms),
             surface_config=surface_cfg,
-            adsorbate_definition=ads_def_for_dedupe,
+            adsorbate_definition=ads_def,
             settings=uniqueness,
             symbols=sample_min_atoms.get_chemical_symbols(),
         )
@@ -1573,9 +1545,6 @@ def run_trials(
     # passes connectivity / connected-components checks regardless of which
     # algorithm produced it (simple/BH/GA already gate internally; this is a
     # defense-in-depth backstop before the physical hessian/vibration gate).
-    gate_system_type: SystemType = system_type
-    gate_policy = get_system_policy(gate_system_type)
-    gate_surface_config_raw = global_optimizer_kwargs.get("surface_config")
     gate_cluster_adsorbate_config_raw = global_optimizer_kwargs.get(
         "cluster_adsorbate_config"
     )
@@ -1584,44 +1553,36 @@ def run_trials(
         if isinstance(gate_cluster_adsorbate_config_raw, ClusterAdsorbateConfig)
         else None
     )
-    if gate_policy.uses_surface:
-        sc = gate_surface_config_raw
-        if sc is None:
+    gate_surface_config: SurfaceSystemConfig | None = surface_cfg
+    gate_n_slab: int | None = None
+    gate_n_slab_deposit: int | None = None
+    if policy.uses_surface:
+        if surface_cfg is None:
             raise SCGOValidationError(
-                f"Surface system {gate_system_type!r} missing surface_config "
+                f"Surface system {system_type!r} missing surface_config "
                 "at final structural gate."
             )
-        gate_n_slab_deposit: int | None = None
-        if gate_policy.slab_is_search_target:
-            prepared_sc, gate_part = prepare_slab_search_surface_config(sc)
-            gate_surface_config = prepared_sc
+        if policy.slab_is_search_target:
+            gate_surface_config, gate_part = prepare_slab_search_surface_config(
+                surface_cfg
+            )
             # Match GA storage: the frozen bottom prefix defines the deposit
             # boundary so mobile top layers count as search core.
             gate_n_slab_deposit = int(gate_part.n_fixed)
         else:
-            gate_surface_config = sc
+            gate_surface_config = surface_cfg
         gate_n_slab = len(gate_surface_config.slab)
-        structurally_valid = _gate_structurally_valid_candidates(
-            unique_candidates,
-            gate_system_type,
-            gate_surface_config,
-            gate_n_slab,
-            global_optimizer_kwargs,
-            gate_cluster_adsorbate_config,
-            n_slab_deposit=gate_n_slab_deposit,
-            verbosity=verbosity,
-        )
-    else:
-        structurally_valid = _gate_structurally_valid_candidates(
-            unique_candidates,
-            gate_system_type,
-            gate_surface_config_raw,
-            None,
-            global_optimizer_kwargs,
-            gate_cluster_adsorbate_config,
-            verbosity=verbosity,
-        )
-    unique_candidates = structurally_valid
+    unique_candidates = _gate_structurally_valid_candidates(
+        unique_candidates,
+        system_type,
+        gate_surface_config,
+        gate_n_slab,
+        global_optimizer_kwargs,
+        gate_cluster_adsorbate_config,
+        adsorbate_definition=ads_def,
+        n_slab_deposit=gate_n_slab_deposit,
+        verbosity=verbosity,
+    )
     if not unique_candidates:
         logger.info(
             "All dedup'd candidates rejected by the final structural gate; "
@@ -1639,7 +1600,7 @@ def run_trials(
         # mutating the caller's calculator.directory attribute.
         val_dir = os.path.join(output_dir, "validation")
         if hasattr(calculator_for_global_optimization, "directory"):
-            ensure_directory_exists(val_dir)
+            os.makedirs(val_dir, exist_ok=True)
 
         validated_minima: list[tuple[float, Atoms]] = []
         payloads = [
@@ -1712,12 +1673,7 @@ def run_trials(
                                 i + 1,
                                 verbosity=verbosity,
                             )
-                    except (
-                        KeyboardInterrupt,
-                        SystemExit,
-                        SCGOConfigurationError,
-                        SCGORuntimeError,
-                    ):
+                    except SCGORuntimeError:
                         raise
                     except _VALIDATION_CANDIDATE_ERRORS as e:
                         if is_cuda_oom_error(e):
@@ -1732,9 +1688,7 @@ def run_trials(
                             e,
                             exc_info=(verbosity >= 2),
                         )
-                if parallel_ok:
-                    validated_minima.sort(key=lambda item: item[0])
-                else:
+                if not parallel_ok:
                     log_info_v(
                         logger,
                         "Validation rollup: %d confirmed, %d rejected of %d candidates",
@@ -1793,8 +1747,9 @@ def run_trials(
         os.path.basename(final_xyz_dir),
     )
 
-    align_kwargs_source = dict(global_optimizer_kwargs)
-    surface_align_kwargs = _resolve_surface_alignment_kwargs(align_kwargs_source)
+    surface_align_kwargs = _resolve_surface_alignment_kwargs(
+        policy, global_optimizer_kwargs
+    )
     reference_atoms: Atoms | None = None
     reference_n_slab = 0
     reference_primary_cell_shift: np.ndarray | None = None
@@ -1812,6 +1767,12 @@ def run_trials(
     final_minima_info: list[dict] = []
     written_xyz: set[Path] = set()
     for i, (_energy, atoms) in enumerate(final_minima):
+        # Backfill run_id before filename computation and match DB rows by
+        # pre-alignment geometry (same frame as relaxed candidates).
+        if get_tag(atoms, "run_id") is None:
+            set_tags(atoms, run_id=run_id)
+        final_id = ensure_final_id(atoms, _energy)
+
         provenance = get_tags(atoms)
         atoms_run_id = _sanitize_atoms_run_id(_provenance_run_id(provenance))
 
@@ -1822,11 +1783,6 @@ def run_trials(
                 f"Refusing to write minimum outside final_unique_minima: {filename!r}"
             )
         filepath = os.path.join(final_xyz_dir, filename)
-
-        # Match DB rows by pre-alignment geometry (same frame as relaxed candidates).
-        if get_tag(atoms, "run_id") is None:
-            set_tags(atoms, run_id=run_id)
-        final_id = ensure_final_id(atoms, _energy)
 
         atoms_clean = atoms.copy()
         atoms_clean.calc = None
@@ -1849,7 +1805,7 @@ def run_trials(
         ):
             if i > 0:
                 n_core_mobile = _resolve_n_core_mobile_for_alignment(
-                    atoms_clean, align_kwargs_source
+                    atoms_clean, global_optimizer_kwargs
                 )
                 _align_slab_minimum_to_reference(
                     reference_atoms,

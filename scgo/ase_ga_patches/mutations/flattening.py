@@ -10,6 +10,8 @@ from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._context import _MutationContext
 from scgo.ase_ga_patches.mutations._geometry import (
+    _CLEARANCE_MARGIN_A,
+    _NORM_EPS,
     _geometry_candidate_directions,
     _pin_subset_contact_atom,
     drag_attached_adsorbate_fragments,
@@ -83,7 +85,6 @@ class FlatteningMutation(MutationOperator):
         )
         self.thickness_factor = thickness_factor
         self.max_inner_attempts = max_inner_attempts
-        self.last_attempt_count = 0
 
     def _candidate_normals(
         self,
@@ -129,7 +130,7 @@ class FlatteningMutation(MutationOperator):
         # Only laterally overlapping pairs constrain vertical separation;
         # non-overlapping pairs use -inf so they never induce an artificial staircase.
         required_offsets = np.full((n_atoms, n_atoms), -np.inf, dtype=float)
-        mask = np.triu(lateral_distances + 1e-12 < required_distances, k=1)
+        mask = np.triu(lateral_distances + _NORM_EPS < required_distances, k=1)
         sq_diff = required_distances**2 - lateral_distances**2
         required_offsets[mask] = np.sqrt(np.maximum(sq_diff[mask], 0.0))
 
@@ -159,7 +160,7 @@ class FlatteningMutation(MutationOperator):
         projected_positions = positions - original_offsets[:, np.newaxis] * normal
         current_span = float(np.ptp(original_offsets))
 
-        if current_span <= 1e-12:
+        if current_span <= _NORM_EPS:
             target_offsets = np.zeros(len(positions), dtype=float)
         else:
             eff_thickness = min(desired_thickness, 0.70 * current_span)
@@ -168,7 +169,7 @@ class FlatteningMutation(MutationOperator):
                 original_offsets - np.mean(original_offsets)
             ) * compression
 
-        clearance_margin = max(1e-3, 1e-3 * avg_blmin)
+        clearance_margin = max(_CLEARANCE_MARGIN_A, _CLEARANCE_MARGIN_A * avg_blmin)
         resolved_offsets = self._resolve_normal_offsets(
             projected_positions,
             target_offsets,
@@ -179,14 +180,14 @@ class FlatteningMutation(MutationOperator):
             projected_positions + resolved_offsets[:, np.newaxis] * normal
         )
 
-        original_span = max(current_span, 1e-12)
+        original_span = max(current_span, _NORM_EPS)
         flattened_span = float(np.ptp(resolved_offsets))
         flatten_ratio = flattened_span / original_span
         rms_displacement = (
             np.linalg.norm(candidate_positions - positions)
             / max(1, len(positions)) ** 0.5
         )
-        score = flatten_ratio + 0.15 * (rms_displacement / max(avg_blmin, 1e-12))
+        score = flatten_ratio + 0.15 * (rms_displacement / max(avg_blmin, _NORM_EPS))
         return score, candidate_positions
 
     def mutate(self, atoms: Atoms) -> Atoms | None:

@@ -12,23 +12,32 @@ from ase.build import fcc111
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import get_testing_params, get_ts_search_params
-from scgo.runner_api import run_go_ts_campaign, run_ts_campaign, run_ts_search
+from scgo.runner_api import (
+    run_go_ts,
+    run_go_ts_campaign,
+    run_ts_campaign,
+    run_ts_search,
+)
 from scgo.runner_composition import _as_composition, parse_composition_arg
 from scgo.runner_params import (
     _copy_params,
+    _open_go_system,
     _optimizer_write_timing_json_enabled,
     _prepare_run_go_context,
     _prepare_run_go_ts_context,
     _prepare_run_ts_search_context,
     _resolve_go_params,
-    _resolve_surface_config,
-    _with_surface_on_params,
     format_completion_details,
     resolve_workflow_seed,
 )
 from scgo.runner_ts import _run_go_ts_pipeline
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.system_types import AdsorbateDefinition, SystemType
+from scgo.system_types import (
+    AdsorbateDefinition,
+    SystemType,
+    resolve_connectivity_factor,
+)
+from scgo.system_types.policy import resolve_and_validate_surface_config
 from scgo.ts_search.transition_state_run import run_transition_state_campaign
 from scgo.utils.validation import as_int_like
 from tests.helpers import capture_logger_records
@@ -152,17 +161,25 @@ def test_optimizer_write_timing_json_enabled() -> None:
     )
 
 
-def test_with_surface_on_params() -> None:
+def test_open_go_system_surface_config_validation() -> None:
     cfg = _pt111()
-    out = _with_surface_on_params({"optimizer_params": {"ga": {}}}, surface_config=cfg)
-    assert out["surface_config"] is cfg
+    st, resolved = _open_go_system(
+        system_type="surface_cluster",
+        surface_config=cfg,
+        params={"optimizer_params": {"ga": {}}},
+        context="run_go",
+    )
+    assert st == "surface_cluster"
+    assert resolved is cfg
     other = SurfaceSystemConfig(
         slab=cfg.slab.copy(), fix_all_slab_atoms=True, name="other_surface"
     )
-    with pytest.raises(SCGOValidationError, match="must match"):
-        _with_surface_on_params(
-            {"surface_config": cfg, "optimizer_params": {"ga": {}}},
+    with pytest.raises(SCGOValidationError, match="disagree"):
+        _open_go_system(
+            system_type="surface_cluster",
             surface_config=other,
+            params={"surface_config": cfg, "optimizer_params": {"ga": {}}},
+            context="run_go",
         )
 
 
@@ -322,7 +339,7 @@ def test_composition_parsing_edge_cases() -> None:
 
     with pytest.raises(
         SCGOValidationError,
-        match="composition list must contain only string element symbols",
+        match="composition must contain only string element symbols",
     ):
         _as_composition([78, 78])  # type: ignore[list-item]
 
@@ -330,9 +347,108 @@ def test_composition_parsing_edge_cases() -> None:
 def test_resolve_surface_config_rejects_invalid_type() -> None:
     """Non-SurfaceSystemConfig params['surface_config'] must raise SCGOValidationError."""
     with pytest.raises(SCGOValidationError, match="SurfaceSystemConfig"):
-        _resolve_surface_config(None, {"surface_config": "not_a_config"})
+        resolve_and_validate_surface_config(
+            "surface_cluster",
+            [("params['surface_config']", "not_a_config")],
+        )
     with pytest.raises(SCGOValidationError, match="SurfaceSystemConfig"):
-        _resolve_surface_config(_pt111(), {"surface_config": 123})
+        resolve_and_validate_surface_config(
+            "surface_cluster",
+            [("surface_config", _pt111()), ("params['surface_config']", 123)],
+        )
+
+
+def test_resolve_go_params_validates_top_level_keys_rng_and_slot_mappings(
+    tmp_path: Path,
+) -> None:
+    """run_go_ts / _resolve_go_params reject bad top-level keys, slot rng, and non-Mapping slots."""
+    with pytest.raises(SCGOValidationError, match="Unexpected parameter keys"):
+        run_go_ts(
+            "Pt2",
+            go_params={"calculator": "EMT", "typo_top_level_key": 1},
+            ts_params=_emt_ts_params(),
+            output_dir=tmp_path,
+            verbosity=0,
+            system_type="gas_cluster",
+        )
+    with pytest.raises(SCGOValidationError, match='"rng" should not be in params'):
+        run_go_ts(
+            "Pt2",
+            go_params={"calculator": "EMT", "optimizer_params": {"ga": {"rng": 1}}},
+            ts_params=_emt_ts_params(),
+            output_dir=tmp_path,
+            verbosity=0,
+            system_type="gas_cluster",
+        )
+    with pytest.raises(SCGOValidationError, match="must be a mapping"):
+        _resolve_go_params({"calculator": "EMT", "optimizer_params": {"ga": None}})
+    with pytest.raises(SCGOValidationError, match="must be a mapping"):
+        _resolve_go_params({"calculator": "EMT", "optimizer_params": "bad"})
+
+
+def test_go_ts_pipeline_inherits_connectivity_factor_and_forwards_user_params(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """run_go_ts inherits go_params['connectivity_factor'] into TS and forwards _user_params."""
+    captured_go: dict[str, Any] = {}
+    captured_ts: dict[str, Any] = {}
+
+    def _fake_go_trials(*args: Any, **kwargs: Any) -> list[Any]:
+        captured_go.update(kwargs)
+        return []
+
+    def _fake_ts_search(*args: Any, **kwargs: Any) -> list[Any]:
+        captured_ts.update(kwargs)
+        return []
+
+    monkeypatch.setattr("scgo.runner_ts._run_go_trials", _fake_go_trials)
+    monkeypatch.setattr("scgo.runner_ts._ts_search", _fake_ts_search)
+
+    user_go = {"calculator": "EMT", "connectivity_factor": 1.45}
+    run_go_ts(
+        "Pt2",
+        go_params=user_go,
+        ts_params=_emt_ts_params(),
+        output_dir=tmp_path,
+        verbosity=0,
+        system_type="gas_cluster",
+        log_summary=False,
+    )
+    assert captured_go["_has_user_params"] is True
+    assert captured_go["_user_params"] == user_go
+    assert captured_ts["connectivity_factor"] == resolve_connectivity_factor(1.45)
+
+
+def test_run_ts_campaign_exc_info_respects_verbosity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """run_ts_campaign only attaches exc_info tracebacks when verbosity >= 2."""
+    monkeypatch.setattr(
+        "scgo.runner_ts._ts_search",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    with capture_logger_records("scgo.runner_ts") as rec_v1:
+        res_v1 = run_ts_campaign(
+            ["Pt2"],
+            ts_params=_emt_ts_params(),
+            output_dir=tmp_path,
+            verbosity=1,
+            system_type="gas_cluster",
+        )
+    assert res_v1 == {"Pt2": []}
+    err_v1 = [r for r in rec_v1 if r.levelname == "ERROR"]
+    assert err_v1 and not err_v1[0].exc_info
+
+    with capture_logger_records("scgo.runner_ts") as rec_v2:
+        run_ts_campaign(
+            ["Pt2"],
+            ts_params=_emt_ts_params(),
+            output_dir=tmp_path,
+            verbosity=2,
+            system_type="gas_cluster",
+        )
+    err_v2 = [r for r in rec_v2 if r.levelname == "ERROR"]
+    assert err_v2 and bool(err_v2[0].exc_info)
 
 
 # ---------------------------------------------------------------------------

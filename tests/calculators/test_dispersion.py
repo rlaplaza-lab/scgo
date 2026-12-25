@@ -18,17 +18,17 @@ from scgo.calculators.dispersion import (
 from scgo.exceptions import SCGOValidationError
 
 
-def test_matpes_default_dispersion_is_r2scan():
-    assert resolve_mace_dispersion_xc(MATPES_R2SCAN_MODEL) == R2SCAN_DISPERSION_XC
-
-
-def test_other_mace_models_default_to_no_dispersion():
-    assert resolve_mace_dispersion_xc("mace_mp_small") is None
-    assert resolve_mace_dispersion_xc("mace_off_small") is None
-
-
-def test_explicit_none_disables_matpes_dispersion():
-    assert resolve_mace_dispersion_xc(MATPES_R2SCAN_MODEL, None) is None
+@pytest.mark.parametrize(
+    ("model_name", "dispersion_xc", "expected"),
+    [
+        (MATPES_R2SCAN_MODEL, DISPERSION_UNSET, R2SCAN_DISPERSION_XC),
+        ("mace_mp_small", DISPERSION_UNSET, None),
+        ("mace_off_small", DISPERSION_UNSET, None),
+        (MATPES_R2SCAN_MODEL, None, None),
+    ],
+)
+def test_resolve_mace_dispersion_xc(model_name, dispersion_xc, expected):
+    assert resolve_mace_dispersion_xc(model_name, dispersion_xc) == expected
 
 
 def test_r2scan_dispersion_rejected_for_other_mace_models():
@@ -36,45 +36,26 @@ def test_r2scan_dispersion_rejected_for_other_mace_models():
         resolve_mace_dispersion_xc("mace_mp_small", R2SCAN_DISPERSION_XC)
 
 
-def test_supplied_torchsim_model_is_not_wrapped_unless_asked():
+@pytest.mark.parametrize(
+    ("model_kind", "mace_model_name", "supplied_model", "expected"),
+    [
+        ("mace", MATPES_R2SCAN_MODEL, True, None),
+        ("mace", MATPES_R2SCAN_MODEL, False, R2SCAN_DISPERSION_XC),
+        ("mace", "mace_mp_small", False, None),
+        ("fairchem", MATPES_R2SCAN_MODEL, False, None),
+    ],
+)
+def test_resolve_relaxer_dispersion_xc(
+    model_kind, mace_model_name, supplied_model, expected
+):
     assert (
         resolve_relaxer_dispersion_xc(
-            model_kind="mace",
-            mace_model_name=MATPES_R2SCAN_MODEL,
+            model_kind=model_kind,
+            mace_model_name=mace_model_name,
             dispersion_xc=DISPERSION_UNSET,
-            supplied_model=True,
+            supplied_model=supplied_model,
         )
-        is None
-    )
-
-
-def test_relaxer_default_loads_r2scan_only_for_matpes():
-    assert (
-        resolve_relaxer_dispersion_xc(
-            model_kind="mace",
-            mace_model_name=MATPES_R2SCAN_MODEL,
-            dispersion_xc=DISPERSION_UNSET,
-            supplied_model=False,
-        )
-        == R2SCAN_DISPERSION_XC
-    )
-    assert (
-        resolve_relaxer_dispersion_xc(
-            model_kind="mace",
-            mace_model_name="mace_mp_small",
-            dispersion_xc=DISPERSION_UNSET,
-            supplied_model=False,
-        )
-        is None
-    )
-    assert (
-        resolve_relaxer_dispersion_xc(
-            model_kind="fairchem",
-            mace_model_name=MATPES_R2SCAN_MODEL,
-            dispersion_xc=DISPERSION_UNSET,
-            supplied_model=False,
-        )
-        is None
+        == expected
     )
 
 
@@ -292,6 +273,20 @@ def test_mace_calculate_augments_cached_results_for_any_property_call_order():
     assert a2.get_potential_energy() == pytest.approx(-10.0 + d3_e)
     np.testing.assert_allclose(a2.get_forces(), 1.0 + d3_f)
 
+    # Energy-only inner calculator: do not fabricate a missing forces key.
+    class _EnergyOnlyInner(Calculator):
+        implemented_properties = ["energy"]
+
+        def calculate(self, atoms=None, properties=None, system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            self.results = {"energy": -10.0}
+
+    calc_e = _make_stub_mace()
+    calc_e._install_inner(_EnergyOnlyInner())
+    calc_e.calculate(a2, properties=["energy"])
+    assert calc_e.results["energy"] == pytest.approx(-10.0 + d3_e)
+    assert "forces" not in calc_e.results
+
 
 def test_torchsim_mace_model_name_none_falls_back_to_matpes_r2scan() -> None:
     """F10: explicit model_name=None or '' falls back to MATPES_R2SCAN_MODEL."""
@@ -366,3 +361,42 @@ def test_r2scan_d3_hessian_tail_chunk_oom_backoff(
             atoms, _OomModel(lambda _i, n: n == 1), delta=1e-2, chunk_size=5
         )
     assert seen_chunks.count(1) == 1
+
+
+def test_r2scan_d3_hessian_releases_cuda_vram_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-OOM failure on CUDA still runs ``release_gpu_memory`` in ``finally``."""
+    import torch
+    import torch_sim as ts
+    from ase import Atoms
+
+    from scgo.calculators import dispersion as disp
+
+    released: list[object] = []
+
+    def _record_release(*, device: object = None) -> str:
+        released.append(device)
+        return ""
+
+    monkeypatch.setattr(disp, "release_gpu_memory", _record_release)
+
+    class _CudaErrorModel:
+        device = "cuda:0"
+        dtype = torch.float64
+
+        def __call__(self, _state: object) -> dict[str, object]:
+            raise RuntimeError("kernel failure")
+
+    # Initialize state on CPU even though model reports cuda:0.
+    real_init = ts.initialize_state
+    monkeypatch.setattr(
+        ts,
+        "initialize_state",
+        lambda atoms, _dev, dt: real_init(atoms, torch.device("cpu"), dt),
+    )
+    with pytest.raises(RuntimeError, match="kernel failure"):
+        disp.r2scan_d3_hessian(
+            Atoms("H", positions=[[0.0, 0.0, 0.0]]), _CudaErrorModel()
+        )
+    assert released == ["cuda:0"]

@@ -28,7 +28,6 @@ from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
-    infer_model_name_from_calculator,
     package_version_at_least,
 )
 
@@ -316,13 +315,6 @@ class UPET(InnerDelegatingCalculator):
         return compute_metatomic_analytical_hessian(self._hessian_mm, clean)
 
 
-def infer_upet_model_name_from_calculator(calculator: Calculator) -> str | None:
-    """Return the UPET model identifier from an ASE calculator, if known."""
-    return infer_model_name_from_calculator(
-        calculator, prefixes=("UPET-",), strip_version_suffix=True
-    )
-
-
 def _unwrap_metatomic_ase_calculator(calc: object) -> object | None:
     """Return the first calculator in the chain that exposes a ``model``.
 
@@ -409,33 +401,36 @@ def try_extract_torchsim_model_from_upet_calculator(
 def _compute_metatomic_raw_hessian(
     metatomic_model: Any,
     atoms: Atoms,
+    *,
+    torch_mod: Any,
+    system_cls: Any,
+    sdp_backend: Any,
+    sdpa_kernel_fn: Any,
 ) -> np.ndarray:
     """Evaluate raw ``(3N, 3N)`` Hessian in its own frame so all GPU tensors drop on return."""
-    import torch
-    from metatomic.torch import System  # type: ignore
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
     model_device = metatomic_model._device
     model_dtype = metatomic_model._dtype
-    pos_t = torch.tensor(
+    pos_t = torch_mod.tensor(
         atoms.get_positions(),
         dtype=model_dtype,
         device=model_device,
         requires_grad=True,
     )
-    types_t = torch.tensor(atoms.numbers, dtype=torch.int32, device=model_device)
-    pbc_t = torch.tensor(
-        [bool(x) for x in atoms.pbc], dtype=torch.bool, device=model_device
+    types_t = torch_mod.tensor(
+        atoms.numbers, dtype=torch_mod.int32, device=model_device
     )
-    cell_raw = torch.tensor(
+    pbc_t = torch_mod.tensor(
+        [bool(x) for x in atoms.pbc], dtype=torch_mod.bool, device=model_device
+    )
+    cell_raw = torch_mod.tensor(
         np.asarray(atoms.cell.array), dtype=model_dtype, device=model_device
     )
     cell_t = (cell_raw * pbc_t.unsqueeze(-1)).contiguous()
 
     # PyTorch Flash/Efficient SDPA kernels do not implement double-backward;
     # SDPBackend.MATH provides exact second derivatives on both CUDA and CPU.
-    with torch.enable_grad(), sdpa_kernel(SDPBackend.MATH):
-        sys_obj = System(positions=pos_t, types=types_t, cell=cell_t, pbc=pbc_t)
+    with torch_mod.enable_grad(), sdpa_kernel_fn(sdp_backend.MATH):
+        sys_obj = system_cls(positions=pos_t, types=types_t, cell=cell_t, pbc=pbc_t)
         [sys_obj] = metatomic_model._nl_calculators.compute(systems=[sys_obj])
         outs = metatomic_model._model(
             systems=[sys_obj],
@@ -447,7 +442,7 @@ def _compute_metatomic_raw_hessian(
             e_val = outs[metatomic_model._energy_key].block().values.sum()
             if not e_val.requires_grad:
                 return np.zeros((n_dof, n_dof), dtype=np.float64)
-            (g1,) = torch.autograd.grad(
+            (g1,) = torch_mod.autograd.grad(
                 e_val, pos_t, create_graph=True, allow_unused=True
             )
             if g1 is None or not g1.requires_grad:
@@ -459,13 +454,13 @@ def _compute_metatomic_raw_hessian(
             grad1 = (-f_nc).reshape(-1)
             if not grad1.requires_grad:
                 return np.zeros((n_dof, n_dof), dtype=np.float64)
-        rows: list[torch.Tensor] = []
-        zero_row = torch.zeros(n_dof, dtype=model_dtype, device=model_device)
+        rows: list[Any] = []
+        zero_row = torch_mod.zeros(n_dof, dtype=model_dtype, device=model_device)
         for idx in range(n_dof):
             if not grad1[idx].requires_grad:
                 rows.append(zero_row)
                 continue
-            (g_row,) = torch.autograd.grad(
+            (g_row,) = torch_mod.autograd.grad(
                 grad1[idx],
                 pos_t,
                 retain_graph=(idx < n_dof - 1),
@@ -473,7 +468,7 @@ def _compute_metatomic_raw_hessian(
                 allow_unused=True,
             )
             rows.append(zero_row if g_row is None else g_row.detach().reshape(-1))
-        return torch.stack(rows, dim=0).detach().cpu().numpy()
+        return torch_mod.stack(rows, dim=0).detach().cpu().numpy()
 
 
 def compute_metatomic_analytical_hessian(
@@ -482,9 +477,9 @@ def compute_metatomic_analytical_hessian(
 ) -> np.ndarray:
     """Compute analytical ``(3N, 3N)`` Hessian (eV/Å²) directly on a ``MetatomicModel``."""
     try:
-        import metatomic.torch  # noqa: F401  # type: ignore
-        import torch  # noqa: F401
-        from torch.nn.attention import SDPBackend, sdpa_kernel  # noqa: F401
+        import torch
+        from metatomic.torch import System  # type: ignore
+        from torch.nn.attention import SDPBackend, sdpa_kernel
     except ImportError as e:
         raise SCGOConfigurationError(_MISSING_UPET_MSG) from e
 
@@ -495,7 +490,14 @@ def compute_metatomic_analytical_hessian(
     ensure_metatomic_torchsim_compat()
     atomistic_mod = getattr(metatomic_model, "_model", None)
     return evaluate_analytical_hessian(
-        lambda: _compute_metatomic_raw_hessian(metatomic_model, atoms),
+        lambda: _compute_metatomic_raw_hessian(
+            metatomic_model,
+            atoms,
+            torch_mod=torch,
+            system_cls=System,
+            sdp_backend=SDPBackend,
+            sdpa_kernel_fn=sdpa_kernel,
+        ),
         n,
         device=metatomic_model._device,
         modules_to_zero_grad=(atomistic_mod,) if atomistic_mod is not None else (),

@@ -298,3 +298,39 @@ def test_mark_final_minima_skips_unrelaxed_only_and_clears_stale_tags(
         assert bool(rel_row.get("final_unique_minimum")) is True
         assert rel_row.get("final_rank") is None
         assert rel_row.get("final_written") is None
+
+
+def test_mark_final_minima_empty_db_paths_and_missing_paths_no_orphan(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    """Explicit db_paths=[] must not fall back to discovery; missing paths must not create files."""
+    run_id = "run_20260101_000000_000001"
+    run_dir = tmp_path / run_id
+    run_dir.mkdir()
+    existing_db = run_dir / "ga_go.db"
+    with connect(str(existing_db)) as db:
+        db.write(
+            pt2_atoms,
+            relaxed=True,
+            key_value_pairs={"run_id": run_id, "raw_score": -1.0, "final_id": "fid-1"},
+        )
+    stamp_db(existing_db)
+
+    tagged = pt2_atoms.copy()
+    set_tags(tagged, run_id=run_id)
+    info = [{"atoms": tagged, "final_id": "fid-1", "rank": 1, "final_written": "a.xyz"}]
+
+    # Explicit empty list must NOT fall back to discovering existing_db.
+    empty_summary = mark_final_minima_in_db(info, base_dir=tmp_path, db_paths=[])
+    assert empty_summary["rows_updated"] == 0
+    assert empty_summary["dbs_touched"] == 0
+    with connect(str(existing_db)) as db:
+        assert not next(db.select()).key_value_pairs.get("final_unique_minimum")
+
+    # Missing path in db_paths must be skipped without creating an orphan SQLite file.
+    missing_db = tmp_path / "does_not_exist.db"
+    missing_summary = mark_final_minima_in_db(
+        info, base_dir=tmp_path, db_paths=[missing_db]
+    )
+    assert missing_summary["rows_updated"] == 0
+    assert not missing_db.exists()

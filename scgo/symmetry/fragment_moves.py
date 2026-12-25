@@ -101,8 +101,9 @@ def _solve_clash_free_linear_step(
     t_hi = float(max_t)
     if t_lo > t_hi + 1e-12:
         return None
+    t_lo = min(t_lo, t_hi)
     if n < 2:
-        return min(t_lo, t_hi) if not prefer_max else t_hi
+        return t_hi if prefer_max else t_lo
 
     _radii, iu, ju, r_sum = pair_radii_and_sums(zs)
     dx = x0[iu] - x0[ju]
@@ -136,20 +137,19 @@ def _solve_clash_free_linear_step(
                 if float(hi_i) > t_lo and float(lo_i) < t_hi:
                     forbidden.append((max(t_lo, float(lo_i)), min(t_hi, float(hi_i))))
 
+    eps = 1e-6
     forbidden.sort()
     allowed: list[tuple[float, float]] = []
-    cursor = min(t_lo, t_hi)
-    end_blocked = False
+    cursor = t_lo
     for f_lo, f_hi in forbidden:
-        if f_hi >= t_hi - 1e-12:
-            end_blocked = True
-        if f_lo > cursor + 1e-9:
-            safe_hi = max(cursor, f_lo - 1e-6)
-            if safe_hi >= cursor:
-                allowed.append((cursor, safe_hi))
-        cursor = max(cursor, f_hi)
-    if not end_blocked and t_hi >= cursor - 1e-9:
-        allowed.append((cursor, max(cursor, t_hi)))
+        safe_hi = min(t_hi, f_lo - eps)
+        if safe_hi >= cursor:
+            allowed.append((cursor, safe_hi))
+        cursor = max(cursor, f_hi + eps)
+        if cursor > t_hi:
+            break
+    if cursor <= t_hi:
+        allowed.append((cursor, t_hi))
 
     if not allowed:
         return None
@@ -590,19 +590,43 @@ def mutate_core_operators(
     probed_candidates = candidates[:_MAX_SUBGROUP_PROBES]
 
     pos = np.asarray(atoms.get_positions()[start:end], dtype=np.float64)
-    scored: list[tuple[int, str, Any, list[int], list]] = []
+    # Score candidate subgroups on the existing analysis without re-running
+    # molsymm.analyze; only build fragmentation for the top-2 chosen subgroups.
+    scored: list[tuple[int, str]] = []
     for chosen in probed_candidates:
-        sub = try_molsymm_analysis_for_core(
-            atoms,
-            n_slab=n_slab,
-            n_core=n_core,
-            adsorbate_definition=adsorbate_definition,
-            tol=tol,
-            point_group=chosen,
-        )
-        if sub is None:
+        try:
+            asmbl = analysis.subgroup_assembly(chosen)
+        except RuntimeError:
             continue
-        sub_analysis, _, _ = sub
+        movable_count = sum(
+            1 for axes in asmbl.free_axes if len(orthonormal_free_basis(axes)) > 0
+        )
+        if movable_count > 0:
+            scored.append((movable_count, chosen))
+    if not scored:
+        return None
+    scored.sort(key=lambda t: t[0], reverse=True)
+
+    zs_sub = _atomic_numbers_from_atoms(atoms[start:end])
+    for rank, (_score, chosen) in enumerate(scored[:2]):
+        if rank == 0:
+            try:
+                _select_point_group_on_analysis(analysis, chosen)
+                sub_analysis = analysis
+            except SCGOValidationError:
+                continue
+        else:
+            sub = try_molsymm_analysis_for_core(
+                atoms,
+                n_slab=n_slab,
+                n_core=n_core,
+                adsorbate_definition=adsorbate_definition,
+                tol=tol,
+                point_group=chosen,
+            )
+            if sub is None:
+                continue
+            sub_analysis = sub[0]
         try:
             frag = sub_analysis.fragmentation()
         except RuntimeError:
@@ -614,15 +638,8 @@ def mutate_core_operators(
             for i, axes in enumerate(free_axes[: len(reps)])
             if len(orthonormal_free_basis(axes)) > 0
         ]
-        if reps and movable:
-            scored.append((len(movable), chosen, frag, movable, free_axes))
-    if not scored:
-        return None
-    scored.sort(key=lambda t: t[0], reverse=True)
-
-    zs_sub = _atomic_numbers_from_atoms(atoms[start:end])
-    for _score, chosen, frag, movable, free_axes in scored[:2]:
-        reps = [int(i) for i in frag.representatives]
+        if not reps or not movable:
+            continue
         site = max(
             movable,
             key=lambda i: len(orthonormal_free_basis(free_axes[i])),

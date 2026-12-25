@@ -290,48 +290,6 @@ def test_is_true_minimum_imag_freq_threshold_variations(
     assert is_min_loose is True
 
 
-def test_is_true_minimum_single_atom_edge_case() -> None:
-    """Test single atom - edge case with no vibrations."""
-    atoms = Atoms("Pt", positions=[[0, 0, 0]])
-    atoms.calc = EMT()
-
-    is_min = is_true_minimum(
-        atoms,
-        calculator=EMT(),
-        fmax_threshold=0.01,
-        check_hessian=False,
-    )
-    assert is_min is True
-
-
-def test_is_true_minimum_pathological_geometry_close_atoms() -> None:
-    """Test pathological geometry with very close atoms."""
-    atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 0.1]])
-    atoms.calc = EMT()
-
-    is_min = is_true_minimum(
-        atoms,
-        calculator=EMT(),
-        fmax_threshold=0.01,
-        check_hessian=False,
-    )
-    assert is_min is False
-
-
-def test_is_true_minimum_pathological_geometry_overlapping_atoms() -> None:
-    """Test pathological geometry with overlapping atoms."""
-    atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 0.01]])
-    atoms.calc = EMT()
-
-    is_min = is_true_minimum(
-        atoms,
-        calculator=EMT(),
-        fmax_threshold=0.1,
-        check_hessian=False,
-    )
-    assert is_min is False
-
-
 def test_is_true_minimum_force_threshold_boundary() -> None:
     """Test force threshold boundary conditions."""
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.0]])

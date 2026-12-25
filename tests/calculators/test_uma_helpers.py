@@ -7,25 +7,20 @@ from typing import Any, cast
 import pytest
 
 
-def test_uma_class_is_ase_calculator() -> None:
+def test_uma_class_and_registry() -> None:
     from ase.calculators.calculator import Calculator
 
-    from scgo.calculators.uma_helpers import UMA
-
-    assert issubclass(UMA, Calculator)
-
-
-def test_get_calculator_class_uma() -> None:
+    from scgo.calculators.uma_helpers import _MISSING_FAIRCHEM_MSG, UMA
     from scgo.utils.run_helpers import get_calculator_class
 
-    cls = get_calculator_class("UMA")
-    assert cls.__name__ == "UMA"
+    assert issubclass(UMA, Calculator)
+    assert get_calculator_class("UMA") is UMA
+    assert "[upet]" in _MISSING_FAIRCHEM_MSG
 
 
 @pytest.mark.requires_uma
 def test_get_default_uma_params(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("fairchem.core")
-    pytest.importorskip("torch_sim")
     import torch
 
     from scgo.calculators import torchsim_helpers as th
@@ -168,9 +163,18 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro() -> No
     )
     with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
         model = uh.try_extract_torchsim_model_from_uma_calculator(calc_batch)
+        model2 = uh.try_extract_torchsim_model_from_uma_calculator(calc_batch)
 
     assert isinstance(model, FakeFairChemModel)
+    assert type(model) is type(model2)  # lru_cache prevents per-call subclass leaks
+    assert model.predictor is predictor
+    assert model.task_name == "oc25"
+    assert model._compute_forces is True
     assert model._device == torch.device("cpu")
+
+    calc_missing: Any = SimpleNamespace(_inner=SimpleNamespace())
+    with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
+        assert uh.try_extract_torchsim_model_from_uma_calculator(calc_missing) is None
 
     calc_default: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
@@ -252,7 +256,6 @@ def test_fairchem_model_shell_returns_none_on_broken_predictor() -> None:
 
 def test_fairchem_relaxer_populates_omol_spin_and_explicit_charge_spin() -> None:
     """FairChem SimState prep must default omol spin=1 and forward atoms.info charge/spin."""
-    pytest.importorskip("torch_sim")
     import torch
     from ase import Atoms
     from torch_sim.models.interface import ModelInterface
@@ -500,6 +503,16 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
     out2 = shell.get_hessian(h2, dtype="float64")
     assert built_dtypes == ["float64"]
     np.testing.assert_allclose(out1, out2)
+
+    # Switching dtype evicts prior cached Hessian calculator (capped to 1 dtype).
+    shell.get_hessian(h2, dtype="float32")
+    assert built_dtypes == ["float64", "float32"]
+    assert list(shell._hessian_calcs) == ["float32"]
+
+    # reset() clears cached Hessian calculators.
+    shell._inner = None
+    shell.reset()
+    assert shell._hessian_calcs == {}
 
     # Verify real build_uma_hessian_calculator InferenceSettings & missing-dep error.
     import sys

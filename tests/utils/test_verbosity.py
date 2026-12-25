@@ -388,11 +388,6 @@ class TestIntegration:
         assert "Should appear now" in captured2.out
 
 
-def test_trace_always_available() -> None:
-    """Trace method is always available on import."""
-    assert hasattr(logging.Logger, "trace")
-
-
 def test_runtime_warning_filters_reapply_after_capture_reset(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

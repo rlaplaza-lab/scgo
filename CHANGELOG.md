@@ -429,6 +429,80 @@
     enforced ``not benchmark`` on custom GPU markers, added ``uma`` to
     ``modal-gpu.yml`` suite options, tightened vacuous/leaky tests, and avoided
     eager weight downloads in fast CPU suites.
+- **Pre-v1.0.0 deep audit, bug fixes, fallback removals & complexity reduction**:
+  - **Calculators & TorchSim (`calculators/`)**: Isolated non-finite positions
+    and forces per bond in ``TorchSimFixBondLengths`` (preventing batch-wide
+    SHAKE/RATTLE projection zeroing), generalized ``finalize_analytical_hessian``
+    to average 4D MACE committee Hessians, replaced invalid ``dt_min`` with
+    ``alpha_start``/``fire_flavor`` in TorchSim FIRE NEB, disabled MPS for
+    UMA/UPET in ``TorchSimBatchRelaxer``, cached ``_BorrowedFairChemModel``
+    subclasses and evicted UMA Hessian caches in ``reset()``, wrapped
+    ``r2scan_d3_hessian`` cleanup in ``try/finally``, hardened
+    ``normalize_pbc_tensor`` / ``_complete_cell`` / ``collect_ase_fixbondlengths``
+    / ``AseBatchRelaxer``, removed 8 circular ``TorchSimBatchRelaxer``
+    passthrough wrappers and 1-line ``infer_*`` wrappers, and dropped dead
+    ``uma_helpers`` fallbacks.
+  - **TS search & NEB (`ts_search/`, `pair_selection_defaults.py`)**: Forwarded
+    reference endpoint energies on CPU geometry backfill so symmetry-copy and
+    endpoint-drift vetoes remain active, prevented ``_image_has_cached_forces``
+    from triggering live ASE force evaluations, fixed nested SQLite
+    ``database_retry`` inside ``_persist_canonical_ts_entry`` transactions,
+    failed closed on missing ``freeze_core_geometry`` in checkpoints and
+    guarded corrupt scalar metadata, unwrapped PBC-straddling fragments in
+    ``_match_adsorbate_fragments_by_com``, guarded planar/collinear >=5-atom
+    scaffolds in ``_minimally_rigid_scaffold_edges``, pruned stale
+    ``final_unique_ts/*.xyz`` on 0-TS reruns, fixed parallel NEB per-pair
+    timing division, dropped pre-v1.0.0 legacy checkpoint fallbacks and 12 dead
+    exception re-raise clauses, and unified post-NEB finalization and geometry
+    screening across serial and parallel backends.
+  - **Surface, cluster-adsorbate & system types (`surface/`, `cluster_adsorbate/`, `system_types/`)**:
+    Fixed single rigid triple-bonded fragment (``N2``/``CO``) intra-fragment
+    self-clash masking in deposition, aligned empty-core multi-fragment
+    validation across ``surface_cluster_adsorbate`` and gas phase, unioned
+    mobile and 2-layer registry support indices in ``dedup_geometry`` so
+    1-layer relaxed slabs preserve fcc/hcp and Bernal α/β site distinction,
+    fixed multi-step supercell exposed top-layer detection in
+    ``slab_exposed_top_layer_indices``, passed full slabs to
+    ``resolve_slab_stacking_cutoff`` in ``FragmentRepositionMutation``,
+    protected cached surface-site arrays, inherited periodic cell/pbc from
+    ``clash_atoms`` in ``place_fragment_on_cluster``, unified core-seeded batch
+    execution and deposit validation policy (breaking the ``surface.validation``
+    ↔ ``system_types.validation`` cycle), and deduplicated fragment-anchor
+    validators.
+  - **Initialization & symmetry (`initialization/`, `symmetry/`)**: Enforced
+    GA ``blmin`` steric floor in ``_try_strategies_in_order``, excluded failed
+    ``template_index`` from fallback redraws, fixed total clash count reporting
+    in ``get_structure_diagnostics``, fixed ``total_target`` off-by-one and
+    empty-target seed cleaning in ``random_spherical.py``, fixed fractional
+    rounding overflow in ``_apportion_bounded_targets``, added ``cuboctahedron``
+    size guards, registered ``atexit`` cache cleanup for ``_cotton_group_data``,
+    made ``_same_centered_seed`` rotation/permutation-invariant, allowed
+    exact-size centered seeds in ``combine_seeds_symmetric``, passed
+    ``blmin_ratio=None`` on ``C1`` assembly, fixed linear-step right-boundary
+    epsilon, guarded origin atoms in ``dinfh_inversion_pairs``, used polar
+    ``center_a`` in representative projection, unified isotropic rescaling via
+    ``feasible_isotropic_scale``, and removed the legacy ``SubgroupAssembly``
+    mono-metal polyhedron fallback and redundant validation/hashing passes.
+  - **Algorithms, GA patches, database, metadata, runners, presets & utils**:
+    Fixed ``_post_process_ga_mutant`` discarding ``_CONNECTIVITY_CHECKED_KEY``,
+    inverted ``check_connectivity_proj`` in ``BreathingMutation`` /
+    ``_rescue_best_candidate``, ``bh_go`` constraint JSON persistence /
+    frozen-core adsorbate dragging / post-relax ``_shrink_dr()``,
+    ``PermutationMutation`` ``blmin=None`` early abort, ``unrelaxed_drained``
+    clobbering, ``run_go_ts`` top-level key & ``optimizer_params`` validation,
+    MatPES ``dispersion_xc`` leakage on non-MatPES MACE models in
+    ``get_ts_search_params``, ``connectivity_factor`` inheritance in
+    ``_run_go_ts_pipeline``, ``mark_final_minima_in_db`` empty/missing
+    ``db_paths`` handling, symlinked ``base_dir`` resolution in
+    ``resolve_run_id_from_db_path``, XYZ ``run_id`` backfill ordering, registry
+    filename matching in ``discover_db_files``, ``canonicalize_relaxed_for_storage``
+    with ``surface_mode=True, n_slab=0``, ``filter_unique_minima`` with untagged
+    ``EnergyAndStructureComparator``, ``validate_composition`` rejecting dummy
+    ``"X"``, ``initialize_params({"calculator_kwargs": None})``, and CUDA
+    device-index / broken-torch guards; dropped legacy DB v1 schema range, 5
+    legacy ``DROP INDEX`` DDLs, dead shims/wrappers, and consolidated campaign
+    loops, surface resolution, budget helpers, cache composition, and
+    duplicate/vacuous tests across the suite.
 - **Pre-v1.0.0 complexity reduction, module consolidation & deep audit fixes**:
   - **Module consolidation & deduplication (`utils/`, `database/`, `surface/`, `cluster_adsorbate/`, `algorithms/`, `ase_ga_patches/`, `ts_search/`)**:
     Consolidated ``BoundedLRUCache``, ``UnifiedCache``, and ``get_global_cache``

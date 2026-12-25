@@ -19,7 +19,7 @@ from scgo.metadata.atoms import set_tags
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
 from scgo.minima_search import run_trials, scgo
 from scgo.system_types import AdsorbateDefinition
-from scgo.utils.helpers import ensure_directory_exists, is_true_minimum
+from scgo.utils.helpers import is_true_minimum
 from tests.helpers import (
     assert_minima_structurally_valid,
     create_test_atoms,
@@ -512,31 +512,40 @@ class TestRunTrialsSurfaceAlignment:
     """Slab final minima are aligned to the lowest-energy minimum before write."""
 
     def test_resolve_surface_alignment_defaults(self) -> None:
+        from scgo.system_types import get_system_policy
+
         kwargs = main_mod._resolve_surface_alignment_kwargs(
-            {"system_type": "surface_cluster", "surface_config": object()}
+            get_system_policy("surface_cluster"),
+            {"system_type": "surface_cluster", "surface_config": object()},
         )
         assert kwargs is not None
         assert kwargs["enable_cell_remap"] is True
         assert kwargs["max_lattice_shift"] == 1
 
     def test_resolve_surface_alignment_gas_returns_none(self) -> None:
+        from scgo.system_types import get_system_policy
+
         assert (
-            main_mod._resolve_surface_alignment_kwargs({"system_type": "gas_cluster"})
+            main_mod._resolve_surface_alignment_kwargs(
+                get_system_policy("gas_cluster"), {"system_type": "gas_cluster"}
+            )
             is None
         )
 
     def test_resolve_surface_alignment_reads_params(self) -> None:
         from scgo.surface.config import SurfaceSystemConfig
+        from scgo.system_types import get_system_policy
 
         slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
         cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
         kwargs = main_mod._resolve_surface_alignment_kwargs(
+            get_system_policy("surface_cluster"),
             {
                 "system_type": "surface_cluster",
                 "surface_config": cfg,
                 "neb_surface_cell_remap": False,
                 "neb_surface_max_lattice_shift": 3,
-            }
+            },
         )
         assert kwargs is not None
         assert kwargs["enable_cell_remap"] is False
@@ -778,7 +787,7 @@ class TestWriteResultsSummary:
     def test_write_results_summary_creates_file(self, tmp_path: Path) -> None:
         """Test _write_results_summary creates summary file."""
         output_dir = str(tmp_path / "summary_test")
-        ensure_directory_exists(output_dir)
+        os.makedirs(output_dir, exist_ok=True)
 
         # Create some dummy results
         atoms1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
@@ -818,7 +827,7 @@ class TestWriteResultsSummary:
     def test_write_results_summary_empty_results(self, tmp_path: Path) -> None:
         """Test _write_results_summary handles empty results."""
         output_dir = str(tmp_path / "summary_empty")
-        ensure_directory_exists(output_dir)
+        os.makedirs(output_dir, exist_ok=True)
 
         main_mod._write_results_summary(
             output_dir=output_dir,
@@ -870,7 +879,38 @@ def test_scgo_ga_delegates_to_ga_go(
     )
 
     assert called["ga"] is True
-    assert isinstance(results, list)
+    assert len(results) == 1
+    assert results[0][0] == pytest.approx(-1.0)
+    assert results[0][1].get_chemical_symbols() == ["H", "H"]
+
+
+def test_run_trials_backfills_run_id_before_xyz_filename(
+    monkeypatch: pytest.MonkeyPatch, rng: Generator, tmp_path: Path
+) -> None:
+    """Exported XYZ filename must carry the run_id even when scgo returns untagged atoms."""
+    untagged = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    monkeypatch.setattr(main_mod, "scgo", lambda **_kw: [(-2.0, untagged.copy())])
+
+    output_dir = tmp_path / "Pt2_searches"
+    run_id = "run_20260101_120000_000001"
+    minima = run_trials(
+        composition=["Pt", "Pt"],
+        global_optimizer="bh",
+        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
+        output_dir=str(output_dir),
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=False,
+        tag_final_minima=False,
+        rng=rng,
+        verbosity=0,
+        run_id=run_id,
+        clean=True,
+    )
+    assert len(minima) == 1
+    xyz_files = list((output_dir / "final_unique_minima").glob("*.xyz"))
+    assert len(xyz_files) == 1
+    assert run_id in xyz_files[0].name
+    assert "_unknown.xyz" not in xyz_files[0].name
 
 
 def test_sanitize_global_optimizer_kwargs_for_metadata_surface_config() -> None:

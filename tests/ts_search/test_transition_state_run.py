@@ -25,6 +25,7 @@ from scgo.ts_search.transition_state_run import _prioritize_adsorbate_pairs_by_i
 from scgo.utils.helpers import copy_atoms, get_cluster_formula
 from tests.helpers import capture_logger_records
 from tests.ts_search.neb_fixtures import (
+    StubNebRelaxer,
     _capture_pairing_minima,
     _gas_neb_cfg,
     _prepared_search_config,
@@ -335,7 +336,8 @@ def test_idpp_screen_threads_prominence_barrier_and_bond_tolerance(
         return (2, 0.9, 0.9)
 
     monkeypatch.setattr(
-        ts_run_mod, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
+        "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
+        lambda a, b, _cfg: (a.copy(), b.copy()),
     )
     monkeypatch.setattr(ts_run_mod, "interpolate_path", _fake_interpolate)
     monkeypatch.setattr(ts_run_mod, "validate_initial_neb_path", lambda *a, **k: None)
@@ -400,7 +402,8 @@ def test_idpp_screen_rejects_drifted_symmetry_copy(
         return [a1.copy(), a1.copy(), prod]
 
     monkeypatch.setattr(
-        ts_run_mod, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
+        "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
+        lambda a, b, _cfg: (a.copy(), b.copy()),
     )
     monkeypatch.setattr(ts_run_mod, "interpolate_path", _fake_interpolate)
     monkeypatch.setattr(ts_run_mod, "validate_initial_neb_path", lambda *a, **k: None)
@@ -497,26 +500,21 @@ def test_frozen_slab_surface_adsorbate_hop_bucket_and_inferred_pair_scoring() ->
         n_adsorbate_mobile=1,
     )
 
-    class _StubBarrierCalc(EMT):
-        def get_potential_energy(
-            self, atoms: Atoms | None = None, force_consistent: bool = False
-        ) -> float:
-            _ = force_consistent
-            assert atoms is not None
-            x, y = float(atoms.positions[-1, 0]), float(atoms.positions[-1, 1])
-            if abs(x) < 0.05 and abs(y) < 0.05:
-                return -10.0
-            if (abs(x - 2.77) < 0.05 and abs(y) < 0.05) or (
-                abs(x - 5.54) < 0.05 and abs(y - 0.5) < 0.05
-            ):
-                return -9.8
-            return -9.2
+    def _barrier_energy(atoms: Atoms) -> float:
+        x, y = float(atoms.positions[-1, 0]), float(atoms.positions[-1, 1])
+        if abs(x) < 0.05 and abs(y) < 0.05:
+            return -10.0
+        if (abs(x - 2.77) < 0.05 and abs(y) < 0.05) or (
+            abs(x - 5.54) < 0.05 and abs(y - 0.5) < 0.05
+        ):
+            return -9.8
+        return -9.2
 
     screened = _prioritize_adsorbate_pairs_by_idpp(
         [(0, 1), (0, 2)],
         [(-10.0, m0), (-9.8, m_far), (-9.8, m_near)],
         max_pairs=1,
-        calculator=_StubBarrierCalc(),
+        relaxer=StubNebRelaxer(sp_energy=_barrier_energy),
         neb_cfg=neb_cfg,
         rng=np.random.default_rng(0),
         logger=logging.getLogger("test.hop_bucket"),
@@ -568,7 +566,9 @@ def _stub_ts_pipeline(
     monkeypatch.setattr(
         ts_run_mod, "find_transition_state", _fake_find_transition_state
     )
-    monkeypatch.setattr(ts_run_mod, "save_neb_result", lambda *a, **k: None)
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *a, **k: None
+    )
     monkeypatch.setattr(
         ts_run_mod, "save_transition_state_results", lambda *a, **k: None
     )
@@ -806,8 +806,6 @@ def test_cluster_adsorbate_any_mismatch_superset_and_unwrapped_hop_bucket(
     """'any' mismatch covers restructuring bounds and unwrapped moieties skip MIC folding in hop bucketing."""
     import logging
 
-    from ase.calculators.emt import EMT
-
     from scgo.pair_selection_defaults import resolve_max_endpoint_mismatch
     from scgo.surface.config import SurfaceSystemConfig
 
@@ -852,18 +850,13 @@ def test_cluster_adsorbate_any_mismatch_superset_and_unwrapped_hop_bucket(
             prod.info["scgo_moiety_breaks_mic"] = True
         return [atom_i.copy(), mid, prod]
 
-    class _FlatSaddleCalc(EMT):
-        def get_potential_energy(
-            self, atoms: Atoms | None = None, force_consistent: bool = False
-        ) -> float:
-            _ = force_consistent
-            assert atoms is not None
-            x = float(atoms.positions[-1, 0])
-            if abs(x - 1.4) < 1e-3:
-                return -10.0
-            if abs(x - 6.0) < 1e-3 or abs(x - 3.8) < 1e-3:
-                return -9.8
-            return -9.2
+    def _flat_saddle_energy(atoms: Atoms) -> float:
+        x = float(atoms.positions[-1, 0])
+        if abs(x - 1.4) < 1e-3:
+            return -10.0
+        if abs(x - 6.0) < 1e-3 or abs(x - 3.8) < 1e-3:
+            return -9.8
+        return -9.2
 
     monkeypatch.setattr(ts_run_mod, "build_validated_neb_band_from_cfg", _fake_build)
     neb_cfg = _gas_neb_cfg(
@@ -879,7 +872,7 @@ def test_cluster_adsorbate_any_mismatch_superset_and_unwrapped_hop_bucket(
         [(0, 1), (0, 2)],
         [(-10.0, m_base), (-9.8, m_antipodal), (-9.8, m_single)],
         max_pairs=1,
-        calculator=_FlatSaddleCalc(),
+        relaxer=StubNebRelaxer(sp_energy=_flat_saddle_energy),
         neb_cfg=neb_cfg,
         rng=np.random.default_rng(0),
         logger=logging.getLogger("test.unwrapped_hop_bucket"),
@@ -887,3 +880,60 @@ def test_cluster_adsorbate_any_mismatch_superset_and_unwrapped_hop_bucket(
     )
     assert len(kept) == 1
     assert (kept[0][0], kept[0][1]) == (0, 2)
+
+
+def test_cpu_backfill_forwards_reference_energies_to_veto_drifted_symmetry_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CPU backfill with stripped symmetry-copy tags must still veto >0.1 eV endpoint drift."""
+    a0 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[10, 10, 10])
+    a1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.40]], cell=[10, 10, 10])
+    mid = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.07]], cell=[10, 10, 10])
+
+    # Prebuilt CPU-backfilled band whose aligned product had cached energy tags
+    # cleared and was marked as a symmetry copy; live calc evaluates product at
+    # -4.0 eV while canonical minimum[1][0] was -10.0 eV (6 eV drift!).
+    prod_sym = a1.copy()
+    prod_sym.info["scgo_symmetry_copy"] = True
+    prod_sym.info["scgo_band_geom_verified"] = True
+    prebuilt = {(0, 1): [a0.copy(), mid, prod_sym]}
+
+    class _DriftedCalc(EMT):
+        def get_potential_energy(
+            self, atoms: Atoms | None = None, force_consistent: bool = False
+        ) -> float:
+            _ = force_consistent
+            assert atoms is not None
+            d = float(atoms.get_distance(0, 1))
+            if abs(d - 0.74) < 0.05:
+                return -10.0
+            if abs(d - 1.40) < 0.05:
+                return -4.0
+            return -8.5
+
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
+    )
+    neb_cfg = _gas_neb_cfg(
+        neb_n_images=1,
+        neb_steps=5,
+        neb_align_endpoints=False,
+        max_endpoint_mismatch=1.5,
+        min_saddle_prominence=0.05,
+        neb_max_spurious_barrier=8.0,
+    )
+    results = ts_run_mod._run_serial_neb_search(
+        [(0, 1)],
+        [(-10.0, a0), (-10.0, a1)],
+        neb_cfg=neb_cfg,
+        run_dir=tmp_path,
+        calculator_class=_DriftedCalc,
+        calculator_kwargs={},
+        rng=np.random.default_rng(0),
+        use_torchsim=False,
+        verbosity=0,
+        prebuilt_bands=prebuilt,
+    )
+    assert len(results) == 1
+    assert results[0]["status"] == "skipped"
+    assert "symmetry copy" in str(results[0].get("error", "")).lower()

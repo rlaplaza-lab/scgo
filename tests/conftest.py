@@ -2,7 +2,6 @@
 
 import contextlib
 import logging
-import os
 import warnings
 from collections.abc import Iterator
 from typing import Any, cast
@@ -13,6 +12,8 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.utils.logging import _THIRD_PARTY_LOGGERS
+from scgo.utils.parallel_workers import _available_cpu_count
 from tests.helpers import (
     PT2_DIMER_POSITIONS,
     PT3_TRIANGLE_POSITIONS,
@@ -30,15 +31,6 @@ def _molsymm_importable() -> bool:
     except ImportError:
         return False
     return True
-
-
-def _available_cpu_count() -> int:
-    if hasattr(os, "sched_getaffinity"):
-        try:
-            return len(os.sched_getaffinity(0))
-        except OSError:
-            pass
-    return os.cpu_count() or 1
 
 
 def pytest_runtest_setup(item):
@@ -66,25 +58,7 @@ def pytest_runtest_setup(item):
         pytest.importorskip("torch_sim")
 
 
-_TRACKED_LOGGERS: tuple[str, ...] = (
-    "ase",
-    "ase.calculators",
-    "ase.optimize",
-    "torch",
-    "torch_sim",
-    "mace",
-    "tqdm",
-    "urllib3",
-    "requests",
-    "numpy",
-    "scipy",
-    "matplotlib",
-    "pandas",
-    "h5py",
-    "netCDF4",
-    "filelock",
-    "py.warnings",
-)
+_TRACKED_LOGGERS: tuple[str, ...] = (*_THIRD_PARTY_LOGGERS, "filelock", "py.warnings")
 
 
 @pytest.fixture(autouse=True)

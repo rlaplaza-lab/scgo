@@ -14,6 +14,7 @@ from scgo.calculators.dispersion import (
 )
 from scgo.calculators.torchsim_params import build_torchsim_params
 from scgo.constants import (
+    DEFAULT_BH_MOVE_FRACTION,
     DEFAULT_BINDING_PENETRATION_TOLERANCE_A,
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
@@ -23,6 +24,13 @@ from scgo.constants import (
     DEFAULT_ENERGY_GAP_CLUSTER_EV,
     DEFAULT_ENERGY_GAP_SURFACE_EV,
     DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+    DEFAULT_GA_EARLY_STOPPING_NITER,
+    DEFAULT_GA_MAX_MUTATION_PROBABILITY,
+    DEFAULT_GA_MUTATION_PROBABILITY,
+    DEFAULT_GA_OFFSPRING_FRACTION,
+    DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+    DEFAULT_GA_STAGNATION_TRIGGER,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     DEFAULT_NEB_INTERPOLATION_BOND_TOLERANCE_A,
     DEFAULT_NEB_TANGENT_METHOD,
@@ -210,6 +218,25 @@ def _get_default_params_template() -> GLOptimizerParams:
     This is a cached function to avoid recreating the large dict on every call.
     Thread-safe and immutable pattern.
     """
+    base_slot: dict[str, Any] = {
+        "optimizer": "FIRE",
+        "fmax": DEFAULT_FMAX_THRESHOLD,
+        "niter_local_relaxation": "auto",
+        "energy_tolerance": "auto",
+        "comparator_tol": DEFAULT_COMPARATOR_TOL,
+        "comparator_pair_cor_max": "auto",
+        "comparator_n_top": None,
+    }
+    fitness_slot: dict[str, Any] = {
+        **base_slot,
+        "niter": "auto",
+        "comparator_component_weights": None,
+        "comparator_cross_weight": DEFAULT_CROSS_WEIGHT,
+        "fitness_strategy": None,  # None = inherit from top-level
+        "diversity_reference_db": None,  # For diversity strategy
+        "diversity_max_references": None,  # None = inherit from top-level
+        "diversity_update_interval": None,  # None = inherit from top-level
+    }
     return {
         "validate_with_hessian": False,
         "calculator": "MACE",
@@ -235,67 +262,38 @@ def _get_default_params_template() -> GLOptimizerParams:
         "diversity_max_references": DEFAULT_DIVERSITY_MAX_REFERENCES,  # Performance limit
         "diversity_update_interval": DEFAULT_DIVERSITY_UPDATE_INTERVAL,  # Update references every N iterations/generations
         "optimizer_params": {
-            "simple": {
-                "optimizer": "FIRE",
-                "fmax": DEFAULT_FMAX_THRESHOLD,
-                "niter": 1,
-                "niter_local_relaxation": "auto",
-                "energy_tolerance": "auto",
-                "comparator_tol": DEFAULT_COMPARATOR_TOL,
-                "comparator_pair_cor_max": "auto",
-                "comparator_n_top": None,
-            },
-            "bh": {
-                "optimizer": "FIRE",
-                "temperature": "auto",
-                "fmax": DEFAULT_FMAX_THRESHOLD,
-                "niter": "auto",
-                "dr": "auto",
-                "move_fraction": 0.3,
-                "niter_local_relaxation": "auto",
-                "move_strategy": "random",
-                "deduplicate": True,
-                "energy_tolerance": "auto",
-                "comparator_tol": DEFAULT_COMPARATOR_TOL,
-                "comparator_pair_cor_max": "auto",
-                "comparator_n_top": None,
-                "comparator_component_weights": None,
-                "comparator_cross_weight": DEFAULT_CROSS_WEIGHT,
-                "fitness_strategy": None,  # None = inherit from top-level
-                "diversity_reference_db": None,  # For diversity strategy
-                "diversity_max_references": None,  # None = inherit from top-level
-                "diversity_update_interval": None,  # None = inherit from top-level
-            },
-            "ga": {
-                "optimizer": "FIRE",
-                "population_size": "auto",
-                "niter": "auto",
-                "niter_local_relaxation": "auto",
-                "mutation_probability": 0.4,
-                "offspring_fraction": 0.5,
-                "fmax": DEFAULT_FMAX_THRESHOLD,
-                "vacuum": VACUUM_DEFAULT,
-                "energy_tolerance": "auto",
-                "comparator_tol": DEFAULT_COMPARATOR_TOL,
-                "comparator_pair_cor_max": "auto",
-                "comparator_n_top": None,
-                "comparator_component_weights": None,
-                "comparator_cross_weight": DEFAULT_CROSS_WEIGHT,
-                "use_adaptive_mutations": True,
-                "stagnation_trigger": 4,
-                "stagnation_full_trigger": 8,
-                "aggressive_burst_multiplier": 1.8,
-                "max_mutation_probability": 0.65,
-                "early_stopping_niter": 10,  # Stop if no improvement after N generations
-                "n_jobs_population_init": None,  # None = inherit top-level "n_jobs"
-                "n_jobs_offspring": None,  # None = inherit top-level "n_jobs"
-                "batch_size": None,
-                "relaxer": None,
-                "fitness_strategy": None,  # None = inherit from top-level
-                "diversity_reference_db": None,  # For diversity strategy
-                "diversity_max_references": None,  # None = inherit from top-level
-                "diversity_update_interval": None,  # None = inherit from top-level
-            },
+            "simple": cast(OptimizerSlotParams, {**base_slot, "niter": 1}),
+            "bh": cast(
+                OptimizerSlotParams,
+                {
+                    **fitness_slot,
+                    "temperature": "auto",
+                    "dr": "auto",
+                    "move_fraction": DEFAULT_BH_MOVE_FRACTION,
+                    "move_strategy": "random",
+                    "deduplicate": True,
+                },
+            ),
+            "ga": cast(
+                OptimizerSlotParams,
+                {
+                    **fitness_slot,
+                    "population_size": "auto",
+                    "mutation_probability": DEFAULT_GA_MUTATION_PROBABILITY,
+                    "offspring_fraction": DEFAULT_GA_OFFSPRING_FRACTION,
+                    "vacuum": VACUUM_DEFAULT,
+                    "use_adaptive_mutations": True,
+                    "stagnation_trigger": DEFAULT_GA_STAGNATION_TRIGGER,
+                    "stagnation_full_trigger": DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+                    "aggressive_burst_multiplier": DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+                    "max_mutation_probability": DEFAULT_GA_MAX_MUTATION_PROBABILITY,
+                    "early_stopping_niter": DEFAULT_GA_EARLY_STOPPING_NITER,
+                    "n_jobs_population_init": None,  # None = inherit top-level "n_jobs"
+                    "n_jobs_offspring": None,  # None = inherit top-level "n_jobs"
+                    "batch_size": None,
+                    "relaxer": None,
+                },
+            ),
         },
     }
 
@@ -446,7 +444,7 @@ def get_testing_params() -> GLOptimizerParams:
     params["optimizer_params"]["ga"].update(
         {
             "population_size": 5,
-            "offspring_fraction": 0.5,
+            "offspring_fraction": DEFAULT_GA_OFFSPRING_FRACTION,
             "niter": 2,
             "niter_local_relaxation": 2,
         }
@@ -659,6 +657,46 @@ def get_default_upet_params() -> GLOptimizerParams:
     )
 
 
+def _build_system_mlip_ga_params(
+    calculator: str,
+    *,
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None,
+    seed: int | None,
+    model_name: str | None,
+    calculator_kwargs: dict[str, Any] | None,
+    relaxer_kind: str,
+    low_effort: bool = False,
+) -> GLOptimizerParams:
+    """Validate system settings, build benchmark MLIP GA params, and apply optional budget."""
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=surface_config,
+    )
+    params = _build_ga_calculator_params(
+        calculator,
+        effort="benchmark",
+        seed=seed,
+        model_name=model_name,
+        calculator_kwargs=calculator_kwargs,
+        relaxer_kind=relaxer_kind,
+    )
+    if surface_config is not None:
+        params["surface_config"] = surface_config
+    if low_effort:
+        return _apply_low_effort_ga_budget(params, system_type=system_type)
+    # Keep TorchSim as the explicit relaxer backend, but let campaign scale
+    # iteration budget, population size, and local relaxation steps with composition complexity.
+    params["optimizer_params"]["ga"].update(
+        {
+            "niter": "auto",
+            "population_size": "auto",
+            "niter_local_relaxation": "auto",
+        }
+    )
+    return params
+
+
 def get_torchsim_ga_params(
     *,
     system_type: SystemType,
@@ -675,29 +713,16 @@ def get_torchsim_ga_params(
     :class:`~scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer` uses the
     same MACE model name as the ASE calculator.
     """
-    validate_system_type_settings(
+    return _build_system_mlip_ga_params(
+        "MACE",
         system_type=system_type,
         surface_config=surface_config,
-    )
-
-    params = _build_ga_calculator_params(
-        "MACE",
-        effort="benchmark",
         seed=seed,
         model_name=model_name,
+        calculator_kwargs=None,
         relaxer_kind="mace",
+        low_effort=False,
     )
-
-    # Keep TorchSim as the explicit relaxer backend, but let campaign scale
-    # iteration budget, population size, and local relaxation steps with composition complexity.
-    params["optimizer_params"]["ga"]["niter"] = "auto"
-    params["optimizer_params"]["ga"]["population_size"] = "auto"
-    params["optimizer_params"]["ga"]["niter_local_relaxation"] = "auto"
-
-    if surface_config is not None:
-        params["surface_config"] = surface_config
-
-    return params
 
 
 def get_diversity_params(
@@ -784,6 +809,14 @@ def get_ts_search_params(
         if calculator_kwargs is None
         else {**default_calculator_kwargs(calculator), **calculator_kwargs}
     )
+    if normalize_calculator_name(calculator) == "MACE":
+        drop_mace_dispersion_unless_matpes(
+            eff_calc_kwargs,
+            str(eff_calc_kwargs.get("model_name", "")),
+            explicit=(
+                calculator_kwargs is not None and "dispersion_xc" in calculator_kwargs
+            ),
+        )
 
     params: dict[str, Any] = {
         "calculator": calculator,
@@ -827,34 +860,6 @@ def get_ts_search_params(
     return params
 
 
-def _build_low_effort_mlip_ga_params(
-    calculator: str,
-    *,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-    seed: int | None,
-    model_name: str | None,
-    calculator_kwargs: dict[str, Any] | None,
-    relaxer_kind: str,
-) -> GLOptimizerParams:
-    """Validate surface config, build benchmark MLIP GA params, and apply low-effort budget."""
-    validate_system_type_settings(
-        system_type=system_type,
-        surface_config=surface_config,
-    )
-    params = _build_ga_calculator_params(
-        calculator,
-        effort="benchmark",
-        seed=seed,
-        model_name=model_name,
-        calculator_kwargs=calculator_kwargs,
-        relaxer_kind=relaxer_kind,
-    )
-    if surface_config is not None:
-        params["surface_config"] = surface_config
-    return _apply_low_effort_ga_budget(params, system_type=system_type)
-
-
 def _apply_low_effort_ga_budget(
     params: GLOptimizerParams, *, system_type: SystemType
 ) -> GLOptimizerParams:
@@ -872,7 +877,7 @@ def _apply_low_effort_ga_budget(
             "niter": _LOW_EFFORT_GA_NITER,
             "population_size": _LOW_EFFORT_GA_POPULATION_SIZE,
             "niter_local_relaxation": niter_local,
-            "offspring_fraction": 0.5,
+            "offspring_fraction": DEFAULT_GA_OFFSPRING_FRACTION,
             "early_stopping_niter": 0,
             "write_timing_json": False,
             "detailed_timing": False,
@@ -895,7 +900,7 @@ def get_low_effort_torchsim_ga_params(
     search budget (``niter``, ``population_size``, ``niter_local_relaxation``,
     ``n_jobs=1``, ``early_stopping_niter=0``, timing JSON off).
     """
-    return _build_low_effort_mlip_ga_params(
+    return _build_system_mlip_ga_params(
         "MACE",
         system_type=system_type,
         surface_config=surface_config,
@@ -903,6 +908,7 @@ def get_low_effort_torchsim_ga_params(
         model_name=model_name,
         calculator_kwargs=None,
         relaxer_kind="mace",
+        low_effort=True,
     )
 
 
@@ -921,7 +927,7 @@ def get_low_effort_upet_ga_params(
     (``tests/integration/test_gpu_examples_integration.py``) so UPET stays in
     lockstep with the MACE low-effort path.
     """
-    return _build_low_effort_mlip_ga_params(
+    return _build_system_mlip_ga_params(
         "UPET",
         system_type=system_type,
         surface_config=surface_config,
@@ -929,6 +935,7 @@ def get_low_effort_upet_ga_params(
         model_name=model_name,
         calculator_kwargs={"model_name": model_name, "version": version},
         relaxer_kind="upet",
+        low_effort=True,
     )
 
 
@@ -946,7 +953,7 @@ def get_low_effort_uma_ga_params(
     Used by the GitHub-Actions UMA smoke. UMA is omitted from the Kaggle GPU
     matrix because HuggingFace auth for fairchem weights is unavailable there.
     """
-    return _build_low_effort_mlip_ga_params(
+    return _build_system_mlip_ga_params(
         "UMA",
         system_type=system_type,
         surface_config=surface_config,
@@ -954,6 +961,7 @@ def get_low_effort_uma_ga_params(
         model_name=model_name,
         calculator_kwargs={"model_name": model_name, "task_name": uma_task},
         relaxer_kind="fairchem",
+        low_effort=True,
     )
 
 

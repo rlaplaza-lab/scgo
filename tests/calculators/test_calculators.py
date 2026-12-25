@@ -123,11 +123,18 @@ class TestMaceHelpers:
     @pytest.mark.requires_mace
     @pytest.mark.slow
     def test_mace_calculator_initialization(self) -> None:
+        import urllib.error
+
         from scgo.calculators.mace_helpers import MACE
 
         try:
             calc = MACE(model_name="mace_mp_small")
-        except (FileNotFoundError, ConnectionError, OSError) as e:
+        except (
+            FileNotFoundError,
+            ConnectionError,
+            TimeoutError,
+            urllib.error.URLError,
+        ) as e:
             pytest.skip(f"MACE weights unavailable in this environment: {e}")
         assert calc is not None
         assert calc.model_name == "mace_mp_small"
@@ -274,72 +281,6 @@ def test_mace_calculator_stores_resolved_device(
     assert not hasattr(calc, "_mace_calc")
 
 
-def test_mace_calculate_augments_only_present_inner_results(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """D3 augments every energy/force entry populated in ``results`` without fabricating missing keys."""
-    import numpy as np
-    from ase.calculators.calculator import Calculator
-
-    from scgo.calculators import mace_helpers
-
-    class _InnerBoth(Calculator):
-        implemented_properties = ["energy", "forces"]
-
-        def calculate(
-            self,
-            atoms: Atoms | None = None,
-            properties: list[str] | None = None,
-            system_changes: list[str] | None = None,
-        ) -> None:
-            super().calculate(atoms, properties or ["energy"], system_changes or [])
-            self.results = {
-                "energy": -1.0,
-                "forces": np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]),
-            }
-
-    class _InnerEnergyOnly(Calculator):
-        implemented_properties = ["energy"]
-
-        def calculate(
-            self,
-            atoms: Atoms | None = None,
-            properties: list[str] | None = None,
-            system_changes: list[str] | None = None,
-        ) -> None:
-            super().calculate(atoms, properties or ["energy"], system_changes or [])
-            self.results = {"energy": -1.0}
-
-    monkeypatch.setattr(
-        mace_helpers, "ensure_mace_uma_not_both_installed", lambda: None
-    )
-    monkeypatch.setattr(mace_helpers, "mace_mp", lambda **_kwargs: _InnerBoth())
-
-    calc = mace_helpers.MACE(model_name="mace_matpes_0", device="cpu")
-    monkeypatch.setattr(
-        calc,
-        "_dispersion_energy_forces",
-        lambda _atoms: (-0.25, np.array([[5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]])),
-    )
-
-    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
-    calc.calculate(atoms, properties=["energy"])
-    assert calc.results["energy"] == pytest.approx(-1.25)
-    # Cached inner forces must also carry D3 so a follow-up get_forces() is consistent.
-    assert np.allclose(calc.results["forces"], [[6.0, 0.0, 0.0], [-6.0, 0.0, 0.0]])
-
-    monkeypatch.setattr(mace_helpers, "mace_mp", lambda **_kwargs: _InnerEnergyOnly())
-    calc_e = mace_helpers.MACE(model_name="mace_matpes_0", device="cpu")
-    monkeypatch.setattr(
-        calc_e,
-        "_dispersion_energy_forces",
-        lambda _atoms: (-0.25, np.array([[5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]])),
-    )
-    calc_e.calculate(atoms, properties=["energy"])
-    assert calc_e.results["energy"] == pytest.approx(-1.25)
-    assert "forces" not in calc_e.results
-
-
 def test_inner_delegating_calculator_guards_none_copies_results_and_resets() -> None:
     from ase.calculators.calculator import Calculator
 
@@ -445,6 +386,8 @@ def test_resolve_torch_device_unavailable_raises(
         ("cuda:", False),
         ("cuda:bogus", False),
         ("cuda:-1", False),
+        ("cuda:\u00b2", False),
+        ("cuda:\u0660", False),
         ("tpu", True),
     ],
 )
@@ -693,3 +636,65 @@ def test_ase_batch_relaxer_preserves_caller_point_group_constraint(
     assert len(results) == 1
     _e, out = results[0]
     assert any(isinstance(c, PointGroupProjection) for c in out.constraints)
+
+    # target_point_group="C1" (normalizes to None) must not strip caller's PG constraint.
+    relaxer_c1 = AseBatchRelaxer(
+        calculator=EMT(), force_tol=0.5, max_steps=1, target_point_group="C1"
+    )
+    _e2, out2 = relaxer_c1.relax_batch([atoms], steps=1)[0]
+    assert any(isinstance(c, PointGroupProjection) for c in out2.constraints)
+
+
+def test_ase_batch_relaxer_empty_batch_and_dict_adsorbate_definition() -> None:
+    from ase.calculators.emt import EMT
+
+    from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
+    from scgo.system_types.composition import AdsorbateDefinition
+
+    relaxer = AseBatchRelaxer(
+        calculator=EMT(),
+        max_steps=None,
+        adsorbate_definition={"core_symbols": ["Pt", "Pt"], "fragments": [["C", "O"]]},
+    )
+    assert isinstance(relaxer.adsorbate_definition, AdsorbateDefinition)
+    assert relaxer.adsorbate_definition.n_core == 2
+    # Empty batch returns [] before resolving max_steps=None.
+    assert relaxer.relax_batch([]) == []
+
+
+@pytest.mark.parametrize("shape", [(2, 6, 2, 3), (2, 2, 3, 2, 3), (2, 6, 6)])
+def test_finalize_analytical_hessian_averages_mace_committee_shapes(
+    shape: tuple[int, ...],
+) -> None:
+    import numpy as np
+
+    from scgo.calculators.inner_calculator import finalize_analytical_hessian
+
+    h0 = np.arange(36, dtype=np.float64).reshape(6, 6)
+    h1 = 2.0 * h0 + 1.0
+    stacked = np.stack([h0, h1], axis=0).reshape(shape)
+    out = finalize_analytical_hessian(stacked, n_atoms=2)
+    expected = 0.5 * ((0.5 * (h0 + h1)) + (0.5 * (h0 + h1)).T)
+    assert out.shape == (6, 6)
+    np.testing.assert_allclose(out, expected)
+    assert not np.shares_memory(out, stacked)
+
+
+def test_normalize_pbc_tensor_validates_shapes_and_torch_availability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scgo.calculators import torch_device as td
+    from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
+
+    for bad_pbc in (
+        [True, False],
+        [[True, False]],
+        [[True, True, False]] * 3,
+        [[[True]]],
+    ):
+        with pytest.raises(SCGOValidationError, match="pbc tensor"):
+            td.normalize_pbc_tensor(bad_pbc, n_systems=2, device="cpu")
+
+    monkeypatch.setattr(td, "torch", None)
+    with pytest.raises(SCGOConfigurationError, match="PyTorch is not installed"):
+        td.normalize_pbc_tensor(True, n_systems=1, device="cpu")

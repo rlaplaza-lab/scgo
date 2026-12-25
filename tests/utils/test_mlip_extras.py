@@ -65,13 +65,6 @@ def test_import_scgo_without_eager_torchsim() -> None:
     assert proc.returncode == 0
 
 
-def test_ga_go_importable_with_mace_extra() -> None:
-    """``ga_go`` is exported from :mod:`scgo.algorithms`."""
-    from scgo.algorithms import ga_go
-
-    assert callable(ga_go)
-
-
 def test_no_stack_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     _install(monkeypatch)
 

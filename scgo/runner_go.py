@@ -14,17 +14,14 @@ from typing import Any
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from scgo.exceptions import (
-    CAMPAIGN_RECOVERABLE_ERRORS,
-    SCGOConfigurationError,
-    SCGOValidationError,
-)
+from scgo.exceptions import SCGOValidationError
 from scgo.metadata.run_dir import ensure_run_id
 from scgo.minima_search import run_trials
-from scgo.param_presets import default_params_top_level_keys
 from scgo.runner_params import (
     _merge_adsorbate_context_into_params,
     _resolve_go_params,
+    _run_campaign_loop,
+    resolve_workflow_seed,
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
@@ -57,73 +54,9 @@ from scgo.utils.run_helpers import (
     resolve_run_formula,
     validate_algorithm_params,
 )
-from scgo.utils.validation import as_int_like, validate_composition
+from scgo.utils.validation import validate_composition
 
 logger = get_logger(__name__)
-
-# Top-level param keys accepted by the GO runner that are intentionally absent
-# from :func:`scgo.param_presets.get_default_params` (surface/adsorbate config and
-# the validation-only ``validation_n_jobs`` knob). Kept as a single source of
-# truth so the allowlist in :func:`_run_go_trials` stays in sync with defaults.
-_EXTRA_ACCEPTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {
-        "surface_config",
-        "adsorbate_definition",
-        "adsorbate_fragment_template",
-        "cluster_adsorbate_config",
-        "reference_core",
-        "validation_n_jobs",
-    }
-)
-
-# Static allowlist: default template keys ∪ extras (no deepcopy per GO call).
-_EXPECTED_TOP_LEVEL_KEYS: frozenset[str] = (
-    default_params_top_level_keys() | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS
-)
-
-
-def _validate_optimizer_rng(params: dict[str, Any]) -> None:
-    for algo in ("bh", "ga"):
-        algo_params = params["optimizer_params"].get(algo, {})
-        if "rng" in algo_params:
-            raise SCGOValidationError(
-                f'"rng" should not be in params["optimizer_params"]["{algo}"]. '
-                f'Use the "seed" parameter instead.'
-            )
-
-
-def _validate_top_level_keys(params: Mapping[str, Any]) -> None:
-    """Validate that no unexpected top-level parameter keys were provided."""
-    unexpected_keys = set(params.keys()) - _EXPECTED_TOP_LEVEL_KEYS
-    if unexpected_keys:
-        raise SCGOValidationError(
-            f"Unexpected parameter keys: {sorted(unexpected_keys)}. "
-            f"Expected keys: {sorted(_EXPECTED_TOP_LEVEL_KEYS)}"
-        )
-
-
-def _prepare_go_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Backfill preset defaults under user overrides, then validate keys and RNG.
-
-    Partial override dicts (e.g. ``{"calculator": "EMT"}``) must not leave
-    required keys missing downstream, otherwise callers see a bare ``KeyError``
-    instead of a usable run or a :class:`SCGOValidationError`.
-    """
-    resolved = _resolve_go_params(params)
-    _validate_top_level_keys(resolved)
-    _validate_optimizer_rng(resolved)
-    return resolved
-
-
-def _resolve_go_seed(seed: int | None, params: dict[str, Any]) -> int | None:
-    """Prefer explicit ``seed`` arg; fall back to ``params['seed']``; coerce to int.
-
-    Public GO/TS entrypoints use :func:`scgo.runner_params.resolve_workflow_seed`.
-    """
-    raw = seed if seed is not None else params.get("seed")
-    if raw is None:
-        return None
-    return as_int_like("seed", raw)
 
 
 def _run_go_trials(
@@ -156,14 +89,17 @@ def _run_go_trials(
     params = (
         dict(params)
         if (_params_prepared and params is not None)
-        else _prepare_go_params(params)
+        else _resolve_go_params(params)
     )
 
     # Validate calculator availability
     calculator_name = params["calculator"]
     calculator_cls = get_calculator_class(calculator_name)
 
-    seed = _resolve_go_seed(seed, params)
+    seed = resolve_workflow_seed(
+        seed_kw=seed,
+        go_params=None if (seed is not None and _params_prepared) else params,
+    )
 
     # Convert seed to generator at API boundary
     rng = ensure_rng(seed)
@@ -285,18 +221,17 @@ def _run_go_campaign_compositions(
             f"(got {len(composition_adsorbate)} vs {len(compositions_list)})."
         )
 
-    params = _prepare_go_params(params)
+    params = _resolve_go_params(params)
     configure_logging(verbosity)
 
     # Generate run_id once at campaign start if not provided
     run_id = ensure_run_id(run_id, verbosity=verbosity, logger=logger)
 
-    seed = _resolve_go_seed(seed, params)
+    seed = resolve_workflow_seed(seed_kw=seed, go_params=params)
 
     # Convert seed to generator at API boundary
     rng = ensure_rng(seed)
 
-    all_results = {}
     num_compositions = len(compositions_list)
     logger.info(
         "Starting global optimization campaign for %d compositions", num_compositions
@@ -315,116 +250,106 @@ def _run_go_campaign_compositions(
             **calculator_kwargs,
         )
 
-    try:
-        for i, composition in enumerate(compositions_list):
-            trial_params = params
-            if composition_adsorbate is not None:
-                ads_def, ads_temp = composition_adsorbate[i]
-                trial_params = _merge_adsorbate_context_into_params(
-                    params,
-                    adsorbate_definition=ads_def,
-                    adsorbate_fragment_template=ads_temp,
-                )
-            formula_str = resolve_run_formula(
-                composition,
-                surface_config=trial_params.get("surface_config")
-                if isinstance(trial_params.get("surface_config"), SurfaceSystemConfig)
-                else None,
-            )
-            path_key = resolve_run_path_key(
-                composition, system_type=system_type, params=trial_params
-            )
-            log_phase_header(
+    def _trial_params_for(idx: int) -> dict[str, Any]:
+        if composition_adsorbate is None:
+            return params
+        ads_def, ads_temp = composition_adsorbate[idx]
+        return _merge_adsorbate_context_into_params(
+            params,
+            adsorbate_definition=ads_def,
+            adsorbate_fragment_template=ads_temp,
+        )
+
+    def _key_fn(idx: int, composition: list[str]) -> str:
+        return resolve_run_path_key(
+            composition, system_type=system_type, params=_trial_params_for(idx)
+        )
+
+    def _step_fn(
+        idx: int, composition: list[str], path_key: str
+    ) -> list[tuple[float, Atoms]]:
+        trial_params = _trial_params_for(idx)
+        log_phase_header(
+            logger,
+            f"Running minima search for {path_key} "
+            f"({format_count_of(idx + 1, num_compositions, after='compositions')})",
+            verbosity=verbosity,
+        )
+        comp_seed = derive_child_seed(rng)
+        trial_output_dir = resolve_go_campaign_searches_dir(output_dir, path_key)
+        trial_output_dir_str = (
+            str(trial_output_dir) if trial_output_dir is not None else None
+        )
+        results = _run_go_trials(
+            composition,
+            system_type,
+            trial_params,
+            seed=comp_seed,
+            verbosity=verbosity,
+            run_id=run_id,
+            clean=clean,
+            output_dir=trial_output_dir_str,
+            calculator_for_global_optimization=calculator_for_global_optimization,
+            _params_prepared=True,
+        )
+        if not results:
+            log_warning_v(
                 logger,
-                f"Running minima search for {path_key} "
-                f"({format_count_of(i + 1, num_compositions, after='compositions')})",
+                "No minima found for %s (results empty)",
+                path_key,
                 verbosity=verbosity,
+                min_verbosity=1,
             )
+        log_info_v(logger, "Finished processing %s", path_key, verbosity=verbosity)
+        log_info_v(
+            logger,
+            "  Returned %d final minima for %s",
+            len(results),
+            path_key,
+            verbosity=verbosity,
+        )
+        return results
 
-            comp_seed = derive_child_seed(rng)
-            trial_output_dir = resolve_go_campaign_searches_dir(output_dir, path_key)
-            trial_output_dir_str = (
-                str(trial_output_dir) if trial_output_dir is not None else None
+    def _error_detail_fn(
+        idx: int, composition: list[str], path_key: str, exc: Exception
+    ) -> str:
+        trial_params = _trial_params_for(idx)
+        formula_str = resolve_run_formula(
+            composition,
+            surface_config=trial_params.get("surface_config")
+            if isinstance(trial_params.get("surface_config"), SurfaceSystemConfig)
+            else None,
+        )
+        trial_output_dir = resolve_go_campaign_searches_dir(output_dir, path_key)
+        if trial_output_dir:
+            if os.path.exists(trial_output_dir):
+                try:
+                    out_dir_detail = f"contents={os.listdir(trial_output_dir)!r}"
+                except OSError:
+                    out_dir_detail = "exists but cannot list contents"
+            else:
+                out_dir_detail = "does not exist"
+            return (
+                f"Failed to process {path_key} ({formula_str}): {exc} | "
+                f"Working directory: {os.getcwd()} | "
+                f"Output directory: {trial_output_dir} ({out_dir_detail})"
             )
+        return (
+            f"Failed to process {path_key} ({formula_str}): {exc} | "
+            f"Working directory: {os.getcwd()}"
+        )
 
-            try:
-                results = _run_go_trials(
-                    composition,
-                    system_type,
-                    trial_params,
-                    seed=comp_seed,
-                    verbosity=verbosity,
-                    run_id=run_id,
-                    clean=clean,
-                    output_dir=trial_output_dir_str,
-                    calculator_for_global_optimization=calculator_for_global_optimization,
-                    _params_prepared=True,
-                )
-                # Always add results (possibly empty) so the API returns a key for each
-                # requested composition; this makes the function predictable for
-                # downstream consumers and tests.
-                all_results[path_key] = results
-                if not results:
-                    log_warning_v(
-                        logger,
-                        "No minima found for %s (results empty)",
-                        path_key,
-                        verbosity=verbosity,
-                        min_verbosity=1,
-                    )
-                log_info_v(
-                    logger, "Finished processing %s", path_key, verbosity=verbosity
-                )
-                log_info_v(
-                    logger,
-                    "  Returned %d final minima for %s",
-                    len(results),
-                    path_key,
-                    verbosity=verbosity,
-                )
-            except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-                raise
-            except CAMPAIGN_RECOVERABLE_ERRORS as e:
-                if trial_output_dir:
-                    if os.path.exists(trial_output_dir):
-                        try:
-                            out_dir_detail = (
-                                f"contents={os.listdir(trial_output_dir)!r}"
-                            )
-                        except OSError:
-                            out_dir_detail = "exists but cannot list contents"
-                    else:
-                        out_dir_detail = "does not exist"
-                    logger.error(
-                        "Failed to process %s (%s): %s | Working directory: %s | "
-                        "Output directory: %s (%s)",
-                        path_key,
-                        formula_str,
-                        e,
-                        os.getcwd(),
-                        trial_output_dir,
-                        out_dir_detail,
-                        exc_info=(verbosity >= 2),
-                    )
-                else:
-                    logger.error(
-                        "Failed to process %s (%s): %s | Working directory: %s",
-                        path_key,
-                        formula_str,
-                        e,
-                        os.getcwd(),
-                        exc_info=(verbosity >= 2),
-                    )
-                all_results[path_key] = []
-                log_warning_v(
-                    logger,
-                    "Skipping %s (%s) and continuing campaign (%s)",
-                    path_key,
-                    formula_str,
-                    format_count_of(i + 1, num_compositions, after="compositions"),
-                    verbosity=verbosity,
-                )
-                continue
+    try:
+        all_results: dict[str, list[tuple[float, Atoms]]] = _run_campaign_loop(
+            compositions_list,
+            key_fn=_key_fn,
+            step_fn=_step_fn,
+            empty_factory=list,
+            campaign_name="campaign",
+            verbosity=verbosity,
+            campaign_logger=logger,
+            error_detail_fn=_error_detail_fn,
+        )
     finally:
         # Best-effort: free CUDA memory to avoid fragmentation when campaigns are run
         # sequentially in the same process. Only drop our own calculator reference when

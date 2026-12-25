@@ -195,22 +195,22 @@ def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
         with np.load(_D3_REFERENCE_NPZ) as loaded:
             params = D3Parameters(
                 rcov=torch.as_tensor(
-                    np.array(loaded["rcov"]),
+                    loaded["rcov"],
                     device=resolved_device,
                     dtype=resolved_dtype,
                 ),
                 r4r2=torch.as_tensor(
-                    np.array(loaded["r4r2"]),
+                    loaded["r4r2"],
                     device=resolved_device,
                     dtype=resolved_dtype,
                 ),
                 c6ab=torch.as_tensor(
-                    np.array(loaded["c6ab"]),
+                    loaded["c6ab"],
                     device=resolved_device,
                     dtype=resolved_dtype,
                 ),
                 cn_ref=torch.as_tensor(
-                    np.array(loaded["cn_ref"]),
+                    loaded["cn_ref"],
                     device=resolved_device,
                     dtype=resolved_dtype,
                 ),
@@ -304,7 +304,7 @@ def r2scan_d3_hessian(
     n_dof = 3 * n
     clean = atoms.copy()
     clean.constraints = []
-    base_state = ts.initialize_state(clean, model.device, model.dtype)
+    base_state: Any = ts.initialize_state(clean, model.device, model.dtype)
     schedule: list[tuple[int, int, float]] = [
         (i, c, sign) for i in range(n) for c in range(3) for sign in (+1.0, -1.0)
     ]
@@ -313,73 +313,62 @@ def r2scan_d3_hessian(
     step_chunk = max(1, int(chunk_size))
     force_chunks: list[np.ndarray] = []
     start = 0
-    while start < total:
-        batch_sched = schedule[start : start + step_chunk]
-        b_len = len(batch_sched)
-        state = None
-        out = None
-        oom = False
-        try:
-            state = ts.concatenate_states([base_state] * b_len)
-            state.positions = state.positions.clone()
-            pos_dev = state.positions.device
-            row_idx = torch.tensor(
-                [
-                    b_idx * n + atom_i
-                    for b_idx, (atom_i, _, _) in enumerate(batch_sched)
-                ],
-                dtype=torch.long,
-                device=pos_dev,
-            )
-            col_idx = torch.tensor(
-                [coord_c for _, coord_c, _ in batch_sched],
-                dtype=torch.long,
-                device=pos_dev,
-            )
-            signed_delta = torch.tensor(
-                [sign * delta_f for _, _, sign in batch_sched],
-                dtype=state.positions.dtype,
-                device=pos_dev,
-            )
-            state.positions[row_idx, col_idx] += signed_delta
-            with torch.inference_mode():
-                out = model(state)
-            f_chunk = (
-                out["forces"]
-                .detach()
-                .cpu()
-                .numpy()
-                .astype(np.float64)
-                .reshape(b_len, n, 3)
-            )
-            force_chunks.append(f_chunk)
+    try:
+        while start < total:
+            batch_sched = schedule[start : start + step_chunk]
+            b_len = len(batch_sched)
             state = None
             out = None
-            start += b_len
-        except (MemoryError, RuntimeError) as exc:
-            if not is_cuda_oom_error(exc) or b_len <= 1:
-                raise
-            clear_oom_traceback(exc)
-            state = None
-            out = None
-            oom = True
-        if oom:
-            # Release after exiting the except block so ``exc`` and CUDA tensors
-            # are no longer referenced in this frame before retry allocation.
+            oom = False
+            try:
+                state = ts.concatenate_states([base_state] * b_len)
+                state.positions = state.positions.clone()
+                pos_dev = state.positions.device
+                row_idx = torch.tensor(
+                    [
+                        b_idx * n + atom_i
+                        for b_idx, (atom_i, _, _) in enumerate(batch_sched)
+                    ],
+                    dtype=torch.long,
+                    device=pos_dev,
+                )
+                col_idx = torch.tensor(
+                    [coord_c for _, coord_c, _ in batch_sched],
+                    dtype=torch.long,
+                    device=pos_dev,
+                )
+                signed_delta = torch.tensor(
+                    [sign * delta_f for _, _, sign in batch_sched],
+                    dtype=state.positions.dtype,
+                    device=pos_dev,
+                )
+                state.positions[row_idx, col_idx] += signed_delta
+                with torch.inference_mode():
+                    out = model(state)
+                f_chunk = np.asarray(
+                    out["forces"].detach().cpu().numpy(), dtype=np.float64
+                ).reshape(b_len, n, 3)
+                force_chunks.append(f_chunk)
+                state = None
+                out = None
+                start += b_len
+            except (MemoryError, RuntimeError) as exc:
+                if not is_cuda_oom_error(exc) or b_len <= 1:
+                    raise
+                clear_oom_traceback(exc)
+                state = None
+                out = None
+                oom = True
+            if oom:
+                # Release after exiting the except block so ``exc`` and CUDA tensors
+                # are no longer referenced in this frame before retry allocation.
+                release_gpu_memory(device=model.device)
+                step_chunk = max(1, b_len // 2)
+    finally:
+        base_state = None
+        if str(model.device).startswith("cuda"):
             release_gpu_memory(device=model.device)
-            step_chunk = max(1, b_len // 2)
-    del base_state
-    if str(model.device).startswith("cuda"):
-        release_gpu_memory(device=model.device)
 
-    forces = np.concatenate(force_chunks, axis=0)
-    hess = np.zeros((n_dof, n_dof), dtype=np.float64)
-    pair = 0
-    inv_2d = 1.0 / (2.0 * delta_f)
-    for i in range(n):
-        for c in range(3):
-            f_plus = forces[pair].ravel()
-            f_minus = forces[pair + 1].ravel()
-            pair += 2
-            hess[:, 3 * i + c] = (f_minus - f_plus) * inv_2d
+    forces_paired = np.concatenate(force_chunks, axis=0).reshape(n_dof, 2, n_dof)
+    hess = ((forces_paired[:, 1, :] - forces_paired[:, 0, :]) / (2.0 * delta_f)).T
     return 0.5 * (hess + hess.T)

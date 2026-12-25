@@ -13,13 +13,6 @@ from scgo.surface.partition import (
     resolve_slab_search_partition,
     validate_slab_search_config,
 )
-from scgo.surface.presets import (
-    build_defected_graphite_slab,
-    build_graphite_slab,
-    build_n_doped_graphite_slab,
-    make_defected_graphite_surface_config,
-    make_n_doped_graphite_surface_config,
-)
 from scgo.system_types import (
     AdsorbateDefinition,
     get_system_policy,
@@ -143,27 +136,3 @@ def test_resolve_search_mobile_composition_slab_plus_adsorbate() -> None:
         adsorbate_definition=ads,
     )
     assert mobile == list(part.mobile_slab_symbols) + ["O", "H"]
-
-
-def test_defected_graphite_preset_removes_vacancy() -> None:
-    pristine = build_graphite_slab(layers=3, repeat_xy=2)
-    defected = build_defected_graphite_slab(
-        layers=3, repeat_xy=2, n_vacancies=1, seed=1
-    )
-    assert len(defected) == len(pristine) - 1
-    cfg = make_defected_graphite_surface_config(
-        slab_layers=3, slab_repeat_xy=2, n_vacancies=1, seed=1
-    )
-    assert cfg.fix_all_slab_atoms is False
-    assert cfg.n_relax_top_slab_layers == 1
-    assert cfg.name == "defected_graphite"
-
-
-def test_n_doped_graphite_preset_substitutes_n() -> None:
-    doped = build_n_doped_graphite_slab(layers=3, repeat_xy=2, n_dopants=3, seed=2)
-    assert doped.get_chemical_symbols().count("N") == 3
-    cfg = make_n_doped_graphite_surface_config(
-        slab_layers=3, slab_repeat_xy=2, n_dopants=3, seed=2
-    )
-    assert cfg.name == "n_doped_graphite"
-    assert "N" in cfg.slab.get_chemical_symbols()

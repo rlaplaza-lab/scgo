@@ -61,12 +61,16 @@ def validate_adsorbate_fragment_integrity(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     use_mic: bool = False,
+    forbid_inter_fragment_bonds: bool = True,
 ) -> tuple[bool, str]:
     """Validate that adsorbate fragments preserve their chemical identities.
 
     Enforces two-way integrity:
-    1. each fragment remains internally connected (no dissociation)
-    2. no new bonds form between atoms that belong to different fragments
+
+    1. Each fragment remains internally connected (no dissociation).
+    2. No new bonds form between atoms that belong to different fragments
+       (when ``forbid_inter_fragment_bonds`` is True; skipped in gas-phase
+       adsorbate-only clusters where fragments must bind to each other).
     """
     if not adsorbate_fragment_lengths:
         return True, ""
@@ -134,7 +138,7 @@ def validate_adsorbate_fragment_integrity(
                 "components.",
             )
 
-    if len(frag_slices) < 2:
+    if not forbid_inter_fragment_bonds or len(frag_slices) < 2:
         return True, ""
 
     for i, (si, ei) in enumerate(frag_slices):

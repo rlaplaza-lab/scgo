@@ -165,7 +165,8 @@ def test_supported_deposit_includes_relaxed_support_at_low_weight() -> None:
     assert geo.blocks is not None
     roles = [b.role for b in geo.blocks.blocks]
     assert roles == ["mobile_slab", "deposit", "adsorbate"]
-    assert len(geo.blocks.blocks[0].indices) == 2  # top layer only
+    # Union of mobile top layer + top 2 registry layers preserves fcc/hcp & Bernal registry.
+    assert len(geo.blocks.blocks[0].indices) == 4
     assert geo.component_weights["mobile_slab"] == pytest.approx(
         DEFAULT_SUPPORTED_SLAB_WEIGHT
     )
@@ -283,7 +284,8 @@ def test_layer_frozen_slab_keeps_distinct_sites() -> None:
     assert geo.blocks is not None
     support = geo.blocks.blocks[0]
     assert support.role == "mobile_slab"
-    assert support.indices == tuple(range(32, n_slab))
+    # Top 2 crystallographic layers (indices 16..47) are always kept for registry.
+    assert support.indices == tuple(range(16, n_slab))
     mic = geo.build_comparator(n_top=2, mic=True)
     base = _placed(dimer)
     other_site = _placed(dimer + np.array([1.8, -0.6, 0.5]))
@@ -345,7 +347,6 @@ def test_gas_core_adsorbate_splits_blocks() -> None:
             adsorbate_fragment_lengths=[4],
         ),
     )
-    assert geo.blocks is not None
     assert geo.blocks is not None
     sizes = {b.role: len(b.indices) for b in geo.blocks.blocks}
     assert sizes["deposit"] == 1
@@ -467,3 +468,70 @@ def test_counts_and_cross_weight_validation() -> None:
         ),
     )
     assert geo.component_weights["mobile_slab"] == pytest.approx(0.4)
+
+
+def test_single_layer_relaxation_preserves_fcc_hcp_and_bernal_registry() -> None:
+    """Default 1-layer slab relaxation must still distinguish fcc/hcp and Bernal alpha/beta."""
+    from scgo.surface.presets import build_graphite_slab
+
+    # 1) 3-layer Pt(111): fcc vs hcp hollow site differs only via layer 2.
+    pt = fcc111("Pt", size=(3, 3, 3), vacuum=8.0)
+    pt.pbc = [True, True, False]
+    pt_cfg = SurfaceSystemConfig(
+        slab=pt, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+    )
+    z_pt = float(pt.positions[:, 2].max())
+    layer2 = pt.positions[
+        np.isclose(
+            pt.positions[:, 2], np.unique(np.round(pt.positions[:, 2], 4))[-2], atol=0.1
+        )
+    ]
+    layer1 = pt.positions[np.isclose(pt.positions[:, 2], z_pt, atol=0.1)]
+    # Pick an hcp hollow directly above a layer-2 atom and an fcc hollow directly above a layer-0 atom.
+    layer0 = pt.positions[
+        np.isclose(
+            pt.positions[:, 2], np.unique(np.round(pt.positions[:, 2], 4))[0], atol=0.1
+        )
+    ]
+    hcp_xy = layer2[0, :2]
+    fcc_xy = layer0[0, :2]
+    assert len(layer1) == 9
+    pt_hcp = pt + Atoms("O", positions=[[hcp_xy[0], hcp_xy[1], z_pt + 1.4]])
+    pt_fcc = pt + Atoms("O", positions=[[fcc_xy[0], fcc_xy[1], z_pt + 1.4]])
+    pt_geo = resolve_uniqueness_geometry(
+        system_type="surface_cluster",
+        n_atoms=len(pt) + 1,
+        surface_config=pt_cfg,
+        counts=(1, 0),
+    )
+    pt_comp = pt_geo.build_comparator(n_top=1, mic=True)
+    assert not pt_comp.looks_like(pt_hcp, pt_fcc)
+
+    # 2) 3-layer Bernal graphite: alpha vs beta top C site differs only via layer 2.
+    gr = build_graphite_slab(layers=3, repeat_xy=3, vacuum=12.0)
+    gr_cfg = SurfaceSystemConfig(
+        slab=gr, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+    )
+    z_gr = float(gr.positions[:, 2].max())
+    gr_top = gr.positions[np.isclose(gr.positions[:, 2], z_gr, atol=0.1)]
+    gr_mid = gr.positions[np.isclose(gr.positions[:, 2], z_gr - 3.35, atol=0.2)]
+    alpha_xy = next(
+        p[:2]
+        for p in gr_top
+        if float(np.min(np.linalg.norm(gr_mid[:, :2] - p[:2], axis=1))) < 0.1
+    )
+    beta_xy = next(
+        p[:2]
+        for p in gr_top
+        if float(np.min(np.linalg.norm(gr_mid[:, :2] - p[:2], axis=1))) > 1.0
+    )
+    gr_alpha = gr + Atoms("Pt", positions=[[alpha_xy[0], alpha_xy[1], z_gr + 2.2]])
+    gr_beta = gr + Atoms("Pt", positions=[[beta_xy[0], beta_xy[1], z_gr + 2.2]])
+    gr_geo = resolve_uniqueness_geometry(
+        system_type="surface_cluster",
+        n_atoms=len(gr) + 1,
+        surface_config=gr_cfg,
+        counts=(1, 0),
+    )
+    gr_comp = gr_geo.build_comparator(n_top=1, mic=True)
+    assert not gr_comp.looks_like(gr_alpha, gr_beta)

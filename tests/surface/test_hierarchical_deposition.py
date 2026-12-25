@@ -392,16 +392,24 @@ def _deposit_batch_with_counters(
     return batch, counts
 
 
-def test_deposited_batch_stamps_site_type_for_cluster_seed_path() -> None:
-    """The bare ``Atoms`` rebuild must not drop the seed's site metadata."""
-    composition = ["Pt", "Pt", "Pt", "Pt", "O", "H"]
+@pytest.mark.parametrize(
+    ("composition", "core_symbols", "seed"),
+    [
+        (["Pt", "Pt", "Pt", "Pt", "O", "H"], ["Pt", "Pt", "Pt", "Pt"], 3),
+        (["O", "H"], [], 5),
+    ],
+)
+def test_deposited_batch_stamps_site_type(
+    composition: list[str], core_symbols: list[str], seed: int
+) -> None:
+    """Both cluster-seed and adsorbate-only slab deposition must stamp site metadata."""
     ads_def = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt", "Pt", "Pt"],
+        core_symbols=core_symbols,
         adsorbate_symbols=["O", "H"],
         adsorbate_fragment_lengths=[2],
     )
     batch, counts = _deposit_batch_with_counters(
-        composition, ads_def, n_structures=4, seed=3
+        composition, ads_def, n_structures=4, seed=seed
     )
     assert len(batch) == 4
     observed: list[str] = []
@@ -415,24 +423,33 @@ def test_deposited_batch_stamps_site_type_for_cluster_seed_path() -> None:
     assert sum(counts.values()) == len(batch)
 
 
-def test_deposited_batch_stamps_site_type_for_fragments_on_slab_path() -> None:
-    """Adsorbate-only deposition (no metal core) must also stamp site metadata."""
-    composition = ["O", "H"]
+def test_single_rigid_triple_bonded_n2_succeeds_at_high_blmin_ratio() -> None:
+    """Single rigid N2 (1.10 A < 0.90 * 1.42 A) must not self-clash at blmin_ratio=0.90."""
+    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
+    cfg = SurfaceSystemConfig(slab=slab, max_placement_attempts=80)
+    n2 = Atoms("N2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.10]], pbc=False)
     ads_def = AdsorbateDefinition(
         core_symbols=[],
-        adsorbate_symbols=["O", "H"],
+        adsorbate_symbols=["N", "N"],
         adsorbate_fragment_lengths=[2],
+        fragment_anchor_index=0,
+        fragment_bond_axis=[0, 1],
     )
-    batch, counts = _deposit_batch_with_counters(
-        composition, ads_def, n_structures=4, seed=5
+    blmin = build_blmin_from_zs([78, 7], ratio=0.90)
+    out = create_deposited_cluster(
+        ["N", "N"],
+        slab,
+        blmin,
+        default_rng(7),
+        cfg,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=[n2],
+        cluster_adsorbate_config=ClusterAdsorbateConfig(blmin_ratio=0.90),
+        emit_diagnostics=False,
+        verbosity=0,
     )
-    assert len(batch) == 4
-    observed: list[str] = []
-    for atoms in batch:
-        site_type = get_tag(atoms, "adsorbate_site_type")
-        assert site_type in _HULL_SITE_KEYS
-        assert get_tag(atoms, "adsorbate_site_types_json") == [site_type]
-        observed.append(site_type)
-    assert len(set(observed)) >= 2
-    assert {k: v for k, v in counts.items() if v > 0} == dict(Counter(observed))
-    assert sum(counts.values()) == len(batch)
+    assert out is not None
+    assert len(out) == len(slab) + 2
+    assert out.get_distance(len(slab), len(slab) + 1, mic=True) == pytest.approx(
+        1.10, abs=1e-6
+    )

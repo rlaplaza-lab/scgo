@@ -369,7 +369,7 @@ def test_fragment_detach_forwards_layer_cluster_threshold(
     for key, mod, attr in (
         ("layer", detach_mod, "slab_surface_layer"),
         ("cutoff", frag_mut_mod, "resolve_slab_stacking_cutoff"),
-        ("validate", detach_mod, "validate_supported_cluster_deposit"),
+        ("validate", frag_mut_mod, "validate_supported_cluster_deposit"),
     ):
         orig = getattr(mod, attr)
 

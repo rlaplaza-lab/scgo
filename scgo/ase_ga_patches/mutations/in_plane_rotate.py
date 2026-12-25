@@ -8,13 +8,10 @@ import numpy as np
 from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._context import _MutationContext
-from scgo.ase_ga_patches.mutations._geometry import (
-    _filter_unique_tags,
-    iter_budgeted_candidates,
-)
+from scgo.ase_ga_patches.mutations._geometry import iter_budgeted_candidates
 from scgo.ase_ga_patches.mutations._operator_base import (
     MutationOperator,
-    _prepare_unwrapped_mobile,
+    _prepare_mobile_target,
 )
 from scgo.system_types import SystemType
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
@@ -69,27 +66,20 @@ class InPlaneRotateMutation(MutationOperator):
         return angles[: max(1, int(self.max_inner_attempts))]
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        if self.system_type == "surface":
+        if self.system_type == "surface" or not self.blmin:
             self.last_attempt_count = 0
             return None
-        slab, mutant, n_mobile = _prepare_unwrapped_mobile(
-            self, atoms, only_when_pbc=False
-        )
-        if n_mobile == 0 or not self.blmin:
+        prepared = _prepare_mobile_target(self, atoms, unwrap=True)
+        if prepared is None:
             return None
+        slab, mutant, pos, _num, _cell, _pbc, tags, mask = prepared
         if (
             self._policy.slab_is_search_target
             and self.target_tags is None
-            and bool(np.any(np.asarray(mutant.get_tags(), dtype=int) == 0))
+            and bool(np.any(np.asarray(tags, dtype=int) == 0))
         ):
             self.last_attempt_count = 0
             return None
-        pos = mutant.get_positions()
-        tags = mutant.get_tags()
-        unique_tags = _filter_unique_tags(np.unique(tags), self.target_tags)
-        if unique_tags is None:
-            return None
-        mask = np.isin(tags, unique_tags)
         if int(np.sum(mask)) <= 1:
             return None
         center = np.mean(pos[mask], axis=0)

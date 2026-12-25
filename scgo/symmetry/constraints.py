@@ -15,7 +15,11 @@ import numpy as np
 from ase import Atoms
 from ase.constraints import FixConstraint
 
-from scgo.constants import DEFAULT_SYMMETRY_TOL
+from scgo.constants import (
+    DEFAULT_SYMMETRY_TOL,
+    ORBIT_OFF_DIAG_MIN_A,
+    orbit_off_manifold_threshold,
+)
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry._frames import (
     match_operation_atoms,
@@ -49,7 +53,6 @@ __all__ = [
 # externally modified positions in adjust_forces.
 MAX_ASYMMETRIC_STEP_A: float = 0.5
 MIN_ORBIT_SEPARATION_A: float = 1e-4
-ORBIT_OFF_DIAG_MIN_A: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -370,7 +373,7 @@ class PointGroupProjection(FixConstraint):
             return
         pos_proj = self._rep.project_positions(core_pos)
         off_manifold = float(np.max(np.linalg.norm(core_pos - pos_proj, axis=1)))
-        if off_manifold > max(10.0 * self.tol, ORBIT_OFF_DIAG_MIN_A):
+        if off_manifold > orbit_off_manifold_threshold(self.tol):
             logger.warning(
                 "PointGroupProjection(%s) detected off-manifold core geometry "
                 "(max_dev=%.3f A); leaving core forces unprojected.",

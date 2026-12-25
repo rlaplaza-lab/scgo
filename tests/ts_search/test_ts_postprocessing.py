@@ -12,12 +12,13 @@ from scgo.metadata.atoms import set_tags
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.ts_search.neb_checkpoint import (
-    _load_completed_neb_result_with_meta,
+    load_completed_neb_result,
     resume_completed_pair,
     save_neb_result,
 )
 from scgo.ts_search.transition_state_io import write_final_unique_ts
 from tests.helpers import create_preparedb, mark_test_minima_as_final
+from tests.ts_search.neb_fixtures import StubNebRelaxer
 
 
 def _make_ts_result(
@@ -337,74 +338,63 @@ def test_add_ts_to_database_returns_false_on_write_error(monkeypatch, tmp_path, 
     assert "Error adding TS 0_1 to database" in caplog.text
 
 
-def test_run_transition_state_search_skips_tagging_when_no_db(
-    monkeypatch, caplog, capsys, tmp_path
-):
-    """When no run_*/**/*.db files are present, tagging should be skipped and a
-    warning should be logged; `add_ts_to_database` must not be called."""
-    from scgo.ts_search.transition_state_run import run_transition_state_search
-
-    # Fake minima loader: two minima with provenance that reference a missing DB
-    def fake_load_minima_by_composition(_ts_output_dir, _composition, **_kwargs):
-        a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
-        a.info.setdefault("key_value_pairs", {})["source_db"] = "missing.db"
-        return {"Pt2": [(0.0, a.copy()), (0.1, a.copy())]}
-
+def _patch_single_pair_search(monkeypatch, minima_map, find_ts_fn):
+    """Stub minima loading, pairing, find_transition_state, and summary I/O."""
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.load_minima_by_composition",
-        fake_load_minima_by_composition,
+        lambda *_a, **_k: minima_map,
     )
-
-    # Force one pair and short-circuit heavy NEB work
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.select_structure_pairs",
-        lambda minima, **kwargs: [(0, 1)],
+        lambda *_a, **_k: [(0, 1)],
     )
-
-    def fake_find_transition_state(*args, **kwargs):
-        return {
-            "pair_id": "0_1",
-            "status": "success",
-            "transition_state": Atoms("Pt2"),
-            "ts_energy": 0.5,
-            "barrier_height": 0.1,
-            "neb_converged": True,
-            "n_images": 5,
-            "reactant_energy": 0.0,
-            "product_energy": 0.1,
-            "n_imaginary_modes": 1,
-        }
-
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.find_transition_state",
-        fake_find_transition_state,
+        "scgo.ts_search.transition_state_run.find_transition_state", find_ts_fn
     )
-
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_neb_result", lambda *a, **k: None
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
     )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.save_transition_state_results",
-        lambda *a, **k: None,
+        lambda *_a, **_k: None,
     )
 
-    # No DB files discovered under run_* -> empty discovery list
+
+def _success_pt2_result(*_a, **_k):
+    return {
+        "pair_id": "0_1",
+        "status": "success",
+        "transition_state": Atoms("Pt2"),
+        "ts_energy": 0.5,
+        "barrier_height": 0.1,
+        "neb_converged": True,
+        "n_images": 5,
+        "reactant_energy": 0.0,
+        "product_energy": 0.1,
+        "n_imaginary_modes": 1,
+    }
+
+
+def test_run_transition_state_search_skips_tagging_when_no_db(
+    monkeypatch, caplog, capsys, tmp_path
+):
+    """When no DB files are present, tagging is skipped with a warning."""
+    from scgo.ts_search.transition_state_run import run_transition_state_search
+
+    a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
+    a.info.setdefault("key_value_pairs", {})["source_db"] = "missing.db"
+    _patch_single_pair_search(
+        monkeypatch, {"Pt2": [(0.0, a.copy()), (0.1, a.copy())]}, _success_pt2_result
+    )
     monkeypatch.setattr(
         "scgo.ts_search.ts_network.list_discovered_db_paths_with_run",
-        lambda *a, **k: [],
+        lambda *_a, **_k: [],
     )
-
     called = []
-
-    def fake_add_ts_to_database(**kwargs):
-        called.append(kwargs)
-        return True
-
     monkeypatch.setattr(
         "scgo.ts_search.ts_network.add_ts_to_database",
-        fake_add_ts_to_database,
+        lambda **kw: called.append(kw) or True,
     )
-
     caplog.set_level("WARNING")
 
     run_transition_state_search(
@@ -416,101 +406,45 @@ def test_run_transition_state_search_skips_tagging_when_no_db(
         verbosity=2,
         dedupe_minima=False,
     )
-
-    # add_ts_to_database should not be called because no candidate DB was found
     assert called == []
-
-    captured = capsys.readouterr()
-    assert "No minima DB found to tag TS" in captured.out
+    assert "No minima DB found to tag TS" in capsys.readouterr().out
 
 
 def test_run_transition_state_search_records_minima_provenance(monkeypatch, tmp_path):
-    """Ensure TS tagging writes explicit minima provenance (source DB and ids).
-
-    This verifies the provenance enrichment added before calling
-    `add_ts_to_database` so downstream consumers can locate the endpoint minima
-    unambiguously.
-    """
-    from ase import Atoms
-
+    """TS tagging writes explicit minima provenance (source DB and ids)."""
     from scgo.metadata.atoms import get_tag
     from scgo.ts_search.transition_state_run import run_transition_state_search
 
-    # Fake minima loader: two minima with provenance referencing a DB basename
     a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
-    a.info.setdefault("key_value_pairs", {})["source_db"] = "candidates.db"
-    a.info.setdefault("key_value_pairs", {})["confid"] = 11
-    a.info.setdefault("key_value_pairs", {})["unique_id"] = "min_11"
-
-    # Create a *separate* Atoms instance so provenance dicts are independent
+    a.info["key_value_pairs"] = {
+        "source_db": "candidates.db",
+        "confid": 11,
+        "unique_id": "min_11",
+    }
     b = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
-    b.info.setdefault("key_value_pairs", {})["source_db"] = "candidates.db"
-    b.info.setdefault("key_value_pairs", {})["confid"] = 22
-    b.info.setdefault("key_value_pairs", {})["unique_id"] = "min_22"
-
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.load_minima_by_composition",
-        lambda _ts_output_dir, _composition, **_kwargs: {
-            "Pt2": [(0.0, a.copy()), (0.1, b.copy())]
-        },
+    b.info["key_value_pairs"] = {
+        "source_db": "candidates.db",
+        "confid": 22,
+        "unique_id": "min_22",
+    }
+    _patch_single_pair_search(
+        monkeypatch, {"Pt2": [(0.0, a), (0.1, b)]}, _success_pt2_result
     )
 
-    # Force a single pair and short-circuit heavy NEB work
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.select_structure_pairs",
-        lambda minima, **kwargs: [(0, 1)],
-    )
-
-    def fake_find_transition_state(*args, **kwargs):
-        return {
-            "pair_id": "0_1",
-            "status": "success",
-            "transition_state": Atoms("Pt2"),
-            "ts_energy": 0.5,
-            "barrier_height": 0.1,
-            "neb_converged": True,
-            "n_images": 5,
-            "reactant_energy": 0.0,
-            "product_energy": 0.1,
-            "n_imaginary_modes": 1,
-        }
-
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.find_transition_state",
-        fake_find_transition_state,
-    )
-
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_neb_result", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_transition_state_results",
-        lambda *a, **k: None,
-    )
-
-    # Create a fake DB file under searches/run_* so tagging finds it
     run_dir = tmp_path / "Pt2_searches" / "run_0001"
     run_dir.mkdir(parents=True)
     db_path = run_dir / "candidates.db"
     db_path.write_text("")
-
     monkeypatch.setattr(
         "scgo.ts_search.ts_network.list_discovered_db_paths_with_run",
-        lambda *a, **k: [(str(db_path), "run_0001")],
+        lambda *_a, **_k: [(str(db_path), "run_0001")],
     )
-
     called = []
-
-    def fake_add_ts_to_database(**kwargs):
-        called.append(kwargs)
-        return True
-
     monkeypatch.setattr(
         "scgo.ts_search.ts_network.add_ts_to_database",
-        fake_add_ts_to_database,
+        lambda **kw: called.append(kw) or True,
     )
 
-    # Run TS search and enable DB tagging
     run_transition_state_search(
         ["Pt", "Pt"],
         system_type="gas_cluster",
@@ -521,29 +455,19 @@ def test_run_transition_state_search_records_minima_provenance(monkeypatch, tmp_
         max_pairs=1,
         dedupe_minima=False,
     )
-
     assert called, "add_ts_to_database was not called"
-
     ts_atoms = called[0]["ts_structure"]
-
-    # Tag enrichment should reference the minima endpoints (decoded via get_tag)
-    assert get_tag(ts_atoms, "minima_source_db") == [
-        "candidates.db",
-        "candidates.db",
-    ]
+    assert get_tag(ts_atoms, "minima_source_db") == ["candidates.db", "candidates.db"]
     assert get_tag(ts_atoms, "minima_confids") == [11, 22]
     assert get_tag(ts_atoms, "minima_unique_ids") == ["min_11", "min_22"]
-
-    # Also ensure tags have the pair id for discovery
     assert get_tag(ts_atoms, "ts_connects_minima") == "0_1"
 
 
-def test_run_transition_state_search_resolves_neb_steps_auto(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize("use_torchsim", [False, True])
+def test_run_transition_state_search_resolves_auto_steps(
+    monkeypatch, tmp_path, use_torchsim: bool
 ) -> None:
-    """When neb_steps is 'auto' the runner resolves it using the helper."""
-    from ase import Atoms
-
+    """``neb_steps='auto'`` and ``torchsim_params['max_steps']='auto'`` resolve consistently."""
     from scgo.ts_search.neb_interpolation import resolve_neb_band_params
     from scgo.ts_search.transition_state_run import run_transition_state_search
 
@@ -565,147 +489,36 @@ def test_run_transition_state_search_resolves_neb_steps_auto(
         cell=[15.0, 15.0, 15.0],
         pbc=False,
     )
-
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.load_minima_by_composition",
-        lambda _ts_output_dir, _composition, **_kwargs: {
-            "Pt3": [(0.0, pt3_a.copy()), (0.1, pt3_b.copy())]
-        },
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.select_structure_pairs",
-        lambda minima, **kwargs: [(0, 1)],
-    )
-
     called: list[dict] = []
 
-    def fake_find_transition_state(*args, **kwargs):
+    def _capture_find(*_a, **kwargs):
         called.append(kwargs)
         neb_cfg = kwargs["neb_cfg"]
         assert neb_cfg.neb_steps == "auto"
         assert (neb_cfg.torchsim_params or {}).get("max_steps") == expected
         return {"pair_id": "0_1", "status": "failed", "neb_converged": False}
 
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.find_transition_state",
-        fake_find_transition_state,
+    _patch_single_pair_search(
+        monkeypatch, {"Pt3": [(0.0, pt3_a), (0.1, pt3_b)]}, _capture_find
     )
+    if use_torchsim:
+        monkeypatch.setattr(
+            "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", StubNebRelaxer
+        )
+        monkeypatch.setattr(
+            "scgo.ts_search.transition_state_run.resolve_ts_torchsim_flags",
+            lambda *_a, **_k: (True, False),
+        )
 
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_neb_result", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_transition_state_results",
-        lambda *a, **k: None,
-    )
-
-    # Call runner with default neb_steps (which is 'auto')
     run_transition_state_search(
         comp,
         system_type="gas_cluster",
         output_dir=str(tmp_path),
         params={"calculator": "EMT", "calculator_kwargs": {}},
-        verbosity=0,
-        dedupe_minima=False,
-    )
-    assert len(called) == 1
-
-
-def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(
-    monkeypatch, tmp_path
-) -> None:
-    """Ensure torchsim_params['max_steps']='auto' is resolved before NEB/TorchSim use."""
-    from ase import Atoms
-
-    from scgo.ts_search.neb_interpolation import resolve_neb_band_params
-    from scgo.ts_search.transition_state_run import run_transition_state_search
-
-    comp = ["Pt", "Pt", "Pt", "Pt"]
-    _, _, expected = resolve_neb_band_params(
-        system_type="gas_cluster", mobile_symbols=comp, neb_steps="auto"
-    )
-    assert expected >= 800
-
-    pt4_a = Atoms(
-        "Pt4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.7, 0.0, 0.0],
-            [1.35, 2.34, 0.0],
-            [1.35, 0.78, 2.20],
-        ],
-        cell=[15.0, 15.0, 15.0],
-        pbc=False,
-    )
-    pt4_b = Atoms(
-        "Pt4",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.7, 0.0, 0.0],
-            [1.35, 2.34, 0.0],
-            [4.05, 2.34, 0.0],
-        ],
-        cell=[15.0, 15.0, 15.0],
-        pbc=False,
-    )
-
-    class FakeRelaxer:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-        def relax_batch(self, atoms_list, steps=0):
-            return [(0.0, a.copy()) for a in atoms_list]
-
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", FakeRelaxer
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.load_minima_by_composition",
-        lambda _ts_output_dir, _composition, **_kwargs: {
-            "Pt4": [(0.0, pt4_a.copy()), (0.1, pt4_b.copy())]
-        },
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.select_structure_pairs",
-        lambda minima, **kwargs: [(0, 1)],
-    )
-
-    called: list[dict] = []
-
-    def fake_find_transition_state(*args, **kwargs):
-        called.append(kwargs)
-        neb_cfg = kwargs["neb_cfg"]
-        ts_params = neb_cfg.torchsim_params or {}
-        assert isinstance(ts_params.get("max_steps"), int)
-        assert ts_params.get("max_steps") == expected
-        return {"pair_id": "0_1", "status": "failed", "neb_converged": False}
-
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.find_transition_state",
-        fake_find_transition_state,
-    )
-
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_neb_result", lambda *a, **k: None
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_transition_state_results",
-        lambda *a, **k: None,
-    )
-
-    # Force the TorchSim serial path without loading a real MLIP.
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.resolve_ts_torchsim_flags",
-        lambda *_a, **_k: (True, False),
-    )
-
-    run_transition_state_search(
-        ["Pt", "Pt", "Pt", "Pt"],
-        system_type="gas_cluster",
-        output_dir=str(tmp_path),
-        params={"calculator": "EMT", "calculator_kwargs": {}},
-        use_torchsim=True,
-        torchsim_params={"max_steps": "auto", "force_tol": 0.05},
+        use_torchsim=use_torchsim,
+        torchsim_params={"max_steps": "auto", "force_tol": 0.05}
+        if use_torchsim
+        else None,
         verbosity=0,
         dedupe_minima=False,
     )
@@ -751,7 +564,7 @@ def test_run_transition_state_search_rejects_buried_surface_ts(monkeypatch, tmp_
         lambda minima, **kwargs: [(0, 1)],
     )
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_neb_result", lambda *a, **k: None
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *a, **k: None
     )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.save_transition_state_results",
@@ -968,13 +781,84 @@ def test_resume_completed_pair_rejects_mismatched_minima_provenance(
     )
 
 
-def test_load_completed_neb_result_with_meta_empty_xyz_returns_none(
-    tmp_path: Path,
+def test_load_completed_neb_result_guards_empty_xyz_corrupt_scalars_and_freeze_core(
+    tmp_path: Path, pt2_atoms: Atoms
 ) -> None:
+    """Empty XYZ, corrupt scalar metadata, and missing freeze_core_geometry fail closed."""
     (tmp_path / "neb_0_1_metadata.json").write_text(
         json.dumps({"pair_id": "0_1", "status": "success", "neb_converged": True})
     )
     (tmp_path / "ts_0_1.xyz").write_text("")
-    res, meta_roles = _load_completed_neb_result_with_meta(tmp_path, "0_1")
-    assert res is None
-    assert meta_roles == set()
+    assert load_completed_neb_result(tmp_path, "0_1") is None
+
+    # Corrupt scalar field (e.g. n_images="auto" or fmax="bad") returns None cleanly.
+    save_neb_result(
+        {
+            "pair_id": "0_1",
+            "status": "success",
+            "neb_converged": True,
+            "n_images": 3,
+            "spring_constant": 0.1,
+            "fmax": 0.05,
+            "reactant_energy": -1.0,
+            "product_energy": -0.9,
+            "ts_energy": -0.5,
+            "barrier_height": 0.5,
+            "n_imaginary_modes": 1,
+            "transition_state": pt2_atoms.copy(),
+        },
+        str(tmp_path),
+        "0_1",
+        verbosity=0,
+    )
+    meta_path = tmp_path / "neb_0_1_metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta.pop("freeze_core_geometry", None)
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    # Missing freeze_core_geometry key fails closed when freeze_core_geometry=True.
+    assert (
+        resume_completed_pair(
+            tmp_path,
+            "0_1",
+            [(-1.0, pt2_atoms.copy()), (-0.9, pt2_atoms.copy())],
+            0,
+            1,
+            system_type="gas_cluster_adsorbate",
+            freeze_core_geometry=True,
+        )
+        is None
+    )
+    assert (
+        resume_completed_pair(
+            tmp_path,
+            "0_1",
+            [(-1.0, pt2_atoms.copy()), (-0.9, pt2_atoms.copy())],
+            0,
+            1,
+            system_type="gas_cluster_adsorbate",
+            freeze_core_geometry=False,
+        )
+        is not None
+    )
+
+    meta["n_images"] = "auto"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    assert load_completed_neb_result(tmp_path, "0_1") is None
+
+
+def test_write_final_unique_ts_prunes_stale_xyz_on_zero_candidates(
+    tmp_path: Path,
+) -> None:
+    """Zero-candidate reruns prune stale ``{formula}_ts_*.xyz`` when ``final_dir`` exists."""
+    final_dir = tmp_path / "final_unique_ts"
+    final_dir.mkdir(parents=True)
+    stale_pt2 = final_dir / "Pt2_ts_01_pair_0_1.xyz"
+    other_cu2 = final_dir / "Cu2_ts_01_pair_0_1.xyz"
+    stale_pt2.write_text("stale\n", encoding="utf-8")
+    other_cu2.write_text("keep\n", encoding="utf-8")
+
+    out = write_final_unique_ts([], str(tmp_path), ["Pt", "Pt"])
+    assert out == []
+    assert not stale_pt2.exists()
+    assert other_cu2.exists()

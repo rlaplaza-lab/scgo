@@ -280,8 +280,9 @@ class MutationOperator(OffspringCreator):
 def _accept_connected_kwargs(operator: Any, slab: Atoms) -> dict[str, Any]:
     """Clash and connectivity arguments shared by the local operators."""
     target_tags = getattr(operator, "target_tags", None)
+    is_periodic_sheet = bool(getattr(operator._policy, "slab_is_search_target", False))
     split_zero = bool(getattr(operator, "split_core_tag", False)) and (
-        target_tags is None or 0 in {int(t) for t in target_tags}
+        is_periodic_sheet or target_tags is None or 0 in {int(t) for t in target_tags}
     )
     return {
         "blmin": operator.blmin,

@@ -9,6 +9,7 @@ from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._context import _MutationContext
 from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
     _pca_sorted_eigenvectors,
     iter_budgeted_candidates,
 )
@@ -78,7 +79,7 @@ class InPlaneSlideMutation(MutationOperator):
         *,
         cell: Any = None,
     ) -> list[np.ndarray]:
-        if self.max_displacement <= 1e-12:
+        if self.max_displacement <= _NORM_EPS:
             return []
         if cell is None:
             cell = slab.get_cell()
@@ -165,7 +166,7 @@ class InPlaneSlideMutation(MutationOperator):
         )
         magnitudes: list[float] = []
         for value in raw_magnitudes:
-            if value <= 1e-12 or value < self.min_displacement - 1e-9:
+            if value <= _NORM_EPS or value < self.min_displacement - 1e-9:
                 continue
             if any(abs(value - existing) <= 1e-8 for existing in magnitudes):
                 continue
@@ -193,7 +194,7 @@ class InPlaneSlideMutation(MutationOperator):
         return candidate_shifts
 
     def _random_shift_vector(self, in_plane: list[int]) -> np.ndarray:
-        lo = max(1e-12, self.min_displacement)
+        lo = max(_NORM_EPS, self.min_displacement)
         hi = max(lo, self.max_displacement)
         theta = float(self.rng.uniform(0.0, 2.0 * np.pi))
         mag = lo if hi <= lo + 1e-9 else float(self.rng.uniform(lo, hi))
@@ -227,7 +228,7 @@ class InPlaneSlideMutation(MutationOperator):
         self.last_attempt_count = 0
         rand_shift_fn = (
             (lambda: self._random_shift_vector(in_plane))
-            if self.max_displacement > 1e-12
+            if self.max_displacement > _NORM_EPS
             else None
         )
         for shift in iter_budgeted_candidates(

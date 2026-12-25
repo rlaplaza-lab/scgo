@@ -8,7 +8,8 @@ dataclasses consumed by :mod:`scgo.runner_api`'s public run functions.
 
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable, Mapping
+import logging
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,7 +19,8 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.exceptions import SCGOValidationError
+from scgo.exceptions import CAMPAIGN_RECOVERABLE_ERRORS, SCGOValidationError
+from scgo.param_presets import default_params_top_level_keys
 from scgo.runner_composition import (
     CompositionInput,
     _as_composition,
@@ -35,9 +37,9 @@ from scgo.system_types import (
     resolve_adsorbate_run_composition,
     resolve_connectivity_factor,
     validate_cluster_adsorbate_targeting,
-    validate_system_type_settings,
 )
-from scgo.utils.logging import configure_logging, get_logger
+from scgo.system_types.policy import resolve_and_validate_surface_config
+from scgo.utils.logging import configure_logging, get_logger, log_warning_v
 from scgo.utils.output_paths import (
     calculator_slug_from_go_params,
     resolve_campaign_root_from_args,
@@ -60,6 +62,23 @@ _SLOT_IDENTITY_KEYS = frozenset(
         "cluster_adsorbate_config",
         "reference_core",
     }
+)
+# Top-level param keys accepted by the GO runner that are intentionally absent
+# from :func:`scgo.param_presets.get_default_params` (surface/adsorbate config and
+# the validation-only ``validation_n_jobs`` knob). Kept as a single source of
+# truth so the allowlist stays in sync with defaults across GO and GO+TS.
+_EXTRA_ACCEPTED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "surface_config",
+        "adsorbate_definition",
+        "adsorbate_fragment_template",
+        "cluster_adsorbate_config",
+        "reference_core",
+        "validation_n_jobs",
+    }
+)
+_EXPECTED_TOP_LEVEL_KEYS: frozenset[str] = (
+    default_params_top_level_keys() | _EXTRA_ACCEPTED_TOP_LEVEL_KEYS
 )
 logger = get_logger(__name__)
 _VALIDATION_LOGGER = get_logger("scgo.validation")
@@ -113,6 +132,7 @@ class RunGOTSContext:
     verbosity: int
     output_dir: Path
     adsorbate_definition: AdsorbateDefinition | None
+    user_go_params: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -195,15 +215,48 @@ def _copy_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def _validate_top_level_keys(params: Mapping[str, Any]) -> None:
+    """Validate that no unexpected top-level parameter keys were provided."""
+    unexpected_keys = set(params.keys()) - _EXPECTED_TOP_LEVEL_KEYS
+    if unexpected_keys:
+        raise SCGOValidationError(
+            f"Unexpected parameter keys: {sorted(unexpected_keys)}. "
+            f"Expected keys: {sorted(_EXPECTED_TOP_LEVEL_KEYS)}"
+        )
+
+
+def _validate_optimizer_rng(params: Mapping[str, Any]) -> None:
+    """Validate ``optimizer_params`` mapping structure and reject per-slot ``rng``."""
+    opt = params.get("optimizer_params")
+    if not isinstance(opt, Mapping):
+        raise SCGOValidationError(
+            f"params['optimizer_params'] must be a mapping, got {type(opt).__name__}."
+        )
+    for algo in _ALGO_KEYS:
+        if algo not in opt:
+            continue
+        algo_params = opt[algo]
+        if not isinstance(algo_params, Mapping):
+            raise SCGOValidationError(
+                f'params["optimizer_params"]["{algo}"] must be a mapping, '
+                f"got {type(algo_params).__name__}."
+            )
+        if "rng" in algo_params:
+            raise SCGOValidationError(
+                f'"rng" should not be in params["optimizer_params"]["{algo}"]. '
+                f'Use the "seed" parameter instead.'
+            )
+
+
 def _reject_slot_identity_keys(params: Mapping[str, Any] | None) -> None:
     """Reject run-identity keys inside ``optimizer_params`` slots."""
     if not params:
         return
     opt = params.get("optimizer_params")
-    if not isinstance(opt, dict):
+    if not isinstance(opt, Mapping):
         return
     for algo, slot in opt.items():
-        if not isinstance(slot, dict):
+        if not isinstance(slot, Mapping):
             continue
         bad = sorted(k for k in slot if k in _SLOT_IDENTITY_KEYS)
         if bad:
@@ -214,22 +267,6 @@ def _reject_slot_identity_keys(params: Mapping[str, Any] | None) -> None:
             )
 
 
-def _with_surface_on_params(
-    go_params: Mapping[str, Any] | None, *, surface_config: SurfaceSystemConfig | None
-) -> dict[str, Any]:
-    """Copy ``go_params``; set top-level ``surface_config`` from the run argument."""
-    out = _copy_params(go_params)
-    if surface_config is not None:
-        if out.get("surface_config") is None:
-            out["surface_config"] = surface_config
-        elif out.get("surface_config") != surface_config:
-            raise SCGOValidationError(
-                "run argument surface_config must match go_params['surface_config'] "
-                "when both are set."
-            )
-    return out
-
-
 def _resolved_path(path: str | Path | None) -> Path | None:
     return Path(path).expanduser().resolve() if path is not None else None
 
@@ -237,31 +274,7 @@ def _resolved_path(path: str | Path | None) -> Path | None:
 def _require_system_type(system_type: SystemType | None, fn_name: str) -> SystemType:
     if system_type is None:
         raise SCGOValidationError(f"system_type is required for {fn_name}.")
-    return system_type
-
-
-def _resolve_surface_config(
-    surface_config: SurfaceSystemConfig | None,
-    params: Mapping[str, Any] | None,
-) -> SurfaceSystemConfig | None:
-    """Prefer the run argument; else a top-level ``params['surface_config']``."""
-    if surface_config is not None and not isinstance(
-        surface_config, SurfaceSystemConfig
-    ):
-        raise SCGOValidationError(
-            "surface_config must be a SurfaceSystemConfig instance or None, "
-            f"got {type(surface_config).__name__}."
-        )
-    if params is not None:
-        top_sc = params.get("surface_config")
-        if top_sc is not None and not isinstance(top_sc, SurfaceSystemConfig):
-            raise SCGOValidationError(
-                "params['surface_config'] must be a SurfaceSystemConfig instance or None, "
-                f"got {type(top_sc).__name__}."
-            )
-        if surface_config is None:
-            return top_sc
-    return surface_config
+    return get_system_policy(system_type).system_type
 
 
 def _connectivity_for_adsorbate_inputs(
@@ -289,45 +302,20 @@ def _open_go_system(
     context: str,
 ) -> tuple[SystemType, SurfaceSystemConfig | None]:
     st = _require_system_type(system_type, context)
-    resolved_surface = _resolve_surface_config(surface_config, params)
     if params is not None:
         _reject_system_keys(params, context=context, kind="go")
         _reject_slot_identity_keys(params)
-    validate_system_type_settings(system_type=st, surface_config=resolved_surface)
+    resolved_surface = resolve_and_validate_surface_config(
+        st,
+        [
+            ("surface_config", surface_config),
+            (
+                "go_params['surface_config']",
+                params.get("surface_config") if params is not None else None,
+            ),
+        ],
+    )
     return st, resolved_surface
-
-
-def _reject_and_resolve_ts(
-    ts_params: Mapping[str, Any] | None,
-    surface_config: SurfaceSystemConfig | None,
-    *,
-    context: str,
-) -> SurfaceSystemConfig | None:
-    if ts_params is not None:
-        _reject_system_keys(ts_params, context=context, kind="ts")
-    return _resolve_surface_config(surface_config, ts_params)
-
-
-def _reject_go_and_ts_system_keys(
-    go_params: Mapping[str, Any] | None,
-    ts_params: Mapping[str, Any] | None,
-    *,
-    context: str,
-) -> None:
-    if go_params is not None:
-        _reject_system_keys(go_params, context=context)
-    if ts_params is not None:
-        _reject_system_keys(ts_params, context=context, kind="ts")
-
-
-def _resolve_go_then_ts_surface(
-    surface_config: SurfaceSystemConfig | None,
-    go_params: Mapping[str, Any] | None,
-    ts_params: Mapping[str, Any] | None,
-) -> SurfaceSystemConfig | None:
-    resolved = _resolve_surface_config(surface_config, go_params)
-    ts_sc = _resolve_surface_config(None, ts_params)
-    return resolved if resolved is not None else ts_sc
 
 
 def _resolve_adsorbate_composition_for_params(
@@ -369,7 +357,7 @@ def _prepare_run_context(
     context: str,
 ) -> tuple[
     SystemType,
-    dict[str, Any] | None,
+    dict[str, Any],
     AdsorbateDefinition | None,
     Atoms | list[Atoms] | None,
     list[str],
@@ -389,45 +377,11 @@ def _prepare_run_context(
         adsorbates=adsorbates,
         context=context,
     )
-    params_prep = _with_surface_on_params(params, surface_config=resolved_surface)
+    params_prep = _merge_adsorbate_context_into_params(
+        params,
+        surface_config=resolved_surface,
+    )
     return st, params_prep, ads_def, ads_template, full_comp, resolved_surface
-
-
-def _require_top_level_surface_consistency(
-    *,
-    explicit_config: Any,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-    source_label: str,
-) -> None:
-    """Validate a top-level ``surface_config`` against run-level surface/system type.
-
-    Shared by the go_params and ts_params top-level coherence checks, which are
-    otherwise identical apart from the ``source_label`` that appears in messages.
-    """
-    policy = get_system_policy(system_type)
-    resolved = explicit_config or surface_config
-    if policy.uses_surface:
-        if not isinstance(resolved, SurfaceSystemConfig):
-            raise SCGOValidationError(
-                "GO/TS coherence error: surface system types require "
-                f"{source_label} or run surface_config=."
-            )
-        if (
-            surface_config is not None
-            and explicit_config is not None
-            and explicit_config != surface_config
-        ):
-            raise SCGOValidationError(
-                "GO/TS coherence error: "
-                f"{source_label} disagrees with run surface_config."
-            )
-    elif resolved is not None:
-        raise SCGOValidationError(
-            "GO/TS coherence error: "
-            f"{source_label} is set but "
-            f"run system_type={system_type!r} is non-surface."
-        )
 
 
 def _validate_and_merge_cluster_adsorbate_config(
@@ -461,25 +415,22 @@ def _validate_go_ts_param_coherence(
     surface_config: SurfaceSystemConfig | None,
 ) -> None:
     """Validate GO/TS params coherence against run-level system definition."""
-    _require_top_level_surface_consistency(
-        explicit_config=go_prepared.get("surface_config"),
-        system_type=system_type,
-        surface_config=surface_config,
-        source_label="go_params['surface_config']",
-    )
-    _require_top_level_surface_consistency(
-        explicit_config=ts_params.get("surface_config"),
-        system_type=system_type,
-        surface_config=surface_config,
-        source_label="ts_params['surface_config']",
+    resolve_and_validate_surface_config(
+        system_type,
+        [
+            ("surface_config", surface_config),
+            ("go_params['surface_config']", go_prepared.get("surface_config")),
+            ("ts_params['surface_config']", ts_params.get("surface_config")),
+        ],
     )
     raw_top_freeze = go_prepared.get("freeze_core_geometry", False)
     top_freeze = False if raw_top_freeze is None else raw_top_freeze
+    top_ref_core = go_prepared.get("reference_core")
     validate_cluster_adsorbate_targeting(
         system_type=system_type,
         target_mode=go_prepared.get("go_target_mode"),
         freeze_core_geometry=top_freeze,
-        reference_core=go_prepared.get("reference_core"),
+        reference_core=top_ref_core,
         param_prefix="go",
     )
     any_slot_freeze = bool(top_freeze)
@@ -496,16 +447,11 @@ def _validate_go_ts_param_coherence(
                 if slot_cfg.get("go_target_mode") is not None
                 else go_prepared.get("go_target_mode")
             )
-            slot_ref = (
-                slot_cfg.get("reference_core")
-                if slot_cfg.get("reference_core") is not None
-                else go_prepared.get("reference_core")
-            )
             validate_cluster_adsorbate_targeting(
                 system_type=system_type,
                 target_mode=slot_mode,
                 freeze_core_geometry=slot_freeze,
-                reference_core=slot_ref,
+                reference_core=top_ref_core,
                 param_prefix="go",
             )
             if bool(slot_freeze):
@@ -540,8 +486,10 @@ def _resolve_go_params(
     *,
     surface_config: SurfaceSystemConfig | None = None,
 ) -> dict[str, Any]:
-    """Merge GO params with defaults and inject run-level ``surface_config`` when missing."""
+    """Merge GO params with defaults, validate keys/slots, and inject ``surface_config``."""
     merged = initialize_params(go_params)
+    _validate_top_level_keys(merged)
+    _validate_optimizer_rng(merged)
     _reject_slot_identity_keys(merged)
     if surface_config is not None and merged.get("surface_config") is None:
         merged = _copy_params(merged)
@@ -614,6 +562,51 @@ def _default_go_ts_output_path(
     if output_root is None:
         logger.info("No output_dir provided; using default campaign root %s", path)
     return path
+
+
+def _run_campaign_loop[T, R](
+    items: Sequence[T],
+    *,
+    key_fn: Callable[[int, T], str],
+    step_fn: Callable[[int, T, str], R],
+    empty_factory: Callable[[], R],
+    campaign_name: str,
+    verbosity: int,
+    campaign_logger: logging.Logger,
+    error_detail_fn: Callable[[int, T, str, Exception], str] | None = None,
+) -> dict[str, R]:
+    """Run per-composition campaign steps with uniform recoverable error isolation."""
+    results: dict[str, R] = {}
+    total = len(items)
+    for i, item in enumerate(items):
+        key = key_fn(i, item)
+        try:
+            results[key] = step_fn(i, item, key)
+        except CAMPAIGN_RECOVERABLE_ERRORS as exc:
+            if error_detail_fn is not None:
+                campaign_logger.error(
+                    "%s",
+                    error_detail_fn(i, item, key, exc),
+                    exc_info=(verbosity >= 2),
+                )
+            else:
+                campaign_logger.error(
+                    "%s failed for %s: %s",
+                    campaign_name,
+                    key,
+                    exc,
+                    exc_info=(verbosity >= 2),
+                )
+            log_warning_v(
+                campaign_logger,
+                "Skipping %s and continuing %s (%s)",
+                key,
+                campaign_name,
+                format_count_of(i + 1, total, after="compositions"),
+                verbosity=verbosity,
+            )
+            results[key] = empty_factory()
+    return results
 
 
 def _log_completion(kind: str, *, elapsed_s: float, details: str) -> None:
@@ -809,7 +802,10 @@ def _prepare_run_go_campaign_context(
         params=params,
         context="run_go_campaign",
     )
-    params_prep = _with_surface_on_params(params, surface_config=resolved_surface)
+    params_prep = _merge_adsorbate_context_into_params(
+        params,
+        surface_config=resolved_surface,
+    )
     eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=params)
     full_compositions, composition_adsorbate = _resolve_campaign_compositions(
         compositions,
@@ -856,9 +852,24 @@ def _prepare_go_ts_preamble(
 ) -> _GOTSPreamble:
     """Resolve and validate GO+TS params. Callers own adsorbate composition."""
     st = _require_system_type(system_type, context)
-    _reject_go_and_ts_system_keys(go_params, ts_params, context=context)
-    resolved_surface = _resolve_go_then_ts_surface(surface_config, go_params, ts_params)
-    validate_system_type_settings(system_type=st, surface_config=resolved_surface)
+    if go_params is not None:
+        _reject_system_keys(go_params, context=context, kind="go")
+    if ts_params is not None:
+        _reject_system_keys(ts_params, context=context, kind="ts")
+    resolved_surface = resolve_and_validate_surface_config(
+        st,
+        [
+            ("surface_config", surface_config),
+            (
+                "go_params['surface_config']",
+                go_params.get("surface_config") if go_params is not None else None,
+            ),
+            (
+                "ts_params['surface_config']",
+                ts_params.get("surface_config") if ts_params is not None else None,
+            ),
+        ],
+    )
     go_mat, ts_mat = _resolve_go_ts_params(
         system_type=st,
         surface_config=resolved_surface,
@@ -896,10 +907,18 @@ def _prepare_ts_preamble(
 ) -> _TSPreamble:
     """Resolve and validate TS params. Callers own adsorbate composition."""
     st = _require_system_type(system_type, context)
-    resolved_surface = _reject_and_resolve_ts(
-        ts_params, surface_config, context=context
+    if ts_params is not None:
+        _reject_system_keys(ts_params, context=context, kind="ts")
+    resolved_surface = resolve_and_validate_surface_config(
+        st,
+        [
+            ("surface_config", surface_config),
+            (
+                "ts_params['surface_config']",
+                ts_params.get("surface_config") if ts_params is not None else None,
+            ),
+        ],
     )
-    validate_system_type_settings(system_type=st, surface_config=resolved_surface)
     ts_mat = _resolve_ts_params(
         ts_params, system_type=st, surface_config=resolved_surface
     )
@@ -979,6 +998,7 @@ def _prepare_run_go_ts_context(
         verbosity=verbosity,
         output_dir=out_path,
         adsorbate_definition=ads_def,
+        user_go_params=dict(go_params) if go_params is not None else None,
     )
 
 

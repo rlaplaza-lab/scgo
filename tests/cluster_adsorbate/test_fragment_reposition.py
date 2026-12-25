@@ -334,6 +334,8 @@ def test_fragment_reposition_forwards_layer_cluster_threshold(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Custom layer_cluster_threshold_ang is forwarded to layer, cutoff, and deposit helpers."""
+    import scgo.cluster_adsorbate._fragment_mutation as frag_mut_mod
+
     cfg, part = prepare_slab_search_surface_config(
         make_n_doped_graphite_surface_config(
             slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
@@ -352,18 +354,18 @@ def test_fragment_reposition_forwards_layer_cluster_threshold(
     tags[n_slab:] = 1
     parent.set_tags(tags)
     seen: dict[str, list[object]] = {"layer": [], "cutoff": [], "validate": []}
-    for key, attr in (
-        ("layer", "slab_surface_layer"),
-        ("cutoff", "resolve_slab_stacking_cutoff"),
-        ("validate", "validate_supported_cluster_deposit"),
+    for key, mod, attr in (
+        ("layer", reposition_mod, "slab_surface_layer"),
+        ("cutoff", frag_mut_mod, "resolve_slab_stacking_cutoff"),
+        ("validate", frag_mut_mod, "validate_supported_cluster_deposit"),
     ):
-        orig = getattr(reposition_mod, attr)
+        orig = getattr(mod, attr)
 
         def _spy(*a, _k=key, _o=orig, **kw):
             seen[_k].append(kw.get("layer_cluster_threshold_ang"))
             return _o(*a, **kw)
 
-        monkeypatch.setattr(reposition_mod, attr, _spy)
+        monkeypatch.setattr(mod, attr, _spy)
     op = FragmentRepositionMutation(
         build_blmin_from_zs(parent.numbers, ratio=0.7),
         n_top=part.n_mobile_slab + 2,
@@ -379,3 +381,70 @@ def test_fragment_reposition_forwards_layer_cluster_threshold(
     )
     assert op.mutate(parent) is not None
     assert all(vals == [0.75] for vals in seen.values())
+
+
+def test_fragment_reposition_2layer_mos2_passes_full_slab_to_stacking_cutoff() -> None:
+    """2-layer MoS2 surface_adsorbate detects vdW layering across fixed+mobile layers."""
+    from ase.build import mx2
+
+    from scgo.surface.config import SurfaceSystemConfig
+
+    layer1 = mx2("MoS2", size=(3, 3, 1), vacuum=10.0)
+    layer2 = layer1.copy()
+    layer2.positions[:, 2] += 6.15
+    bilayer = layer1 + layer2
+    bilayer.cell[2, 2] = (
+        float(bilayer.positions[:, 2].max() - bilayer.positions[:, 2].min()) + 16.0
+    )
+    bilayer.center(axis=2)
+    bilayer.pbc = [True, True, False]
+
+    cfg, part = prepare_slab_search_surface_config(
+        SurfaceSystemConfig(
+            slab=bilayer,
+            fix_all_slab_atoms=False,
+            n_relax_top_slab_layers=1,
+            layer_cluster_threshold_ang=2.5,
+        )
+    )
+    n_slab = len(cfg.slab)
+    z_top = float(cfg.slab.positions[:, 2].max())
+    xy = cfg.slab.positions[part.n_fixed, :2]
+    # Physisorbed CO at 2.8 A above top S layer (outside covalent S-C ~2.17 A, inside vdW ~4.1 A).
+    co = Atoms(
+        "CO",
+        positions=[[xy[0], xy[1], z_top + 2.8], [xy[0], xy[1], z_top + 3.95]],
+        cell=cfg.slab.cell,
+        pbc=cfg.slab.pbc,
+    )
+    parent = cfg.slab.copy() + co
+    tags = np.zeros(len(parent), dtype=int)
+    tags[n_slab:] = 1
+    parent.set_tags(tags)
+
+    co_tmpl = Atoms("CO", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.15]], pbc=False)
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["C", "O"],
+        adsorbate_fragment_lengths=[2],
+        fragment_anchor_index=0,
+        fragment_bond_axis=[0, 1],
+    )
+    op = FragmentRepositionMutation(
+        build_blmin_from_zs(parent.numbers, ratio=0.7),
+        n_top=part.n_mobile_slab + 2,
+        system_type="surface_adsorbate",
+        adsorbate_definition=ads_def,
+        fragment_templates=[co_tmpl],
+        layer_cluster_threshold_ang=2.5,
+        rng=default_rng(0),
+    )
+    for seed in range(25):
+        op.rng = default_rng(seed)
+        out = op.mutate(parent)
+        if out is not None:
+            assert out.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
+                1.15, abs=1e-6
+            )
+            return
+    raise AssertionError("FragmentRepositionMutation failed on 2-layer MoS2")

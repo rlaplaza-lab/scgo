@@ -92,12 +92,7 @@ DEFAULT_PAIR_COR_BOND_FRACTION: float = (
 )
 """Dimensionless ``pair_cor_max / d_cov`` ratio (~0.257) for general GO uniqueness."""
 
-DEFAULT_TS_PAIR_COR_MAX: float = 0.1
-"""Reference max single interatomic-distance difference (Å) for TS near-dupe gating."""
-
-DEFAULT_TS_PAIR_COR_BOND_FRACTION: float = (
-    DEFAULT_TS_PAIR_COR_MAX / DEFAULT_REFERENCE_BOND_DIAMETER_A
-)
+DEFAULT_TS_PAIR_COR_BOND_FRACTION: float = 0.1 / DEFAULT_REFERENCE_BOND_DIAMETER_A
 """Dimensionless ``pair_cor_max / d_cov`` ratio (~0.0368) for TS near-dupe gating."""
 
 DEFAULT_CROSS_WEIGHT: float = 1.0
@@ -133,6 +128,9 @@ avoids image clustering around the saddle that ``aseneb`` often produces.
 Pass ``method=`` / ``neb_tangent_method=`` explicitly whenever constructing
 an ASE ``NEB`` so newer ASE versions do not warn about the old default.
 """
+
+DEFAULT_NEB_SPRING_CONSTANT: float = 0.1
+"""Default NEB elastic spring constant (eV/Å²) when not auto-scaled."""
 
 NEB_RIGID_FRAGMENT_TOLERANCE_A: float = 0.05
 """Endpoint distance agreement (Å) for treating an adsorbate fragment as rigid.
@@ -174,6 +172,42 @@ DEFAULT_SYMMETRY_TOL: float = 1e-3
 
 DEFAULT_SYMMETRY_RMSD_MAX: float = 0.05
 """Default max symmetrization RMSD (Å) for symmetry-constrained moves."""
+
+ORBIT_OFF_DIAG_MIN_A: float = 0.25
+"""Minimum Cartesian floor (Å) before point-group projection treats an orbit as off-manifold."""
+
+
+def orbit_off_manifold_threshold(tol: float) -> float:
+    """Return the off-manifold distance cutoff (Å) for a given symmetry tolerance."""
+    return max(10.0 * float(tol), ORBIT_OFF_DIAG_MIN_A)
+
+
+DEFAULT_UNIFIED_CACHE_MAX_SIZE: int = 4096
+"""Default maximum entry count for :class:`scgo.utils.cache.UnifiedCache`."""
+
+DEFAULT_GA_MUTATION_PROBABILITY: float = 0.4
+"""Default GA per-offspring mutation probability."""
+
+DEFAULT_GA_OFFSPRING_FRACTION: float = 0.5
+"""Default GA offspring count as a fraction of population size."""
+
+DEFAULT_GA_STAGNATION_TRIGGER: int = 4
+"""Default GA stagnant generations before ramping mutation rate."""
+
+DEFAULT_GA_STAGNATION_FULL_TRIGGER: int = 8
+"""Default GA stagnant generations before full burst mutation rate."""
+
+DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER: float = 1.8
+"""Default GA mutation-rate multiplier under stagnation burst."""
+
+DEFAULT_GA_MAX_MUTATION_PROBABILITY: float = 0.65
+"""Default upper cap on adaptive GA mutation probability."""
+
+DEFAULT_GA_EARLY_STOPPING_NITER: int = 10
+"""Default GA stagnant-generation patience for early stopping."""
+
+DEFAULT_BH_MOVE_FRACTION: float = 0.3
+"""Default fraction of mobile atoms perturbed per Basin Hopping step."""
 
 DEFAULT_DIVERSITY_MAX_REFERENCES: int = 100
 """Default reference-pool cap for diversity-aware scoring."""

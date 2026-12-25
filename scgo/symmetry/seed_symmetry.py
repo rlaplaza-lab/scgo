@@ -14,6 +14,7 @@ Implements the group-theoretic seed pipeline when ``target_point_group`` is set:
 
 from __future__ import annotations
 
+import atexit
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -138,7 +139,6 @@ class ScreenedSeedCandidate:
     energy: float
     atoms: Atoms
     role: SymmetricSeedRole
-    occupies_origin: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,14 +194,14 @@ def _centered_pair_allowed(
 
 
 def _same_centered_seed(a: Atoms, b: Atoms) -> bool:
-    """True when two centered seeds have identical stoichiometry and centered geometry."""
+    """True when two centered seeds have identical stoichiometry and geometry."""
     if a is b:
         return True
-    if len(a) != len(b) or a.get_chemical_symbols() != b.get_chemical_symbols():
+    if len(a) != len(b) or get_composition_counts(
+        a.get_chemical_symbols()
+    ) != get_composition_counts(b.get_chemical_symbols()):
         return False
-    pa = np.asarray(a.get_positions(), dtype=np.float64)
-    pb = np.asarray(b.get_positions(), dtype=np.float64)
-    return bool(np.allclose(pa - pa.mean(axis=0), pb - pb.mean(axis=0), atol=1e-4))
+    return get_structure_signature(a) == get_structure_signature(b)
 
 
 @lru_cache(maxsize=128)
@@ -251,6 +251,9 @@ def _cotton_group_data(point_group: str) -> _CottonGroupData:
         inv_basis=inv_basis,
         has_inversion=has_inv,
     )
+
+
+atexit.register(_cotton_group_data.cache_clear)
 
 
 def _orbit_and_cosets_for_direction(
@@ -584,7 +587,7 @@ def rescue_exact_seed_for_point_group(
             verified_sym = sym
         else:
             try:
-                clean, _rms, _ = symmetrize_cluster_core(
+                clean, _rms, sym2 = symmetrize_cluster_core(
                     clean,
                     point_group=pg,
                     tol=tol,
@@ -594,6 +597,13 @@ def rescue_exact_seed_for_point_group(
                 )
             except SCGOValidationError:
                 return None
+            if use_higher or contains_required_point_group(
+                sym2.point_group,
+                pg,
+                detected_subgroups=sym2.subgroups,
+                use_known_higher_groups=False,
+            ):
+                verified_sym = sym2
 
     validated = _finalize_validated_symmetric_seed(
         clean,
@@ -690,6 +700,7 @@ def _classify_seed_roles_finite(
     rmsd_max: float,
     min_distance_factor: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
+    allow_exact_centered: bool = False,
 ) -> list[ScreenedSeedCandidate]:
     """Return all valid ``centered`` and ``coset`` roles for one sub-composition seed."""
     if len(atoms) < 2:
@@ -711,9 +722,10 @@ def _classify_seed_roles_finite(
     is_linear = sym.point_group in ("Dinfh", "Cinfv")
 
     # 1) Centered role (k = 1)
-    if sum(seed_counts.values()) < sum(
-        target_counts.values()
-    ) and _classify_seed_geometry(clean) in ("planar", "3d"):
+    n_seed = sum(seed_counts.values())
+    n_target = sum(target_counts.values())
+    size_ok = n_seed <= n_target if allow_exact_centered else n_seed < n_target
+    if size_ok and _classify_seed_geometry(clean) in ("planar", "3d"):
         centered_atoms = (
             clean
             if contains_required_point_group(
@@ -745,7 +757,6 @@ def _classify_seed_roles_finite(
                             multiplicity=1,
                             occupies_origin=aligned[1],
                         ),
-                        occupies_origin=aligned[1],
                     )
                 )
 
@@ -835,6 +846,7 @@ def screen_sub_candidates_for_point_group(
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    blmin_ratio: float | None = BLMIN_RATIO_DEFAULT,
     screen_limit: int = _SYMMETRY_SEED_SCREEN_LIMIT,
     max_combinations: int = _MAX_VALID_SEED_COMBINATIONS,
 ) -> tuple[
@@ -848,6 +860,7 @@ def screen_sub_candidates_for_point_group(
 
     gdata = _cotton_group_data(pg)
     target_counts = get_composition_counts(target_composition)
+    steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     buckets: dict[tuple[str, SymmetricSeedRole], list[ScreenedSeedCandidate]] = {}
 
     for formula, candidates in sorted(sub_by_formula.items()):
@@ -862,7 +875,7 @@ def screen_sub_candidates_for_point_group(
                 gdata,
                 tol=tol,
                 rmsd_max=rmsd_max,
-                min_distance_factor=min_distance_factor,
+                min_distance_factor=steric_floor,
                 connectivity_factor=connectivity_factor,
             ):
                 buckets.setdefault((formula, cand.role), []).append(cand)
@@ -1263,7 +1276,6 @@ def _pack_and_finalize_blocks(
     steric_floor: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     cf_norm: NormalizedConnectivityFactor,
-    blmin_ratio: float | None,
     unique_source_dbs: set[Any],
     unique_source_runs: set[Any],
     solve_budget: list[int],
@@ -1447,7 +1459,6 @@ def assemble_symmetric_seeds(
                 steric_floor=steric_floor,
                 connectivity_factor=connectivity_factor,
                 cf_norm=cf_norm,
-                blmin_ratio=blmin_ratio,
                 unique_source_dbs=unique_source_dbs,
                 unique_source_runs=unique_source_runs,
                 solve_budget=solve_budget,
@@ -1568,6 +1579,7 @@ def grow_or_combine_seeds_symmetric(
 
     gdata = _cotton_group_data(pg)
     target_counts = get_composition_counts(target_composition)
+    steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     per_seed_opts: list[list[tuple[Atoms, SymmetricSeedRole, dict[str, int]]]] = []
     for idx, seed in enumerate(non_empty):
         base_counts = get_composition_counts(seed.get_chemical_symbols())
@@ -1579,8 +1591,9 @@ def grow_or_combine_seeds_symmetric(
             gdata,
             tol=tol,
             rmsd_max=rmsd_max,
-            min_distance_factor=min_distance_factor,
+            min_distance_factor=steric_floor,
             connectivity_factor=connectivity_factor,
+            allow_exact_centered=not allow_growth,
         )
         if not cands:
             return None

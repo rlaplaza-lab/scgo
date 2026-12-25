@@ -6,19 +6,18 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.data import chemical_symbols
 
 from scgo.ase_ga_patches.mutations._geometry import (
+    _CLEARANCE_MARGIN_A,
+    _NORM_EPS,
     _expand_atomic_tag_zero,
     _get_slab_top_layer,
     _pair_separation_vectors,
     _reconnect_mobile_components,
+    bond_threshold_for_zs,
     is_blmin_projectable,
 )
-from scgo.initialization.atomic_radii import (
-    get_covalent_radius_by_z,
-    mean_covalent_bond_length_from_zs,
-)
+from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
 from scgo.initialization.initialization_config import (
     BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
@@ -27,8 +26,6 @@ from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
-    bond_threshold_cross_matrix,
-    normalize_connectivity_factor,
 )
 from scgo.utils.geometry_math import (
     in_plane_mic_distance_sq,
@@ -53,7 +50,7 @@ def lift_positions_clear_of_slab(
     *,
     surface_normal_axis: int = 2,
     movable_mask: np.ndarray | None = None,
-    margin: float = 1e-3,
+    margin: float = _CLEARANCE_MARGIN_A,
     req_matrix: np.ndarray | None = None,
     is_projectable: bool | None = None,
 ) -> np.ndarray:
@@ -130,7 +127,7 @@ def seat_positions_onto_slab(
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     surface_normal_axis: int = 2,
     movable_mask: np.ndarray | None = None,
-    margin: float = 1e-3,
+    margin: float = _CLEARANCE_MARGIN_A,
     top_bond_thresh: np.ndarray | None = None,
     slab_req_matrix: np.ndarray | None = None,
     is_projectable: bool | None = None,
@@ -155,11 +152,12 @@ def seat_positions_onto_slab(
         if top_bond_thresh is not None:
             b_all = top_bond_thresh
         else:
-            z_all = [int(z) for z in np.asarray(numbers, dtype=int)]
-            r_all = np.array([get_covalent_radius_by_z(z) for z in z_all], dtype=float)
-            all_syms = [chemical_symbols[z] for z in z_all]
-            cf = normalize_connectivity_factor(connectivity_factor)
-            b_all = bond_threshold_cross_matrix(r_all, all_syms, r_top, top_syms, cf)
+            b_all = bond_threshold_for_zs(
+                np.asarray(numbers, dtype=int),
+                connectivity_factor,
+                other_radii=r_top,
+                other_symbols=top_syms,
+            )
 
         d_xy_sq = in_plane_mic_distance_sq(
             out,
@@ -304,7 +302,7 @@ def project_steric_and_connectivity(
         vecs: np.ndarray, dists: np.ndarray, *, use_outward: bool
     ) -> np.ndarray:
         dirs = np.zeros_like(vecs)
-        nz = dists > 1e-12
+        nz = dists > _NORM_EPS
         if np.any(nz):
             dirs[nz] = vecs[nz] / dists[nz, None]
         for idx_m in np.flatnonzero(~nz):
@@ -342,7 +340,7 @@ def project_steric_and_connectivity(
                 pos[ju_all] - pos[iu_all], cell, pbc, eff_mic
             )
             req = req_matrix[iu_all, ju_all]
-            clash = dists + 1e-12 < req
+            clash = dists + _NORM_EPS < req
             if np.any(clash):
                 moved = True
                 ci, cj, cd = iu_all[clash], ju_all[clash], dists[clash]
@@ -370,7 +368,7 @@ def project_steric_and_connectivity(
             vecs_s, dists_s = _pair_separation_vectors(
                 pos[mov_idx, None, :] - slab_pos[None, :, :], cell, pbc, eff_mic
             )
-            clash_s = dists_s + 1e-12 < req_cross_mov
+            clash_s = dists_s + _NORM_EPS < req_cross_mov
             if np.any(clash_s):
                 moved = True
                 ii, jj = np.nonzero(clash_s)

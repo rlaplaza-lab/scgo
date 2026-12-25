@@ -30,12 +30,11 @@ from torch_sim.constraints import (
 )
 
 from scgo.calculators.torch_device import normalize_pbc_tensor
-from scgo.constants import DEFAULT_SYMMETRY_TOL
+from scgo.constants import DEFAULT_SYMMETRY_TOL, orbit_off_manifold_threshold
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.symmetry.constraints import (
     MAX_ASYMMETRIC_STEP_A,
     MIN_ORBIT_SEPARATION_A,
-    ORBIT_OFF_DIAG_MIN_A,
 )
 from scgo.system_types.composition import AdsorbateDefinition
 from scgo.utils.helpers import normalize_atom_index
@@ -140,7 +139,12 @@ def _complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
         elif len(missing) == 1:
             k = missing[0]
             v = torch.linalg.cross(c[(k - 2) % 3], c[(k - 1) % 3])
-            c[k] = v / torch.linalg.vector_norm(v)
+            v_norm = torch.linalg.vector_norm(v)
+            if float(v_norm.item()) <= _CELL_VECTOR_NORM_TOL:
+                raise SCGOValidationError(
+                    "Cannot complete cell: present periodic lattice vectors are collinear."
+                )
+            c[k] = v / v_norm
     return out
 
 
@@ -545,7 +549,7 @@ class TorchSimFixBondLengths(SystemConstraint):
         """Return ``(distance, valid, unit MIC direction)`` for every bond."""
         deltas = self._bond_deltas(positions, state, mic_ctx=mic_ctx)
         dist = torch.linalg.norm(deltas, dim=1)
-        valid = dist > _BOND_LENGTH_MIN_TOL
+        valid = (dist > _BOND_LENGTH_MIN_TOL) & torch.isfinite(dist)
         safe_dist = torch.where(valid, dist, torch.ones_like(dist)).unsqueeze(1)
         direction = torch.where(
             valid.unsqueeze(1), deltas / safe_dist, torch.zeros_like(deltas)
@@ -677,7 +681,7 @@ class TorchSimFixBondLengths(SystemConstraint):
                 new_positions, state, mic_ctx=mic_ctx
             )
             movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
-            active = valid & movable
+            active = valid & movable & torch.isfinite(targets)
             if not bool(active.any()):
                 break
             err = torch.where(active, dist - targets, torch.zeros_like(dist))
@@ -720,6 +724,12 @@ class TorchSimFixBondLengths(SystemConstraint):
         )
         rel = forces[j] * inv_mass[j] - forces[i] * inv_mass[i]
         rhs = (rel * active_dir).sum(dim=1)
+        active = active & torch.isfinite(rhs)
+        if not bool(active.any()):
+            return
+        active_dir = torch.where(
+            active.unsqueeze(1), active_dir, torch.zeros_like(active_dir)
+        )
         eps = float(torch.finfo(forces.dtype).eps)
         eff_tol = max(self.tolerance, eps * _SOLVER_EPS_SCALE)
         lam = self._solve_lagrange_multipliers(
@@ -1447,7 +1457,7 @@ class TorchSimPointGroupProjection(SystemConstraint):
             target_device=forces.device,
             target_dtype=forces.dtype,
         )
-        off_thresh = max(10.0 * self.tol, ORBIT_OFF_DIAG_MIN_A)
+        off_thresh = orbit_off_manifold_threshold(self.tol)
         # On CUDA, checking bool(tensor.any()) forces a per-step host sync; gate
         # diagnostics behind DEBUG on GPU while keeping the on-device torch.where
         # guard active unconditionally.
@@ -1538,13 +1548,13 @@ class TorchSimPointGroupProjection(SystemConstraint):
             if not self._offsets_stale:
                 start = self.system_offsets[entry_idx]
                 end = start + len(zs)
-                if end <= int(mask.numel()) and not bool(mask[start:end].all()):
+                if (
+                    start < 0
+                    or end > int(mask.numel())
+                    or not bool(mask[start:end].all())
+                ):
                     continue
-                new_start = (
-                    int(start - int(dropped_atoms_before[start].item()))
-                    if start < int(mask.numel())
-                    else start
-                )
+                new_start = int(start - int(dropped_atoms_before[start].item()))
             else:
                 new_start = self._local_offsets[entry_idx]
             new_sys_id = int(sys_id - int(dropped_systems_before[sys_id].item()))
@@ -1796,6 +1806,10 @@ def collect_ase_fixbondlengths(
             ],
             dtype=np.int64,
         )
+        if np.any(local_pairs[:, 0] == local_pairs[:, 1]):
+            raise SCGOValidationError(
+                "FixBondLengths cannot constrain an atom to itself (a == b)."
+            )
         if getattr(constraint, "bondlengths", None) is not None:
             lengths = np.asarray(constraint.bondlengths, dtype=np.float64).reshape(-1)
         else:

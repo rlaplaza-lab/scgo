@@ -108,20 +108,16 @@ def database_retry(
     effective_config = config or PRESET_DEFAULT
     n_retries = effective_config.max_retries
     log_func = _LOG_METHODS.get(log_level.lower(), logger.debug)
+    effective_types = (
+        exception_types if exception_types is not None else HPC_DATABASE_EXCEPTIONS
+    )
     last_error: BaseException | None = None
     attempt = 0
 
     while True:
         try:
             result = operation()
-        except Exception as e:  # broad by design: only re-raises non-retryable errors
-            effective_types = (
-                exception_types
-                if exception_types is not None
-                else HPC_DATABASE_EXCEPTIONS
-            )
-            if not isinstance(e, effective_types):
-                raise
+        except effective_types as e:
             if isinstance(e, sqlite3.Error) and not is_retryable_error(e):
                 raise
             if (

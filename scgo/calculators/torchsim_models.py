@@ -400,13 +400,20 @@ def compute_relaxer_analytical_hessian(relaxer: Any, atoms: Atoms) -> np.ndarray
             if relaxer._hessian_calc is None:
                 from mace.calculators import MACECalculator  # type: ignore
 
-                mace_for_hessian = (
-                    raw_mace
-                    if reuse_live_f64
-                    else copy.deepcopy(raw_mace).to(
-                        device=relaxer.device, dtype=torch.float64
-                    )
-                )
+                if reuse_live_f64:
+                    mace_for_hessian = raw_mace
+                else:
+                    try:
+                        mace_for_hessian = copy.deepcopy(raw_mace).to(
+                            device=relaxer.device, dtype=torch.float64
+                        )
+                    except (TypeError, RuntimeError) as exc:
+                        logger.warning(
+                            "Could not deep-copy the live MACE module to float64 for "
+                            "analytical Hessian (%s); falling back.",
+                            exc,
+                        )
+                        return None
                 relaxer._hessian_calc = MACECalculator(
                     models=[mace_for_hessian],
                     device=str(relaxer.device),

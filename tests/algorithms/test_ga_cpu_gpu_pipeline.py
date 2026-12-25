@@ -203,11 +203,11 @@ def test_double_buffered_drains_in_flight_job_when_produce_wave_raises():
             )
         # In-flight job finished and was drained, so worker queues are clean.
         assert completed["n"] == 1
-        assert worker._results.empty()
+        assert not worker._results
     finally:
         worker.shutdown()
-    assert worker._jobs.empty()
-    assert worker._results.empty()
+    assert not worker._jobs
+    assert not worker._results
 
 
 def test_pipelined_cuda_ga_updates_population_once_per_generation(

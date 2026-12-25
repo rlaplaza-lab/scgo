@@ -40,7 +40,6 @@ from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import (
     ensure_mace_uma_not_both_installed,
-    infer_model_name_from_calculator,
     suppress_torch_force_no_weights_only_load_env,
 )
 
@@ -291,11 +290,6 @@ class MACE(InnerDelegatingCalculator):
                 if self.default_dtype == "float64":
                     self._d3_model = self._d3_hessian_model
         return h_mace + r2scan_d3_hessian(clean, self._d3_hessian_model)
-
-
-def infer_mace_model_name_from_calculator(calculator: Calculator) -> str | None:
-    """Return the MACE foundation model name from an ASE calculator, if known."""
-    return infer_model_name_from_calculator(calculator, prefixes=("MACE-",))
 
 
 def try_extract_torchsim_model_from_mace_calculator(

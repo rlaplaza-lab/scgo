@@ -122,16 +122,32 @@ def _planar_cache_key(
     return (pos.shape, pos.tobytes(), zs, int(axis), cell.tobytes(), pbc, cf_key)
 
 
+def _freeze_site_candidate(cand: SurfaceSiteCandidate) -> SurfaceSiteCandidate:
+    anchor = np.array(cand.anchor, dtype=float, copy=True)
+    normal = np.array(cand.normal, dtype=float, copy=True)
+    anchor.setflags(write=False)
+    normal.setflags(write=False)
+    return SurfaceSiteCandidate(
+        site_type=cand.site_type,
+        anchor=anchor,
+        normal=normal,
+        site_index=cand.site_index,
+    )
+
+
 def _cached_sites(
     cache: BoundedLRUCache[Any, dict[SiteType, list[SurfaceSiteCandidate]]],
     key: Any,
     factory: Callable[[], dict[SiteType, list[SurfaceSiteCandidate]]],
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
     cached = cache.get(key)
-    if cached is not None:
-        return cached
-    result = factory()
-    return cache.put(key, result)
+    if cached is None:
+        frozen: dict[SiteType, list[SurfaceSiteCandidate]] = {
+            st: [_freeze_site_candidate(c) for c in cands]
+            for st, cands in factory().items()
+        }
+        cached = cache.put(key, frozen)
+    return {st: list(cands) for st, cands in cached.items()}
 
 
 def clear_surface_site_cache() -> None:

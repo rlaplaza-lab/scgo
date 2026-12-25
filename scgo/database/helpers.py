@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import heapq
+import logging
 import math
 import os
 import sqlite3
@@ -18,12 +19,12 @@ from ase_ga.data import DataConnection
 from scgo.constants import DEFAULT_DIVERSITY_MAX_REFERENCES
 from scgo.database.connection import (
     _open_ase_db_backend,
+    apply_sqlite_pragmas,
     close_data_connection,
     get_connection,
     open_data_connection_for_setup,
 )
 from scgo.database.constants import (
-    DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
     DEFAULT_STREAM_CHUNK_SIZE,
     SYSTEMS_JSON_COLUMN,
 )
@@ -56,7 +57,6 @@ from scgo.metadata.run_dir import resolve_run_id_from_db_path
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.helpers import (
     _assign_penalty_energy,
-    ensure_directory_exists,
     get_composition_counts,
 )
 from scgo.utils.logging import get_logger
@@ -136,40 +136,27 @@ def _create_database_indices_on_conn(
     db_path: str,
     enable_expression_indexes: bool = True,
 ) -> None:
-    """Create SQLite indices on ``systems`` using an already-open connection."""
-    # ``id`` is the INTEGER PRIMARY KEY (rowid alias -> implicit index) and
-    # ``unique_id`` already carries ASE's implicit unique index, so a
-    # second user index on either column is redundant. Drop them and the
-    # superseded single-column JSON indices on reused DBs too.
-    try:
-        conn.execute("DROP INDEX IF EXISTS idx_id")
-        conn.execute("DROP INDEX IF EXISTS idx_unique_id")
-        conn.execute("DROP INDEX IF EXISTS idx_systems_relaxed_json")
-        conn.execute("DROP INDEX IF EXISTS idx_systems_raw_score_json")
-        conn.execute("DROP INDEX IF EXISTS idx_energy")
-
-        if enable_expression_indexes:
-            json_col = SYSTEMS_JSON_COLUMN
-            expr_ddls = (
-                "CREATE INDEX IF NOT EXISTS idx_systems_relaxed_raw_score_json "
-                f"ON systems(json_extract({json_col}, '$.relaxed'), "
-                f"CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC)",
-                "CREATE INDEX IF NOT EXISTS idx_systems_final_unique_json "
-                f"ON systems(json_extract({json_col}, '$.final_unique_minimum'))",
-                "CREATE INDEX IF NOT EXISTS idx_systems_final_id_json "
-                f"ON systems(CAST(json_extract({json_col}, '$.final_id') AS TEXT))",
-            )
-            for ddl in expr_ddls:
-                try:
-                    conn.execute(ddl)
-                except sqlite3.OperationalError as exc:
-                    if is_retryable_error(exc):
-                        raise
-        logger.debug("Database indices created for %s", db_path)
-    except sqlite3.OperationalError as e:
-        if is_retryable_error(e):
-            raise
-        logger.debug("Could not create all indices on %s: %s", db_path, e)
+    """Create SQLite expression indices on ``systems`` using an already-open connection."""
+    if not enable_expression_indexes:
+        return
+    json_col = SYSTEMS_JSON_COLUMN
+    expr_ddls = (
+        "CREATE INDEX IF NOT EXISTS idx_systems_relaxed_raw_score_json "
+        f"ON systems(json_extract({json_col}, '$.relaxed'), "
+        f"CAST(json_extract({json_col}, '$.raw_score') AS REAL) DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_systems_final_unique_json "
+        f"ON systems(json_extract({json_col}, '$.final_unique_minimum'))",
+        "CREATE INDEX IF NOT EXISTS idx_systems_final_id_json "
+        f"ON systems(CAST(json_extract({json_col}, '$.final_id') AS TEXT))",
+    )
+    for ddl in expr_ddls:
+        try:
+            conn.execute(ddl)
+        except sqlite3.OperationalError as exc:
+            if is_retryable_error(exc):
+                raise
+            logger.debug("Could not create index on %s: %s", db_path, exc)
+    logger.debug("Database indices created for %s", db_path)
 
 
 def _register_database_best_effort(
@@ -181,17 +168,9 @@ def _register_database_best_effort(
     added to the enclosing ``*_searches`` root when there is one, otherwise to
     ``base_dir`` itself.
     """
-    comp_list = None
-    if atoms_template is not None:
-        try:
-            comp_list = atoms_template.get_chemical_symbols()
-        except (AttributeError, TypeError) as e:
-            logger.debug(
-                "Could not extract composition from atoms_template for %s: %s",
-                db_file,
-                e,
-            )
-            comp_list = None
+    comp_list = (
+        atoms_template.get_chemical_symbols() if atoms_template is not None else None
+    )
 
     registry_root = resolve_registry_root(base_dir)
     try:
@@ -256,7 +235,7 @@ def setup_database(
     validate_safe_path_segment(db_filename, "db_filename")
 
     output_dir_str = str(output_dir)
-    ensure_directory_exists(output_dir_str)
+    os.makedirs(output_dir_str, exist_ok=True)
     output_dir_resolved = Path(output_dir_str).resolve()
     db_file_path = (output_dir_resolved / db_filename).resolve()
     if not db_file_path.is_relative_to(output_dir_resolved):
@@ -306,9 +285,7 @@ def setup_database(
         target_numbers = list(all_atom_numbers)
         with ase_db_connect(db_file) as prep_db:
             if getattr(prep_db, "connection", None) is not None:
-                prep_db.connection.execute(
-                    f"PRAGMA busy_timeout = {int(DEFAULT_SQLITE_BUSY_TIMEOUT_MS)}"
-                )
+                apply_sqlite_pragmas(prep_db.connection)
             template_rows = list(prep_db.select(simulation_cell=True))
             n_templates = len(template_rows)
 
@@ -381,17 +358,18 @@ def setup_database(
         )
         invalidate_db_stamp_cache(db_file)
 
-        db_path_obj = Path(db_file)
-        try:
-            sz = db_path_obj.stat().st_size if db_path_obj.exists() else 0
-        except OSError:
-            sz = -1
-        logger.debug(
-            "Database setup: path=%s size=%s wal=%s",
-            db_file,
-            sz,
-            enable_wal_mode,
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            db_path_obj = Path(db_file)
+            try:
+                sz = db_path_obj.stat().st_size if db_path_obj.exists() else 0
+            except OSError:
+                sz = -1
+            logger.debug(
+                "Database setup: path=%s size=%s wal=%s",
+                db_file,
+                sz,
+                enable_wal_mode,
+            )
 
         _register_database_best_effort(output_dir_str, db_file, atoms_template, run_id)
 
@@ -592,6 +570,24 @@ def load_previous_run_results(
     return all_minima
 
 
+def _push_top_k_min_energy(
+    heap: list[tuple[float, int, Atoms]],
+    counter: int,
+    energy: float,
+    atoms: Atoms,
+    max_structures: int,
+) -> int:
+    """Push ``(energy, atoms)`` into a bounded lowest-energy max-heap."""
+    entry = (-energy, counter, atoms)
+    if len(heap) < max_structures:
+        heapq.heappush(heap, entry)
+        return counter + 1
+    if energy < -heap[0][0]:
+        heapq.heapreplace(heap, entry)
+        return counter + 1
+    return counter
+
+
 def load_reference_structures(
     db_glob_pattern: str,
     composition: list[str] | None = None,
@@ -721,14 +717,9 @@ def load_reference_structures(
                                 break
                             continue
 
-                        if len(local_heap) < max_structures:
-                            heapq.heappush(local_heap, (-energy, local_counter, atoms))
-                            local_counter += 1
-                        elif energy < -local_heap[0][0]:
-                            heapq.heapreplace(
-                                local_heap, (-energy, local_counter, atoms)
-                            )
-                            local_counter += 1
+                        local_counter = _push_top_k_min_energy(
+                            local_heap, local_counter, energy, atoms, max_structures
+                        )
                     return [(-neg_e, a) for neg_e, _, a in local_heap]
 
             candidates = database_retry(
@@ -743,12 +734,9 @@ def load_reference_structures(
                         run_id=resolved_run_id,
                         source_db_relpath=db_relpath,
                     )
-                    entry = (-energy, counter, atoms)
-                    counter += 1
-                    if len(heap) < max_structures:
-                        heapq.heappush(heap, entry)
-                    else:
-                        heapq.heapreplace(heap, entry)
+                    counter = _push_top_k_min_energy(
+                        heap, counter, energy, atoms, max_structures
+                    )
         except (SCGODatabaseError, sqlite3.DatabaseError, OSError, ValueError) as e:
             logger.warning("Failed to extract minima from %s: %s", db_file, e)
             continue

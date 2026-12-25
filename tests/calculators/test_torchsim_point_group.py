@@ -8,11 +8,12 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-pytest.importorskip("torch")
-pytest.importorskip("torch_sim")
+torch = pytest.importorskip("torch")
+torch_sim = pytest.importorskip("torch_sim")
 
 from scgo.calculators.torchsim_constraints import (  # noqa: E402
     TorchSimPointGroupProjection,
+    build_torchsim_point_group_from_ase_batch,
 )
 from scgo.symmetry.constraints import (  # noqa: E402
     PointGroupProjection,
@@ -24,7 +25,6 @@ pytestmark = pytest.mark.requires_molsymm
 
 def test_select_constraint_keeps_remaining_system() -> None:
     """Dropping the first system must rebuild a projection for the second."""
-    torch = pytest.importorskip("torch")
     zs_a = [78, 78, 78, 78]  # Pt4
     zs_b = [78, 78, 78, 78, 78, 78]  # Pt6
     constraint = TorchSimPointGroupProjection(
@@ -46,22 +46,34 @@ def test_select_constraint_keeps_remaining_system() -> None:
     assert kept.point_group == "Td"
 
 
-def test_select_constraint_returns_none_when_empty() -> None:
-    torch = pytest.importorskip("torch")
+def test_select_constraint_returns_none_when_empty_or_out_of_bounds() -> None:
     constraint = TorchSimPointGroupProjection(
         [[78, 78]],
         "Dinfh",
         tol=1e-2,
         system_offsets=[0],
     )
-    atom_mask = torch.zeros(2, dtype=torch.bool)
-    system_mask = torch.tensor([False])
-    assert constraint.select_constraint(atom_mask, system_mask) is None
+    assert (
+        constraint.select_constraint(
+            torch.zeros(2, dtype=torch.bool), torch.tensor([False])
+        )
+        is None
+    )
+    # Out-of-bounds offset (end > mask.numel()) must be dropped rather than kept.
+    oob = TorchSimPointGroupProjection(
+        [[78, 78, 78, 78]],
+        "Td",
+        tol=1e-2,
+        system_offsets=[3],
+    )
+    assert (
+        oob.select_constraint(torch.ones(5, dtype=torch.bool), torch.tensor([True]))
+        is None
+    )
 
 
 def test_heterogeneous_batch_reindex_merge_and_select() -> None:
     """Heterogeneous batches (system 0 unconstrained, system 1 constrained) track system_idx."""
-    torch = pytest.importorskip("torch")
     zs_b = [78, 78, 78, 78]  # Pt4
     zs_c = [78, 78, 78, 78, 78, 78]  # Pt6
 
@@ -134,13 +146,6 @@ def test_merge_rejects_heterogeneous_point_group_or_tol() -> None:
 
 def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> None:
     """Permuted SimState slicing must remap system_offsets and system_idx together."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-
-    from scgo.calculators.torchsim_constraints import (
-        build_torchsim_point_group_from_ase_batch,
-    )
-
     assert build_torchsim_point_group_from_ase_batch([], "Td") is None
     s0 = Atoms(
         "Pt4",
@@ -171,7 +176,11 @@ def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> 
     # Exercise adjust_positions (small Td perturbation + large symmetry-breaking fallback) and adjust_forces.
     pos_pert = sub1.positions.clone()
     pos_pert[0, 0] += 0.02
+    unprojected = pos_pert.clone()
     c1.adjust_positions(sub1, pos_pert)
+    assert not torch.allclose(pos_pert, unprojected)
+    dists = torch.pdist(pos_pert)
+    assert torch.allclose(dists, dists[0].expand_as(dists), atol=1e-10)
     pos_broken = sub1.positions.clone()
     pos_broken[0, 0] += 6.0
     c1.adjust_positions(sub1, pos_broken)
@@ -202,11 +211,6 @@ def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import molsymm
-
-    torch = pytest.importorskip("torch")
-    from scgo.calculators.torchsim_constraints import (
-        build_torchsim_point_group_from_ase_batch,
-    )
 
     td = _pt4_td_atoms()
     attach_point_group_constraint(td, point_group="Td", tol=1e-3)
@@ -257,12 +261,6 @@ def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
 
 def test_torchsim_point_group_omits_failed_system_and_preserves_nan() -> None:
     """Mixed batch retains valid PG systems while omitting failed ones; NaN forces stay NaN."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from scgo.calculators.torchsim_constraints import (
-        build_torchsim_point_group_from_ase_batch,
-    )
-
     valid_td = _pt4_td_atoms()
     asymmetric = Atoms(
         "Pt4",
@@ -306,7 +304,6 @@ def test_torchsim_point_group_omits_failed_system_and_preserves_nan() -> None:
 
 def test_point_group_reindex_and_to_preserve_inferred_local_offsets() -> None:
     """B1: inferred nonzero ``_local_offsets`` survive ``reindex()`` and ``to()``."""
-    torch = pytest.importorskip("torch")
     zs = [78, 78, 78, 78]
     # Single system with core starting at local offset 4 (e.g. 4 leading slab atoms).
     pg = TorchSimPointGroupProjection(

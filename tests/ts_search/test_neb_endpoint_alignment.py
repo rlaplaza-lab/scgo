@@ -355,7 +355,9 @@ def test_run_transition_state_search_forwards_alignment_kwargs(
     monkeypatch.setattr(
         ts_run_mod, "find_transition_state", _fake_find_transition_state
     )
-    monkeypatch.setattr(ts_run_mod, "save_neb_result", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr(
         ts_run_mod, "save_transition_state_results", lambda *args, **kwargs: None
     )
@@ -438,7 +440,9 @@ def test_run_transition_state_search_empty_core_sets_block_dims(
     monkeypatch.setattr(
         ts_run_mod, "find_transition_state", _fake_find_transition_state
     )
-    monkeypatch.setattr(ts_run_mod, "save_neb_result", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *args, **kwargs: None
+    )
     monkeypatch.setattr(
         ts_run_mod, "save_transition_state_results", lambda *args, **kwargs: None
     )
@@ -475,6 +479,49 @@ def test_run_transition_state_search_empty_core_sets_block_dims(
     assert captured["neb_cfg"].n_slab == n_slab
     assert captured["neb_cfg"].n_core_mobile == 0
     assert captured["neb_cfg"].n_adsorbate_mobile == 2
+
+
+def test_match_adsorbate_fragments_by_com_unwraps_pbc_split_fragment() -> None:
+    """Multi-atom fragments split across a periodic cell boundary must unwrap before COM matching."""
+    from scgo.ts_search.neb_alignment import _match_adsorbate_fragments_by_com
+
+    cell = np.diag([10.0, 10.0, 15.0])
+    pbc = np.array([True, True, False])
+    # Reactant: fragment 0 (OH) near x=0.0 (split across x=0/10!), fragment 1 (OH) near x=5.0.
+    a1 = Atoms(
+        "OHOH",
+        positions=[
+            [0.2, 1.0, 3.0],
+            [
+                9.8,
+                1.0,
+                3.8,
+            ],  # wrapped 0.4 A across x=0 from O at 0.2 -> true COM ~ x=0.0
+            [5.0, 1.0, 3.0],
+            [5.0, 1.0, 4.0],
+        ],
+        cell=cell,
+        pbc=pbc,
+    )
+    # Product: swapped fragment order; fragment 0 is near x=5.0, fragment 1 is near x=0.0.
+    a2 = Atoms(
+        "OHOH",
+        positions=[
+            [5.1, 1.0, 3.0],
+            [5.1, 1.0, 4.0],
+            [0.1, 1.0, 3.0],
+            [0.1, 1.0, 4.0],
+        ],
+        cell=cell,
+        pbc=pbc,
+    )
+    out_pos, _out_num = _match_adsorbate_fragments_by_com(
+        a1, a2, [2, 2], mic_cell=cell, mic_pbc=pbc
+    )
+    # Without unwrapping, a1 fragment 0's naive COM is x=5.0 and matches a2's x=5.1 fragment!
+    # With unwrapping, a1 fragment 0's true COM is x=0.0 and matches a2's x=0.1 fragment.
+    assert out_pos[0, 0] == pytest.approx(0.1, abs=1e-6)
+    assert out_pos[2, 0] == pytest.approx(5.1, abs=1e-6)
 
 
 def test_get_ts_search_params_surface_keeps_alignment_defaults():

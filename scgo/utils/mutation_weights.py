@@ -84,11 +84,9 @@ def _compositional_entropy(symbols: list[str]) -> float:
 
 
 def dof_partition_fractions(
-    composition: Sequence[str],
     adsorbate_definition: AdsorbateDefinition | None,
 ) -> tuple[float, float]:
     """DOF-proportional ``(core_frac, ads_frac)`` for ``_core``/``_ads`` operator variants."""
-    del composition
     if adsorbate_definition is None:
         return (1.0, 0.0)
     n_core = max(0, len(adsorbate_definition.core_symbols))
@@ -132,14 +130,14 @@ def _core_composition_for_weights(
     return [str(s) for s in composition]
 
 
-def _dof_operator_prior(
+def calculate_system_type_weights(
     system_type: SystemType,
     composition: list[str],
-    adsorbate_definition: AdsorbateDefinition | None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
     *,
-    allow_adsorbate_surface_detachment: bool,
+    allow_adsorbate_surface_detachment: bool = False,
 ) -> tuple[dict[str, float], bool]:
-    """Derive active operator weights analytically from system degrees of freedom."""
+    """Calculate DOF-derived operator weights from system type and composition."""
     from scgo.system_types import get_system_policy
 
     policy = get_system_policy(system_type)
@@ -457,22 +455,6 @@ def snapshot_operator_credit(
     return out
 
 
-def calculate_system_type_weights(
-    system_type: SystemType,
-    composition: list[str],
-    adsorbate_definition: AdsorbateDefinition | None = None,
-    *,
-    allow_adsorbate_surface_detachment: bool = False,
-) -> tuple[dict[str, float], bool]:
-    """Calculate DOF-derived operator weights from system type and composition."""
-    return _dof_operator_prior(
-        system_type,
-        composition,
-        adsorbate_definition,
-        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-    )
-
-
 def calculate_size_adjustment(n_atoms: int) -> dict[str, float]:
     """Continuous power-law size scaling for mutation rate and rattle amplitude."""
     n = float(max(1, int(n_atoms)))
@@ -535,7 +517,7 @@ def get_adaptive_mutation_config(
     progress = float(
         np.clip(float(current_generation) / float(max(total_generations, 1)), 0.0, 1.0)
     )
-    core_frac, ads_frac = dof_partition_fractions(comp_list, adsorbate_definition)
+    core_frac, ads_frac = dof_partition_fractions(adsorbate_definition)
 
     def _finalize_targeted(
         weights: dict[str, float],

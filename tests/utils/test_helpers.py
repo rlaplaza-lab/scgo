@@ -847,3 +847,32 @@ def test_perform_local_relaxation_guards_non_finite_energies(pt2_atoms: Atoms) -
         )
         assert e_out == pytest.approx(PENALTY_ENERGY)
         assert get_tag(relaxed, "relax_converged") is False
+
+
+def test_canonicalize_relaxed_for_storage_surface_mode_zero_slab_no_recenter() -> None:
+    from scgo.utils.helpers import canonicalize_relaxed_for_storage
+
+    slab = Atoms(
+        "Pt2",
+        positions=[[0.5, 0.5, 1.0], [2.5, 0.5, 1.0]],
+        cell=[10.0, 10.0, 20.0],
+        pbc=[True, True, False],
+    )
+    canonicalize_relaxed_for_storage(slab, surface_mode=True, n_slab=0)
+    np.testing.assert_allclose(slab.positions[:, 2], [1.0, 1.0])
+
+
+def test_filter_unique_minima_energy_and_structure_comparator_untagged() -> None:
+    from scgo.utils.comparators import (
+        EnergyAndStructureComparator,
+        PureInteratomicDistanceComparator,
+    )
+    from scgo.utils.helpers import filter_unique_minima
+
+    a1 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    a2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.51, 0.0, 0.0]])
+    comp = EnergyAndStructureComparator(0.2, PureInteratomicDistanceComparator())
+    unique = filter_unique_minima([(-5.0, a1), (-4.95, a2)], comparer=comp)
+    assert len(unique) == 1
+    assert get_tag(unique[0][1], "raw_score") == pytest.approx(5.0)
+    assert get_tag(a2, "raw_score") is None

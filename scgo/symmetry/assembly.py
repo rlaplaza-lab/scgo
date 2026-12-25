@@ -1,4 +1,4 @@
-"""Construct symmetric clusters via molsymm Wyckoff plans / ``SubgroupAssembly``."""
+"""Construct symmetric clusters via molsymm Wyckoff plans."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from typing import Any
 import molsymm
 import numpy as np
 from ase import Atoms
-from ase.cluster import Icosahedron, Octahedron
 from ase.data import atomic_numbers as _symbol_to_z
 from numpy.random import Generator
 from scipy.optimize import minimize
@@ -19,22 +18,16 @@ from scipy.spatial.distance import pdist
 from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius_by_z
+from scgo.initialization.geometry_helpers import feasible_isotropic_scale
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     BOND_REPAIR_INSET,
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
-from scgo.initialization.initialization_config import (
-    ICO_SIZE_TO_SHELLS as _ICO_SIZE_TO_SHELLS,
-)
-from scgo.initialization.initialization_config import (
-    OCTA_SIZE_TO_PARAMS as _OCTA_SIZE_TO_PARAMS,
-)
 from scgo.symmetry._frames import pair_radii_and_sums
 from scgo.symmetry.analyze import (
     ClusterSymmetry,
-    _select_point_group_on_analysis,
     analyze_positions,
 )
 from scgo.symmetry.child_geometry import positions_geometry_ok
@@ -42,8 +35,6 @@ from scgo.symmetry.metadata import apply_symmetry_tags
 from scgo.symmetry.policy import (
     cached_wyckoff_positions,
     contains_required_point_group,
-    group_order_hint,
-    normalize_point_group,
     require_point_group_label,
 )
 from scgo.system_types.connectivity_factor import (
@@ -60,8 +51,6 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_UNSET = object()
-
 
 def _symbols_to_z(symbols: list[str]) -> list[int]:
     zs: list[int] = []
@@ -71,44 +60,6 @@ def _symbols_to_z(symbols: list[str]) -> list[int]:
             raise SCGOValidationError(f"Unknown element symbol: {sym!r}")
         zs.append(int(z))
     return zs
-
-
-def choose_au_subgroup(
-    subgroups: list[str],
-    *,
-    parent: str | None = None,
-    analysis: Any | None = None,
-) -> str:
-    """Pick a SubgroupAssembly label; prefer ``parent``, else highest-order subgroup."""
-    if not subgroups:
-        raise SCGOValidationError("Analysis has no subgroups for SubgroupAssembly.")
-    by_canon = {(normalize_point_group(s) or s): s for s in subgroups}
-    parent_n = normalize_point_group(parent) if parent else None
-    if parent_n is not None and parent_n in by_canon:
-        return by_canon[parent_n]
-
-    candidates = [raw for canon, raw in by_canon.items() if canon != "C1"]
-    if not candidates:
-        return by_canon["C1"]
-    if analysis is None or len(candidates) == 1:
-        return candidates[0]
-
-    best = candidates[0]
-    best_order = -1
-    best_pieces = 10**9
-    for name in candidates:
-        canon = normalize_point_group(name) or name
-        order_hint = group_order_hint(canon)
-        try:
-            n_pieces = len(analysis.subgroup_assembly(name).pieces)
-        except RuntimeError:
-            continue
-        order = int(order_hint) if order_hint is not None else 0
-        if order > best_order or (order == best_order and n_pieces < best_pieces):
-            best_order = order
-            best_pieces = n_pieces
-            best = name
-    return best
 
 
 def check_composition_compatible_with_point_group(
@@ -245,43 +196,6 @@ def _typical_bond(zs: list[int]) -> float:
     """Nearest-neighbor length (``BOND_REPAIR_INSET`` × Cordero sum) for metal seeds."""
     mean_r = float(np.mean([get_covalent_radius_by_z(z) for z in zs]))
     return BOND_REPAIR_INSET * 2.0 * mean_r
-
-
-def _mono_metal_ase_seed_positions(
-    zs: list[int],
-    point_group: str,
-) -> np.ndarray | None:
-    """ASE Octahedron / Icosahedron seeds for exact mono-metal magic sizes.
-
-    ASE builds these as Pt; rescale to the element's covalent radius so
-    connectivity checks pass for light metals.
-    """
-    if len(zs) == 0 or len(set(zs)) != 1:
-        return None
-    pg = require_point_group_label(point_group)
-    n = len(zs)
-    pt_z = int(_symbol_to_z["Pt"])
-    scale = get_covalent_radius_by_z(int(zs[0])) / get_covalent_radius_by_z(pt_z)
-    if pg in ("Oh", "O"):
-        params = _OCTA_SIZE_TO_PARAMS.get(n)
-        if params is None:
-            return None
-        length, cutoff = params
-        try:
-            cluster = Octahedron(symbol="Pt", length=length, cutoff=cutoff)
-        except (ValueError, RuntimeError, TypeError):
-            return None
-        return np.asarray(cluster.get_positions(), dtype=np.float64) * scale
-    if pg in ("Ih", "I"):
-        noshells = _ICO_SIZE_TO_SHELLS.get(n)
-        if noshells is None:
-            return None
-        try:
-            cluster = Icosahedron(symbol="Pt", noshells=noshells)
-        except (ValueError, RuntimeError, TypeError):
-            return None
-        return np.asarray(cluster.get_positions(), dtype=np.float64) * scale
-    return None
 
 
 _CHAMBER_INFO_CACHE_MAX = 256
@@ -540,14 +454,9 @@ def pack_affine_symmetric_basis(
         if min_d < 1e-9:
             return None
         if allow_uniform_rescale:
-            alpha_min = float(np.max(hard_clash / d))
-            max_w, _edges = dense_mst_from_condensed(d * inv_bond_cutoffs, n)
-            alpha_max = 1.0 / max(max_w, 1e-9)
-            if alpha_min > alpha_max:
+            alpha = feasible_isotropic_scale(d, hard_clash, inv_bond_cutoffs, n)
+            if alpha is None:
                 return None
-            alpha = float(np.clip(1.0, alpha_min * 1.01, alpha_max * 0.99))
-            if alpha_min * 1.01 > alpha_max * 0.99:
-                alpha = 0.5 * (alpha_min + alpha_max)
             cand_xyz = xyz * alpha
             if on_feasible_params is not None:
                 reassembled = on_feasible_params(t_opt, alpha, cand_xyz)
@@ -1012,19 +921,35 @@ def _estimate_wyckoff_plan_count(
     dp_free = _free_site_dp(free_mults, max(counts.values()), cap)
 
     n_fix = len(fixed_mults)
-    subset_mults = [
-        sum(fixed_mults[b] for b in range(n_fix) if mask & (1 << b))
-        for mask in range(1 << n_fix)
-    ]
+    if n_fix == 0:
+        ways = 1
+        for c_z in counts.values():
+            ways = min(cap + 1, ways * dp_free[c_z])
+            if ways == 0:
+                return 0
+        return ways
+    if n_fix == 1:
+        m0 = fixed_mults[0]
+        u0, u1 = 1, 0
+        for c_z in counts.values():
+            w0 = dp_free[c_z]
+            w1 = dp_free[c_z - m0] if c_z >= m0 else 0
+            u0, u1 = (
+                min(cap + 1, u0 * w0),
+                min(cap + 1, u1 * w0 + u0 * w1),
+            )
+            if u0 == 0 and u1 == 0:
+                return 0
+        return min(cap + 1, u0 + u1)
+    # General multi-fixed-site fallback (unused by 3D point groups where only the origin is 0-dof).
     state: dict[int, int] = {0: 1}
-    full_mask = (1 << n_fix) - 1
     for c_z in counts.values():
         next_state: dict[int, int] = {}
         for used_mask, ways_prev in state.items():
-            avail = full_mask ^ used_mask
+            avail = ((1 << n_fix) - 1) ^ used_mask
             sub = avail
             while True:
-                need = subset_mults[sub]
+                need = sum(fixed_mults[b] for b in range(n_fix) if sub & (1 << b))
                 if need <= c_z and (w_sub := dp_free[c_z - need]) > 0:
                     nm = used_mask | sub
                     next_state[nm] = min(
@@ -1465,71 +1390,6 @@ def _try_build_via_wyckoff(
     return None
 
 
-def _scaffold_analysis(
-    zs: list[int],
-    point_group: str,
-    *,
-    tol: float,
-    ideal_seed: np.ndarray | None | object = _UNSET,
-) -> tuple[Any, np.ndarray]:
-    """Return ``(Analysis, xyz)`` from a deterministic analytical polyhedral seed."""
-    n = len(zs)
-    pg = require_point_group_label(point_group)
-    ideal = (
-        _mono_metal_ase_seed_positions(zs, pg) if ideal_seed is _UNSET else ideal_seed
-    )
-    if not isinstance(ideal, np.ndarray):
-        raise SCGOValidationError(
-            f"Could not scaffold point group {pg!r} for {n} atoms: "
-            "no analytical Wyckoff or polyhedral seed exists."
-        )
-    try:
-        analysis = molsymm.analyze(
-            zs, np.asfortranarray(ideal, dtype=np.float64), primary=float(tol)
-        )
-    except RuntimeError as exc:
-        raise SCGOValidationError(
-            f"Could not scaffold point group {pg!r} for {n} atoms: {exc}"
-        ) from exc
-    xyz = np.asarray(ideal, dtype=np.float64)
-    try:
-        _select_point_group_on_analysis(analysis, pg)
-    except SCGOValidationError as exc:
-        raise SCGOValidationError(
-            f"Could not scaffold point group {pg!r} for {n} atoms: {exc}"
-        ) from exc
-    return analysis, xyz
-
-
-def _randomize_assembly_pieces(
-    asmbl: Any,
-    base_positions: np.ndarray,
-    rng: Generator,
-    *,
-    displace_scale: float,
-) -> list[np.ndarray]:
-    """Displace piece coordinates along listed free axes only."""
-    pieces_out: list[np.ndarray] = []
-    site = 0
-    free_axes = list(asmbl.free_axes)
-    for atom_indices in asmbl.pieces:
-        idx = [int(i) for i in atom_indices]
-        coords = np.asarray(base_positions[idx], dtype=np.float64).copy()
-        for local_i in range(len(idx)):
-            axes = free_axes[site] if site < len(free_axes) else []
-            site += 1
-            for axis in axes:
-                vec = np.asarray(axis, dtype=np.float64)
-                nrm = float(np.linalg.norm(vec))
-                if nrm < 1e-12:
-                    continue
-                coords[local_i] = coords[local_i] + (
-                    float(rng.normal()) * displace_scale * (vec / nrm)
-                )
-        pieces_out.append(coords)
-    return pieces_out
-
-
 def _ensure_assembled_point_group(
     zs: list[int],
     atoms: Atoms,
@@ -1602,6 +1462,7 @@ def _dispatch_special_or_wyckoff(
             rng=rng,
             min_distance_factor=clash_factor,
             connectivity_factor=connectivity_factor,
+            blmin_ratio=None,
         )
         return _finalize_symmetric_atoms(
             zs,
@@ -1649,7 +1510,7 @@ def build_wyckoff_cluster(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms | None:
-    """Build via Wyckoff plans only (no SubgroupAssembly). ``None`` on failure.
+    """Build via Wyckoff plans only. ``None`` on failure.
 
     Defaults favour cheap template discovery; enable pack search for alloys.
     """
@@ -1693,18 +1554,12 @@ def build_symmetric_cluster(
     cell_side: float,
     tol: float = DEFAULT_SYMMETRY_TOL,
     max_attempts: int = 50,
-    displace_scale: float | None = None,
     validate_fn: Callable[[Atoms], bool] | None = None,
     clash_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms:
-    """Build a cluster with ``point_group`` via Wyckoff plans or SubgroupAssembly.
-
-    Prefers libmolsymm 3.1+ ``wyckoff_plans`` + AU sampling + ``assemble``. When
-    that yields no valid geometry (or no plans), falls back to analytical
-    polyhedral scaffolds and ``SubgroupAssembly`` piece rattling.
-    """
+    """Build a cluster with ``point_group`` via Wyckoff plans and AU packing."""
     if not composition:
         return Atoms()
 
@@ -1732,58 +1587,7 @@ def build_symmetric_cluster(
     )
     if built is not None:
         return built
-    last_err: Exception | None = None
-
-    # Ideal molecular seeds keep Ångström bonds; keep AU rattling modest.
-    ideal_seed = _mono_metal_ase_seed_positions(zs, pg)
-    disp = float(displace_scale) if displace_scale is not None else 0.05
-
-    try:
-        analysis, scaffold_xyz = _scaffold_analysis(
-            zs,
-            pg,
-            tol=tol,
-            ideal_seed=ideal_seed,
-        )
-    except SCGOValidationError as exc:
-        raise SCGOValidationError(
-            f"Failed to assemble a valid {pg!r} cluster of {n} atoms "
-            f"after {max_attempts} attempts: {exc}"
-        ) from exc
-
-    au = choose_au_subgroup(list(analysis.subgroups), parent=pg, analysis=analysis)
-    try:
-        asmbl = analysis.subgroup_assembly(au)
-    except RuntimeError as exc:
-        raise SCGOValidationError(
-            f"subgroup_assembly({au!r}) failed for {pg!r}: {exc}"
-        ) from exc
-
-    for _ in range(max_attempts):
-        piece_coords = _randomize_assembly_pieces(
-            asmbl, scaffold_xyz, rng, displace_scale=disp
-        )
-        try:
-            full = np.asarray(asmbl.assemble(piece_coords), dtype=np.float64)
-            return _finalize_symmetric_atoms(
-                zs,
-                symbols,
-                full,
-                pg,
-                cell_side=cell_side,
-                tol=tol,
-                validate_fn=validate_fn,
-                clash_factor=clash_factor,
-                connectivity_factor=connectivity_factor,
-            )
-        except (SCGOValidationError, ValueError, RuntimeError) as exc:
-            last_err = exc
-            continue
-
-    msg = (
+    raise SCGOValidationError(
         f"Failed to assemble a valid {pg!r} cluster of {n} atoms "
         f"after {max_attempts} attempts"
     )
-    if last_err is not None:
-        msg = f"{msg}: {last_err}"
-    raise SCGOValidationError(msg)

@@ -1,9 +1,8 @@
 """Mutation operators for the ASE GA patches.
 
-This package splits what used to be a single, large ``standardmutations``
-module into one module per mutation family, plus shared helpers
-(``_common.py``). All public mutation classes are
-re-exported here.
+This package splits mutation families into individual modules alongside shared
+internal helpers (``_operator_base.py``, ``_context.py``, ``_geometry.py``,
+``_projection.py``). All public mutation classes are re-exported here.
 """
 
 from __future__ import annotations

@@ -367,21 +367,14 @@ def test_prioritize_adsorbate_pairs_backfills_tier1_behind_tier2_and_auto_energy
         mid.positions = 0.5 * (atom_i.positions + atom_j.positions)
         return [atom_i.copy(), mid, atom_j.copy()]
 
-    energy_profiles = iter(
-        [
-            [-10.0, -9.2, -9.8],  # Tier 2 (interior prominence 0.6 eV)
-            [-10.0, -9.7, -9.6],  # Tier 1 (monotone endpoint-max)
-        ]
-    )
-
-    class _DummyCalc(Calculator):
-        implemented_properties = ["energy", "forces"]
-
     monkeypatch.setattr(ts_run_mod, "build_validated_neb_band_from_cfg", _fake_band)
     monkeypatch.setattr(
         ts_run_mod,
-        "evaluate_neb_image_energies_ase",
-        lambda _imgs: next(energy_profiles),
+        "evaluate_bands_single_point",
+        lambda _bands, _relaxer: [
+            [-10.0, -9.2, -9.8],  # Tier 2 (interior prominence 0.6 eV)
+            [-10.0, -9.7, -9.6],  # Tier 1 (monotone endpoint-max)
+        ],
     )
 
     ts_defs = get_ts_search_params(
@@ -424,7 +417,7 @@ def test_prioritize_adsorbate_pairs_backfills_tier1_behind_tier2_and_auto_energy
         [(0, 1), (0, 2)],
         minima,
         max_pairs=2,
-        calculator=_DummyCalc(),
+        relaxer=object(),
         neb_cfg=neb_cfg,
         rng=np.random.default_rng(0),
         logger=ts_run_mod.logger,
@@ -432,7 +425,7 @@ def test_prioritize_adsorbate_pairs_backfills_tier1_behind_tier2_and_auto_energy
     )
     # Both pairs must be kept when max_pairs=2 (Tier-2 first, Tier-1 second)!
     assert [(i, j) for i, j, _imgs in kept] == [(0, 1), (0, 2)]
-    _ = SinglePointCalculator
+    _ = (SinglePointCalculator, Calculator)
 
 
 def test_run_go_ts_campaign_end_to_end_emt_without_monkeypatching(

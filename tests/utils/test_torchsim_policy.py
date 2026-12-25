@@ -32,34 +32,41 @@ def test_is_upet_like_calculator():
     assert is_upet_like_calculator(object.__new__(UPET)) is True
 
 
-def test_resolve_ts_torchsim_flags_uma_requires_fairchem_core(monkeypatch):
+def _patch_specs(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    present: tuple[str, ...] = (),
+    missing: tuple[str, ...] = (),
+    raising: dict[str, Exception] | None = None,
+) -> None:
     real_find_spec = importlib.util.find_spec
+    raising = raising or {}
 
-    def fake_spec(name: str):
-        if name in ("torch_sim", "fairchem.core"):
+    def _fake(name: str):
+        if name in raising:
+            raise raising[name]
+        if name in present:
             return object()
+        if name in missing:
+            return None
         return real_find_spec(name)
 
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
+    monkeypatch.setattr(importlib.util, "find_spec", _fake)
 
-    us, up = resolve_ts_torchsim_flags("UMA", True, True)
-    assert us is True and up is True
+
+def test_resolve_ts_torchsim_flags_uma_requires_fairchem_core(monkeypatch):
+    _patch_specs(monkeypatch, present=("torch_sim", "fairchem.core"))
+    assert resolve_ts_torchsim_flags("UMA", True, True) == (True, True)
 
 
 def test_resolve_ts_torchsim_flags_uma_rejects_namespace_only_or_import_error(
     monkeypatch,
 ):
-    real_find_spec = importlib.util.find_spec
-
-    def fake_spec_missing_core(name: str):
-        if name == "torch_sim":
-            return object()
-        if name == "fairchem.core":
-            raise ImportError("no fairchem.core")
-        return real_find_spec(name)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec_missing_core)
-
+    _patch_specs(
+        monkeypatch,
+        present=("torch_sim",),
+        raising={"fairchem.core": ImportError("no fairchem.core")},
+    )
     with pytest.raises(SCGOConfigurationError, match="fairchem-core"):
         resolve_ts_torchsim_flags("UMA", True, True)
 
@@ -70,34 +77,23 @@ def test_resolve_ts_torchsim_flags_emt_rejects_torchsim_request():
 
 
 @pytest.mark.parametrize(
-    ("torch_sim_ok", "mace_ok", "expected_match"),
+    ("present", "missing", "expected_match"),
     [
-        (True, True, None),
-        (False, True, "TorchSim was requested"),
-        (True, False, "mace is not installed"),
+        (("torch_sim", "mace"), (), None),
+        (("mace",), ("torch_sim",), "TorchSim was requested"),
+        (("torch_sim",), ("mace",), "mace is not installed"),
     ],
     ids=["mace_and_torchsim", "no_torchsim", "no_mace"],
 )
 def test_resolve_ts_mace_requires_torchsim_and_mace(
-    torch_sim_ok: bool,
-    mace_ok: bool,
+    present: tuple[str, ...],
+    missing: tuple[str, ...],
     expected_match: str | None,
     monkeypatch,
 ):
-    real_find_spec = importlib.util.find_spec
-
-    def fake_spec(name: str):
-        if name == "torch_sim":
-            return object() if torch_sim_ok else None
-        if name == "mace":
-            return object() if mace_ok else None
-        return real_find_spec(name)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
-
+    _patch_specs(monkeypatch, present=present, missing=missing)
     if expected_match is None:
-        us, up = resolve_ts_torchsim_flags("MACE", True, True)
-        assert us is True and up is True
+        assert resolve_ts_torchsim_flags("MACE", True, True) == (True, True)
     else:
         with pytest.raises(SCGOConfigurationError, match=expected_match):
             resolve_ts_torchsim_flags("MACE", True, True)
@@ -110,66 +106,45 @@ def test_get_ts_search_params_uma_has_torchsim_when_available(monkeypatch):
     assert ts["use_torchsim"] is True
     assert ts["use_parallel_neb"] is True
 
-    real_find_spec = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name: (
-            object() if name in ("torch_sim", "fairchem.core") else real_find_spec(name)
-        ),
-    )
+    _patch_specs(monkeypatch, present=("torch_sim", "fairchem.core"))
     assert resolve_ts_torchsim_flags("UMA", True, True) == (True, True)
 
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name: None if name == "fairchem.core" else object(),
-    )
+    _patch_specs(monkeypatch, present=("torch_sim",), missing=("fairchem.core",))
     with pytest.raises(SCGOConfigurationError, match="fairchem"):
         resolve_ts_torchsim_flags("UMA", True, True)
 
 
 def test_resolve_ts_torchsim_flags_parallel_defaults_on_when_none(monkeypatch):
-    real_find_spec = importlib.util.find_spec
-
-    def fake_spec_mace(name: str):
-        if name in ("torch_sim", "mace"):
-            return object()
-        return real_find_spec(name)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec_mace)
-    us, up = resolve_ts_torchsim_flags("MACE", True, None)
-    assert us is True and up is True
-    us, up = resolve_ts_torchsim_flags("MACE", True, False)
-    assert us is True and up is False
-    us, up = resolve_ts_torchsim_flags("MACE", False, None)
-    assert us is False and up is False
+    _patch_specs(monkeypatch, present=("torch_sim", "mace"))
+    assert resolve_ts_torchsim_flags("MACE", True, None) == (True, True)
+    assert resolve_ts_torchsim_flags("MACE", True, False) == (True, False)
+    assert resolve_ts_torchsim_flags("MACE", False, None) == (False, False)
 
 
-def test_resolve_ts_torchsim_flags_upet_requires_stacks(monkeypatch):
-    real_find_spec = importlib.util.find_spec
-
-    def fake_spec_upet(name: str):
-        if name in ("torch_sim", "upet", "metatomic_torchsim"):
-            return object()
-        return real_find_spec(name)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec_upet)
-
-    us, up = resolve_ts_torchsim_flags("UPET", True, True)
-    assert us is True and up is True
+@pytest.mark.parametrize(
+    ("present", "missing", "expected_match"),
+    [
+        (("torch_sim", "upet", "metatomic_torchsim"), (), None),
+        (("torch_sim", "metatomic_torchsim"), ("upet",), "upet"),
+        (("torch_sim", "upet"), ("metatomic_torchsim",), "metatomic"),
+    ],
+)
+def test_resolve_ts_torchsim_flags_upet_requires_stacks(
+    present: tuple[str, ...],
+    missing: tuple[str, ...],
+    expected_match: str | None,
+    monkeypatch,
+):
+    _patch_specs(monkeypatch, present=present, missing=missing)
+    if expected_match is None:
+        assert resolve_ts_torchsim_flags("UPET", True, True) == (True, True)
+    else:
+        with pytest.raises(SCGOConfigurationError, match=expected_match):
+            resolve_ts_torchsim_flags("UPET", True, True)
 
 
 def test_coerce_ts_params_upet_sets_model_fields(monkeypatch):
-    real_find_spec = importlib.util.find_spec
-
-    def fake_spec(name: str):
-        if name in ("torch_sim", "upet", "metatomic_torchsim"):
-            return object()
-        return real_find_spec(name)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
-
+    _patch_specs(monkeypatch, present=("torch_sim", "upet", "metatomic_torchsim"))
     ts = get_ts_search_params(
         calculator="UPET", calculator_kwargs={}, system_type="gas_cluster"
     )
@@ -182,15 +157,7 @@ def test_coerce_ts_params_upet_sets_model_fields(monkeypatch):
 
 
 def test_coerce_ts_params_uma_sets_fairchem_model_fields(monkeypatch):
-    real_find_spec = importlib.util.find_spec
-
-    def fake_spec(name: str):
-        if name in ("torch_sim", "fairchem.core"):
-            return object()
-        return real_find_spec(name)
-
-    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
-
+    _patch_specs(monkeypatch, present=("torch_sim", "fairchem.core"))
     ts = get_ts_search_params(
         calculator="UMA", calculator_kwargs={}, system_type="gas_cluster"
     )

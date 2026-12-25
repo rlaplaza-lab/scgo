@@ -31,6 +31,8 @@ from scgo.surface.layers import slab_exposed_top_layer_indices
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    bond_threshold_cross_matrix,
+    bond_threshold_matrix,
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
@@ -43,12 +45,33 @@ from scgo.utils.geometry_math import (
 )
 
 IDENTITY_ATOL = 1e-8
+_NORM_EPS: float = 1e-12
+_CLEARANCE_MARGIN_A: float = 1e-3
 MAX_PROJECTABLE_BLMIN_COV_MULTIPLE: float = 1.5
 
 _SLAB_CACHE_MAX = 32
 _SLAB_CLASH_CHECKER_CACHE: BoundedLRUCache[tuple[Any, ...], SlabClashChecker] = (
     BoundedLRUCache(_SLAB_CACHE_MAX)
 )
+
+
+def bond_threshold_for_zs(
+    numbers: Sequence[int] | np.ndarray,
+    cf: ConnectivityFactorInput | NormalizedConnectivityFactor,
+    *,
+    other_radii: np.ndarray | None = None,
+    other_symbols: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Build covalent bond threshold matrix (self or cross) from atomic numbers."""
+    spec = normalize_connectivity_factor(cf)
+    z_list = [int(z) for z in numbers]
+    radii = np.array([get_covalent_radius_by_z(z) for z in z_list], dtype=float)
+    syms = [chemical_symbols[z] for z in z_list]
+    if other_radii is not None and other_symbols is not None:
+        return bond_threshold_cross_matrix(
+            radii, syms, other_radii, other_symbols, spec
+        )
+    return bond_threshold_matrix(radii, syms, spec)
 
 
 def moved_past_identity(
@@ -526,7 +549,7 @@ def _analytical_axis_clearance_shift(
     axis: np.ndarray,
     blmin: dict | None,
     *,
-    margin: float = 1e-3,
+    margin: float = _CLEARANCE_MARGIN_A,
     req_matrix: np.ndarray | None = None,
     is_projectable: bool | None = None,
 ) -> float:

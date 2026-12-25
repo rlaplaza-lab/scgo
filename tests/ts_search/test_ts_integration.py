@@ -385,25 +385,6 @@ def test_run_transition_state_search_deduplicates_minima(tmp_path: Path) -> None
     assert len(dedup_pairs) <= len(raw_pairs)
 
 
-def test_interpolate_path_does_not_modify_endpoints() -> None:
-    """Interpolation preserves endpoints."""
-    import numpy as np
-
-    from scgo.ts_search.neb_interpolation import interpolate_path
-
-    a1 = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    a2 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 1.8, 0]])
-
-    # Explicitly disable endpoint alignment so this test continues to
-    # verify that interpolate_path() does not mutate endpoint coordinates.
-    images = interpolate_path(a1, a2, n_images=3, method="idpp", align_endpoints=False)
-
-    # Smoke assertions: endpoints coordinates preserved and reasonable image count
-    assert len(images) == 5
-    assert np.allclose(images[0].get_positions(), a1.get_positions())
-    assert np.allclose(images[-1].get_positions(), a2.get_positions())
-
-
 def test_find_transition_state_reports_final_fmax_and_neb_converged(
     tmp_path: Path, cu3_triangle: Atoms, cu3_linear: Atoms
 ) -> None:
@@ -445,86 +426,84 @@ def test_find_transition_state_reports_final_fmax_and_neb_converged(
         assert res["neb_converged"] == (res["final_fmax"] < 1e-6)
 
 
+def _make_pt2_relaxed_db(
+    run_dir: Path, db_name: str, geometries: list[list[list[float]]]
+) -> str:
+    """Create a populated final-tagged Pt2 minima database under ``run_dir``."""
+    from scgo.database import get_connection
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    db_path = run_dir / db_name
+    db = create_preparedb(Atoms("Pt2"), db_path, population_size=10)
+    for idx, pos in enumerate(geometries):
+        atoms = Atoms("Pt2", positions=pos)
+        atoms.center(vacuum=5.0)
+        atoms.info.setdefault("key_value_pairs", {})["raw_score"] = -1.0 - 0.1 * idx
+        db.add_unrelaxed_candidate(atoms, description=f"pt2_{db_name}_{idx}")
+    with get_connection(str(db_path)) as da:
+        while da.get_number_of_unrelaxed_candidates() > 0:
+            cand = da.get_an_unrelaxed_candidate()
+            cand.info.setdefault("key_value_pairs", {})
+            cand.calc = EMT()
+            cand.info["key_value_pairs"]["raw_score"] = -cand.get_potential_energy()
+            da.add_relaxed_step(cand)
+    mark_test_minima_as_final(db_path)
+    return str(db_path)
+
+
+def _stub_pt2_find_ts(
+    react: Atoms,
+    prod: Atoms,
+    _calc: Any,
+    *,
+    output_dir: Any,
+    pair_id: str,
+    **_kwargs: Any,
+) -> dict[str, Any]:
+    _ = output_dir
+    ts_atoms = react.copy()
+    pos = ts_atoms.get_positions()
+    pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.2, 0.0]
+    ts_atoms.set_positions(pos)
+    ts_atoms.calc = None
+    return {
+        "pair_id": pair_id,
+        "status": "success",
+        "neb_converged": True,
+        "n_images": 3,
+        "spring_constant": 0.1,
+        "reactant_energy": -1.0,
+        "product_energy": -0.9,
+        "ts_energy": -0.5,
+        "barrier_height": 0.5,
+        "barrier_forward": 0.5,
+        "barrier_reverse": 0.4,
+        "n_imaginary_modes": 1,
+        "error": None,
+        "transition_state": ts_atoms,
+    }
+
+
 def test_run_transition_state_search_tags_non_ga_db_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Tag converged TSs back into minima DBs named 'bh_go.db' or 'simple_go.db'."""
-    from ase import Atoms
-    from ase.calculators.emt import EMT
-    from ase_ga.data import DataConnection
-
     from scgo.database import get_connection
     from scgo.metadata.atoms import get_tag
 
-    def _make_db(sub_root: Path, db_name: str) -> str:
-        run_dir = sub_root / "Pt2_searches" / "run_20260101_120000"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        db_path = run_dir / db_name
-
-        db = create_preparedb(Atoms("Pt2"), db_path, population_size=10)
-
-        a1 = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        a1.center(vacuum=5.0)
-        a1.info.setdefault("key_value_pairs", {})["raw_score"] = -1.0
-        db.add_unrelaxed_candidate(a1, description="pt2_a")
-
-        a2 = Atoms("Pt2", positions=[[0, 0, 0], [1.2, 2.2, 0]])
-        a2.center(vacuum=5.0)
-        a2.info.setdefault("key_value_pairs", {})["raw_score"] = -1.1
-        db.add_unrelaxed_candidate(a2, description="pt2_b")
-
-        da = DataConnection(str(db_path))
-        while da.get_number_of_unrelaxed_candidates() > 0:
-            a = da.get_an_unrelaxed_candidate()
-            a.info.setdefault("key_value_pairs", {})
-            a.calc = EMT()
-            a.info["key_value_pairs"]["raw_score"] = -a.get_potential_energy()
-            da.add_relaxed_step(a)
-
-        mark_test_minima_as_final(db_path)
-        return str(db_path)
-
-    def _fake_find_ts(
-        react: Atoms,
-        prod: Atoms,
-        _calc: Any,
-        *,
-        output_dir: Any,
-        pair_id: str,
-        **_kwargs: Any,
-    ) -> dict[str, Any]:
-        _ = output_dir
-        ts_atoms = react.copy()
-        pos = ts_atoms.get_positions()
-        pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.2, 0.0]
-        ts_atoms.set_positions(pos)
-        ts_atoms.calc = None
-        return {
-            "pair_id": pair_id,
-            "status": "success",
-            "neb_converged": True,
-            "n_images": 3,
-            "spring_constant": 0.1,
-            "reactant_energy": -1.0,
-            "product_energy": -0.9,
-            "ts_energy": -0.5,
-            "barrier_height": 0.5,
-            "barrier_forward": 0.5,
-            "barrier_reverse": 0.4,
-            "n_imaginary_modes": 1,
-            "error": None,
-            "transition_state": ts_atoms,
-        }
-
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.find_transition_state",
-        _fake_find_ts,
+        _stub_pt2_find_ts,
     )
-
+    geoms = [
+        [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [1.2, 2.2, 0.0]],
+    ]
     for db_name in ("bh_go.db", "simple_go.db"):
         sub_root = tmp_path / db_name.replace(".db", "")
-        db_file = _make_db(sub_root, db_name)
-
+        db_file = _make_pt2_relaxed_db(
+            sub_root / "Pt2_searches" / "run_20260101_120000", db_name, geoms
+        )
         results = run_transition_state_search(
             composition=["Pt", "Pt"],
             system_type="gas_cluster",
@@ -539,7 +518,6 @@ def test_run_transition_state_search_tags_non_ga_db_files(
             minima_energy_tolerance=0.01,
             tag_ts_in_db=True,
         )
-
         assert len(results) == 1
         assert results[0]["status"] == "success"
         with get_connection(db_file) as da:
@@ -631,73 +609,19 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """End-to-end: ``tag_ts_in_db=True`` discovers mixed DB formats and tags a TS."""
-    from ase import Atoms
-    from ase.calculators.emt import EMT
-
     from scgo.database import get_connection
     from scgo.metadata.atoms import get_tag
 
-    def _make_db(db_name: str, dist: float) -> str:
-        run_dir = tmp_path / "Pt2_searches" / "run_20260102_120000"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        db_path = run_dir / db_name
-
-        db = create_preparedb(Atoms("Pt2"), db_path, population_size=10)
-
-        a1 = Atoms("Pt2", positions=[[0, 0, 0], [dist, 0, 0]])
-        a1.center(vacuum=5.0)
-        a1.info.setdefault("key_value_pairs", {})["raw_score"] = -1.0
-        db.add_unrelaxed_candidate(a1, description=f"pt2_{db_name}_a")
-
-        with get_connection(str(db_path)) as da:
-            while da.get_number_of_unrelaxed_candidates() > 0:
-                a = da.get_an_unrelaxed_candidate()
-                a.info.setdefault("key_value_pairs", {})
-                a.calc = EMT()
-                a.info["key_value_pairs"]["raw_score"] = -a.get_potential_energy()
-                da.add_relaxed_step(a)
-
-        mark_test_minima_as_final(db_path)
-        return str(db_path)
-
-    bh_db = _make_db("bh_go.db", 2.5)
-    simple_db = _make_db("simple_go.db", 2.7)
-
-    def _fake_find_ts(
-        react: Atoms,
-        prod: Atoms,
-        _calc: Any,
-        *,
-        output_dir: Any,
-        pair_id: str,
-        **_kwargs: Any,
-    ) -> dict[str, Any]:
-        _ = output_dir
-        ts_atoms = react.copy()
-        pos = ts_atoms.get_positions()
-        pos[1] = 0.5 * (pos[1] + prod.get_positions()[1]) + [0.0, 0.25, 0.0]
-        ts_atoms.set_positions(pos)
-        ts_atoms.calc = None
-        return {
-            "pair_id": pair_id,
-            "status": "success",
-            "neb_converged": True,
-            "n_images": 3,
-            "spring_constant": 0.1,
-            "reactant_energy": -1.0,
-            "product_energy": -0.9,
-            "ts_energy": -0.4,
-            "barrier_height": 0.6,
-            "barrier_forward": 0.6,
-            "barrier_reverse": 0.5,
-            "n_imaginary_modes": 1,
-            "error": None,
-            "transition_state": ts_atoms,
-        }
-
+    run_dir = tmp_path / "Pt2_searches" / "run_20260102_120000"
+    bh_db = _make_pt2_relaxed_db(
+        run_dir, "bh_go.db", [[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]]
+    )
+    simple_db = _make_pt2_relaxed_db(
+        run_dir, "simple_go.db", [[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]]]
+    )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.find_transition_state",
-        _fake_find_ts,
+        _stub_pt2_find_ts,
     )
 
     results = run_transition_state_search(

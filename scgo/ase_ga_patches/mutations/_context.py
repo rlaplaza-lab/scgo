@@ -8,7 +8,6 @@ from typing import Any, Literal
 
 import numpy as np
 from ase import Atoms
-from ase.data import chemical_symbols
 
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
@@ -23,6 +22,7 @@ from scgo.ase_ga_patches.mutations._geometry import (
     _mutation_steric_score,
     _reanchor_positions_to_slab,
     _reconnect_mobile_components,
+    bond_threshold_for_zs,
     is_blmin_projectable,
     moved_past_identity,
 )
@@ -40,12 +40,9 @@ from scgo.ase_ga_patches.mutations._projection import (
     project_steric_and_connectivity,
     seat_positions_onto_slab,
 )
-from scgo.initialization.atomic_radii import get_covalent_radius_by_z
 from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
-    bond_threshold_cross_matrix,
-    bond_threshold_matrix,
     normalize_connectivity_factor,
 )
 from scgo.system_types.policy import SystemType
@@ -138,10 +135,7 @@ class _MutationContext:
 
     def bond_thresh_matrix(self) -> np.ndarray:
         if self._bond_thresh_cache is None:
-            z_list = [int(z) for z in self.num]
-            radii = np.array([get_covalent_radius_by_z(z) for z in z_list], dtype=float)
-            syms = [chemical_symbols[z] for z in z_list]
-            self._bond_thresh_cache = bond_threshold_matrix(radii, syms, self.cf)
+            self._bond_thresh_cache = bond_threshold_for_zs(self.num, self.cf)
         return self._bond_thresh_cache
 
     def slab_req_matrix(self) -> np.ndarray | None:
@@ -162,11 +156,8 @@ class _MutationContext:
         if top_layer_info is None:
             return None
         _top_pos, top_syms, r_top = top_layer_info
-        z_all = [int(z) for z in self.num]
-        r_all = np.array([get_covalent_radius_by_z(z) for z in z_all], dtype=float)
-        all_syms = [chemical_symbols[z] for z in z_all]
-        self._top_slab_bond_cache = bond_threshold_cross_matrix(
-            r_all, all_syms, r_top, top_syms, self.cf
+        self._top_slab_bond_cache = bond_threshold_for_zs(
+            self.num, self.cf, other_radii=r_top, other_symbols=top_syms
         )
         self._top_slab_bond_axis = axis
         return self._top_slab_bond_cache
@@ -384,10 +375,8 @@ def _rescue_best_candidate(
     margin: float = DEFAULT_PROJECTION_MARGIN,
     surface_mode: Literal["seat", "lift", "none"] = "seat",
     try_fast_reconnect: bool = True,
-    check_connectivity_proj: bool = True,
+    check_connectivity_proj: bool | None = None,
     already_gathered: bool = False,
-    reconnect_fn: Any = None,
-    project_fn: Any = None,
 ) -> Atoms | None:
     """Lazily rank failed trial positions and run one bounded steric/connectivity rescue."""
     if not failed_candidates:
@@ -431,11 +420,10 @@ def _rescue_best_candidate(
         return None
 
     axis = int(getattr(ctx.operator, "surface_normal_axis", 2))
-    do_reconnect = (
-        reconnect_fn if reconnect_fn is not None else _reconnect_mobile_components
-    )
-    do_project = (
-        project_fn if project_fn is not None else project_steric_and_connectivity
+    eff_check_conn = (
+        ctx.check_connectivity
+        if check_connectivity_proj is None
+        else bool(check_connectivity_proj)
     )
 
     def _seat_if_needed(cand_pos: np.ndarray) -> np.ndarray:
@@ -458,7 +446,7 @@ def _rescue_best_candidate(
 
     if try_fast_reconnect and not best_has_clash:
         cand = Atoms(num, positions=best_pos, cell=cell, pbc=pbc, tags=tags)
-        reconnected = do_reconnect(
+        reconnected = _reconnect_mobile_components(
             cand,
             use_mic=ctx.use_mic,
             connectivity_factor=ctx.cf,
@@ -473,10 +461,10 @@ def _rescue_best_candidate(
         if accepted is not None:
             return accepted
 
-    if ctx.blmin and not ctx.is_projectable(check_connectivity=check_connectivity_proj):
+    if ctx.blmin and not ctx.is_projectable(check_connectivity=eff_check_conn):
         return None
 
-    repaired_pos = do_project(
+    repaired_pos = project_steric_and_connectivity(
         best_pos,
         num,
         ctx.blmin,
@@ -489,7 +477,7 @@ def _rescue_best_candidate(
         slab=slab if (ctx.test_dist_to_slab and len(slab) > 0) else None,
         test_dist_to_slab=ctx.test_dist_to_slab,
         use_mic=ctx.use_mic,
-        check_connectivity=check_connectivity_proj,
+        check_connectivity=eff_check_conn,
         connectivity_factor=ctx.cf,
         surface_normal_axis=axis,
         max_steps=max_steps,

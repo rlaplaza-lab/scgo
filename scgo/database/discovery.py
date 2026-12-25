@@ -8,6 +8,7 @@ see that file on reload.
 
 from __future__ import annotations
 
+import fnmatch
 import glob
 import os
 import sqlite3
@@ -218,7 +219,7 @@ def discover_db_files(
     by_resolved: dict[str, Path] = {}
     seen_glob: set[str] = set()
 
-    if merge_registry and pattern is None and filename == "*.db":
+    if merge_registry and pattern is None:
         registry_root = resolve_registry_root(root)
         registry = get_registry(registry_root)
         registry_files_all = registry.find_databases(
@@ -227,6 +228,8 @@ def discover_db_files(
         )
         registry_files: list[Path] = []
         for reg_path in registry_files_all:
+            if not fnmatch.fnmatch(reg_path.name, filename):
+                continue
             try:
                 reg_resolved = reg_path.resolve()
                 rel_parts = reg_resolved.relative_to(root_resolved).parts

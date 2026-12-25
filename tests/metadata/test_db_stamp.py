@@ -181,7 +181,9 @@ def test_mark_final_minima_propagates_database_errors(tmp_path: Path) -> None:
         )
 
 
-def test_is_scgo_db_rejects_missing_schema_version(tmp_path: Path) -> None:
+def test_is_scgo_db_rejects_missing_and_unsupported_schema_versions(
+    tmp_path: Path,
+) -> None:
     bad_db = tmp_path / "missing_schema.db"
     with sqlite3.connect(bad_db) as conn:
         conn.execute("CREATE TABLE scgo_metadata (key TEXT PRIMARY KEY, value TEXT)")
@@ -191,3 +193,9 @@ def test_is_scgo_db_rejects_missing_schema_version(tmp_path: Path) -> None:
         conn.commit()
     clear_db_stamp_cache()
     assert is_scgo_db(bad_db) is False
+
+    for bad_ver in (1, 99):
+        ver_db = tmp_path / f"schema_v{bad_ver}.db"
+        sqlite3.connect(str(ver_db)).close()
+        stamp_db(ver_db, schema_version=bad_ver)
+        assert is_scgo_db(ver_db) is False

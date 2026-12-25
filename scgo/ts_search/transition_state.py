@@ -18,13 +18,11 @@ from scgo.calculators.inner_calculator import InnerDelegatingCalculator
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
+    DEFAULT_NEB_SPRING_CONSTANT,
     DEFAULT_NEB_TANGENT_METHOD,
     MAX_SPURIOUS_NEB_BARRIER_EV,
 )
-from scgo.exceptions import (
-    SCGOConfigurationError,
-    SCGOValidationError,
-)
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
 from scgo.system_types import (
     ConnectivityFactorInput,
@@ -40,12 +38,14 @@ from scgo.ts_search.neb_checkpoint import (
     _Unset,
     _validate_neb_endpoint_species,
     _validate_safe_id,
-    make_ts_result,
+    make_ts_result_from_config,
 )
 from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
-from scgo.ts_search.neb_execution import prescreen_single_band_energy
+from scgo.ts_search.neb_execution import (
+    finalize_neb_band_result,
+    prescreen_single_band_energy,
+)
 from scgo.ts_search.neb_finalize import (
-    _finalize_neb_result,
     _is_torchsim_band_unusable,
     _make_neb_hessian_evaluators,
     neb_max_atom_force,
@@ -60,7 +60,6 @@ from scgo.ts_search.neb_interpolation import (
     resolve_neb_band_params,
     validate_initial_neb_path,
 )
-from scgo.ts_search.neb_surface import ensure_symmetry_copy_energy
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import get_logger, log_debug_v, log_warning_v
@@ -91,7 +90,7 @@ def find_transition_state(
     pair_id: str,
     rng: np.random.Generator | None = None,
     n_images: int | str = 3,
-    spring_constant: float | str = 0.1,
+    spring_constant: float | str = DEFAULT_NEB_SPRING_CONSTANT,
     optimizer: type[Optimizer] = FIRE,
     fmax: float = DEFAULT_FMAX_THRESHOLD,
     neb_steps: int | str = 500,
@@ -132,6 +131,8 @@ def find_transition_state(
     prebuilt_images: list[Atoms] | None = None,
     require_first_order_saddle: bool | None = None,
     hessian_max_mobile: int | None | _Unset = _UNSET,
+    reference_reactant_energy: float | None = None,
+    reference_product_energy: float | None = None,
 ) -> dict[str, Any]:
     """Run NEB to locate a transition state between two structures."""
     eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
@@ -217,8 +218,16 @@ def find_transition_state(
     if trajectory is None:
         trajectory = os.path.join(output_dir, f"neb_{pair_id}.traj")
 
-    reactant_energy = extract_energy_from_atoms(atoms1)
-    product_energy = extract_energy_from_atoms(atoms2)
+    reactant_energy = (
+        float(reference_reactant_energy)
+        if reference_reactant_energy is not None
+        else extract_energy_from_atoms(atoms1)
+    )
+    product_energy = (
+        float(reference_product_energy)
+        if reference_product_energy is not None
+        else extract_energy_from_atoms(atoms2)
+    )
     frozen_prod_e = atoms2.info.get("scgo_frozen_core_product_energy")
     if frozen_prod_e is None and prebuilt_images:
         frozen_prod_e = prebuilt_images[-1].info.get("scgo_frozen_core_product_energy")
@@ -247,26 +256,16 @@ def find_transition_state(
             logger, "  Product energy: %.6f eV", product_energy, verbosity=verbosity
         )
 
-    result = make_ts_result(
+    result = make_ts_result_from_config(
+        eff_cfg,
         pair_id=pair_id,
-        n_images=eff_cfg.neb_n_images,
-        spring_constant=eff_cfg.neb_spring_constant,
         use_torchsim=use_torchsim,
-        fmax=eff_cfg.neb_fmax,
-        neb_steps=eff_cfg.neb_steps,
-        interpolation_method=eff_cfg.neb_interpolation_method,
-        climb=eff_cfg.neb_climb,
-        align_endpoints=eff_cfg.neb_align_endpoints,
-        perturb_sigma=eff_cfg.neb_perturb_sigma,
-        neb_interpolation_mic=eff_cfg.neb_interpolation_mic,
-        neb_tangent_method=eff_cfg.neb_tangent_method,
         reactant_energy=reactant_energy,
         product_energy=product_energy,
     )
     result["ts_target_mode"] = normalize_cluster_adsorbate_target_mode(
         eff_cfg.ts_target_mode, param_name="ts_target_mode"
     )
-    result["freeze_core_geometry"] = bool(eff_cfg.freeze_core_geometry)
 
     t_wall0: float | None = None
     neb_opt = 0.0
@@ -368,7 +367,6 @@ def find_transition_state(
                 climb=eff_cfg.neb_climb,
                 steps_budget=resolved_steps,
                 n_adsorbate_mobile=eff_cfg.n_adsorbate_mobile,
-                ensure_sym_energy_fn=ensure_symmetry_copy_energy,
             )
             log_debug_v(
                 logger,
@@ -426,7 +424,6 @@ def find_transition_state(
                 climb=eff_cfg.neb_climb,
                 steps_budget=resolved_steps,
                 n_adsorbate_mobile=eff_cfg.n_adsorbate_mobile,
-                ensure_sym_energy_fn=ensure_symmetry_copy_energy,
             )
             neb = _ConstrainedNEB(
                 images,
@@ -483,74 +480,30 @@ def find_transition_state(
             unusable_reason = "non-finite forces" if band_unusable else None
             neb_converged = fmax_is_finite and float(final_fmax) < eff_cfg.neb_fmax  # type: ignore[arg-type]
 
-        result["final_fmax"] = final_fmax
-        result["neb_converged"] = neb_converged
-        result["steps_taken"] = steps_taken
-
-        if band_unusable:
-            result["status"] = "failed"
-            result["neb_converged"] = False
-            if result.get("error") is None:
-                result["error"] = (
-                    f"NEB forces are non-finite (final_fmax={final_fmax!r})"
-                    if unusable_reason == "non-finite forces"
-                    else f"TorchSim NEB band unusable ({unusable_reason or 'failed'})"
-                )
-            if band_runtime_failure:
-                result["_unexpected_error"] = RuntimeError(str(result["error"]))
-            logger.warning(
-                "Skipping NEB finalization for pair %s (%s): %s",
-                pair_id,
-                unusable_reason or "unusable",
-                result["error"],
-            )
-        else:
-            if not result["neb_converged"] and result.get("error") is None:
-                result["error"] = (
-                    f"NEB did not converge (final_fmax={final_fmax}, fmax={eff_cfg.neb_fmax})"
-                )
-            fmax_str = f"{final_fmax:.6f}" if final_fmax is not None else "None"
-            if result["neb_converged"]:
-                log_debug_v(
-                    logger,
-                    "NEB converged in %d steps (final_fmax=%s < %.6f)",
-                    result["steps_taken"],
-                    fmax_str,
-                    eff_cfg.neb_fmax,
-                    verbosity=verbosity,
-                )
-            else:
-                logger.warning(
-                    "NEB not converged after %d steps (final_fmax=%s, target_fmax=%.6f)",
-                    result["steps_taken"],
-                    fmax_str,
-                    eff_cfg.neb_fmax,
-                )
-
-            _force_fn, _hessian_fn = _make_neb_hessian_evaluators(
-                relaxer=ts_relaxer if use_torchsim else None,
-                calculator=None if use_torchsim else calculator,
-            )
-            try:
-                _finalize_neb_result(
-                    result,
-                    final_images,
-                    logger=logger,
-                    neb_cfg=eff_cfg,
-                    system_type=eff_system_type,
-                    force_fn=_force_fn,
-                    hessian_fn=_hessian_fn,
-                    require_first_order_saddle=eff_require_first_order_saddle,
-                    hessian_max_mobile=eff_hessian_max_mobile,
-                )
-            except SCGOValidationError as e:
-                result["status"] = "failed"
-                result["neb_converged"] = False
-                result["error"] = str(e)
-                _detach_result_calculators(result)
-
-        if force_calls is not None:
-            result["force_calls"] = int(force_calls)
+        _force_fn, _hessian_fn = _make_neb_hessian_evaluators(
+            relaxer=ts_relaxer if use_torchsim else None,
+            calculator=None if use_torchsim else calculator,
+        )
+        finalize_neb_band_result(
+            result,
+            final_images,
+            final_fmax=final_fmax,
+            neb_converged=neb_converged,
+            steps_taken=steps_taken,
+            force_calls=force_calls,
+            band_unusable=band_unusable,
+            unusable_reason=unusable_reason,
+            band_runtime_failure=band_runtime_failure,
+            neb_cfg=eff_cfg,
+            system_type=eff_system_type,
+            force_fn=_force_fn,
+            hessian_fn=_hessian_fn,
+            require_first_order_saddle=eff_require_first_order_saddle,
+            hessian_max_mobile=eff_hessian_max_mobile,
+            verbosity=verbosity,
+            log=logger,
+            label="TorchSim NEB" if use_torchsim else "NEB",
+        )
 
         if result["status"] == "success":
             log_debug_v(
@@ -569,8 +522,6 @@ def find_transition_state(
                     verbosity=verbosity,
                 )
 
-    except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-        raise
     except SCGOValidationError as e:
         result["error"] = str(e)
         result["status"] = "skipped"

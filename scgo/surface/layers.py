@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from scipy.sparse.csgraph import connected_components
 
 from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGOValidationError
@@ -279,16 +280,16 @@ def slab_top_layer_indices(
     )
 
 
-def _exposed_surface_atom_indices(slab: Atoms, axis: int) -> list[int]:
-    """Return slab atom indices unoccluded from above along ``axis`` (for stepped surfaces)."""
+_EXPOSED_STEP_IN_PLANE_NN_FACTOR = 1.5
+
+
+def _slab_in_plane_geometry(
+    slab: Atoms, axis: int
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return ``(d_xy_sq, dz, median_3d_nn)`` for ``slab`` along ``axis``."""
     pos = slab.get_positions()
-    n = len(pos)
-    if n <= 1:
-        return list(range(n))
-    cell = slab.cell.array
-    pbc = slab.get_pbc()
     d_xy_sq = in_plane_mic_distance_sq(
-        pos, pos, cell=cell, pbc=pbc, surface_normal_axis=axis
+        pos, pos, cell=slab.cell.array, pbc=slab.get_pbc(), surface_normal_axis=axis
     )
     dz = pos[:, None, axis] - pos[None, :, axis]
     d_3d_sq = d_xy_sq + dz * dz
@@ -299,6 +300,20 @@ def _exposed_surface_atom_indices(slab: Atoms, axis: int) -> list[int]:
         if np.any(np.isfinite(nn_d))
         else _EXPOSED_DEFAULT_NN_A
     )
+    return d_xy_sq, dz, d_nn
+
+
+def _exposed_surface_atom_indices(
+    slab: Atoms,
+    axis: int,
+    *,
+    geom: tuple[np.ndarray, np.ndarray, float] | None = None,
+) -> list[int]:
+    """Return slab atom indices unoccluded from above along ``axis`` (for stepped surfaces)."""
+    n = len(slab)
+    if n <= 1:
+        return list(range(n))
+    d_xy_sq, dz, d_nn = _slab_in_plane_geometry(slab, axis) if geom is None else geom
     occ_r_sq = (_EXPOSED_OCCLUSION_NN_FRACTION * d_nn) ** 2
     occluded = np.any((dz < _EXPOSED_OCCLUSION_DZ_A) & (d_xy_sq < occ_r_sq), axis=1)
     exposed = np.flatnonzero(~occluded).tolist()
@@ -383,9 +398,18 @@ def slab_exposed_top_layer_indices(
         axis,
         threshold=resolved_thresh,
     )
-    if len(pos) >= 6 and _is_collinear_in_plane(pos[indices], axis):
-        exposed = _exposed_surface_atom_indices(slab, axis)
-        if len(exposed) > len(indices):
-            indices = exposed
+    if len(pos) >= 6 and len(indices) < len(pos):
+        geom = _slab_in_plane_geometry(slab, axis)
+        d_xy_sq, _dz, d_nn = geom
+        top_arr = np.asarray(indices, dtype=int)
+        n_comp, _ = connected_components(
+            d_xy_sq[np.ix_(top_arr, top_arr)]
+            <= (_EXPOSED_STEP_IN_PLANE_NN_FACTOR * d_nn) ** 2,
+            directed=False,
+        )
+        if _is_collinear_in_plane(pos[indices], axis) or int(n_comp) > 1:
+            exposed = _exposed_surface_atom_indices(slab, axis, geom=geom)
+            if len(exposed) > len(indices):
+                indices = exposed
     _EXPOSED_TOP_LAYER_CACHE.put(cache_key, tuple(indices))
     return list(indices)

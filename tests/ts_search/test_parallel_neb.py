@@ -146,7 +146,7 @@ def test_run_parallel_neb_search_skips_invalid_pair(tmp_path, cu3_triangle, cu3_
     minima = [(0.0, cu3_triangle), (1.0, cu3_linear)]
     with (
         patch(
-            "scgo.ts_search.parallel_neb.prepare_neb_endpoints",
+            "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
             side_effect=SCGOValidationError("bad structure"),
         ),
         patch(
@@ -269,7 +269,7 @@ def test_run_parallel_neb_batches_single_screen_and_forwards_caps(
     with (
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
         patch(
-            "scgo.ts_search.parallel_neb.validate_initial_neb_energy_profile",
+            "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile",
             MagicMock(),
         ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
@@ -317,7 +317,7 @@ def test_run_parallel_neb_screen_skip_records_correct_pair_indices(
     with (
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
         patch(
-            "scgo.ts_search.parallel_neb.validate_initial_neb_energy_profile",
+            "scgo.ts_search.neb_execution.validate_initial_neb_energy_profile",
             _profile,
         ),
         patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
@@ -377,4 +377,53 @@ def test_run_parallel_neb_reuses_injected_relaxer_and_reports_avg_timings(
     assert "neb_optimization_s" not in timings
     assert sum_neb_seconds_from_ts_results(results) == pytest.approx(
         timings["neb_optimization_avg_s"]
+    )
+
+
+def test_run_parallel_neb_per_pair_timing_excludes_resumed_and_attaches_before_save(
+    tmp_path, cu3_triangle, cu3_linear
+):
+    """Per-pair wall/NEB timings average over active bands and are attached before saving."""
+    minima = [(0.0, cu3_triangle), (1.0, cu3_linear), (2.0, cu3_triangle)]
+    resumed_stub = {
+        "pair_id": "0_1",
+        "status": "success",
+        "neb_converged": True,
+        "resumed": True,
+    }
+    saved_timings: list[dict | None] = []
+
+    def _capture_save(result, *_a, **_k):
+        saved_timings.append(result.get("timings_s"))
+
+    with (
+        patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution.save_neb_result", _capture_save),
+    ):
+        results, meta = run_parallel_neb_search(
+            [(0, 1), (1, 2)],
+            minima,
+            neb_cfg=_gas_neb_cfg(
+                neb_n_images=3,
+                max_endpoint_mismatch=None,
+                min_saddle_prominence=None,
+                neb_max_spurious_barrier=None,
+            ),
+            run_dir=tmp_path,
+            rng=None,
+            relaxer=_make_stub_parallel_relaxer(),
+            resumed_cache={(0, 1): resumed_stub},
+        )
+
+    assert len(results) == 2
+    assert len(saved_timings) == 1
+    assert saved_timings[0] is not None
+    # Active band count is 1 (pair 0_1 was resumed), so total_wall_avg_s == parallel_wall_s.
+    assert saved_timings[0]["total_wall_avg_s"] == pytest.approx(
+        meta["parallel_wall_s"], rel=1e-6
+    )
+    assert (
+        saved_timings[0]["total_wall_avg_s"]
+        >= saved_timings[0]["neb_optimization_avg_s"]
     )

@@ -270,3 +270,24 @@ def test_release_gpu_memory_handles_missing_torch_and_warp_attribute_error(
 
     report = release_gpu_memory()
     assert report == "cuda memory stats unavailable -> cuda memory stats unavailable"
+
+
+def test_resolve_cuda_device_index_accepts_int_and_guards_broken_torch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scgo.utils.cuda as cuda_mod
+
+    assert cuda_mod._resolve_cuda_device_index(0) == 0
+    assert cuda_mod._resolve_cuda_device_index(True) is None
+
+    class _BrokenTorch:
+        class cuda:
+            @staticmethod
+            def is_available() -> bool:
+                raise RuntimeError("driver error")
+
+    monkeypatch.setitem(sys.modules, "torch", _BrokenTorch())
+    monkeypatch.delitem(sys.modules, "warp", raising=False)
+    assert release_gpu_memory(device=0) == (
+        "cuda memory stats unavailable -> cuda memory stats unavailable"
+    )

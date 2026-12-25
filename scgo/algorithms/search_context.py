@@ -15,7 +15,7 @@ from ase import Atoms
 
 from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.constants import is_penalty_energy
+from scgo.constants import is_auto_sentinel, is_penalty_energy
 from scgo.database import (
     SCGODatabaseManager,
     close_data_connection,
@@ -109,6 +109,51 @@ def validate_and_resolve_run_context(
         connectivity_factor=resolved_cf,
         fitness_strategy=resolved_fitness,
     )
+
+
+def resolve_auto_relax_budget(
+    niter_local_relaxation: int | str,
+    *,
+    composition: Sequence[str],
+    system_type: SystemType,
+    fmax: float,
+    surface_config: SurfaceSystemConfig | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    min_surface_steps: int | None = None,
+) -> int:
+    """Resolve ``'auto'`` and validate ``niter_local_relaxation`` as a positive int."""
+    if is_auto_sentinel(niter_local_relaxation, include_none=False):
+        from scgo.system_types.composition import resolve_search_mobile_composition
+        from scgo.utils.search_budget import auto_niter_local_relaxation
+
+        policy = get_system_policy(system_type)
+        slab_cfg = (
+            surface_config if isinstance(surface_config, SurfaceSystemConfig) else None
+        )
+        comp_list = list(composition)
+        mob_comp = (
+            resolve_search_mobile_composition(
+                system_type=system_type,
+                composition=comp_list,
+                surface_config=slab_cfg,
+                adsorbate_definition=adsorbate_definition,
+            )
+            if (slab_cfg is not None or not policy.slab_is_search_target)
+            else comp_list
+        )
+        resolved = auto_niter_local_relaxation(
+            mob_comp,
+            system_type=system_type,
+            fmax=float(fmax),
+            adsorbate_definition=adsorbate_definition,
+        )
+        if min_surface_steps is not None and policy.uses_surface:
+            resolved = max(int(min_surface_steps), resolved)
+        niter_local_relaxation = resolved
+    validate_integer("niter_local_relaxation", niter_local_relaxation)
+    result = int(niter_local_relaxation)
+    validate_positive("niter_local_relaxation", result, strict=True)
+    return result
 
 
 def validate_ga_common_params(

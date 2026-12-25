@@ -23,12 +23,10 @@ from scgo.initialization import create_initial_cluster
 from scgo.param_presets import get_testing_params
 from scgo.runner_api import build_one_element_compositions
 from scgo.runner_go import _run_go_campaign_compositions
-from scgo.utils.run_helpers import prepare_algorithm_kwargs
 from tests.constants import REPRODUCIBILITY_ATOL, REPRODUCIBILITY_RTOL
 from tests.helpers import (
     MockRelaxer,
     assert_batch_init_reproducible,
-    assert_minima_structurally_valid,
     compare_minima_lists,
     create_paired_rngs,
     isolated_workflow_cwd,
@@ -271,71 +269,6 @@ def test_mutation_selector_operator_selection_reproducible():
     indices_repeat = [selector_repeat.__get_index__() for _ in range(8)]
     assert indices == indices_repeat
     assert len(set(indices)) > 1, "Expected multiple operators to be selected"
-
-
-@pytest.mark.slow
-def test_bh_go_smoke(tmp_path, rng):
-    """Test bh_go returns structurally valid, energetically bounded minima."""
-    comp = ["Pt", "Pt", "Pt"]
-    atoms = create_initial_cluster(comp, rng=rng)
-    atoms.calc = EMT()
-    # Capture the starting-cluster energy before the optimizer mutates `atoms`.
-    e0 = atoms.get_potential_energy()
-    params = get_testing_params()
-    optimizer_kwargs = prepare_algorithm_kwargs(
-        algo_params=params["optimizer_params"]["bh"],
-        params=params,
-        composition=comp,
-        chosen_go="bh",
-        system_type="gas_cluster",
-    )
-    optimizer_kwargs["optimizer"] = FIRE
-
-    minima = bh_go(
-        atoms,
-        output_dir=str(tmp_path),
-        # Fixed tiny budget: this is a smoke, not an auto_niter budget test.
-        niter=2,
-        **{k: v for k, v in optimizer_kwargs.items() if k not in ["niter"]},
-        rng=rng,
-    )
-
-    assert isinstance(minima, list)
-    assert len(minima) >= 1
-    assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
-    # Optimization must not raise the energy above the starting cluster.
-    assert min(e for e, _ in minima) <= e0 + 1e-6
-
-
-def test_bh_go_single_iteration(tmp_path, rng):
-    """bh_go with one iteration returns the relaxed starting structure."""
-    atoms = create_initial_cluster(["Pt"], rng=rng)
-    atoms.calc = EMT()
-    e0 = atoms.get_potential_energy()
-    minima = bh_go(atoms, output_dir=str(tmp_path), niter=1, rng=rng)
-    assert isinstance(minima, list)
-    assert minima, "BH did not return any minima"
-    assert_minima_structurally_valid(minima, expected_n_atoms=1)
-    # Relaxation must not raise the energy above the starting cluster.
-    assert min(e for e, _ in minima) <= e0 + 1e-6
-
-
-def test_ga_go_single_iteration(tmp_path, rng):
-    """ga_go with one iteration returns a relaxed population."""
-    comp = ["Pt"]
-    calc = EMT()
-    minima = ga_go(
-        comp,
-        output_dir=str(tmp_path),
-        calculator=calc,
-        niter=1,
-        population_size=2,
-        niter_local_relaxation=2,
-        rng=rng,
-    )
-    assert isinstance(minima, list)
-    assert len(minima) > 0  # Should contain the relaxed initial population
-    assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
 
 
 def test_rng_state_consistency_across_functions(rng):

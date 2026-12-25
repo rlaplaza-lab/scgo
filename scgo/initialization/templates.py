@@ -33,7 +33,7 @@ from ase import Atom, Atoms
 from ase.cluster import Decahedron, Icosahedron, Octahedron
 from ase.data import atomic_numbers, reference_states
 from numpy.random import Generator
-from scipy.spatial.distance import cdist
+from scipy.spatial.distance import cdist, pdist
 
 from scgo.constants import DEFAULT_SYMMETRY_TOL, is_auto_sentinel
 from scgo.exceptions import (
@@ -44,6 +44,7 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     bond_threshold_matrix,
+    bond_thresholds_for_pairs,
     connectivity_factor_cache_key,
     effective_clash_factor,
     min_connectivity_scale,
@@ -52,7 +53,6 @@ from scgo.system_types.connectivity_factor import (
 from scgo.utils.cache import get_global_cache
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
-    dense_mst_from_weights,
     random_rotation_matrix,
     random_unit_vector,
     rotate_positions_about_point,
@@ -65,7 +65,6 @@ from scgo.utils.rng_helpers import ensure_rng_or_create
 
 from ._batch_runner import apportion_largest_remainder
 from .atomic_radii import (
-    cluster_passes_ga_blmin,
     covalent_radii_array,
     resolve_steric_floor,
 )
@@ -82,6 +81,7 @@ from .geometry_helpers import (
     _validate_cluster_defaults,
     _verify_exact_composition,
     consume_lead_symbol,
+    feasible_isotropic_scale,
     get_covalent_radius,
     reorder_cluster_to_composition,
     resolve_cluster_extent,
@@ -109,30 +109,17 @@ _TEMPLATE_ROTATIONS_CACHE_NS = "template_rotations"
 _VALID_TEMPLATE_TYPES_CACHE_NS = "valid_template_types"
 
 
-def _get_or_create_rotated_variants(
+def _get_or_create_rotated_variant(
     selected: Atoms,
-    cell_side: float,
-) -> list[Atoms]:
-    """Return deterministic rotation variants for an already cell-set, centered template.
+    rng: np.random.Generator,
+) -> Atoms:
+    """Return one deterministically cached SO(3) rotated clone of ``selected``.
 
-    Caches only the read-only 3x3 SO(3) rotation matrices (never ``Atoms``
-    objects) keyed by structure signature, chemical symbols, and cell side, so
-    ``Atoms.info`` tags can never leak across isostructural templates.
-
-    Args:
-        selected: Template Atoms with its cell set and centered. Fresh clones
-            are rotated; the original is not mutated.
-        cell_side: Cubic cell side length used as part of the cache key.
-
-    Returns:
-        List of rotated ``Atoms`` variants (fresh clones of ``selected``).
+    Caches only read-only 3x3 SO(3) rotation matrices keyed by structure
+    signature, and clones ``selected`` once for the sampled variant so
+    ``Atoms.info`` tags never leak across isostructural templates.
     """
     template_signature = get_structure_signature(selected)
-    # The signature only encodes sorted interatomic distances, so isostructural
-    # clusters of different elements (e.g. Pt3 vs Au3) share it. Include the
-    # chemical symbols so distinct compositions get distinct cache entries.
-    template_symbols = tuple(selected.get_chemical_symbols())
-    rotation_cache_key = (template_signature, template_symbols, cell_side)
 
     def _compute_rotation_matrices() -> tuple[np.ndarray, ...]:
         digest = hashlib.sha256(repr(template_signature).encode()).digest()
@@ -148,17 +135,17 @@ def _get_or_create_rotated_variants(
 
     rotation_matrices: tuple[np.ndarray, ...] = get_global_cache().get_or_compute(
         _TEMPLATE_ROTATIONS_CACHE_NS,
-        rotation_cache_key,
+        template_signature,
         _compute_rotation_matrices,
     )
-    center = selected.get_center_of_mass()
-    base_positions = selected.get_positions()
-    variants: list[Atoms] = []
-    for rot in rotation_matrices:
-        rotated = copy_atoms(selected)
-        rotated.set_positions(rotate_positions_about_point(base_positions, center, rot))
-        variants.append(rotated)
-    return variants
+    rot = rotation_matrices[int(rng.integers(0, len(rotation_matrices)))]
+    rotated = copy_atoms(selected)
+    rotated.set_positions(
+        rotate_positions_about_point(
+            selected.get_positions(), selected.get_center_of_mass(), rot
+        )
+    )
+    return rotated
 
 
 ICOSAHEDRON_SHELL_TO_ATOMS: dict[int, int] = {
@@ -739,35 +726,19 @@ def _rescale_cluster_to_feasible_window(
     if n < 2:
         return
     positions = cluster.get_positions()
-    if dist is None:
-        dist_mat = cdist(positions, positions)
-        np.fill_diagonal(dist_mat, np.inf)
-    else:
-        dist_mat = dist
-    nn_dist = float(np.min(dist_mat))
-    if not np.isfinite(nn_dist) or nn_dist <= 1e-12:
-        return
-
+    iu, ju = triu_indices_cached(n)
+    dists = pdist(positions) if dist is None else dist[iu, ju]
     assigned = cluster.get_chemical_symbols()
     radii = covalent_radii_array(assigned)
     clash_scale = effective_clash_factor(min_distance_factor)
     cf_norm = normalize_connectivity_factor(connectivity_factor)
-    d_min = (radii[:, None] + radii[None, :]) * clash_scale
-    d_bond = bond_threshold_matrix(radii, assigned, cf_norm)
-    iu, ju = triu_indices_cached(n)
-    s_min = float(np.max(d_min[iu, ju] / np.maximum(dist_mat[iu, ju], 1e-12)))
-
-    # MST over normalized bond ratios determines the connectivity upper bound s_max
-    ratio_mat = dist_mat / np.maximum(d_bond, 1e-12)
-    np.fill_diagonal(ratio_mat, np.inf)
-    max_ratio, _edges = dense_mst_from_weights(ratio_mat)
-    s_max = 1.0 / max(max_ratio, 1e-12) if np.isfinite(max_ratio) else s_min
-    if s_min <= s_max and np.isfinite(s_min) and np.isfinite(s_max):
-        s_star = float(np.clip(1.0, s_min * 1.01, s_max * 0.99))
-        if s_min * 1.01 > s_max * 0.99:
-            s_star = 0.5 * (s_min + s_max)
-        if abs(s_star - 1.0) > 1e-6:
-            _scale_positions_about_com(cluster, positions, s_star)
+    d_min = (radii[iu] + radii[ju]) * clash_scale
+    inv_d_bond = 1.0 / np.maximum(
+        bond_thresholds_for_pairs(radii, assigned, iu, ju, cf_norm), 1e-12
+    )
+    s_star = feasible_isotropic_scale(dists, d_min, inv_d_bond, n)
+    if s_star is not None and abs(s_star - 1.0) > 1e-6:
+        _scale_positions_about_com(cluster, positions, s_star)
 
 
 def _assign_balanced_composition_if_multi(
@@ -1410,6 +1381,12 @@ def _generate_cube_positions(
     ]
 
 
+def _validate_cuboctahedron(n: int) -> tuple[bool, str | None]:
+    if n in (12, 13):
+        return True, None
+    return False, f"cuboctahedron template only supports 12 or 13 atoms, got {n}."
+
+
 def _generate_cuboctahedron_positions(
     comp: list[str],
     n: int,
@@ -1497,6 +1474,7 @@ _CUSTOM_TEMPLATE_SPECS: dict[str, _CustomTemplateSpec] = {
     ),
     "cuboctahedron": _CustomTemplateSpec(
         position_generator=_generate_cuboctahedron_positions,
+        n_atoms_validator=_validate_cuboctahedron,
         post_process=_post_process_cuboctahedron,
     ),
     "truncated_octahedron": _CustomTemplateSpec(
@@ -1566,7 +1544,7 @@ _DEFAULT_TEMPLATE_GENERATORS: dict[str, Callable[..., Atoms | None]] = dict(
     _TEMPLATE_GENERATORS
 )
 _EXACT_ONLY_TEMPLATES: frozenset[str] = frozenset(
-    {"tetrahedron", "cube", "truncated_octahedron"}
+    {"tetrahedron", "cube", "cuboctahedron", "truncated_octahedron"}
 )
 
 
@@ -1971,19 +1949,6 @@ def _validate_and_add_template(
         )
         return False
 
-    if (
-        blmin_ratio is not None
-        and bool(np.any(validated_atoms.pbc))
-        and not cluster_passes_ga_blmin(validated_atoms, blmin_ratio)
-    ):
-        logger_instance.debug(
-            "Template GA blmin validation failed for %s %s (ratio=%s)",
-            template_type,
-            template_description,
-            blmin_ratio,
-        )
-        return False
-
     if composition is not None:
         validated_atoms = reorder_cluster_to_composition(validated_atoms, composition)
 
@@ -2112,12 +2077,7 @@ def generate_template_matches(
                 symmetry_tol=symmetry_tol,
             )
             if sym_tpl is not None:
-                _add(
-                    sym_tpl,
-                    str(sym_tpl.info.get("template_type", f"symmetry:{pg}")),
-                    f"for {n_atoms} atoms ({pg})",
-                    pg_filter=pg,
-                )
+                results.append(sym_tpl)
         else:
             results.extend(
                 generate_symmetry_template_matches(

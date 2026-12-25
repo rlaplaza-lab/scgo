@@ -75,9 +75,17 @@ def finalize_analytical_hessian(
         else raw_hessian
     )
     arr = np.asarray(raw_np, dtype=np.float64)
-    if arr.ndim == 5 and arr.shape[0] > 0:
+    n_dof = 3 * n_atoms
+    expected_size = n_dof * n_dof
+    if (
+        arr.ndim >= 2
+        and arr.shape[0] > 0
+        and expected_size > 0
+        and arr.size != expected_size
+        and arr.size == arr.shape[0] * expected_size
+    ):
         arr = np.mean(arr, axis=0)
-    hess = arr.copy().reshape(3 * n_atoms, 3 * n_atoms)
+    hess = arr.reshape(n_dof, n_dof)
     return 0.5 * (hess + hess.T)
 
 

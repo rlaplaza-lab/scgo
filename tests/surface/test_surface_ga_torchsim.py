@@ -110,6 +110,7 @@ def test_ga_go_surface_config_mace_cuda(surface_config_pt111, tmp_path, rng):
     ok, reason = validate_supported_cluster_deposit(
         best,
         n_slab=len(slab),
-        surface_config=surface_config_pt111,
+        surface_normal_axis=surface_config_pt111.surface_normal_axis,
+        use_mic=True,
     )
     assert ok, f"GPU surface cluster minimum failed structural validation: {reason}"

@@ -20,7 +20,6 @@ from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.assembly import (
     build_symmetric_cluster,
     check_composition_compatible_with_point_group,
-    choose_au_subgroup,
 )
 from scgo.symmetry.policy import contains_required_point_group
 from scgo.system_types.composition import AdsorbateDefinition
@@ -281,12 +280,6 @@ def test_random_spherical_large_oh(rng: Generator) -> None:
     )
 
 
-def test_choose_au_subgroup_prefers_parent() -> None:
-    subgroups = ["C1", "Cs", "C2v", "Oh", "O"]
-    assert choose_au_subgroup(subgroups, parent="Oh") == "Oh"
-    assert choose_au_subgroup(subgroups, parent="C2v") == "C2v"
-
-
 def test_td_ax4_seed_is_order_independent(rng: Generator) -> None:
     """AX₄ Td ideal seed must work with the unique atom in any list slot."""
     for composition in (
@@ -495,92 +488,45 @@ def test_packing_regression_success_rate() -> None:
         )
 
 
-@pytest.mark.parametrize(
-    "case",
-    SYMMETRY_CLUSTER_CASES,
-    ids=case_ids(SYMMETRY_CLUSTER_CASES),
-)
-def test_wyckoff_init_without_scaffold(
-    case: SymmetryClusterCase, rng: Generator, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Matrix cases must succeed on the Wyckoff path alone (no scaffold fallback)."""
-
-    def _scaffold_disabled(*_args: Any, **_kwargs: Any) -> None:
-        raise SCGOValidationError("scaffold disabled for Wyckoff-path test")
-
-    monkeypatch.setattr(assembly_mod, "_scaffold_analysis", _scaffold_disabled)
-    composition = composition_list(case)
-    atoms = build_symmetric_cluster(
-        composition,
-        case.point_group,
-        rng,
-        cell_side=cell_side_for_composition(composition),
-        tol=SYMMETRY_TEST_TOL,
-        max_attempts=60,
-        validate_fn=_assembled_validator(composition),
-    )
-    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-    assert contains_required_point_group(
-        sym.point_group,
-        case.point_group,
-        detected_subgroups=sym.subgroups,
-    )
-    assert atoms.get_chemical_symbols() == composition
-
-
-@pytest.mark.slow
-def test_wyckoff_init_large_oh_without_scaffold(
+def test_build_symmetric_cluster_raises_when_wyckoff_plans_empty(
     rng: Generator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pt85 Oh must assemble via Wyckoff without ASE/scaffold fallback."""
-
-    def _scaffold_disabled(*_args: Any, **_kwargs: Any) -> None:
-        raise SCGOValidationError("scaffold disabled for Wyckoff-path test")
-
-    monkeypatch.setattr(assembly_mod, "_scaffold_analysis", _scaffold_disabled)
-    case = SYMMETRY_LARGE_CASES[0]
-    composition = composition_list(case)
-    atoms = build_symmetric_cluster(
-        composition,
-        case.point_group,
-        rng,
-        cell_side=cell_side_for_composition(composition),
-        tol=SYMMETRY_TEST_TOL,
-        max_attempts=80,
-        validate_fn=_assembled_validator(composition),
-    )
-    assert len(atoms) == len(composition)
-    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-    assert contains_required_point_group(
-        sym.point_group,
-        case.point_group,
-        detected_subgroups=sym.subgroups,
-    )
-
-
-def test_scaffold_fallback_when_wyckoff_plans_empty(
-    rng: Generator, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Ideal-seed SubgroupAssembly path still works if Wyckoff returns no plans."""
+    """When Wyckoff returns no plans, build_symmetric_cluster fails cleanly without legacy fallback."""
     monkeypatch.setattr(
         assembly_mod.molsymm,
         "wyckoff_plans",
         lambda *_args, **_kwargs: [],
     )
     composition = ["Pt"] * 6
+    with pytest.raises(
+        SCGOValidationError, match="Failed to assemble a valid 'Oh' cluster"
+    ):
+        build_symmetric_cluster(
+            composition,
+            "Oh",
+            rng,
+            cell_side=cell_side_for_composition(composition),
+            tol=SYMMETRY_TEST_TOL,
+            max_attempts=10,
+            validate_fn=_assembled_validator(composition),
+        )
+
+
+def test_build_symmetric_cluster_c1_honors_clash_factor_without_blmin_override(
+    rng: Generator,
+) -> None:
+    """C1 dispatch passes blmin_ratio=None so caller clash_factor < 0.7 is honored."""
+    # connectivity_factor=0.65 is below default blmin_ratio=0.7 but above clash_factor=0.5.
     atoms = build_symmetric_cluster(
-        composition,
-        "Oh",
+        ["Pt"] * 3,
+        "C1",
         rng,
-        cell_side=cell_side_for_composition(composition),
+        cell_side=12.0,
         tol=SYMMETRY_TEST_TOL,
-        max_attempts=40,
-        validate_fn=_assembled_validator(composition),
+        clash_factor=0.5,
+        connectivity_factor=0.65,
     )
-    sym = analyze_cluster_symmetry(atoms, tol=SYMMETRY_TEST_TOL)
-    assert contains_required_point_group(
-        sym.point_group, "Oh", detected_subgroups=sym.subgroups
-    )
+    assert len(atoms) == 3
 
 
 def test_smart_mode_with_target_never_uses_asymmetric_template(
@@ -647,25 +593,6 @@ def test_gas_adsorbate_init_forwards_target_point_group(
     assert captured["pg"] == "Oh"
     assert captured["tol"] == 1e-2
     assert len(out) == len(water_c2v_atoms())
-
-
-def test_mono_metal_ase_seed_scales_to_element_radius() -> None:
-    """Be13 Ih scaffold must use Be covalent spacing, not raw ASE Pt lattice."""
-    from ase.data import covalent_radii
-    from scipy.spatial.distance import pdist
-
-    from scgo.symmetry.assembly import _mono_metal_ase_seed_positions
-
-    be_z = 4
-    pos = _mono_metal_ase_seed_positions([be_z] * 13, "Ih")
-    assert pos is not None
-    nn = float(np.min(pdist(pos)))
-    be_r = float(covalent_radii[be_z])
-    pt_r = float(covalent_radii[78])
-    # Raw ASE Pt Ih nearest neighbor is ~2.77 Å; Be scale is be_r/pt_r of that.
-    expected = 2.772 * (be_r / pt_r)
-    assert nn == pytest.approx(expected, rel=0.05)
-    assert nn < 2.0  # clearly not the Pt lattice
 
 
 def test_libmolsymm_minimum_version_requirement() -> None:

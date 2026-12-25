@@ -33,16 +33,14 @@ from scgo.initialization.initialization_config import (
     TEMPLATE_BASE_WEIGHTS,
 )
 from scgo.initialization.initializers import (
-    _apply_template_rotation_and_validate,
     _calculate_template_weight,
     _try_template_generation,
 )
 from scgo.initialization.templates import (
-    _TEMPLATE_ROTATIONS_CACHE_NS,
     _VALID_TEMPLATE_TYPES_CACHE_NS,
     _find_valid_template_types,
     _generate_template_with_atom_adjustment,
-    _get_or_create_rotated_variants,
+    _get_or_create_rotated_variant,
     generate_template_matches,
     generate_template_structure,
     get_nearest_magic_number,
@@ -386,21 +384,21 @@ class TestTemplateEdgeCases:
         )
 
     def test_rotated_variants_return_defensive_copies(self) -> None:
-        """Mutating a returned rotation variant must not corrupt the cache."""
+        """Mutating a returned rotated clone must not corrupt the rotation cache."""
         base = Atoms(
             "Pt3",
             positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]],
             cell=[20.0, 20.0, 20.0],
         )
         base.center()
-        first = _get_or_create_rotated_variants(base, 20.0)
-        original_pos = first[0].get_positions().copy()
-        first[0].positions += 100.0
-        first[0].symbols[0] = "Au"
+        first = _get_or_create_rotated_variant(base, np.random.default_rng(0))
+        original_pos = first.get_positions().copy()
+        first.positions += 100.0
+        first.symbols[0] = "Au"
 
-        second = _get_or_create_rotated_variants(base, 20.0)
-        assert np.allclose(second[0].get_positions(), original_pos)
-        assert second[0].get_chemical_symbols() == ["Pt", "Pt", "Pt"]
+        second = _get_or_create_rotated_variant(base, np.random.default_rng(0))
+        assert np.allclose(second.get_positions(), original_pos)
+        assert second.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
 
     def test_many_atoms_to_add(self, rng: Generator) -> None:
         """Test adding many atoms to base structure."""
@@ -434,14 +432,28 @@ class TestFindValidTemplateTypes:
         # This is expected behavior with stricter connectivity validation
 
     def test_find_valid_types_non_magic(self) -> None:
-        """Test finding valid types for non-magic number."""
+        """Non-magic sizes exclude exact-only templates such as cuboctahedron."""
         valid_types = _find_valid_template_types(25)
         assert valid_types == [
-            "cuboctahedron",
             "decahedron",
             "icosahedron",
             "octahedron",
         ]
+
+    def test_cuboctahedron_size_guard(self, rng: Generator) -> None:
+        """Cuboctahedron generator only accepts exact sizes 12 and 13."""
+        for bad_n in (4, 11, 14, 25, 100):
+            assert (
+                generate_template_structure(
+                    ["Pt"] * bad_n, bad_n, template_type="cuboctahedron", rng=rng
+                )
+                is None
+            )
+        for ok_n in (12, 13):
+            atoms = generate_template_structure(
+                ["Pt"] * ok_n, ok_n, template_type="cuboctahedron", rng=rng
+            )
+            _assert_template_ok(atoms, ok_n)
 
     def test_find_valid_types_zero_atoms(self) -> None:
         """Test finding valid types for zero atoms."""
@@ -453,7 +465,6 @@ class TestFindValidTemplateTypes:
         """Test finding valid types for very large cluster."""
         valid_types = _find_valid_template_types(600)
         assert valid_types == [
-            "cuboctahedron",
             "decahedron",
             "icosahedron",
             "octahedron",
@@ -900,88 +911,9 @@ class TestGenerateTemplateWithAtomAdjustment:
 
 
 TRIANGLE_POSITIONS = [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]]
-CELL_SIDE = 20.0
 STRICT_FACTOR = 0.3
 LENIENT_FACTOR = CONNECTIVITY_FACTOR
 MULTI_ELEMENT_COMPOSITION_8 = ["Pt"] * 4 + ["Au"] * 4
-
-
-def _rotation_cache_keys() -> list[Any]:
-    """Return the keys currently stored in the template-rotation namespace."""
-    cache = get_global_cache()
-    return [
-        key[1]
-        for key in list(cache._cache.keys())
-        if key[0] == _TEMPLATE_ROTATIONS_CACHE_NS
-    ]
-
-
-def _rotate(atoms: Atoms, seed: int = 0) -> Atoms | None:
-    """Run the cached rotation/validation helper on ``atoms``."""
-    return _apply_template_rotation_and_validate(
-        atoms,
-        CELL_SIDE,
-        np.random.default_rng(seed),
-        MIN_DISTANCE_FACTOR_DEFAULT,
-        CONNECTIVITY_FACTOR,
-    )
-
-
-@pytest.mark.requires_cache_isolation
-class TestRotationCacheKey:
-    """Distinct compositions use distinct template-rotation cache entries."""
-
-    def test_pt3_and_au3_use_distinct_cache_keys(self) -> None:
-        """Identical geometries with different elements get different keys."""
-        assert _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS)) is not None
-        keys_after_pt = _rotation_cache_keys()
-        assert len(keys_after_pt) == 1
-
-        assert _rotate(Atoms("Au3", positions=TRIANGLE_POSITIONS)) is not None
-        keys_after_au = _rotation_cache_keys()
-
-        assert len(keys_after_au) == 2, (
-            "Pt3 and Au3 share a distance signature and collided in the "
-            f"rotation cache: {keys_after_au}"
-        )
-        assert len(set(keys_after_au)) == 2
-
-    def test_cached_rotations_keep_their_composition(self) -> None:
-        """A cache hit never swaps the chemical symbols of the template."""
-        pt_result = _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS))
-        au_result = _rotate(Atoms("Au3", positions=TRIANGLE_POSITIONS))
-
-        assert pt_result is not None
-        assert au_result is not None
-        assert set(pt_result.get_chemical_symbols()) == {"Pt"}
-        assert set(au_result.get_chemical_symbols()) == {"Au"}
-
-    def test_same_composition_reuses_cache_entry(self) -> None:
-        """Repeating the same template does not add a second cache entry."""
-        _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS))
-        _rotate(Atoms("Pt3", positions=TRIANGLE_POSITIONS), seed=1)
-
-        assert len(_rotation_cache_keys()) == 1
-
-    def test_cell_side_still_part_of_key(self) -> None:
-        """The cell side remains part of the cache key."""
-        atoms = Atoms("Pt3", positions=TRIANGLE_POSITIONS)
-        _apply_template_rotation_and_validate(
-            atoms,
-            CELL_SIDE,
-            np.random.default_rng(0),
-            MIN_DISTANCE_FACTOR_DEFAULT,
-            CONNECTIVITY_FACTOR,
-        )
-        _apply_template_rotation_and_validate(
-            atoms,
-            CELL_SIDE + 5.0,
-            np.random.default_rng(0),
-            MIN_DISTANCE_FACTOR_DEFAULT,
-            CONNECTIVITY_FACTOR,
-        )
-
-        assert len(_rotation_cache_keys()) == 2
 
 
 def _cache_key(n_atoms: int, factor: Any, comp_sig: Any = None) -> tuple[Any, ...]:
@@ -1709,16 +1641,21 @@ class TestTemplateRobustnessRegressions:
         )
         base.center()
         base.info["key_value_pairs"] = {"tag_a": 1}
-        v1 = _get_or_create_rotated_variants(base, 21.25)
-        v1[0].info["key_value_pairs"]["tag_a"] = 999
-        v2 = _get_or_create_rotated_variants(base, 21.25)
-        assert v2[0].info["key_value_pairs"]["tag_a"] == 1
+        v1 = _get_or_create_rotated_variant(base, np.random.default_rng(0))
+        v1.info["key_value_pairs"]["tag_a"] = 999
+        v2 = _get_or_create_rotated_variant(base, np.random.default_rng(0))
+        assert v2.info["key_value_pairs"]["tag_a"] == 1
 
     def test_static_polyhedral_param_tables_match_ase_exactly(self) -> None:
         """Static Decahedron/Octahedron/Icosahedron lookup tables match live ASE counts."""
         from ase.cluster import Decahedron, Icosahedron, Octahedron
 
-        from scgo.symmetry.assembly import _ICO_SIZE_TO_SHELLS, _OCTA_SIZE_TO_PARAMS
+        from scgo.initialization.initialization_config import (
+            ICO_SIZE_TO_SHELLS as _ICO_SIZE_TO_SHELLS,
+        )
+        from scgo.initialization.initialization_config import (
+            OCTA_SIZE_TO_PARAMS as _OCTA_SIZE_TO_PARAMS,
+        )
 
         deca_ref = tuple(
             (len(Decahedron(symbol="Pt", p=p, q=q, r=r)), (p, q, r))

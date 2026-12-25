@@ -12,6 +12,7 @@ from scgo.ase_ga_patches.mutations._context import (
     _rescue_best_candidate,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
     _analytical_axis_clearance_shift,
     _geometry_candidate_directions,
     is_blmin_projectable,
@@ -20,12 +21,11 @@ from scgo.ase_ga_patches.mutations._geometry import (
 )
 from scgo.ase_ga_patches.mutations._operator_base import (
     MutationOperator,
-    _prepare_unwrapped_mobile,
+    _prepare_mobile_target,
 )
 from scgo.ase_ga_patches.mutations._projection import (
     DEFAULT_LOCAL_RELIEF_MARGIN,
     DEFAULT_LOCAL_RELIEF_MAX_STEPS,
-    project_steric_and_connectivity,
 )
 from scgo.system_types import SystemType
 from scgo.utils.geometry_math import random_unit_vector as _random_unit_vector
@@ -88,41 +88,21 @@ class MirrorMutation(MutationOperator):
         center_of_mass: np.ndarray,
         plane: np.ndarray,
         reflect: bool,
-        plane_origin: np.ndarray | None = None,
     ) -> np.ndarray:
-        if reflect and (
-            plane_origin is None or np.allclose(plane_origin, center_of_mass)
-        ):
-            return 2.0 * center_of_mass - pos
-        origin = center_of_mass if plane_origin is None else plane_origin
-        distances = (pos - origin) @ plane
-        mirrored = pos - 2.0 * distances[:, None] * plane
         if reflect:
-            proj = (mirrored - center_of_mass) @ plane
-            mirrored = -mirrored + 2.0 * center_of_mass + 2.0 * proj[:, None] * plane
-        return mirrored
+            return 2.0 * center_of_mass - pos
+        distances = (pos - center_of_mass) @ plane
+        return pos - 2.0 * distances[:, None] * plane
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         """Reflect target atoms across CoM cutting planes and clear steric overlap analytically."""
-        slab, top, n_mobile = _prepare_unwrapped_mobile(self, atoms)
-        if n_mobile == 0:
+        prepared = _prepare_mobile_target(self, atoms, unwrap=True)
+        if prepared is None:
             return None
-        num = top.numbers
-        pos = top.get_positions().copy()
-        tags = top.get_tags()
-        cell = top.get_cell()
-        pbc = top.get_pbc()
-
-        if self.target_tags is not None:
-            target_mask = np.isin(tags, list(self.target_tags))
-            if not np.any(target_mask):
-                return None
-            target_pos = pos[target_mask]
-            center_of_mass = np.average(target_pos, axis=0)
-        else:
-            target_mask = np.ones(len(top), dtype=bool)
-            target_pos = pos
-            center_of_mass = np.average(pos, axis=0)
+        slab, top, pos, num, cell, pbc, tags, target_mask = prepared
+        pos = pos.copy()
+        target_pos = pos[target_mask]
+        center_of_mass = np.average(target_pos, axis=0)
 
         if len(slab) == 0 and bool(np.all(target_mask)):
             return None
@@ -167,7 +147,7 @@ class MirrorMutation(MutationOperator):
         ):
             if self.last_attempt_count >= max_main:
                 break
-            unit_plane = plane / max(float(np.linalg.norm(plane)), 1e-12)
+            unit_plane = plane / max(float(np.linalg.norm(plane)), _NORM_EPS)
             for reflect_flag in reflect_options:
                 if self.last_attempt_count >= max_main:
                     break
@@ -180,7 +160,6 @@ class MirrorMutation(MutationOperator):
                     center_of_mass,
                     unit_plane,
                     reflect_flag,
-                    plane_origin=center_of_mass,
                 )
                 for sign in signs:
                     if self.last_attempt_count >= max_main:
@@ -230,7 +209,6 @@ class MirrorMutation(MutationOperator):
                 surface_mode="lift",
                 try_fast_reconnect=False,
                 already_gathered=already_gathered,
-                project_fn=project_steric_and_connectivity,
             )
             if rescued is not None:
                 return ctx.assemble_offspring(rescued)

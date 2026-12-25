@@ -91,6 +91,38 @@ class _BaseStartGenerator(StartGenerator):
         self._candidate_count = 0
         self._candidate_batch = None
 
+    def _init_adsorbate_and_symmetry(
+        self,
+        *,
+        composition: list[str],
+        previous_search_glob: str,
+        n_jobs: int | None,
+        adsorbate_definition: AdsorbateDefinition | None,
+        adsorbate_fragment_template: AdsorbateFragmentInput | None,
+        cluster_adsorbate_config: ClusterAdsorbateConfig | None,
+        target_point_group: str | None,
+        symmetry_tol: float,
+        symmetry_rmsd_max: float,
+        sites_per_core: int,
+    ) -> None:
+        self.composition: list[str] = composition
+        self.previous_search_glob: str = previous_search_glob
+        self.n_jobs: int = resolve_n_jobs(n_jobs)
+        self.adsorbate_definition = adsorbate_definition
+        self.adsorbate_fragment_template = _copy_adsorbate_fragment_template(
+            adsorbate_fragment_template
+        )
+        self.cluster_adsorbate_config = cluster_adsorbate_config
+        self.target_point_group = target_point_group
+        self.symmetry_tol = float(symmetry_tol)
+        self.symmetry_rmsd_max = float(symmetry_rmsd_max)
+        self.sites_per_core: int = max(1, int(sites_per_core))
+        self._batch_site_type_counts: dict[str, int] = {
+            "vertex": 0,
+            "edge": 0,
+            "facet": 0,
+        }
+
     def _pop_batch_candidate(self) -> Atoms | None:
         if self._candidate_batch is not None and self._candidate_count < len(
             self._candidate_batch
@@ -170,31 +202,26 @@ class ClusterStartGenerator(_BaseStartGenerator):
             population_size=population_size,
             verbosity=verbosity,
         )
-        self.composition: list[str] = composition
+        self._init_adsorbate_and_symmetry(
+            composition=composition,
+            previous_search_glob=previous_search_glob,
+            n_jobs=n_jobs,
+            adsorbate_definition=adsorbate_definition,
+            adsorbate_fragment_template=adsorbate_fragment_template,
+            cluster_adsorbate_config=cluster_adsorbate_config,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
+            sites_per_core=sites_per_core,
+        )
         self.vacuum: float = vacuum
         self.mode: str = mode
-        self.previous_search_glob: str = previous_search_glob
-        self.n_jobs: int = resolve_n_jobs(n_jobs)
         self.system_type: SystemType = system_type
-        self.adsorbate_definition = adsorbate_definition
-        self.adsorbate_fragment_template = _copy_adsorbate_fragment_template(
-            adsorbate_fragment_template
-        )
-        self.cluster_adsorbate_config = cluster_adsorbate_config
         self.max_hierarchical_attempts: int = max_hierarchical_attempts
         self._hierarchical: bool = bool(adsorbate_definition is not None)
-        self.target_point_group = target_point_group
-        self.symmetry_tol = float(symmetry_tol)
-        self.symmetry_rmsd_max = float(symmetry_rmsd_max)
         self.fixed_core: Atoms | None = (
             copy_atoms(fixed_core) if fixed_core is not None else None
         )
-        self.sites_per_core: int = max(1, int(sites_per_core))
-        self._batch_site_type_counts: dict[str, int] = {
-            "vertex": 0,
-            "edge": 0,
-            "facet": 0,
-        }
         if st_pol.has_adsorbate and self.adsorbate_fragment_template is None:
             raise SCGOValidationError(
                 "adsorbate_fragment_template is required for hierarchical "
@@ -312,31 +339,26 @@ class SurfaceClusterStartGenerator(_BaseStartGenerator):
             population_size=population_size,
             verbosity=verbosity,
         )
-        self.composition = composition
+        self._init_adsorbate_and_symmetry(
+            composition=composition,
+            previous_search_glob=previous_search_glob,
+            n_jobs=n_jobs,
+            adsorbate_definition=adsorbate_definition,
+            adsorbate_fragment_template=adsorbate_fragment_template,
+            cluster_adsorbate_config=cluster_adsorbate_config,
+            target_point_group=target_point_group,
+            symmetry_tol=symmetry_tol,
+            symmetry_rmsd_max=symmetry_rmsd_max,
+            sites_per_core=sites_per_core,
+        )
         self.slab = copy_atoms(slab)
         self.surface_config = surface_config
         self.blmin = blmin
-        self.previous_search_glob = previous_search_glob
-        self.n_jobs = resolve_n_jobs(n_jobs)
-        self.adsorbate_definition = adsorbate_definition
-        self.adsorbate_fragment_template = _copy_adsorbate_fragment_template(
-            adsorbate_fragment_template
-        )
-        self.cluster_adsorbate_config = cluster_adsorbate_config
-        self.target_point_group = target_point_group
-        self.symmetry_tol = float(symmetry_tol)
-        self.symmetry_rmsd_max = float(symmetry_rmsd_max)
         self.fixed_deposited_core: Atoms | None = (
             copy_atoms(fixed_deposited_core)
             if fixed_deposited_core is not None
             else None
         )
-        self.sites_per_core: int = max(1, int(sites_per_core))
-        self._batch_site_type_counts: dict[str, int] = {
-            "vertex": 0,
-            "edge": 0,
-            "facet": 0,
-        }
 
         if population_size is not None:
             log_phase_header(logger, "Population initialization", verbosity=verbosity)

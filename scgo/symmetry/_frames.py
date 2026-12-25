@@ -226,11 +226,15 @@ def dinfh_inversion_pairs(
     if not np.isfinite(pair_tol) or pair_tol <= 0.0:
         return None
     center_tol = 0.5 * pair_tol
+    center_seen = False
     for i in range(n):
         if i in used:
             continue
         ri = pos[i] - com
         if float(np.linalg.norm(ri)) < center_tol:
+            if center_seen:
+                return None
+            center_seen = True
             used.add(i)
             continue
         target = 2.0 * com - pos[i]

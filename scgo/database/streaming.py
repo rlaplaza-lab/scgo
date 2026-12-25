@@ -23,10 +23,6 @@ from scgo.utils.validation import validate_int_bounds
 
 logger = get_logger(__name__)
 
-# ASE sqlite ``_select`` projects 26 ``systems`` fields plus ``data``.
-_ASE_SYSTEMS_COLUMN_COUNT = 26
-_ASE_ROW_VALUE_COUNT = _ASE_SYSTEMS_COLUMN_COUNT + 1
-
 
 def _yield_candidate(
     row_id: int, candidate: Atoms
@@ -38,10 +34,7 @@ def _yield_candidate(
             TRACE, "Skipping candidate id=%s: missing or non-finite energy", row_id
         )
         return
-    try:
-        set_tags(candidate, systems_row_id=row_id)
-    except (TypeError, ValueError) as e:
-        logger.debug("Failed to attach systems_row_id tag: %s", e)
+    set_tags(candidate, systems_row_id=row_id)
     yield (energy, candidate)
 
 
@@ -142,14 +135,12 @@ def iter_relaxed_structures(
                 chunk_size,
             )
 
-        if (
-            convert is not None
-            and colnames is not None
-            and len(colnames) >= _ASE_ROW_VALUE_COUNT
-        ):
-            what = ", ".join(
-                f"systems.{col}" for col in colnames[:_ASE_ROW_VALUE_COUNT]
-            )
+        row_columns: tuple[str, ...] | None = None
+        if convert is not None and colnames is not None and "data" in colnames:
+            row_columns = tuple(colnames[: list(colnames).index("data") + 1])
+
+        if convert is not None and row_columns is not None:
+            what = ", ".join(f"systems.{col}" for col in row_columns)
             try:
                 cursor = conn.execute(
                     f"SELECT {what} FROM systems WHERE {where_sql} "

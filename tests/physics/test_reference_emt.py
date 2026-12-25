@@ -22,6 +22,8 @@ from tests.constants import (
 from tests.helpers import (
     assert_nn_distances_in_band,
     assert_ts_result_valid,
+    ts_band_is_barrierless_endpoint,
+    ts_result_degraded_reason,
 )
 from tests.helpers import (
     oh_template as _oh_template,
@@ -131,17 +133,17 @@ def test_pt4_isomerization_barrier_emt(pt4_tetrahedron, tmp_path) -> None:
         climb=True,
         verbosity=0,
     )
+    assert ts_result_degraded_reason(result) is None, (
+        f"Pt4 EMT NEB degraded unexpectedly: {result.get('error')!r}"
+    )
+    assert result.get("status") == "success" or ts_band_is_barrierless_endpoint(
+        result
+    ), f"Pt4 EMT NEB failed without converging to a barrierless endpoint: {result!r}"
     assert_ts_result_valid(
         result,
         barrier_range=PT4_EMT_BARRIER_EV,
-        require_interior_ts=False,
+        require_interior_ts=(result.get("status") == "success"),
     )
-    if result.get("status") == "success":
-        assert_ts_result_valid(
-            result,
-            barrier_range=PT4_EMT_BARRIER_EV,
-            require_interior_ts=True,
-        )
 
 
 @pytest.mark.slow

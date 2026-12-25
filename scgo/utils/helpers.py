@@ -13,7 +13,6 @@ import tempfile
 from collections import Counter
 from collections.abc import Callable, Mapping
 from copy import deepcopy
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -207,8 +206,13 @@ def canonicalize_relaxed_for_storage(
     """
     if preserve_frame:
         return
-    if surface_mode and n_slab > 0:
-        canonicalize_storage_frame(atoms, pbc_aware=True, center=False, n_slab=n_slab)
+    if surface_mode:
+        if n_slab > 0:
+            canonicalize_storage_frame(
+                atoms, pbc_aware=True, center=False, n_slab=n_slab
+            )
+        elif np.any(atoms.get_pbc()):
+            atoms.wrap()
         return
     if np.any(atoms.get_pbc()):
         atoms.wrap()
@@ -694,7 +698,6 @@ def _try_analytical_hessian(
     with contextlib.suppress(
         AttributeError,
         NotImplementedError,
-        TypeError,
     ):
         raw_h = get_hessian_fn(atoms_check)
         if raw_h is None:
@@ -845,6 +848,28 @@ def is_true_minimum(
         vib_indices=vib_indices,
     )
 
+    def _run_hessian_guard[T](
+        step_label: str,
+        fn: Callable[[], T],
+        *,
+        catch_validation: bool = False,
+    ) -> tuple[bool, T | None]:
+        caught: tuple[type[BaseException], ...] = (
+            (RuntimeError, OSError, ValueError, SCGOValidationError)
+            if catch_validation
+            else (RuntimeError, OSError, ValueError)
+        )
+        try:
+            return True, fn()
+        except (SCGORuntimeError, SCGOConfigurationError):
+            raise
+        except caught as e:
+            if is_cuda_oom_error(e):
+                release_gpu_memory(logger=logger)
+                raise
+            logger.warning("%s failed with error: %s", step_label, e)
+            return False, None
+
     has_fix_bonds = any(
         isinstance(con, ASEFixBondLengths) for con in atoms_check.constraints
     )
@@ -854,7 +879,7 @@ def is_true_minimum(
             finite_difference_hessian,
         )
 
-        try:
+        def _compute_constrained_spec() -> dict[str, Any]:
             raw_forces = np.asarray(
                 atoms_check.get_forces(apply_constraint=False), dtype=float
             )
@@ -876,20 +901,20 @@ def is_true_minimum(
                 hess_for_spec = finite_difference_hessian(
                     atoms_check, _eval_raw_fd_forces, n_slab=0
                 )
-            spec = constrained_vibrational_spectrum(
+            return constrained_vibrational_spectrum(
                 atoms_check,
                 hess_for_spec,
                 forces=raw_forces,
                 n_slab=0,
                 cutoff_cm=-float(resolved_imag_threshold),
             )
-        except (SCGORuntimeError, SCGOConfigurationError):
-            raise
-        except (RuntimeError, OSError, ValueError, SCGOValidationError) as e:
-            if is_cuda_oom_error(e):
-                release_gpu_memory(logger=logger)
-                raise
-            logger.warning("Constrained vibrational analysis failed with error: %s", e)
+
+        ok, spec = _run_hessian_guard(
+            "Constrained vibrational analysis",
+            _compute_constrained_spec,
+            catch_validation=True,
+        )
+        if not ok or spec is None:
             return False
 
         signed_freqs = np.asarray(spec["freqs_cm"], dtype=float)
@@ -907,18 +932,13 @@ def is_true_minimum(
             return False
         return True
 
-    analytical_freqs: np.ndarray | None = None
-    try:
-        analytical_freqs = _frequencies_from_analytical_hessian(
+    ok, analytical_freqs = _run_hessian_guard(
+        "Analytical Hessian evaluation",
+        lambda: _frequencies_from_analytical_hessian(
             atoms_check, calculator, vib_indices
-        )
-    except (SCGORuntimeError, SCGOConfigurationError):
-        raise
-    except (RuntimeError, OSError, ValueError) as e:
-        if is_cuda_oom_error(e):
-            release_gpu_memory(logger=logger)
-            raise
-        logger.warning("Analytical Hessian evaluation failed with error: %s", e)
+        ),
+    )
+    if not ok:
         return False
 
     if analytical_freqs is not None:
@@ -929,17 +949,17 @@ def is_true_minimum(
         vib_name = os.path.join(vib_dir, f"vib_check_{os.getpid()}_{uuid4().hex[:8]}")
         vib: Vibrations | None = None
         try:
-            vib = Vibrations(atoms_check, indices=vib_indices, name=vib_name)
-            vib.run()
-            frequencies = np.atleast_1d(np.asarray(vib.get_frequencies()))
-        except (SCGORuntimeError, SCGOConfigurationError):
-            raise
-        except (RuntimeError, OSError, ValueError) as e:
-            if is_cuda_oom_error(e):
-                release_gpu_memory(logger=logger)
-                raise
-            logger.warning("Vibrational analysis failed with error: %s", e)
-            return False
+
+            def _run_fd_vib() -> np.ndarray:
+                nonlocal vib
+                vib = Vibrations(atoms_check, indices=vib_indices, name=vib_name)
+                vib.run()
+                return np.atleast_1d(np.asarray(vib.get_frequencies()))
+
+            ok, fd_freqs = _run_hessian_guard("Vibrational analysis", _run_fd_vib)
+            if not ok or fd_freqs is None:
+                return False
+            frequencies = fd_freqs
         finally:
             if vib is not None:
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
@@ -1196,11 +1216,29 @@ def filter_unique_minima(
             cross_weight=cross_weight,
         )
 
-    resolved_energy_tol = resolve_energy_tolerance(
-        energy_tolerance,
-        fmax=fmax,
-        n_mobile=eff_n_mob,
-    )
+    cmp_energy_tol = getattr(comparer, "energy_tolerance", None)
+    struct_cmp = getattr(comparer, "structure_comparator", None)
+    if (
+        is_auto_sentinel(energy_tolerance, include_none=True)
+        and isinstance(cmp_energy_tol, (int, float))
+        and math.isfinite(float(cmp_energy_tol))
+        and float(cmp_energy_tol) >= 0.0
+    ):
+        resolved_energy_tol = float(cmp_energy_tol)
+    else:
+        resolved_energy_tol = resolve_energy_tolerance(
+            energy_tolerance,
+            fmax=fmax,
+            n_mobile=eff_n_mob,
+        )
+        if (
+            struct_cmp is not None
+            and isinstance(cmp_energy_tol, (int, float))
+            and math.isfinite(float(cmp_energy_tol))
+            and float(cmp_energy_tol) >= 0.0
+        ):
+            resolved_energy_tol = min(resolved_energy_tol, float(cmp_energy_tol))
+    bin_comparer = struct_cmp if struct_cmp is not None else comparer
 
     sorted_minima: list[tuple[float, Atoms]] = sorted(
         valid_minima,
@@ -1214,7 +1252,7 @@ def filter_unique_minima(
 
     # Find unique minima using binning optimization
     unique_minima: list[tuple[float, Atoms]] = _find_unique_minima_with_binning(
-        sorted_minima, comparer, resolved_energy_tol, get_bin_index, energy_bins
+        sorted_minima, bin_comparer, resolved_energy_tol, get_bin_index, energy_bins
     )
 
     for energy, atoms in unique_minima:
@@ -1276,8 +1314,3 @@ def deep_merge_dicts(
             merged[key] = _copy_override_value(value)
 
     return merged
-
-
-def ensure_directory_exists(path: str | Path) -> None:
-    """Ensure a directory exists, creating it if necessary."""
-    os.makedirs(path, exist_ok=True)

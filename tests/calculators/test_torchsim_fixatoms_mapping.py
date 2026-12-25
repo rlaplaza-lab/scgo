@@ -9,87 +9,72 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.constraints import FixAtoms as ASEFixAtoms
+from ase.constraints import FixBondLengths
 
-from scgo.calculators.torchsim_helpers import (
+torch = pytest.importorskip("torch")
+torch_sim = pytest.importorskip("torch_sim")
+
+from scgo.calculators.torchsim_constraints import (  # noqa: E402
+    TorchSimFixBondLengths,
+    _complete_cell,
+    build_torchsim_fixbondlengths_from_ase_batch,
+    collect_ase_fixbondlengths,
+)
+from scgo.calculators.torchsim_helpers import (  # noqa: E402
     build_torchsim_fixatoms_from_ase_batch,
     collect_ase_fixatoms_indices,
 )
+from scgo.exceptions import SCGOValidationError  # noqa: E402
 
 
-def _import_torchsim_constraints() -> tuple[Any, Any]:
-    pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-    from scgo.calculators.torchsim_constraints import (
-        build_torchsim_fixbondlengths_from_ase_batch,
-        collect_ase_fixbondlengths,
-    )
-
-    return build_torchsim_fixbondlengths_from_ase_batch, collect_ase_fixbondlengths
-
-
-def test_collect_ase_fixatoms_indices_empty() -> None:
+@pytest.mark.parametrize(
+    ("indices", "expected"),
+    [
+        (None, []),
+        ([0], [0]),
+        ([-1], [1]),
+    ],
+)
+def test_collect_ase_fixatoms_indices(
+    indices: list[int] | None, expected: list[int]
+) -> None:
     a = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
-    assert collect_ase_fixatoms_indices(a) == []
+    if indices is not None:
+        a.set_constraint(ASEFixAtoms(indices=indices))
+    assert collect_ase_fixatoms_indices(a) == expected
 
 
-def test_collect_ase_fixatoms_indices_one_constraint() -> None:
-    a = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
-    a.set_constraint(ASEFixAtoms(indices=[0]))
-    assert collect_ase_fixatoms_indices(a) == [0]
-
-
-def test_build_torchsim_fixatoms_batch_global_indices() -> None:
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-
+@pytest.mark.parametrize(
+    ("idx1", "idx2", "expected"),
+    [
+        ([0], [1], [0, 3]),
+        ([-1], [-2], [1, 2]),
+    ],
+)
+def test_build_torchsim_fixatoms_batch_global_indices(
+    idx1: list[int], idx2: list[int], expected: list[int]
+) -> None:
     s1 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 0, 0]])
-    s1.set_constraint(ASEFixAtoms(indices=[0]))
+    s1.set_constraint(ASEFixAtoms(indices=idx1))
     s2 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 0, 0]])
-    s2.set_constraint(ASEFixAtoms(indices=[1]))
+    s2.set_constraint(ASEFixAtoms(indices=idx2))
 
     c = build_torchsim_fixatoms_from_ase_batch([s1, s2], device=torch.device("cpu"))
     assert c is not None
-    assert c.atom_idx.tolist() == [0, 3]
+    assert c.atom_idx.tolist() == expected
 
 
 def test_build_torchsim_fixatoms_batch_none_when_unconstrained() -> None:
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-
     a = Atoms("H", positions=[[0, 0, 0]])
     assert (
         build_torchsim_fixatoms_from_ase_batch([a], device=torch.device("cpu")) is None
     )
 
 
-def test_collect_ase_fixatoms_indices_normalizes_negative_index() -> None:
-    """ASE allows negative indices; TorchSim normalizes them to positive indices."""
-    a = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
-    a.set_constraint(ASEFixAtoms(indices=[-1]))
-    assert collect_ase_fixatoms_indices(a) == [1]
-
-
-def test_build_torchsim_fixatoms_batch_handles_negative_indices() -> None:
-    """Negative indices map to the corresponding global batch index."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-
-    s1 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 0, 0]])
-    s1.set_constraint(ASEFixAtoms(indices=[-1]))  # -> local 1, global 1
-    s2 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 0, 0]])
-    s2.set_constraint(ASEFixAtoms(indices=[-2]))  # -> local 0, global 2
-
-    c = build_torchsim_fixatoms_from_ase_batch([s1, s2], device=torch.device("cpu"))
-    assert c is not None
-    assert c.atom_idx.tolist() == [1, 2]
-
-
 def test_fixbondlengths_no_longer_dropped(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """FixBondLengths is mapped to a TorchSim constraint without warnings."""
-    from ase.constraints import FixBondLengths
-
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
     a.set_constraint(FixBondLengths([(0, 1)]))
 
@@ -106,8 +91,6 @@ def test_fixbondlengths_no_longer_dropped(
 def test_unsupported_constraint_raises_validation_error() -> None:
     """Unsupported ASE constraints fail fast with SCGOValidationError instead of silently dropping."""
     from ase.constraints import FixCartesian
-
-    from scgo.exceptions import SCGOValidationError
 
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
     a.set_constraint(FixCartesian([0, 1, 2], mask=(True, True, True)))
@@ -136,18 +119,13 @@ def test_empty_atoms_multiple_fixatoms_warns_once(
 
 def test_fixatoms_still_collected_alongside_fixbondlengths() -> None:
     """FixAtoms and FixBondLengths coexist cleanly."""
-    from ase.constraints import FixBondLengths
-
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
     a.set_constraint([ASEFixAtoms(indices=[-1]), FixBondLengths([(0, 1)])])
     assert collect_ase_fixatoms_indices(a) == [2]
 
 
-def test_collect_ase_fixbondlengths_measures_target_lengths() -> None:
-    """Target bond lengths are read from the initial geometry."""
-    from ase.constraints import FixBondLengths
-
-    _, collect_ase_fixbondlengths = _import_torchsim_constraints()
+def test_collect_ase_fixbondlengths_measures_target_lengths_and_offset() -> None:
+    """Target bond lengths are read from initial geometry and shifted by offset."""
     a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 1.5]])
     a.set_constraint(FixBondLengths([(0, 1), (1, 2)]))
 
@@ -157,26 +135,14 @@ def test_collect_ase_fixbondlengths_measures_target_lengths() -> None:
     assert pairs.tolist() == [[0, 1], [1, 2]]
     assert lengths.tolist() == pytest.approx([0.74, 0.76], abs=1e-6)
 
-
-def test_collect_ase_fixbondlengths_with_offset() -> None:
-    """Batch offsets shift atom indices to global coordinates."""
-    from ase.constraints import FixBondLengths
-
-    _, collect_ase_fixbondlengths = _import_torchsim_constraints()
-    a = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.9]])
-    a.set_constraint(FixBondLengths([(0, 1)]))
-
-    pairs, _lengths = collect_ase_fixbondlengths(a, offset=4)[0]
-    assert pairs.tolist() == [[4, 5]]
+    pairs_off, _ = collect_ase_fixbondlengths(a, offset=4)[0]
+    assert pairs_off.tolist() == [[4, 5], [5, 6]]
 
 
 def test_collect_ase_fixbondlengths_normalizes_negative_indices_and_skips_empty() -> (
     None
 ):
     """Negative pair indices normalize modulo len(atoms) before adding offset; empty skipped."""
-    from ase.constraints import FixBondLengths
-
-    _, collect_ase_fixbondlengths = _import_torchsim_constraints()
     empty_atoms = Atoms()
     empty_atoms.set_constraint(FixBondLengths([(0, 1)]))
     assert collect_ase_fixbondlengths(empty_atoms, offset=3) == []
@@ -190,14 +156,17 @@ def test_collect_ase_fixbondlengths_normalizes_negative_indices_and_skips_empty(
     assert lengths.tolist() == pytest.approx([1.5], abs=1e-6)
 
 
+@pytest.mark.parametrize("pair", [(0, 0), (0, -3)])
+def test_collect_ase_fixbondlengths_rejects_self_bonds(pair: tuple[int, int]) -> None:
+    """Self-bonds (including via negative index wrap) raise SCGOValidationError."""
+    a = Atoms("H3", positions=[[0, 0, 0], [0, 0, 1.0], [0, 0, 2.0]])
+    a.set_constraint(FixBondLengths([pair]))
+    with pytest.raises(SCGOValidationError, match="itself"):
+        collect_ase_fixbondlengths(a)
+
+
 def test_build_torchsim_fixbondlengths_batch_global_indices() -> None:
     """Per-structure bonds are merged into one global TorchSim constraint."""
-    torch = pytest.importorskip("torch")
-    from ase.constraints import FixBondLengths
-
-    build_torchsim_fixbondlengths_from_ase_batch, _ = _import_torchsim_constraints()
-    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
-
     s1 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.8]])
     s1.set_constraint(FixBondLengths([(0, 1)]))
     s2 = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.2]])
@@ -211,15 +180,10 @@ def test_build_torchsim_fixbondlengths_batch_global_indices() -> None:
     assert c.system_idx.tolist() == [0, 1]
     assert c.bond_lengths.tolist() == pytest.approx([0.8, 1.2], abs=1e-6)
 
-
-def test_build_torchsim_fixbondlengths_none_when_unconstrained() -> None:
-    """When no FixBondLengths is present, no TorchSim bond constraint is built."""
-    torch = pytest.importorskip("torch")
-    build_torchsim_fixbondlengths_from_ase_batch, _ = _import_torchsim_constraints()
-
-    a = Atoms("H", positions=[[0, 0, 0]])
     assert (
-        build_torchsim_fixbondlengths_from_ase_batch([a], device=torch.device("cpu"))
+        build_torchsim_fixbondlengths_from_ase_batch(
+            [Atoms("H", positions=[[0, 0, 0]])], device=torch.device("cpu")
+        )
         is None
     )
 
@@ -233,11 +197,6 @@ def test_select_constraint_packs_pairs_when_first_system_dropped(
     reconstruct via ``__init__`` with device tensors; that must not call
     ``np.asarray`` (CUDA tensors raise ``TypeError`` there).
     """
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-
-    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
-
     _patch_asarray_reject_tensors(monkeypatch, torch)
 
     constraint = TorchSimFixBondLengths(
@@ -280,15 +239,6 @@ def _patch_asarray_reject_tensors(
 
 def _run_fixbondlengths_simstate_pop(*, device: Any) -> None:
     """Shared SimState attach → to(device) → pop → enforce bond length."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from ase.constraints import FixBondLengths
-
-    from scgo.calculators.torchsim_constraints import (
-        TorchSimFixBondLengths,
-        build_torchsim_fixbondlengths_from_ase_batch,
-    )
-
     s0 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]], cell=[20, 20, 20])
     s0.set_constraint(FixBondLengths([(0, 1)]))
     s1 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]], cell=[20, 20, 20])
@@ -328,7 +278,6 @@ def test_fixbondlengths_survives_simstate_pop_of_system_zero(
     CPU CI cannot exercise real CUDA tensors, so ``np.asarray`` is patched to
     reject tensors the way CUDA ``Tensor.numpy()`` does.
     """
-    torch = pytest.importorskip("torch")
     _patch_asarray_reject_tensors(monkeypatch, torch)
     _run_fixbondlengths_simstate_pop(device=torch.device("cpu"))
 
@@ -337,20 +286,12 @@ def test_fixbondlengths_survives_simstate_pop_of_system_zero(
 @pytest.mark.requires_mace
 def test_fixbondlengths_survives_simstate_to_cuda_and_pop() -> None:
     """SimState bond constraint survives moving to CUDA and popping system 0."""
-    torch = pytest.importorskip("torch")
     _run_fixbondlengths_simstate_pop(device=torch.device("cuda"))
 
 
 def test_fixbondlengths_adjust_positions_uses_minimum_image() -> None:
     """Periodic wrap: restore the MIC bond length, not the unwrapped 9+ A image."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from ase.constraints import FixBondLengths
     from torch_sim.transforms import minimum_image_displacement
-
-    from scgo.calculators.torchsim_constraints import (
-        build_torchsim_fixbondlengths_from_ase_batch,
-    )
 
     atoms = Atoms(
         "H2",
@@ -380,14 +321,6 @@ def test_fixbondlengths_adjust_positions_uses_minimum_image() -> None:
 
 def test_fixbondlengths_mic_with_zeroed_vacuum_vector_and_mixed_pbc() -> None:
     """Slab PBC with zeroed c vector + gas system in one SimState enforce per-system MIC."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from ase.constraints import FixBondLengths
-
-    from scgo.calculators.torchsim_constraints import (
-        build_torchsim_fixbondlengths_from_ase_batch,
-    )
-
     slab_oh = Atoms(
         "OH",
         positions=[[0.1, 0.0, 1.0], [9.6, 0.0, 1.0]],
@@ -429,15 +362,8 @@ def test_fixbondlengths_mic_with_zeroed_vacuum_vector_and_mixed_pbc() -> None:
 
 
 def test_complete_cell_matches_ase_for_missing_lattice_vectors() -> None:
-    """TorchSim complete_cell matches ASE complete_cell across missing lattice vectors."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
+    """SCGO ``_complete_cell`` completes missing lattice vectors and rejects collinear cells."""
     from ase.geometry.cell import complete_cell as ase_complete_cell
-    from torch_sim import transforms as ts_transforms
-
-    ts_complete_cell = getattr(ts_transforms, "complete_cell", None)
-    if ts_complete_cell is None:
-        pytest.skip("torch_sim.transforms.complete_cell is not available")
 
     cases = {
         "bulk": (np.diag([3.0, 4.0, 5.0]), [True, True, True]),
@@ -458,21 +384,37 @@ def test_complete_cell_matches_ase_for_missing_lattice_vectors() -> None:
     for name, (ase_rows, pbc_list) in cases.items():
         row_t = torch.as_tensor(ase_rows, dtype=torch.float64).unsqueeze(0)
         pbc_t = torch.tensor([pbc_list], dtype=torch.bool)
-        completed_rows = ts_complete_cell(row_t, pbc_t)[0].numpy()
-        expected = ase_complete_cell(ase_rows)
-        assert np.allclose(completed_rows, expected, atol=1e-10), name
+        completed_rows = _complete_cell(row_t, pbc_t)[0].numpy()
+        assert np.all(np.isfinite(completed_rows)), name
+        assert np.linalg.det(completed_rows) > 0.0, name
+        if name == "wire":
+            # Present row preserved; completed rows orthonormal to present row.
+            np.testing.assert_allclose(completed_rows[0], ase_rows[0], atol=1e-12)
+            assert np.linalg.norm(completed_rows[1]) == pytest.approx(1.0)
+            assert np.linalg.norm(completed_rows[2]) == pytest.approx(1.0)
+            assert np.dot(completed_rows[0], completed_rows[1]) == pytest.approx(
+                0.0, abs=1e-12
+            )
+            assert np.dot(completed_rows[0], completed_rows[2]) == pytest.approx(
+                0.0, abs=1e-12
+            )
+            assert np.dot(completed_rows[1], completed_rows[2]) == pytest.approx(
+                0.0, abs=1e-12
+            )
+        else:
+            expected = ase_complete_cell(ase_rows)
+            assert np.allclose(completed_rows, expected, atol=1e-10), name
+
+    collinear = torch.tensor(
+        [[[5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0]]], dtype=torch.float64
+    )
+    with pytest.raises(SCGOValidationError, match="collinear"):
+        _complete_cell(collinear, torch.tensor([[True, True, False]]))
 
 
 def test_bond_mic_matches_ase_find_mic_on_zeroed_tilted_slab() -> None:
     """With zeroed vacuum vector, TorchSimFixBondLengths._bond_deltas matches ASE find_mic."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from ase.constraints import FixBondLengths
     from ase.geometry import find_mic
-
-    from scgo.calculators.torchsim_constraints import (
-        build_torchsim_fixbondlengths_from_ase_batch,
-    )
 
     atoms = Atoms(
         "OH",
@@ -499,10 +441,6 @@ def test_bond_mic_matches_ase_find_mic_on_zeroed_tilted_slab() -> None:
 
 def test_fixbondlengths_preserves_float32_dtype_on_init_and_to() -> None:
     """TorchSimFixBondLengths preserves floating tensor dtype in __init__ and .to()."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
-
     c32 = TorchSimFixBondLengths(
         [[0, 1]],
         torch.tensor([1.2], dtype=torch.float32),
@@ -518,10 +456,6 @@ def test_fixbondlengths_preserves_float32_dtype_on_init_and_to() -> None:
 
 def test_fixbondlengths_shake_converges_on_regular_tetrahedron() -> None:
     """SHAKE converges all 6 bonds of a stretched regular tetrahedron (2.2 -> 2.0 A)."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
-
     # Regular tetrahedron with edge length 2.0 A.
     scale = 2.0 / np.sqrt(8.0)
     verts_20 = (
@@ -558,10 +492,6 @@ def test_fixbondlengths_shake_converges_on_regular_tetrahedron() -> None:
 
 def test_fixbondlengths_rattle_converges_on_collinear_three_atom_chain() -> None:
     """RATTLE removes all stretching residual on collinear 3-atom chain [(0,1),(1,2)]."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
-
     atoms = Atoms(
         "H3",
         positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0]],
@@ -593,9 +523,6 @@ def test_fixbondlengths_rattle_converges_on_collinear_three_atom_chain() -> None
 
 def test_fixbondlengths_respects_fixed_atom_indices_positions_and_forces() -> None:
     """FixAtoms([0]) + FixBondLengths([(0,1)]) keeps atom 0 at [0,0,0] with 0 force."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from ase.constraints import FixBondLengths
     from torch_sim.constraints import FixAtoms as TSFixAtoms
 
     atoms = Atoms(
@@ -609,7 +536,6 @@ def test_fixbondlengths_respects_fixed_atom_indices_positions_and_forces() -> No
     state = torch_sim.initialize_state([atoms], device, torch.float64)
 
     ts_fix = TSFixAtoms(atom_idx=torch.tensor([0], dtype=torch.long, device=device))
-    build_torchsim_fixbondlengths_from_ase_batch, _ = _import_torchsim_constraints()
     ts_bond = build_torchsim_fixbondlengths_from_ase_batch(
         [atoms], device=device, fixed_atom_indices=ts_fix.atom_idx
     )
@@ -638,11 +564,6 @@ def test_fixbondlengths_respects_fixed_atom_indices_positions_and_forces() -> No
 
 def test_fixbondlengths_rejects_mismatched_system_idx() -> None:
     """TorchSimFixBondLengths rejects system_idx whose ndim or length != n_bonds."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
-    from scgo.exceptions import SCGOValidationError
-
     with pytest.raises(SCGOValidationError, match="system_idx"):
         TorchSimFixBondLengths(
             [[0, 1], [2, 3]],
@@ -661,16 +582,6 @@ def test_fixbondlengths_rejects_mismatched_system_idx() -> None:
 
 def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
     """BinningAutoBatcher slices SimState in permuted system order; pairs and fixed atoms must remap."""
-    torch = pytest.importorskip("torch")
-    torch_sim = pytest.importorskip("torch_sim")
-    from ase.constraints import FixBondLengths
-
-    from scgo.calculators.torchsim_constraints import (
-        TorchSimFixBondLengths,
-        build_torchsim_fixbondlengths_from_ase_batch,
-    )
-    from scgo.calculators.torchsim_helpers import build_torchsim_fixatoms_from_ase_batch
-
     # Heterogeneous sizes (3, 4, 5 atoms) with distinct target bond lengths and FixAtoms.
     s0 = Atoms(
         "PtOH", positions=[[0, 0, 0], [0, 0, 2.0], [0, 0, 2.96]], cell=[14, 14, 14]
@@ -750,9 +661,6 @@ def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
 
 def test_fixatoms_and_fixbondlengths_reject_out_of_range_indices() -> None:
     """Out-of-range indices must raise SCGOValidationError instead of wrapping modulo."""
-    from ase.constraints import FixBondLengths
-
-    from scgo.exceptions import SCGOValidationError
     from scgo.utils.helpers import extract_fixatoms_indices
 
     atoms = Atoms("H4", positions=[[0, 0, i] for i in range(4)])
@@ -762,7 +670,6 @@ def test_fixatoms_and_fixbondlengths_reject_out_of_range_indices() -> None:
     with pytest.raises(SCGOValidationError, match="out of range"):
         extract_fixatoms_indices(atoms)
 
-    _, collect_ase_fixbondlengths = _import_torchsim_constraints()
     atoms2 = Atoms("H4", positions=[[0, 0, i] for i in range(4)])
     atoms2.set_constraint(FixBondLengths([(0, 9)]))
     with pytest.raises(SCGOValidationError, match="out of range"):
@@ -773,11 +680,6 @@ def test_fixbondlengths_validates_fixed_local_lengths_and_preserves_fixed_in_sel
     None
 ):
     """B2: validate ``_fixed_local_idx``/``_fixed_system_idx`` lengths and preserve ``fixed_atom_indices``."""
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("torch_sim")
-    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
-    from scgo.exceptions import SCGOValidationError
-
     with pytest.raises(SCGOValidationError, match="_fixed_local_idx"):
         TorchSimFixBondLengths(
             [[0, 1]],
@@ -806,3 +708,55 @@ def test_fixbondlengths_validates_fixed_local_lengths_and_preserves_fixed_in_sel
     assert kept is not None
     assert kept.pairs.tolist() == [[0, 1]]
     assert kept.fixed_atom_indices.tolist() == [0]
+
+
+@pytest.mark.parametrize("bad_val", [float("nan"), float("inf")])
+def test_fixbondlengths_isolates_nan_inf_system_in_batch(bad_val: float) -> None:
+    """Non-finite positions or forces in one system must not contaminate healthy systems."""
+    # Coupled 3-atom chains force non-diagonal PCG path across a 2-system batch.
+    healthy = Atoms(
+        "H3",
+        positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 2.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    healthy.set_constraint(FixBondLengths([(0, 1), (1, 2)]))
+    exploding = healthy.copy()
+
+    state = torch_sim.initialize_state(
+        [healthy, exploding], torch.device("cpu"), torch.float64
+    )
+    constraint = build_torchsim_fixbondlengths_from_ase_batch(
+        [healthy, exploding], device=torch.device("cpu")
+    )
+    assert constraint is not None
+
+    # 1) adjust_positions: exploding system has NaN/inf coordinate; healthy system stretched.
+    new_pos = state.positions.clone()
+    new_pos[2, 2] = 2.4
+    new_pos[5, 2] = bad_val
+    constraint.adjust_positions(state, new_pos)
+    assert torch.isfinite(new_pos[:3]).all()
+    assert float(torch.linalg.norm(new_pos[1] - new_pos[0])) == pytest.approx(
+        1.0, abs=1e-8
+    )
+    assert float(torch.linalg.norm(new_pos[2] - new_pos[1])) == pytest.approx(
+        1.0, abs=1e-8
+    )
+
+    # 2) adjust_forces: exploding system has NaN/inf force; healthy system gets exact RATTLE.
+    forces = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, bad_val],
+        ],
+        dtype=torch.float64,
+    )
+    constraint.adjust_forces(state, forces)
+    expected_healthy = torch.full((3, 3), 0.0, dtype=torch.float64)
+    expected_healthy[:, 2] = 2.0 / 3.0
+    assert torch.allclose(forces[:3], expected_healthy, atol=1e-10)

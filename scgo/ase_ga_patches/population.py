@@ -251,7 +251,6 @@ class Population:
         self._max_generation: int | None = None
         for c in all_cand:
             self._record_generation(c)
-        self._invalidate_pair_cache()
         self.__calc_participation__()
 
     def _record_generation(self, atoms: Atoms) -> None:
@@ -313,7 +312,6 @@ class Population:
             self.__add_candidate__(a)
             self.all_cand.append(a)
             self._record_generation(a)
-        self._invalidate_pair_cache()
         self.__calc_participation__()
         if _write_log:
             self._write_log()
@@ -464,22 +462,9 @@ class Population:
         if self.logfile is not None:
             ids = [str(a.info.get("relax_id", 0)) for a in self.pop]
             # Always touch the logfile so it exists even if the population is empty.
-            # Track max generation incrementally in O(1) (falling back to all_cand
-            # only if external callers mutated pop.all_cand directly).
             max_gen: int | str = (
                 self._max_generation if self._max_generation is not None else " "
             )
-            if max_gen == " " and self.all_cand:
-                try:
-                    gen_nums = [
-                        n
-                        for c in self.all_cand
-                        if (n := get_tag(c, "generation", default=None)) is not None
-                    ]
-                    max_gen = max(gen_nums) if gen_nums else " "
-                except (TypeError, ValueError):
-                    logger.debug("Could not determine max generation for logfile entry")
-                    max_gen = " "
             # Opening in append mode will create the file if it doesn't exist.
             with open(self.logfile, "a") as fd:
                 if ids:

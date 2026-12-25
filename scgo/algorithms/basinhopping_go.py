@@ -19,18 +19,19 @@ from ase.optimize.optimize import Optimizer
 from tqdm import tqdm
 
 from scgo.algorithms.partition_metadata import (
+    extract_constraint_index_lists,
     ga_run_metadata_extras,
     maybe_apply_mobile_core_ads_tags,
 )
 from scgo.algorithms.search_context import (
     _extract_cached_forces,
-    _restore_frozen_core_frame,
     bootstrap_unrelaxed_seed_candidate,
     collect_run_minima,
     emit_search_timing,
     is_failed_relaxation,
     kill_candidate_if_present,
     open_search_db,
+    resolve_auto_relax_budget,
     resolve_run_uniqueness_comparator,
     setup_diversity_scorer,
     sort_minima_by_fitness,
@@ -49,6 +50,7 @@ from scgo.ase_ga_patches.mutations._projection import (
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
 from scgo.constants import (
+    DEFAULT_BH_MOVE_FRACTION,
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
     DEFAULT_DIVERSITY_MAX_REFERENCES,
@@ -133,7 +135,7 @@ _BH_MAX_ADSORBATE_MOVE_FRACTION: float = 0.25
 def _move_atoms(
     atoms: Atoms,
     dr: float,
-    move_fraction: float = 0.3,
+    move_fraction: float = DEFAULT_BH_MOVE_FRACTION,
     move_strategy: str = "random",
     rng: np.random.Generator | None = None,
     movable_indices: list[int] | None = None,
@@ -325,7 +327,7 @@ def bh_go(
     niter_local_relaxation: int | str = DEFAULT_LOCAL_RELAX_STEPS,
     optimizer: type[Optimizer] = LBFGS,
     dr: float | str = "auto",
-    move_fraction: float = 0.3,
+    move_fraction: float = DEFAULT_BH_MOVE_FRACTION,
     move_strategy: str = "random",
     temperature: float | str = "auto",
     deduplicate: bool = True,
@@ -426,9 +428,6 @@ def bh_go(
     if is_auto_sentinel(niter, include_none=False) or is_auto_sentinel(
         niter_local_relaxation, include_none=False
     ):
-        from scgo.system_types.composition import resolve_search_mobile_composition
-        from scgo.utils.search_budget import auto_niter_local_relaxation, bh_auto_budget
-
         policy_auto = get_system_policy(system_type)
         eff_n_slab_auto = (
             n_slab
@@ -441,36 +440,33 @@ def bh_go(
             raw_deposit_comp = list(atoms.get_chemical_symbols()[eff_n_slab_auto:])
         else:
             raw_deposit_comp = list(atoms.get_chemical_symbols())
-        auto_comp = (
-            resolve_search_mobile_composition(
-                system_type=system_type,
-                composition=raw_deposit_comp,
-                surface_config=surface_config,
-                adsorbate_definition=adsorbate_definition,
-            )
-            if (surface_config is not None or not policy_auto.slab_is_search_target)
-            else (raw_deposit_comp or list(atoms.get_chemical_symbols()))
-        )
         if is_auto_sentinel(niter, include_none=False):
+            from scgo.utils.search_budget import bh_auto_budget
+
             niter = bh_auto_budget(
                 raw_deposit_comp,
                 system_type=system_type,
                 surface_config=surface_config,
                 adsorbate_definition=adsorbate_definition,
             )
-        if is_auto_sentinel(niter_local_relaxation, include_none=False):
-            niter_local_relaxation = auto_niter_local_relaxation(
-                auto_comp,
-                system_type=system_type,
-                fmax=float(fmax),
-                adsorbate_definition=adsorbate_definition,
-            )
+        niter_local_relaxation = resolve_auto_relax_budget(
+            niter_local_relaxation,
+            composition=raw_deposit_comp or list(atoms.get_chemical_symbols()),
+            system_type=system_type,
+            fmax=float(fmax),
+            surface_config=surface_config,
+            adsorbate_definition=adsorbate_definition,
+        )
+    else:
+        niter_local_relaxation = resolve_auto_relax_budget(
+            niter_local_relaxation,
+            composition=(),
+            system_type=system_type,
+            fmax=float(fmax),
+        )
     validate_integer("niter", niter)
     niter = int(niter)
     validate_positive("niter", niter, strict=True)
-    validate_integer("niter_local_relaxation", niter_local_relaxation)
-    niter_local_relaxation = int(niter_local_relaxation)
-    validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
     dr_is_auto = is_auto_sentinel(dr)
     if not dr_is_auto:
         validate_positive("dr", dr, strict=True)  # type: ignore[arg-type]
@@ -555,6 +551,7 @@ def bh_go(
             )
         n_core_bh = len(adsorbate_definition.core_symbols)
         eff_slab_bh = n_slab if surface_mode else 0
+        target_core_pos: np.ndarray | None = None
         if reference_core is not None:
             core_bh = resolve_reference_core_atoms(
                 reference_core,
@@ -565,12 +562,7 @@ def bh_go(
                     else None
                 ),
             )
-            _restore_frozen_core_frame(
-                atoms,
-                n_slab=eff_slab_bh,
-                reference_core_positions=core_bh.get_positions(),
-                surface_mode=surface_mode,
-            )
+            target_core_pos = core_bh.get_positions()
         elif n_core_bh >= 2:
             bare_core_bh = atoms[: eff_slab_bh + n_core_bh].copy()
             if surface_mode and surface_config is not None and eff_slab_bh > 0:
@@ -589,18 +581,19 @@ def bh_go(
                 preserve_frame=True,
                 assign_penalty_on_non_finite=False,
             )
-            relaxed_core_pos = bare_core_bh.get_positions()[
-                eff_slab_bh : eff_slab_bh + n_core_bh
-            ]
             if is_failed_relaxation(e_bare_core, bare_core_bh):
                 raise SCGORuntimeError(
                     "freeze_core_geometry=True failed to relax bare core template "
                     f"(energy={e_bare_core!r})."
                 )
+            target_core_pos = bare_core_bh.get_positions()[
+                eff_slab_bh : eff_slab_bh + n_core_bh
+            ]
+        if target_core_pos is not None:
             orig_pos_bh = atoms.get_positions()
             pos_bh = orig_pos_bh.copy()
             use_mic_shift = bool(surface_mode) and bool(np.any(atoms.pbc))
-            pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = relaxed_core_pos
+            pos_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = target_core_pos
             core_mask_bh = np.zeros(len(atoms), dtype=bool)
             core_mask_bh[eff_slab_bh : eff_slab_bh + n_core_bh] = True
             frag_mask_bh = np.zeros(len(atoms), dtype=bool)
@@ -622,16 +615,23 @@ def bh_go(
                 "freeze_core_geometry=True left no movable adsorbate atoms in bh_go."
             )
 
-    def _run_metadata_extras() -> dict[
-        str, int | str | list[str] | list[int] | list[list[int]]
-    ]:
-        return ga_run_metadata_extras(
-            surface_config,
-            n_slab,
-            system_type,
-            deposit_composition,
-            adsorbate_definition=adsorbate_definition,
-        )
+    static_run_metadata = ga_run_metadata_extras(
+        surface_config,
+        n_slab,
+        system_type,
+        deposit_composition,
+        adsorbate_definition=adsorbate_definition,
+    )
+
+    def _bh_row_metadata(
+        structure: Atoms,
+    ) -> dict[str, int | str | list[str] | list[int] | list[list[int]]]:
+        constraints = extract_constraint_index_lists(structure)
+        return {
+            **static_run_metadata,
+            "fix_atoms_indices_json": constraints["fix_atoms_indices"],
+            "fix_bond_lengths_pairs_json": constraints["fix_bond_lengths_pairs"],
+        }
 
     validation = StructureValidationPolicy.from_search_flags(
         connectivity_factor=connectivity_factor,
@@ -924,7 +924,7 @@ def bh_go(
         set_tags(
             a_current,
             ga_eligible=initial_seed_eligible,
-            **_run_metadata_extras(),
+            **_bh_row_metadata(a_current),
         )
 
         if run_id is not None:
@@ -1207,6 +1207,7 @@ def bh_go(
                 # A single invalid trial must not abort the whole run: count it as
                 # rejected and continue with the next move.
                 profile_counters["rejected_invalid"] += 1
+                _shrink_dr()
                 kill_candidate_if_present(da, a_trial)
                 log_debug_v(
                     logger,
@@ -1220,7 +1221,7 @@ def bh_go(
             set_tags(
                 a_trial,
                 ga_eligible=True,
-                **_run_metadata_extras(),
+                **_bh_row_metadata(a_trial),
             )
             if run_id is not None:
                 set_tags(a_trial, run_id=run_id)

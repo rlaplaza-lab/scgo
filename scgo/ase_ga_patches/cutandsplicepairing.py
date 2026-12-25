@@ -16,7 +16,6 @@ from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
     build_same_moiety_mask,
     mobile_self_clash_arrays,
-    mobile_too_close_tagged,
     unwrap_ga_mobile_pbc,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
@@ -665,43 +664,6 @@ class CutAndSplicePairing(OffspringCreator):
             and self._slab_clash_checker.is_too_close(numbers, positions)
         )
 
-    def _child_clashes(
-        self, cand_atoms: Atoms, *, already_gathered: bool = True
-    ) -> bool:
-        if (
-            self.use_tags
-            and not already_gathered
-            and bool(np.any(cand_atoms.get_pbc()))
-        ):
-            if mobile_too_close_tagged(
-                cand_atoms,
-                self.blmin,
-                system_type=self.system_type,
-                split_tag_zero=self.split_core_tag,
-                already_gathered=False,
-            ):
-                return True
-            return bool(
-                self._slab_clash_checker is not None
-                and self._slab_clash_checker.is_too_close(
-                    cand_atoms.get_atomic_numbers(), cand_atoms.get_positions()
-                )
-            )
-        tags = np.asarray(cand_atoms.get_tags(), dtype=int) if self.use_tags else None
-        skip_mask = (
-            build_same_moiety_mask(tags, split_tag_zero=self.split_core_tag)
-            if tags is not None
-            else None
-        )
-        return self._positions_clash(
-            cand_atoms.get_atomic_numbers(),
-            cand_atoms.get_positions(),
-            cand_atoms.get_pbc(),
-            np.asarray(cand_atoms.get_cell(), dtype=float),
-            skip_mask=skip_mask,
-            tags=tags,
-        )
-
     def _finalize_child(
         self, cand_atoms: Atoms, parent_full: Atoms, newcell: np.ndarray
     ) -> Atoms:
@@ -715,25 +677,26 @@ class CutAndSplicePairing(OffspringCreator):
 
     def _try_seam_projection(
         self,
-        fallback_child: Atoms,
+        fallback_pos: np.ndarray,
+        prepared: _PreparedCutParents,
         parent_full: Atoms,
         newcell: np.ndarray,
+        newcell_arr: np.ndarray,
         *,
         use_mic_seam: bool,
     ) -> Atoms | None:
-        child_tags = fallback_child.get_tags()
         movable_mask = (
             None
             if self.target_tags is None
-            else np.isin(child_tags, list(self.target_tags))
+            else np.isin(prepared.orig_tags, list(self.target_tags))
         )
         repaired_pos = project_steric_and_connectivity(
-            fallback_child.get_positions(),
-            fallback_child.get_atomic_numbers(),
+            fallback_pos,
+            prepared.numbers,
             self.blmin,
-            cell=fallback_child.get_cell(),
-            pbc=fallback_child.get_pbc(),
-            tags=child_tags,
+            cell=newcell_arr,
+            pbc=prepared.pbc,
+            tags=prepared.orig_tags,
             use_tags=self.use_tags,
             split_tag_zero=self.split_core_tag,
             movable_mask=movable_mask,
@@ -746,9 +709,23 @@ class CutAndSplicePairing(OffspringCreator):
             margin=DEFAULT_PROJECTION_MARGIN,
             rng=self.rng,
         )
-        fallback_child.set_positions(repaired_pos, apply_constraint=False)
-        if not self._child_clashes(fallback_child, already_gathered=True):
-            return self._finalize_child(fallback_child, parent_full, newcell)
+        if not self._positions_clash(
+            prepared.numbers,
+            repaired_pos,
+            prepared.pbc,
+            newcell_arr,
+            req_matrix=prepared.req_matrix,
+            skip_mask=prepared.same_moiety_mask,
+            tags=prepared.orig_tags,
+        ):
+            repaired_child = Atoms(
+                numbers=prepared.numbers,
+                positions=repaired_pos,
+                pbc=prepared.pbc,
+                cell=newcell_arr,
+                tags=prepared.orig_tags,
+            )
+            return self._finalize_child(repaired_child, parent_full, newcell)
         return None
 
     def cross(self, a1: Atoms, a2: Atoms) -> Atoms | None:
@@ -875,15 +852,13 @@ class CutAndSplicePairing(OffspringCreator):
                     fallback_pos = newpos
 
             if fallback_pos is not None:
-                fallback_child = Atoms(
-                    numbers=prepared.numbers,
-                    positions=fallback_pos,
-                    pbc=prepared.pbc,
-                    cell=newcell_arr,
-                    tags=prepared.orig_tags,
-                )
                 repaired = self._try_seam_projection(
-                    fallback_child, parent_full, newcell, use_mic_seam=use_mic_seam
+                    fallback_pos,
+                    prepared,
+                    parent_full,
+                    newcell,
+                    newcell_arr,
+                    use_mic_seam=use_mic_seam,
                 )
                 if repaired is not None:
                     return repaired

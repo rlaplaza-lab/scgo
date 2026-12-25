@@ -234,3 +234,117 @@ def test_canonical_ts_pair_keys_normalizes_reversed_numeric_pair_id() -> None:
     assert _canonical_ts_pair_keys(pair_id="custom_edge") == (
         ("pair_id", "custom_edge"),
     )
+
+
+def test_save_ts_network_metadata_handles_malformed_and_non_int_n_images(
+    tmp_path: Path,
+) -> None:
+    """Malformed entries are skipped; ``n_images=None`` or ``'auto'`` coerce cleanly to 0."""
+    ts_results = [
+        {
+            "pair_id": "0_1",
+            "status": "success",
+            "reactant_energy": -5.0,
+            "product_energy": -4.8,
+            "ts_energy": None,
+            "barrier_height": None,
+            "neb_converged": True,
+            "n_images": 5,
+        },
+        {
+            "pair_id": "1_2",
+            "status": "success",
+            "reactant_energy": -4.8,
+            "product_energy": -4.6,
+            "ts_energy": -4.3,
+            "barrier_height": 0.5,
+            "neb_converged": True,
+            "n_images": None,
+        },
+        {
+            "pair_id": "2_3",
+            "status": "success",
+            "reactant_energy": -4.6,
+            "product_energy": -4.4,
+            "ts_energy": -4.1,
+            "barrier_height": 0.5,
+            "neb_converged": True,
+            "n_images": "auto",
+        },
+    ]
+    path = save_ts_network_metadata(
+        ts_results, str(tmp_path), composition=["Cu", "Cu"], minima_count=4
+    )
+    meta = json.loads(Path(path).read_text(encoding="utf-8"))
+    assert len(meta["ts_connections"]) == 2
+    assert [c["n_images"] for c in meta["ts_connections"]] == [0, 0]
+
+
+def test_persist_canonical_ts_entry_retries_operational_error_without_nested_swallow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With an open connection, ``add_ts_to_database`` propagates OperationalError to outer retry."""
+    import contextlib
+    import sqlite3
+
+    from ase import Atoms
+
+    from scgo.ts_search import ts_network as net_mod
+
+    tx_starts = 0
+    add_attempts = 0
+    demote_calls = 0
+
+    class _FakeConnC:
+        def update(self, row_id: int, **_kw: Any) -> None:
+            nonlocal demote_calls
+            demote_calls += 1
+
+    class _FakeDA:
+        c = _FakeConnC()
+
+        def add_relaxed_candidate(self, _atoms: Atoms) -> None:
+            nonlocal add_attempts
+            add_attempts += 1
+            if add_attempts == 1:
+                raise sqlite3.OperationalError("database is locked")
+
+    @contextlib.contextmanager
+    def _fake_tx(_da: Any):
+        nonlocal tx_starts
+        tx_starts += 1
+        yield
+
+    monkeypatch.setattr(net_mod, "database_transaction", _fake_tx)
+    # Remove retry sleep so test stays instant.
+    orig_retry = net_mod.database_retry
+
+    def _fast_retry(fn: Any, **kw: Any) -> Any:
+        from scgo.database.sync import RetryConfig
+
+        kw["config"] = RetryConfig(max_retries=3, initial_delay=0.0, max_delay=0.0)
+        return orig_retry(fn, **kw)
+
+    monkeypatch.setattr(net_mod, "database_retry", _fast_retry)
+
+    ok = net_mod._persist_canonical_ts_entry(
+        _FakeDA(),
+        atoms_for_db=Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]]),
+        entry={
+            "pair_id": "0_1",
+            "i": 0,
+            "j": 1,
+            "ts_energy": -1.0,
+            "barrier": 0.4,
+            "endpoint_prov": None,
+            "neb_conv": True,
+            "n_imaginary_modes": 1,
+        },
+        db_candidate="dummy.db",
+        row_ids_to_demote=[7],
+    )
+    assert ok is True
+    # Outer transaction retried once after OperationalError propagated from add_ts_to_database.
+    assert tx_starts == 2
+    assert add_attempts == 2
+    assert demote_calls == 2

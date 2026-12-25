@@ -114,6 +114,20 @@ def test_resolve_run_id_from_db_path_ignores_filename_and_prefers_canonical(
         == "run_20250124_143022_123456"
     )
 
+    # Symlinked base_dir resolves consistently with real db_path.
+    real_root = tmp_path / "run_outer_fake" / "real_base"
+    run_id = "run_20250124_143022_123456"
+    real_db = real_root / run_id / "ga_go.db"
+    real_db.parent.mkdir(parents=True)
+    real_db.write_bytes(b"")
+    link_base = tmp_path / "linked_base"
+    link_base.symlink_to(real_root)
+    assert resolve_run_id_from_db_path(real_db, base_dir=link_base) == run_id
+    # Orphan DB directly under symlinked base_dir must NOT inherit outer run_* dir.
+    orphan_db = real_root / "orphan.db"
+    orphan_db.write_bytes(b"")
+    assert resolve_run_id_from_db_path(orphan_db, base_dir=link_base) is None
+
 
 def test_generate_run_id_strictly_monotonic_within_same_microsecond(
     monkeypatch: pytest.MonkeyPatch,

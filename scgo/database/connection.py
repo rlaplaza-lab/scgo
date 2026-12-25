@@ -92,20 +92,36 @@ def _force_close_ase_connection(conn: sqlite3.Connection) -> None:
 _SCGO_PRAGMA_CFG_ATTR = "_scgo_sqlite_pragma_cfg"
 
 
-def _apply_stored_connection_pragmas(backend: object, conn: sqlite3.Connection) -> None:
-    """Re-apply connection-local SCGO PRAGMAs stored on ``backend``."""
-    cfg = getattr(backend, _SCGO_PRAGMA_CFG_ATTR, None)
-    if cfg is None:
-        return
-    busy_timeout, cache_size_mb, wal_enabled = cfg
+def _apply_connection_local_pragmas(
+    conn: sqlite3.Connection,
+    *,
+    busy_timeout: int,
+    cache_size_mb: int,
+    wal_active: bool,
+) -> None:
+    """Apply connection-local SCGO PRAGMAs to ``conn``."""
     _apply_pragma(conn, f"PRAGMA busy_timeout={busy_timeout};")
-    if wal_enabled:
+    if wal_active:
         _apply_pragma(conn, "PRAGMA synchronous=NORMAL;")
         _apply_pragma(
             conn, f"PRAGMA wal_autocheckpoint={DEFAULT_SQLITE_WAL_AUTOCHECKPOINT};"
         )
     _apply_pragma(conn, "PRAGMA temp_store=MEMORY;")
     _apply_pragma(conn, f"PRAGMA cache_size=-{cache_size_mb * 1024};")
+
+
+def _apply_stored_connection_pragmas(backend: object, conn: sqlite3.Connection) -> None:
+    """Re-apply connection-local SCGO PRAGMAs stored on ``backend``."""
+    cfg = getattr(backend, _SCGO_PRAGMA_CFG_ATTR, None)
+    if cfg is None:
+        return
+    busy_timeout, cache_size_mb, wal_enabled = cfg
+    _apply_connection_local_pragmas(
+        conn,
+        busy_timeout=busy_timeout,
+        cache_size_mb=cache_size_mb,
+        wal_active=wal_enabled,
+    )
 
 
 def _patch_ase_managed_connection() -> None:
@@ -137,23 +153,12 @@ def _patch_ase_managed_connection() -> None:
             in_scgo_tx = getattr(self, _SCGO_TX_DEPTH_ATTR, 0) > 0
             effective_freq = (1 << 62) if in_scgo_tx else commit_frequency
             was_closed = self.connection is None
-            saved_count: int | None = None
             try:
                 with original(self, effective_freq) as conn:
                     if was_closed:
                         _apply_stored_connection_pragmas(self, conn)
                     yield conn
-                    if (
-                        getattr(self, _SCGO_TX_DEPTH_ATTR, 0) > 0
-                        and self.connection is not None
-                    ):
-                        raw_count = int(getattr(self, "change_count", 0))
-                        if (raw_count + 1) % effective_freq == 0:
-                            saved_count = raw_count
-                            self.change_count = 0
             finally:
-                if saved_count is not None:
-                    self.change_count = saved_count + 1
                 if conn is not None and self.connection is None:
                     _force_close_ase_connection(conn)
 
@@ -290,18 +295,12 @@ def apply_sqlite_pragmas(
     busy_timeout = validate_int_bounds("busy_timeout", busy_timeout, min_val=0)
     cache_size_mb = validate_int_bounds("cache_size_mb", cache_size_mb, min_val=1)
 
-    _apply_pragma(conn, f"PRAGMA busy_timeout={busy_timeout};")
     wal_active = False
     if wal_mode is True:
         row = _apply_pragma(conn, "PRAGMA journal_mode=WAL;")
         mode = str(row[0]).strip().lower() if row and len(row) > 0 else ""
         if mode == "wal":
             wal_active = True
-            _apply_pragma(conn, "PRAGMA synchronous=NORMAL;")
-            _apply_pragma(
-                conn,
-                f"PRAGMA wal_autocheckpoint={DEFAULT_SQLITE_WAL_AUTOCHECKPOINT};",
-            )
         else:
             logger.warning(
                 "SQLite did not switch to WAL journal mode (active mode=%r); "
@@ -310,8 +309,12 @@ def apply_sqlite_pragmas(
             )
     elif wal_mode is False:
         _apply_pragma(conn, "PRAGMA journal_mode=DELETE;")
-    _apply_pragma(conn, "PRAGMA temp_store=MEMORY;")
-    _apply_pragma(conn, f"PRAGMA cache_size=-{cache_size_mb * 1024};")
+    _apply_connection_local_pragmas(
+        conn,
+        busy_timeout=busy_timeout,
+        cache_size_mb=cache_size_mb,
+        wal_active=wal_active,
+    )
     return wal_active
 
 

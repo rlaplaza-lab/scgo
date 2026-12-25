@@ -1351,88 +1351,58 @@ def test_pair_overlay_two_cell_core_translation_follows_lattice_window(
     assert narrow_periodic < 0.05
 
 
-def test_select_structure_pairs_keeps_rotated_asymmetric_core_oh_site_hop() -> None:
-    """Rotated scalene cores with an OH site hop must remain pairable."""
-    core = _asymmetric_pt3_core()
-    site_a = _attach_oh(core.copy(), core.positions[0] + np.array([0.0, 0.0, 1.8]))
-    site_b = _attach_oh(core.copy(), core.positions[1] + np.array([1.8, 0.0, 0.0]))
-    site_b = site_b.copy()
-    site_b.positions = site_b.positions @ _cycle_axes_rotation().T
-    pairs = select_structure_pairs(
-        [(-10.0, site_a), (-9.7, site_b)],
-        max_pairs=1,
-        energy_gap_threshold=0.75,
-        use_mic=False,
-        adsorbate_aware=True,
-        n_core_mobile=3,
-        max_endpoint_mismatch=1.25,
-    )
-    assert pairs == [(0, 1)]
+@pytest.mark.parametrize(
+    "case",
+    [
+        "rotated_asymmetric_core",
+        "permuted_core",
+        "same_core",
+        "rotated_same_core",
+    ],
+)
+def test_select_structure_pairs_keeps_gas_core_oh_site_hops(case: str) -> None:
+    """Identical, permuted, and rigidly rotated gas cores with OH hops remain pairable."""
+    if case == "rotated_asymmetric_core":
+        core = _asymmetric_pt3_core()
+        site_a = _attach_oh(core.copy(), core.positions[0] + np.array([0.0, 0.0, 1.8]))
+        site_b = _attach_oh(core.copy(), core.positions[1] + np.array([1.8, 0.0, 0.0]))
+        site_b.positions = site_b.positions @ _cycle_axes_rotation().T
+        minima, n_core = [(-10.0, site_a), (-9.7, site_b)], 3
+    elif case == "permuted_core":
+        a0 = Atoms(
+            "Pt2OH",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [2.5, 0.0, 0.0],
+                [1.2, 0.0, 1.5],
+                [1.2, 0.0, 2.5],
+            ],
+        )
+        a1 = Atoms(
+            "Pt2OH",
+            positions=[
+                [2.5, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [1.8, 0.0, 1.6],
+                [1.9, 0.0, 2.5],
+            ],
+        )
+        minima, n_core = [(-1.0, a0), (-0.5, a1)], 2
+    else:
+        core = _pt5_tbp_core()
+        site_a = _attach_oh(core.copy(), core.positions[0] + np.array([0.0, 0.0, 1.8]))
+        site_b = _attach_oh(core.copy(), core.positions[2] + np.array([1.8, 0.0, 0.0]))
+        if case == "rotated_same_core":
+            site_b.positions = site_b.positions @ _cycle_axes_rotation().T
+        minima, n_core = [(-260.0, site_a), (-259.7, site_b)], 5
 
-
-def test_select_structure_pairs_keeps_permuted_core_adsorbate_hop() -> None:
-    """Permuted identical cores should pass the core-RMS gate and remain selectable."""
-    atoms0 = Atoms(
-        "Pt2OH",
-        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.2, 0.0, 1.5], [1.2, 0.0, 2.5]],
-    )
-    atoms1 = Atoms(
-        "Pt2OH",
-        positions=[[2.5, 0.0, 0.0], [0.0, 0.0, 0.0], [1.8, 0.0, 1.6], [1.9, 0.0, 2.5]],
-    )
-    minima = [(-1.0, atoms0), (-0.5, atoms1)]
-    pairs = select_structure_pairs(
-        minima,
-        max_pairs=1,
-        use_mic=False,
-        adsorbate_aware=True,
-        n_core_mobile=2,
-        max_endpoint_mismatch=1.25,
-    )
-    assert pairs == [(0, 1)]
-
-
-def test_select_structure_pairs_keeps_same_core_oh_site_hop() -> None:
-    """Identical Pt5 core with OH on axial vs equatorial sites must remain pairable.
-
-    Whole-structure fingerprinting treated these as identical (O/H add no pairs)
-    and emptied the adsorbate NEB pool; core-only fingerprinting keeps them.
-    """
-    core = _pt5_tbp_core()
-    axial = _attach_oh(core.copy(), core.positions[0] + np.array([0.0, 0.0, 1.8]))
-    equatorial = _attach_oh(core.copy(), core.positions[2] + np.array([1.8, 0.0, 0.0]))
-    minima = [(-260.0, axial), (-259.7, equatorial)]
     pairs = select_structure_pairs(
         minima,
         max_pairs=1,
         energy_gap_threshold=0.75,
         use_mic=False,
         adsorbate_aware=True,
-        n_core_mobile=5,
-        max_endpoint_mismatch=1.25,
-    )
-    assert pairs == [(0, 1)]
-
-
-def test_select_structure_pairs_keeps_rotated_same_core_oh_site_hop() -> None:
-    """Rotated identical Pt5 cores with an OH site hop must remain pairable.
-
-    Without Kabsch on the core-RMS gate, a rigid rotation inflates Cartesian RMS
-    past ``pair_core_rms_max`` and empties the gas-adsorbate NEB pool.
-    """
-    core = _pt5_tbp_core()
-    axial = _attach_oh(core.copy(), core.positions[0] + np.array([0.0, 0.0, 1.8]))
-    equatorial = _attach_oh(core.copy(), core.positions[2] + np.array([1.8, 0.0, 0.0]))
-    equatorial = equatorial.copy()
-    equatorial.positions = equatorial.positions @ _cycle_axes_rotation().T
-    minima = [(-260.0, axial), (-259.7, equatorial)]
-    pairs = select_structure_pairs(
-        minima,
-        max_pairs=1,
-        energy_gap_threshold=0.75,
-        use_mic=False,
-        adsorbate_aware=True,
-        n_core_mobile=5,
+        n_core_mobile=n_core,
         max_endpoint_mismatch=1.25,
     )
     assert pairs == [(0, 1)]
@@ -1986,6 +1956,9 @@ def test_find_ts_high_spring_constant(
     )
 
     assert result["spring_constant"] == pytest.approx(10.0, rel=default_rel_tol)
+    assert result["steps_taken"] is not None and result["steps_taken"] > 0
+    assert result["final_fmax"] is not None and np.isfinite(result["final_fmax"])
+    assert result["ts_energy"] is not None and np.isfinite(result["ts_energy"])
 
 
 def test_interpolate_path_many_images(h2_reactant: Atoms, h2_product: Atoms) -> None:
@@ -2076,7 +2049,7 @@ def test_serial_neb_shared_calculator_fallback_reaches_neb(
     reactant.calc = _NoDeepcopyEMT()
     product.calc = _NoDeepcopyEMT()
 
-    with patch("scgo.ts_search.transition_state._finalize_neb_result") as finalize_mock:
+    with patch("scgo.ts_search.neb_execution._finalize_neb_result") as finalize_mock:
         result = find_transition_state(
             reactant,
             product,
@@ -2119,7 +2092,8 @@ def test_idpp_priority_screen_forwards_clash_distance(
         captured["clash_distance"] = clash_distance
 
     monkeypatch.setattr(
-        ts_run, "prepare_neb_endpoints", lambda a, b, _cfg: (a.copy(), b.copy())
+        "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
+        lambda a, b, _cfg: (a.copy(), b.copy()),
     )
     monkeypatch.setattr(ts_run, "validate_initial_neb_path", _spy_validate)
     monkeypatch.setattr(
@@ -2321,7 +2295,7 @@ def test_interpolate_path_bond_check_passes_when_preserved(
 ) -> None:
     a1 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]]))
     a2 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]]))
-    with caplog.at_level("WARNING", logger="scgo.ts_search.transition_state"):
+    with caplog.at_level("WARNING", logger="scgo.ts_search.neb_interpolation"):
         images = interpolate_path(
             a1,
             a2,
@@ -2356,7 +2330,7 @@ def test_interpolate_path_bond_check_warns_when_stretched(
 ) -> None:
     a1 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
     a2 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]]))
-    with caplog.at_level("WARNING", logger="scgo.ts_search.transition_state"):
+    with caplog.at_level("WARNING", logger="scgo.ts_search.neb_interpolation"):
         interpolate_path(
             a1,
             a2,
@@ -2576,7 +2550,7 @@ def test_interpolate_path_nonrigid_fragment_stays_cartesian_and_warns(
     a2 = core.copy() + Atoms("OH", positions=[[1.25, 0.0, 2.0], [1.25, 0.0, 3.5]])
     for atoms in (a1, a2):
         atoms.set_constraint(FixBondLengths([(2, 3)]))
-    with caplog.at_level("WARNING", logger="scgo.ts_search.transition_state"):
+    with caplog.at_level("WARNING", logger="scgo.ts_search.neb_interpolation"):
         images = interpolate_path(
             a1,
             a2,
@@ -2868,7 +2842,9 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(
         finalize_called["n"] += 1
 
     monkeypatch.setattr(ts_mod, "require_torchsim", lambda: None)
-    monkeypatch.setattr(ts_mod, "_finalize_neb_result", _spy_finalize)
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution._finalize_neb_result", _spy_finalize
+    )
     result = find_transition_state(
         r_atoms,
         p_atoms,
@@ -2891,8 +2867,6 @@ def test_save_and_load_neb_result_roundtrips_barriers_and_fidelity(
     tmp_path: Path,
 ) -> None:
     """save_neb_result and load_completed_neb_result preserve directional barriers & fidelity."""
-    import json
-
     from scgo.ts_search.neb_checkpoint import (
         load_completed_neb_result,
         save_neb_result,
@@ -2926,17 +2900,6 @@ def test_save_and_load_neb_result_roundtrips_barriers_and_fidelity(
     assert loaded["fidelity_single_step"] is True
     assert loaded["fidelity_energy_at_bond_change"] is True
     assert loaded["n_imaginary_modes"] == 1
-
-    # Legacy metadata lacking barrier_forward/barrier_reverse falls back to energies.
-    meta_path = tmp_path / "neb_0_1_metadata.json"
-    meta = json.loads(meta_path.read_text())
-    meta.pop("barrier_forward")
-    meta.pop("barrier_reverse")
-    meta_path.write_text(json.dumps(meta))
-    legacy = load_completed_neb_result(tmp_path, "0_1")
-    assert legacy is not None
-    assert legacy["barrier_forward"] == pytest.approx(0.8)
-    assert legacy["barrier_reverse"] == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize(
@@ -3050,18 +3013,14 @@ def test_serial_torchsim_reuses_shared_relaxer_without_double_load(
 ) -> None:
     """Serial TorchSim with IDPP screen must reuse shared_relaxer (single load)."""
     from scgo.ts_search.transition_state_run import run_transition_state_search
+    from tests.ts_search.neb_fixtures import StubNebRelaxer
 
     created: list[object] = []
 
-    class _CountingRelaxer:
-        def __init__(self, **_kwargs: Any) -> None:
+    class _CountingRelaxer(StubNebRelaxer):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
             created.append(self)
-
-        def relax_batch(
-            self, atoms_list: list[Atoms], steps: int = 0
-        ) -> list[tuple[float, Atoms]]:
-            _ = steps
-            return [(0.0, a.copy()) for a in atoms_list]
 
     a0 = Atoms(
         "Pt2OH",
@@ -3120,7 +3079,7 @@ def test_serial_torchsim_reuses_shared_relaxer_without_double_load(
         "scgo.ts_search.transition_state_run.find_transition_state", _fake_find_ts
     )
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.save_neb_result", lambda *_a, **_k: None
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
     )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.save_transition_state_results",
@@ -3171,31 +3130,88 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
     assert "forces" not in images[-1].arrays
     assert all(not _image_has_cached_forces(img) for img in images)
 
-    class _FreshForceRelaxer:
-        def __init__(self) -> None:
-            self.calls = 0
-            self.batch_sizes: list[int] = []
+    from tests.ts_search.neb_fixtures import StubNebRelaxer
 
-        def relax_batch(
-            self, atoms_list: list[Atoms], steps: int = 0
-        ) -> list[tuple[float, Atoms]]:
-            _ = steps
-            self.calls += 1
-            self.batch_sizes.append(len(atoms_list))
-            out = []
-            for idx, img in enumerate(atoms_list):
-                c = img.copy()
-                c.arrays["forces"] = np.full((len(img), 3), -2.0, dtype=float)
-                out.append((float(idx) * 0.5, c))
-            return out
-
-    relaxer = _FreshForceRelaxer()
+    idx_iter = iter(range(4))
+    relaxer = StubNebRelaxer(
+        sp_energy=lambda _a: float(next(idx_iter)) * 0.5,
+        force_value=-2.0,
+    )
     energies = evaluate_neb_image_energies(images, relaxer)
-    assert relaxer.calls == 1
-    assert relaxer.batch_sizes == [4]
+    assert relaxer.sp_calls == 1
+    assert relaxer.sp_batch_sizes == [4]
     assert energies == [0.0, 0.5, 1.0, 1.5]
     for img in images:
         assert np.allclose(img.get_forces(), -2.0)
+
+
+def test_image_has_cached_forces_never_invokes_live_calculator() -> None:
+    """``_image_has_cached_forces`` inspects cache/state without triggering PES evaluations."""
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.ts_search.neb_interpolation import _image_has_cached_forces
+
+    class _CountingEMT(EMT):
+        def __init__(self) -> None:
+            super().__init__()
+            self.force_calls = 0
+
+        def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+            self.force_calls += 1
+            return super().get_forces(atoms)
+
+    atoms = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    calc = _CountingEMT()
+    atoms.calc = calc
+
+    # Uncomputed live calculator: must return False WITHOUT calling get_forces().
+    assert _image_has_cached_forces(atoms) is False
+    assert calc.force_calls == 0
+
+    # Once explicitly evaluated, cached energy+forces match state -> True without extra call.
+    atoms.get_forces()
+    assert calc.force_calls == 1
+    assert _image_has_cached_forces(atoms) is True
+    assert calc.force_calls == 1
+
+    # Moving an atom invalidates check_state -> False without recomputing.
+    atoms.positions[1, 0] += 0.2
+    assert _image_has_cached_forces(atoms) is False
+    assert calc.force_calls == 1
+
+    # SinglePointCalculator with energy+forces returns True; energy-only returns False.
+    sp = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    sp.calc = SinglePointCalculator(sp, energy=-1.0)
+    assert _image_has_cached_forces(sp) is False
+    sp.calc = SinglePointCalculator(sp, energy=-1.0, forces=np.zeros((2, 3)))
+    assert _image_has_cached_forces(sp) is True
+
+
+def test_minimally_rigid_scaffold_edges_avoids_singular_tetrahedron_on_planar_ring() -> (
+    None
+):
+    """Planar >=5-atom fragments fall back to bonded-graph / MST edges (full-rank Jacobian)."""
+    from scgo.ts_search.neb_interpolation import _minimally_rigid_scaffold_edges
+
+    # Planar benzene-like C6 ring (6 coplanar atoms).
+    angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+    pos = np.column_stack([1.4 * np.cos(angles), 1.4 * np.sin(angles), np.zeros(6)])
+    ring = Atoms("C6", positions=pos)
+
+    edges_with_atoms = _minimally_rigid_scaffold_edges(range(6), pos, atoms=ring)
+    # Bonded graph of C6 ring has 6 ring bonds, NOT 3*6-6 = 12 edges with a coplanar K4!
+    assert len(edges_with_atoms) == 6
+    # Verify constraint Jacobian has full row rank (no singular coplanar K4).
+    jac = np.zeros((len(edges_with_atoms), 18), dtype=float)
+    for row_i, (u, v) in enumerate(edges_with_atoms):
+        d = pos[v] - pos[u]
+        jac[row_i, 3 * u : 3 * u + 3] = -d
+        jac[row_i, 3 * v : 3 * v + 3] = d
+    assert np.linalg.matrix_rank(jac) == len(edges_with_atoms)
+
+    # Without Atoms, falls back to Euclidean MST (n - 1 = 5 edges, always full rank).
+    edges_mst = _minimally_rigid_scaffold_edges(range(6), pos)
+    assert len(edges_mst) == 5
 
 
 def test_write_final_unique_ts_prunes_stale_xyz_and_sanitizes_nonfinite_json(
@@ -3270,10 +3286,10 @@ def test_write_final_unique_ts_prunes_stale_xyz_and_sanitizes_nonfinite_json(
     assert edge["barrier_forward"] is None
     assert edge["barrier_reverse"] == pytest.approx(0.4)
 
-    # Empty rerun must NOT delete previously written final TS geometries or summary.
+    # Empty rerun prunes stale {formula}_ts_*.xyz while keeping other formulas intact.
     empty_items = write_final_unique_ts([], str(tmp_path), ["Cu", "Cu"])
     assert empty_items == []
-    assert (final_dir / "Cu2_ts_01_pair_0_1.xyz").exists()
+    assert not (final_dir / "Cu2_ts_01_pair_0_1.xyz").exists()
     assert other_au2.exists()
 
 
@@ -3622,7 +3638,7 @@ def test_surface_frozen_core_deposition_and_targeted_mutation_weights(
     )
 
 
-def test_ts_resume_preserves_constraints_and_legacy_fallback(tmp_path: Path) -> None:
+def test_ts_resume_preserves_constraints(tmp_path: Path) -> None:
     """save_neb_result / load_completed_neb_result round-trips FixAtoms & FixBondLengths."""
     from scgo.ts_search.neb_checkpoint import resume_completed_pair
     from scgo.utils.helpers import extract_fixatoms_indices
@@ -3655,14 +3671,6 @@ def test_ts_resume_preserves_constraints_and_legacy_fallback(tmp_path: Path) -> 
     assert extract_fixatoms_indices(ts_loaded) == {0, 1}
     assert any(isinstance(c, FixBondLengths) for c in ts_loaded.constraints)
 
-    # Simulate legacy metadata lacking fix_*_json keys -> resume_completed_pair falls back.
-    meta_path = tmp_path / "neb_0_1_metadata.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    for k in list(meta):
-        if "fix_atoms" in k or "fix_bond_lengths" in k:
-            del meta[k]
-    meta_path.write_text(json.dumps(meta), encoding="utf-8")
-
     resumed = resume_completed_pair(
         tmp_path,
         "0_1",
@@ -3672,58 +3680,6 @@ def test_ts_resume_preserves_constraints_and_legacy_fallback(tmp_path: Path) -> 
         system_type="gas_cluster_adsorbate",
     )
     assert resumed is not None
-    assert extract_fixatoms_indices(resumed["transition_state"]) == {0, 1}
-
-
-def test_legacy_resume_constraint_restore_uses_min_i_not_unpermuted_min_j(
-    tmp_path: Path,
-) -> None:
-    """Legacy fallback must apply min_i constraints to product_structure, never unpermuted min_j."""
-    from scgo.ts_search.neb_checkpoint import resume_completed_pair
-    from scgo.utils.helpers import extract_fixatoms_indices
-
-    min_i = Atoms(
-        "Pt4",
-        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [2.5, 2.5, 0.0]],
-    )
-    min_i.set_constraint(FixAtoms(indices=[0, 1]))
-    min_j = min_i.copy()
-    min_j.set_constraint(FixAtoms(indices=[2, 3]))
-
-    result: dict[str, Any] = {
-        "pair_id": "0_1",
-        "status": "success",
-        "neb_converged": True,
-        "n_images": 3,
-        "spring_constant": 0.1,
-        "error": None,
-        "ts_energy": -10.5,
-        "reactant_energy": -11.0,
-        "product_energy": -11.0,
-        "barrier_height": 0.5,
-        "n_imaginary_modes": 1,
-        "transition_state": min_i.copy(),
-        "reactant_structure": min_i.copy(),
-        "product_structure": min_i.copy(),
-    }
-    save_neb_result(result, str(tmp_path), "0_1")
-    meta_path = tmp_path / "neb_0_1_metadata.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    for k in list(meta):
-        if "fix_atoms" in k or "fix_bond_lengths" in k:
-            del meta[k]
-    meta_path.write_text(json.dumps(meta), encoding="utf-8")
-
-    resumed = resume_completed_pair(
-        tmp_path,
-        "0_1",
-        [(-11.0, min_i), (-11.0, min_j)],
-        0,
-        1,
-        system_type="gas_cluster",
-    )
-    assert resumed is not None
-    assert extract_fixatoms_indices(resumed["reactant_structure"]) == {0, 1}
     assert extract_fixatoms_indices(resumed["transition_state"]) == {0, 1}
     assert extract_fixatoms_indices(resumed["product_structure"]) == {0, 1}
 

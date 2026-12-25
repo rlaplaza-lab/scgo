@@ -10,7 +10,7 @@ import hashlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal
 
 import numpy as np
 from ase import Atoms
@@ -40,6 +40,7 @@ from scgo.system_types.connectivity_factor import (
 from scgo.utils.cache import get_global_cache
 from scgo.utils.geometry_math import (
     ROTATION_AXIS_TOLERANCE,
+    dense_mst_from_condensed,
     normalize_or,
     perpendicular_unit,
 )
@@ -208,42 +209,35 @@ def _clean_seed_atoms(
 
 
 def _get_positions_hash(positions: np.ndarray) -> str:
-    """SHA256 digest of position bytes (paired with raw bytes in cache keys)."""
+    """SHA256 digest of position bytes."""
     return hashlib.sha256(positions.tobytes()).hexdigest()
 
 
-def _positions_cache_token(positions: np.ndarray) -> tuple[str, bytes]:
-    """Return ``(sha256_hex, raw_bytes)`` with a single ``tobytes()`` call."""
-    raw = positions.tobytes()
-    return hashlib.sha256(raw).hexdigest(), raw
-
-
-def _get_cached_hull(positions: np.ndarray) -> ConvexHull:
-    """Get 3D convex hull from cache or compute it.
-
-    Raises:
-        SCGOValidationError: Fewer than 4 points or degenerate Qhull failure.
-    """
-    if len(positions) < 4:
-        raise SCGOValidationError(
-            f"Convex hull requires at least 4 points in 3D, got {len(positions)}"
-        )
-
-    positions_hash, positions_bytes = _positions_cache_token(positions)
-
-    def compute_hull() -> ConvexHull:
-        try:
-            return ConvexHull(positions)
-        except (QhullError, ValueError) as e:
-            raise SCGOValidationError(
-                f"Convex hull computation failed for {len(positions)} points: {e}"
-            ) from e
-
-    return get_global_cache().get_or_compute(
-        _CONVEX_HULL_CACHE_NS,
-        (positions_hash, positions_bytes),
-        compute_hull,
+def feasible_isotropic_scale(
+    dists_condensed: np.ndarray,
+    d_min_condensed: np.ndarray,
+    inv_d_bond_condensed: np.ndarray,
+    n_atoms: int,
+) -> float | None:
+    """Return an isotropic scale in ``[s_min, s_max]`` avoiding clashes while connected."""
+    if n_atoms < 2 or len(dists_condensed) == 0:
+        return 1.0
+    min_d = float(np.min(dists_condensed))
+    if not np.isfinite(min_d) or min_d <= 1e-12:
+        return None
+    s_min = float(np.max(d_min_condensed / dists_condensed))
+    max_ratio, _edges = dense_mst_from_condensed(
+        dists_condensed * inv_d_bond_condensed, n_atoms
     )
+    if not np.isfinite(max_ratio) or not np.isfinite(s_min):
+        return None
+    s_max = 1.0 / max(max_ratio, 1e-12)
+    if s_min > s_max:
+        return None
+    lo, hi = s_min * 1.01, s_max * 0.99
+    if lo > hi:
+        return 0.5 * (s_min + s_max)
+    return float(np.clip(1.0, lo, hi))
 
 
 def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
@@ -305,7 +299,7 @@ def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
         )
 
     try:
-        hull = _get_cached_hull(positions)
+        hull = ConvexHull(positions)
         volume_scale = max(1e-12, scale**1.5)
         if hull.volume < CONVEX_HULL_VOLUME_TOLERANCE * volume_scale:
             return ClusterExtent(
@@ -321,7 +315,7 @@ def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
             axis=None,
             hull=hull,
         )
-    except (SCGOValidationError, ValueError, QhullError):
+    except (ValueError, QhullError):
         return ClusterExtent(
             kind="planar",
             vertices=_planar_vertices(),
@@ -333,8 +327,7 @@ def _compute_cluster_extent(positions: np.ndarray) -> ClusterExtent:
 def resolve_cluster_extent(positions: np.ndarray) -> ClusterExtent:
     """Cached PCA + optional 3D hull; avoids Qhull dumps on linear/planar sets."""
     positions = np.ascontiguousarray(positions, dtype=np.float64)
-    pos_hash, pos_bytes = _positions_cache_token(positions)
-    key = ("extent", pos_hash, pos_bytes)
+    key = ("extent", positions.tobytes())
     return get_global_cache().get_or_compute(
         _CONVEX_HULL_CACHE_NS, key, lambda: _compute_cluster_extent(positions)
     )
@@ -668,7 +661,6 @@ def _generate_batch_positions_on_convex_hull(
         return []
 
     cf = normalize_connectivity_factor(connectivity_factor)
-    cf_scale = max_connectivity_scale(cf)
     positions = atoms.get_positions()
     extent = resolve_cluster_extent(positions)
 
@@ -689,11 +681,7 @@ def _generate_batch_positions_on_convex_hull(
         if min_distance_factor is None or new_atom_radius is None or radii is None:
             return True
         clash_scale = effective_clash_factor(min_distance_factor)
-        limits = (
-            None
-            if max_connectivity_dist is None
-            else (bond_thresholds if bond_thresholds is not None else radii * cf_scale)
-        )
+        limits = None if max_connectivity_dist is None else bond_thresholds
         return passes_existing_distance_gates(
             candidate_pos, positions, radii * clash_scale, limits
         )
@@ -891,21 +879,35 @@ def _place_hull_batch_round(
     return accepted, len(candidates)
 
 
-def _get_cached_facet_properties(hull: ConvexHull, atoms: Atoms) -> list[Any]:
-    """Return cached convex-hull facet properties keyed by ``(positions, masses)``."""
+def _get_cached_facet_properties(
+    hull: ConvexHull, atoms: Atoms
+) -> tuple[tuple[np.ndarray, np.ndarray, float, tuple[float, float]], ...]:
+    """Return cached read-only convex-hull facet properties keyed by ``(positions, masses)``."""
     positions = np.ascontiguousarray(atoms.get_positions(), dtype=np.float64)
     masses = np.ascontiguousarray(atoms.get_masses(), dtype=np.float64)
-    pos_hash, pos_bytes = _positions_cache_token(positions)
     facet_key = (
         "facets",
-        pos_hash,
-        pos_bytes,
+        positions.tobytes(),
         masses.tobytes(),
     )
+
+    def _compute_frozen() -> tuple[
+        tuple[np.ndarray, np.ndarray, float, tuple[float, float]], ...
+    ]:
+        props = _compute_facet_properties(hull, atoms)
+        frozen: list[tuple[np.ndarray, np.ndarray, float, tuple[float, float]]] = []
+        for centroid, normal, area, dists in props:
+            c_arr = np.asarray(centroid, dtype=np.float64).copy()
+            n_arr = np.asarray(normal, dtype=np.float64).copy()
+            c_arr.setflags(write=False)
+            n_arr.setflags(write=False)
+            frozen.append((c_arr, n_arr, area, dists))
+        return tuple(frozen)
+
     return get_global_cache().get_or_compute(
         _CONVEX_HULL_CACHE_NS,
         facet_key,
-        lambda: _compute_facet_properties(hull, atoms),
+        _compute_frozen,
     )
 
 
@@ -1353,11 +1355,13 @@ class StructureDiagnostics:
         suggested_connectivity_factor: float,
         summary: str,
         disconnection_message: str = "",
+        n_clashes: int | None = None,
     ) -> None:
         self.is_valid = is_valid
         self.has_clashes = has_clashes
         self.is_disconnected = is_disconnected
         self.clash_details = clash_details
+        self.n_clashes = len(clash_details) if n_clashes is None else int(n_clashes)
         self.n_components = n_components
         self.closest_inter_component_distance = closest_inter_component_distance
         self.suggested_connectivity_factor = suggested_connectivity_factor
@@ -1406,10 +1410,9 @@ def get_structure_diagnostics(
 
     clash_thresh = clash_threshold_matrix(radii_arr, min_distance_factor)
     clash_i, clash_j = np.nonzero(np.triu(dist < clash_thresh, k=1))
+    total_clashes = int(len(clash_i))
     clash_details: list[str] = []
-    for i, j in zip(clash_i.tolist(), clash_j.tolist(), strict=True):
-        if len(clash_details) >= 10:
-            break
+    for i, j in zip(clash_i[:10].tolist(), clash_j[:10].tolist(), strict=True):
         distance = float(dist[i, j])
         min_allowed = float(clash_thresh[i, j])
         clash_details.append(
@@ -1417,7 +1420,7 @@ def get_structure_diagnostics(
             f"{distance:.3f}Å < {min_allowed:.3f}Å "
             f"(gap: {min_allowed - distance:.3f}Å)"
         )
-    has_clashes = bool(clash_details)
+    has_clashes = total_clashes > 0
 
     components = find_connected_components(
         atoms, cf, use_mic, dist=dist, radii=radii_arr
@@ -1447,8 +1450,8 @@ def get_structure_diagnostics(
     summary_parts = []
     if has_clashes:
         summary_parts.append(
-            f"Clashes ({len(clash_details)}): {'; '.join(clash_details[:3])}"
-            + (f" (+{len(clash_details) - 3} more)" if len(clash_details) > 3 else "")
+            f"Clashes ({total_clashes}): {'; '.join(clash_details[:3])}"
+            + (f" (+{total_clashes - 3} more)" if total_clashes > 3 else "")
         )
     if is_disconnected:
         uniform_note = ""
@@ -1475,6 +1478,7 @@ def get_structure_diagnostics(
         suggested_connectivity_factor=suggested_connectivity_factor,
         summary=summary,
         disconnection_message=disconnection_message,
+        n_clashes=total_clashes,
     )
 
 

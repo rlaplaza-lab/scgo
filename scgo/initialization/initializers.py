@@ -80,7 +80,7 @@ from .random_spherical import random_spherical
 from .seed_combiners import combine_and_grow
 from .strategy_allocation import _allocate_initialization_strategies
 from .templates import (
-    _get_or_create_rotated_variants,
+    _get_or_create_rotated_variant,
     generate_template_matches,
 )
 
@@ -450,9 +450,7 @@ def _apply_template_rotation_and_validate(
     already_validated = bool(selected.info.get("scgo_validation_complete"))
     selected = copy_atoms(selected)
     _set_cubic_cell_and_center(selected, cell_side)
-
-    rotation_candidates = _get_or_create_rotated_variants(selected, cell_side)
-    selected = rotation_candidates[rng.integers(0, len(rotation_candidates))]
+    selected = _get_or_create_rotated_variant(selected, rng)
 
     if not already_validated:
         steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
@@ -515,6 +513,7 @@ def _try_template_generation(
     """Try to generate a cluster using template structures."""
     # If discovery_templates is provided and template_index is valid, use it directly
     # to maintain index alignment in batch generation.
+    failed_template_index: int | None = None
     if (
         discovery_templates is not None
         and template_index is not None
@@ -533,11 +532,20 @@ def _try_template_generation(
         )
         if result is not None:
             return result
-        # Validation failed; fall through to weighted random selection below.
+        # Validation failed; exclude this index from the weighted fallback draw.
+        failed_template_index = template_index
         template_index = None
 
     if discovery_templates is not None:
-        template_candidates = discovery_templates
+        template_candidates = (
+            [
+                c
+                for idx, c in enumerate(discovery_templates)
+                if idx != failed_template_index
+            ]
+            if failed_template_index is not None
+            else discovery_templates
+        )
     else:
         template_candidates = _prepare_template_candidates(
             composition=composition,
@@ -944,6 +952,16 @@ def _try_symmetric_seed_growth(
 
     is_centrosymmetric = _cotton_group_data(target_point_group).has_inversion
     tried_positions: set[str] = set()
+    cand_hashes: dict[int, str] = {}
+
+    def _cand_hash(cand: Any) -> str:
+        cid = id(cand)
+        h = cand_hashes.get(cid)
+        if h is None:
+            h = _get_positions_hash(cand.atoms.get_positions())
+            cand_hashes[cid] = h
+        return h
+
     for strategy_idx in range(SEED_COMBINATION_STRATEGY_COUNT):
         plan_combo = symmetric_seed_plans[
             int(rng.integers(0, len(symmetric_seed_plans)))
@@ -960,17 +978,11 @@ def _try_symmetric_seed_growth(
             available = [
                 c
                 for c in cands
-                if (h := _get_positions_hash(c.atoms.get_positions()))
-                not in tried_positions
+                if (h := _cand_hash(c)) not in tried_positions
                 and (not is_centered or h not in chosen_in_combo)
             ]
             if not available:
-                non_dup = [
-                    c
-                    for c in cands
-                    if _get_positions_hash(c.atoms.get_positions())
-                    not in chosen_in_combo
-                ]
+                non_dup = [c for c in cands if _cand_hash(c) not in chosen_in_combo]
                 if non_dup:
                     available = non_dup
                 elif is_centered and is_centrosymmetric:
@@ -988,7 +1000,7 @@ def _try_symmetric_seed_growth(
                 seed_specs = []
                 break
             chosen = available[sel_idx]
-            chosen_hash = _get_positions_hash(chosen.atoms.get_positions())
+            chosen_hash = _cand_hash(chosen)
             tried_positions.add(chosen_hash)
             if is_centered:
                 chosen_in_combo.add(chosen_hash)
@@ -1115,6 +1127,7 @@ def _try_strategies_in_order(
         raise SCGOValidationError("No strategies provided to _try_strategies_in_order")
 
     primary_strategy = strategies[0][0]
+    steric_floor = resolve_steric_floor(min_distance_factor, BLMIN_RATIO_DEFAULT)
 
     for idx, (strategy_name, strategy_func) in enumerate(strategies):
         is_last_strategy = idx == len(strategies) - 1
@@ -1128,7 +1141,7 @@ def _try_strategies_in_order(
                     validated_atoms, _, _ = validate_cluster(
                         result,
                         composition=composition,
-                        min_distance_factor=min_distance_factor,
+                        min_distance_factor=steric_floor,
                         connectivity_factor=connectivity_factor,
                         sort_atoms=True,
                         raise_on_failure=True,
@@ -1487,7 +1500,7 @@ def _generate_single_structure_internal(
 
 
 def _generate_structure_batch_item(
-    assignment: tuple[int, str, int | None, int],
+    assignment: tuple[int, str, int | None, np.random.Generator],
     composition: list[str],
     vacuum: float = VACUUM_DEFAULT,
     placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
@@ -1506,8 +1519,7 @@ def _generate_structure_batch_item(
     symmetric_seed_plans: list[tuple[tuple[str, Any], ...]] | None = None,
 ) -> tuple[int, Atoms, str, str | None]:
     """Helper for batch processing an individual structure assignment."""
-    idx, strategy, template_index, structure_seed = assignment
-    structure_rng = np.random.default_rng(structure_seed)
+    idx, strategy, template_index, structure_rng = assignment
     atoms, used_strategy, fallback_from = _generate_single_structure_internal(
         composition=composition,
         strategy=strategy,
@@ -1889,18 +1901,18 @@ def create_initial_cluster_batch(
     symmetric_seed_plans = plan.symmetric_seed_plans
 
     spawned = rng.spawn(n_structures)
-    structure_assignments = []
-    for i, ((strategy, template_index), child_rng) in enumerate(
-        zip(allocations, spawned, strict=True)
-    ):
-        structure_seed = int(child_rng.integers(0, 2**31))
-        structure_assignments.append((i, strategy, template_index, structure_seed))
+    structure_assignments = [
+        (i, strategy, template_index, child_rng)
+        for i, ((strategy, template_index), child_rng) in enumerate(
+            zip(allocations, spawned, strict=True)
+        )
+    ]
 
     if emit_diagnostics:
         reset_init_diagnostics()
 
     def _worker_wrapper(
-        _slot: int, assignment: tuple[int, str, int | None, int]
+        _slot: int, assignment: tuple[int, str, int | None, np.random.Generator]
     ) -> tuple[int, Atoms, str, str | None]:
         return _generate_structure_batch_item(
             assignment=assignment,

@@ -114,7 +114,7 @@ def test_bh_extreme_temperature_zero(tmp_path, rng):
         rng=rng,
     )
 
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
     energies = [float(e) for e, _a in minima]
     assert energies == sorted(energies)

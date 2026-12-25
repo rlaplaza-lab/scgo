@@ -24,10 +24,10 @@ from scgo.param_presets import (
     get_testing_params,
     get_uma_ga_benchmark_params,
 )
-from scgo.runner_go import (
+from scgo.runner_go import _run_go_trials
+from scgo.runner_params import (
     _EXPECTED_TOP_LEVEL_KEYS,
     _EXTRA_ACCEPTED_TOP_LEVEL_KEYS,
-    _run_go_trials,
 )
 from scgo.utils.run_helpers import (
     _VALID_ALGO_PARAMS,
@@ -153,31 +153,13 @@ def test_direct_helper_auto_defaults_contract() -> None:
 
 @pytest.mark.requires_mace
 def test_torchsim_ga_params_stamps_surface_config_top_level_only(
-    monkeypatch: pytest.MonkeyPatch,
+    _stub_default_mace_model: None,
 ) -> None:
     """Surface builders put ``surface_config`` on the top-level dict, not in slots."""
-    import torch
     from ase.build import fcc111
-    from torch_sim.models.interface import ModelInterface
 
     from scgo.param_presets import get_torchsim_ga_params
     from scgo.surface.config import SurfaceSystemConfig
-
-    class _DummyMace(ModelInterface):  # type: ignore[misc]
-        def __init__(self) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float64
-            self._compute_stress = False
-            self._compute_forces = True
-
-        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
-            _ = kwargs
-            return {"energy": torch.zeros(state.n_systems)}
-
-    from scgo.calculators import torchsim_models as tm
-
-    monkeypatch.setattr(tm, "load_default_mace_model", lambda *_a, **_k: _DummyMace())
 
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
@@ -1138,81 +1120,76 @@ def _skip_if_model_unavailable(
         raise
 
 
-@pytest.mark.requires_mace
 @pytest.mark.slow
-def test_get_torchsim_ga_params_relaxer_invariants() -> None:
-    """MACE TorchSim preset exposes the expected relaxer invariants."""
-    pytest.importorskip("mace")
-    from scgo.param_presets import get_torchsim_ga_params
+@pytest.mark.parametrize(
+    ("pkg", "factory_name", "call_kwargs", "expected_autobatcher", "expected_auto_ga"),
+    [
+        pytest.param(
+            "mace",
+            "get_torchsim_ga_params",
+            {"system_type": "gas_cluster", "seed": 11},
+            True,
+            True,
+            marks=pytest.mark.requires_mace,
+            id="mace_torchsim",
+        ),
+        pytest.param(
+            "fairchem",
+            "get_uma_ga_benchmark_params",
+            {"seed": 7},
+            True,
+            False,
+            marks=pytest.mark.requires_uma,
+            id="uma_benchmark",
+        ),
+        pytest.param(
+            "fairchem",
+            "get_default_uma_params",
+            {},
+            None,
+            False,
+            marks=pytest.mark.requires_uma,
+            id="uma_default",
+        ),
+        pytest.param(
+            "upet",
+            "get_upet_ga_benchmark_params",
+            {"seed": 7},
+            True,
+            False,
+            marks=pytest.mark.requires_upet,
+            id="upet_benchmark",
+        ),
+        pytest.param(
+            "upet",
+            "get_default_upet_params",
+            {},
+            None,
+            False,
+            marks=pytest.mark.requires_upet,
+            id="upet_default",
+        ),
+    ],
+)
+def test_mlip_ga_presets_relaxer_invariants(
+    pkg: str,
+    factory_name: str,
+    call_kwargs: dict[str, Any],
+    expected_autobatcher: bool | None,
+    expected_auto_ga: bool,
+) -> None:
+    """MLIP GA presets expose consistent autobatcher/max_steps/expected_max_atoms invariants."""
+    pytest.importorskip(pkg)
+    import scgo.param_presets as presets
 
-    params = _skip_if_model_unavailable(
-        lambda: get_torchsim_ga_params(system_type="gas_cluster", seed=11)
-    )
+    factory = getattr(presets, factory_name)
+    params = _skip_if_model_unavailable(lambda: factory(**call_kwargs))
     ga = params["optimizer_params"]["ga"]
     relaxer = ga["relaxer"]
-    assert relaxer.model_kind == "mace"
-    assert relaxer.autobatcher is True
+    assert relaxer.autobatcher is expected_autobatcher
     assert relaxer.expected_max_atoms is None
     assert relaxer.max_steps is None
-    assert ga["niter"] == "auto"
-    assert ga["population_size"] == "auto"
-
-
-@pytest.mark.requires_uma
-@pytest.mark.slow
-def test_get_uma_ga_benchmark_params_relaxer_invariants() -> None:
-    """UMA benchmark preset exposes the expected relaxer invariants."""
-    pytest.importorskip("fairchem")
-    from scgo.param_presets import get_uma_ga_benchmark_params
-
-    params = _skip_if_model_unavailable(lambda: get_uma_ga_benchmark_params(seed=7))
-    ga = params["optimizer_params"]["ga"]
-    relaxer = ga["relaxer"]
-    assert relaxer.autobatcher is True
-    assert relaxer.expected_max_atoms is None
-    assert relaxer.max_steps is None
-
-
-@pytest.mark.requires_uma
-@pytest.mark.slow
-def test_get_default_uma_params_relaxer_invariants() -> None:
-    """UMA default preset exposes the expected relaxer invariants."""
-    pytest.importorskip("fairchem")
-    from scgo.param_presets import get_default_uma_params
-
-    params = _skip_if_model_unavailable(get_default_uma_params)
-    ga = params["optimizer_params"]["ga"]
-    relaxer = ga["relaxer"]
-    assert relaxer.autobatcher is None
-    assert relaxer.expected_max_atoms is None
-    assert relaxer.max_steps is None
-
-
-@pytest.mark.requires_upet
-@pytest.mark.slow
-def test_get_upet_ga_benchmark_params_relaxer_invariants() -> None:
-    """UPET benchmark preset exposes the expected relaxer invariants."""
-    pytest.importorskip("upet")
-    from scgo.param_presets import get_upet_ga_benchmark_params
-
-    params = _skip_if_model_unavailable(lambda: get_upet_ga_benchmark_params(seed=7))
-    ga = params["optimizer_params"]["ga"]
-    relaxer = ga["relaxer"]
-    assert relaxer.autobatcher is True
-    assert relaxer.expected_max_atoms is None
-    assert relaxer.max_steps is None
-
-
-@pytest.mark.requires_upet
-@pytest.mark.slow
-def test_get_default_upet_params_relaxer_invariants() -> None:
-    """UPET default preset exposes the expected relaxer invariants."""
-    pytest.importorskip("upet")
-    from scgo.param_presets import get_default_upet_params
-
-    params = _skip_if_model_unavailable(get_default_upet_params)
-    ga = params["optimizer_params"]["ga"]
-    relaxer = ga["relaxer"]
-    assert relaxer.autobatcher is None
-    assert relaxer.expected_max_atoms is None
-    assert relaxer.max_steps is None
+    if expected_auto_ga:
+        assert relaxer.model_kind == "mace"
+        assert ga["niter"] == "auto"
+        assert ga["population_size"] == "auto"

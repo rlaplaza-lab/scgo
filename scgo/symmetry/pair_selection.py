@@ -56,10 +56,10 @@ class AuRecord:
     """Cached asymmetric-unit (or axial) fingerprint for one population member."""
 
     positions: np.ndarray
-    atomic_numbers: list[int]
-    representatives: list[int] | None
+    atomic_numbers: tuple[int, ...]
+    representatives: tuple[int, ...] | None
     infinite: bool
-    multiplicities: list[int] | None = None
+    multiplicities: tuple[int, ...] | None = None
     shell_radii: np.ndarray | None = None
     com: np.ndarray | None = None
     ops_world: np.ndarray | None = None
@@ -106,7 +106,7 @@ def au_record(
             com, _axis = linear
             record = AuRecord(
                 positions=_freeze(pos),
-                atomic_numbers=zs,
+                atomic_numbers=tuple(zs),
                 representatives=None,
                 infinite=True,
                 com=_freeze(com),
@@ -135,10 +135,10 @@ def au_record(
             ops_world, sym_center = world_group_ops_and_center(analysis, pos)
             record = AuRecord(
                 positions=_freeze(pos),
-                atomic_numbers=_atomic_numbers_from_atoms(core),
-                representatives=reps,
+                atomic_numbers=tuple(_atomic_numbers_from_atoms(core)),
+                representatives=tuple(reps),
                 infinite=False,
-                multiplicities=mults,
+                multiplicities=tuple(mults),
                 shell_radii=_freeze(shell_radii),
                 com=_freeze(com),
                 ops_world=_freeze(ops_world),
@@ -208,12 +208,13 @@ def _matched_coords(
     )
     if matched_b is None:
         return None
+    reps_a_idx = list(reps_a)
     if record_a.ops_world is not None and record_b.ops_world is not None:
         aligned_b = _align_matched_reps(
             record_b.positions,
             matched_b,
             record_a.positions,
-            reps_a,
+            reps_a_idx,
             ops_a=record_a.ops_world,
             ops_b=record_b.ops_world,
             center_a=record_a.symmetry_center,
@@ -222,8 +223,8 @@ def _matched_coords(
             mults_a=mults_a,
             zs_b=record_b.atomic_numbers,
         )
-        return record_a.positions[reps_a], aligned_b
-    return record_a.positions[reps_a], record_b.positions[matched_b]
+        return record_a.positions[reps_a_idx], aligned_b
+    return record_a.positions[reps_a_idx], record_b.positions[matched_b]
 
 
 def paired_rmsd(

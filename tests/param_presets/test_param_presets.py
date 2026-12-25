@@ -32,37 +32,6 @@ from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 from tests.constants import TS_FMAX_CONVERGED
 
 
-@pytest.fixture
-def _stub_mace_torchsim(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Allow pure-dict MACE preset coercion checks to run on non-MACE CI suites."""
-    monkeypatch.setattr(
-        "scgo.utils.torchsim_policy._require_torchsim_mace", lambda: None
-    )
-
-
-@pytest.fixture
-def _stub_default_mace_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub ``_load_default_mace_model`` so relaxer presets run without downloading weights."""
-    import torch
-    from torch_sim.models.interface import ModelInterface
-
-    from scgo.calculators import torchsim_models as tm
-
-    class _DummyMace(ModelInterface):  # type: ignore[misc]
-        def __init__(self) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float64
-            self._compute_stress = False
-            self._compute_forces = True
-
-        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
-            _ = kwargs
-            return {"energy": torch.zeros(state.n_systems)}
-
-    monkeypatch.setattr(tm, "load_default_mace_model", lambda *_a, **_k: _DummyMace())
-
-
 def _surface_config_for_test(*, slab_target: bool = False) -> SurfaceSystemConfig:
     layers = 2 if slab_target else 1
     slab = fcc111("Pt", size=(2, 2, layers), vacuum=6.0, orthogonal=True)
@@ -967,3 +936,29 @@ def test_coerce_ts_params_omits_absent_passthrough_keys() -> None:
     )
     assert "similarity_tolerance" not in kwargs
     assert "n_images" not in kwargs
+
+
+def test_get_ts_search_params_drops_matpes_dispersion_on_non_matpes_mace() -> None:
+    """Non-MatPES MACE models must not inherit MatPES dispersion_xc='r2scan'."""
+    mp_ts = get_ts_search_params(
+        "MACE",
+        {"model_name": "mace_mp_small"},
+        system_type="gas_cluster",
+    )
+    assert mp_ts["calculator_kwargs"] == {"model_name": "mace_mp_small"}
+
+    explicit_ts = get_ts_search_params(
+        "MACE",
+        {"model_name": "mace_mp_small", "dispersion_xc": "pbe"},
+        system_type="gas_cluster",
+    )
+    assert explicit_ts["calculator_kwargs"] == {
+        "model_name": "mace_mp_small",
+        "dispersion_xc": "pbe",
+    }
+
+    matpes_ts = get_ts_search_params("MACE", None, system_type="gas_cluster")
+    assert matpes_ts["calculator_kwargs"] == {
+        "model_name": "mace_matpes_0",
+        "dispersion_xc": "r2scan",
+    }

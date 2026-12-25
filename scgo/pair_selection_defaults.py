@@ -29,7 +29,6 @@ _MISMATCH_RESTRUCT_GAS = 0.72
 _MISMATCH_GAS_ADS = 0.75
 _MISMATCH_SUPPORTED = 1.00
 _MISMATCH_SLAB_HOP_MULT = 2.00
-_MISMATCH_SLAB_D_COV_FLOOR = 1.50
 
 _CORE_RMS_MAX_DEFAULT_SURF = 0.88
 _CORE_RMS_MAX_DEFAULT_GAS = 0.72
@@ -40,12 +39,42 @@ _CORE_RMS_MIN_RESTRUCT_SURF = 0.20
 _CORE_RMS_MIN_RESTRUCT_GAS = 0.18
 _ADS_HOP_MIN_REPOS = 0.32
 
-# Shared surface/adsorbate hop-bucket multipliers (used by transition_state_io & transition_state_run).
+# Shared surface/adsorbate hop-bucket & pair-scoring constants
+# (used by transition_state_io & transition_state_run).
 PAIR_SCORE_SURF_ADS_D_COV_FLOOR: float = 1.5
 PAIR_HOP_BUCKET_SURF_ADS_MIN_MULT: float = 0.55
 PAIR_HOP_BUCKET_SURF_ADS_MAX_MULT: float = 1.90
 PAIR_HOP_BUCKET_CLUSTER_ANY_MAX_MULT: float = 1.35
 PAIR_HOP_BUCKET_REPOS_MAX_MULT: float = 1.25
+
+PAIR_SCORE_GAP_CENTER_ADS: tuple[float, float, float] = (35.0, 0.12, 0.55)
+PAIR_SCORE_GAP_CENTER_BARE: tuple[float, float, float] = (40.0, 0.15, 0.75)
+PAIR_SCORE_GAP_WIDTH_MIN: float = 0.25
+PAIR_SCORE_GAP_WIDTH_STD_MULT: float = 0.50
+PAIR_SCORE_GAP_WIDTH_STD_OFFSET: float = 0.20
+PAIR_SCORE_CUM_SCALE_SURF_MULT: float = 0.042
+PAIR_SCORE_CUM_SCALE_GAS_MULT: float = 0.035
+PAIR_SCORE_CUM_SCALE_D_COV_FLOOR: float = 1.80
+PAIR_SCORE_CORE_DIST_SURF_MULT: float = 0.18
+PAIR_SCORE_CORE_DIST_GAS_MULT: float = 0.14
+PAIR_SCORE_CORE_DIST_D_COV_FLOOR: float = 1.90
+PAIR_SCORE_RESTRUCT_MM_WIDTH_MIN: float = 0.15
+PAIR_SCORE_RESTRUCT_MM_WIDTH_MULT: float = 0.30
+PAIR_SCORE_RESTRUCT_CORE_BELL_MULT: float = 0.34
+PAIR_SCORE_RESTRUCT_ADS_DAMP_OFFSET_MULT: float = 0.36
+PAIR_SCORE_RESTRUCT_ADS_DAMP_MIN: float = 0.30
+PAIR_SCORE_RESTRUCT_ADS_DAMP_MULT: float = 0.80
+PAIR_SCORE_REPOS_HOP_CENTER_MULT: float = 0.75
+PAIR_SCORE_REPOS_HOP_WIDTH_MIN: float = 0.35
+PAIR_SCORE_REPOS_HOP_WIDTH_MULT: float = 0.42
+PAIR_SCORE_SURF_ADS_HOP_CENTER_MULT: float = 1.25
+PAIR_SCORE_SURF_ADS_HOP_WIDTH_MIN: float = 0.55
+PAIR_SCORE_SURF_ADS_HOP_WIDTH_MULT: float = 0.60
+PAIR_SCORE_ANY_HOP_OVER_MULT: float = 1.25
+PAIR_SCORE_ANY_HOP_WIDTH_MIN: float = 0.40
+PAIR_SCORE_ANY_HOP_WIDTH_MULT: float = 0.55
+PAIR_SCORE_LOW_ENERGY_BONUS: float = 0.10
+PAIR_SCORE_LOW_ENERGY_DECAY: float = 2.0
 
 
 def resolve_max_endpoint_mismatch(
@@ -91,7 +120,7 @@ def resolve_max_endpoint_mismatch(
     if system_type in {"surface_cluster", "surface_cluster_adsorbate"}:
         return float(_MISMATCH_SUPPORTED * d_cov)
     # Bare surface / surface_adsorbate: vacancy & slab-registry site hops span ~2 host bond lengths.
-    return float(_MISMATCH_SLAB_HOP_MULT * max(d_cov, _MISMATCH_SLAB_D_COV_FLOOR))
+    return float(_MISMATCH_SLAB_HOP_MULT * max(d_cov, PAIR_SCORE_SURF_ADS_D_COV_FLOOR))
 
 
 def resolve_pair_selection_gates(

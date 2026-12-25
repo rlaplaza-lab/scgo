@@ -20,12 +20,7 @@ from scgo.algorithms.partition_metadata import (
     extract_constraint_index_lists,
     reconstruct_constraints_from_index_lists,
 )
-from scgo.constants import (
-    DEFAULT_NEB_TANGENT_METHOD,
-)
-from scgo.constants import (
-    MAX_SPURIOUS_NEB_BARRIER_EV as MAX_SPURIOUS_NEB_BARRIER_EV,
-)
+from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
 from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
@@ -57,8 +52,6 @@ from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
     resolve_hessian_max_mobile,
 )
-
-logger = get_logger(__name__)
 
 logger = get_logger(__name__)
 
@@ -432,101 +425,83 @@ def serialize_ts_constraints_metadata(result: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _restore_compatible_constraints_from_minimum(
-    target: Any,
-    source: Any,
-) -> None:
-    """Copy compatible FixAtoms/FixBondLengths from an endpoint minimum onto *target*."""
-    if not isinstance(target, Atoms) or not isinstance(source, Atoms):
-        return
-    if len(target) != len(source) or not np.array_equal(target.numbers, source.numbers):
-        return
-    lists = extract_constraint_index_lists(source)
-    if lists["fix_atoms_indices"] or lists["fix_bond_lengths_pairs"]:
-        reconstruct_constraints_from_index_lists(
-            target,
-            fix_atoms_indices=lists["fix_atoms_indices"] or None,
-            fix_bond_lengths_pairs=lists["fix_bond_lengths_pairs"] or None,
-        )
-
-
-def _load_completed_neb_result_with_meta(
+def load_completed_neb_result(
     output_dir: str | os.PathLike[str],
     pair_id: str,
-) -> tuple[dict[str, Any] | None, set[str]]:
-    """Load a completed NEB result plus the roles whose metadata carried constraint keys."""
+) -> dict[str, Any] | None:
+    """Return a prior NEB result if ``neb_{pair_id}_metadata.json`` is resume-ready.
+
+    Resume requires ``status == "success"``, ``neb_converged`` true (missing
+    treated as not converged), and a readable ``ts_{pair_id}.xyz``. Corrupt or
+    incomplete artifacts return ``None`` so the pair is re-run.
+    """
     pair_id = _validate_safe_id(pair_id, "pair_id")
     metadata_path = os.path.join(str(output_dir), f"neb_{pair_id}_metadata.json")
     if not os.path.isfile(metadata_path):
-        return None, set()
+        return None
     try:
         with open(metadata_path) as f:
             metadata = json.load(f)
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None, set()
+        return None
     if not isinstance(metadata, dict) or metadata.get("status") != "success":
-        return None, set()
+        return None
     if not bool(metadata.get("neb_converged", False)):
-        return None, set()
+        return None
 
     ts_path = os.path.join(str(output_dir), f"ts_{pair_id}.xyz")
     if not os.path.isfile(ts_path):
-        return None, set()
+        return None
     try:
         transition_state = read(ts_path)
     except (OSError, ValueError, UnknownFileTypeError):
-        return None, set()
+        return None
 
     use_torchsim = metadata.get("neb_backend") == "torchsim" or bool(
         metadata.get("use_torchsim", False)
     )
-    result = make_ts_result(
-        pair_id=str(metadata.get("pair_id", pair_id)),
-        n_images=int(metadata.get("n_images") or 0),
-        spring_constant=float(metadata.get("spring_constant") or 0.0),
-        use_torchsim=use_torchsim,
-        fmax=float(metadata.get("fmax") or 0.0),
-        neb_steps=metadata.get("neb_steps"),
-        interpolation_method=str(metadata.get("interpolation_method") or "idpp"),
-        climb=bool(metadata.get("climb", False)),
-        align_endpoints=bool(metadata.get("align_endpoints", True)),
-        perturb_sigma=float(metadata.get("perturb_sigma") or 0.0),
-        neb_interpolation_mic=bool(metadata.get("neb_interpolation_mic", False)),
-        neb_tangent_method=str(
-            metadata.get("neb_tangent_method") or DEFAULT_NEB_TANGENT_METHOD
-        ),
-        use_parallel_neb=bool(metadata.get("use_parallel_neb", False)),
-        reactant_energy=metadata.get("reactant_energy"),
-        product_energy=metadata.get("product_energy"),
-        error=metadata.get("error"),
-    )
+    try:
+        result = make_ts_result(
+            pair_id=str(metadata.get("pair_id", pair_id)),
+            n_images=int(metadata.get("n_images") or 0),
+            spring_constant=float(metadata.get("spring_constant") or 0.0),
+            use_torchsim=use_torchsim,
+            fmax=float(metadata.get("fmax") or 0.0),
+            neb_steps=metadata.get("neb_steps"),
+            interpolation_method=str(metadata.get("interpolation_method") or "idpp"),
+            climb=bool(metadata.get("climb", False)),
+            align_endpoints=bool(metadata.get("align_endpoints", True)),
+            perturb_sigma=float(metadata.get("perturb_sigma") or 0.0),
+            neb_interpolation_mic=bool(metadata.get("neb_interpolation_mic", False)),
+            neb_tangent_method=str(
+                metadata.get("neb_tangent_method") or DEFAULT_NEB_TANGENT_METHOD
+            ),
+            use_parallel_neb=bool(metadata.get("use_parallel_neb", False)),
+            reactant_energy=metadata.get("reactant_energy"),
+            product_energy=metadata.get("product_energy"),
+            error=metadata.get("error"),
+        )
+    except (TypeError, ValueError) as exc:
+        logger.warning(
+            "Corrupt scalar metadata in %s for pair %s (%s); ignoring cached result",
+            metadata_path,
+            pair_id,
+            exc,
+        )
+        return None
+
     result["status"] = "success"
     result["neb_converged"] = True
     result["ts_energy"] = metadata.get("ts_energy")
     result["ts_image_index"] = metadata.get("ts_image_index")
     result["barrier_height"] = metadata.get("barrier_height")
-    barrier_forward = metadata.get("barrier_forward")
-    if (
-        barrier_forward is None
-        and result["ts_energy"] is not None
-        and result["reactant_energy"] is not None
-    ):
-        barrier_forward = float(result["ts_energy"]) - float(result["reactant_energy"])
-    barrier_reverse = metadata.get("barrier_reverse")
-    if (
-        barrier_reverse is None
-        and result["ts_energy"] is not None
-        and result["product_energy"] is not None
-    ):
-        barrier_reverse = float(result["ts_energy"]) - float(result["product_energy"])
-    result["barrier_forward"] = barrier_forward
-    result["barrier_reverse"] = barrier_reverse
+    result["barrier_forward"] = metadata.get("barrier_forward")
+    result["barrier_reverse"] = metadata.get("barrier_reverse")
     result["fidelity_single_step"] = metadata.get("fidelity_single_step")
     result["fidelity_energy_at_bond_change"] = metadata.get(
         "fidelity_energy_at_bond_change"
     )
-    n_imag_loaded = metadata.get("n_imaginary_modes")
-    result["n_imaginary_modes"] = n_imag_loaded
+    result["n_imaginary_modes"] = metadata.get("n_imaginary_modes")
     result["saddle_verified"] = is_verified_first_order_saddle(result)
     result["ts_imaginary_freq_cm"] = metadata.get("ts_imaginary_freq_cm")
     result["ts_mode_tangent_overlap"] = metadata.get("ts_mode_tangent_overlap")
@@ -555,19 +530,14 @@ def _load_completed_neb_result_with_meta(
                     pair_id,
                     exc,
                 )
-                return None, set()
+                return None
 
-    roles_with_constraint_metadata: set[str] = set()
     for role, key in _TS_CONSTRAINT_ROLES:
-        fix_atoms_key = f"{role}_fix_atoms_indices_json"
-        fix_bonds_key = f"{role}_fix_bond_lengths_pairs_json"
-        if fix_atoms_key in metadata or fix_bonds_key in metadata:
-            roles_with_constraint_metadata.add(role)
         struct = result.get(key)
         if not isinstance(struct, Atoms):
             continue
-        fix_atoms = metadata.get(fix_atoms_key)
-        fix_bonds = metadata.get(fix_bonds_key)
+        fix_atoms = metadata.get(f"{role}_fix_atoms_indices_json")
+        fix_bonds = metadata.get(f"{role}_fix_bond_lengths_pairs_json")
         if fix_atoms or fix_bonds:
             try:
                 reconstruct_constraints_from_index_lists(
@@ -584,25 +554,11 @@ def _load_completed_neb_result_with_meta(
                     pair_id,
                     exc,
                 )
-                return None, set()
+                return None
 
     for key in _PROVENANCE_KEYS:
         if key in metadata:
             result[key] = metadata[key]
-    return result, roles_with_constraint_metadata
-
-
-def load_completed_neb_result(
-    output_dir: str | os.PathLike[str],
-    pair_id: str,
-) -> dict[str, Any] | None:
-    """Return a prior NEB result if ``neb_{pair_id}_metadata.json`` is resume-ready.
-
-    Resume requires ``status == "success"``, ``neb_converged`` true (missing
-    treated as not converged), and a readable ``ts_{pair_id}.xyz``. Corrupt or
-    incomplete artifacts return ``None`` so the pair is re-run.
-    """
-    result, _has_constraints = _load_completed_neb_result_with_meta(output_dir, pair_id)
     return result
 
 
@@ -740,16 +696,12 @@ def resume_completed_pair(
     require_first_order_saddle: bool = True,
 ) -> dict[str, Any] | None:
     """Load a completed pair result (or ``None``) and stamp ``system_type`` / traceability."""
-    resumed, roles_with_constraint_metadata = _load_completed_neb_result_with_meta(
-        pair_dir, pair_id
-    )
+    resumed = load_completed_neb_result(pair_dir, pair_id)
     if resumed is None:
         return None
     if require_first_order_saddle and not is_verified_first_order_saddle(resumed):
         return None
-    if "freeze_core_geometry" in resumed and bool(
-        resumed.get("freeze_core_geometry")
-    ) != bool(freeze_core_geometry):
+    if bool(resumed.get("freeze_core_geometry", False)) != bool(freeze_core_geometry):
         return None
     eff_target = effective_cluster_adsorbate_target_mode(
         ts_target_mode,
@@ -784,15 +736,6 @@ def resume_completed_pair(
                 ce = _finite_float_or_none(cur_p.get("energy"))
                 if se is not None and ce is not None and abs(se - ce) > 1e-3:
                     return None
-        # Saved reactant, aligned product, and TS structures all share the aligned
-        # reactant (min_i) atom-index frame; never apply unpermuted min_j indices.
-        min_i = minima[i][1]
-        if min_i is not None:
-            for role, key in _TS_CONSTRAINT_ROLES:
-                if role not in roles_with_constraint_metadata:
-                    _restore_compatible_constraints_from_minimum(
-                        resumed.get(key), min_i
-                    )
     resumed["system_type"] = system_type
     if "minima_indices" not in resumed:
         attach_minima_traceability(resumed, minima, i, j)

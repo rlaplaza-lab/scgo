@@ -89,38 +89,56 @@ def _slab_search_cfg() -> SurfaceSystemConfig:
         pytest.param(
             build_one_element_compositions,
             ("Pt", 0, 3),
-            "min_atoms must be >= 1",
+            "min_atoms must be a positive integer",
             id="one_element_min_atoms_zero",
         ),
         pytest.param(
             build_one_element_compositions,
             ("Pt", 5, 3),
-            "max_atoms must be >= min_atoms",
+            "max_atoms must be >= 5",
             id="one_element_min_gt_max",
+        ),
+        pytest.param(
+            build_one_element_compositions,
+            ("Pt", True, 3),
+            "min_atoms must be a positive integer",
+            id="one_element_bool_min_atoms",
+        ),
+        pytest.param(
+            build_one_element_compositions,
+            ("X", 1, 2),
+            "unknown element",
+            id="one_element_dummy_x",
         ),
         pytest.param(
             build_two_element_compositions,
             ("", "Pt", 2, 4),
-            "element1 must be a non-empty string",
+            "element1 must not contain empty",
             id="two_elements_empty_first_symbol",
         ),
         pytest.param(
             build_two_element_compositions,
             ("Pt", "", 2, 4),
-            "element2 must be a non-empty string",
+            "element2 must not contain empty",
             id="two_elements_empty_second_symbol",
         ),
         pytest.param(
             build_two_element_compositions,
             ("Pt", "Au", 0, 3),
-            "min_atoms must be >= 1",
+            "min_atoms must be a positive integer",
             id="two_elements_min_atoms_zero",
         ),
         pytest.param(
             build_two_element_compositions,
             ("Pt", "Au", 5, 3),
-            "max_atoms must be >= min_atoms",
+            "max_atoms must be >= 5",
             id="two_elements_min_gt_max",
+        ),
+        pytest.param(
+            build_two_element_compositions,
+            ("Pt", "Au", 1, True),
+            "max_atoms must be a positive integer",
+            id="two_elements_bool_max_atoms",
         ),
         pytest.param(
             _run_go_campaign_compositions,
@@ -344,9 +362,35 @@ def test_run_go_partial_params_end_to_end_emt(tmp_path: Path) -> None:
     assert atoms.get_chemical_symbols() == ["Pt", "Pt"]
 
 
-def test_run_go_requires_system_type() -> None:
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda: run_go("Pt3", params=None, verbosity=0), id="run_go"),
+        pytest.param(
+            lambda: run_go_campaign(["Pt2"], params=None, verbosity=0),
+            id="run_go_campaign",
+        ),
+        pytest.param(
+            lambda: run_ts_search("Pt2", ts_params=_emt_ts_gasc(), verbosity=0),
+            id="run_ts_search",
+        ),
+        pytest.param(
+            lambda: run_ts_campaign(
+                [Atoms("Au2"), "Pt"], ts_params=_emt_ts_gasc(), verbosity=0
+            ),
+            id="run_ts_campaign",
+        ),
+        pytest.param(
+            lambda: run_go_ts_campaign(
+                ["H2"], go_params={}, ts_params=_emt_ts_gasc(), verbosity=0
+            ),
+            id="run_go_ts_campaign",
+        ),
+    ],
+)
+def test_public_runners_require_system_type(call: Callable[[], Any]) -> None:
     with pytest.raises(SCGOValidationError, match="system_type is required"):
-        run_go("Pt3", params=None, verbosity=0)
+        call()
 
 
 def test_run_go_requires_adsorbates_for_adsorbate_system_types() -> None:
@@ -499,46 +543,6 @@ def test_run_go_campaign_empty_raises() -> None:
         run_go_campaign([], params=None, verbosity=0, system_type="gas_cluster")
 
 
-def test_run_go_campaign_requires_system_type() -> None:
-    with pytest.raises(SCGOValidationError, match="system_type is required"):
-        run_go_campaign(["Pt2"], params=None, verbosity=0)
-
-
-def test_run_go_campaign_skips_failed_composition(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    called: list[list[str]] = []
-
-    def fake_trials(
-        composition: list[str],
-        system_type: str,
-        params: dict[str, Any],
-        **kwargs: Any,
-    ) -> list[Any]:
-        called.append(list(composition))
-        if composition == ["Pt", "Pt"]:
-            raise ValueError("init failed")
-        return []
-
-    monkeypatch.setattr("scgo.runner_go._run_go_trials", fake_trials)
-    monkeypatch.setattr(
-        "scgo.runner_go.get_calculator_class",
-        lambda name: lambda **kwargs: MagicMock(),
-    )
-    results = run_go_campaign(
-        [["Pt", "Pt"], ["Au", "Au"]],
-        params=get_testing_params(),
-        seed=0,
-        verbosity=0,
-        system_type="gas_cluster",
-        output_dir=tmp_path,
-        clean=True,
-    )
-    assert called == [["Pt", "Pt"], ["Au", "Au"]]
-    assert results["Pt2"] == []
-    assert "Au2" in results
-
-
 def test_run_go_campaign_skips_failed_composition_uses_path_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -653,11 +657,6 @@ def test_run_go_campaign_default_builds_one_calculator(
     assert captured_calcs == [built[0].return_value, built[0].return_value]
 
 
-def test_run_ts_search_requires_system_type() -> None:
-    with pytest.raises(SCGOValidationError, match="system_type is required"):
-        run_ts_search("Pt2", ts_params=_emt_ts_gasc(), verbosity=0)
-
-
 def test_run_ts_search_rejects_unknown_keyword_argument() -> None:
     """Public run_ts_search rejects unexpected keyword arguments with TypeError."""
     with pytest.raises(TypeError, match="cluster_adsorbate_config"):
@@ -696,15 +695,6 @@ def test_run_ts_search_passes_system_type(monkeypatch: pytest.MonkeyPatch) -> No
         adsorbates=_adsorbates_oh(n=2),
     )
     assert captured["kwargs"]["system_type"] == "surface_cluster_adsorbate"
-
-
-def test_run_ts_campaign_requires_system_type() -> None:
-    with pytest.raises(SCGOValidationError, match="system_type is required"):
-        run_ts_campaign(
-            [Atoms("Au2"), "Pt"],
-            ts_params=_emt_ts_gasc(),
-            verbosity=0,
-        )
 
 
 def test_run_ts_campaign_derives_distinct_per_composition_seeds(
@@ -834,16 +824,6 @@ def test_run_go_ts_campaign_paths(
     assert [c["seed"] for c in calls] == seeds
 
 
-def test_run_go_ts_campaign_requires_system_type() -> None:
-    with pytest.raises(SCGOValidationError, match="system_type is required"):
-        run_go_ts_campaign(
-            ["H2"],
-            go_params={},
-            ts_params=_emt_ts_gasc(),
-            verbosity=0,
-        )
-
-
 def test_run_go_ts_uses_default_go_and_ts_presets_when_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -874,29 +854,68 @@ def test_run_go_ts_uses_default_go_and_ts_presets_when_missing(
     assert ts_kwargs["system_type"] == "gas_cluster"
 
 
-def test_run_go_ts_rejects_ts_system_type_mismatch() -> None:
-    with pytest.raises(SCGOValidationError, match="ts_params\\['system_type'\\]"):
-        run_go_ts(
-            "H2",
-            go_params={"optimizer_params": {"ga": {}}},
-            ts_params={**_emt_ts_gasc(), "system_type": "surface_cluster_adsorbate"},
-            verbosity=0,
-            system_type="gas_cluster",
-        )
-
-
-def test_run_ts_search_rejects_ts_system_type_mismatch() -> None:
-    with pytest.raises(SCGOValidationError, match="ts_params\\['system_type'\\]"):
-        run_ts_search(
-            "Pt2",
-            ts_params={
-                **_emt_ts_gasc(),
-                "system_type": "surface_cluster_adsorbate",
-                "surface_config": _surface_cfg(),
-            },
-            verbosity=0,
-            system_type="gas_cluster",
-        )
+@pytest.mark.parametrize(
+    ("call", "match"),
+    [
+        pytest.param(
+            lambda: run_go(
+                "Pt3",
+                params={"system_type": "gas_cluster", "optimizer_params": {"ga": {}}},
+                verbosity=0,
+                system_type="gas_cluster",
+            ),
+            "does not allow top-level go_params",
+            id="run_go_top_level_system_type",
+        ),
+        pytest.param(
+            lambda: run_go_ts(
+                "H2",
+                go_params={
+                    "system_type": "gas_cluster",
+                    "optimizer_params": {"ga": {}},
+                },
+                ts_params=_emt_ts_gasc(),
+                verbosity=0,
+                system_type="gas_cluster",
+            ),
+            "does not allow top-level go_params",
+            id="run_go_ts_go_system_type",
+        ),
+        pytest.param(
+            lambda: run_go_ts(
+                "H2",
+                go_params={"optimizer_params": {"ga": {}}},
+                ts_params={
+                    **_emt_ts_gasc(),
+                    "system_type": "surface_cluster_adsorbate",
+                },
+                verbosity=0,
+                system_type="gas_cluster",
+            ),
+            r"ts_params\['system_type'\]",
+            id="run_go_ts_ts_system_type",
+        ),
+        pytest.param(
+            lambda: run_ts_search(
+                "Pt2",
+                ts_params={
+                    **_emt_ts_gasc(),
+                    "system_type": "surface_cluster_adsorbate",
+                    "surface_config": _surface_cfg(),
+                },
+                verbosity=0,
+                system_type="gas_cluster",
+            ),
+            r"ts_params\['system_type'\]",
+            id="run_ts_search_ts_system_type",
+        ),
+    ],
+)
+def test_runners_reject_forbidden_top_level_system_type(
+    call: Callable[[], Any], match: str
+) -> None:
+    with pytest.raises(SCGOValidationError, match=match):
+        call()
 
 
 def test_run_go_ts_rejects_go_optimizer_slot_system_type() -> None:
@@ -978,27 +997,6 @@ def test_resolve_workflow_seed_unifies() -> None:
 def test_resolve_workflow_seed_rejects_mismatch() -> None:
     with pytest.raises(SCGOValidationError, match="Inconsistent random seeds"):
         resolve_workflow_seed(seed_kw=1, go_params={"seed": 2})
-
-
-def test_run_go_rejects_top_level_go_system_type() -> None:
-    with pytest.raises(SCGOValidationError, match="does not allow top-level go_params"):
-        run_go(
-            "Pt3",
-            params={"system_type": "gas_cluster", "optimizer_params": {"ga": {}}},
-            verbosity=0,
-            system_type="gas_cluster",
-        )
-
-
-def test_run_go_ts_rejects_top_level_go_system_type() -> None:
-    with pytest.raises(SCGOValidationError, match="does not allow top-level go_params"):
-        run_go_ts(
-            "H2",
-            go_params={"system_type": "gas_cluster", "optimizer_params": {"ga": {}}},
-            ts_params=_emt_ts_gasc(),
-            verbosity=0,
-            system_type="gas_cluster",
-        )
 
 
 def test_run_go_ts_rejects_mismatched_seeds() -> None:
@@ -1135,13 +1133,14 @@ def test_run_go_campaign_survives_scgo_db_errors(
     assert results == {"Pt2": []}
 
 
-@pytest.mark.parametrize("exc_type", [SCGODatabaseError, SCGOFileError])
+@pytest.mark.parametrize("exc_type", [ValueError, SCGODatabaseError, SCGOFileError])
 def test_run_go_campaign_continues_after_failed_composition(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    exc_type: type[SCGOError],
+    exc_type: type[Exception],
 ) -> None:
-    """SCGO DB/file errors from one composition do not stop the campaign."""
+    """Recoverable per-composition errors do not stop the campaign."""
+    called: list[list[str]] = []
 
     def _fake_trials(
         composition: list[str],
@@ -1149,8 +1148,9 @@ def test_run_go_campaign_continues_after_failed_composition(
         params: dict[str, Any],
         **kwargs: Any,
     ) -> list[Any]:
+        called.append(list(composition))
         if list(composition) == ["Pt", "Pt"]:
-            raise exc_type("simulated database failure")
+            raise exc_type("simulated failure")
         return []
 
     monkeypatch.setattr("scgo.runner_go._run_go_trials", _fake_trials)
@@ -1164,6 +1164,7 @@ def test_run_go_campaign_continues_after_failed_composition(
         clean=True,
     )
 
+    assert called == [["Pt", "Pt"], ["Au", "Au"]]
     assert results == {"Pt2": [], "Au2": []}
 
 

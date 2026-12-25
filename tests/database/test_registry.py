@@ -101,37 +101,20 @@ def test_create_preparedb_registers_registry(tmp_path, pt2_atoms):
     assert any(Path(p).resolve() == db_path.resolve() for p in entries)
 
 
-def test_register_database_best_effort_handles_bad_atoms_template(tmp_path):
-    """_register_database_best_effort tolerates a bad atoms_template (composition may be None)."""
+def test_register_database_best_effort_handles_none_atoms_template(tmp_path):
+    """_register_database_best_effort registers into parent root when atoms_template is None."""
     from scgo.database.helpers import _register_database_best_effort
 
     reg = get_registry(tmp_path)
     reg.clear()
 
-    # Create trial directory and db file path under base
     trial_dir = tmp_path / "run_1"
     trial_dir.mkdir(parents=True)
     db_path = trial_dir / "ga_go.db"
 
-    # atoms_template stub that raises when asked for chemical symbols
-    class BadAtomsTemplate:
-        def get_chemical_symbols(self):
-            raise AttributeError("simulated - missing internals")
-
-        def get_atomic_numbers(self):
-            return [78, 78]
-
-    # Call the best-effort registration helper — should not raise
-    _register_database_best_effort(
-        str(trial_dir), str(db_path), BadAtomsTemplate(), "run_1"
-    )
-
-    # ``find_databases`` only returns entries whose file still exists on disk,
-    # so create the (empty) db file that the registration recorded.
+    _register_database_best_effort(str(trial_dir), str(db_path), None, "run_1")
     db_path.touch()
 
-    # Under the unified registry root policy, a run_* trial dir registers into
-    # its parent output directory so discover_db_files(tmp_path) gets a hit.
     base_entries = reg.find_databases()
     assert any(Path(p).resolve() == db_path.resolve() for p in base_entries)
 

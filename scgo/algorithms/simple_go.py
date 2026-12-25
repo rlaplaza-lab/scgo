@@ -23,6 +23,7 @@ from scgo.algorithms.search_context import (
     is_failed_relaxation,
     kill_candidate_if_present,
     open_search_db,
+    resolve_auto_relax_budget,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
@@ -30,7 +31,6 @@ from scgo.constants import (
     DEFAULT_LOCAL_RELAX_STEPS,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
-    is_auto_sentinel,
 )
 from scgo.database import setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
@@ -58,11 +58,9 @@ from scgo.utils.helpers import (
 )
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
 from scgo.utils.rng_helpers import create_child_rng, ensure_rng_or_create
-from scgo.utils.search_budget import auto_niter_local_relaxation
 from scgo.utils.validation import (
     validate_atoms,
     validate_calculator_attached,
-    validate_integer,
     validate_positive,
 )
 
@@ -160,16 +158,14 @@ def simple_go(
     validate_atoms(atoms)
     calculator = validate_calculator_attached(atoms, "simple optimization")
     validate_positive("fmax", fmax, strict=True)
-    if is_auto_sentinel(niter_local_relaxation, include_none=False):
-        niter_local_relaxation = auto_niter_local_relaxation(
-            atoms.get_chemical_symbols(),
-            system_type=system_type,
-            fmax=float(fmax),
-            adsorbate_definition=adsorbate_definition,
-        )
-    validate_integer("niter_local_relaxation", niter_local_relaxation)
-    niter_local_relaxation = int(niter_local_relaxation)
-    validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
+    niter_local_relaxation = resolve_auto_relax_budget(
+        niter_local_relaxation,
+        composition=atoms.get_chemical_symbols(),
+        system_type=system_type,
+        fmax=float(fmax),
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+    )
     rng = ensure_rng_or_create(rng)
 
     n_atoms = len(atoms)

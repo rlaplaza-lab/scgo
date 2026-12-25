@@ -222,3 +222,32 @@ def test_discover_db_files_allows_double_dots_within_safe_basename(tmp_path):
         require_scgo=True,
     )
     assert [p.resolve() for p in found] == [dotted.resolve()]
+
+
+def test_discover_db_files_matches_registry_with_fnmatch_filename(tmp_path):
+    """Registry hits are filtered via fnmatch when db_filename != '*.db'."""
+    ga_db = tmp_path / "custom_dir" / "ga_go.db"
+    bh_db = tmp_path / "custom_dir" / "bh_go.db"
+    _touch_scgo_db(ga_db)
+    _touch_scgo_db(bh_db)
+
+    reg = get_registry(tmp_path)
+    reg.clear()
+    reg.register_database(ga_db, run_id="run_001")
+    reg.register_database(bh_db, run_id="run_001")
+
+    found_ga = discover_db_files(
+        tmp_path,
+        db_filename="ga_go.db",
+        merge_registry=True,
+        require_scgo=True,
+    )
+    assert [p.resolve() for p in found_ga] == [ga_db.resolve()]
+
+    found_glob = discover_db_files(
+        tmp_path,
+        db_filename="*_go.db",
+        merge_registry=True,
+        require_scgo=True,
+    )
+    assert {p.resolve() for p in found_glob} == {ga_db.resolve(), bh_db.resolve()}

@@ -175,9 +175,6 @@ class SurfaceSystemConfig:
             "defect_bias_probability", self.defect_bias_probability, 0.0, 1.0
         )
 
-        if not any(slab.pbc):
-            raise SCGOValidationError("Slab must have at least one periodic dimension.")
-
         normalize_slab_pbc(slab, surface_normal_axis=self.surface_normal_axis)
 
         if not any(slab.pbc):

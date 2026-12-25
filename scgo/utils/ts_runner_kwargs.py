@@ -153,31 +153,10 @@ class NebRunConfig:
         cls,
         knobs: dict[str, Any],
         *,
-        system_type: SystemType,
-        surface_config: SurfaceSystemConfig | None,
-        n_slab: int,
-        n_core_mobile: int | None,
-        n_adsorbate_mobile: int | None,
-        adsorbate_fragment_lengths: list[int] | None,
-        adsorbate_definition: Any | None,
-        connectivity_factor: ConnectivityFactorInput | None,
-        allow_cluster_fragmentation: bool,
-        allow_adsorbate_surface_detachment: bool,
-        enforce_adsorbate_subgraph_integrity: bool,
-        torchsim_params: dict[str, Any] | None,
-        cluster_adsorbate_config: Any | None,
-        ts_target_mode: ClusterAdsorbateTargetMode,
-        freeze_core_geometry: bool,
-        pair_core_rms_min: float | str | None,
-        pair_core_rms_max: float | str | None,
-        pair_ads_hop_min: float | str | None,
-        pair_ads_hop_max: float | str | None,
-        require_first_order_saddle: bool,
-        hessian_max_mobile: int | None,
-        neb_tangent_method: str,
         neb_spring_constant: float | str | None = None,
         neb_interpolation_mic: bool | None = None,
         neb_surface_cell_remap: bool | None = None,
+        **overrides: Any,
     ) -> NebRunConfig:
         """Build a ``NebRunConfig`` directly from ``resolve_ts_neb_knobs`` output."""
 
@@ -190,61 +169,49 @@ class NebRunConfig:
             if neb_spring_constant is None
             else neb_spring_constant
         )
-        return cls(
-            neb_n_images=raw_imgs if isinstance(raw_imgs, str) else int(raw_imgs),
-            neb_spring_constant=raw_k if isinstance(raw_k, str) else float(raw_k),
-            neb_fmax=float(knobs["neb_fmax"]),
-            neb_steps=knobs["neb_steps"],
-            neb_climb=bool(knobs["neb_climb"]),
-            neb_interpolation_method=str(knobs["neb_interpolation_method"]),
-            neb_align_endpoints=bool(knobs["neb_align_endpoints"]),
-            neb_perturb_sigma=float(knobs["neb_perturb_sigma"]),
-            neb_interpolation_mic=(
+        kwargs: dict[str, Any] = {
+            **overrides,
+            "neb_n_images": raw_imgs if isinstance(raw_imgs, str) else int(raw_imgs),
+            "neb_spring_constant": raw_k if isinstance(raw_k, str) else float(raw_k),
+            "neb_fmax": float(knobs["neb_fmax"]),
+            "neb_steps": knobs["neb_steps"],
+            "neb_climb": bool(knobs["neb_climb"]),
+            "neb_interpolation_method": str(knobs["neb_interpolation_method"]),
+            "neb_align_endpoints": bool(knobs["neb_align_endpoints"]),
+            "neb_perturb_sigma": float(knobs["neb_perturb_sigma"]),
+            "neb_interpolation_mic": (
                 bool(knobs["neb_interpolation_mic"])
                 if neb_interpolation_mic is None
                 else bool(neb_interpolation_mic)
             ),
-            neb_tangent_method=neb_tangent_method,
-            neb_surface_cell_remap=(
+            "neb_surface_cell_remap": (
                 bool(knobs["neb_surface_cell_remap"])
                 if neb_surface_cell_remap is None
                 else bool(neb_surface_cell_remap)
             ),
-            neb_surface_max_lattice_shift=int(knobs["neb_surface_max_lattice_shift"]),
-            n_slab=n_slab,
-            n_core_mobile=n_core_mobile,
-            n_adsorbate_mobile=n_adsorbate_mobile,
-            adsorbate_fragment_lengths=adsorbate_fragment_lengths,
-            max_endpoint_mismatch=knobs["max_endpoint_mismatch"],
-            neb_prescreen_clash_distance=float(knobs["neb_prescreen_clash_distance"]),
-            min_saddle_prominence=_opt_float(knobs["min_saddle_prominence"]),
-            neb_max_spurious_barrier=_opt_float(knobs["neb_max_spurious_barrier"]),
-            layer_cluster_threshold_ang=knobs["layer_cluster_threshold_ang"],
-            neb_interpolation_bond_tolerance_a=_opt_float(
+            "neb_surface_max_lattice_shift": int(
+                knobs["neb_surface_max_lattice_shift"]
+            ),
+            "max_endpoint_mismatch": knobs["max_endpoint_mismatch"],
+            "neb_prescreen_clash_distance": float(
+                knobs["neb_prescreen_clash_distance"]
+            ),
+            "min_saddle_prominence": _opt_float(knobs["min_saddle_prominence"]),
+            "neb_max_spurious_barrier": _opt_float(knobs["neb_max_spurious_barrier"]),
+            "layer_cluster_threshold_ang": knobs["layer_cluster_threshold_ang"],
+            "neb_interpolation_bond_tolerance_a": _opt_float(
                 knobs["neb_interpolation_bond_tolerance_a"]
             ),
-            adsorbate_definition=adsorbate_definition,
-            connectivity_factor=connectivity_factor,
-            allow_cluster_fragmentation=allow_cluster_fragmentation,
-            allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-            enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-            system_type=system_type,
-            surface_config=surface_config,
-            torchsim_params=torchsim_params,
-            cluster_adsorbate_config=cluster_adsorbate_config,
-            parallel_neb_max_batch_atoms=knobs["parallel_neb_max_batch_atoms"],
-            ts_target_mode=ts_target_mode,
-            freeze_core_geometry=bool(freeze_core_geometry),
-            pair_core_rms_min=pair_core_rms_min,
-            pair_core_rms_max=pair_core_rms_max,
-            pair_ads_hop_min=pair_ads_hop_min,
-            pair_ads_hop_max=pair_ads_hop_max,
-            require_first_order_saddle=bool(require_first_order_saddle),
-            hessian_max_mobile=hessian_max_mobile,
-            binding_penetration_tolerance_a=float(
+            "parallel_neb_max_batch_atoms": knobs["parallel_neb_max_batch_atoms"],
+            "freeze_core_geometry": bool(overrides.get("freeze_core_geometry", False)),
+            "require_first_order_saddle": bool(
+                overrides.get("require_first_order_saddle", True)
+            ),
+            "binding_penetration_tolerance_a": float(
                 knobs["binding_penetration_tolerance_a"]
             ),
-        )
+        }
+        return cls(**kwargs)
 
     def to_run_context(
         self,
@@ -349,7 +316,7 @@ _TS_PARAM_NEB_KEYS: tuple[str, ...] = (
     "neb_prescreen_clash_distance",
     "min_saddle_prominence",
     "neb_max_spurious_barrier",
-    # Consumed by the post-NEB surface geometry gate, not the NebRunConfig.
+    # Forwarded through NebRunConfig to the post-NEB surface geometry gate.
     "binding_penetration_tolerance_a",
     "layer_cluster_threshold_ang",
     "neb_interpolation_bond_tolerance_a",

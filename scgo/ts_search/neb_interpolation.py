@@ -9,13 +9,11 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import (
-    CalculatorSetupError,
-    PropertyNotImplementedError,
-)
+from ase.calculators.calculator import PropertyNotImplementedError
 from ase.constraints import FixAtoms, FixBondLengths
 from ase.mep import NEB
 from ase.mep.neb import idpp_interpolate
+from scipy.sparse.csgraph import minimum_spanning_tree
 from scipy.spatial.transform import Rotation, Slerp
 
 from scgo.ase_ga_patches.mutations._projection import project_steric_and_connectivity
@@ -24,12 +22,11 @@ from scgo.cluster_adsorbate.constraints import attach_core_fixatoms
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
+    DEFAULT_NEB_SPRING_CONSTANT,
     DEFAULT_NEB_TANGENT_METHOD,
+    MAX_SPURIOUS_NEB_BARRIER_EV,
     NEB_RIGID_FRAGMENT_TOLERANCE_A,
     is_auto_sentinel,
-)
-from scgo.constants import (
-    MAX_SPURIOUS_NEB_BARRIER_EV as MAX_SPURIOUS_NEB_BARRIER_EV,
 )
 from scgo.exceptions import (
     SCGORuntimeError,
@@ -59,6 +56,7 @@ from scgo.system_types import (
     get_system_policy,
 )
 from scgo.ts_search.neb_alignment import (
+    FROZEN_CORE_SNAP_TOL_A,
     _anchor_mask,
     _collective_mobile_lattice_snap,
     _fixed_atom_mask,
@@ -129,6 +127,8 @@ _NEB_STAGE1_TORCHSIM_MAX_STEPS_CAP: int = 200
 
 _IDPP_STERIC_CLASH_FACTOR: float = 0.55
 
+MAX_ENDPOINT_ENERGY_DRIFT_EV: float = 0.5
+
 
 def _image_potential_energy(atoms: Atoms) -> float:
     """Return image energy from attached calculator, or cached metadata when detached.
@@ -158,18 +158,23 @@ def _image_potential_energy(atoms: Atoms) -> float:
 
 
 def _image_has_cached_forces(img: Atoms) -> bool:
-    """True when ``img`` has an active calculator returning cached PES forces."""
+    """True when ``img`` already carries cached PES energy and forces without computing."""
     calc = img.calc
     if calc is None:
         return False
-    with contextlib.suppress(
-        PropertyNotImplementedError,
-        CalculatorSetupError,
-        AttributeError,
-        ValueError,
-    ):
-        return calc.get_forces(img) is not None
-    return False
+    results = getattr(calc, "results", None)
+    if not isinstance(results, dict):
+        return False
+    if results.get("forces") is None or results.get("energy") is None:
+        return False
+    check_state = getattr(calc, "check_state", None)
+    if callable(check_state):
+        try:
+            if check_state(img):
+                return False
+        except (AttributeError, TypeError, ValueError):
+            return False
+    return True
 
 
 def _kabsch_row_rotation(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
@@ -492,25 +497,47 @@ def resolve_neb_band_params(
     return resolved_imgs, resolved_k, resolved_steps
 
 
+def _filter_agreed_bond_pairs(
+    reactant: Atoms,
+    product: Atoms,
+    pairs: Sequence[tuple[int, int]],
+    *,
+    tol: float,
+    mic: bool,
+    exclude_atoms: set[int] | None = None,
+) -> list[tuple[int, int]]:
+    """Filter ``(i, j)`` pairs whose endpoint distances agree within ``tol``."""
+    skip = exclude_atoms or set()
+    agreed: list[tuple[int, int]] = []
+    for a, b in pairs:
+        i, j = int(a), int(b)
+        if i in skip or j in skip:
+            continue
+        d_r = float(reactant.get_distance(i, j, mic=mic))
+        d_p = float(product.get_distance(i, j, mic=mic))
+        if abs(d_r - d_p) <= tol:
+            agreed.append((i, j))
+    return agreed
+
+
 def _agreed_fixbondlengths_pairs(
     reactant: Atoms,
     product: Atoms,
     *,
     tol: float,
     mic: bool,
+    exclude_atoms: set[int] | None = None,
 ) -> list[tuple[int, int]]:
     """Return ``(i, j)`` ``FixBondLengths`` pairs whose endpoint lengths agree within ``tol``."""
-    pairs: list[tuple[int, int]] = []
-    for constraint in reactant.constraints:
-        if not isinstance(constraint, FixBondLengths):
-            continue
-        for a, b in constraint.pairs:
-            i, j = int(a), int(b)
-            d_r = float(reactant.get_distance(i, j, mic=mic))
-            d_p = float(product.get_distance(i, j, mic=mic))
-            if abs(d_r - d_p) <= tol:
-                pairs.append((i, j))
-    return pairs
+    raw_pairs = [
+        (int(a), int(b))
+        for constraint in reactant.constraints
+        if isinstance(constraint, FixBondLengths)
+        for a, b in constraint.pairs
+    ]
+    return _filter_agreed_bond_pairs(
+        reactant, product, raw_pairs, tol=tol, mic=mic, exclude_atoms=exclude_atoms
+    )
 
 
 def _interpolate_band_subset(
@@ -653,21 +680,13 @@ def _restore_agreed_fixbondlengths_on_subset(
     """Seed rigid-pose rotation on ``sub_images`` for agreed ``FixBondLengths`` components."""
     if len(sub_images) < 3 or not sub_bonds:
         return
-    r_at = sub_images[0]
-    p_at = sub_images[-1]
-    r_pos = r_at.get_positions()
-    p_pos = p_at.get_positions()
-    edges = [
-        (int(a), int(b))
-        for a, b in sub_bonds
-        if abs(
-            float(r_at.get_distance(int(a), int(b), mic=mic))
-            - float(p_at.get_distance(int(a), int(b), mic=mic))
-        )
-        <= tol
-    ]
+    edges = _filter_agreed_bond_pairs(
+        sub_images[0], sub_images[-1], sub_bonds, tol=tol, mic=mic
+    )
     if not edges:
         return
+    r_pos = sub_images[0].get_positions()
+    p_pos = sub_images[-1].get_positions()
     eff_com_mic = mic if com_mic is None else bool(com_mic)
     groups = union_find_components_from_edges(edges)
     for members in groups.values():
@@ -683,23 +702,63 @@ def _restore_agreed_fixbondlengths_on_subset(
         )
 
 
+def _euclidean_mst_edges(idx: list[int], pts: np.ndarray) -> list[tuple[int, int]]:
+    """Return ``n - 1`` Euclidean minimum-spanning-tree edges over ``pts``."""
+    if len(idx) < 2:
+        return []
+    dist_mat = np.linalg.norm(pts[:, None, :] - pts[None, :, :], axis=2)
+    rows, cols = minimum_spanning_tree(dist_mat).nonzero()
+    return [
+        (min(idx[int(u)], idx[int(v)]), max(idx[int(u)], idx[int(v)]))
+        for u, v in zip(rows.tolist(), cols.tolist(), strict=True)
+    ]
+
+
 def _minimally_rigid_scaffold_edges(
-    members: Sequence[int], positions: np.ndarray
+    members: Sequence[int],
+    positions: np.ndarray,
+    *,
+    atoms: Atoms | None = None,
 ) -> list[tuple[int, int]]:
-    """Return a minimally rigid 3D trilateration edge set (3n-6 edges for n >= 4)."""
+    """Return a minimally rigid 3D trilateration edge set (3n-6 edges for n >= 4).
+
+    Planar or collinear fragments with ``n >= 5`` have a rank-deficient 4-point
+    6-edge tetrahedron Jacobian under ``FixBondLengths``; for those, fall back
+    to covalent bonded-graph edges (or a Euclidean spanning tree).
+    """
     idx = [int(m) for m in members]
     n = len(idx)
     if n <= 4:
         return [(idx[a], idx[b]) for a in range(n) for b in range(a + 1, n)]
     pts = np.asarray(positions, dtype=float)[idx]
-    a1 = int(np.argmax(np.linalg.norm(pts - pts[0], axis=1))) or 1
+    d0 = np.linalg.norm(pts - pts[0], axis=1)
+    a1 = int(np.argmax(d0)) or 1
     v01 = pts[a1] - pts[0]
+    len01 = float(np.linalg.norm(v01))
     areas = np.linalg.norm(np.cross(pts - pts[0], v01), axis=1)
     areas[[0, a1]] = -1.0
     a2 = int(np.argmax(areas))
+    max_area = float(areas[a2])
     vols = np.abs((pts - pts[0]) @ np.cross(v01, pts[a2] - pts[0]))
     vols[[0, a1, a2]] = -1.0
-    core_local = (0, a1, a2, int(np.argmax(vols)))
+    a3 = int(np.argmax(vols))
+    max_vol = float(vols[a3])
+    scale = max(len01, 1.0)
+    if len01 < 1e-6 or max_area < 1e-3 * (scale**2) or max_vol < 1e-3 * (scale**3):
+        if atoms is not None:
+            sub = atoms[idx]
+            bond_edges = sorted(
+                {
+                    (min(idx[u], idx[v]), max(idx[u], idx[v]))
+                    for u, v in _bond_edge_set(
+                        sub, None, use_mic=atoms_has_periodic_cell(atoms)
+                    )
+                }
+            )
+            if bond_edges:
+                return bond_edges
+        return _euclidean_mst_edges(idx, pts)
+    core_local = (0, a1, a2, a3)
     core = [idx[k] for k in core_local]
     edges = [(core[i], core[j]) for i in range(4) for j in range(i + 1, 4)]
     core_set = set(core_local)
@@ -778,7 +837,9 @@ def _apply_rigid_adsorbate_pose_interpolation(
     if method == "idpp" and rigid_specs:
         rigid_edges: list[tuple[int, int]] = list(agreed_bond_pairs)
         for members, _anchor in rigid_specs:
-            rigid_edges.extend(_minimally_rigid_scaffold_edges(members, r_pos))
+            rigid_edges.extend(
+                _minimally_rigid_scaffold_edges(members, r_pos, atoms=reactant)
+            )
         rigid_edges = sorted({(min(a, b), max(a, b)) for a, b in rigid_edges if a != b})
         fixed_set = set(fixed_global_indices or ())
         work_imgs = [img.copy() for img in images]
@@ -837,26 +898,16 @@ def _restore_agreed_fixbondlengths(
     """
     if len(images) < 3:
         return
-    bond_constraints = [
-        c for c in images[0].constraints if isinstance(c, FixBondLengths)
-    ]
-    if not bond_constraints:
-        return
     reactant_atoms = images[0]
     product_atoms = images[-1]
+    edges = _agreed_fixbondlengths_pairs(
+        reactant_atoms, product_atoms, tol=tol, mic=mic, exclude_atoms=exclude_atoms
+    )
+    if not edges:
+        return
     reactant = reactant_atoms.get_positions()
     product = product_atoms.get_positions()
     skip = exclude_atoms or set()
-    edges: list[tuple[int, int]] = []
-    for constraint in bond_constraints:
-        for a, b in constraint.pairs:
-            i, j = int(a), int(b)
-            if i in skip or j in skip:
-                continue
-            d_r = float(reactant_atoms.get_distance(i, j, mic=mic))
-            d_p = float(product_atoms.get_distance(i, j, mic=mic))
-            if abs(d_r - d_p) <= tol:
-                edges.append((i, j))
     groups = union_find_components_from_edges(edges)
     components = [sorted(members) for members in groups.values() if len(members) >= 2]
     if not components:
@@ -1225,7 +1276,7 @@ def interpolate_path(
         a1_copy,
         a2_copy,
         neb_n_images=n_images,
-        neb_spring_constant=0.1,
+        neb_spring_constant=DEFAULT_NEB_SPRING_CONSTANT,
         neb_steps=100,
         system_type=system_type,
         n_slab=n_slab_i,
@@ -1256,7 +1307,7 @@ def interpolate_path(
         core_ref = a1_copy.get_positions()[n_slab_i : n_slab_i + n_core_i]
         if (
             float(np.max(np.abs(p_pin[n_slab_i : n_slab_i + n_core_i] - core_ref)))
-            > 1e-8
+            > FROZEN_CORE_SNAP_TOL_A
         ):
             p_pin[n_slab_i : n_slab_i + n_core_i] = core_ref
             a2_copy.set_positions(p_pin, apply_constraint=False)
@@ -1789,10 +1840,6 @@ def build_validated_neb_band_from_cfg(
     relaxer: Any | None = None,
     calculator: Any | None = None,
     prebuilt_band: Sequence[Atoms] | None = None,
-    prepare_endpoints_fn: Callable[..., tuple[Atoms, Atoms]] = prepare_neb_endpoints,
-    align_polish_fn: Callable[
-        ..., tuple[Atoms, Atoms]
-    ] = align_and_polish_frozen_core_pair,
     interpolate_fn: Callable[..., list[Atoms]] = interpolate_path,
     validate_path_fn: Callable[..., None] = validate_initial_neb_path,
 ) -> list[Atoms]:
@@ -1801,11 +1848,11 @@ def build_validated_neb_band_from_cfg(
         imgs = list(prebuilt_band)
         if imgs and imgs[-1].info.get("scgo_band_geom_verified"):
             return imgs
-        react_ep, prod_ep = prepare_endpoints_fn(atom_i, atom_j, neb_cfg)
+        react_ep, prod_ep = prepare_neb_endpoints(atom_i, atom_j, neb_cfg)
         apply_endpoint_constraints_to_band(imgs, react_ep, prod_ep)
     else:
-        react_ep, prod_ep = prepare_endpoints_fn(atom_i, atom_j, neb_cfg)
-        react_ep, prod_ep = align_polish_fn(
+        react_ep, prod_ep = prepare_neb_endpoints(atom_i, atom_j, neb_cfg)
+        react_ep, prod_ep = align_and_polish_frozen_core_pair(
             react_ep, prod_ep, neb_cfg, relaxer=relaxer, calculator=calculator
         )
         imgs = interpolate_fn(
@@ -1906,7 +1953,7 @@ def validate_initial_neb_energy_profile(
     max_spurious_barrier: float | None = MAX_SPURIOUS_NEB_BARRIER_EV,
     reference_reactant_energy: float | None = None,
     reference_product_energy: float | None = None,
-    max_endpoint_energy_drift: float = 0.5,
+    max_endpoint_energy_drift: float = MAX_ENDPOINT_ENERGY_DRIFT_EV,
     min_saddle_prominence: float | None = DEFAULT_MIN_SADDLE_PROMINENCE_EV,
 ) -> None:
     """Reject IDPP bands with absurdly high barriers (discontinuous paths).

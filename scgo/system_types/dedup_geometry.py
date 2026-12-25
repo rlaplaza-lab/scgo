@@ -7,9 +7,10 @@ Resolves *what* to compare (role blocks) and *how strongly* each part counts
   are the region of interest and keep full weight.
 - ``surface_cluster*`` (supported deposits): the support is included at a
   reduced default weight (:data:`scgo.constants.DEFAULT_SUPPORTED_SLAB_WEIGHT`).
-  Relaxed runs use the mobile layers. On a frozen slab, the top two
-  crystallographic layers are included so slab–deposit distances carry the
-  adsorption registry without padding deep frozen bulk layers. Identical
+  At least the top two crystallographic layers are always included (unioned
+  with any additional mobile layers on relaxed slabs) so slab–deposit distances
+  carry fcc/hcp and Bernal α/β adsorption registry without padding deep frozen
+  bulk layers. Identical
   intra-slab pairs add nothing, and a lattice translation still matches under
   MIC. A different site does not. Sorted distances can still match a pure
   rotation of a homonuclear adsorbate on a symmetric slab. When
@@ -429,14 +430,16 @@ def _supported_ranges(
         first_ads = n_slab + n_deposit
         ranges.append(("adsorbate", tuple(range(first_ads, n_atoms))))
 
+    # Top 2 slab layers capture fcc/hcp and Bernal α/β adsorption registry
+    # without O(N_bulk * N_deposit) deep-slab distance dilution; union with
+    # any deeper relaxed layers when the slab is partially/fully mobile.
+    registry = _frozen_registry_support_indices(surface_config)
     if not bool(surface_config.fix_all_slab_atoms):
-        support = _mobile_support_indices(surface_config)
-        if not support and n_slab > 0:
-            support = _frozen_registry_support_indices(surface_config)
+        support = tuple(
+            sorted(set(_mobile_support_indices(surface_config)) | set(registry))
+        )
     else:
-        # Top 2 slab layers capture fcc/hcp and Bernal α/β adsorption registry
-        # without O(N_bulk * N_deposit) deep-slab distance dilution.
-        support = _frozen_registry_support_indices(surface_config)
+        support = registry
     if support:
         ranges.insert(0, ("mobile_slab", support))
         defaults["mobile_slab"] = DEFAULT_SUPPORTED_SLAB_WEIGHT

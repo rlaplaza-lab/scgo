@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import functools
 import threading
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -44,7 +44,7 @@ _UMA_REQUIRED_TASK: dict[str, str] = {
 
 _MISSING_FAIRCHEM_MSG = (
     "fairchem-core is not installed. Install with: pip install 'scgo[uma]' "
-    "(do not combine with the [mace] extra in the same environment)."
+    "(do not combine with the [mace] or [upet] extras in the same environment)."
 )
 
 
@@ -98,6 +98,13 @@ class UMA(InnerDelegatingCalculator):
             )
         )
 
+    def reset(self) -> None:
+        super().reset()
+        for calc in self._hessian_calcs.values():
+            if hasattr(calc, "reset"):
+                calc.reset()
+        self._hessian_calcs.clear()
+
     def get_hessian(
         self,
         atoms: Atoms | None = None,
@@ -117,6 +124,10 @@ class UMA(InnerDelegatingCalculator):
         dtype_key = normalize_torch_dtype_name(dtype, label="UMA Hessian")
         hess_calc = self._hessian_calcs.get(dtype_key)
         if hess_calc is None:
+            for old_calc in self._hessian_calcs.values():
+                if hasattr(old_calc, "reset"):
+                    old_calc.reset()
+            self._hessian_calcs.clear()
             raw_task = self.task_name or getattr(self._inner, "task_name", None)
             hess_calc = build_uma_hessian_calculator(
                 self.model_name,
@@ -147,11 +158,6 @@ def validate_uma_task(model_name: str, task_name: str | None) -> None:
             "uma-s-1p2p1-ft-r2scan is non-magnetic r²SCAN and SCGO does not "
             "attach DFT-D3. It is not for cohesive energies or magnetic systems."
         )
-
-
-def infer_uma_model_name_from_calculator(calculator: Calculator) -> str | None:
-    """Return the UMA/FairChem model name from an ASE calculator, if known."""
-    return infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
 
 
 def _uses_single_system_uma_inference_settings(calculator: object) -> bool:
@@ -202,28 +208,16 @@ def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
     probe_pbc = torch.tensor(
         [[False, False, False], [True, True, False]], dtype=torch.bool
     )
-    try:
-        from torch_sim.state import SimState  # type: ignore
+    from torch_sim.state import SimState  # type: ignore
 
-        probe_state: Any = SimState(
-            positions=torch.zeros((2, 3), dtype=torch.float32),
-            masses=torch.ones(2, dtype=torch.float32),
-            cell=probe_cell,
-            pbc=probe_pbc,
-            atomic_numbers=torch.tensor([1, 1], dtype=torch.long),
-            system_idx=torch.tensor([0, 1], dtype=torch.long),
-        )
-    except ImportError:
-        probe_state = SimpleNamespace(
-            positions=torch.zeros((2, 3), dtype=torch.float32),
-            atomic_numbers=torch.tensor([1, 1], dtype=torch.long),
-            system_idx=torch.tensor([0, 1], dtype=torch.long),
-            n_systems=2,
-            cell=probe_cell,
-            row_vector_cell=probe_cell,
-            pbc=probe_pbc,
-            has_extras=lambda _k: False,
-        )
+    probe_state: Any = SimState(
+        positions=torch.zeros((2, 3), dtype=torch.float32),
+        masses=torch.ones(2, dtype=torch.float32),
+        cell=probe_cell,
+        pbc=probe_pbc,
+        atomic_numbers=torch.tensor([1, 1], dtype=torch.long),
+        system_idx=torch.tensor([0, 1], dtype=torch.long),
+    )
 
     needs_patch = False
     try:
@@ -339,22 +333,23 @@ def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
     return True
 
 
-def _build_borrowed_fairchem_model(
-    *,
-    fairchem_cls: Any,
-    predictor: Any,
-    task_name: Any,
-    device: Any,
-    model_name: str | None = None,
-) -> Any:
-    """Instantiate a minimal ``ModelInterface`` wrapper around a live FairChem predictor."""
+@functools.lru_cache(maxsize=4)
+def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
+    """Return a cached ``ModelInterface`` + ``fairchem_cls`` subclass."""
     import torch
     from torch_sim.models.interface import ModelInterface  # type: ignore
 
-    class _BorrowedFairChemModel(ModelInterface):  # type: ignore[misc]
+    class _BorrowedBase(ModelInterface):  # type: ignore[misc]
         """Minimal ``ModelInterface`` subclass delegating to an existing FairChem predictor."""
 
-        def __init__(self) -> None:
+        def __init__(
+            self,
+            *,
+            predictor: Any,
+            task_name: Any,
+            device: Any,
+            model_name: str | None = None,
+        ) -> None:
             # Initialize nn.Module directly so subclassing FairChemModel never
             # invokes its checkpoint-reloading __init__.
             torch.nn.Module.__init__(self)
@@ -396,14 +391,24 @@ def _build_borrowed_fairchem_model(
                 )
             return out
 
-    if isinstance(fairchem_cls, type):
-        sub_cls = type(
-            "_BorrowedFairChemModel",
-            (_BorrowedFairChemModel, fairchem_cls),
-            {},
-        )
-        return sub_cls()
-    return _BorrowedFairChemModel()
+    return type("_BorrowedFairChemModel", (_BorrowedBase, fairchem_cls), {})
+
+
+def _build_borrowed_fairchem_model(
+    *,
+    fairchem_cls: Any,
+    predictor: Any,
+    task_name: Any,
+    device: Any,
+    model_name: str | None = None,
+) -> Any:
+    """Instantiate a minimal ``ModelInterface`` wrapper around a live FairChem predictor."""
+    return _borrowed_fairchem_model_cls(fairchem_cls)(
+        predictor=predictor,
+        task_name=task_name,
+        device=device,
+        model_name=model_name,
+    )
 
 
 def try_extract_torchsim_model_from_uma_calculator(
@@ -446,7 +451,7 @@ def try_extract_torchsim_model_from_uma_calculator(
     model_name = (
         raw_model_name.strip()
         if isinstance(raw_model_name, str) and raw_model_name.strip()
-        else infer_uma_model_name_from_calculator(calculator)
+        else infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
     )
 
     try:

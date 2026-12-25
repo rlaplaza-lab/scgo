@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-import numbers
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, TypeAlias, TypeGuard
+from typing import Any, TypeAlias
 
 from ase import Atoms
 
+from scgo.cluster_adsorbate.helpers import (
+    is_int_not_bool,
+    parse_positive_fragment_lengths,
+    validate_anchor_index,
+    validate_bond_axis,
+)
 from scgo.constants import get_composition_counts
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
@@ -21,10 +26,6 @@ from scgo.utils.validation import validation_context_prefix
 
 AdsorbatesInput: TypeAlias = Atoms | list[Atoms] | tuple[Atoms, ...]  # noqa: UP040
 AdsorbateFragmentInput: TypeAlias = AdsorbatesInput  # noqa: UP040
-
-
-def _is_int_not_bool(value: object) -> TypeGuard[numbers.Integral]:
-    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
 
 
 def _is_nonempty_str(value: object) -> bool:
@@ -45,97 +46,56 @@ def _validate_adsorbate_fields(
 ) -> list[int] | None:
     """Validate ``AdsorbateDefinition`` fields; return normalized ``fragment_bond_axis``."""
     if strict_types:
-        if core_symbols is not None and not (
-            isinstance(core_symbols, list)
-            and all(_is_nonempty_str(s) for s in core_symbols)
+        for field_name, vals in (
+            ("core_symbols", core_symbols),
+            ("adsorbate_symbols", adsorbate_symbols),
         ):
-            raise SCGOValidationError(
-                f"{prefix}adsorbate_definition['core_symbols'] must be a list[str] of non-empty symbols."
-            )
-        if adsorbate_symbols is not None and not (
-            isinstance(adsorbate_symbols, list)
-            and all(_is_nonempty_str(s) for s in adsorbate_symbols)
-        ):
-            raise SCGOValidationError(
-                f"{prefix}adsorbate_definition['adsorbate_symbols'] must be a list[str] of non-empty symbols."
-            )
+            if vals is not None and not (
+                isinstance(vals, list) and all(_is_nonempty_str(s) for s in vals)
+            ):
+                raise SCGOValidationError(
+                    f"{prefix}adsorbate_definition[{field_name!r}] must be a list[str] of non-empty symbols."
+                )
 
     ads_len = len(adsorbate_symbols or [])
+    parsed_lengths: list[int] = []
     if adsorbate_fragment_lengths is not None:
-        if strict_types and not (
-            isinstance(adsorbate_fragment_lengths, list)
-            and all(_is_int_not_bool(x) for x in adsorbate_fragment_lengths)
-        ):
+        len_label = f"{prefix}adsorbate_definition['adsorbate_fragment_lengths']"
+        if strict_types and not isinstance(adsorbate_fragment_lengths, list):
+            raise SCGOValidationError(f"{len_label} must be a list[int].")
+        parsed_lengths = parse_positive_fragment_lengths(
+            adsorbate_fragment_lengths,
+            label=len_label,
+            allow_empty=True,
+            strict_types=strict_types,
+        )
+        if check_sum and parsed_lengths and sum(parsed_lengths) != ads_len:
             raise SCGOValidationError(
-                f"{prefix}adsorbate_definition['adsorbate_fragment_lengths'] must be a list[int]."
-            )
-        for item in adsorbate_fragment_lengths:
-            if _is_int_not_bool(item) and int(item) <= 0:
-                raise SCGOValidationError(
-                    f"{prefix}adsorbate_definition['adsorbate_fragment_lengths'] values must be positive."
-                )
-        if (
-            check_sum
-            and adsorbate_fragment_lengths
-            and sum(adsorbate_fragment_lengths) != ads_len
-        ):
-            raise SCGOValidationError(
-                f"{prefix}adsorbate_definition['adsorbate_fragment_lengths'] must sum to the "
-                f"adsorbate length ({ads_len}), got {sum(adsorbate_fragment_lengths)}."
+                f"{len_label} must sum to the adsorbate length ({ads_len}), "
+                f"got {sum(parsed_lengths)}."
             )
 
-    eff_lengths = (
-        list(adsorbate_fragment_lengths)
-        if adsorbate_fragment_lengths
-        else ([ads_len] if ads_len else [])
-    )
+    eff_lengths = parsed_lengths or ([ads_len] if ads_len else [])
     max_frag_len = max(eff_lengths) if eff_lengths else 0
 
-    if fragment_anchor_index is not None:
-        if strict_types and not _is_int_not_bool(fragment_anchor_index):
+    if fragment_anchor_index is not None and (
+        strict_types or is_int_not_bool(fragment_anchor_index)
+    ):
+        anchor_label = f"{prefix}adsorbate_definition['fragment_anchor_index']"
+        anchor_int = validate_anchor_index(fragment_anchor_index, label=anchor_label)
+        if check_bounds and eff_lengths and anchor_int >= max_frag_len:
             raise SCGOValidationError(
-                f"{prefix}adsorbate_definition['fragment_anchor_index'] must be int or omitted, "
-                f"got {fragment_anchor_index!r}."
+                f"{anchor_label}={fragment_anchor_index} is out of range for "
+                f"fragment lengths {eff_lengths}."
             )
-        if _is_int_not_bool(fragment_anchor_index):
-            anchor_int = int(fragment_anchor_index)
-            if anchor_int < 0:
-                raise SCGOValidationError(
-                    f"{prefix}adsorbate_definition['fragment_anchor_index'] must be non-negative, "
-                    f"got {fragment_anchor_index!r}."
-                )
-            if check_bounds and eff_lengths and anchor_int >= max_frag_len:
-                raise SCGOValidationError(
-                    f"{prefix}adsorbate_definition['fragment_anchor_index']={fragment_anchor_index} "
-                    f"is out of range for fragment lengths {eff_lengths}."
-                )
 
     if fragment_bond_axis is None:
         return None
-    if (
-        not isinstance(fragment_bond_axis, (list, tuple))
-        or len(fragment_bond_axis) != 2
-        or not all(_is_int_not_bool(x) for x in fragment_bond_axis)
-    ):
-        raise SCGOValidationError(
-            f"{prefix}adsorbate_definition['fragment_bond_axis'] must be a list or tuple "
-            f"of two int indices, got {fragment_bond_axis!r}."
-        )
-    ia, ja = int(fragment_bond_axis[0]), int(fragment_bond_axis[1])
-    if ia < 0 or ja < 0:
-        raise SCGOValidationError(
-            f"{prefix}adsorbate_definition['fragment_bond_axis'] indices must be "
-            f"non-negative, got {fragment_bond_axis!r}."
-        )
-    if ia == ja:
-        raise SCGOValidationError(
-            f"{prefix}adsorbate_definition['fragment_bond_axis'] must specify two "
-            f"distinct indices, got {fragment_bond_axis!r}."
-        )
+    axis_label = f"{prefix}adsorbate_definition['fragment_bond_axis']"
+    ia, ja = validate_bond_axis(fragment_bond_axis, label=axis_label)
     if check_bounds and eff_lengths and (ia >= max_frag_len or ja >= max_frag_len):
         raise SCGOValidationError(
-            f"{prefix}adsorbate_definition['fragment_bond_axis']={[ia, ja]!r} is out of "
-            f"range for fragment lengths {eff_lengths}."
+            f"{axis_label}={[ia, ja]!r} is out of range for fragment lengths {eff_lengths}."
         )
     return [ia, ja]
 
@@ -177,11 +137,11 @@ class AdsorbateDefinition:
             object.__setattr__(self, "adsorbate_symbols", list(self.adsorbate_symbols))
         if isinstance(self.adsorbate_fragment_lengths, (list, tuple)):
             lengths_copy = [
-                int(x) if _is_int_not_bool(x) else x
+                int(x) if is_int_not_bool(x) else x
                 for x in self.adsorbate_fragment_lengths
             ]
             object.__setattr__(self, "adsorbate_fragment_lengths", lengths_copy)
-        if _is_int_not_bool(self.fragment_anchor_index):
+        if is_int_not_bool(self.fragment_anchor_index):
             object.__setattr__(
                 self, "fragment_anchor_index", int(self.fragment_anchor_index)
             )
@@ -541,8 +501,6 @@ def resolve_adsorbate_fragments(
     context: str = "",
 ) -> list[Atoms]:
     """Normalize fragment templates and validate them against the adsorbate definition."""
-    from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
-
     prefix = validation_context_prefix(context)
     if templates is None:
         raise SCGOValidationError(

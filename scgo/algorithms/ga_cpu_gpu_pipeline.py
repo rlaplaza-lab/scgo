@@ -70,13 +70,6 @@ class GpuRelaxResult:
     t_end: float = 0.0
 
 
-class _ConditionDeque(deque):  # type: ignore[type-arg]
-    """Deque with Queue-compatible ``empty()`` inspection helper."""
-
-    def empty(self) -> bool:
-        return len(self) == 0
-
-
 class GpuRelaxWorker:
     """Thread that owns ``relaxer.relax_batch`` calls for one GA run."""
 
@@ -94,8 +87,8 @@ class GpuRelaxWorker:
         self._relaxer = relaxer
         self._max_pending = max_pending
         self._cond = threading.Condition()
-        self._jobs: _ConditionDeque = _ConditionDeque()
-        self._results: _ConditionDeque = _ConditionDeque()
+        self._jobs: deque[Any] = deque()
+        self._results: deque[GpuRelaxResult] = deque()
         self._dead = False
         self._thread: threading.Thread | None = None
 

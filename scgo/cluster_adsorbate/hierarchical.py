@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any, cast
 
 from ase import Atoms
 from numpy.random import Generator
@@ -29,6 +30,7 @@ from scgo.initialization import (
 )
 from scgo.initialization._batch_runner import (
     emit_site_init_diagnostics,
+    run_indexed_tasks,
     validate_fixed_core_symbols,
 )
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
@@ -42,10 +44,102 @@ from scgo.utils.combine_atoms import (
 )
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
+from scgo.utils.parallel_workers import resolve_n_jobs
 from scgo.utils.rng_helpers import create_child_rng
-from scgo.utils.site_counts import record_site_types, stamp_site_metadata
+from scgo.utils.site_counts import (
+    record_atoms_site_types,
+    record_site_types,
+    stamp_site_metadata,
+)
 
 logger = get_logger(__name__)
+
+
+def run_core_seeded_fragment_batch(
+    *,
+    n_structures: int,
+    rng: Generator,
+    fixed_core: Atoms | None,
+    sites_per_core: int,
+    build_initial_cores: Callable[[int], list[Atoms]],
+    place_on_core: Callable[
+        [Atoms, Generator, dict[str, int] | None, bool], Atoms | None
+    ],
+    build_fresh_core: Callable[[int, Generator], Atoms | None],
+    max_extra_cores: int,
+    n_jobs: int | None = 1,
+    batch_site_counts: dict[str, int] | None = None,
+    thread_name_prefix: str = "scgo_batch",
+    failure_context: str = "place fragment(s) on seeded core(s)",
+    error_message_fn: Callable[[int, int], str] | None = None,
+) -> list[Atoms]:
+    """Shared core-seeded / multi-site / fresh-core-retry batch placement engine.
+
+    Used by both gas-phase :func:`build_hierarchical_core_fragment_cluster_batch`
+    and surface :func:`~scgo.surface.deposition.create_deposited_cluster_batch`.
+    """
+    if n_structures <= 0:
+        return []
+
+    if fixed_core is not None:
+        seeded_cores = [copy_atoms(fixed_core) for _ in range(n_structures)]
+    else:
+        sites_k = max(1, int(sites_per_core))
+        n_unique = max(1, (n_structures + sites_k - 1) // sites_k)
+        unique_cores = build_initial_cores(n_unique)
+        seeded_cores = [copy_atoms(c) for c in unique_cores for _ in range(sites_k)][
+            :n_structures
+        ]
+
+    eff_jobs = resolve_n_jobs(n_jobs)
+    worker_sc = (
+        dict(batch_site_counts)
+        if (eff_jobs > 1 and batch_site_counts is not None)
+        else batch_site_counts
+    )
+
+    def _place_slot(_idx: int, item: tuple[Atoms, Generator]) -> Atoms | None:
+        return place_on_core(item[0], item[1], worker_sc, eff_jobs == 1)
+
+    results = run_indexed_tasks(
+        [(core, create_child_rng(rng)) for core in seeded_cores],
+        _place_slot,
+        n_jobs=eff_jobs,
+        thread_name_prefix=thread_name_prefix,
+        failure_context=failure_context,
+    )
+    if eff_jobs > 1 and batch_site_counts is not None:
+        for item in results:
+            if item is not None:
+                record_atoms_site_types(batch_site_counts, item)
+
+    if fixed_core is None and max_extra_cores > 0:
+        extra_used = 0
+        for idx, item in enumerate(results):
+            if item is not None:
+                continue
+            while extra_used < max_extra_cores:
+                fresh = build_fresh_core(extra_used, rng)
+                extra_used += 1
+                if fresh is None:
+                    continue
+                placed = place_on_core(fresh, rng, batch_site_counts, True)
+                if placed is not None:
+                    results[idx] = placed
+                    break
+
+    completed = sum(1 for item in results if item is not None)
+    if completed < n_structures:
+        msg = (
+            error_message_fn(completed, n_structures)
+            if error_message_fn is not None
+            else (
+                f"Could only generate {completed} of {n_structures} structures "
+                "on seeded core(s)."
+            )
+        )
+        raise SCGORuntimeError(msg)
+    return cast(list[Atoms], results)
 
 
 def _place_fragments_on_core(
@@ -228,7 +322,7 @@ def build_hierarchical_core_fragment_cluster(
         if fixed_core is not None
         else max_placement_attempts
     )
-    for _ in range(outer_attempts):
+    for attempt in range(outer_attempts):
         if fixed_core is not None:
             core = copy_atoms(fixed_core)
         else:
@@ -240,7 +334,7 @@ def build_hierarchical_core_fragment_cluster(
                 mode=init_mode,
                 plan=plan,
                 allocation=allocation,
-                emit_diagnostics=emit_diagnostics,
+                emit_diagnostics=(emit_diagnostics and attempt == 0),
                 verbosity=verbosity,
                 target_point_group=target_point_group,
                 symmetry_tol=symmetry_tol,
@@ -316,6 +410,9 @@ def build_hierarchical_core_fragment_cluster_batch(
     Raises:
         SCGORuntimeError: If fewer than ``n_structures`` structures can be built.
     """
+    if n_structures <= 0:
+        return []
+
     core_list = [str(s) for s in adsorbate_definition.core_symbols]
     fragments = resolve_adsorbate_fragments(
         fragment_templates,
@@ -324,7 +421,6 @@ def build_hierarchical_core_fragment_cluster_batch(
     )
 
     if not core_list:
-        # No metal core: place fragments directly (no DB discovery involved).
         out: list[Atoms] = []
         for _ in range(n_structures):
             combined = build_adsorbate_only_cluster(
@@ -345,115 +441,101 @@ def build_hierarchical_core_fragment_cluster_batch(
 
     ca = resolve_cluster_adsorbate_config(cluster_adsorbate_config)
     anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(adsorbate_definition)
-
     reset_init_diagnostics()
     if fixed_core is not None:
         validate_fixed_core_symbols(fixed_core, core_list)
-        cores = [copy_atoms(fixed_core) for _ in range(n_structures)]
-    else:
-        sites_k = max(1, int(sites_per_core))
-        n_unique_cores = max(1, (n_structures + sites_k - 1) // sites_k)
-        if plan is None:
-            plan = plan_batch_initialization(
-                core_list,
-                n_unique_cores,
-                rng,
-                vacuum=cluster_init_vacuum,
-                previous_search_glob=previous_search_glob,
-                mode=init_mode,
-                target_point_group=target_point_group,
-                symmetry_tol=symmetry_tol,
-                symmetry_rmsd_max=symmetry_rmsd_max,
-                verbosity=verbosity,
-            )
-        unique_cores = create_initial_cluster_batch(
-            composition=list(core_list),
-            n_structures=n_unique_cores,
-            rng=rng,
-            vacuum=cluster_init_vacuum,
-            previous_search_glob=previous_search_glob,
-            mode=init_mode,
-            n_jobs=n_jobs,
-            plan=plan,
-            emit_diagnostics=False,
-            verbosity=verbosity,
-            target_point_group=target_point_group,
-            symmetry_tol=symmetry_tol,
-            symmetry_rmsd_max=symmetry_rmsd_max,
-        )
-        cores = [copy_atoms(c) for c in unique_cores for _ in range(sites_k)][
-            :n_structures
-        ]
 
-    results: list[Atoms] = []
-    placement_rng = create_child_rng(rng)
+    active_plan = plan
+    core_kw: dict[str, Any] = {
+        "vacuum": cluster_init_vacuum,
+        "previous_search_glob": previous_search_glob,
+        "mode": init_mode,
+        "target_point_group": target_point_group,
+        "symmetry_tol": symmetry_tol,
+        "symmetry_rmsd_max": symmetry_rmsd_max,
+        "verbosity": verbosity,
+    }
+
+    def _build_initial_cores(n_unique: int) -> list[Atoms]:
+        nonlocal active_plan
+        if active_plan is None:
+            active_plan = plan_batch_initialization(core_list, n_unique, rng, **core_kw)
+        raw_cores = create_initial_cluster_batch(
+            composition=list(core_list),
+            n_structures=n_unique,
+            rng=rng,
+            n_jobs=n_jobs,
+            plan=active_plan,
+            emit_diagnostics=False,
+            **core_kw,
+        )
+        return [reorder_cluster_to_composition(c, core_list) for c in raw_cores]
+
+    def _build_fresh_core(extra_idx: int, local_rng: Generator) -> Atoms:
+        if active_plan is None:
+            raise SCGORuntimeError(
+                "build_hierarchical_core_fragment_cluster_batch: missing "
+                "BatchInitPlan during fresh-core retry."
+            )
+        core = create_initial_cluster(
+            list(core_list),
+            rng=local_rng,
+            plan=active_plan,
+            allocation=active_plan.allocation_for(extra_idx),
+            emit_diagnostics=False,
+            **core_kw,
+        )
+        return reorder_cluster_to_composition(core, core_list)
+
     attempts = max(1, int(max_placement_attempts))
     per_slot_retries = min(attempts, 8) if fixed_core is not None else 1
-    extra_cores = 0
     max_extra_cores = (
         0
         if fixed_core is not None
         else max(0, min(attempts - 1, max(4, min(32, n_structures * 2))))
     )
-    core_iter = iter(cores)
-    while len(results) < n_structures:
-        core_opt: Atoms | None = next(core_iter, None)
-        if core_opt is None:
-            if extra_cores >= max_extra_cores:
-                break
-            if plan is None:
-                raise SCGORuntimeError(
-                    "build_hierarchical_core_fragment_cluster_batch: missing "
-                    "BatchInitPlan during fresh-core retry."
-                )
-            core = create_initial_cluster(
-                list(core_list),
-                rng=placement_rng,
-                vacuum=cluster_init_vacuum,
-                previous_search_glob=previous_search_glob,
-                mode=init_mode,
-                plan=plan,
-                allocation=plan.allocation_for(extra_cores),
-                emit_diagnostics=False,
-                verbosity=verbosity,
-                target_point_group=target_point_group,
-                symmetry_tol=symmetry_tol,
-                symmetry_rmsd_max=symmetry_rmsd_max,
-            )
-            extra_cores += 1
-        else:
-            core = core_opt
-        if fixed_core is None:
-            core = reorder_cluster_to_composition(core, core_list)
-        placed = None
+
+    def _place_on_core(
+        base_core: Atoms,
+        local_rng: Generator,
+        sc_arg: dict[str, int] | None,
+        record_counts: bool,
+    ) -> Atoms | None:
         for _ in range(per_slot_retries):
             placed = _place_fragments_on_core(
-                copy_atoms(core) if fixed_core is not None else core,
+                copy_atoms(base_core) if fixed_core is not None else base_core,
                 fragments,
-                placement_rng,
+                local_rng,
                 ca,
                 anchor,
                 bond_axis,
-                batch_site_counts,
+                sc_arg,
                 target_point_group=target_point_group,
                 symmetry_tol=symmetry_tol,
             )
             if placed is not None:
-                break
-        if placed is None:
-            if fixed_core is not None:
-                break
-            continue
-        combined, site_types = placed
-        record_site_types(batch_site_counts, site_types)
-        results.append(combined)
+                combined, site_types = placed
+                if record_counts:
+                    record_site_types(sc_arg, site_types)
+                return combined
+        return None
 
-    if len(results) < n_structures:
-        raise SCGORuntimeError(
+    results = run_core_seeded_fragment_batch(
+        n_structures=n_structures,
+        rng=rng,
+        fixed_core=fixed_core,
+        sites_per_core=sites_per_core,
+        build_initial_cores=_build_initial_cores,
+        place_on_core=_place_on_core,
+        build_fresh_core=_build_fresh_core,
+        max_extra_cores=max_extra_cores,
+        n_jobs=1,
+        batch_site_counts=batch_site_counts,
+        error_message_fn=lambda got, target: (
             "build_hierarchical_core_fragment_cluster_batch: could only place "
-            f"{len(results)} of {n_structures} structures after retries; increase "
+            f"{got} of {target} structures after retries; increase "
             "max_placement_attempts or relax ClusterAdsorbateConfig."
-        )
-
+        ),
+    )
     emit_site_init_diagnostics(n_structures, batch_site_counts, verbosity=verbosity)
     return results

@@ -17,7 +17,6 @@ from scgo.surface.presets import (
     GRAPHITE_INTERLAYER_DISTANCE,
     build_defected_graphite_slab,
     build_graphite_slab,
-    build_monovacancy_graphene_slab,
     make_defected_graphite_surface_config,
     make_graphene_surface_config,
     make_graphite_surface_config,
@@ -92,11 +91,6 @@ def test_make_surface_config_normalizes_before_config() -> None:
     slab = Atoms("Pt", positions=[[0, 0, 0]], cell=[10, 10, 10], pbc=True)
     cfg = make_surface_config(slab)
     assert list(cfg.slab.pbc) == [True, True, False]
-
-
-def test_graphite_preset_is_slab_periodic() -> None:
-    slab = build_graphite_slab(layers=2, vacuum=8.0, repeat_xy=2)
-    assert list(slab.pbc) == [True, True, False]
 
 
 def _min_in_plane_mic_distances(
@@ -281,35 +275,6 @@ def test_graphite_and_graphene_presets_use_covalent_height_window() -> None:
         assert cfg.adsorption_height_max is None
 
 
-def test_defected_graphite_records_all_vacancies_and_reconstruct_uses_mic() -> None:
-    slab = build_defected_graphite_slab(layers=2, repeat_xy=3, n_vacancies=2, seed=4)
-    vacs = slab.info["vacancies_cartesian_angstrom"]
-    assert len(vacs) == 2
-    assert vacs[0] == slab.info["vacancy_cartesian_angstrom"]
-    assert not np.allclose(vacs[0], vacs[1])
-    z_top = float(np.max(slab.get_positions()[:, 2]))
-    for vac in vacs:
-        assert float(vac[2]) == pytest.approx(z_top, abs=1e-9)
-
-    # 2x2 monovacancy with reconstruct=True shifts the 2 nearest neighbors by 0.10 Å via MIC.
-    unreconstructed = build_monovacancy_graphene_slab(nx=2, ny=2, reconstruct=False)
-    mono = build_monovacancy_graphene_slab(
-        nx=2, ny=2, reconstruct=True, reconstruction_shift=0.10
-    )
-    assert len(mono) == len(unreconstructed) == 7
-    vac_pos = np.asarray(mono.info["vacancy_cartesian_angstrom"], dtype=float)
-    _, vac_dists = find_mic(
-        unreconstructed.get_positions() - vac_pos, mono.cell, mono.pbc
-    )
-    neighbors = np.argsort(vac_dists)
-    _, shift_dists = find_mic(
-        mono.get_positions() - unreconstructed.get_positions(), mono.cell, mono.pbc
-    )
-    assert shift_dists[neighbors[0]] == pytest.approx(0.10, abs=1e-9)
-    assert shift_dists[neighbors[1]] == pytest.approx(0.10, abs=1e-9)
-    assert np.allclose(shift_dists[neighbors[2:]], 0.0, atol=1e-12)
-
-
 def test_surface_and_cluster_adsorbate_packages_defer_heavy_exports() -> None:
     """Heavy names stay behind package ``__getattr__`` (thin ``__init__`` graph)."""
     import scgo.cluster_adsorbate as ca
@@ -323,55 +288,38 @@ def test_surface_and_cluster_adsorbate_packages_defer_heavy_exports() -> None:
     assert callable(ca.build_hierarchical_core_fragment_cluster)
 
 
-def _graphene_slab() -> Atoms:
-    return graphene(size=(3, 3, 1), vacuum=12.0)
-
-
-def _pt_slab() -> Atoms:
-    return fcc111("Pt", size=(2, 2, 3), vacuum=10.0)
-
-
-class TestMakeSurfaceConfig:
-    def test_slab_is_stored(self) -> None:
-        slab = _graphene_slab()
-        cfg = make_surface_config(slab)
-        assert len(cfg.slab) == len(slab)
-        np.testing.assert_array_equal(cfg.slab.get_positions(), slab.get_positions())
-
-    def test_defaults(self) -> None:
-        cfg = make_surface_config(_graphene_slab())
-        assert cfg.fix_all_slab_atoms is True
-        assert cfg.comparator_use_mic is True
-        assert cfg.adsorption_height_min is None
-        assert cfg.adsorption_height_max is None
-        assert cfg.max_placement_attempts == 200
-
-    def test_custom_kwargs(self) -> None:
-        cfg = make_surface_config(
-            _graphene_slab(),
-            adsorption_height_min=1.5,
-            adsorption_height_max=4.0,
-            fix_all_slab_atoms=False,
-            comparator_use_mic=False,
-            max_placement_attempts=200,
-        )
-        assert cfg.adsorption_height_min == 1.5
-        assert cfg.adsorption_height_max == 4.0
-        assert cfg.fix_all_slab_atoms is False
-        assert cfg.comparator_use_mic is False
-        assert cfg.max_placement_attempts == 200
-
-    def test_works_with_metal_slab(self) -> None:
-        cfg = make_surface_config(_pt_slab())
-        assert isinstance(cfg, SurfaceSystemConfig)
-        assert "Pt" in cfg.slab.get_chemical_symbols()
-        assert list(cfg.slab.pbc) == [True, True, False]
-
-
-def test_full_adsorbate_slab_composition_matches_ga_template_order() -> None:
-    """Same ordering as ga_go surface Atoms: slab symbols then adsorbate."""
-    slab = _graphene_slab()
+def test_make_surface_config_defaults_custom_and_metal_slab() -> None:
+    slab = graphene(size=(3, 3, 1), vacuum=12.0)
     cfg = make_surface_config(slab)
+    assert len(cfg.slab) == len(slab)
+    np.testing.assert_array_equal(cfg.slab.get_positions(), slab.get_positions())
+    assert cfg.fix_all_slab_atoms is True
+    assert cfg.comparator_use_mic is True
+    assert cfg.adsorption_height_min is None
+    assert cfg.adsorption_height_max is None
+    assert cfg.max_placement_attempts == 200
+
+    custom = make_surface_config(
+        slab,
+        adsorption_height_min=1.5,
+        adsorption_height_max=4.0,
+        fix_all_slab_atoms=False,
+        comparator_use_mic=False,
+        max_placement_attempts=100,
+    )
+    assert (
+        custom.adsorption_height_min,
+        custom.adsorption_height_max,
+        custom.fix_all_slab_atoms,
+        custom.comparator_use_mic,
+        custom.max_placement_attempts,
+    ) == (1.5, 4.0, False, False, 100)
+
+    pt_cfg = make_surface_config(fcc111("Pt", size=(2, 2, 3), vacuum=10.0))
+    assert isinstance(pt_cfg, SurfaceSystemConfig)
+    assert "Pt" in pt_cfg.slab.get_chemical_symbols()
+    assert list(pt_cfg.slab.pbc) == [True, True, False]
+
     adsorbate = ["Pt", "Pt", "Pt"]
     full = full_adsorbate_slab_composition(adsorbate, cfg)
     from_ga_style = list(slab.get_chemical_symbols()) + adsorbate

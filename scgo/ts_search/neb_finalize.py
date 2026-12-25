@@ -14,9 +14,7 @@ from ase.calculators.calculator import (
 )
 from ase.constraints import FixBondLengths
 
-from scgo.constants import (
-    MAX_SPURIOUS_NEB_BARRIER_EV as MAX_SPURIOUS_NEB_BARRIER_EV,
-)
+from scgo.constants import MAX_SPURIOUS_NEB_BARRIER_EV
 from scgo.exceptions import (
     SCGOConfigurationError,
     SCGONotImplementedError,
@@ -75,6 +73,21 @@ _HESSIAN_RECOVERABLE_ERRORS: tuple[type[Exception], ...] = (
     ValueError,
     OSError,
 )
+
+_MECH_KWARG_DEFAULTS: dict[str, Any] = {
+    "system_type": None,
+    "n_slab": 0,
+    "n_core_mobile": None,
+    "n_adsorbate_mobile": None,
+    "use_mic": False,
+    "max_lattice_shift": 1,
+    "ts_target_mode": "any",
+    "freeze_core_geometry": False,
+    "pair_core_rms_min": None,
+    "pair_core_rms_max": None,
+    "pair_ads_hop_min": None,
+    "pair_ads_hop_max": None,
+}
 
 
 def _is_torchsim_band_unusable(out: Any) -> tuple[bool, str | None, bool]:
@@ -460,59 +473,33 @@ def _finalize_neb_result(
     with a small mobile set.
 
     Raises:
-        SCGORuntimeError: If an endpoint energy is missing, or if no image energy
-            could be read.
+        SCGORuntimeError: If no image energy could be read.
     """
-
-    def _opt(val: Any, attr: str, default: Any) -> Any:
-        if not isinstance(val, _Unset):
-            return val
-        return getattr(neb_cfg, attr) if neb_cfg is not None else default
-
-    eff_max_spurious_barrier: float | None = _opt(
-        max_spurious_barrier, "neb_max_spurious_barrier", MAX_SPURIOUS_NEB_BARRIER_EV
-    )
-    eff_n_slab = int(_opt(n_slab, "n_slab", 0))
-    eff_connectivity_factor: (
-        ConnectivityFactorInput | NormalizedConnectivityFactor | None
-    ) = _opt(connectivity_factor, "connectivity_factor", None)
-    mech_kwargs: dict[str, Any] = (
+    local_vars = locals()
+    mech_kwargs = (
         neb_cfg.to_mechanism_kwargs()
         if neb_cfg is not None
-        else {
-            "system_type": None,
-            "n_slab": 0,
-            "n_core_mobile": None,
-            "n_adsorbate_mobile": None,
-            "use_mic": False,
-            "max_lattice_shift": 1,
-            "ts_target_mode": "any",
-            "freeze_core_geometry": False,
-            "pair_core_rms_min": None,
-            "pair_core_rms_max": None,
-            "pair_ads_hop_min": None,
-            "pair_ads_hop_max": None,
-        }
+        else dict(_MECH_KWARG_DEFAULTS)
     )
-    mech_kwargs.update(
-        {
-            m_key: m_val
-            for m_key, m_val in (
-                ("system_type", system_type),
-                ("n_slab", n_slab),
-                ("n_core_mobile", n_core_mobile),
-                ("n_adsorbate_mobile", n_adsorbate_mobile),
-                ("use_mic", use_mic),
-                ("max_lattice_shift", max_lattice_shift),
-                ("ts_target_mode", ts_target_mode),
-                ("freeze_core_geometry", freeze_core_geometry),
-                ("pair_core_rms_min", pair_core_rms_min),
-                ("pair_core_rms_max", pair_core_rms_max),
-                ("pair_ads_hop_min", pair_ads_hop_min),
-                ("pair_ads_hop_max", pair_ads_hop_max),
-            )
-            if not isinstance(m_val, _Unset)
-        }
+    for k in _MECH_KWARG_DEFAULTS:
+        if not isinstance(local_vars[k], _Unset):
+            mech_kwargs[k] = local_vars[k]
+    eff_n_slab = int(mech_kwargs["n_slab"])
+    eff_max_spurious_barrier: float | None = (
+        max_spurious_barrier
+        if not isinstance(max_spurious_barrier, _Unset)
+        else (
+            neb_cfg.neb_max_spurious_barrier
+            if neb_cfg is not None
+            else MAX_SPURIOUS_NEB_BARRIER_EV
+        )
+    )
+    eff_connectivity_factor: (
+        ConnectivityFactorInput | NormalizedConnectivityFactor | None
+    ) = (
+        connectivity_factor
+        if not isinstance(connectivity_factor, _Unset)
+        else (neb_cfg.connectivity_factor if neb_cfg is not None else None)
     )
     eff_require_first_order_saddle, eff_hessian_max_mobile = _resolve_saddle_gate_opts(
         neb_cfg, require_first_order_saddle, hessian_max_mobile
@@ -546,12 +533,6 @@ def _finalize_neb_result(
         for key in TS_MECHANISM_KEYS:
             result[key] = None
         return
-
-    if result.get("reactant_energy") is None or result.get("product_energy") is None:
-        raise SCGORuntimeError(
-            f"Missing endpoint energies after NEB for pair {pair_id}: "
-            f"reactant={result.get('reactant_energy')}, product={result.get('product_energy')}"
-        )
 
     # Use band endpoint energies consistently so TS and endpoint energies come
     # from the same calculator/precision (avoiding float64-GO vs float32-NEB drift).

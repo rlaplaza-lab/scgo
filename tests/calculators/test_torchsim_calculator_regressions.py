@@ -197,21 +197,35 @@ def test_vram_autocalibration_reprobes_when_incoming_batch_grows_past_clamp(
     calls: list[int] = []
 
     def _fake_calibrate(
+        _ts_mod: Any,
+        _device: Any,
+        _dtype: Any,
         system_in: Any,
         model: Any,
         *,
         probe_cap: int,
         memory_scales_with: str,
         cutoff: float,
+        max_memory_padding: float,
+        target_vram_fraction: float,
     ) -> tuple[float, int | None, float]:
-        _ = model, probe_cap, memory_scales_with, cutoff
+        _ = (
+            model,
+            probe_cap,
+            memory_scales_with,
+            cutoff,
+            max_memory_padding,
+            target_vram_fraction,
+        )
         n_grp = len(system_in)
         calls.append(n_grp)
         if n_grp == 1:
             return (4.0, 1, 4.0)
         return (180.0, None, 4.0)
 
-    monkeypatch.setattr(relaxer, "_calibrate_vram_with_meta", _fake_calibrate)
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.calibrate_vram_with_meta", _fake_calibrate
+    )
 
     batcher = _FakeBatcher()
     one_item = [Atoms("Pt4", positions=np.zeros((4, 3)))]
@@ -239,7 +253,10 @@ def test_vram_autocalibration_reprobes_when_incoming_batch_grows_past_clamp(
 
     # Denser incoming group (e.g. contracted Stage-2 NEB band) exceeding the
     # cached scaler triggers a proactive re-probe instead of a max_metric crash.
-    monkeypatch.setattr(relaxer, "_max_incoming_group_scaler", lambda *_a, **_k: 220.0)
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.max_incoming_group_scaler",
+        lambda *_a, **_k: 220.0,
+    )
     relaxer._maybe_calibrate_batcher_vram(
         batcher, one_item, relaxer.model, probe_cap=200
     )

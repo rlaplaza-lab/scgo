@@ -60,7 +60,9 @@ from scgo.algorithms.search_context import (
     _restore_frozen_core_frame,
     collect_run_minima,
     emit_search_timing,
+    is_failed_relaxation,
     log_early_stopping_info,
+    resolve_auto_relax_budget,
     resolve_run_uniqueness_comparator,
     select_population_class,
     setup_diversity_scorer,
@@ -102,6 +104,13 @@ from scgo.constants import (
     DEFAULT_DIVERSITY_MAX_REFERENCES,
     DEFAULT_DIVERSITY_UPDATE_INTERVAL,
     DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+    DEFAULT_GA_EARLY_STOPPING_NITER,
+    DEFAULT_GA_MAX_MUTATION_PROBABILITY,
+    DEFAULT_GA_MUTATION_PROBABILITY,
+    DEFAULT_GA_OFFSPRING_FRACTION,
+    DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+    DEFAULT_GA_STAGNATION_TRIGGER,
     DEFAULT_LOCAL_RELAX_STEPS,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
@@ -358,9 +367,7 @@ def _resolve_frozen_core_template(
             adsorbate_fragment_templates=None,
         )
         [(e_bare, relaxed_bare)] = active_relaxer.relax_batch([prepared_bare])
-        if is_penalty_energy(float(e_bare)) or not bool(
-            np.all(np.isfinite(relaxed_bare.get_positions()))
-        ):
+        if is_failed_relaxation(e_bare, relaxed_bare):
             raise SCGORuntimeError(
                 "freeze_core_geometry=True failed to relax bare core template "
                 f"(energy={e_bare!r})."
@@ -370,9 +377,7 @@ def _resolve_frozen_core_template(
     bare_gas = create_initial_cluster(core_symbols, vacuum=vacuum, rng=rng, verbosity=0)
     bare_gas = reorder_cluster_to_composition(bare_gas, core_symbols)
     [(e_gas, relaxed_gas)] = active_relaxer.relax_batch([bare_gas])
-    if is_penalty_energy(float(e_gas)) or not bool(
-        np.all(np.isfinite(relaxed_gas.get_positions()))
-    ):
+    if is_failed_relaxation(e_gas, relaxed_gas):
         raise SCGORuntimeError(
             "freeze_core_geometry=True failed to relax bare core template "
             f"(energy={e_gas!r})."
@@ -660,7 +665,7 @@ def _build_offspring_worker(
             mutation_trials = []
             mutation_requested = False
     crossover_prefiltered = False
-    if not mutation_applied:
+    if child is None:
         crossover_t0 = perf_counter()
         child, desc = local_pairing.get_new_individual([a1_full, a2_full])
         crossover_s = perf_counter() - crossover_t0
@@ -707,8 +712,6 @@ def _build_offspring_worker(
                 child = mutated
                 mutation_applied = True
                 mutation_operator = mutation_trials[-1]
-    if child is None:
-        return _outcome(None, None, "pairing_failed", applied=False, requested=False)
     if mutation_applied or not crossover_prefiltered:
         _enforce_frozen_geometries(child)
         if ctx.fast_prefilter_enabled and fails_fast_geometric_prefilter(
@@ -809,14 +812,14 @@ class GAWriteContext:
     surface_mode: bool
     surface_config: SurfaceSystemConfig | None
     validation: StructureValidationPolicy
+    static_metadata_extras: dict[str, Any]
+    static_fix_atoms_indices: list[int]
+    static_fix_bond_lengths_pairs: list[list[int]] | None = None
     freeze_adsorbate_internal_geometry: bool = False
     freeze_core_geometry: bool = False
     adsorbate_fragment_templates: AdsorbateFragmentInput | None = None
     fitness_strategy: str = "low_energy"
     diversity_scorer: Any | None = None
-    static_metadata_extras: dict[str, Any] | None = None
-    static_fix_atoms_indices: list[int] | None = None
-    static_fix_bond_lengths_pairs: list[list[int]] | None = None
 
 
 def _precompute_static_constraint_lists(
@@ -916,6 +919,11 @@ def _build_ga_write_context(
         adsorbate_definition=adsorbate_definition,
         adsorbate_fragment_templates=adsorbate_fragment_templates,
     )
+    eff_validation = (
+        replace(validation, n_slab_deposit=n_frozen_prefix)
+        if get_system_policy(system_type).slab_is_search_target
+        else validation
+    )
     return GAWriteContext(
         n_slab=n_slab,
         n_frozen_prefix=n_frozen_prefix,
@@ -924,15 +932,15 @@ def _build_ga_write_context(
         system_type=system_type,
         surface_mode=eff_surface_mode,
         surface_config=surface_config,
-        validation=validation,
+        validation=eff_validation,
+        static_metadata_extras=static_meta,
+        static_fix_atoms_indices=static_fix_atoms,
+        static_fix_bond_lengths_pairs=static_fix_bonds,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
         freeze_core_geometry=freeze_core_geometry,
         adsorbate_fragment_templates=adsorbate_fragment_templates,
         fitness_strategy=fitness_strategy,
         diversity_scorer=diversity_scorer,
-        static_metadata_extras=static_meta,
-        static_fix_atoms_indices=static_fix_atoms,
-        static_fix_bond_lengths_pairs=static_fix_bonds,
     )
 
 
@@ -1007,11 +1015,6 @@ def _write_relaxed_candidate(
             ctx.adsorbate_definition,
             ctx.system_type,
         )
-    deposit = (
-        ctx.n_frozen_prefix
-        if get_system_policy(ctx.system_type).slab_is_search_target
-        else None
-    )
     if relaxed.constraints:
         # ASE DB cannot round-trip PointGroupProjection; relaxers re-attach it.
         kept = [
@@ -1029,7 +1032,7 @@ def _write_relaxed_candidate(
             system_type=ctx.system_type,
             surface_config=ctx.surface_config,
             adsorbate_definition=ctx.adsorbate_definition,
-            validation=replace(ctx.validation, n_slab_deposit=deposit),
+            validation=ctx.validation,
             preserve_frame=ctx.freeze_core_geometry,
         )
     )
@@ -1044,55 +1047,34 @@ def _write_relaxed_candidate(
         )
 
     constraint_lists = extract_constraint_index_lists(relaxed)
-    fix_atoms_indices = constraint_lists["fix_atoms_indices"]
+    fix_atoms_indices = (
+        constraint_lists["fix_atoms_indices"] or ctx.static_fix_atoms_indices
+    )
     fix_bond_lengths_pairs = constraint_lists["fix_bond_lengths_pairs"]
-    if not fix_atoms_indices and ctx.static_fix_atoms_indices is not None:
-        fix_atoms_indices = ctx.static_fix_atoms_indices
-    if not fix_bond_lengths_pairs and ctx.static_fix_bond_lengths_pairs is not None:
-        fix_bond_lengths_pairs = ctx.static_fix_bond_lengths_pairs
-    need_fix_atoms = (
-        (ctx.surface_mode or ctx.freeze_core_geometry)
-        and not fix_atoms_indices
-        and ctx.static_fix_atoms_indices is None
-    )
-    need_fix_bonds = (
-        ctx.freeze_adsorbate_internal_geometry
-        and not fix_bond_lengths_pairs
-        and ctx.static_fix_bond_lengths_pairs is None
-    )
-    if need_fix_atoms or need_fix_bonds:
-        derived = prepare_atoms_for_local_relax(
-            original,
-            surface_mode=ctx.surface_mode,
-            surface_config=ctx.surface_config,
-            n_slab=ctx.n_slab,
-            freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
-            freeze_core_geometry=ctx.freeze_core_geometry,
-            adsorbate_definition=ctx.adsorbate_definition,
-            adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
-        )
-        derived_lists = extract_constraint_index_lists(derived)
-        if need_fix_atoms:
-            fix_atoms_indices = derived_lists["fix_atoms_indices"]
-        if need_fix_bonds:
-            fix_bond_lengths_pairs = derived_lists["fix_bond_lengths_pairs"]
-    if ctx.static_metadata_extras is not None:
-        extra: dict[str, Any] = dict(ctx.static_metadata_extras)
-        extra["fix_atoms_indices_json"] = [int(i) for i in fix_atoms_indices]
-        extra["fix_bond_lengths_pairs_json"] = [
+    if not fix_bond_lengths_pairs:
+        if ctx.static_fix_bond_lengths_pairs is not None:
+            fix_bond_lengths_pairs = ctx.static_fix_bond_lengths_pairs
+        elif ctx.freeze_adsorbate_internal_geometry:
+            derived = prepare_atoms_for_local_relax(
+                original,
+                surface_mode=ctx.surface_mode,
+                surface_config=ctx.surface_config,
+                n_slab=ctx.n_slab,
+                freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
+                freeze_core_geometry=ctx.freeze_core_geometry,
+                adsorbate_definition=ctx.adsorbate_definition,
+                adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
+            )
+            fix_bond_lengths_pairs = extract_constraint_index_lists(derived)[
+                "fix_bond_lengths_pairs"
+            ]
+    extra: dict[str, Any] = {
+        **ctx.static_metadata_extras,
+        "fix_atoms_indices_json": [int(i) for i in fix_atoms_indices],
+        "fix_bond_lengths_pairs_json": [
             [int(a), int(b)] for a, b in fix_bond_lengths_pairs
-        ]
-    else:
-        comp_meta = list(ctx.composition) if ctx.composition is not None else []
-        extra = ga_run_metadata_extras(
-            ctx.surface_config,
-            ctx.n_slab,
-            ctx.system_type,
-            comp_meta,
-            adsorbate_definition=ctx.adsorbate_definition,
-            fix_atoms_indices=fix_atoms_indices,
-            fix_bond_lengths_pairs=fix_bond_lengths_pairs,
-        )
+        ],
+    }
     eff_generation = (
         generation
         if generation is not None
@@ -1614,7 +1596,6 @@ def _build_offspring_jobs_for_wave(
 def _record_offspring_worker_failure(
     state: _OffspringWaveState,
     exc: BaseException,
-    worker_exceptions: list[BaseException],
     *,
     log_traceback: bool,
 ) -> None:
@@ -1624,7 +1605,6 @@ def _record_offspring_worker_failure(
     )
     reason = f"worker_exception_{err_name}"
     state.retry_failure_reasons[reason] = state.retry_failure_reasons.get(reason, 0) + 1
-    worker_exceptions.append(exc)
     if log_traceback:
         logger.exception(
             "Offspring crossover/mutation worker failed (%s)",
@@ -1653,7 +1633,6 @@ def _execute_offspring_jobs(
     n_workers = resolve_n_jobs_for_tasks(n_jobs_offspring, len(jobs))
     t_parallel = perf_counter()
     job_results: dict[int, dict[str, Any]] = {}
-    worker_exceptions: list[BaseException] = []
     wave_failures = 0
 
     def _consume_result(result: dict[str, Any]) -> None:
@@ -1666,7 +1645,6 @@ def _execute_offspring_jobs(
         _record_offspring_worker_failure(
             state,
             exc,
-            worker_exceptions,
             log_traceback=first,
         )
 
@@ -1851,10 +1829,6 @@ def _run_offspring_wave(
             da, pending[:remaining], state, run_id=run_id
         )
         inserted_total.extend(inserted)
-        if not pending and not job_results:
-            if state.attempts >= state.max_attempts:
-                break
-            continue
     return inserted_total
 
 
@@ -1949,19 +1923,19 @@ def ga_go(
     comparator_n_top: int | None = None,
     comparator_component_weights: dict[str, float] | None = None,
     comparator_cross_weight: float = DEFAULT_CROSS_WEIGHT,
-    mutation_probability: float = 0.4,
+    mutation_probability: float = DEFAULT_GA_MUTATION_PROBABILITY,
     population_size: int | str = 10,
-    offspring_fraction: float = 0.5,
+    offspring_fraction: float = DEFAULT_GA_OFFSPRING_FRACTION,
     n_jobs_population_init: int | None = None,
     n_jobs_offspring: int | None = None,
     vacuum: float = VACUUM_DEFAULT,
     previous_search_glob: str = DEFAULT_DB_GLOB,
     use_adaptive_mutations: bool = True,
-    stagnation_trigger: int = 4,
-    stagnation_full_trigger: int = 8,
-    aggressive_burst_multiplier: float = 1.8,
-    max_mutation_probability: float = 0.65,
-    early_stopping_niter: int = 10,
+    stagnation_trigger: int = DEFAULT_GA_STAGNATION_TRIGGER,
+    stagnation_full_trigger: int = DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+    aggressive_burst_multiplier: float = DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+    max_mutation_probability: float = DEFAULT_GA_MAX_MUTATION_PROBABILITY,
+    early_stopping_niter: int = DEFAULT_GA_EARLY_STOPPING_NITER,
     relaxer: TorchSimBatchRelaxer | AseBatchRelaxer | None = None,
     batch_size: int | None = None,
     torchsim_dtype: str | None = None,
@@ -2092,49 +2066,24 @@ def ga_go(
         n_jobs_population_init, "n_jobs_population_init"
     )
     n_jobs_offspring = resolve_n_jobs(n_jobs_offspring, "n_jobs_offspring")
-    if (
-        is_auto_sentinel(niter, include_none=False)
-        or is_auto_sentinel(population_size, include_none=False)
-        or is_auto_sentinel(niter_local_relaxation, include_none=False)
+    if is_auto_sentinel(niter, include_none=False) or is_auto_sentinel(
+        population_size, include_none=False
     ):
-        from scgo.utils.search_budget import auto_niter_local_relaxation, ga_auto_budget
+        from scgo.utils.search_budget import ga_auto_budget
 
         slab_cfg_auto = (
             surface_config if isinstance(surface_config, SurfaceSystemConfig) else None
         )
-        if is_auto_sentinel(niter, include_none=False) or is_auto_sentinel(
-            population_size, include_none=False
-        ):
-            auto_pop, auto_gen = ga_auto_budget(
-                list(composition),
-                system_type=system_type,
-                surface_config=slab_cfg_auto,
-                adsorbate_definition=adsorbate_definition,
-            )
-            if is_auto_sentinel(niter, include_none=False):
-                niter = auto_gen
-            if is_auto_sentinel(population_size, include_none=False):
-                population_size = auto_pop
-        if is_auto_sentinel(niter_local_relaxation, include_none=False):
-            mob_comp_auto = (
-                resolve_search_mobile_composition(
-                    system_type=system_type,
-                    composition=list(composition),
-                    surface_config=slab_cfg_auto,
-                    adsorbate_definition=adsorbate_definition,
-                )
-                if (slab_cfg_auto is not None or not policy.slab_is_search_target)
-                else list(composition)
-            )
-            nlr_auto = auto_niter_local_relaxation(
-                mob_comp_auto,
-                system_type=system_type,
-                fmax=float(fmax),
-                adsorbate_definition=adsorbate_definition,
-            )
-            if policy.uses_surface:
-                nlr_auto = max(SURFACE_GA_MIN_LOCAL_RELAX_STEPS, nlr_auto)
-            niter_local_relaxation = nlr_auto
+        auto_pop, auto_gen = ga_auto_budget(
+            list(composition),
+            system_type=system_type,
+            surface_config=slab_cfg_auto,
+            adsorbate_definition=adsorbate_definition,
+        )
+        if is_auto_sentinel(niter, include_none=False):
+            niter = auto_gen
+        if is_auto_sentinel(population_size, include_none=False):
+            population_size = auto_pop
     validate_integer("niter", niter)
     validate_integer("population_size", population_size)
     niter = int(niter)
@@ -2149,9 +2098,15 @@ def ga_go(
         vacuum=vacuum,
         fmax=fmax,
     )
-    validate_integer("niter_local_relaxation", niter_local_relaxation)
-    niter_local_relaxation = int(niter_local_relaxation)
-    validate_positive("niter_local_relaxation", niter_local_relaxation, strict=True)
+    niter_local_relaxation = resolve_auto_relax_budget(
+        niter_local_relaxation,
+        composition=composition,
+        system_type=system_type,
+        fmax=float(fmax),
+        surface_config=surface_config,
+        adsorbate_definition=adsorbate_definition,
+        min_surface_steps=SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+    )
     if batch_size is not None:
         validate_integer("batch_size", batch_size)
         validate_positive("batch_size", batch_size, strict=True)
@@ -2394,24 +2349,10 @@ def ga_go(
     uniqueness_n_top = (
         int(comparator_n_top) if comparator_n_top is not None else n_to_optimize
     )
-    if comparator_n_top is None:
-        if policy.slab_is_search_target:
-            # search_composition already contains the mobile top-layer atoms.
-            n_total = int(n_fixed) + len(search_composition)
-        elif surface_mode:
-            if surface_config is None:
-                raise SCGOValidationError(
-                    "surface_config is required when surface_mode is enabled"
-                )
-            n_total = len(surface_config.slab) + len(search_composition)
-        else:
-            n_total = len(composition)
-    else:
-        n_total = uniqueness_n_top
     structure_comparator, geometry, uniqueness_blocks = (
         resolve_run_uniqueness_comparator(
             system_type=system_type,
-            n_atoms=n_total,
+            n_atoms=len(atoms_template),
             surface_config=surface_config,
             adsorbate_definition=adsorbate_definition,
             comparator_tol=comparator_tol,
@@ -2665,10 +2606,6 @@ def ga_go(
 
         t0 = perf_counter()
         valid_initial_candidates: list[Atoms] = []
-        initial_validation = replace(
-            validation,
-            n_slab_deposit=(n_fixed if policy.slab_is_search_target else None),
-        )
         for cand in initial_population:
             if adsorbate_definition is None and not surface_mode:
                 cand = reorder_cluster_to_composition(cand, list(composition))
@@ -2696,7 +2633,7 @@ def ga_go(
                 system_type=system_type,
                 surface_config=surface_config,
                 adsorbate_definition=adsorbate_definition,
-                validation=initial_validation,
+                validation=validation,
                 preserve_frame=freeze_core_geometry,
             )
             if validation_error is not None:
@@ -3014,7 +2951,6 @@ def ga_go(
                         profile_timings,
                     )
                 relax_call_wall_s = perf_counter() - t0_relax_call
-                unrelaxed_drained = True
                 offspring_queue_s = float(pipe_timings["produce_s"])
                 eligible_count = hooks.eligible_count
                 ineligible_count = hooks.ineligible_count
@@ -3161,8 +3097,7 @@ def ga_go(
             gen_db_read_s = max(0.0, post_db_read - pre_db_read)
             gen_relax_s = max(0.0, post_relax - pre_relax)
             gen_db_write_s = max(0.0, post_db_write - pre_db_write)
-            gen_pop_update_s_from_relax = max(0.0, post_pop_update - pre_pop_update)
-            pop_update_s = gen_pop_update_s_from_relax
+            pop_update_s = max(0.0, post_pop_update - pre_pop_update)
             generation_wall_s = perf_counter() - t_loop
             log_relaxation_summary(
                 logger,
@@ -3187,7 +3122,6 @@ def ga_go(
                     "torchsim_db_write_s": gen_db_write_s,
                     "torchsim_relax_call_wall_s": relax_call_wall_s,
                     "population_update_s": pop_update_s,
-                    "population_update_s_from_relax": gen_pop_update_s_from_relax,
                     "offspring_loop_wall_s": generation_wall_s,
                     "pipeline_overlapped_s": gen_pipeline_overlapped_s,
                 }

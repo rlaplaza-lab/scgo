@@ -229,3 +229,60 @@ def test_build_adsorbate_definition_runs_feasibility() -> None:
             adsorbates=[oh_template() for _ in range(over_cap)],
             context="test",
         )
+
+
+def test_hierarchical_batch_zero_structures_and_retry_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """n_structures <= 0 returns [] immediately; retries emit diagnostics only on attempt 0."""
+    import scgo.cluster_adsorbate.hierarchical as hier_mod
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    assert (
+        build_hierarchical_core_fragment_cluster_batch(
+            ads_def,
+            default_rng(0),
+            "__no_db__.db",
+            [oh_template()],
+            None,
+            n_structures=0,
+        )
+        == []
+    )
+
+    emitted: list[bool] = []
+    orig_create = hier_mod.create_initial_cluster
+
+    def _spy_create(*args, **kwargs):
+        emitted.append(bool(kwargs.get("emit_diagnostics", False)))
+        return orig_create(*args, **kwargs)
+
+    calls = {"n": 0}
+    orig_place = hier_mod._place_fragments_on_core
+
+    def _fail_first_place(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return orig_place(*args, **kwargs)
+
+    monkeypatch.setattr(hier_mod, "create_initial_cluster", _spy_create)
+    monkeypatch.setattr(hier_mod, "_place_fragments_on_core", _fail_first_place)
+    out = build_hierarchical_core_fragment_cluster(
+        ads_def,
+        default_rng(1),
+        "__no_db__.db",
+        [oh_template()],
+        None,
+        max_placement_attempts=5,
+        emit_diagnostics=True,
+        verbosity=0,
+    )
+    assert out is not None
+    assert len(emitted) >= 2
+    assert emitted[0] is True
+    assert all(flag is False for flag in emitted[1:])

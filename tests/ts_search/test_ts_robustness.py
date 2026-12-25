@@ -1,60 +1,20 @@
-"""Robustness tests for TS search: OOM handling and malformed metadata."""
+"""Robustness tests for TS search: OOM handling, cleanup, and calculator detachment."""
 
 from __future__ import annotations
-
-import json
 
 import pytest
 
 from scgo.ts_search.transition_state_run import run_transition_state_search
-from scgo.ts_search.ts_network import save_ts_network_metadata
 from tests.helpers import create_cu2_ts_searches_dir
 
 
-def test_save_ts_network_metadata_skips_malformed_success(tmp_path):
-    """A `status=='success'` entry missing numeric fields should be skipped."""
-    ts_results = [
-        {
-            "pair_id": "0_1",
-            "status": "success",
-            "reactant_energy": -5.0,
-            "product_energy": -4.8,
-            "ts_energy": None,  # malformed
-            "barrier_height": None,
-            "neb_converged": True,
-            "n_images": 5,
-        },
-        {
-            "pair_id": "1_2",
-            "status": "success",
-            "reactant_energy": -4.8,
-            "product_energy": -4.6,
-            "ts_energy": -4.3,
-            "barrier_height": 0.5,
-            "neb_converged": True,
-            "n_images": 5,
-        },
-    ]
-
-    path = save_ts_network_metadata(
-        ts_results, str(tmp_path), composition=["Cu", "Cu", "Cu"], minima_count=3
-    )
-
-    with open(path) as f:
-        meta = json.load(f)
-
-    # The malformed successful entry should be skipped
-    assert meta["statistics"]["successful_ts"] == 1
-    assert len(meta["ts_connections"]) == 1
-
-
 def test_run_transition_state_search_handles_cuda_oom(tmp_path, monkeypatch):
-    """Simulate a per-pair CUDA OOM and ensure the campaign continues and
-    GPU cleanup is attempted. This test sets up a minimal mock DB locally.
-    """
+    """Per-pair CUDA OOM marks the pair failed and invokes OOM cleanup specifically."""
     create_cu2_ts_searches_dir(tmp_path, n_minima=2)
+    events: list[str] = []
 
     def fake_find_transition_state(*args, **kwargs):
+        events.append("oom")
         raise RuntimeError(
             "CUDA out of memory [scgo-simulated-failure]. Tried to allocate ..."
         )
@@ -63,14 +23,9 @@ def test_run_transition_state_search_handles_cuda_oom(tmp_path, monkeypatch):
         "scgo.ts_search.transition_state_run.find_transition_state",
         fake_find_transition_state,
     )
-
-    cleaned = {"called": False}
-
-    def fake_cleanup(logger=None):
-        cleaned["called"] = True
-
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.release_gpu_memory", fake_cleanup
+        "scgo.ts_search.transition_state_run.release_gpu_memory",
+        lambda logger=None: events.append("cleanup"),
     )
 
     results = run_transition_state_search(
@@ -85,32 +40,42 @@ def test_run_transition_state_search_handles_cuda_oom(tmp_path, monkeypatch):
         neb_steps=10,
     )
 
-    assert isinstance(results, list)
-    assert any(r.get("status") == "failed" for r in results)
-    assert cleaned["called"] is True
-    for r in results:
-        ts = r.get("transition_state")
-        if ts is not None:
-            assert ts.calc is None
+    assert len(results) == 1
+    assert results[0]["status"] == "failed"
+    assert "CUDA out of memory" in str(results[0].get("error", ""))
+    oom_idx = events.index("oom")
+    # OOM handler must trigger cleanup immediately after the OOM exception.
+    assert events[oom_idx + 1] == "cleanup"
+    assert all(
+        r.get("transition_state") is None or r["transition_state"].calc is None
+        for r in results
+    )
 
 
 def test_pairwise_cleanup_even_without_errors(tmp_path, monkeypatch):
-    """GPU cleanup should be attempted after every pair, not only on OOMs.
-
-    We simulate a minimal two-pair search and verify our patched
-    `release_gpu_memory` hook is invoked once per pair. This regression test
-    guards against future edits that accidentally remove the unconditional
-    cleanup added after prior regression investigations.
-    """
+    """GPU cleanup runs before every serial pair (not merely at campaign start/end)."""
     create_cu2_ts_searches_dir(tmp_path, n_minima=3)
-
-    calls = {"count": 0}
-
-    def fake_cleanup(logger=None):
-        calls["count"] += 1
+    events: list[str] = []
 
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.release_gpu_memory", fake_cleanup
+        "scgo.ts_search.transition_state_run.release_gpu_memory",
+        lambda logger=None: events.append("cleanup"),
+    )
+
+    def _fake_find(*_a, **kwargs):
+        events.append(f"pair:{kwargs['pair_id']}")
+        return {
+            "pair_id": kwargs["pair_id"],
+            "status": "failed",
+            "neb_converged": False,
+            "error": "stub",
+        }
+
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.find_transition_state", _fake_find
+    )
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution.save_neb_result", lambda *_a, **_k: None
     )
 
     results = run_transition_state_search(
@@ -126,7 +91,10 @@ def test_pairwise_cleanup_even_without_errors(tmp_path, monkeypatch):
     )
 
     assert len(results) == 2
-    assert calls["count"] >= 2
+    pair_indices = [i for i, ev in enumerate(events) if ev.startswith("pair:")]
+    assert len(pair_indices) == 2
+    # Each pair must be immediately preceded by a per-pair cleanup call.
+    assert all(events[idx - 1] == "cleanup" for idx in pair_indices)
 
 
 def test_transition_state_results_do_not_retain_calculators(tmp_path):

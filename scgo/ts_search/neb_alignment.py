@@ -20,9 +20,6 @@ from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     is_auto_sentinel,
 )
-from scgo.constants import (
-    MAX_SPURIOUS_NEB_BARRIER_EV as MAX_SPURIOUS_NEB_BARRIER_EV,
-)
 from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
@@ -36,10 +33,13 @@ from scgo.ts_search.neb_checkpoint import (
     attach_singlepoint_from_relax_output,
 )
 from scgo.ts_search.neb_surface import (
-    _LATTICE_SCORE_TIE_A,
+    _SYMMETRY_ROT_ATOL,
+    _SYMMETRY_SHIFT_DUP_TOL_A,
+    _best_lattice_shift,
     _bond_edge_set,
     _cell_array,
     _compact_bonded_positions,
+    _displacement_score_improves,
     _effective_mic_pbc,
     _has_periodic_bonded_component,
     _inplane_lattice_shifts,
@@ -61,6 +61,7 @@ from scgo.utils.comparators import (
 from scgo.utils.geometry_math import (
     find_mic_fast,
     pairwise_distances,
+    unwrap_fragment_positions,
 )
 from scgo.utils.geometry_math import (
     kabsch_rotation as _kabsch_rotation,
@@ -79,6 +80,47 @@ from scgo.utils.ts_runner_kwargs import (
 logger = get_logger(__name__)
 
 _FROZEN_CORE_POLISH_STEPS: int = 80
+FROZEN_CORE_SNAP_TOL_A: float = 1e-4
+
+
+def _build_distance_comparator(
+    *,
+    n_atoms: int,
+    tol: float,
+    pair_cor_max: float,
+    mic: bool,
+    index_window: tuple[int, int] | None = None,
+    n_top: int | None = None,
+    blocks: ComparatorBlocks | None = None,
+    component_weights: dict[str, float] | None = None,
+    cross_weight: float = 1.0,
+) -> PureInteratomicDistanceComparator:
+    """Build a ``PureInteratomicDistanceComparator`` for block, window, or tail mode."""
+    if blocks is not None:
+        return PureInteratomicDistanceComparator(
+            n_top=n_atoms,
+            tol=tol,
+            pair_cor_max=pair_cor_max,
+            mic=mic,
+            blocks=blocks,
+            component_weights=component_weights,
+            cross_weight=cross_weight,
+        )
+    if index_window is not None:
+        return PureInteratomicDistanceComparator(
+            n_top=0,
+            tol=tol,
+            pair_cor_max=pair_cor_max,
+            mic=mic,
+            index_start=int(index_window[0]),
+            index_stop=int(index_window[1]),
+        )
+    return PureInteratomicDistanceComparator(
+        n_top=n_atoms if n_top is None else int(n_top),
+        tol=tol,
+        pair_cor_max=pair_cor_max,
+        mic=mic,
+    )
 
 
 def calculate_structure_similarity(
@@ -152,8 +194,8 @@ def calculate_structure_similarity(
             or block_comparator.component_weights != expected_weights
             or block_comparator.cross_weight != cross_weight
         ):
-            block_comparator = PureInteratomicDistanceComparator(
-                n_top=len(atoms1),
+            block_comparator = _build_distance_comparator(
+                n_atoms=len(atoms1),
                 tol=tolerance,
                 pair_cor_max=resolved_pair_cor,
                 mic=use_mic,
@@ -183,13 +225,12 @@ def calculate_structure_similarity(
                 )
             ):
                 return comparator
-        return PureInteratomicDistanceComparator(
-            n_top=0,
+        return _build_distance_comparator(
+            n_atoms=n_total,
             tol=tolerance,
             pair_cor_max=resolved_pair_cor,
             mic=use_mic,
-            index_start=start,
-            index_stop=stop,
+            index_window=(start, stop),
         )
 
     if index_window is not None:
@@ -527,35 +568,47 @@ def _match_adsorbate_fragments_by_com(
     for fl in fragment_lengths:
         frag_slices.append(slice(off, off + int(fl)))
         off += int(fl)
-    r_slices = p_slices = frag_slices
 
-    r_coms = [r_pos[s].mean(axis=0) for s in r_slices]
+    mic_ctx = (
+        (mic_cell, mic_pbc)
+        if mic_cell is not None and mic_pbc is not None and bool(np.any(mic_pbc))
+        else None
+    )
+
+    def _frag_com(pos: np.ndarray, sl: slice) -> np.ndarray:
+        pts = pos[sl]
+        if mic_ctx is not None and len(pts) > 1:
+            pts = unwrap_fragment_positions(pts, mic_ctx[0], mic_ctx[1], use_mic=True)
+        return pts.mean(axis=0)
+
+    r_coms = [_frag_com(r_pos, s) for s in frag_slices]
+    p_coms = [_frag_com(p_pos, s) for s in frag_slices]
 
     n_frag = len(fragment_lengths)
     cost = np.full((n_frag, n_frag), np.inf, dtype=float)
-    for i, rs in enumerate(r_slices):
-        for j, ps in enumerate(p_slices):
+    for i, rs in enumerate(frag_slices):
+        for j, ps in enumerate(frag_slices):
             if int(fragment_lengths[i]) != int(fragment_lengths[j]):
                 continue
             if sorted(r_num[rs].tolist()) != sorted(p_num[ps].tolist()):
                 continue
-            dlt = p_pos[ps].mean(axis=0) - r_coms[i]
-            if mic_cell is not None and mic_pbc is not None and bool(np.any(mic_pbc)):
-                dlt, _ = find_mic_fast(dlt.reshape(1, 3), mic_cell, mic_pbc)
+            dlt = p_coms[j] - r_coms[i]
+            if mic_ctx is not None:
+                dlt, _ = find_mic_fast(dlt.reshape(1, 3), mic_ctx[0], mic_ctx[1])
                 dlt = np.asarray(dlt, dtype=float).reshape(3)
             cost[i, j] = float(np.linalg.norm(dlt))
 
-    try:
-        if not np.isfinite(cost).any():
-            raise ValueError("no compatible fragment pairs")
-        rows, cols = linear_sum_assignment(cost)
-        if not np.isfinite(cost[rows, cols]).all():
-            raise ValueError("non-finite assignment cost")
-    except ValueError as exc:
+    rows: np.ndarray | None = None
+    cols: np.ndarray | None = None
+    if np.isfinite(cost).any():
+        try:
+            rows, cols = linear_sum_assignment(cost)
+        except ValueError:
+            rows = cols = None
+    if rows is None or cols is None or not np.isfinite(cost[rows, cols]).all():
         logger.warning(
-            "Adsorbate fragment COM matching infeasible (%s; lengths=%s); "
+            "Adsorbate fragment COM matching infeasible (lengths=%s); "
             "falling back to whole-block permutation",
-            exc,
             fragment_lengths,
         )
         return _permute_atoms_block_to_match(
@@ -565,7 +618,7 @@ def _match_adsorbate_fragments_by_com(
     out_pos = np.empty_like(p_pos)
     out_num = np.empty_like(p_num)
     for row_i, col_j in zip(rows.tolist(), cols.tolist(), strict=True):
-        rs, ps = r_slices[int(row_i)], p_slices[int(col_j)]
+        rs, ps = frag_slices[int(row_i)], frag_slices[int(col_j)]
         p_blk, n_blk = _permute_atoms_block_to_match(
             a1_ads[rs], a2_ads[ps], mic_cell=mic_cell, mic_pbc=mic_pbc
         )
@@ -702,17 +755,6 @@ def _cartesian_displacement_score(
     return float(np.max(norms)), float(np.sqrt(np.mean(norms**2)))
 
 
-def _displacement_score_improves(
-    challenger: tuple[float, float],
-    incumbent: tuple[float, float],
-) -> bool:
-    """True when ``challenger`` has a smaller max, or a tied max and smaller RMS."""
-    if challenger[0] < incumbent[0] - _LATTICE_SCORE_TIE_A:
-        return True
-    maxima_tie = abs(challenger[0] - incumbent[0]) <= _LATTICE_SCORE_TIE_A
-    return maxima_tie and challenger[1] < incumbent[1] - _LATTICE_SCORE_TIE_A
-
-
 def _remove_anchor_origin_shift(
     ref_pos: np.ndarray,
     pos: np.ndarray,
@@ -814,14 +856,7 @@ def _collective_mobile_lattice_snap(
             axis_b=axis_b,
             max_shift=max_shift,
         )
-        best_shift = np.zeros(3, dtype=float)
-        best_score = (float("inf"), float("inf"))
-        for shift in shifts:
-            norms = np.linalg.norm(base[rank_local] + shift - ref_rank, axis=1)
-            score = (float(np.max(norms)), float(np.sqrt(np.mean(np.square(norms)))))
-            if _displacement_score_improves(score, best_score):
-                best_score = score
-                best_shift = shift
+        best_shift = _best_lattice_shift(base[rank_local], ref_rank, shifts)
         out[comp_index] = base + best_shift
 
     if np.any(anchor_mask):
@@ -1051,8 +1086,8 @@ def _align_product_surface_pbc(
         best_sym_score = _sym_score(best_pos)
         for rot, tau in sym_ops:
             if (
-                np.allclose(rot, np.eye(3), atol=1e-12)
-                and float(np.linalg.norm(tau)) <= 1e-8
+                np.allclose(rot, np.eye(3), atol=_SYMMETRY_ROT_ATOL)
+                and float(np.linalg.norm(tau)) <= _SYMMETRY_SHIFT_DUP_TOL_A
             ):
                 continue
             prod_sym = apply_inplane_symmetry(
@@ -1377,11 +1412,9 @@ def _pair_overlay_metrics(
     n_adsorbate: int | None = None,
     max_lattice_shift: int = 1,
     compute_ads_hop: bool = True,
-    overlay_fn: Callable[..., tuple[np.ndarray, np.ndarray]] | None = None,
     fp_cache: dict[tuple[int, int, int], np.ndarray] | None = None,
 ) -> tuple[float, float]:
     """``(core_rms, ads_hop)`` from ONE shared product-core overlay."""
-    eff_overlay_fn = _overlay_product_core if overlay_fn is None else overlay_fn
     n_slab = max(0, int(n_slab))
     n_core = max(0, int(n_core))
     n_atoms = len(atoms_i)
@@ -1401,13 +1434,7 @@ def _pair_overlay_metrics(
     mic_cell, mic_pbc = _pair_mic_context(atoms_i, use_mic, n_slab=n_slab)
     pos_i = np.asarray(atoms_i.get_positions(), dtype=float)
     overlay_extra: dict[str, Any] = {}
-    if (
-        fp_cache is not None
-        and eff_overlay_fn is _overlay_product_core
-        and n_slab == 0
-        and n_core > 0
-        and n_core <= n_atoms
-    ):
+    if fp_cache is not None and n_slab == 0 and n_core > 0 and n_core <= n_atoms:
         for tag_key, src_atoms in (("core_fp_i", atoms_i), ("core_fp_j", atoms_j)):
             ck = (id(src_atoms), 0, n_core)
             cached_fp = fp_cache.get(ck)
@@ -1418,7 +1445,7 @@ def _pair_overlay_metrics(
                 fp_cache[ck] = cached_fp
             overlay_extra[tag_key] = cached_fp
 
-    pos_j, nums_j = eff_overlay_fn(
+    pos_j, nums_j = _overlay_product_core(
         atoms_i,
         np.asarray(atoms_j.get_positions(), dtype=float),
         np.asarray(atoms_j.numbers, dtype=int),
@@ -1544,7 +1571,7 @@ def align_and_polish_frozen_core_pair(
     attach_core_fixatoms(react_ep, n_slab=n_slab_i, n_core=n_core_i)
     attach_core_fixatoms(prod_ep, n_slab=n_slab_i, n_core=n_core_i)
 
-    if core_rms <= 1e-4:
+    if core_rms <= FROZEN_CORE_SNAP_TOL_A:
         return react_ep, prod_ep
 
     if relaxer is not None:

@@ -227,6 +227,34 @@ def _component_is_periodic(
     )
 
 
+def _displacement_score_improves(
+    challenger: tuple[float, float],
+    incumbent: tuple[float, float],
+) -> bool:
+    """True when ``challenger`` has a smaller max, or a tied max and smaller RMS."""
+    if challenger[0] < incumbent[0] - _LATTICE_SCORE_TIE_A:
+        return True
+    maxima_tie = abs(challenger[0] - incumbent[0]) <= _LATTICE_SCORE_TIE_A
+    return maxima_tie and challenger[1] < incumbent[1] - _LATTICE_SCORE_TIE_A
+
+
+def _best_lattice_shift(
+    base_pos: np.ndarray,
+    ref_pos: np.ndarray,
+    shifts: Sequence[np.ndarray],
+) -> np.ndarray:
+    """Return the translation in ``shifts`` minimizing ``(max, rms)`` displacement to ``ref_pos``."""
+    best_shift = np.zeros(3, dtype=float)
+    best_score = (float("inf"), float("inf"))
+    for shift in shifts:
+        norms = np.linalg.norm(base_pos + shift - ref_pos, axis=1)
+        score = (float(np.max(norms)), float(np.sqrt(np.mean(norms * norms))))
+        if _displacement_score_improves(score, best_score):
+            best_score = score
+            best_shift = shift
+    return best_shift
+
+
 def _inplane_lattice_shifts(
     cell: np.ndarray,
     axis_a: int,
@@ -388,17 +416,7 @@ def consistent_product_positions(
         handled_mobile.update(mobile_members)
         comp_pos = np.array([unwrapped_comp[m] for m in mobile_members], dtype=float)
         ref_comp = ref_pos[mobile_members]
-        best_shift = np.zeros(3, dtype=float)
-        best_score = (float("inf"), float("inf"))
-        for shift in images:
-            norms = np.linalg.norm(comp_pos + shift - ref_comp, axis=1)
-            score = (float(np.max(norms)), float(np.sqrt(np.mean(norms * norms))))
-            if score[0] < best_score[0] - _LATTICE_SCORE_TIE_A or (
-                abs(score[0] - best_score[0]) <= _LATTICE_SCORE_TIE_A
-                and score[1] < best_score[1] - _LATTICE_SCORE_TIE_A
-            ):
-                best_score = score
-                best_shift = shift
+        best_shift = _best_lattice_shift(comp_pos, ref_comp, images)
         for m in mobile_members:
             out[m] = unwrapped_comp[m] + best_shift
 
@@ -630,7 +648,8 @@ def _bravais_2d_proper_rotations(
                     r_3d[normal_axis, normal_axis] = 1.0
                     r_3d[np.ix_(in_plane, in_plane)] = r_2d
                     if not any(
-                        np.allclose(r_3d, prev, atol=1e-4) for prev in candidates
+                        np.allclose(r_3d, prev, atol=_SYMMETRY_ROT_ATOL)
+                        for prev in candidates
                     ):
                         candidates.append(r_3d)
     return candidates

@@ -34,6 +34,7 @@ from scgo.symmetry.assembly import (
     has_enumerable_wyckoff_plans,
 )
 from scgo.symmetry.policy import (
+    _parse_axial_group,
     cached_wyckoff_positions,
     group_order_hint,
     iter_finite_point_groups,
@@ -137,12 +138,6 @@ def _group_stoichiometry_feasible(
     return True
 
 
-def _principal_axis_order(point_group: str) -> int:
-    """Return principal axial rotation order ``n`` for ``C_n/D_n/S_n`` families, or 0 for polyhedral."""
-    digits = "".join(ch for ch in point_group if ch.isdigit())
-    return int(digits) if digits else 0
-
-
 def _discovery_groups(composition: Sequence[str] | int) -> tuple[str, ...]:
     """Filter discovery groups by 3D crystallographic/polyhedral axes (n <= 6), AU bound, and stoichiometry."""
     if isinstance(composition, int):
@@ -167,7 +162,8 @@ def _discovery_groups(composition: Sequence[str] | int) -> tuple[str, ...]:
         if order is None or order < 2:
             continue
         # Auto-discovery restricts axial families to <= 6-fold (explicit symmetry:<PG> still allows any n).
-        if _principal_axis_order(pg) > 6:
+        parsed = _parse_axial_group(pg)
+        if parsed is not None and parsed[1] > 6:
             continue
         if ceil(n_atoms / order) > max_au:
             continue
@@ -229,15 +225,13 @@ def generate_symmetry_template_for_group(
         round(clash_scale, 6),
         use_pack,
         round(tol_val, 8),
-        use_retry,
     )
 
-    def _compute() -> Atoms | None:
+    def _try_offsets(offsets: Sequence[int]) -> Atoms | None:
         canonical_list = list(canonical_comp)
         if not _wyckoff_plan_exists(pg, canonical_list):
             return None
         base_seed = _stable_rng_seed(pg, canonical_list)
-        offsets = _SEED_RETRY_OFFSETS if use_retry else (0,)
         atoms: Atoms | None = None
         for offset in offsets:
             # _finalize_symmetric_atoms already enforces clash_scale >= blmin_ratio
@@ -272,7 +266,16 @@ def generate_symmetry_template_for_group(
         validated.info["scgo_validation_complete"] = True
         return validated
 
-    cached: Atoms | None = get_global_cache().get_or_compute(_CACHE_NS, key, _compute)
+    cache = get_global_cache()
+    cached_entry: tuple[Atoms | None, bool] = cache.get_or_compute(
+        _CACHE_NS,
+        key,
+        lambda: (_try_offsets(_SEED_RETRY_OFFSETS if use_retry else (0,)), use_retry),
+    )
+    cached, tried_retry = cached_entry
+    if cached is None and use_retry and not tried_retry:
+        cached = _try_offsets(_SEED_RETRY_OFFSETS[1:])
+        cache.set(_CACHE_NS, key, (cached, True))
     if cached is None:
         return None
     return reorder_cluster_to_composition(copy_atoms(cached), composition)

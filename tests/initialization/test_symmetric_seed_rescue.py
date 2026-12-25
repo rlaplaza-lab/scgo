@@ -717,3 +717,65 @@ def test_combine_seeds_symmetric_coset_replication_without_target_composition() 
         assert out is not None and len(out) == n_exp
         assert_cluster_valid(out, ["Pt"] * n_exp)
         _assert_has_pg(out, pg, tol=1e-2)
+
+
+def test_same_centered_seed_rotation_and_permutation_invariant() -> None:
+    """_same_centered_seed identifies rotated and atom-permuted copies as identical."""
+    from scgo.symmetry.seed_symmetry import _same_centered_seed
+    from scgo.utils.geometry_math import rotation_matrix_axis_angle
+
+    base = _octahedron_pt6(bond=2.72)
+    rot = rotation_matrix_axis_angle(np.array([1.0, 2.0, -0.5]), 0.9)
+    rotated_permuted = Atoms(
+        base.get_chemical_symbols(),
+        positions=(base.get_positions() @ rot.T)[[3, 0, 5, 2, 1, 4]],
+    )
+    assert _same_centered_seed(base, rotated_permuted)
+    assert not _same_centered_seed(base, _octahedron_pt6(bond=3.10))
+
+
+def test_combine_seeds_symmetric_accepts_exact_size_centered_seed() -> None:
+    """combine_seeds_symmetric allows exact-size centered seeds when allow_growth=False."""
+    pt6 = _octahedron_pt6(bond=2.72)
+    out = combine_seeds_symmetric(
+        [pt6],
+        "Oh",
+        cell_side=20.0,
+        rng=np.random.default_rng(7),
+        target_composition=["Pt"] * 6,
+        tol=1e-2,
+    )
+    assert out is not None and len(out) == 6
+    assert_cluster_valid(out, ["Pt"] * 6)
+    _assert_has_pg(out, "Oh", tol=1e-2)
+
+
+def test_screen_sub_candidates_enforces_blmin_steric_floor() -> None:
+    """Sub-seed screening enforces resolve_steric_floor(min_distance_factor, blmin_ratio)."""
+    from scgo.symmetry.seed_symmetry import screen_sub_candidates_for_point_group
+
+    # Slightly perturbed tight Pt6 octahedron (bond=1.6 Å < 0.7 * 2.72 = 1.904 Å,
+    # > 0.4 * 2.72 = 1.088 Å) must be snapped and rejected when blmin_ratio=0.7.
+    tight = _octahedron_pt6(bond=1.60)
+    tight.positions[0, 0] += 0.01  # forces _snap_and_validate_seed path
+    buckets_strict, _ = screen_sub_candidates_for_point_group(
+        {"Pt6": [(-10.0, tight)]},
+        ["Pt"] * 12,
+        "Oh",
+        tol=1e-3,
+        rmsd_max=0.05,
+        min_distance_factor=0.4,
+        blmin_ratio=0.7,
+    )
+    assert buckets_strict == {}
+
+    buckets_loose, _ = screen_sub_candidates_for_point_group(
+        {"Pt6": [(-10.0, tight)]},
+        ["Pt"] * 12,
+        "Oh",
+        tol=1e-3,
+        rmsd_max=0.05,
+        min_distance_factor=0.4,
+        blmin_ratio=None,
+    )
+    assert buckets_loose

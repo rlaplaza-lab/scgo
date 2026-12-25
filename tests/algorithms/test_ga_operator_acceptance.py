@@ -1090,3 +1090,248 @@ def test_multimetallic_alloy_adsorbate_and_ternary_mutation_acceptance() -> None
             "gas_cluster",
             n_runs=5,
         )
+
+
+# ---------------------------------------------------------------------------
+# Cluster + adsorbate fragment preservation (single/multi-OH & crossover+rattle)
+# ---------------------------------------------------------------------------
+
+_GAS_ADSORBATE_OPS = (
+    "rattle",
+    "anisotropic_rattle",
+    "rotational",
+    "mirror",
+    "fragment_reposition",
+)
+_SURFACE_ADSORBATE_OPS = (
+    "rattle",
+    "anisotropic_rattle",
+    "rotational",
+    "mirror",
+    "in_plane_slide",
+    "in_plane_rotate",
+    "in_plane_slide_core",
+    "fragment_reposition",
+)
+_GAS_MULTI_FRAGMENT_OPS = (
+    "rattle",
+    "fragment_reposition",
+    "mirror",
+    "flattening_core",
+)
+_SURFACE_MULTI_FRAGMENT_OPS = (
+    "rattle",
+    "fragment_reposition",
+    "in_plane_slide_ads",
+    "in_plane_slide_core",
+)
+
+
+def _oh_pairs(n_slab: int, n_core: int, n_oh: int) -> list[tuple[int, int]]:
+    start = n_slab + n_core
+    return [(start + 2 * i, start + 2 * i + 1) for i in range(n_oh)]
+
+
+def _assert_oh_bonds_preserved(
+    child: Atoms, parent: Atoms, pairs: list[tuple[int, int]]
+) -> None:
+    for o_idx, h_idx in pairs:
+        d_child = float(np.linalg.norm(child.positions[h_idx] - child.positions[o_idx]))
+        d_parent = float(
+            np.linalg.norm(parent.positions[h_idx] - parent.positions[o_idx])
+        )
+        assert abs(d_child - d_parent) < 1e-5
+
+
+def _adsorbate_mutation_succeeds(
+    op_name: str,
+    parent: Atoms,
+    composition: list[str],
+    blmin: dict,
+    ads: AdsorbateDefinition,
+    *,
+    system_type: SystemType,
+    n_slab: int = 0,
+) -> bool:
+    n_opt = len(parent) - n_slab
+    n_oh = len(ads.adsorbate_fragment_lengths)
+    oh_pairs = _oh_pairs(n_slab, len(ads.core_symbols), n_oh)
+    templates = [_oh_template() for _ in range(n_oh)]
+    ops, name_map = create_mutation_operators(
+        composition,
+        n_opt,
+        blmin,
+        rng=np.random.default_rng(77),
+        system_type=system_type,
+        n_slab=n_slab,
+        adsorbate_definition=ads,
+        adsorbate_fragment_template=templates,
+        flattening_max_inner_attempts=12,
+        rotational_max_inner_attempts=24,
+        breathing_max_inner_attempts=12,
+        in_plane_slide_max_inner_attempts=12,
+    )
+    assert op_name in name_map, f"{op_name} missing from {sorted(name_map)}"
+    for attempt in range(15):
+        op = ops[name_map[op_name]]
+        if hasattr(op, "rng"):
+            op.rng = np.random.default_rng(80_000 + attempt * 31)
+        cand, _desc = op.get_new_individual([parent])
+        if cand is None:
+            continue
+        _assert_accepted_geometry(
+            cand,
+            n_slab,
+            blmin,
+            parent,
+            adsorbate_use_tags=system_type.endswith("_adsorbate"),
+            preserve_tags=True,
+        )
+        _assert_oh_bonds_preserved(cand, parent, oh_pairs)
+        return True
+    return False
+
+
+def _adsorbate_crossover_child(
+    p1: Atoms,
+    p2: Atoms,
+    *,
+    composition: list[str],
+    blmin: dict,
+    ads: AdsorbateDefinition,
+    system_type: SystemType,
+    n_slab: int,
+    slab_atoms: Atoms | None,
+) -> Atoms | None:
+    oh_pairs = _oh_pairs(
+        n_slab, len(ads.core_symbols), len(ads.adsorbate_fragment_lengths)
+    )
+    for attempt in range(MAX_CROSSOVER_ATTEMPTS):
+        pairing = create_ga_pairing(
+            p1.copy(),
+            len(composition),
+            rng=np.random.default_rng(80_000 + attempt),
+            slab_atoms=slab_atoms,
+            system_type=system_type,
+            composition=composition,
+            adsorbate_definition=ads,
+            exploratory_crossover_probability=0.0,
+        )
+        cand, _desc = pairing.get_new_individual([p1, p2])
+        if cand is None:
+            continue
+        _assert_accepted_geometry(cand, n_slab, blmin, p1, adsorbate_use_tags=True)
+        _assert_oh_bonds_preserved(cand, p1, oh_pairs)
+        return cand
+    return None
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("op_name", _GAS_ADSORBATE_OPS)
+def test_gas_cluster_adsorbate_mutation_preserves_fragment(op_name: str) -> None:
+    parent, comp, blmin, ads = _gas_pt3_oh_parent()
+    assert _adsorbate_mutation_succeeds(
+        op_name,
+        _prepare_ga_parent(parent, 1),
+        comp,
+        blmin,
+        ads,
+        system_type="gas_cluster_adsorbate",
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("op_name", _SURFACE_ADSORBATE_OPS)
+def test_surface_cluster_adsorbate_mutation_preserves_fragment(op_name: str) -> None:
+    parent, comp, blmin, ads, n_slab = _surface_pt3_oh_parent()
+    assert _adsorbate_mutation_succeeds(
+        op_name,
+        _prepare_ga_parent(parent, 2),
+        comp,
+        blmin,
+        ads,
+        system_type="surface_cluster_adsorbate",
+        n_slab=n_slab,
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("op_name", _GAS_MULTI_FRAGMENT_OPS)
+def test_gas_cluster_two_oh_mutation_preserves_fragments(op_name: str) -> None:
+    parent, comp, blmin, ads = _gas_pt3_oh_parent(n_oh=2, seed=111)
+    assert _adsorbate_mutation_succeeds(
+        op_name,
+        _prepare_ga_parent(parent, 1),
+        comp,
+        blmin,
+        ads,
+        system_type="gas_cluster_adsorbate",
+    )
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("op_name", _SURFACE_MULTI_FRAGMENT_OPS)
+def test_surface_cluster_two_oh_mutation_preserves_fragments(op_name: str) -> None:
+    parent, comp, blmin, ads, n_slab = _surface_pt3_oh_parent(n_oh=2, seed=17)
+    assert _adsorbate_mutation_succeeds(
+        op_name,
+        _prepare_ga_parent(parent, 2),
+        comp,
+        blmin,
+        ads,
+        system_type="surface_cluster_adsorbate",
+        n_slab=n_slab,
+    )
+
+
+@pytest.mark.slow
+def test_crossover_gas_pt3_oh_then_rattle() -> None:
+    p1_raw, comp, blmin, ads = _gas_pt3_oh_parent(seed=101)
+    p2_raw, _, _, _ = _gas_pt3_oh_parent(seed=202)
+    p1, p2 = _prepare_ga_parent(p1_raw, 1), _prepare_ga_parent(p2_raw, 2)
+    child = _adsorbate_crossover_child(
+        p1,
+        p2,
+        composition=comp,
+        blmin=blmin,
+        ads=ads,
+        system_type="gas_cluster_adsorbate",
+        n_slab=0,
+        slab_atoms=None,
+    )
+    assert child is not None
+    assert _adsorbate_mutation_succeeds(
+        "rattle",
+        _prepare_ga_parent(child, 3),
+        comp,
+        blmin,
+        ads,
+        system_type="gas_cluster_adsorbate",
+    )
+
+
+@pytest.mark.slow
+def test_crossover_surface_pt3_oh_then_rattle() -> None:
+    p1_raw, comp, blmin, ads, n_slab = _surface_pt3_oh_parent(seed=3)
+    p2_raw, _, _, _, _ = _surface_pt3_oh_parent(seed=9)
+    p1, p2 = _prepare_ga_parent(p1_raw, 1), _prepare_ga_parent(p2_raw, 2)
+    child = _adsorbate_crossover_child(
+        p1,
+        p2,
+        composition=comp,
+        blmin=blmin,
+        ads=ads,
+        system_type="surface_cluster_adsorbate",
+        n_slab=n_slab,
+        slab_atoms=p1[:n_slab],
+    )
+    assert child is not None
+    assert _adsorbate_mutation_succeeds(
+        "rattle",
+        _prepare_ga_parent(child, 3),
+        comp,
+        blmin,
+        ads,
+        system_type="surface_cluster_adsorbate",
+        n_slab=n_slab,
+    )

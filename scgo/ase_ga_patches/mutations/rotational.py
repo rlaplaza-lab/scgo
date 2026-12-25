@@ -11,6 +11,7 @@ from ase import Atoms
 from scgo.ase_ga_patches._slab_clash import build_mobile_units, unwrap_ga_mobile_pbc
 from scgo.ase_ga_patches.mutations._context import _MutationContext
 from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
     _analytical_axis_clearance_shift,
     _closest_atom_pair,
     _filter_unique_tags,
@@ -124,14 +125,13 @@ class RotationalMutation(MutationOperator):
         self.tags = tags
         self.min_angle = min_angle
         self.max_inner_attempts = max_inner_attempts
-        self.last_attempt_count = 0
 
     def _candidate_rotation_axes(self, positions: np.ndarray) -> list[np.ndarray]:
         candidates: list[np.ndarray] = []
         if len(positions) == 2:
             bond = positions[1] - positions[0]
             bond_norm = float(np.linalg.norm(bond))
-            if bond_norm > 1e-12:
+            if bond_norm > _NORM_EPS:
                 bond = bond / bond_norm
                 for alt in (
                     np.array([1.0, 0.0, 0.0]),
@@ -140,7 +140,7 @@ class RotationalMutation(MutationOperator):
                 ):
                     axis = np.cross(bond, alt)
                     norm = float(np.linalg.norm(axis))
-                    if norm > 1e-12:
+                    if norm > _NORM_EPS:
                         _append_unique_unit_vector(candidates, axis / norm)
         else:
             centered = positions - np.mean(positions, axis=0)

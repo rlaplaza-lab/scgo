@@ -12,10 +12,7 @@ from ase_ga.offspring_creator import OperationSelector
 from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
-from scgo.algorithms.partition_metadata import (
-    core_adsorbate_partition_counts,
-    core_adsorbate_partition_details,
-)
+from scgo.algorithms.partition_metadata import core_adsorbate_partition_details
 from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
@@ -184,51 +181,40 @@ def create_ga_pairing(
     use_partition_tags = False
     pairing_target_tags: list[int] | None = None
     if composition is not None:
-        use_partition_tags = (
-            core_adsorbate_partition_counts(
-                system_type,
-                composition,
-                adsorbate_definition,
-                allow_empty_core=get_system_policy(system_type).has_adsorbate,
-            )
-            is not None
+        part = core_adsorbate_partition_details(
+            system_type,
+            composition,
+            adsorbate_definition,
+            allow_empty_core=get_system_policy(system_type).has_adsorbate,
         )
-        if use_partition_tags and (
+        use_partition_tags = part is not None
+        if part is not None and (
             system_type == "surface_adsorbate" or freeze_core_geometry
         ):
-            part = core_adsorbate_partition_details(
-                system_type,
-                composition,
-                adsorbate_definition,
-                allow_empty_core=True,
-            )
-            if part is not None:
-                n_core_part, ads_fragment_lengths = part
-                ads_tags = list(range(1, len(ads_fragment_lengths) + 1))
-                if system_type == "surface_adsorbate":
-                    n_ads_total = sum(ads_fragment_lengths)
-                    slab_core_syms = atoms_template.get_chemical_symbols()[
-                        len(slab) : max(len(slab), n_template - n_ads_total)
-                    ]
-                else:
-                    slab_core_syms = (
-                        list(adsorbate_definition.core_symbols)
-                        if (
-                            adsorbate_definition is not None
-                            and adsorbate_definition.core_symbols
-                        )
-                        else list(composition[:n_core_part])
+            n_core_part, ads_fragment_lengths = part
+            ads_tags = list(range(1, len(ads_fragment_lengths) + 1))
+            if system_type == "surface_adsorbate":
+                n_ads_total = sum(ads_fragment_lengths)
+                slab_core_syms = atoms_template.get_chemical_symbols()[
+                    len(slab) : max(len(slab), n_template - n_ads_total)
+                ]
+            else:
+                slab_core_syms = (
+                    list(adsorbate_definition.core_symbols)
+                    if (
+                        adsorbate_definition is not None
+                        and adsorbate_definition.core_symbols
                     )
-                is_multimetallic_slab_ads = (
-                    system_type == "surface_adsorbate"
-                    and not freeze_core_geometry
-                    and len(set(slab_core_syms)) > 1
+                    else list(composition[:n_core_part])
                 )
-                pairing_target_tags = (
-                    None
-                    if is_multimetallic_slab_ads
-                    else (ads_tags if ads_tags else None)
-                )
+            is_multimetallic_slab_ads = (
+                system_type == "surface_adsorbate"
+                and not freeze_core_geometry
+                and len(set(slab_core_syms)) > 1
+            )
+            pairing_target_tags = (
+                None if is_multimetallic_slab_ads else (ads_tags if ads_tags else None)
+            )
 
     split_core_tag = use_partition_tags and pairing_target_tags is None
 
@@ -519,7 +505,6 @@ def create_mutation_operators(
         policy.adsorbate_move_scale if policy.constrain_adsorbate_moves else 1.0
     )
     shared_move_scale = 1.0 if use_partition_tags else ads_move_scale
-    core_move_scale = 1.0 if use_partition_tags else ads_move_scale
 
     core_only_tags = [0] if use_partition_tags else None
     ads_only_rattle_tags = (
@@ -704,11 +689,7 @@ def create_mutation_operators(
         _add("anisotropic_rattle", anisotropic)
 
         def _breathing_kwargs(variant: str) -> dict[str, typing.Any]:
-            scale = (
-                ads_move_scale
-                if variant == "ads"
-                else (core_move_scale if variant == "core" else shared_move_scale)
-            )
+            scale = ads_move_scale if variant == "ads" else shared_move_scale
             kw = _partitioned_mutation_kwargs_skeleton(
                 blmin=blmin,
                 n_top=n_to_optimize,
@@ -989,12 +970,12 @@ def _post_process_ga_mutant(
     """Apply symmetry preservation, identity check, and post-symmetry connectivity guard."""
     if mutant is None:
         return None
-    mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, None)
+    connectivity_prechecked = bool(mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, False))
     return validate_mutant_symmetry_and_connectivity(
         operator,
         parent,
         mutant,
-        connectivity_prechecked=True,
+        connectivity_prechecked=connectivity_prechecked,
         require_exact_symmetry=True,
     )
 

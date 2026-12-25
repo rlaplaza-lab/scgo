@@ -174,11 +174,7 @@ class ShellSwapMutation(MutationOperator):
         pair_order = self.rng.permutation(n_trials) if n_trials > 1 else np.array([0])
 
         ctx = _MutationContext.from_operator(self, slab, top)
-        can_local_relax = (
-            ctx.is_projectable(check_connectivity=False)
-            if self.blmin is not None
-            else False
-        )
+        can_local_relax = ctx.is_projectable(check_connectivity=False)
         already_gathered = self.use_tags
 
         for pair_idx in pair_order:
@@ -190,18 +186,6 @@ class ShellSwapMutation(MutationOperator):
             # Coincident centers translate nothing. Try the next pair.
             if float(np.linalg.norm(shift1)) <= IDENTITY_ATOL:
                 continue
-
-            if self.blmin is None:
-                if not ctx.preserves_connectivity_pos(new_positions):
-                    continue
-                candidate = Atoms(
-                    numbers,
-                    positions=new_positions,
-                    cell=cell,
-                    pbc=pbc,
-                    tags=orig_tags,
-                )
-                return ctx.assemble_offspring(candidate, center_gas=True)
 
             accepted = _try_swap_with_local_relief(
                 ctx,

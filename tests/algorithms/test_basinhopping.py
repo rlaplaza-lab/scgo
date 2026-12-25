@@ -51,7 +51,8 @@ def test_accepted_structure_keeps_calculator_for_next_move(
         rng=np.random.default_rng(0),
     )
 
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
+    assert_minima_structurally_valid(minima, expected_n_atoms=3)
     assert len(seen_calcs) == 3
     assert all(c is not None for c in seen_calcs)
     assert all(c is calc for c in seen_calcs[1:])
@@ -73,7 +74,7 @@ def test_force_based_move_survives_accepted_copy(tmp_path: Path) -> None:
         rng=np.random.default_rng(1),
     )
 
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=3)
 
 
@@ -117,7 +118,8 @@ def test_bh_run_completes_when_one_trial_is_invalid(
         )
 
     assert calls["n"] == 7
-    assert isinstance(minima, list)
+    assert len(minima) >= 1
+    assert_minima_structurally_valid(minima, expected_n_atoms=3)
     assert_minima_structurally_valid(minima, expected_n_atoms=3)
     messages = [record.getMessage() for record in caplog.records]
     assert any("rejecting invalid trial structure" in msg for msg in messages)
@@ -664,3 +666,101 @@ def test_move_atoms_splits_tag_zero_per_atom_without_split_mode() -> None:
     # Tag 0 atoms got independent displacements; tag 1 moiety moved rigidly.
     assert not np.allclose(delta[0], delta[1])
     np.testing.assert_allclose(delta[2], delta[3], atol=1e-12)
+
+
+def test_bh_surface_frozen_core_reference_drags_attached_adsorbate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Explicit reference_core in surface mode drags attached adsorbate with the core."""
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.system_types import AdsorbateDefinition
+
+    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
+    n_slab = len(slab)
+    z_top = float(np.max(slab.positions[:, 2]))
+    core = Atoms(
+        "Pt3",
+        positions=[
+            [1.0, 1.0, z_top + 2.2],
+            [3.6, 1.0, z_top + 2.2],
+            [2.3, 3.25, z_top + 2.2],
+        ],
+    )
+    oh = Atoms(
+        "OH",
+        positions=[[2.3, 1.8, z_top + 4.2], [2.3, 1.8, z_top + 5.17]],
+    )
+    combined = slab + core + oh
+    combined.calc = EMT()
+    # Shifted reference core in XY plane
+    shift = np.array([1.2, 0.8, 0.0])
+    ref_core = core.copy()
+    ref_core.translate(shift)
+
+    captured_init: list[np.ndarray] = []
+    real_relax = basinhopping_go.perform_local_relaxation
+
+    def _spy_relax(a: Atoms, *args: Any, **kwargs: Any) -> float:
+        if not captured_init:
+            captured_init.append(a.get_positions().copy())
+        return real_relax(a, *args, **kwargs)
+
+    monkeypatch.setattr(basinhopping_go, "perform_local_relaxation", _spy_relax)
+    bh_go(
+        combined,
+        output_dir=str(tmp_path / "bh_ref_drag"),
+        niter=1,
+        niter_local_relaxation=1,
+        system_type="surface_cluster_adsorbate",
+        surface_config=SurfaceSystemConfig(slab=slab),
+        n_slab=n_slab,
+        adsorbate_definition=AdsorbateDefinition(
+            core_symbols=["Pt", "Pt", "Pt"],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+        ),
+        freeze_core_geometry=True,
+        reference_core=ref_core,
+        verbosity=0,
+        clean=True,
+        rng=np.random.default_rng(5),
+    )
+    assert captured_init
+    init_pos = captured_init[0]
+    np.testing.assert_allclose(
+        init_pos[n_slab : n_slab + 3], ref_core.get_positions(), atol=1e-6
+    )
+    # Adsorbate OH was dragged along by the same shift as the reference core.
+    np.testing.assert_allclose(
+        init_pos[n_slab + 3 :], oh.get_positions() + shift, atol=1e-6
+    )
+
+
+def test_bh_shrinks_auto_dr_on_post_relax_structural_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auto dr shrinks when a relaxed trial fails post-relax structural validation."""
+    seen_drs: list[float] = []
+    real_move = basinhopping_go._move_atoms
+
+    def _spy_move(a: Atoms, dr: float, *args: Any, **kwargs: Any) -> Any:
+        seen_drs.append(float(dr))
+        return real_move(a, dr, *args, **kwargs)
+
+    monkeypatch.setattr(basinhopping_go, "_move_atoms", _spy_move)
+    # Call 1 = initial seed, call 2 = iter 0 pre-relax, call 3 = iter 0 post-relax!
+    _patch_validation_failure(monkeypatch, fail_on_call=3)
+
+    bh_go(
+        atoms=_pt3_with_calc()[0],
+        output_dir=str(tmp_path / "bh_shrink"),
+        niter=2,
+        dr="auto",
+        temperature=0.0,
+        niter_local_relaxation=2,
+        verbosity=0,
+        clean=True,
+        rng=np.random.default_rng(3),
+    )
+    assert len(seen_drs) == 2
+    assert seen_drs[1] == pytest.approx(seen_drs[0] * 0.90, rel=1e-6)

@@ -11,7 +11,6 @@ from ase import Atoms
 from ase_ga.utilities import get_rotation_matrix
 
 from scgo.ase_ga_patches.mutations._projection import lift_positions_clear_of_slab
-from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import _unit_vector
 from scgo.utils import geometry_math
 from scgo.utils.cache import BoundedLRUCache
@@ -30,7 +29,6 @@ from scgo.utils.geometry_math import (
     dense_mst_from_weights,
     find_mic_fast,
     in_plane_mic_distance_sq,
-    kabsch_rotation_in_plane,
     normalize_or,
     pairwise_distances,
     pbc_neighbour_ranges,
@@ -194,23 +192,6 @@ def test_random_rotation_matrix_is_proper_orthogonal() -> None:
         assert r.shape == (3, 3)
         assert np.allclose(r.T @ r, np.eye(3), atol=1e-12)
         assert pytest.approx(1.0, abs=1e-12) == float(np.linalg.det(r))
-
-
-def test_kabsch_rotation_in_plane_aligns_and_fixes_normal_axis() -> None:
-    ref = np.array([[1.0, 0.0, 2.0], [0.0, 2.0, 5.0], [-1.0, 1.0, -3.0]])
-    angle = 0.7
-    c, s = np.cos(angle), np.sin(angle)
-    r_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
-    moving = ref @ r_z.T
-    recovered = kabsch_rotation_in_plane(ref, moving, surface_normal_axis=2)
-    assert np.allclose(moving @ recovered.T, ref, atol=1e-10)
-    assert np.allclose(recovered[:, 2], [0.0, 0.0, 1.0])
-    assert np.allclose(recovered[2, :], [0.0, 0.0, 1.0])
-
-    with pytest.raises(
-        SCGOValidationError, match="surface_normal_axis must be 0, 1, or 2"
-    ):
-        kabsch_rotation_in_plane(ref, moving, surface_normal_axis=3)
 
 
 def test_combine_atoms_concatenate_inherit_cell_pbc() -> None:

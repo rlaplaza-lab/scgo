@@ -502,11 +502,7 @@ def _discover_all_candidates(
         return _copy_candidate_buckets(cached_entry)
 
     for db_file in filtered_matches:
-        try:
-            _mtime, entries = _load_db_candidates(db_file, clone=False)
-        except (sqlite3.Error, OSError, RuntimeError) as exc:
-            logger.debug("Skipping unreadable candidate DB %s: %s", db_file, exc)
-            continue
+        _mtime, entries = _load_db_candidates(db_file, clone=False)
 
         for symbols, energy, atoms in entries:
             if not _get_db_tag(atoms, "final_unique_minimum", False):

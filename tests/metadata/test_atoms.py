@@ -67,86 +67,35 @@ def test_structured_and_numpy_tags_round_trip() -> None:
     assert "skipped" not in tags
 
 
-def test_set_tags_writes_run_id() -> None:
+def test_set_get_merge_and_filter_tags() -> None:
     a = Atoms("H", positions=[[0, 0, 0]])
-    set_tags(a, run_id="run_007")
-
+    set_tags(a, run_id="run_007", generation=None)
     assert get_tag(a, "run_id") == "run_007"
     assert a.info["key_value_pairs"]["run_id"] == "run_007"
-
-
-def test_set_tags_without_run_id() -> None:
-    a = Atoms("H", positions=[[0, 0, 0]])
-    set_tags(a, generation=1)
-
-    assert get_tag(a, "run_id") is None
-    assert "run_id" not in a.info.get("key_value_pairs", {})
-
-
-def test_set_tags_skips_none() -> None:
-    a = Atoms("H", positions=[[0, 0, 0]])
-    set_tags(a, run_id="keep", generation=None)
-    assert get_tag(a, "run_id") == "keep"
     assert "generation" not in a.info["key_value_pairs"]
 
+    set_tags(a, generation=10)
+    assert get_tag(a, "run_id") == "run_007"
+    assert get_tag(a, "generation") == 10
+    assert get_tags(a) == {"run_id": "run_007", "generation": 10}
 
-def test_ambiguous_pair_id_round_trips_via_get_tag() -> None:
+    atoms_list = []
+    for i in range(5):
+        atoms = Atoms("Pt3")
+        set_tags(atoms, run_id=f"run_{i % 2}")
+        atoms_list.append(atoms)
+    assert len(filter_by_tags(atoms_list, run_id="run_0")) == 3
+
+
+def test_ambiguous_pair_id_and_plain_quoted_string_round_trip() -> None:
     a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
-    set_tags(a, pair_id="0_1", ts_connects_minima="0_1")
+    set_tags(a, pair_id="0_1", ts_connects_minima="0_1", note='"hello"')
     assert get_tag(a, "pair_id") == "0_1"
     assert get_tag(a, "ts_connects_minima") == "0_1"
     wire = a.info["key_value_pairs"]["pair_id"]
-    assert wire != "0_1"
-    assert wire.startswith("j:")
-
-
-def test_plain_string_not_heuristically_json_decoded() -> None:
-    a = Atoms("H", positions=[[0, 0, 0]])
-    set_tags(a, note='"hello"')
+    assert wire != "0_1" and wire.startswith("j:")
     assert get_tag(a, "note") == '"hello"'
     assert a.info["key_value_pairs"]["note"] == '"hello"'
-
-
-class TestMetadataManagement:
-    """Metadata helper functions."""
-
-    def test_set_get_tag(self) -> None:
-        atoms = Atoms("Pt3")
-        set_tags(
-            atoms,
-            run_id="run_20260204_120000",
-            generation=5,
-            fitness=0.95,
-        )
-
-        assert get_tag(atoms, "run_id") == "run_20260204_120000"
-        assert get_tag(atoms, "generation") == 5
-        assert get_tag(atoms, "fitness") == pytest.approx(0.95)
-
-    def test_get_tags(self) -> None:
-        atoms = Atoms("Pt3")
-        set_tags(atoms, run_id="test")
-
-        all_meta = get_tags(atoms)
-        assert "run_id" in all_meta
-
-    def test_set_tags_merges_keys(self) -> None:
-        atoms = Atoms("Pt3")
-        set_tags(atoms, run_id="test")
-        set_tags(atoms, generation=10)
-
-        assert get_tag(atoms, "generation") == 10
-        assert get_tag(atoms, "run_id") == "test"
-
-    def test_filter_by_tags(self) -> None:
-        atoms_list = []
-        for i in range(5):
-            atoms = Atoms("Pt3")
-            set_tags(atoms, run_id=f"run_{i % 2}")
-            atoms_list.append(atoms)
-
-        filtered = filter_by_tags(atoms_list, run_id="run_0")
-        assert len(filtered) == 3
 
 
 def test_set_tags_emits_trace_per_call(caplog: pytest.LogCaptureFixture) -> None:

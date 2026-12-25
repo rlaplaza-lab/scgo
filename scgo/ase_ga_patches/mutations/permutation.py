@@ -115,65 +115,43 @@ class PermutationMutation(MutationOperator):
         pos = pos_ref.copy()
         ctx = _MutationContext.from_operator(self, slab, mobile_work)
         already_gathered = self.use_tags
+        n_swaps = min(swaps, len(valid_pairs))
+        if n_swaps < 1:
+            return None
 
-        if self.blmin is None:
-            # No steric model to validate against; apply the target number of
-            # swaps while preserving mobile connectivity.
-            n_swaps = min(swaps, len(valid_pairs))
-            if n_swaps < 1:
-                return None
-            pair_indices = self.rng.choice(
-                len(valid_pairs), size=n_swaps, replace=False
+        # Incremental application over a single shuffled pass of candidate pairs;
+        # dissimilar-radius swaps get a local radial relief pass when blmin is set.
+        can_local_relax = ctx.is_projectable(check_connectivity=False)
+        applied = 0
+        for pi_idx in self.rng.permutation(len(valid_pairs)):
+            if applied >= n_swaps:
+                break
+            i, j = valid_pairs[int(pi_idx)]
+            pos_before = pos.copy()
+            ind1, ind2, _shift1, _shift2 = swap_tag_group_centroids(
+                pos, group_tags, unique_tags, i, j
             )
-            applied = 0
-            for pi_idx in np.atleast_1d(pair_indices):
-                i, j = valid_pairs[int(pi_idx)]
-                ind1, ind2, shift1, shift2 = swap_tag_group_centroids(
-                    pos, group_tags, unique_tags, i, j
-                )
-                if not ctx.preserves_connectivity_pos(pos):
-                    pos[ind1] -= shift1
-                    pos[ind2] -= shift2
-                    continue
-                applied += 1
-            if applied < 1:
-                return None
-        else:
-            # Incremental application over a single shuffled pass of the
-            # candidate pairs; dissimilar-radius swaps get a local radial
-            # relief pass before reverting if infeasible.
-            n_swaps = min(swaps, len(valid_pairs))
-            can_local_relax = ctx.is_projectable(check_connectivity=False)
-            applied = 0
-            for pi_idx in self.rng.permutation(len(valid_pairs)):
-                if applied >= n_swaps:
-                    break
-                i, j = valid_pairs[int(pi_idx)]
-                pos_before = pos.copy()
-                ind1, ind2, _shift1, _shift2 = swap_tag_group_centroids(
-                    pos, group_tags, unique_tags, i, j
-                )
-                accepted = _try_swap_with_local_relief(
-                    ctx,
-                    pos,
-                    num,
-                    cell,
-                    pbc,
-                    orig_tags,
-                    ind1,
-                    ind2,
-                    can_local_relax=can_local_relax,
-                    surface_normal_axis=self.surface_normal_axis,
-                    already_gathered=already_gathered,
-                )
-                if accepted is None:
-                    pos = pos_before
-                    continue
-                pos = accepted.get_positions()
-                applied += 1
+            accepted = _try_swap_with_local_relief(
+                ctx,
+                pos,
+                num,
+                cell,
+                pbc,
+                orig_tags,
+                ind1,
+                ind2,
+                can_local_relax=can_local_relax,
+                surface_normal_axis=self.surface_normal_axis,
+                already_gathered=already_gathered,
+            )
+            if accepted is None:
+                pos = pos_before
+                continue
+            pos = accepted.get_positions()
+            applied += 1
 
-            if applied < 1:
-                return None
+        if applied < 1:
+            return None
 
         return ctx.assemble_offspring(
             Atoms(num, positions=pos, cell=cell, pbc=pbc, tags=orig_tags),

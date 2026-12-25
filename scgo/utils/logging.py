@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import io
 import logging
 import os
 import re
@@ -228,6 +227,25 @@ def drain_inductor_filelock_summary(logger: logging.Logger) -> None:
     )
 
 
+_THIRD_PARTY_LOGGERS: tuple[str, ...] = (
+    "ase",
+    "ase.calculators",
+    "ase.optimize",
+    "torch",
+    "torch_sim",
+    "mace",
+    "tqdm",
+    "urllib3",
+    "requests",
+    "numpy",
+    "scipy",
+    "matplotlib",
+    "pandas",
+    "h5py",
+    "netCDF4",
+)
+
+
 def _suppress_third_party_loggers(level: int, hpc_mode: bool = False) -> None:
     """Suppress or control third-party library loggers to prevent noise.
 
@@ -235,28 +253,9 @@ def _suppress_third_party_loggers(level: int, hpc_mode: bool = False) -> None:
         level: The logging level to set for third-party loggers.
         hpc_mode: If True, suppresses more aggressively for HPC environments.
     """
-    third_party_loggers = [
-        "ase",
-        "ase.calculators",
-        "ase.optimize",
-        "torch",
-        "torch_sim",
-        "mace",
-        "tqdm",
-        "urllib3",
-        "requests",
-        "numpy",
-        "scipy",
-        "matplotlib",
-        "pandas",
-        "h5py",
-        "netCDF4",
-    ]
-
-    for logger_name in third_party_loggers:
-        logger = logging.getLogger(logger_name)
-        suppression_level = logging.ERROR if hpc_mode else max(level, logging.WARNING)
-        logger.setLevel(suppression_level)
+    suppression_level = logging.ERROR if hpc_mode else max(level, logging.WARNING)
+    for logger_name in _THIRD_PARTY_LOGGERS:
+        logging.getLogger(logger_name).setLevel(suppression_level)
 
 
 def should_show_progress(verbosity: int) -> bool:
@@ -347,7 +346,7 @@ def log_warning_v(
     )
 
 
-class _MatchingStdoutFilter(io.StringIO):
+class _MatchingStdoutFilter:
     """Line-buffered stdout wrapper that drops lines containing a literal substring."""
 
     def __init__(
@@ -356,14 +355,13 @@ class _MatchingStdoutFilter(io.StringIO):
         pattern: str,
         captured: list[str] | None,
     ) -> None:
-        super().__init__()
         self._underlying = underlying
         self._pattern = pattern
         self._captured = captured
         self._buf = ""
 
     @property
-    def encoding(self) -> str:  # type: ignore[override]
+    def encoding(self) -> str:
         return getattr(self._underlying, "encoding", "utf-8")
 
     def fileno(self) -> int:

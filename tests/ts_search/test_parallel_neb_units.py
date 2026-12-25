@@ -19,8 +19,12 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("torch_sim")
 from torch_sim.models.interface import ModelInterface  # noqa: E402
 
+from scgo.calculators import torchsim_neb as _tsn  # noqa: E402
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer  # noqa: E402
-from scgo.calculators.torchsim_neb import NebBandRelaxOutput  # noqa: E402
+from scgo.calculators.torchsim_neb import (  # noqa: E402
+    NebBandRelaxOutput,
+    unwrap_periodic_neb_band,
+)
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError  # noqa: E402
 from scgo.initialization.initialization_config import (  # noqa: E402
     CLASH_HARD_CAP_FACTOR,
@@ -38,7 +42,7 @@ from scgo.ts_search.parallel_neb import (  # noqa: E402
     normalize_parallel_neb_band_cap,
     run_parallel_neb_search,
 )
-from tests.ts_search.neb_fixtures import _gas_neb_cfg  # noqa: E402
+from tests.ts_search.neb_fixtures import StubNebRelaxer, _gas_neb_cfg  # noqa: E402
 
 SIMULATED_OOM = (
     "CUDA out of memory [scgo-simulated-failure]. Tried to allocate 6.43 GiB."
@@ -302,18 +306,18 @@ def test_relax_neb_bands_recovers_from_cuda_oom_by_splitting_bands(
         "scgo.calculators.torchsim_helpers.release_gpu_memory",
         lambda **_k: "released",
     )
-    orig_once = relaxer._relax_neb_subset_once
+    orig_once = _tsn.relax_neb_subset_once
     attempt_sizes: list[int] = []
 
     def _oom_above_one_band(
-        bands: list[list[Atoms]], **kw: Any
+        rel: Any, bands: list[list[Atoms]], **kw: Any
     ) -> list[NebBandRelaxOutput]:
         attempt_sizes.append(len(bands))
         if len(bands) > 1:
             raise RuntimeError(SIMULATED_OOM)
-        return orig_once(bands, **kw)
+        return orig_once(rel, bands, **kw)
 
-    monkeypatch.setattr(relaxer, "_relax_neb_subset_once", _oom_above_one_band)
+    monkeypatch.setattr(_tsn, "relax_neb_subset_once", _oom_above_one_band)
     outs = relaxer.relax_neb_bands(
         [_double_well_band(y_offset=0.1), _double_well_band(y_offset=0.2)],
         fmax=1e-2,
@@ -334,23 +338,12 @@ def test_evaluate_bands_single_point_fuses_all_bands_in_order() -> None:
         ]
         for _ in range(4)
     ]
-    calls: list[int] = []
-
-    class _RecordingRelaxer:
-        def relax_batch(
-            self, atoms_list: list[Atoms], steps: int = 0
-        ) -> list[tuple[float, Atoms]]:
-            assert steps == 0
-            calls.append(len(atoms_list))
-            out = []
-            for a in atoms_list:
-                ra = a.copy()
-                ra.arrays["forces"] = np.zeros((len(a), 3))
-                out.append((float(a.get_positions()[0, 0]), ra))
-            return out
-
-    result = evaluate_bands_single_point(bands, _RecordingRelaxer())
-    assert calls == [12]
+    relaxer = StubNebRelaxer(
+        sp_energy=lambda a: float(a.get_positions()[0, 0]),
+        assert_steps_zero=True,
+    )
+    result = evaluate_bands_single_point(bands, relaxer)
+    assert relaxer.sp_batch_sizes == [12]
     assert [e for band in result for e in band] == [float(i) for i in range(12)]
     assert all(_image_has_cached_forces(img) for band in bands for img in band)
 
@@ -371,26 +364,10 @@ def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
         captured.update(kwargs)
         return [a1.copy(), a1.copy(), a2.copy()]
 
-    class _StubRelaxer:
-        def relax_neb_bands(
-            self, bands: list[list[Atoms]], **_kw: Any
-        ) -> list[NebBandRelaxOutput]:
-            return [
-                NebBandRelaxOutput(
-                    images=[img.copy() for img in band],
-                    energies=[0.0] * len(band),
-                    converged=False,
-                    final_fmax=0.2,
-                    steps_taken=1,
-                    force_calls=2,
-                )
-                for band in bands
-            ]
-
-    stub_relaxer: Any = _StubRelaxer()
+    stub_relaxer: Any = StubNebRelaxer(converged=False, final_fmax=0.2)
     with (
         patch(
-            "scgo.ts_search.parallel_neb.prepare_neb_endpoints",
+            "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
             side_effect=lambda a, b, _cfg: (a.copy(), b.copy()),
         ),
         patch(
@@ -559,11 +536,11 @@ def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(
         "H2", positions=[[3.8, 0.0, 0.0], [1.9, 0.0, 0.0]], cell=[4, 4, 4], pbc=True
     )
     p2.info["scgo_moiety_breaks_mic"] = True
-    unwrapped_no_fix = relaxer._unwrap_periodic_neb_band([p0, p1, p2])
+    unwrapped_no_fix = unwrap_periodic_neb_band([p0, p1, p2])
     assert unwrapped_no_fix[-1].positions[0, 0] == pytest.approx(3.8)
     for img in (p0, p1, p2):
         img.set_constraint(FixAtoms(indices=[0]))
-    unwrapped_fix = relaxer._unwrap_periodic_neb_band([p0, p1, p2])
+    unwrapped_fix = unwrap_periodic_neb_band([p0, p1, p2])
     assert unwrapped_fix[-1].positions[0, 0] == pytest.approx(-0.2)
     assert unwrapped_fix[-1].positions[1, 0] == pytest.approx(1.9)
 
@@ -582,16 +559,16 @@ def test_relax_neb_bands_validation_moiety_unwrap_and_oom_edges(
     assert capped_out.steps_taken >= 1
 
     monkeypatch.setattr(
-        relaxer,
-        "_relax_neb_subset_once",
+        _tsn,
+        "relax_neb_subset_once",
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("unexpected failure")),
     )
     with pytest.raises(RuntimeError, match="unexpected failure"):
         relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2)
 
     monkeypatch.setattr(
-        relaxer,
-        "_relax_neb_subset_once",
+        _tsn,
+        "relax_neb_subset_once",
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError(SIMULATED_OOM)),
     )
     [oom_out] = relaxer.relax_neb_bands([band], fmax=0.05, max_steps=2)
@@ -617,6 +594,7 @@ def test_two_stage_partial_nan_slices_surviving_bands_directly_into_stage2(
     calls: list[tuple[int, bool, float]] = []
 
     def _fake_run_neb_stage(
+        rel: Any,
         state_in: Any,
         *,
         n_bands: int,
@@ -630,6 +608,7 @@ def test_two_stage_partial_nan_slices_surviving_bands_directly_into_stage2(
         max_batch_atoms: Any,
     ) -> tuple[Any, list[int]]:
         _ = (
+            rel,
             band_atoms,
             stage_max_steps,
             spring_constant,
@@ -664,7 +643,7 @@ def test_two_stage_partial_nan_slices_surviving_bands_directly_into_stage2(
         )
         return st_out, [18]
 
-    monkeypatch.setattr(relaxer, "_run_neb_stage", _fake_run_neb_stage)
+    monkeypatch.setattr(_tsn, "run_neb_stage", _fake_run_neb_stage)
     outputs = relaxer.relax_neb_bands(
         [band_bad, band_good],
         fmax=0.05,

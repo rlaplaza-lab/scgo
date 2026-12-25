@@ -6,7 +6,6 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
-from ase.data import chemical_symbols
 from scipy.spatial.distance import pdist, squareform
 
 from scgo.ase_ga_patches.mutations._context import (
@@ -14,6 +13,8 @@ from scgo.ase_ga_patches.mutations._context import (
     _rescue_best_candidate,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
+    _NORM_EPS,
+    bond_threshold_for_zs,
     extract_rigid_moiety_targets,
     iter_budgeted_candidates,
     moved_past_identity,
@@ -27,15 +28,9 @@ from scgo.ase_ga_patches.mutations._projection import (
     DEFAULT_PROJECTION_MARGIN,
     DEFAULT_RESCUE_MAX_STEPS,
     DEFAULT_SOFT_RELIEF_MAX_STEPS,
-    project_steric_and_connectivity,
 )
-from scgo.initialization.atomic_radii import get_covalent_radius_by_z
 from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType
-from scgo.system_types.connectivity_factor import (
-    bond_threshold_matrix,
-    normalize_connectivity_factor,
-)
 from scgo.utils.geometry_math import dense_mst_from_weights
 
 __all__ = ["BreathingMutation"]
@@ -78,7 +73,6 @@ class BreathingMutation(MutationOperator):
         self.scale_max = scale_max
         self.max_inner_attempts = max_inner_attempts
         self.min_scale_delta = float(min_scale_delta)
-        self.last_attempt_count = 0
 
     def _minimum_feasible_scale(
         self, positions: np.ndarray, atomic_numbers: np.ndarray
@@ -88,7 +82,7 @@ class BreathingMutation(MutationOperator):
             return float(self.scale_min)
 
         distances = pdist(positions)
-        if np.any(distances <= 1e-12):
+        if np.any(distances <= _NORM_EPS):
             return float(np.inf)
 
         req_blmin = blmin_matrix(atomic_numbers, self.blmin)
@@ -103,11 +97,9 @@ class BreathingMutation(MutationOperator):
         n_atoms = len(positions)
         if n_atoms <= 1:
             return float(self.scale_max)
-        z_list = [int(z) for z in atomic_numbers]
-        radii = np.array([get_covalent_radius_by_z(z) for z in z_list], dtype=float)
-        syms = [chemical_symbols[z] for z in z_list]
-        cf = normalize_connectivity_factor(resolve_op_connectivity_factor(self))
-        b_mat = bond_threshold_matrix(radii, syms, cf)
+        b_mat = bond_threshold_for_zs(
+            atomic_numbers, resolve_op_connectivity_factor(self)
+        )
         d_mat = squareform(pdist(positions))
         ratios = d_mat / np.maximum(b_mat, 1e-8)
         np.fill_diagonal(ratios, np.inf)
@@ -191,14 +183,6 @@ class BreathingMutation(MutationOperator):
         if feasible_upper >= expansion_lo - tol:
             intervals.append((expansion_lo, feasible_upper))
         return candidates[:max_candidates], intervals
-
-    def _candidate_scales(
-        self,
-        positions: np.ndarray,
-        atomic_numbers: np.ndarray,
-        slab: Atoms,
-    ) -> list[float]:
-        return self._candidate_scales_and_intervals(positions, atomic_numbers, slab)[0]
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         prepared = _prepare_mobile_target(self, atoms, unwrap=True)
@@ -291,11 +275,7 @@ class BreathingMutation(MutationOperator):
                 margin=DEFAULT_PROJECTION_MARGIN,
                 surface_mode="seat",
                 try_fast_reconnect=False,
-                check_connectivity_proj=(
-                    ctx.check_connectivity if needs_proj else True
-                ),
                 already_gathered=already_gathered,
-                project_fn=project_steric_and_connectivity,
             )
             if rescued is not None:
                 return ctx.assemble_offspring(rescued)

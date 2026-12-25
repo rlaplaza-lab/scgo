@@ -20,23 +20,25 @@ from scgo.cluster_adsorbate.sites import (
     _empty_sites,
     count_site_candidates,
 )
-from scgo.initialization.atomic_radii import get_covalent_radius
+from scgo.initialization.atomic_radii import covalent_radii_array, get_covalent_radius
 from scgo.initialization.geometry_helpers import find_connected_components
 from scgo.surface.deposition import (
     combine_slab_adsorbate,
     outward_slab_site_candidates,
     slab_surface_layer,
 )
-from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
+    bond_threshold_cross_matrix,
     max_pair_bond_threshold,
     normalize_connectivity_factor,
 )
-from scgo.system_types.structure_validation import StructureValidationPolicy
 from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc as combine_core_adsorbate,
+)
+from scgo.utils.geometry_math import (
+    atoms_has_periodic_cell,
 )
 from scgo.utils.geometry_math import (
     pairwise_distances as _geom_pairwise_distances,
@@ -100,7 +102,7 @@ def _filter_spillover_sites(
         return kept
 
     core_positions = core.get_positions()
-    use_mic = bool(np.any(slab.pbc))
+    use_mic = atoms_has_periodic_cell(slab)
 
     for site_type, candidates in sites.items():
         if not candidates:
@@ -120,17 +122,31 @@ def _filter_spillover_sites(
     return kept
 
 
-def _component_roots(
+def _fragment_bonds_to_core(
     mobile: Atoms,
+    core_mask: np.ndarray,
+    frag_mask: np.ndarray,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     use_mic: bool,
-) -> dict[int, int]:
-    components = find_connected_components(mobile, connectivity_factor, use_mic)
-    roots: dict[int, int] = {}
-    for root, members in components.items():
-        for index in members:
-            roots[int(index)] = int(root)
-    return roots
+) -> bool:
+    """Return True if any atom in ``frag_mask`` lies within bond threshold of ``core_mask``."""
+    core_idx, frag_idx = np.flatnonzero(core_mask), np.flatnonzero(frag_mask)
+    if core_idx.size == 0 or frag_idx.size == 0:
+        return False
+    pos, syms = mobile.get_positions(), mobile.get_chemical_symbols()
+    core_syms = [syms[int(i)] for i in core_idx]
+    frag_syms = [syms[int(i)] for i in frag_idx]
+    thresh = bond_threshold_cross_matrix(
+        covalent_radii_array(frag_syms),
+        frag_syms,
+        covalent_radii_array(core_syms),
+        core_syms,
+        normalize_connectivity_factor(connectivity_factor),
+    )
+    dists = _geom_pairwise_distances(
+        pos[frag_idx], pos[core_idx], cell=mobile.cell, pbc=mobile.pbc, use_mic=use_mic
+    )
+    return bool(np.any(dists <= thresh))
 
 
 class FragmentDetachMutation(_FragmentMutation):
@@ -151,16 +167,18 @@ class FragmentDetachMutation(_FragmentMutation):
         connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
         use_mic: bool,
     ) -> list[int]:
-        roots = _component_roots(mobile, connectivity_factor, use_mic)
+        components = find_connected_components(mobile, connectivity_factor, use_mic)
+        roots = {
+            int(index): int(root)
+            for root, members in components.items()
+            for index in members
+        }
         core_roots = {roots[int(index)] for index in np.flatnonzero(tags == 0)}
-        bonded: list[int] = []
-        for tag in ads_tags:
-            fragment_roots = {
-                roots[int(index)] for index in np.flatnonzero(tags == tag)
-            }
-            if fragment_roots & core_roots:
-                bonded.append(tag)
-        return bonded
+        return [
+            tag
+            for tag in ads_tags
+            if {roots[int(i)] for i in np.flatnonzero(tags == tag)} & core_roots
+        ]
 
     def _accepts(
         self,
@@ -176,38 +194,30 @@ class FragmentDetachMutation(_FragmentMutation):
         moved_mask = (tags == target_tag) if ads_mask is None else ads_mask
         if self._moved_fragment_clashes(slab, new_mobile, moved_mask):
             return False
-        n_slab = len(slab)
+        if _fragment_bonds_to_core(
+            new_mobile, tags == 0, moved_mask, connectivity_factor, use_mic
+        ):
+            return False
         combined = combine_slab_adsorbate(slab, new_mobile)
-        n_core = int(self.adsorbate_definition.n_core)
-        frag_lengths = list(self.adsorbate_definition.effective_fragment_lengths)
-        roots = _component_roots(new_mobile, connectivity_factor, use_mic)
-        core_roots = {roots[int(index)] for index in np.flatnonzero(tags == 0)}
-        fragment_indices = [int(index) for index in np.flatnonzero(tags == target_tag)]
-        fragment_roots = {roots[index] for index in fragment_indices}
-        allow_frag = bool(getattr(self, "allow_cluster_fragmentation", False))
-        if (not allow_frag and len(core_roots) != 1) or len(fragment_roots) != 1:
-            return False
-        if fragment_roots & core_roots:
-            return False
-        stacking_cutoff = self._resolve_core_stacking_cutoff(
-            slab, connectivity_factor=connectivity_factor, use_mic=use_mic
+        stacking_cutoff = (
+            None
+            if self._policy.slab_is_search_target
+            else self._resolve_stacking_cutoff(
+                slab, connectivity_factor=connectivity_factor, use_mic=use_mic
+            )
         )
-        ok, _msg = validate_supported_cluster_deposit(
+        return self._validate_surface_deposit(
             combined,
-            n_slab,
-            surface_normal_axis=self.surface_normal_axis,
-            use_mic=use_mic,
-            connectivity_factor=connectivity_factor,
-            n_core_mobile=n_core,
-            adsorbate_fragment_lengths=frag_lengths,
-            validation=StructureValidationPolicy(
-                allow_cluster_fragmentation=allow_frag,
-                allow_adsorbate_surface_detachment=True,
+            n_slab=len(slab),
+            n_core_mobile=int(self.adsorbate_definition.n_core),
+            adsorbate_fragment_lengths=list(
+                self.adsorbate_definition.effective_fragment_lengths
             ),
+            connectivity_factor=connectivity_factor,
+            use_mic=use_mic,
             slab_stacking_cutoff_a=stacking_cutoff,
-            layer_cluster_threshold_ang=self.layer_cluster_threshold_ang,
+            allow_adsorbate_surface_detachment=True,
         )
-        return ok
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         if self._policy.slab_is_search_target:
@@ -228,7 +238,7 @@ class FragmentDetachMutation(_FragmentMutation):
             self.adsorbate_definition.effective_fragment_lengths
         )
         connectivity_factor = resolve_op_connectivity_factor(self)
-        use_mic = bool(self._policy.uses_surface)
+        use_mic = self._resolve_physical_mic(atoms)
         bonded = self._bonded_tags(mobile, tags, ads_tags, connectivity_factor, use_mic)
         if not bonded:
             return None

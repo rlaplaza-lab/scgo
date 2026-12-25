@@ -133,6 +133,7 @@ def _write_ts_candidate(
     canonical_ts: bool,
     endpoint_provenance: list[dict[str, Any]] | None,
     n_imaginary_modes: int | None = None,
+    use_retry: bool = True,
 ) -> bool:
     """Stamp metadata and insert one TS candidate through an open DB connection."""
     _stamp_ts_metadata(
@@ -159,6 +160,8 @@ def _write_ts_candidate(
         da.add_relaxed_candidate(ts_db_atoms)
         return True
 
+    if not use_retry:
+        return _add()
     return bool(
         database_retry(
             _add,
@@ -243,28 +246,34 @@ def add_ts_to_database(
             _write_ts_candidate(
                 da,
                 ts_atoms,
-                ts_energy=ts_energy,
+                ts_energy=ts_energy_f,
                 minima_idx_1=minima_idx_1,
                 minima_idx_2=minima_idx_2,
                 pair_id=pair_id,
-                barrier_height=barrier_height,
+                barrier_height=barrier_height_f,
                 neb_converged=neb_converged,
                 canonical_ts=canonical_ts,
                 endpoint_provenance=endpoint_provenance,
                 n_imaginary_modes=n_imaginary_modes,
+                use_retry=(connection is None),
             )
 
         logger.debug(
             "Added TS %s (E=%.6f eV) to DB (minima %s-%s)",
             pair_id,
-            ts_energy,
+            ts_energy_f,
             minima_idx_1,
             minima_idx_2,
         )
 
         return True
 
-    except (sqlite3.DatabaseError, SCGODatabaseError, OSError, ValueError):
+    except (sqlite3.OperationalError, OSError):
+        if connection is not None:
+            raise
+        logger.exception("Error adding TS %s to database", pair_id)
+        return False
+    except (sqlite3.DatabaseError, SCGODatabaseError, ValueError):
         logger.exception("Error adding TS %s to database", pair_id)
         return False
 
@@ -829,6 +838,11 @@ def save_ts_network_metadata(
             logger.warning("Could not parse pair_id %r: %s", result.get("pair_id"), e)
             continue
 
+        try:
+            n_images_i = int(result.get("n_images") or 0)
+        except (TypeError, ValueError):
+            n_images_i = 0
+
         connection = {
             "status": "success",
             "pair_id": result["pair_id"],
@@ -840,7 +854,7 @@ def save_ts_network_metadata(
             "barrier_forward": _finite_float_or_none(result.get("barrier_forward")),
             "barrier_reverse": _finite_float_or_none(result.get("barrier_reverse")),
             "neb_converged": bool(result.get("neb_converged")),
-            "n_images": int(result.get("n_images", 0)),
+            "n_images": n_images_i,
         }
         if minima is not None:
             connection["minima_provenance"] = [

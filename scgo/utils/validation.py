@@ -94,7 +94,7 @@ def normalize_atom_index(index: int, n_atoms: int, *, context: str = "Atom") -> 
     Out-of-range indices raise :class:`~scgo.exceptions.SCGOValidationError`
     instead of silently wrapping via modulo.
     """
-    idx = int(index)
+    idx = as_int_like(f"{context} index", index)
     if idx < 0:
         idx += n_atoms
     if idx < 0 or idx >= n_atoms:
@@ -204,14 +204,12 @@ def validate_int_bounds(
 
 def validate_surface_normal_axis(axis: int) -> int:
     """Require ``surface_normal_axis`` to be an integer 0, 1, or 2."""
-    if isinstance(axis, (bool, np.bool_)) or not isinstance(axis, numbers.Integral):
+    try:
+        return validate_int_bounds("surface_normal_axis", axis, min_val=0, max_val=2)
+    except SCGOValidationError as exc:
         raise SCGOValidationError(
             f"surface_normal_axis must be an integer 0, 1, or 2, got {axis!r}"
-        )
-    axis_int = int(axis)
-    if axis_int not in (0, 1, 2):
-        raise SCGOValidationError(f"surface_normal_axis must be 0, 1, or 2, got {axis}")
-    return axis_int
+        ) from exc
 
 
 def as_int_like(label: str, value: Any) -> int:
@@ -253,6 +251,21 @@ def validate_in_choices(
         )
 
 
+def validate_element_symbol(symbol: Any, *, label: str = "composition") -> str:
+    """Validate that ``symbol`` is a real chemical element symbol (Z > 0)."""
+    if not isinstance(symbol, str):
+        raise SCGOValidationError(f"{label} must contain only string element symbols")
+    if not symbol.strip():
+        raise SCGOValidationError(
+            f"{label} must not contain empty or whitespace-only symbols"
+        )
+    if "/" in symbol or "\\" in symbol or ".." in symbol or "\x00" in symbol:
+        raise SCGOValidationError(f"{label} contains unsafe symbol {symbol!r}")
+    if atomic_numbers.get(symbol, 0) <= 0:
+        raise SCGOValidationError(f"{label} contains unknown element {symbol!r}")
+    return symbol
+
+
 def validate_composition(
     composition: Any,
     allow_empty: bool = False,
@@ -288,20 +301,7 @@ def validate_composition(
         )
 
     for symbol in composition:
-        if not isinstance(symbol, str):
-            raise SCGOValidationError(
-                "composition must contain only string element symbols"
-            )
-        if not symbol.strip():
-            raise SCGOValidationError(
-                "composition must not contain empty or whitespace-only symbols"
-            )
-        if "/" in symbol or "\\" in symbol or ".." in symbol or "\x00" in symbol:
-            raise SCGOValidationError(f"composition contains unsafe symbol {symbol!r}")
-        if symbol not in atomic_numbers:
-            raise SCGOValidationError(
-                f"composition contains unknown element {symbol!r}"
-            )
+        validate_element_symbol(symbol, label="composition")
 
 
 def validate_safe_path_segment(value: Any, label: str) -> str:

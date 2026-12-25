@@ -55,7 +55,8 @@ def test_simple_go_verbosity_zero_emits_no_info_logs(
             verbosity=0,
         )
 
-    assert isinstance(minima, list)
+    assert len(minima) == 1
+    assert len(minima[0][1]) == 2
     assert not _records(caplog, logging.INFO)
     assert not _records(caplog, logging.DEBUG)
 
@@ -91,7 +92,8 @@ def test_simple_go_forwards_known_kwargs_and_rejects_unknown(
     )
 
     assert os.path.exists(logfile)
-    assert isinstance(minima, list)
+    assert len(minima) == 1
+    assert len(minima[0][1]) == 2
 
     with pytest.raises(TypeError, match="unknown_kwarg"):
         simple_go(

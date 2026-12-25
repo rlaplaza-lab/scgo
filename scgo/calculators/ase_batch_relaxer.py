@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -20,10 +20,13 @@ from scgo.constants import (
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.symmetry.constraints import (
+    PointGroupProjection,
     attach_point_group_constraint,
-    strip_point_group_constraints,
 )
-from scgo.system_types.composition import AdsorbateDefinition
+from scgo.system_types.composition import (
+    AdsorbateDefinition,
+    as_adsorbate_definition,
+)
 from scgo.utils.helpers import copy_atoms, perform_local_relaxation
 from scgo.utils.logging import get_logger
 
@@ -122,7 +125,7 @@ class AseBatchRelaxer:
         n_slab: int = 0,
         target_point_group: str | None = None,
         symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
-        adsorbate_definition: AdsorbateDefinition | None = None,
+        adsorbate_definition: AdsorbateDefinition | Mapping[str, Any] | None = None,
         preserve_frame: bool = False,
     ) -> None:
         self.calculator = calculator
@@ -133,7 +136,7 @@ class AseBatchRelaxer:
         self.n_slab = int(n_slab)
         self.target_point_group = target_point_group
         self.symmetry_tol = float(symmetry_tol)
-        self.adsorbate_definition = adsorbate_definition
+        self.adsorbate_definition = as_adsorbate_definition(adsorbate_definition)
         self.preserve_frame = bool(preserve_frame)
         self.last_batch_relax_steps: list[int] = []
         self.last_batch_converged: list[bool] = []
@@ -144,19 +147,24 @@ class AseBatchRelaxer:
         *,
         steps: int | None = None,
     ) -> list[tuple[float, Atoms]]:
-        n_steps = resolve_relax_max_steps(steps, self.max_steps)
         self.last_batch_relax_steps = []
         self.last_batch_converged = []
+        if not batch:
+            return []
+        n_steps = resolve_relax_max_steps(steps, self.max_steps)
         results: list[tuple[float, Atoms]] = []
         for atoms in batch:
             relaxed = copy_atoms(atoms)
             relaxed.calc = self.calculator
             target_pg = self.target_point_group
             attach_pg = n_steps > 0 and target_pg is not None and not self.surface_mode
-            pg_attached = False
+            prior_pg = [
+                c for c in relaxed.constraints if isinstance(c, PointGroupProjection)
+            ]
+            attached_pg: PointGroupProjection | None = None
             if attach_pg and target_pg is not None:
                 try:
-                    attach_point_group_constraint(
+                    if attach_point_group_constraint(
                         relaxed,
                         point_group=target_pg,
                         tol=self.symmetry_tol,
@@ -167,8 +175,15 @@ class AseBatchRelaxer:
                             else None
                         ),
                         adsorbate_definition=self.adsorbate_definition,
-                    )
-                    pg_attached = True
+                    ):
+                        attached_pg = next(
+                            (
+                                c
+                                for c in reversed(relaxed.constraints)
+                                if isinstance(c, PointGroupProjection)
+                            ),
+                            None,
+                        )
                 except SCGOValidationError as exc:
                     logger.warning(
                         "Skipping point-group constraint %r: %s",
@@ -187,8 +202,11 @@ class AseBatchRelaxer:
                 preserve_frame=self.preserve_frame,
                 assign_penalty_on_non_finite=False,
             )
-            if pg_attached:
-                strip_point_group_constraints(relaxed)
+            if attached_pg is not None:
+                kept = [c for c in relaxed.constraints if c is not attached_pg]
+                if prior_pg:
+                    kept.extend(prior_pg)
+                relaxed.set_constraint(kept)
             energy_f = float(energy)
             finite_ok = finalize_non_finite_atoms_tags(
                 relaxed,

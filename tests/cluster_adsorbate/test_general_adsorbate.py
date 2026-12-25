@@ -43,30 +43,21 @@ def _pt_triangle() -> Atoms:
     )
 
 
-def test_place_atomic_oxygen_pt3() -> None:
+@pytest.mark.parametrize(("symbol", "seed"), [("O", 0), ("H", 1)])
+def test_place_monatomic_adsorbate_pt3(symbol: str, seed: int) -> None:
     core = _pt_triangle()
-    o_tmpl = Atoms("O", positions=[[0.0, 0.0, 0.0]], cell=core.get_cell(), pbc=False)
-    rng = default_rng(0)
-    cfg = ClusterAdsorbateConfig(max_placement_attempts=250)
-    frag = place_fragment_on_cluster(core, o_tmpl, rng, cfg, anchor_index=0)
+    tmpl = Atoms(symbol, positions=[[0.0, 0.0, 0.0]], cell=core.get_cell(), pbc=False)
+    frag = place_fragment_on_cluster(
+        core,
+        tmpl,
+        default_rng(seed),
+        ClusterAdsorbateConfig(max_placement_attempts=250),
+        anchor_index=0,
+    )
     assert frag is not None
     assert len(frag) == 1
     assert np.all(np.isfinite(frag.get_positions()))
-    assert frag.get_chemical_symbols() == ["O"]
-    ok, err = validate_combined_cluster_structure(core + frag)
-    assert ok, err
-
-
-def test_place_atomic_hydrogen_pt3() -> None:
-    core = _pt_triangle()
-    h_tmpl = Atoms("H", positions=[[0.0, 0.0, 0.0]], cell=core.get_cell(), pbc=False)
-    rng = default_rng(1)
-    cfg = ClusterAdsorbateConfig(max_placement_attempts=250)
-    frag = place_fragment_on_cluster(core, h_tmpl, rng, cfg, anchor_index=0)
-    assert frag is not None
-    assert len(frag) == 1
-    assert np.all(np.isfinite(frag.get_positions()))
-    assert frag.get_chemical_symbols() == ["H"]
+    assert frag.get_chemical_symbols() == [symbol]
     ok, err = validate_combined_cluster_structure(core + frag)
     assert ok, err
 
@@ -178,7 +169,7 @@ def test_gas_adsorbate_subgraph_integrity_optional_flag() -> None:
     )
 
 
-def test_gas_adsorbate_subgraph_integrity_rejects_cross_fragment_bonding() -> None:
+def test_gas_adsorbate_subgraph_integrity_cross_fragment_bonding() -> None:
     atoms = Atoms(
         symbols=["Pt", "Pt", "O", "H", "H"],
         positions=[
@@ -206,28 +197,6 @@ def test_gas_adsorbate_subgraph_integrity_rejects_cross_fragment_bonding() -> No
                 enforce_adsorbate_subgraph_integrity=True
             ),
         )
-
-
-def test_gas_adsorbate_subgraph_integrity_allows_cross_fragment_bonding_when_disabled() -> (
-    None
-):
-    atoms = Atoms(
-        symbols=["Pt", "Pt", "O", "H", "H"],
-        positions=[
-            [0.0, 0.0, 0.0],
-            [2.4, 0.0, 0.0],
-            [1.2, 0.0, 1.5],
-            [1.2, 0.0, 2.46],
-            [2.0, 0.0, 1.5],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-    adsorbate_definition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H", "H"],
-        adsorbate_fragment_lengths=[2, 1],
-    )
 
     validate_structure_for_system_type(
         atoms,
@@ -312,8 +281,8 @@ def test_resolve_mobile_composition(composition: list[str]) -> None:
     assert resolve_mobile_composition(composition, ads_def)[0] == core + ["O", "H"]
 
 
-def test_resolve_mobile_composition_does_not_mutate_input() -> None:
-    """Reconciliation must not mutate the caller's adsorbate_definition."""
+def test_resolve_mobile_composition_reconciles_without_mutating_input() -> None:
+    """Reconciling HO2Ru9W2 against stale Ru10WO preset does not mutate caller input."""
     ads_def = AdsorbateDefinition(
         core_symbols=["Ru"] * 10 + ["W", "O"],
         adsorbate_symbols=["O", "H"],
@@ -321,13 +290,11 @@ def test_resolve_mobile_composition_does_not_mutate_input() -> None:
     )
     before = copy.deepcopy(ads_def)
     parsed = parse_composition_arg("HO2Ru9W2")
-    _, reconciled = resolve_mobile_composition(parsed, ads_def)
-    assert ads_def is not before
+    result, reconciled = resolve_mobile_composition(parsed, ads_def)
     assert ads_def == before
     assert ads_def.core_symbols == ["Ru"] * 10 + ["W", "O"]
-    assert ads_def.adsorbate_symbols == ["O", "H"]
-    assert ads_def.adsorbate_fragment_lengths == [2]
-    assert reconciled.core_symbols != ads_def.core_symbols
+    assert get_composition_counts(result) == get_composition_counts(parsed)
+    assert result[-2:] == ["O", "H"]
     assert get_composition_counts(reconciled.core_symbols) == get_composition_counts(
         ["Ru"] * 9 + ["W", "W", "O"]
     )
@@ -342,35 +309,6 @@ def test_resolve_mobile_composition_rejects_count_mismatch() -> None:
     composition = ["Ru"] * 9 + ["W", "W", "O", "O"]
     with pytest.raises(SCGOValidationError, match="got counts|expected"):
         resolve_mobile_composition(composition, ads_def, context="test")
-
-
-def test_resolve_mobile_composition_reconciles_wrong_preset_core() -> None:
-    """HO2Ru9W2 with stale Ru10WO preset core is reconciled to Ru9W2O + OH."""
-    ads_def = AdsorbateDefinition(
-        core_symbols=["Ru"] * 10 + ["W", "O"],
-        adsorbate_symbols=["O", "H"],
-        adsorbate_fragment_lengths=[2],
-    )
-    parsed = parse_composition_arg("HO2Ru9W2")
-    expected_core = ["Ru"] * 9 + ["W", "W", "O"]
-    result, reconciled = resolve_mobile_composition(parsed, ads_def)
-    assert get_composition_counts(result) == get_composition_counts(parsed)
-    assert get_composition_counts(reconciled.core_symbols) == get_composition_counts(
-        expected_core
-    )
-    assert result[-2:] == ["O", "H"]
-
-
-def test_ho2ru9w2_formula_resolves_with_matching_adsorbate_definition() -> None:
-    """Campaign formula HO2Ru9W2 must match Ru9W2O core + OH adsorbate, not Ru10W1O."""
-    core = ["Ru"] * 9 + ["W", "W", "O"]
-    ads_def = AdsorbateDefinition(
-        core_symbols=core,
-        adsorbate_symbols=["O", "H"],
-        adsorbate_fragment_lengths=[2],
-    )
-    parsed = parse_composition_arg("HO2Ru9W2")
-    assert resolve_mobile_composition(parsed, ads_def)[0] == core + ["O", "H"]
 
 
 def test_parse_positive_fragment_lengths_strict_validation() -> None:

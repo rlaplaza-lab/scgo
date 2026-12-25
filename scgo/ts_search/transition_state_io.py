@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+from scgo import pair_selection_defaults as _psd
 from scgo.algorithms.partition_metadata import (
     reconstruct_constraints_from_index_lists,
 )
@@ -42,7 +43,6 @@ from scgo.system_types.policy import effective_cluster_adsorbate_target_mode
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
 from scgo.utils.comparators import (
     ComparatorBlocks,
-    PureInteratomicDistanceComparator,
     resolve_pair_cor_max,
 )
 from scgo.utils.helpers import (
@@ -58,6 +58,7 @@ from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import format_count_of
 
 from .neb_alignment import (
+    _build_distance_comparator,
     _pair_overlay_metrics,
     calculate_structure_similarity,
 )
@@ -438,32 +439,20 @@ def select_structure_pairs(
         symbols=fp_syms,
         ts_mode=True,
     )
-    if fingerprint_core:
-        shared_comparator = PureInteratomicDistanceComparator(
-            n_top=0,
-            tol=similarity_tolerance,
-            pair_cor_max=resolved_sim_pair_cor,
-            mic=mic,
-            index_start=slab_len,
-            index_stop=slab_len + n_core,
-        )
-    elif adsorbate_aware and slab_len > 0:
-        shared_comparator = PureInteratomicDistanceComparator(
-            n_top=0,
-            tol=similarity_tolerance,
-            pair_cor_max=resolved_sim_pair_cor,
-            mic=mic,
-            index_start=slab_len,
-            index_stop=len(minima[0][1]),
-        )
-    else:
-        fingerprint_n = max(0, len(minima[0][1]) - slab_len)
-        shared_comparator = PureInteratomicDistanceComparator(
-            n_top=fingerprint_n,
-            tol=similarity_tolerance,
-            pair_cor_max=resolved_sim_pair_cor,
-            mic=mic,
-        )
+    n_atoms0 = len(minima[0][1])
+    comp_window = (
+        (slab_len, slab_len + n_core)
+        if fingerprint_core
+        else ((slab_len, n_atoms0) if adsorbate_aware and slab_len > 0 else None)
+    )
+    shared_comparator = _build_distance_comparator(
+        n_atoms=n_atoms0,
+        tol=similarity_tolerance,
+        pair_cor_max=resolved_sim_pair_cor,
+        mic=mic,
+        index_window=comp_window,
+        n_top=max(0, n_atoms0 - slab_len),
+    )
 
     def _fingerprint_pair(atoms_i: Atoms, atoms_j: Atoms) -> tuple[float, float, bool]:
         if fingerprint_core:
@@ -676,24 +665,45 @@ def select_structure_pairs(
     if surviving_records:
         gaps_arr = np.array([rec[4] for rec in surviving_records], dtype=float)
         if is_auto_sentinel(raw_gap_center):
-            pct, (lo_gc, hi_gc) = (
-                (35, (0.12, 0.55)) if adsorbate_aware else (40, (0.15, 0.75))
+            pct, lo_gc, hi_gc = (
+                _psd.PAIR_SCORE_GAP_CENTER_ADS
+                if adsorbate_aware
+                else _psd.PAIR_SCORE_GAP_CENTER_BARE
             )
             gap_center = float(np.clip(np.percentile(gaps_arr, pct), lo_gc, hi_gc))
         else:
             gap_center = float(raw_gap_center)
         if is_auto_sentinel(raw_gap_width):
             iqr_g = float(np.percentile(gaps_arr, 75) - np.percentile(gaps_arr, 25))
-            gap_width = float(max(0.25, iqr_g, 0.5 * float(np.std(gaps_arr)) + 0.20))
+            gap_width = float(
+                max(
+                    _psd.PAIR_SCORE_GAP_WIDTH_MIN,
+                    iqr_g,
+                    _psd.PAIR_SCORE_GAP_WIDTH_STD_MULT * float(np.std(gaps_arr))
+                    + _psd.PAIR_SCORE_GAP_WIDTH_STD_OFFSET,
+                )
+            )
         else:
             gap_width = float(raw_gap_width)
         cum_scale = (
-            float((0.042 if surface_aware else 0.035) * max(1.8, d_cov_mob))
+            float(
+                (
+                    _psd.PAIR_SCORE_CUM_SCALE_SURF_MULT
+                    if surface_aware
+                    else _psd.PAIR_SCORE_CUM_SCALE_GAS_MULT
+                )
+                * max(_psd.PAIR_SCORE_CUM_SCALE_D_COV_FLOOR, d_cov_mob)
+            )
             if is_auto_sentinel(raw_cum_scale)
             else float(raw_cum_scale)
         )
         default_core_dist_scale = float(
-            (0.18 if surface_aware else 0.14) * max(1.9, d_cov_core)
+            (
+                _psd.PAIR_SCORE_CORE_DIST_SURF_MULT
+                if surface_aware
+                else _psd.PAIR_SCORE_CORE_DIST_GAS_MULT
+            )
+            * max(_psd.PAIR_SCORE_CORE_DIST_D_COV_FLOOR, d_cov_core)
         )
         mismatch_scale = (
             default_core_dist_scale
@@ -706,6 +716,9 @@ def select_structure_pairs(
             else float(raw_core_rms_scale)
         )
 
+        def _gauss(val: float, center: float, width: float) -> float:
+            return math.exp(-(((val - center) / max(1e-8, width)) ** 2))
+
         for (
             i,
             j,
@@ -717,64 +730,71 @@ def select_structure_pairs(
             core_rms,
             ads_hop,
         ) in surviving_records:
-            gap_score = math.exp(-(((gap - gap_center) / max(1e-8, gap_width)) ** 2))
+            gap_score = _gauss(gap, gap_center, gap_width)
             if adsorbate_aware and eff_target_mode == "nanoparticle_restructuring":
                 distinct_score = 1.0 - math.exp(
                     -max(0.0, cum_diff) / max(1e-8, cum_scale)
                 )
-                mm_w = max(0.15, 0.30 * d_cov_core)
-                mismatch_score = math.exp(
-                    -(((max(0.0, max_diff) - mismatch_scale) / mm_w) ** 2)
+                mm_w = max(
+                    _psd.PAIR_SCORE_RESTRUCT_MM_WIDTH_MIN,
+                    _psd.PAIR_SCORE_RESTRUCT_MM_WIDTH_MULT * d_cov_core,
                 )
+                mismatch_score = _gauss(max(0.0, max_diff), mismatch_scale, mm_w)
                 base_score = (
                     w_gap * gap_score
                     + w_distinct * distinct_score
                     + w_mismatch * mismatch_score
                 )
                 if core_rms is not None and w_core > 0.0:
-                    core_bell = math.exp(
-                        -(
-                            (
-                                (max(0.0, core_rms) - 0.34 * d_cov_core)
-                                / max(1e-8, core_rms_scale)
-                            )
-                            ** 2
-                        )
+                    core_bell = _gauss(
+                        max(0.0, core_rms),
+                        _psd.PAIR_SCORE_RESTRUCT_CORE_BELL_MULT * d_cov_core,
+                        core_rms_scale,
                     )
-                    passive_ads_damp = math.exp(
-                        -max(0.0, float(ads_hop or 0.0) - 0.36 * d_cov_mob)
-                        / max(0.3, 0.8 * d_cov_mob)
+                    damp_num = max(
+                        0.0,
+                        float(ads_hop or 0.0)
+                        - _psd.PAIR_SCORE_RESTRUCT_ADS_DAMP_OFFSET_MULT * d_cov_mob,
                     )
-                    base_score += w_core * core_bell * passive_ads_damp
+                    damp_den = max(
+                        _psd.PAIR_SCORE_RESTRUCT_ADS_DAMP_MIN,
+                        _psd.PAIR_SCORE_RESTRUCT_ADS_DAMP_MULT * d_cov_mob,
+                    )
+                    base_score += w_core * core_bell * math.exp(-damp_num / damp_den)
             elif adsorbate_aware:
                 if ads_hop is not None:
+                    hop_pos = max(0.0, ads_hop)
                     if eff_target_mode == "adsorbate_repositioning":
-                        distinct_score = math.exp(
-                            -(
-                                (
-                                    (max(0.0, ads_hop) - 0.75 * d_cov_core)
-                                    / max(0.35, 0.42 * d_cov_core)
-                                )
-                                ** 2
-                            )
+                        distinct_score = _gauss(
+                            hop_pos,
+                            _psd.PAIR_SCORE_REPOS_HOP_CENTER_MULT * d_cov_core,
+                            max(
+                                _psd.PAIR_SCORE_REPOS_HOP_WIDTH_MIN,
+                                _psd.PAIR_SCORE_REPOS_HOP_WIDTH_MULT * d_cov_core,
+                            ),
                         )
                     elif eff_sys_type == "surface_adsorbate":
                         d_surf_ref = max(PAIR_SCORE_SURF_ADS_D_COV_FLOOR, d_cov_core)
-                        distinct_score = math.exp(
-                            -(
-                                (
-                                    (max(0.0, ads_hop) - 1.25 * d_surf_ref)
-                                    / max(0.55, 0.60 * d_surf_ref)
-                                )
-                                ** 2
-                            )
+                        distinct_score = _gauss(
+                            hop_pos,
+                            _psd.PAIR_SCORE_SURF_ADS_HOP_CENTER_MULT * d_surf_ref,
+                            max(
+                                _psd.PAIR_SCORE_SURF_ADS_HOP_WIDTH_MIN,
+                                _psd.PAIR_SCORE_SURF_ADS_HOP_WIDTH_MULT * d_surf_ref,
+                            ),
                         )
                     else:
-                        rise = 1.0 - math.exp(-max(0.0, ads_hop) / max(1e-8, cum_scale))
-                        over = max(0.0, float(ads_hop) - 1.25 * d_cov_core)
-                        distinct_score = rise * math.exp(
-                            -((over / max(0.40, 0.55 * d_cov_core)) ** 2)
+                        rise = 1.0 - math.exp(-hop_pos / max(1e-8, cum_scale))
+                        over = max(
+                            0.0,
+                            float(ads_hop)
+                            - _psd.PAIR_SCORE_ANY_HOP_OVER_MULT * d_cov_core,
                         )
+                        over_w = max(
+                            _psd.PAIR_SCORE_ANY_HOP_WIDTH_MIN,
+                            _psd.PAIR_SCORE_ANY_HOP_WIDTH_MULT * d_cov_core,
+                        )
+                        distinct_score = rise * _gauss(over, 0.0, over_w)
                 else:
                     distinct_score = math.exp(
                         -max(0.0, cum_diff) / max(1e-8, cum_scale)
@@ -805,7 +825,9 @@ def select_structure_pairs(
                 )
             if pool_e_span > 1e-6:
                 rel_low = max(0.0, min(energy_i, energy_j) - pool_e_min)
-                base_score += 0.10 * math.exp(-2.0 * rel_low / pool_e_span)
+                base_score += _psd.PAIR_SCORE_LOW_ENERGY_BONUS * math.exp(
+                    -_psd.PAIR_SCORE_LOW_ENERGY_DECAY * rel_low / pool_e_span
+                )
             scored_pairs.append((base_score, i, j))
 
     if n_skipped_similar:
@@ -969,32 +991,20 @@ def _cluster_ts_candidates_globally(
         symbols=active_syms0,
         ts_mode=True,
     )
-    if blocks is not None:
-        shared_comparator = PureInteratomicDistanceComparator(
-            n_top=n_atoms0,
-            tol=similarity_tolerance,
-            pair_cor_max=resolved_pair_cor_max,
-            mic=use_mic,
-            blocks=blocks,
-            component_weights=component_weights,
-            cross_weight=cross_weight,
-        )
-    elif n_slab is not None and 0 <= int(n_slab) < n_atoms0:
-        shared_comparator = PureInteratomicDistanceComparator(
-            n_top=0,
-            tol=similarity_tolerance,
-            pair_cor_max=resolved_pair_cor_max,
-            mic=use_mic,
-            index_start=int(n_slab),
-            index_stop=n_atoms0,
-        )
-    else:
-        shared_comparator = PureInteratomicDistanceComparator(
-            n_top=n_atoms0,
-            tol=similarity_tolerance,
-            pair_cor_max=resolved_pair_cor_max,
-            mic=use_mic,
-        )
+    shared_comparator = _build_distance_comparator(
+        n_atoms=n_atoms0,
+        tol=similarity_tolerance,
+        pair_cor_max=resolved_pair_cor_max,
+        mic=use_mic,
+        index_window=(
+            (int(n_slab), n_atoms0)
+            if blocks is None and n_slab is not None and 0 <= int(n_slab) < n_atoms0
+            else None
+        ),
+        blocks=blocks,
+        component_weights=component_weights,
+        cross_weight=cross_weight,
+    )
 
     for cand in sorted_candidates:
         energy, atoms, *_ = cand
@@ -1093,12 +1103,14 @@ def write_final_unique_ts(
 
         candidates.append((ts_energy, ts_atoms.copy(), pair_id, minima_indices, result))
 
+    final_dir = os.path.join(output_dir, "final_unique_ts")
     if not candidates:
+        if os.path.isdir(final_dir):
+            _prune_stale_final_ts_xyz(final_dir, formula, keep=set())
         logger.info("No successful TSs to deduplicate for %s", formula)
         return []
 
     os.makedirs(output_dir, exist_ok=True)
-    final_dir = os.path.join(output_dir, "final_unique_ts")
     os.makedirs(final_dir, exist_ok=True)
     summary_path = os.path.join(final_dir, "final_unique_ts_summary.json")
 
@@ -1164,9 +1176,7 @@ def write_final_unique_ts(
             key=lambda e: (e["minima_indices"][0], e["minima_indices"][1])
         )
 
-        energy, atoms, rep_pair_id, rep_minima_indices, result = min(
-            cluster, key=lambda c: (c[0], c[2])
-        )
+        energy, atoms, rep_pair_id, rep_minima_indices, result = cluster_sorted[0]
         pair_id = str(rep_pair_id)
         rep_indices_list = [int(rep_minima_indices[0]), int(rep_minima_indices[1])]
 

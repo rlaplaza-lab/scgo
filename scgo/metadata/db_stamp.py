@@ -19,7 +19,6 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_MIN_DB_SCHEMA_VERSION = 1
 CURRENT_DB_SCHEMA_VERSION = 2
 
 SCGO_METADATA_DDL = """
@@ -113,13 +112,12 @@ def _is_valid_db_stamp(meta: dict[str, str], resolved: Path) -> bool:
             raw_version,
         )
         return False
-    if version < _MIN_DB_SCHEMA_VERSION or version > CURRENT_DB_SCHEMA_VERSION:
+    if version != CURRENT_DB_SCHEMA_VERSION:
         logger.warning(
             "Rejecting SCGO database %s with unsupported schema_version=%d "
-            "(supported: %d..%d)",
+            "(expected: %d)",
             resolved,
             version,
-            _MIN_DB_SCHEMA_VERSION,
             CURRENT_DB_SCHEMA_VERSION,
         )
         return False
@@ -129,12 +127,11 @@ def _is_valid_db_stamp(meta: dict[str, str], resolved: Path) -> bool:
 def is_scgo_db(db_path: str | Path) -> bool:
     """True if ``scgo_metadata`` marks a supported SCGO database.
 
-    Validates ``created_by == 'scgo'`` and an integer ``schema_version`` in
-    ``[_MIN_DB_SCHEMA_VERSION, CURRENT_DB_SCHEMA_VERSION]``. Results are
-    memoized in a bounded thread-safe LRU cache validated by the main file's
-    ``(mtime_ns, size)`` and any sidecar ``-wal`` / ``-journal`` stats.
-    Transient open/read failures (e.g. lock contention or missing files) are not
-    cached.
+    Validates ``created_by == 'scgo'`` and ``schema_version ==
+    CURRENT_DB_SCHEMA_VERSION``. Results are memoized in a bounded thread-safe
+    LRU cache validated by the main file's ``(mtime_ns, size)`` and any sidecar
+    ``-wal`` / ``-journal`` stats. Transient open/read failures (e.g. lock
+    contention or missing files) are not cached.
     """
     # Local import avoids scgo.database.__init__ -> helpers -> db_stamp cycle.
     from scgo.database.connection import stat_sqlite_fingerprint

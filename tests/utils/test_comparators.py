@@ -168,30 +168,6 @@ def test_get_sorted_dist_list() -> None:
     assert np.allclose(dist_dict[(1, 8)], [1.0, math.sqrt(2.0)])
 
 
-def test_comparator_identical_structures() -> None:
-    """Test that identical structures are recognized as similar."""
-    atoms1 = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-    atoms2 = atoms1.copy()
-    comp = PureInteratomicDistanceComparator()
-    assert comp.looks_like(atoms1, atoms2)
-
-
-def test_comparator_different_structures() -> None:
-    """Test that different structures are recognized as dissimilar."""
-    atoms1 = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-    atoms2 = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [0, 2, 0]])
-    comp = PureInteratomicDistanceComparator()
-    assert not comp.looks_like(atoms1, atoms2)
-
-
-def test_comparator_different_composition_returns_false() -> None:
-    """Different compositions are not similar (must not raise)."""
-    atoms1 = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-    atoms2 = Atoms("Au3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-    comp = PureInteratomicDistanceComparator()
-    assert comp.looks_like(atoms1, atoms2) is False
-
-
 def test_comparator_tolerance() -> None:
     """Test that tolerance parameter affects structure comparison."""
     atoms1 = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])

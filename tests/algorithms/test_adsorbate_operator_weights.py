@@ -207,8 +207,9 @@ def test_zero_weights_uniform_fallback() -> None:
     n_ops = len(ops)
     increments = np.diff(np.asarray(selector.rho, dtype=float), prepend=0.0)
     np.testing.assert_allclose(increments, np.full(n_ops, 1.0 / n_ops))
-    for _ in range(20):
-        assert selector.get_operator() is not None
+    drawn = {selector.get_operator() for _ in range(20)}
+    assert drawn.issubset(set(ops))
+    assert len(drawn) >= 2
 
 
 def test_stagnation_boost_propagates_to_partitioned_flattening_weight() -> None:

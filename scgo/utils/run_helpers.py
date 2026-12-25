@@ -207,25 +207,18 @@ def _get_calculators() -> dict[str, Any]:
     """ASE calculator registry; MLIP entries are None if extras are not installed."""
     global _CALCULATORS
     if _CALCULATORS is None:
+        import importlib
+
         calcs: dict[str, Any] = {"EMT": EMT}
-        try:
-            from scgo.calculators.mace_helpers import MACE as _MACE
-
-            calcs["MACE"] = _MACE
-        except ImportError:
-            calcs["MACE"] = None
-        try:
-            from scgo.calculators.uma_helpers import UMA as _UMA
-
-            calcs["UMA"] = _UMA
-        except ImportError:
-            calcs["UMA"] = None
-        try:
-            from scgo.calculators.upet_helpers import UPET as _UPET
-
-            calcs["UPET"] = _UPET
-        except ImportError:
-            calcs["UPET"] = None
+        for name, mod_name in (
+            ("MACE", "scgo.calculators.mace_helpers"),
+            ("UMA", "scgo.calculators.uma_helpers"),
+            ("UPET", "scgo.calculators.upet_helpers"),
+        ):
+            try:
+                calcs[name] = getattr(importlib.import_module(mod_name), name)
+            except ImportError:
+                calcs[name] = None
         _CALCULATORS = calcs
     return _CALCULATORS
 
@@ -283,6 +276,10 @@ def initialize_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
                 str(params["calculator"]),
                 user_ck if isinstance(user_ck, dict) else None,
             )
+    if merged.get("calculator_kwargs") is None:
+        merged["calculator_kwargs"] = default_calculator_kwargs(
+            str(merged["calculator"])
+        )
     _normalize_mace_dispersion(merged, user_calculator_kwargs=user_ck)
     return merged
 
@@ -736,9 +733,7 @@ def prepare_algorithm_kwargs(
         adsorbate_definition=extract_adsorbate_definition_from_params(params),
     )
 
-    base_kwargs = {
-        k: v for k, v in algo_params.items() if k not in {"niter", "population_size"}
-    }
+    base_kwargs = {k: v for k, v in algo_params.items() if k not in resolved}
     base_kwargs.update(resolved)
     base_kwargs["system_type"] = system_type
     if surface_config is not None:

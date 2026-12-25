@@ -59,17 +59,20 @@ def test_planar_layer_site_candidates_collinear_no_facet() -> None:
 
 
 def test_get_or_compute_planar_layer_site_candidates_caches() -> None:
-    """The cached getter must return identical objects for the same geometry."""
+    """The cached getter reuses frozen candidates while returning a fresh outer dict."""
     layer = graphene(size=(2, 2, 1), vacuum=8.0)
     a = get_or_compute_planar_layer_site_candidates(layer, surface_normal_axis=2)
     b = get_or_compute_planar_layer_site_candidates(layer, surface_normal_axis=2)
-    assert a is b
+    assert a is not b
     assert len(a["facet"]) == 4
+    assert all(
+        x is y for st, cands in a.items() for x, y in zip(cands, b[st], strict=True)
+    )
 
     # Clearing the surface-site cache also clears the planar-layer cache.
     clear_surface_site_cache()
     c = get_or_compute_planar_layer_site_candidates(layer, surface_normal_axis=2)
-    assert c is not a
+    assert c["facet"][0] is not a["facet"][0]
 
 
 def test_compute_surface_site_candidates_empty_for_planar_layer() -> None:
@@ -338,14 +341,41 @@ def test_fcc111_fcc100_fcc110_and_fcc211_surface_site_discovery() -> None:
     assert len(sites110["edge"]) == 32
     assert len(sites110["facet"]) == 16
 
-    # 4) Cu(211) stepped surface: must expose both step-edge and terrace atoms, yielding hollows
-    cu211 = fcc211("Cu", size=(3, 3, 4), vacuum=10.0)
-    layer211 = slab_surface_layer(cu211, axis=2)
-    assert len(layer211) > 3
-    sites211 = planar_layer_site_candidates(layer211, surface_normal_axis=2)
-    assert len(sites211["vertex"]) == len(layer211)
-    assert len(sites211["edge"]) > 3
-    assert len(sites211["facet"]) > 0
+    # 4) Cu(211) stepped surface: single and doubled supercells expose step + terrace atoms
+    for nx_step, expected_exposed in ((3, 9), (6, 18)):
+        cu211 = fcc211("Cu", size=(nx_step, 3, 4), vacuum=10.0)
+        layer211 = slab_surface_layer(cu211, axis=2)
+        assert len(layer211) == expected_exposed
+        sites211 = planar_layer_site_candidates(layer211, surface_normal_axis=2)
+        assert len(sites211["vertex"]) == expected_exposed
+        assert len(sites211["edge"]) > nx_step
+        assert len(sites211["facet"]) > 0
+
+
+def test_cached_surface_sites_are_immutable_and_isolated() -> None:
+    """Mutating returned site dicts/lists or arrays must not poison cached site entries."""
+    from scgo.cluster_adsorbate.sites import get_or_compute_surface_site_candidates
+
+    core = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [1.3, 2.25, 0.0],
+            [1.3, 0.75, 2.1],
+        ],
+        pbc=False,
+    )
+    first = get_or_compute_surface_site_candidates(core)
+    n_verts = len(first["vertex"])
+    assert n_verts == 4
+    with pytest.raises(ValueError, match="read-only"):
+        first["vertex"][0].anchor[0] = 999.0
+    with pytest.raises(ValueError, match="read-only"):
+        first["vertex"][0].normal[0] = 999.0
+    first["vertex"].clear()
+    second = get_or_compute_surface_site_candidates(core)
+    assert len(second["vertex"]) == n_verts
 
 
 def test_planar_pt7_center_atom_is_vertex_and_hollows_are_facets() -> None:

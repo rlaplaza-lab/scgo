@@ -14,7 +14,7 @@ from scgo.ase_ga_patches.mutations._context import (
     _rescue_best_candidate,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
-    _reconnect_mobile_components,
+    _NORM_EPS,
     _select_target_group_tags,
     split_slab_and_mobile,
 )
@@ -49,7 +49,7 @@ def _ensure_step_length(step: np.ndarray, floor: float) -> np.ndarray:
     minimum = float(floor)
     if length >= minimum:
         return step
-    if length < 1e-12:
+    if length < _NORM_EPS:
         step = np.array([1.0, 0.0, 0.0])
         length = 1.0
     return step * (minimum / length)
@@ -194,7 +194,6 @@ def _run_rattle_trials(
         surface_mode="seat",
         try_fast_reconnect=True,
         already_gathered=already_gathered,
-        reconnect_fn=_reconnect_mobile_components,
     )
     if rescued is None:
         return None
@@ -315,7 +314,6 @@ class RattleMutation(MutationOperator):
         )
         self.rattle_strength = rattle_strength
         self.rattle_prop = rattle_prop
-        self.last_attempt_count = 0
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         """Applies the rattle mutation to the given Atoms object."""
@@ -446,7 +444,6 @@ class AnisotropicRattleMutation(MutationOperator):
         self.in_plane_strength = in_plane_strength
         self.normal_strength = normal_strength
         self.rattle_prop = rattle_prop
-        self.last_attempt_count = 0
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         surface_normal: np.ndarray | None = None

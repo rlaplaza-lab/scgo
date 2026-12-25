@@ -251,17 +251,17 @@ def core_adsorbate_partition_counts(
     allow_empty_core: bool = False,
 ) -> tuple[int, int] | None:
     """(n_core, n_ads) for the mobile region, or None if not a two-block adsorbate run."""
-    if not get_system_policy(system_type).has_adsorbate or adsorbate_definition is None:
-        return None
-    core_list, ads_list = validate_composition_against_adsorbate(
+    resolved = _resolve_validated_core_ads(
+        system_type,
         composition,
         adsorbate_definition,
         context="core_adsorbate_partition_counts",
+        allow_empty_core=allow_empty_core,
+        allow_empty_ads=False,
     )
-    if len(ads_list) == 0:
+    if resolved is None:
         return None
-    if len(core_list) == 0 and not allow_empty_core:
-        return None
+    core_list, ads_list, _lengths = resolved
     return (len(core_list), len(ads_list))
 
 
@@ -277,7 +277,7 @@ def core_adsorbate_partition_details(
         system_type,
         composition,
         adsorbate_definition,
-        context="core_adsorbate_partition_counts",
+        context="core_adsorbate_partition_details",
         allow_empty_core=allow_empty_core,
         allow_empty_ads=False,
     )

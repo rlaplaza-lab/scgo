@@ -27,6 +27,7 @@ from tests.helpers import (
     assert_e2e_minima_list,
     assert_supported_cluster_binding,
     expected_case_formula,
+    ts_result_degraded_reason,
 )
 
 SEED = 42
@@ -312,6 +313,10 @@ def test_run_go_e2e_system_type_matrix(tmp_path: Path, case: EmtE2eCase) -> None
             require_ts_candidates=case.require_ts_candidates,
             barrier_range=case.barrier_range,
         )
+        for result in summary.get("ts_results") or []:
+            assert ts_result_degraded_reason(result) is None, (
+                f"TS stage silently degraded: {result}"
+            )
         return
 
     raise AssertionError(f"Unhandled e2e mode: {case.mode!r}")

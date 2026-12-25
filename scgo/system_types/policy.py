@@ -282,9 +282,10 @@ def resolve_and_validate_surface_config(
 ) -> SurfaceSystemConfig | None:
     """Resolve and validate ``surface_config`` across one or more labeled sources.
 
-    Every non-``None`` source must be a :class:`SurfaceSystemConfig` and all
-    non-``None`` sources must agree. When ``validate_settings`` is True, also
-    calls :func:`validate_system_type_settings`.
+    Every non-``None`` source must be a
+    :class:`~scgo.surface.config.SurfaceSystemConfig` and all non-``None``
+    sources must agree. When ``validate_settings`` is True, also calls
+    :func:`validate_system_type_settings`.
     """
     resolved: SurfaceSystemConfig | None = None
     resolved_label: str | None = None

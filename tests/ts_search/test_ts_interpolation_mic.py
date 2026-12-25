@@ -112,91 +112,59 @@ def test_find_transition_state_slab_emt_runs_with_mic(
         climb=False,
     )
 
-    assert "status" in result
-    assert result.get("neb_interpolation_mic") is True
-    assert result.get("n_images") == 3
-
-
-def test_interpolate_path_mic_alignment_uses_periodic_displacements() -> None:
-    """MIC alignment should keep endpoint displacement local under PBC."""
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = True
-    z0 = slab.get_positions()[:, 2].max() + 1.5
-
-    # Endpoint pair differs by nearly one full in-plane cell vector.
-    # Without MIC-aware alignment this can produce a long Cartesian jump.
-    a = slab.copy() + Atoms("Pt", positions=[[0.1, 0.1, z0]])
-    b = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
-
-    images = interpolate_path(
-        a,
-        b,
-        n_images=3,
-        method="idpp",
-        mic=True,
-        align_endpoints=True,
-        n_slab=len(slab),
-        system_type="surface_cluster",
+    assert result["status"] in {"success", "failed"}
+    assert result["neb_interpolation_mic"] is True
+    assert result["n_images"] == 3
+    assert result["steps_taken"] is not None and result["steps_taken"] > 0
+    assert result["final_fmax"] is not None and np.isfinite(result["final_fmax"])
+    assert result["reactant_energy"] is not None and np.isfinite(
+        result["reactant_energy"]
+    )
+    assert result["product_energy"] is not None and np.isfinite(
+        result["product_energy"]
     )
 
-    disp = images[-1].get_positions() - images[0].get_positions()
-    # Adsorbate shift should be wrapped to the short MIC path.
-    assert abs(float(disp[-1, 0])) < 0.5
 
-
-def test_interpolate_path_mic_alignment_anchors_fixed_slab_atoms() -> None:
-    """MIC alignment should keep fixed slab atoms nearly stationary."""
+@pytest.mark.parametrize(
+    ("method", "attach_fix", "pbc", "system_type"),
+    [
+        ("idpp", False, (True, True, True), "surface_cluster"),
+        ("idpp", True, (True, True, True), "surface_cluster"),
+        ("linear", False, (True, True, False), None),
+    ],
+)
+def test_interpolate_path_mic_alignment_wraps_adsorbate_and_anchors_slab(
+    method: str,
+    attach_fix: bool,
+    pbc: tuple[bool, bool, bool],
+    system_type: str | None,
+) -> None:
+    """MIC alignment keeps endpoint adatom displacement local and anchors the slab."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = True
-    z0 = slab.get_positions()[:, 2].max() + 1.5
-    fixed_idx = list(range(len(slab)))
-
-    a = slab.copy() + Atoms("Pt", positions=[[0.1, 0.1, z0]])
-    b = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
-    a.set_constraint(FixAtoms(indices=fixed_idx))
-    b.set_constraint(FixAtoms(indices=fixed_idx))
-
-    images = interpolate_path(
-        a,
-        b,
-        n_images=3,
-        method="idpp",
-        mic=True,
-        align_endpoints=True,
-        n_slab=len(slab),
-        system_type="surface_cluster",
-    )
-
-    disp = images[-1].get_positions() - images[0].get_positions()
-    slab_disp = np.linalg.norm(disp[fixed_idx], axis=1)
-    assert float(np.max(slab_disp)) < 1e-2
-
-
-def test_interpolate_path_mic_with_n_slab_anchors_slab_prefix() -> None:
-    """Slab prefix stays registered when ``n_slab`` is passed without FixAtoms."""
-    from ase.build import fcc111
-
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab.pbc = list(pbc)
     n_slab = len(slab)
     z0 = slab.get_positions()[:, 2].max() + 1.5
 
     a = slab.copy() + Atoms("Pt", positions=[[0.2, 0.2, z0]])
     b = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.2, 0.2, z0]])
+    if attach_fix:
+        fixed_idx = list(range(n_slab))
+        a.set_constraint(FixAtoms(indices=fixed_idx))
+        b.set_constraint(FixAtoms(indices=fixed_idx))
 
     images = interpolate_path(
         a,
         b,
-        n_images=2,
-        method="linear",
+        n_images=3,
+        method=method,
         mic=True,
         align_endpoints=True,
         n_slab=n_slab,
+        system_type=system_type,  # type: ignore[arg-type]
     )
 
     disp = images[-1].get_positions() - images[0].get_positions()
-    slab_disp = np.linalg.norm(disp[:n_slab], axis=1)
-    assert float(np.max(slab_disp)) < 1e-2
+    assert float(np.max(np.linalg.norm(disp[:n_slab], axis=1))) < 1e-2
     assert abs(float(disp[-1, 0])) < 0.5
 
 

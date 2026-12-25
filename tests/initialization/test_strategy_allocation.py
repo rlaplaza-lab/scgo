@@ -14,6 +14,7 @@ from numpy.random import Generator
 
 from scgo.initialization.strategy_allocation import (
     _allocate_initialization_strategies,
+    _apportion_bounded_targets,
     _calculate_target_allocations,
     _max_template_slots,
     _non_template_reserve,
@@ -245,3 +246,26 @@ class TestAllocateInitializationStrategies:
         assert seed_rates[0] > 0.0
         assert seed_rates[1] > 0.0
         assert seed_rates[2] >= seed_rates[0]
+
+
+def test_apportion_bounded_targets_fractional_weights_never_exceed_budget() -> None:
+    """Fractional desired weights summing <= budget must not round past budget."""
+    floors = {"template": 0, "seed": 0, "exact": 0}
+    caps = {"template": 5, "seed": 5, "exact": 5}
+
+    out1 = _apportion_bounded_targets(
+        {"template": 0.6, "seed": 0.6, "exact": 0.6}, floors, caps, budget=2
+    )
+    assert sum(out1.values()) == 2
+    assert all(0 <= v <= 1 for v in out1.values())
+
+    out2 = _apportion_bounded_targets(
+        {"template": 0.51, "seed": 0.51, "exact": 0.98}, floors, caps, budget=2
+    )
+    assert sum(out2.values()) == 2
+    assert out2["exact"] == 1
+
+    out3 = _apportion_bounded_targets(
+        {"template": 0.4, "seed": 0.4, "exact": 0.4}, floors, caps, budget=2
+    )
+    assert sum(out3.values()) <= 2

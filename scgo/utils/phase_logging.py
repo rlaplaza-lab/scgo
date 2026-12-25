@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import logging
 import threading
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from scgo.utils.logging import TRACE
 from scgo.utils.mutation_weights import (
     DEFAULT_OPERATOR_CREDIT_MIN_TRIALS,
     operator_credit_weight_factor,
@@ -487,10 +485,8 @@ def log_mutation_structure_yield(
         if include_selection
         else None
     )
-    level = TRACE if include_selection else logging.DEBUG
     for name, raw_unique, raw_trials, record in active:
-        logger.log(
-            level,
+        logger.debug(
             "%s",
             _mutation_yield_detail(
                 name,

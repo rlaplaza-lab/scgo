@@ -191,7 +191,12 @@ def test_surface_site_cache_reuses_hull_for_identical_core() -> None:
     ) as mocked:
         first = sites_mod.get_or_compute_surface_site_candidates(core)
         second = sites_mod.get_or_compute_surface_site_candidates(core)
-        assert first is second
+        assert first is not second
+        assert all(
+            a is b
+            for st, cands in first.items()
+            for a, b in zip(cands, second[st], strict=True)
+        )
         assert mocked.call_count == 1
 
 
@@ -425,3 +430,27 @@ def test_heteronuclear_bridge_height_window_order_invariant() -> None:
     assert w1 is not None and w2 is not None
     assert w1[0] == pytest.approx(w2[0], abs=1e-12)
     assert w1[1] == pytest.approx(w2[1], abs=1e-12)
+
+
+def test_place_fragment_inherits_pbc_from_clash_atoms_when_core_non_periodic() -> None:
+    """When core is non-periodic but clash_atoms is periodic, placement uses clash_atoms cell/pbc."""
+    core_non_pbc = Atoms("Pt", positions=[[0.2, 0.2, 5.0]], pbc=False)
+    # Periodic slab has a clash obstacle near x=5.8 (within 0.4 A of x=0.2 across Lx=6.0).
+    clash_periodic = Atoms(
+        "Pt2",
+        positions=[[0.2, 0.2, 5.0], [5.8, 0.2, 6.8]],
+        cell=[6.0, 6.0, 15.0],
+        pbc=[True, True, False],
+    )
+    frag = Atoms("O", positions=[[0.0, 0.0, 0.0]], pbc=False)
+    placed = place_fragment_on_cluster(
+        core_non_pbc,
+        frag,
+        default_rng(0),
+        ClusterAdsorbateConfig(max_placement_attempts=40),
+        clash_atoms=clash_periodic,
+        uses_surface=True,
+    )
+    assert placed is not None
+    assert list(placed.get_pbc()) == [True, True, False]
+    np.testing.assert_allclose(placed.cell.array, clash_periodic.cell.array)

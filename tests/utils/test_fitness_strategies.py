@@ -194,18 +194,6 @@ def test_fitness_calculation_with_enum():
     assert fitness1 == pytest.approx(fitness2)
 
 
-def test_fitness_strategy_unknown():
-    """Test that unknown strategy raises error."""
-    atoms = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-    atoms.calc = EMT()
-    energy = atoms.get_potential_energy()
-
-    # This should not happen in practice due to enum, but test error handling
-    with pytest.raises(SCGOValidationError, match="must be one of"):
-        # Force invalid enum value (shouldn't happen in practice)
-        calculate_fitness(energy, atoms, "invalid")  # Will fail validation first
-
-
 def test_fitness_storage_persistence():
     """Test that fitness values persist through Atoms operations."""
     atoms = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])

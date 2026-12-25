@@ -39,25 +39,19 @@ def _patch_fake_metatomic(
     return fake_metatomic, neighbors_mod, ase_neighbors
 
 
-def test_upet_class_is_ase_calculator() -> None:
+def test_upet_class_and_registry() -> None:
     from ase.calculators.calculator import Calculator
 
     from scgo.calculators.upet_helpers import UPET
-
-    assert issubclass(UPET, Calculator)
-
-
-def test_get_calculator_class_upet() -> None:
     from scgo.utils.run_helpers import get_calculator_class
 
-    cls = get_calculator_class("UPET")
-    assert cls.__name__ == "UPET"
+    assert issubclass(UPET, Calculator)
+    assert get_calculator_class("UPET") is UPET
 
 
 @pytest.mark.requires_upet
 def test_get_default_upet_params(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("upet")
-    pytest.importorskip("torch_sim")
     import torch
 
     from scgo.calculators import torchsim_models as tm
@@ -145,9 +139,16 @@ def test_upet_extractor_uses_the_calculator_device(
     inner = SimpleNamespace(calculator=meta_calc, non_conservative=False)
     calc: Any = SimpleNamespace(_inner=inner, non_conservative=False, device="cpu")
 
-    fake_metatomic, _, _ = _patch_fake_metatomic(monkeypatch, return_value="wrapped")
+    fake_metatomic, neighbors_mod, _ = _patch_fake_metatomic(
+        monkeypatch, return_value="wrapped"
+    )
     assert uh.try_extract_torchsim_model_from_upet_calculator(calc) == "wrapped"
+    assert fake_metatomic.call_args.args == (atomistic,)
     assert fake_metatomic.call_args.kwargs["device"] == torch.device("cpu")
+    assert neighbors_mod.HAS_NVALCHEMIOPS is True
+
+    calc_missing: Any = SimpleNamespace(_inner=SimpleNamespace())
+    assert uh.try_extract_torchsim_model_from_upet_calculator(calc_missing) is None
 
 
 def test_upet_extractor_calls_bound_model_getter_method(

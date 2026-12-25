@@ -73,7 +73,11 @@ def test_au_self_pair_matches(rng: Generator) -> None:
     )
     assert record is not None
     assert record.shell_radii is not None
-    assert record.multiplicities == [6]
+    assert record.multiplicities == (6,)
+    assert isinstance(record.atomic_numbers, tuple)
+    assert isinstance(record.representatives, tuple)
+    assert not record.positions.flags.writeable
+    assert not record.shell_radii.flags.writeable
     assert (
         _matched_coords(
             record, record, point_group=case.point_group, tol=SYMMETRY_TEST_TOL
@@ -126,7 +130,7 @@ def test_au_rejects_unequal_rep_counts(rng: Generator) -> None:
     assert record_b.representatives is not None
     record_b = replace(
         record_b,
-        representatives=list(record_b.representatives)[:-1],
+        representatives=record_b.representatives[:-1],
     )
     assert (
         _matched_coords(
@@ -589,3 +593,74 @@ def test_au_record_and_paired_rmsd_caches_are_content_keyed(rng: Generator) -> N
         paired_rmsd(rec_ref, rec2, point_group=case.point_group, tol=SYMMETRY_TEST_TOL)
         > 0.2
     )
+
+
+def test_dinfh_inversion_pairs_rejects_multiple_origin_atoms() -> None:
+    """Two atoms near the inversion center cannot both be un-paired center atoms."""
+    from scgo.symmetry._frames import dinfh_inversion_pairs
+
+    pos = np.array(
+        [[-2.5, 0.0, 0.0], [0.0, 0.0, 0.0], [1e-4, 0.0, 0.0], [2.5, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    assert dinfh_inversion_pairs(pos, [78, 78, 78, 78], tol=1e-2) is None
+
+
+def test_polar_projection_uses_explicit_center_a() -> None:
+    """_project_aligned_reps_to_free_manifold anchors 1D axes at center_a when given."""
+    from scgo.symmetry.representatives import _project_aligned_reps_to_free_manifold
+
+    pos_a = np.array([[0.0, 0.0, 2.0], [1.5, 0.0, 0.0], [-1.5, 0.0, 0.0]])
+    # Non-polar 1D ray along x (mult=2) anchored at center_a = [0, 0, 1.0],
+    # where unweighted pos_a.mean(0) = [0, 0, 0.667] differs from center_a.
+    center_a = np.array([0.0, 0.0, 0.0])
+    aligned_b = np.array([[0.0, 0.0, 2.5], [2.0, 0.0, 0.0]])
+    free_axes = [[[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0]]]
+    proj = _project_aligned_reps_to_free_manifold(
+        pos_a, [0, 1], aligned_b, free_axes, mults_a=[1, 2], center_a=center_a
+    )
+    # With center_a=[0,0,0], site 1 has fixed_perp=0 so it rescales cleanly to x=2.0.
+    assert proj[1, 0] == pytest.approx(2.0, abs=1e-12)
+    assert proj[1, 2] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_solve_clash_free_linear_step_respects_right_boundary_epsilon() -> None:
+    """Linear step nudges past f_hi by +1e-6 and never returns a clashing step."""
+    from scgo.symmetry.fragment_moves import _solve_clash_free_linear_step
+
+    # Two Pt atoms (2*r_cov=2.72, clash_ratio=0.5 -> d_min=1.36) pass through
+    # each other around t=0.5 along v.
+    x0 = np.array([[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=np.float64)
+    v = np.array([[4.0, 0.0, 0.0], [-4.0, 0.0, 0.0]], dtype=np.float64)
+    # Clashes when |(-2 + 4t) - (2 - 4t)| = |8t - 4| < 1.36 -> t in (0.33, 0.67).
+    # Restrict max_t to right at f_hi + 5e-7 (within the +1e-6 safety margin):
+    # only the left segment [t_lo, 0.33 - 1e-6] should be returned.
+    t_star = _solve_clash_free_linear_step(
+        x0, v, [78, 78], clash_ratio=0.5, min_rms=0.05, max_t=0.67 + 5e-7
+    )
+    assert t_star is not None
+    assert t_star <= 0.33
+    moved = x0 + t_star * v
+    assert float(np.linalg.norm(moved[0] - moved[1])) >= 1.36
+
+
+def test_mutate_core_operators_scores_without_repeated_molsymm_analyze(
+    rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mutate_core_operators scores subgroups via subgroup_assembly without 8x analyze."""
+    from scgo.symmetry import fragment_moves as fm_mod
+
+    atoms = build_case_cluster(_oh_case(), rng)
+    analyze_calls = 0
+    real_try = fm_mod.try_molsymm_analysis_for_core
+
+    def _spy_try(*args: Any, **kwargs: Any) -> Any:
+        nonlocal analyze_calls
+        analyze_calls += 1
+        return real_try(*args, **kwargs)
+
+    monkeypatch.setattr(fm_mod, "try_molsymm_analysis_for_core", _spy_try)
+    child = fm_mod.mutate_core_operators(atoms, rng, tol=SYMMETRY_TEST_TOL)
+    assert child is not None
+    # Initial analysis + at most 1 fallback analysis (never 1 + 8 subgroup probes).
+    assert analyze_calls <= 2

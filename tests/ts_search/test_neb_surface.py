@@ -422,7 +422,7 @@ def test_find_transition_state_symmetry_drift_skips(monkeypatch, tmp_path) -> No
 
     monkeypatch.setattr("scgo.ts_search.transition_state.interpolate_path", _spy)
     monkeypatch.setattr(
-        "scgo.ts_search.transition_state.ensure_symmetry_copy_energy",
+        "scgo.ts_search.neb_execution.ensure_symmetry_copy_energy",
         _reject,
     )
 
@@ -449,7 +449,7 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
     from unittest.mock import patch
 
     from scgo.ts_search.parallel_neb import run_parallel_neb_search
-    from tests.ts_search.neb_fixtures import _gas_neb_cfg
+    from tests.ts_search.neb_fixtures import StubNebRelaxer, _gas_neb_cfg
 
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
     slab.pbc = [True, True, False]
@@ -478,16 +478,9 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
         imgs[-1].info["scgo_symmetry_copy"] = True
         return imgs
 
-    class _FakeRelaxer:
-        def relax_batch(self, atoms_list, steps=0):
-            return [
-                (0.5, atoms.copy())  # drifted vs GO product 0.05 eV
-                for atoms in atoms_list
-            ]
-
     with (
         patch(
-            "scgo.ts_search.parallel_neb.prepare_neb_endpoints",
+            "scgo.ts_search.neb_interpolation.prepare_neb_endpoints",
             side_effect=lambda x, y, _cfg: (x.copy(), y.copy()),
         ),
         patch(
@@ -504,7 +497,7 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
             run_dir=tmp_path / "par_sym",
             rng=None,
             verbosity=0,
-            relaxer=_FakeRelaxer(),
+            relaxer=StubNebRelaxer(sp_energy=0.5),  # drifted vs GO product 0.05 eV
         )
 
     assert len(results) == 1
@@ -871,23 +864,13 @@ def test_consistent_product_positions_pins_slab_when_no_intact_bonds():
 
 def test_forces_from_relaxer_evaluates_displaced_in_single_batch() -> None:
     """_forces_from_relaxer delegates all displaced frames to relax_batch(..., steps=0)."""
-    seen_batch_sizes: list[int] = []
+    from tests.ts_search.neb_fixtures import StubNebRelaxer
 
-    class _SpyRelaxer:
-        def relax_batch(self, batch, steps=0):
-            assert steps == 0
-            seen_batch_sizes.append(len(batch))
-            out = []
-            for a in batch:
-                c = a.copy()
-                c.arrays["forces"] = np.ones((len(a), 3), dtype=float)
-                out.append((0.0, c))
-            return out
-
+    relaxer = StubNebRelaxer(force_value=1.0, assert_steps_zero=True)
     displaced = [Atoms("Pt4", positions=np.eye(4, 3)) for _ in range(5)]
-    forces = _forces_from_relaxer(_SpyRelaxer(), displaced)
+    forces = _forces_from_relaxer(relaxer, displaced)
     assert len(forces) == 5
-    assert seen_batch_sizes == [5]
+    assert relaxer.sp_batch_sizes == [5]
 
 
 def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():

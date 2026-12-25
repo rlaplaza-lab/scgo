@@ -20,6 +20,7 @@ from scgo.cluster_adsorbate.config import (
     resolve_cluster_adsorbate_config,
 )
 from scgo.cluster_adsorbate.helpers import resolve_fragment_anchor_and_bond_axis
+from scgo.cluster_adsorbate.hierarchical import run_core_seeded_fragment_batch
 from scgo.cluster_adsorbate.placement import place_fragments_on_core
 from scgo.cluster_adsorbate.sites import (
     SiteType,
@@ -62,6 +63,7 @@ from scgo.initialization.initialization_config import (
 from scgo.surface.layers import slab_exposed_top_layer_indices
 from scgo.surface.validation import (
     _detect_vdw_layered_slab,
+    effective_deposit_validation_policy,
     resolve_slab_stacking_cutoff,
     validate_supported_cluster_deposit,
 )
@@ -258,15 +260,15 @@ def _fragment_self_clash_tags_and_mask(
     fragments: Sequence[Atoms],
     effective_fragment_lengths: Sequence[int] | None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return ``(tags, skip_mask)`` exempting intra-fragment pairs for multi-fragment deposits."""
-    if len(fragments) <= 1:
+    """Return ``(tags, skip_mask)`` exempting intra-fragment pairs for rigid fragments."""
+    if not fragments:
         return None
     lengths = (
         [int(n) for n in effective_fragment_lengths]
         if effective_fragment_lengths
         else [len(f) for f in fragments]
     )
-    if len(lengths) <= 1 or any(n <= 0 for n in lengths):
+    if not lengths or any(n <= 0 for n in lengths):
         return None
     tags = np.repeat(np.arange(1, len(lengths) + 1, dtype=int), lengths)
     return tags, build_same_moiety_mask(tags, split_tag_zero=True)
@@ -627,65 +629,28 @@ def _jittered_in_plane_shift(
     return shift
 
 
-def _in_plane_translation_near_slab_atom(
+def _in_plane_translation(
     slab: Atoms,
     axis: int,
     rng: Generator,
     cluster_radius: float,
     *,
-    top_indices: Sequence[int] | None = None,
+    top_indices: Sequence[int],
     top_weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """In-plane translation onto a top-layer slab atom (optionally defect/dopant-weighted)."""
-    cell = slab.get_cell()
     slab_positions = slab.get_positions()
-    in_plane = [i for i in range(3) if i != axis]
-
-    n_slab = len(slab)
-    if n_slab == 0:
-        u, v = rng.random(), rng.random()
-        return np.asarray(u * cell[in_plane[0]] + v * cell[in_plane[1]], dtype=float)
-
-    if top_indices:
-        if (
-            top_weights is not None
-            and len(top_weights) == len(top_indices)
-            and float(np.sum(top_weights)) > 0.0
-        ):
-            probs = top_weights / float(np.sum(top_weights))
-            pick = int(rng.choice(len(top_indices), p=probs))
-        else:
-            pick = int(rng.integers(0, len(top_indices)))
-        atom_idx = int(top_indices[pick])
+    if (
+        top_weights is not None
+        and len(top_weights) == len(top_indices)
+        and float(np.sum(top_weights)) > 0.0
+    ):
+        probs = top_weights / float(np.sum(top_weights))
+        pick = int(rng.choice(len(top_indices), p=probs))
     else:
-        atom_idx = int(rng.integers(0, n_slab))
+        pick = int(rng.integers(0, len(top_indices)))
+    atom_idx = int(top_indices[pick])
     return _jittered_in_plane_shift(slab_positions[atom_idx], axis, rng, cluster_radius)
-
-
-def _in_plane_translation(
-    slab: Atoms,
-    axis: int,
-    rng: Generator,
-    cluster_radius: float | None = None,
-    *,
-    top_indices: Sequence[int] | None = None,
-    top_weights: np.ndarray | None = None,
-) -> np.ndarray:
-    """Random fractional shift along the two cell directions not dominated by ``axis``."""
-    if top_indices or (cluster_radius is not None and cluster_radius > 0):
-        return _in_plane_translation_near_slab_atom(
-            slab,
-            axis,
-            rng,
-            0.0 if cluster_radius is None else float(cluster_radius),
-            top_indices=top_indices,
-            top_weights=top_weights,
-        )
-
-    cell = slab.get_cell()
-    in_plane = [i for i in range(3) if i != axis]
-    u, v = rng.random(), rng.random()
-    return np.asarray(u * cell[in_plane[0]] + v * cell[in_plane[1]], dtype=float)
 
 
 def combine_slab_adsorbate(slab: Atoms, adsorbate: Atoms) -> Atoms:
@@ -721,7 +686,6 @@ class _SlabDepositionContext:
             use_mic=atoms_has_periodic_cell(slab),
             mobile_symbols=mobile_symbols,
             adsorption_height_min=config.adsorption_height_min,
-            adsorption_height_max=config.adsorption_height_max,
             is_vdw_layered=self.is_vdw_layered,
             vdw_interlayer_min_d=self.vdw_interlayer_min_d,
             top_symbols=self.top_symbols,
@@ -1393,9 +1357,10 @@ def create_deposited_cluster(
             if blmin
             else None
         )
-        ads_validation = StructureValidationPolicy(
-            allow_cluster_fragmentation=True,
-            allow_adsorbate_surface_detachment=True,
+        ads_validation = effective_deposit_validation_policy(
+            StructureValidationPolicy(),
+            n_core_mobile=0,
+            adsorbate_fragment_lengths=effective_fragment_lengths,
         )
         for _ in range(ads_only_trials):
             combined = _build_adsorbate_fragments_on_slab(
@@ -1568,6 +1533,18 @@ def create_deposited_cluster_batch(
     def _emit_batch_summary() -> None:
         emit_site_init_diagnostics(n_structures, batch_site_counts, verbosity=verbosity)
 
+    plan_kw: dict[str, Any] = {
+        "previous_search_glob": previous_search_glob,
+        "target_point_group": target_point_group,
+        "symmetry_tol": symmetry_tol,
+        "symmetry_rmsd_max": symmetry_rmsd_max,
+    }
+    deposit_kw: dict[str, Any] = {
+        **plan_kw,
+        "slab_context": shared_slab_context,
+        "emit_diagnostics": False,
+    }
+
     def _generate_unseeded_batch(
         batch_comp: Sequence[str],
         batch_n: int,
@@ -1581,8 +1558,6 @@ def create_deposited_cluster_batch(
     ) -> list[Atoms]:
         per_slot_limit = _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE
         slot_rngs = [create_child_rng(rng) for _ in range(batch_n)]
-        # Parallel workers read an immutable snapshot so results never race or
-        # depend on thread scheduling order; sequential slots update live.
         worker_site_counts = (
             dict(site_counts_target)
             if (n_jobs > 1 and site_counts_target is not None)
@@ -1591,7 +1566,6 @@ def create_deposited_cluster_batch(
 
         def _build_slot(idx: int, slot_rng: Generator) -> Atoms | None:
             for retry_offset in range(per_slot_limit):
-                child_rng = create_child_rng(slot_rng)
                 allocation = (
                     batch_plan.allocation_for(idx + retry_offset)
                     if batch_plan is not None
@@ -1601,22 +1575,17 @@ def create_deposited_cluster_batch(
                     batch_comp,
                     slab,
                     blmin,
-                    child_rng,
+                    create_child_rng(slot_rng),
                     config,
-                    previous_search_glob=previous_search_glob,
                     adsorbate_definition=batch_ads_def,
                     adsorbate_fragment_template=batch_ads_tmpl,
                     cluster_adsorbate_config=batch_ca_cfg,
                     batch_site_counts=worker_site_counts,
                     plan=batch_plan,
                     allocation=allocation,
-                    slab_context=shared_slab_context,
-                    emit_diagnostics=False,
                     verbosity=batch_verbosity,
-                    target_point_group=target_point_group,
-                    symmetry_tol=symmetry_tol,
-                    symmetry_rmsd_max=symmetry_rmsd_max,
                     _record_site_counts=(n_jobs == 1),
+                    **deposit_kw,
                 )
                 if struct is not None:
                     return struct
@@ -1654,33 +1623,27 @@ def create_deposited_cluster_batch(
         n_slab_len = len(slab)
         core_syms: list[str] = []
         core_plan: BatchInitPlan | None = None
-        if fixed_deposited_core is not None:
-            deposited_cores = [
-                copy_atoms(fixed_deposited_core) for _ in range(n_structures)
-            ]
-            max_extra_cores = 0
-        else:
+        if fixed_deposited_core is None:
             if adsorbate_definition is None:
                 raise SCGOValidationError(
                     "multi-site deposited batch requires an adsorbate_definition."
                 )
             core_syms = [str(s) for s in adsorbate_definition.core_symbols]
-            n_unique_cores = max(1, (n_structures + sites_k - 1) // sites_k)
+
+        def _build_initial_cores(n_unique: int) -> list[Atoms]:
+            nonlocal core_plan
             core_plan = _plan_deposition_batch(
                 core_syms,
-                n_unique_cores,
+                n_unique,
                 rng,
                 config,
-                previous_search_glob=previous_search_glob,
                 adsorbate_definition=None,
-                target_point_group=target_point_group,
-                symmetry_tol=symmetry_tol,
-                symmetry_rmsd_max=symmetry_rmsd_max,
                 verbosity=verbosity,
+                **plan_kw,
             )
             bare_deposits = _generate_unseeded_batch(
                 core_syms,
-                n_unique_cores,
+                n_unique,
                 core_plan,
                 batch_ads_def=None,
                 batch_ads_tmpl=None,
@@ -1688,34 +1651,16 @@ def create_deposited_cluster_batch(
                 site_counts_target=None,
                 batch_verbosity=0,
             )
-            deposited_cores = [
-                copy_atoms(b[n_slab_len:])
-                for b in bare_deposits
-                for _ in range(sites_k)
-            ][:n_structures]
-            max_extra_cores = max(4, min(32, n_structures * 2))
+            return [copy_atoms(b[n_slab_len:]) for b in bare_deposits]
 
-        common_kw: dict[str, Any] = {
-            "previous_search_glob": previous_search_glob,
-            "adsorbate_definition": adsorbate_definition,
-            "adsorbate_fragment_template": adsorbate_fragment_template,
-            "cluster_adsorbate_config": cluster_adsorbate_config,
-            "slab_context": shared_slab_context,
-            "emit_diagnostics": False,
-            "verbosity": verbosity,
-            "target_point_group": target_point_group,
-            "symmetry_tol": symmetry_tol,
-            "symmetry_rmsd_max": symmetry_rmsd_max,
-        }
         retry_cap = _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE * (
             1 if fixed_deposited_core is not None else 2
         )
 
-        def _try_place(
+        def _place_on_core(
             base_core: Atoms,
             local_rng: Generator,
             sc_arg: dict[str, int] | None,
-            *,
             record_counts: bool,
         ) -> Atoms | None:
             for _ in range(retry_cap):
@@ -1725,89 +1670,64 @@ def create_deposited_cluster_batch(
                     blmin,
                     create_child_rng(local_rng),
                     config,
+                    adsorbate_definition=adsorbate_definition,
+                    adsorbate_fragment_template=adsorbate_fragment_template,
+                    cluster_adsorbate_config=cluster_adsorbate_config,
+                    verbosity=verbosity,
                     fixed_deposited_core=base_core,
                     batch_site_counts=sc_arg,
                     _record_site_counts=record_counts,
-                    **common_kw,
+                    **deposit_kw,
                 )
                 if placed is not None:
                     return placed
             return None
 
-        extra_cores_used = 0
-
-        def _retry_fresh_core() -> Atoms | None:
-            nonlocal extra_cores_used
-            while extra_cores_used < max_extra_cores:
-                base_extra = extra_cores_used
-                extra_cores_used += 1
-                fresh_bare: Atoms | None = None
-                for off in range(_MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE):
-                    alloc = (
-                        core_plan.allocation_for(base_extra + off)
-                        if core_plan is not None
-                        else None
-                    )
-                    fresh_bare = create_deposited_cluster(
-                        core_syms,
-                        slab,
-                        blmin,
-                        create_child_rng(rng),
-                        config,
-                        previous_search_glob=previous_search_glob,
-                        adsorbate_definition=None,
-                        plan=core_plan,
-                        allocation=alloc,
-                        slab_context=shared_slab_context,
-                        emit_diagnostics=False,
-                        verbosity=0,
-                        target_point_group=target_point_group,
-                        symmetry_tol=symmetry_tol,
-                        symmetry_rmsd_max=symmetry_rmsd_max,
-                    )
-                    if fresh_bare is not None:
-                        break
+        def _build_fresh_core(extra_idx: int, local_rng: Generator) -> Atoms | None:
+            for off in range(_MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE):
+                alloc = (
+                    core_plan.allocation_for(extra_idx + off)
+                    if core_plan is not None
+                    else None
+                )
+                fresh_bare = create_deposited_cluster(
+                    core_syms,
+                    slab,
+                    blmin,
+                    create_child_rng(local_rng),
+                    config,
+                    adsorbate_definition=None,
+                    plan=core_plan,
+                    allocation=alloc,
+                    verbosity=0,
+                    **deposit_kw,
+                )
                 if fresh_bare is not None:
-                    placed = _try_place(
-                        copy_atoms(fresh_bare[n_slab_len:]),
-                        rng,
-                        batch_site_counts,
-                        record_counts=True,
-                    )
-                    if placed is not None:
-                        return placed
+                    return copy_atoms(fresh_bare[n_slab_len:])
             return None
 
-        worker_sc = (
-            dict(batch_site_counts)
-            if (n_jobs > 1 and batch_site_counts is not None)
-            else batch_site_counts
-        )
-
-        def _place_slot(_idx: int, item: tuple[Atoms, Generator]) -> Atoms | None:
-            return _try_place(item[0], item[1], worker_sc, record_counts=(n_jobs == 1))
-
-        results = run_indexed_tasks(
-            [(core, create_child_rng(rng)) for core in deposited_cores],
-            _place_slot,
+        return run_core_seeded_fragment_batch(
+            n_structures=n_structures,
+            rng=rng,
+            fixed_core=fixed_deposited_core,
+            sites_per_core=sites_k,
+            build_initial_cores=_build_initial_cores,
+            place_on_core=_place_on_core,
+            build_fresh_core=_build_fresh_core,
+            max_extra_cores=(
+                0
+                if fixed_deposited_core is not None
+                else max(4, min(32, n_structures * 2))
+            ),
             n_jobs=n_jobs,
+            batch_site_counts=batch_site_counts,
             thread_name_prefix="scgo_deposit",
             failure_context="generate deposited structure(s) on seeded core(s)",
+            error_message_fn=lambda got, target: (
+                f"Could only generate {got} of {target} deposited structures "
+                "on seeded core(s)."
+            ),
         )
-        if n_jobs > 1 and batch_site_counts is not None:
-            for item in results:
-                record_atoms_site_types(batch_site_counts, item)
-        if fixed_deposited_core is None:
-            for idx, item in enumerate(results):
-                if item is None:
-                    results[idx] = _retry_fresh_core()
-        missing = sum(1 for item in results if item is None)
-        if missing > 0:
-            raise SCGORuntimeError(
-                f"Could only generate {n_structures - missing} of {n_structures} "
-                "deposited structures on seeded core(s)."
-            )
-        return cast(list[Atoms], results)
 
     if fixed_deposited_core is not None or use_multi_site:
         final_seeded = _generate_seeded_batch()
@@ -1819,12 +1739,9 @@ def create_deposited_cluster_batch(
         n_structures,
         rng,
         config,
-        previous_search_glob=previous_search_glob,
         adsorbate_definition=adsorbate_definition,
-        target_point_group=target_point_group,
-        symmetry_tol=symmetry_tol,
-        symmetry_rmsd_max=symmetry_rmsd_max,
         verbosity=verbosity,
+        **plan_kw,
     )
     final_results = _generate_unseeded_batch(
         composition,

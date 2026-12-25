@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -11,11 +12,9 @@ from ase import Atoms
 
 from scgo.calculators import torchsim_helpers as _tsh
 from scgo.exceptions import (
-    SCGOConfigurationError,
     SCGORuntimeError,
     SCGOValidationError,
 )
-from scgo.ts_search.neb_alignment import align_and_polish_frozen_core_pair
 from scgo.ts_search.neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
     _UNSET,
@@ -24,10 +23,10 @@ from scgo.ts_search.neb_checkpoint import (
     attach_singlepoint_from_relax_output,
     make_ts_result_from_config,
 )
-from scgo.ts_search.neb_endpoints import prepare_neb_endpoints
 from scgo.ts_search.neb_execution import (
     PairExecutionSession,
     apply_torchsim_band_output,
+    validate_prescreened_band_energy,
 )
 from scgo.ts_search.neb_finalize import _make_neb_hessian_evaluators
 from scgo.ts_search.neb_interpolation import (
@@ -41,10 +40,8 @@ from scgo.ts_search.neb_interpolation import (
     neb_uses_two_stage_climb,
     resolve_neb_band_params,
     should_prescreen_neb_energy_profile,
-    validate_initial_neb_energy_profile,
     validate_initial_neb_path,
 )
-from scgo.ts_search.neb_surface import ensure_symmetry_copy_energy
 from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
 from scgo.utils.phase_logging import log_neb_search_summaries
@@ -53,6 +50,19 @@ from scgo.utils.ts_runner_kwargs import NebRunConfig
 _MISSING_PAIR_RESULT = "Parallel NEB produced a missing pair result"
 
 logger = get_logger(__name__)
+
+
+@dataclass(slots=True)
+class _SetupPair:
+    """Validated band staged for parallel NEB energy prescreening and dispatch."""
+
+    pair_ord: int
+    pair_id: str
+    i: int
+    j: int
+    reactant_energy: float
+    product_energy: float
+    images: list[Atoms]
 
 
 def normalize_parallel_neb_band_cap(parallel_neb_max_bands: int | None) -> int | None:
@@ -125,7 +135,7 @@ def run_parallel_neb_search(
     neb_step_budgets: list[int] = []
     pair_results: list[dict[str, Any] | None] = [None] * len(pairs)
 
-    setup_pairs: list[tuple[int, str, int, int, float, float, list[Atoms]]] = []
+    setup_pairs: list[_SetupPair] = []
     for pair_ord, (i, j) in enumerate(pairs):
         pair_id = f"{i}_{j}"
         resumed = session.try_resume_pair(i, j)
@@ -156,16 +166,12 @@ def run_parallel_neb_search(
                 verbosity=verbosity,
                 relaxer=band_relaxer,
                 prebuilt_band=prebuilt,
-                prepare_endpoints_fn=prepare_neb_endpoints,
-                align_polish_fn=align_and_polish_frozen_core_pair,
                 interpolate_fn=interpolate_path,
                 validate_path_fn=validate_initial_neb_path,
             )
             prod_e = float(
                 images[-1].info.get("scgo_frozen_core_product_energy", prod_e)
             )
-        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-            raise
         except SCGOValidationError as exc:
             pair_results[pair_ord] = session.record_skipped(
                 i, j, react_e, prod_e, str(exc)
@@ -176,7 +182,7 @@ def run_parallel_neb_search(
                 i, j, react_e, prod_e, exc, "parallel NEB band setup", log=logger
             )
             continue
-        setup_pairs.append((pair_ord, pair_id, i, j, react_e, prod_e, images))
+        setup_pairs.append(_SetupPair(pair_ord, pair_id, i, j, react_e, prod_e, images))
 
     band_energy_lists: list[list[float] | None] = []
     if setup_pairs and should_prescreen_neb_energy_profile(
@@ -186,16 +192,16 @@ def run_parallel_neb_search(
     ):
         need_eval_indices: list[int] = []
         band_energy_lists = [None] * len(setup_pairs)
-        for setup_i, (_ord, _pid, _i, _j, _re, _pe, imgs) in enumerate(setup_pairs):
-            if all(_image_has_cached_forces(img) for img in imgs):
+        for setup_i, sp in enumerate(setup_pairs):
+            if all(_image_has_cached_forces(img) for img in sp.images):
                 band_energy_lists[setup_i] = [
-                    float(_image_potential_energy(img)) for img in imgs
+                    float(_image_potential_energy(img)) for img in sp.images
                 ]
             else:
                 need_eval_indices.append(setup_i)
         if need_eval_indices:
             evaluated = evaluate_bands_single_point(
-                [setup_pairs[k][6] for k in need_eval_indices],
+                [setup_pairs[k].images for k in need_eval_indices],
                 _ensure_relaxer(),
             )
             for local_i, setup_i in enumerate(need_eval_indices):
@@ -203,20 +209,20 @@ def run_parallel_neb_search(
 
     product_sp_by_setup: dict[int, float] = {}
     sym_need_product: list[int] = []
-    for setup_i, (_ord, _pid, _i, _j, _re, _pe, imgs) in enumerate(setup_pairs):
-        if not imgs[-1].info.get("scgo_symmetry_copy") or imgs[-1].info.get(
+    for setup_i, sp in enumerate(setup_pairs):
+        if not sp.images[-1].info.get("scgo_symmetry_copy") or sp.images[-1].info.get(
             "scgo_band_energy_verified"
         ):
             continue
         band_e = band_energy_lists[setup_i] if band_energy_lists else None
         if band_e is not None:
             product_sp_by_setup[setup_i] = float(band_e[-1])
-        elif _image_has_cached_forces(imgs[-1]):
-            product_sp_by_setup[setup_i] = float(_image_potential_energy(imgs[-1]))
+        elif _image_has_cached_forces(sp.images[-1]):
+            product_sp_by_setup[setup_i] = float(_image_potential_energy(sp.images[-1]))
         else:
             sym_need_product.append(setup_i)
     if sym_need_product:
-        ep_atoms = [setup_pairs[k][6][-1] for k in sym_need_product]
+        ep_atoms = [setup_pairs[k].images[-1] for k in sym_need_product]
         ep_results = _ensure_relaxer().relax_batch(ep_atoms, steps=0)
         for setup_i, ep_img, (ep_energy, ep_relaxed) in zip(
             sym_need_product, ep_atoms, ep_results, strict=True
@@ -226,46 +232,43 @@ def run_parallel_neb_search(
             )
             product_sp_by_setup[setup_i] = float(ep_energy)
 
-    for setup_i, (pair_ord, pair_id, i, j, react_e, prod_e, images) in enumerate(
-        setup_pairs
-    ):
+    for setup_i, sp in enumerate(setup_pairs):
         band_energies = band_energy_lists[setup_i] if band_energy_lists else None
         energy_verified = bool(
-            images and images[-1].info.get("scgo_band_energy_verified")
+            sp.images and sp.images[-1].info.get("scgo_band_energy_verified")
         )
         try:
-            if not energy_verified:
-                if setup_i in product_sp_by_setup:
-                    ensure_symmetry_copy_energy(
-                        product_sp_by_setup[setup_i],
-                        prod_e,
-                        used_symmetry_copy=True,
-                    )
-                if band_energies is not None:
-                    validate_initial_neb_energy_profile(
-                        band_energies,
-                        reference_reactant_energy=react_e,
-                        reference_product_energy=prod_e,
-                        min_saddle_prominence=neb_cfg.min_saddle_prominence,
-                        max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
-                    )
-        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-            raise
+            validate_prescreened_band_energy(
+                band_energies,
+                product_energy=product_sp_by_setup.get(setup_i),
+                reference_reactant_energy=sp.reactant_energy,
+                reference_product_energy=sp.product_energy,
+                used_symmetry_copy=(setup_i in product_sp_by_setup),
+                min_saddle_prominence=neb_cfg.min_saddle_prominence,
+                max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
+                energy_already_verified=energy_verified,
+            )
         except SCGOValidationError as exc:
-            pair_results[pair_ord] = session.record_skipped(
-                i, j, react_e, prod_e, str(exc)
+            pair_results[sp.pair_ord] = session.record_skipped(
+                sp.i, sp.j, sp.reactant_energy, sp.product_energy, str(exc)
             )
             continue
         except _UNEXPECTED_PAIR_ERRORS as exc:
-            pair_results[pair_ord] = session.record_unexpected_failure(
-                i, j, react_e, prod_e, exc, "parallel NEB energy prescreen", log=logger
+            pair_results[sp.pair_ord] = session.record_unexpected_failure(
+                sp.i,
+                sp.j,
+                sp.reactant_energy,
+                sp.product_energy,
+                exc,
+                "parallel NEB energy prescreen",
+                log=logger,
             )
             continue
 
-        pair_n_imgs = max(1, len(images) - 2)
+        pair_n_imgs = max(1, len(sp.images) - 2)
         _n_img_p, _k_p, pair_steps_i = resolve_neb_band_params(
-            images[0],
-            images[-1],
+            sp.images[0],
+            sp.images[-1],
             neb_n_images=pair_n_imgs,
             neb_spring_constant=spring_constant_f,
             neb_steps=neb_cfg.neb_steps,
@@ -274,11 +277,11 @@ def run_parallel_neb_search(
             fmax=float(neb_cfg.neb_fmax),
             mic=bool(
                 neb_cfg.neb_interpolation_mic
-                and not images[-1].info.get("scgo_moiety_breaks_mic")
+                and not sp.images[-1].info.get("scgo_moiety_breaks_mic")
             ),
             mobile_symbols=sample_mob_syms,
         )
-        active_bands.append(images)
+        active_bands.append(sp.images)
         neb_two_stage.append(
             neb_uses_two_stage_climb(
                 neb_cfg.neb_climb,
@@ -290,11 +293,14 @@ def run_parallel_neb_search(
             )
         )
         neb_step_budgets.append(int(pair_steps_i))
-        if band_energies is not None:
-            react_e, prod_e = float(band_energies[0]), float(band_energies[-1])
+        react_e, prod_e = (
+            (float(band_energies[0]), float(band_energies[-1]))
+            if band_energies is not None
+            else (sp.reactant_energy, sp.product_energy)
+        )
         result = make_ts_result_from_config(
             neb_cfg,
-            pair_id=pair_id,
+            pair_id=sp.pair_id,
             use_torchsim=True,
             use_parallel_neb=True,
             reactant_energy=react_e,
@@ -304,8 +310,8 @@ def run_parallel_neb_search(
         result["spring_constant"] = spring_constant_f
         result["neb_steps"] = pair_steps_i
         result["system_type"] = system_type
-        pair_results[pair_ord] = result
-        neb_meta.append((pair_ord, i, j))
+        pair_results[sp.pair_ord] = result
+        neb_meta.append((sp.pair_ord, sp.i, sp.j))
 
     if active_bands:
         active_relaxer = _ensure_relaxer()
@@ -378,24 +384,27 @@ def run_parallel_neb_search(
                 hessian_max_mobile=eff_hessian_max_mobile,
                 error_tracker=session.error_tracker,
                 log=logger,
+                verbosity=verbosity,
             )
-            session.finalize_and_save_result(band_res, i, j)
+
+        wall_total = perf_counter() - t_parallel0
+        n_active = len(active_bands)
+        neb_each = neb_batch_s / n_active
+        wall_each = wall_total / n_active
+        for pair_ord, i, j in neb_meta:
+            pair_res = pair_results[pair_ord]
+            if pair_res is None:
+                raise SCGOValidationError(_MISSING_PAIR_RESULT)
+            pair_res["timings_s"] = {
+                "kind": "neb",
+                "total_wall_avg_s": wall_each,
+                "neb_optimization_avg_s": neb_each,
+                "cpu_non_relax_avg_s": max(0.0, wall_each - neb_each),
+            }
+            session.finalize_and_save_result(pair_res, i, j)
     else:
         neb_batch_s = 0.0
-
-    wall_total = perf_counter() - t_parallel0
-    neb_each = neb_batch_s / max(1, len(active_bands))
-    wall_each = wall_total / max(1, len(pairs))
-    for pair_ord, _i, _j in neb_meta:
-        pair_res = pair_results[pair_ord]
-        if pair_res is None:
-            raise SCGOValidationError(_MISSING_PAIR_RESULT)
-        pair_res["timings_s"] = {
-            "kind": "neb",
-            "total_wall_avg_s": wall_each,
-            "neb_optimization_avg_s": neb_each,
-            "cpu_non_relax_avg_s": max(0.0, wall_each - neb_each),
-        }
+        wall_total = perf_counter() - t_parallel0
 
     meta = {
         "neb_batch_optimization_s": neb_batch_s,

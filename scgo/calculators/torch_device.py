@@ -15,6 +15,17 @@ except ImportError:
     torch = None  # PyTorch unavailable; module still importable.
 
 
+def _require_torch(label: str | None = None) -> Any:
+    if torch is None:
+        prefix = f"{label}: " if label else ""
+        raise SCGOConfigurationError(
+            f"{prefix}PyTorch is not installed. "
+            "Install an MLIP extra (e.g. pip install 'scgo[mace]', "
+            "'scgo[uma]', or 'scgo[upet]')."
+        )
+    return torch
+
+
 def _normalize_device_str(device: str | object) -> str:
     return str(device).strip().lower()
 
@@ -23,7 +34,7 @@ def _has_valid_index(device_str: str, prefix: str) -> bool:
     if not device_str.startswith(f"{prefix}:"):
         return False
     suffix = device_str[len(prefix) + 1 :]
-    return suffix.isdigit()
+    return suffix.isascii() and suffix.isdigit()
 
 
 def _is_supported(device_str: str, *, allow_mps: bool) -> bool:
@@ -44,12 +55,7 @@ def resolve_torch_device(
 
     Explicit unsupported devices raise :exc:`SCGOValidationError`.
     """
-    if torch is None:
-        raise SCGOConfigurationError(
-            f"{backend_name}: PyTorch is not installed. "
-            "Install an MLIP extra (e.g. pip install 'scgo[mace]', "
-            "'scgo[uma]', or 'scgo[upet]')."
-        )
+    _require_torch(backend_name)
 
     if device is None:
         if torch.cuda.is_available():
@@ -104,12 +110,7 @@ def normalize_torch_dtype_name(dtype: object, *, label: str = "torch") -> str:
 
 def resolve_torch_dtype(dtype: object, *, label: str = "torch") -> Any:
     """Resolve a torch dtype or ``'float32'``/``'float64'`` string to a ``torch.dtype``."""
-    if torch is None:
-        raise SCGOConfigurationError(
-            f"{label}: PyTorch is not installed. "
-            "Install an MLIP extra (e.g. pip install 'scgo[mace]', "
-            "'scgo[uma]', or 'scgo[upet]')."
-        )
+    _require_torch(label)
     if isinstance(dtype, torch.dtype) and dtype in (torch.float32, torch.float64):
         return dtype
     name = normalize_torch_dtype_name(dtype, label=label)
@@ -118,11 +119,7 @@ def resolve_torch_dtype(dtype: object, *, label: str = "torch") -> Any:
 
 def as_torch_device(device: Any) -> Any:
     """Coerce ``device`` (string, int, or ``torch.device``) into a ``torch.device``."""
-    if torch is None:
-        raise SCGOConfigurationError(
-            "PyTorch is not installed. Install an MLIP extra "
-            "(e.g. pip install 'scgo[mace]', 'scgo[uma]', or 'scgo[upet]')."
-        )
+    _require_torch()
     if isinstance(device, torch.device):
         return device
     return torch.device(device if isinstance(device, int) else str(device))
@@ -131,12 +128,7 @@ def as_torch_device(device: Any) -> Any:
 def canonical_cuda_device_key(device: Any) -> str:
     """Return a canonical device key string (normalizing bare ``cuda`` to ``cuda:<cur>``)."""
     resolved = as_torch_device(device)
-    if (
-        resolved.type == "cuda"
-        and resolved.index is None
-        and torch is not None
-        and torch.cuda.is_available()
-    ):
+    if resolved.type == "cuda" and resolved.index is None and torch.cuda.is_available():
         return f"cuda:{torch.cuda.current_device()}"
     return str(resolved)
 
@@ -176,13 +168,27 @@ def devices_equivalent(dev_a: Any, dev_b: Any) -> bool:
 
 def normalize_pbc_tensor(raw_pbc: Any, n_systems: int, device: Any) -> Any:
     """Normalize scalar/1D/2D ``pbc`` into a ``(n_systems, 3)`` boolean tensor."""
+    _require_torch("normalize_pbc_tensor")
     pbc = torch.as_tensor(raw_pbc, dtype=torch.bool, device=device)
     if pbc.ndim == 0:
         return pbc.reshape(1, 1).expand(n_systems, 3)
     if pbc.ndim == 1:
         if pbc.numel() == 1:
             return pbc.reshape(1, 1).expand(n_systems, 3)
-        return pbc[:3].unsqueeze(0).expand(n_systems, 3)
-    if pbc.ndim == 2 and pbc.shape[0] == 1 and n_systems > 1:
-        return pbc[:, :3].expand(n_systems, 3)
-    return pbc
+        if pbc.numel() == 3:
+            return pbc.unsqueeze(0).expand(n_systems, 3)
+        raise SCGOValidationError(
+            f"1D pbc tensor must have length 1 or 3, got shape {tuple(pbc.shape)}."
+        )
+    if pbc.ndim == 2:
+        if pbc.shape[1] != 3 or pbc.shape[0] not in (1, n_systems):
+            raise SCGOValidationError(
+                f"2D pbc tensor must have shape (1, 3) or ({n_systems}, 3), "
+                f"got {tuple(pbc.shape)}."
+            )
+        if pbc.shape[0] == 1 and n_systems != 1:
+            return pbc.expand(n_systems, 3)
+        return pbc
+    raise SCGOValidationError(
+        f"pbc tensor must be 0D, 1D, or 2D, got shape {tuple(pbc.shape)}."
+    )

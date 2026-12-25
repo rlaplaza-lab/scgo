@@ -207,9 +207,9 @@ def resolve_run_id_from_db_path(
     :func:`get_run_id_from_dir` matches before generic ``run_*`` directory names.
     Discovery emits the warning once via ``list_discovered_db_paths_with_run``.
     """
-    parent_path = Path(os.path.abspath(str(db_path))).parent
+    parent_path = Path(db_path).resolve().parent
     if base_dir is not None:
-        base_path = Path(os.path.abspath(str(base_dir)))
+        base_path = Path(base_dir).resolve()
         try:
             parts: tuple[str, ...] = parent_path.relative_to(base_path).parts
         except ValueError:

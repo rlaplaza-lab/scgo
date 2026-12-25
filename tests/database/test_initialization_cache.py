@@ -6,7 +6,6 @@ to ensure the double-check logic prevents redundant computations under contentio
 
 from __future__ import annotations
 
-import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -334,7 +333,7 @@ class TestDatabaseManagerCaching:
                     current_run_id=f"run_{thread_id}",
                 )
                 results.append((thread_id, len(data)))
-            except sqlite3.OperationalError as e:
+            except Exception as e:
                 errors.append((thread_id, e))
 
         threads = []
@@ -510,7 +509,10 @@ def test_manager_cache_metadata_folded_into_value(tmp_path):
         assert cached is value
 
         # Invalid on fingerprint mismatch.
-        assert manager._get_valid_cached(key, (("other", 0, 0, None),)) == (False, None)
+        assert manager._get_valid_cached(key, (("other", 0, 0, None, None),)) == (
+            False,
+            None,
+        )
         # Invalid after TTL expiry.
         manager.cache_ttl_seconds = -1
         assert manager._get_valid_cached(key, fp) == (False, None)

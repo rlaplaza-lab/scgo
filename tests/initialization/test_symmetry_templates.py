@@ -224,3 +224,27 @@ def test_platonic_symmetry_templates_build_all_feasible_sizes() -> None:
         assert generate_symmetry_template_for_group(["Pt"] * n, "Ih") is not None
     for n in (14, 15):
         assert generate_symmetry_template_for_group(["Pt"] * n, "Ih") is None
+
+
+def test_symmetry_template_cache_shared_across_retry_on_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """retry_on_miss=False and retry_on_miss=True share the cache entry on hit."""
+    from scgo.initialization import symmetry_templates as st_mod
+    from scgo.utils.cache import get_global_cache
+
+    get_global_cache().clear_namespace(st_mod._CACHE_NS)
+    calls = 0
+    real_build = st_mod.build_wyckoff_cluster
+
+    def _spy_build(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(st_mod, "build_wyckoff_cluster", _spy_build)
+    first = generate_symmetry_template_for_group(["Pt"] * 6, "Oh", retry_on_miss=False)
+    second = generate_symmetry_template_for_group(["Pt"] * 6, "Oh", retry_on_miss=True)
+    assert first is not None and second is not None
+    assert calls == 1
+    assert np.allclose(first.get_positions(), second.get_positions())

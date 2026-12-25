@@ -700,7 +700,7 @@ def test_anisotropic_rattle_accepts_after_one_reconnect(
         lambda self, pos: reconnects["n"] > 0 and real_preserves_pos(self, pos),
     )
     monkeypatch.setattr(
-        "scgo.ase_ga_patches.mutations.rattle._reconnect_mobile_components",
+        "scgo.ase_ga_patches.mutations._context._reconnect_mobile_components",
         _count_reconnect,
     )
     out = mut.mutate(atoms)
@@ -1186,9 +1186,9 @@ def test_breathing_coincident_atoms_returns_none_and_finalize_rejects_nan(
         rng=rng,
     )
     assert (
-        mut._candidate_scales(
+        mut._candidate_scales_and_intervals(
             coincident.get_positions(), coincident.get_atomic_numbers(), coincident[:0]
-        )
+        )[0]
         == []
     )
     assert mut.mutate(coincident) is None
@@ -1458,7 +1458,6 @@ def test_rattle_tuple_rank_key_reconnects_large_clash_free_gap() -> None:
         margin=0.02,
         surface_mode="seat",
         try_fast_reconnect=True,
-        reconnect_fn=_reconnect_mobile_components,
     )
     assert repaired is not None
     dist = float(np.linalg.norm(repaired.positions[1] - repaired.positions[0]))
@@ -1675,19 +1674,20 @@ class TestPermutationBoundedPairSelection:
             rng=np.random.default_rng(0),
         )
         base_rng = mut.rng
-        kwargs_seen: list[dict[str, Any]] = []
+        perm_sizes: list[int] = []
 
         class _Rng:
             def __getattr__(self, name: str) -> Any:
                 return getattr(base_rng, name)
 
-            def choice(self, *args: Any, **kwargs: Any) -> Any:
-                kwargs_seen.append(kwargs)
-                return base_rng.choice(*args, **kwargs)
+            def permutation(self, x: Any, *args: Any, **kwargs: Any) -> Any:
+                perm_sizes.append(int(x))
+                return base_rng.permutation(x, *args, **kwargs)
 
         mut.rng = _Rng()  # type: ignore[assignment]
-        mut.mutate(atoms)
-        assert kwargs_seen and kwargs_seen[0].get("replace") is False
+        out = mut.mutate(atoms)
+        assert out is not None
+        assert perm_sizes == [4]
 
 
 class TestPermutationIncrementalApplication:
@@ -1805,7 +1805,7 @@ class TestFlatteningVectorised:
 
 class TestBreathingBoundedCandidates:
     def test_breathing_enforces_scale_max_when_feasible_lower_exceeds_cap(self) -> None:
-        """_candidate_scales never bypasses scale_max when feasible_lower > scale_max."""
+        """_candidate_scales_and_intervals never bypasses scale_max when feasible_lower > scale_max."""
         from scgo.initialization import create_initial_cluster
 
         composition = ["Pt"] * 55
@@ -2179,10 +2179,10 @@ def test_mirror_rescue_reanchors_to_slab(
     # Both main and rescue phases are capped to max_tries and counted.
     assert probe.last_attempt_count <= 2 * mut_kwargs["max_tries"]
 
-    import scgo.ase_ga_patches.mutations.mirror as mirror_mod
+    import scgo.ase_ga_patches.mutations._context as ctx_mod
 
     in_rescue = {"flag": False}
-    real_project = mirror_mod.project_steric_and_connectivity
+    real_project = ctx_mod.project_steric_and_connectivity
 
     def _tracking_project(*args: Any, **kwargs: Any) -> Any:
         in_rescue["flag"] = True
@@ -2192,7 +2192,7 @@ def test_mirror_rescue_reanchors_to_slab(
         return in_rescue["flag"]
 
     monkeypatch.setattr(
-        mirror_mod,
+        ctx_mod,
         "project_steric_and_connectivity",
         _tracking_project,
     )
@@ -2242,7 +2242,7 @@ def test_breathing_fallback_projector_forwards_split_tag_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F84/T19: breathing fallback projection preserves split_tag_zero=False."""
-    import scgo.ase_ga_patches.mutations.breathing as breathing_mod
+    import scgo.ase_ga_patches.mutations._context as ctx_mod
     from scgo.ase_ga_patches.mutations.breathing import BreathingMutation
 
     atoms = Atoms(
@@ -2289,7 +2289,7 @@ def test_breathing_fallback_projector_forwards_split_tag_zero(
         "preserves_connectivity_pos",
         lambda self, pos: projected["done"],
     )
-    monkeypatch.setattr(breathing_mod, "project_steric_and_connectivity", _fake_project)
+    monkeypatch.setattr(ctx_mod, "project_steric_and_connectivity", _fake_project)
 
     out = mut.mutate(atoms)
     assert out is not None
@@ -2370,3 +2370,142 @@ def test_breathing_and_flattening_return_none_on_single_tagged_moiety() -> None:
     )
     assert breath.mutate(atoms.copy()) is None
     assert flatten.mutate(atoms.copy()) is None
+
+
+def test_post_process_ga_mutant_enforces_connectivity_unless_prechecked() -> None:
+    """_post_process_ga_mutant rejects disconnected mutants without _CONNECTIVITY_CHECKED_KEY."""
+    from scgo.algorithms.ga_operators import _post_process_ga_mutant
+    from scgo.ase_ga_patches.mutations._operator_base import _CONNECTIVITY_CHECKED_KEY
+
+    parent = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+    )
+    disconnected = parent.copy()
+    disconnected.positions[2] = [10.0, 10.0, 0.0]
+    op = RattleMutation(
+        {(78, 78): 1.5},
+        n_top=3,
+        system_type="gas_cluster",
+        rng=default_rng(0),
+    )
+
+    assert _post_process_ga_mutant(op, parent, disconnected.copy()) is None
+
+    prechecked = disconnected.copy()
+    prechecked.info[_CONNECTIVITY_CHECKED_KEY] = True
+    out = _post_process_ga_mutant(op, parent, prechecked)
+    assert out is not None
+    assert _CONNECTIVITY_CHECKED_KEY not in out.info
+
+
+def test_rescue_and_breathing_respect_allow_disconnected_mobile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_rescue_best_candidate defaults check_connectivity_proj to ctx.check_connectivity."""
+    import scgo.ase_ga_patches.mutations._context as ctx_mod
+
+    atoms = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+    )
+    mut = BreathingMutation(
+        {(78, 78): 1.5},
+        n_top=3,
+        system_type="gas_cluster",
+        rng=default_rng(0),
+    )
+    mut.allow_disconnected_mobile = True  # type: ignore[attr-defined]
+
+    seen_check_conn: list[bool] = []
+    projected = {"done": False}
+
+    def _spy_project(pos: np.ndarray, *args: Any, **kw: Any) -> np.ndarray:
+        projected["done"] = True
+        seen_check_conn.append(bool(kw.get("check_connectivity")))
+        return pos
+
+    monkeypatch.setattr(
+        _MutationContext,
+        "mobile_clashes_pos",
+        lambda self, pos, **kw: not projected["done"],
+    )
+    monkeypatch.setattr(ctx_mod, "project_steric_and_connectivity", _spy_project)
+
+    out = mut.mutate(atoms)
+    assert out is not None
+    assert seen_check_conn == [False]
+
+
+def test_permutation_blmin_none_retries_other_pairs_on_disconnect() -> None:
+    """PermutationMutation(blmin=None) keeps scanning pairs if the first swap disconnects."""
+    # Chain: Pt(0)-Au(1)-Pt(2)-Au(3) where Pt-Pt/Pt-Au/Au-Au covalent cutoffs
+    # are similar, so use light H(3) bridged to Pt(2) with a larger gap that only
+    # disconnects when H swaps to an outer site with no close neighbor.
+    atoms = Atoms(
+        "PtPtOH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.6, 0.0, 0.0],
+            [5.2, 0.0, 0.0],
+            [6.15, 0.0, 0.0],
+        ],
+        cell=[20.0, 20.0, 20.0],
+    )
+    mut = PermutationMutation(
+        n_top=4,
+        system_type="gas_cluster",
+        probability=0.25,  # n_swaps = 1
+        blmin=None,
+        rng=default_rng(0),
+    )
+    # Force a seed where the first valid pair disconnects (Pt(0) <-> H(3) leaves
+    # H(0) at 2.6 A from Pt(1) > H-Pt bond cutoff), verifying subsequent pairs
+    # are still tried so mutation succeeds across many seeds.
+    successes = 0
+    for seed in range(20):
+        mut.rng = default_rng(seed)
+        if mut.mutate(atoms.copy()) is not None:
+            successes += 1
+    assert successes == 20
+
+
+def test_accept_connected_kwargs_preserves_split_tag_zero_on_periodic_sheet() -> None:
+    """Periodic sheet tag 0 keeps split_tag_zero=True when 0 not in target_tags."""
+    from scgo.ase_ga_patches.mutations._operator_base import _accept_connected_kwargs
+
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
+    op_sheet = RattleMutation(
+        {(78, 78): 1.5},
+        n_top=4,
+        system_type="surface_adsorbate",
+        use_tags=True,
+        split_core_tag=True,
+        target_tags=[1],
+        rng=default_rng(0),
+    )
+    assert _accept_connected_kwargs(op_sheet, slab)["split_tag_zero"] is True
+
+    op_sheet_nosplit = RattleMutation(
+        {(78, 78): 1.5},
+        n_top=4,
+        system_type="surface_adsorbate",
+        use_tags=True,
+        split_core_tag=False,
+        target_tags=[1],
+        rng=default_rng(0),
+    )
+    assert _accept_connected_kwargs(op_sheet_nosplit, slab)["split_tag_zero"] is False
+
+    op_cluster = RattleMutation(
+        {(78, 78): 1.5},
+        n_top=4,
+        system_type="gas_cluster_adsorbate",
+        use_tags=True,
+        split_core_tag=True,
+        target_tags=[1],
+        rng=default_rng(0),
+    )
+    assert _accept_connected_kwargs(op_cluster, Atoms())["split_tag_zero"] is False

@@ -18,7 +18,6 @@ from types import MappingProxyType
 from typing import Any, Literal, TypeAlias
 
 import numpy as np
-from ase.data import chemical_symbols
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
@@ -26,6 +25,7 @@ from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
+from scgo.utils.validation import validate_element_symbol
 
 # User-facing input: real scalar or element/pair mapping.
 ConnectivityFactorInput: TypeAlias = int | float | Mapping[Any, float]  # noqa: UP040
@@ -34,17 +34,6 @@ ConnectivityFactorInput: TypeAlias = int | float | Mapping[Any, float]  # noqa: 
 PairKey: TypeAlias = tuple[str, str]  # noqa: UP040
 
 SpecKind: TypeAlias = Literal["global", "element", "pair", "mixed"]  # noqa: UP040
-
-_VALID_ELEMENT_SYMBOLS: frozenset[str] = frozenset(chemical_symbols[1:])
-
-
-def _validate_element_symbol(symbol: str, *, context: str) -> str:
-    if symbol not in _VALID_ELEMENT_SYMBOLS:
-        raise SCGOValidationError(
-            f"{context}: {symbol!r} is not a valid chemical element symbol "
-            "(case-sensitive, e.g. 'Pt', 'C', 'O')."
-        )
-    return symbol
 
 
 @dataclass(frozen=True)
@@ -198,7 +187,7 @@ def _record_element_entry(
     context_prefix: str,
 ) -> None:
     label = f"{context_prefix}[{sym!r}]"
-    _validate_element_symbol(sym, context=label)
+    validate_element_symbol(sym, label=label)
     val = _validate_positive_factor(label, raw_val)
     if sym in element_dict and element_dict[sym] != val:
         raise SCGOValidationError(
@@ -217,8 +206,8 @@ def _record_pair_entry(
     context_prefix: str,
 ) -> None:
     label = f"{context_prefix}[{raw_key!r}]"
-    _validate_element_symbol(pair[0], context=label)
-    _validate_element_symbol(pair[1], context=label)
+    validate_element_symbol(pair[0], label=label)
+    validate_element_symbol(pair[1], label=label)
     val = _validate_positive_factor(label, raw_val)
     if pair in pair_dict and pair_dict[pair] != val:
         raise SCGOValidationError(

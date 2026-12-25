@@ -20,7 +20,7 @@ import logging
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar, cast
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
@@ -74,16 +74,11 @@ from scgo.calculators.torchsim_models import (
 from scgo.calculators.torchsim_neb import (
     NebBandRelaxOutput,
     relax_neb_bands_for_relaxer,
-    relax_neb_subset_once,
-    run_neb_stage,
-    unwrap_periodic_neb_band,
 )
-from scgo.calculators.torchsim_params import (
-    build_torchsim_params,
-    canonical_model_kind,
-)
+from scgo.calculators.torchsim_params import canonical_model_kind
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
+    DEFAULT_NEB_SPRING_CONSTANT,
     DEFAULT_SYMMETRY_TOL,
     DEFAULT_UPET_VERSION,
 )
@@ -99,15 +94,12 @@ from scgo.utils.helpers import (
     extract_fixatoms_indices,
 )
 from scgo.utils.logging import get_logger
+from scgo.utils.mlip_extras import infer_model_name_from_calculator
 
 logger = get_logger(__name__)
 
 _DEFAULT_TORCHSIM_MAX_STEPS: int = 100
 _DEFAULT_TORCHSIM_CUTOFF_A: float = 6.0
-
-_ItemT = TypeVar("_ItemT")
-_ResultT = TypeVar("_ResultT")
-_SplitMetaT = TypeVar("_SplitMetaT")
 
 __all__ = [
     "TorchSimBatchRelaxer",
@@ -200,6 +192,11 @@ def _finalize_torchsim_atoms(
         tag_kwargs["relaxation_steps"] = relaxation_steps
     if final_fmax is not None and math.isfinite(final_fmax):
         tag_kwargs["final_fmax"] = float(final_fmax)
+    else:
+        out.info.pop("final_fmax", None)
+        kvp = out.info.get("key_value_pairs")
+        if isinstance(kvp, dict):
+            kvp.pop("final_fmax", None)
     if relax_converged is not None:
         tag_kwargs["relax_converged"] = bool(relax_converged)
     finite_tags = {**tag_kwargs, "potential_energy": energy, "raw_score": -energy}
@@ -222,11 +219,13 @@ def _reattach_input_metadata(relaxed: Atoms, source: Atoms) -> None:
     for key, value in source.info.items():
         if key in relaxed.info:
             continue
-        relaxed.info[key] = (
-            copy.deepcopy(value)
-            if key == "data"
-            else (dict(value) if isinstance(value, dict) else value)
-        )
+        if key == "data" or isinstance(value, (dict, list, set, bytearray, np.ndarray)):
+            try:
+                relaxed.info[key] = copy.deepcopy(value)
+            except (TypeError, copy.Error):
+                relaxed.info[key] = value.copy() if hasattr(value, "copy") else value
+        else:
+            relaxed.info[key] = value
 
 
 def _coerce_per_system_steps(val: Any, n_systems: int) -> list[int] | None:
@@ -308,11 +307,10 @@ def build_torchsim_relaxer(
     if is_uma_like_calculator(calculator):
         from scgo.calculators.uma_helpers import (
             _uses_single_system_uma_inference_settings,
-            infer_uma_model_name_from_calculator,
             try_extract_torchsim_model_from_uma_calculator,
         )
 
-        model_name = infer_uma_model_name_from_calculator(calculator)
+        model_name = infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
         intentional_skip = _uses_single_system_uma_inference_settings(calculator)
         base.update(
             relaxer_fields_from_live_calculator(
@@ -338,11 +336,12 @@ def build_torchsim_relaxer(
         )
     elif is_upet_like_calculator(calculator):
         from scgo.calculators.upet_helpers import (
-            infer_upet_model_name_from_calculator,
             try_extract_torchsim_model_from_upet_calculator,
         )
 
-        model_name = infer_upet_model_name_from_calculator(calculator)
+        model_name = infer_model_name_from_calculator(
+            calculator, prefixes=("UPET-",), strip_version_suffix=True
+        )
         allow_missing = bool(getattr(calculator, "checkpoint_path", None))
         base.update(
             relaxer_fields_from_live_calculator(
@@ -369,21 +368,29 @@ def build_torchsim_relaxer(
         )
     elif is_mace_like_calculator(calculator):
         from scgo.calculators.mace_helpers import (
-            infer_mace_model_name_from_calculator,
             try_extract_torchsim_model_from_mace_calculator,
         )
 
-        mace_model_name = infer_mace_model_name_from_calculator(calculator)
-        if not mace_model_name:
-            raise SCGOValidationError(
-                "Cannot infer MACE model_name from calculator for TorchSim relaxer."
-            )
-        shared_model = try_extract_torchsim_model_from_mace_calculator(calculator)
-        fields = build_torchsim_params("MACE", {"model_name": mace_model_name})
-        fields["model"] = shared_model
+        mace_model_name = infer_model_name_from_calculator(
+            calculator, prefixes=("MACE-",)
+        )
+        mace_kwargs: dict[str, Any] = {"model_name": mace_model_name}
         if hasattr(calculator, "dispersion_xc"):
-            fields["dispersion_xc"] = calculator.dispersion_xc
-        base.update(fields)
+            mace_kwargs["dispersion_xc"] = calculator.dispersion_xc
+        base.update(
+            relaxer_fields_from_live_calculator(
+                "MACE",
+                model_name=mace_model_name,
+                calc_kwargs=mace_kwargs,
+                shared_model=try_extract_torchsim_model_from_mace_calculator(
+                    calculator
+                ),
+                missing_name_msg=(
+                    "Cannot infer MACE model_name from calculator for TorchSim relaxer."
+                ),
+                warn_reload_msg=None,
+            )
+        )
     else:
         raise SCGOValidationError(
             f"Calculator {type(calculator).__name__!r} does not support TorchSim; "
@@ -526,8 +533,11 @@ class TorchSimBatchRelaxer:
         self.target_vram_fraction = vram_frac
         self._explicit_device = self.device is not None
         self._explicit_dtype = self.dtype is not None
+        allow_mps = not (self._uses_fairchem_model() or self._uses_metatomic_model())
         self.device = as_torch_device(
-            resolve_torch_device(self.device, allow_mps=True, backend_name="TorchSim")
+            resolve_torch_device(
+                self.device, allow_mps=allow_mps, backend_name="TorchSim"
+            )
         )
         if self.dtype is None:
             self.dtype = torch.float64 if self._uses_fairchem_model() else torch.float32
@@ -678,23 +688,23 @@ class TorchSimBatchRelaxer:
             self._d3_hessian_model = None
 
     def _evict_and_release_vram(self) -> str:
-        self._evict_batcher_cached_states()
+        evict_batcher_cached_states(self._optimize_batcher, self._static_batcher)
         self._evict_hessian_caches()
         return self._release_device_vram()
 
-    def _run_items_recovering_oom(
+    def _run_items_recovering_oom[ItemT, ResultT, SplitMetaT](
         self,
-        items: list[_ItemT],
+        items: list[ItemT],
         *,
-        run_once_fn: Callable[[list[_ItemT]], list[_ResultT]],
+        run_once_fn: Callable[[list[ItemT]], list[ResultT]],
         item_noun: str,
         same_batch_retry: bool = True,
         scaler_backoff_steps: int = 0,
         scaler_kind: str | None = None,
-        on_single_item_oom: Callable[[_ItemT, str, str], list[_ResultT]],
-        snapshot_split_meta: Callable[[], _SplitMetaT] | None = None,
-        on_split_merge: Callable[[_SplitMetaT, _SplitMetaT], None] | None = None,
-    ) -> list[_ResultT]:
+        on_single_item_oom: Callable[[ItemT, str, str], list[ResultT]],
+        snapshot_split_meta: Callable[[], SplitMetaT] | None = None,
+        on_split_merge: Callable[[SplitMetaT, SplitMetaT], None] | None = None,
+    ) -> list[ResultT]:
         return run_items_recovering_oom(
             items,
             run_once_fn=run_once_fn,
@@ -938,7 +948,9 @@ class TorchSimBatchRelaxer:
                 fixed_indices_per_sys=fixed_indices_per_sys,
             )
         finally:
-            self._evict_batcher_cached_states(static_arg)
+            evict_batcher_cached_states(
+                self._optimize_batcher, self._static_batcher, static_arg
+            )
 
     def _run_with_max_metric_retry(
         self,
@@ -949,24 +961,22 @@ class TorchSimBatchRelaxer:
         batcher_override: Any = None,
         probe_cap_override: int | None = None,
     ) -> Any:
-        try:
-            return self._call_torchsim_quiet(
+        def _on_complete(captured: list[str]) -> None:
+            self._maybe_announce_autobatcher(
                 kind,
-                fn,
+                captured,
                 batcher_override=batcher_override,
                 probe_cap_override=probe_cap_override,
             )
+
+        try:
+            return call_torchsim_quiet(fn, on_complete=_on_complete)
         except ValueError as exc:
             if not self._is_max_metric_value_error(exc):
                 raise
             logger.warning(max_metric_warning, exc)
             self._reset_and_reprobe(extra_batcher=batcher_override)
-            return self._call_torchsim_quiet(
-                kind,
-                fn,
-                batcher_override=batcher_override,
-                probe_cap_override=probe_cap_override,
-            )
+            return call_torchsim_quiet(fn, on_complete=_on_complete)
 
     @staticmethod
     def _is_max_metric_value_error(exc: BaseException) -> bool:
@@ -999,11 +1009,6 @@ class TorchSimBatchRelaxer:
                 ):
                     batcher.max_memory_scaler = None
                     self._announced_autobatcher_kinds.clear()
-
-    def _evict_batcher_cached_states(self, *extra_batchers: Any) -> None:
-        evict_batcher_cached_states(
-            self._optimize_batcher, self._static_batcher, *extra_batchers
-        )
 
     def _backoff_batcher_scalers(
         self,
@@ -1045,43 +1050,6 @@ class TorchSimBatchRelaxer:
                     backed_off = True
         return backed_off
 
-    def _max_incoming_group_scaler(
-        self,
-        system_in: Any,
-        *,
-        memory_scales_with: str,
-        cutoff: float,
-    ) -> float | None:
-        return max_incoming_group_scaler(
-            self._ts,
-            self.dtype,
-            system_in,
-            memory_scales_with=memory_scales_with,
-            cutoff=cutoff,
-        )
-
-    def _calibrate_vram_with_meta(
-        self,
-        system_in: Any,
-        model: Any,
-        *,
-        probe_cap: int,
-        memory_scales_with: str,
-        cutoff: float,
-    ) -> tuple[float | None, int | None, float | None]:
-        return calibrate_vram_with_meta(
-            self._ts,
-            self.device,
-            self.dtype,
-            system_in,
-            model,
-            probe_cap=probe_cap,
-            memory_scales_with=memory_scales_with,
-            cutoff=cutoff,
-            max_memory_padding=self.max_memory_padding,
-            target_vram_fraction=self.target_vram_fraction,
-        )
-
     def _maybe_calibrate_batcher_vram(
         self,
         batcher: Any,
@@ -1118,43 +1086,34 @@ class TorchSimBatchRelaxer:
                 cal_target
             ) > int(clamped_groups)
             if not needs_reprobe:
-                incoming_max = self._max_incoming_group_scaler(
-                    cal_target, memory_scales_with=mem_scales, cutoff=eff_cutoff
+                incoming_max = max_incoming_group_scaler(
+                    self._ts,
+                    self.dtype,
+                    cal_target,
+                    memory_scales_with=mem_scales,
+                    cutoff=eff_cutoff,
                 )
                 if incoming_max is not None and incoming_max > float(existing_scaler):
                     needs_reprobe = True
             if not needs_reprobe:
                 return
             cast(Any, batcher).max_memory_scaler = None
-        calibrated, clamped_at, min_group_scaler = self._calibrate_vram_with_meta(
+        calibrated, clamped_at, min_group_scaler = calibrate_vram_with_meta(
+            self._ts,
+            self.device,
+            self.dtype,
             cal_target,
             model,
             probe_cap=probe_cap,
             memory_scales_with=mem_scales,
             cutoff=eff_cutoff,
+            max_memory_padding=self.max_memory_padding,
+            target_vram_fraction=self.target_vram_fraction,
         )
         if calibrated is not None and calibrated > 0:
             cast(Any, batcher).max_memory_scaler = float(calibrated)
             cast(Any, batcher)._scgo_vram_clamped_groups = clamped_at
             cast(Any, batcher)._scgo_min_group_scaler = min_group_scaler
-
-    def _call_torchsim_quiet(
-        self,
-        kind: str,
-        fn: Any,
-        *,
-        batcher_override: Any = None,
-        probe_cap_override: int | None = None,
-    ) -> Any:
-        return call_torchsim_quiet(
-            fn,
-            on_complete=lambda captured: self._maybe_announce_autobatcher(
-                kind,
-                captured,
-                batcher_override=batcher_override,
-                probe_cap_override=probe_cap_override,
-            ),
-        )
 
     def _maybe_announce_autobatcher(
         self,
@@ -1201,7 +1160,7 @@ class TorchSimBatchRelaxer:
             runner_b,
             extra_batcher,
         )
-        self._evict_batcher_cached_states(runner_b, extra_batcher)
+        evict_batcher_cached_states(*batchers_to_reset)
         for batcher in batchers_to_reset:
             if batcher is not None and not isinstance(batcher, bool):
                 batcher.max_memory_scaler = None
@@ -1309,7 +1268,11 @@ class TorchSimBatchRelaxer:
                 ),
             )
         finally:
-            self._evict_batcher_cached_states(runner_kwargs.get("autobatcher"))
+            evict_batcher_cached_states(
+                self._optimize_batcher,
+                self._static_batcher,
+                runner_kwargs.get("autobatcher"),
+            )
 
         steps_per_sys = _per_system_steps_from_optimize_state(state, len(atoms_list))
         self.last_batch_relax_steps = (
@@ -1452,7 +1415,7 @@ class TorchSimBatchRelaxer:
         *,
         fmax: float,
         max_steps: int,
-        spring_constant: float = 0.1,
+        spring_constant: float = DEFAULT_NEB_SPRING_CONSTANT,
         climb: bool = False,
         two_stage: Sequence[bool] | bool = False,
         max_concurrent_bands: int | None = None,
@@ -1460,107 +1423,6 @@ class TorchSimBatchRelaxer:
     ) -> list[NebBandRelaxOutput]:
         """Optimize one or more NEB bands on GPU/CPU using native TorchSim NEB forces."""
         return relax_neb_bands_for_relaxer(
-            self,
-            bands,
-            fmax=fmax,
-            max_steps=max_steps,
-            spring_constant=spring_constant,
-            climb=climb,
-            two_stage=two_stage,
-            max_concurrent_bands=max_concurrent_bands,
-            max_batch_atoms=max_batch_atoms,
-        )
-
-    def _relax_neb_subset_recovering(
-        self,
-        bands: list[list[Atoms]],
-        **subset_kwargs: Any,
-    ) -> list[NebBandRelaxOutput]:
-        same_batch_retry = bool(subset_kwargs.pop("same_batch_retry", True))
-        scaler_backoff_steps = int(
-            subset_kwargs.pop("scaler_backoff_steps", OOM_SCALER_BACKOFF_STEPS)
-        )
-
-        def _failed_single_band(
-            band: list[Atoms], oom_msg: str, report: str
-        ) -> list[NebBandRelaxOutput]:
-            logger.warning(
-                "TorchSim NEB single band still ran out of GPU memory (%s). %s.",
-                oom_msg,
-                report,
-            )
-            return [
-                NebBandRelaxOutput(
-                    images=[copy_atoms(img) for img in band],
-                    energies=[],
-                    converged=False,
-                    final_fmax=None,
-                    steps_taken=0,
-                    force_calls=0,
-                    failed=True,
-                    error=str(oom_msg),
-                )
-            ]
-
-        return self._run_items_recovering_oom(
-            bands,
-            run_once_fn=lambda sub_bands: self._relax_neb_subset_once(
-                sub_bands, **subset_kwargs
-            ),
-            item_noun="NEB bands",
-            same_batch_retry=same_batch_retry,
-            scaler_backoff_steps=scaler_backoff_steps,
-            scaler_kind="neb",
-            on_single_item_oom=_failed_single_band,
-        )
-
-    @staticmethod
-    def _unwrap_periodic_neb_band(band: Sequence[Atoms]) -> list[Atoms]:
-        return unwrap_periodic_neb_band(
-            band, collect_fixatoms_fn=collect_ase_fixatoms_indices
-        )
-
-    def _run_neb_stage(
-        self,
-        state_in: Any,
-        *,
-        n_bands: int,
-        band_atoms: Sequence[int],
-        fmax: float,
-        stage_max_steps: int,
-        spring_constant: float,
-        climb: bool,
-        band_caps: Sequence[int] | None,
-        max_concurrent_bands: int | None,
-        max_batch_atoms: int | None,
-    ) -> tuple[Any, list[int]]:
-        return run_neb_stage(
-            self,
-            state_in,
-            n_bands=n_bands,
-            band_atoms=band_atoms,
-            fmax=fmax,
-            stage_max_steps=stage_max_steps,
-            spring_constant=spring_constant,
-            climb=climb,
-            band_caps=band_caps,
-            max_concurrent_bands=max_concurrent_bands,
-            max_batch_atoms=max_batch_atoms,
-        )
-
-    def _relax_neb_subset_once(
-        self,
-        bands: list[list[Atoms]],
-        *,
-        fmax: float,
-        max_steps: int,
-        spring_constant: float,
-        climb: bool,
-        two_stage: bool,
-        max_concurrent_bands: int | None,
-        max_batch_atoms: int | None,
-    ) -> list[NebBandRelaxOutput]:
-        return relax_neb_subset_once(
             self,
             bands,
             fmax=fmax,

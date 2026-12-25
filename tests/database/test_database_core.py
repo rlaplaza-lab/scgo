@@ -1167,17 +1167,22 @@ class TestFilesystemSync:
     def test_database_retry_skips_permanent_os_errors(
         self, monkeypatch: pytest.MonkeyPatch, exc: OSError
     ) -> None:
-        """Permanent filesystem errors must not be retried."""
+        """Permanent filesystem errors must not be retried (default or HPC exception_types)."""
         monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
-        attempts = {"n": 0}
+        for exc_types in (None, HPC_DATABASE_EXCEPTIONS):
+            attempts = {"n": 0}
 
-        def _fail() -> None:
-            attempts["n"] += 1
-            raise exc
+            def _fail(counter: dict[str, int] = attempts) -> None:
+                counter["n"] += 1
+                raise exc
 
-        with pytest.raises(type(exc)):
-            database_retry(_fail, config=RetryConfig(max_retries=4, initial_delay=0.01))
-        assert attempts["n"] == 1
+            with pytest.raises(type(exc)):
+                database_retry(
+                    _fail,
+                    config=RetryConfig(max_retries=4, initial_delay=0.01),
+                    exception_types=exc_types,
+                )
+            assert attempts["n"] == 1
 
     def test_database_retry_retries_transient_errno_and_busy_and_applies_jitter(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1311,24 +1316,6 @@ class TestDiscovery:
 
 class TestRobustness:
     """Robustness, concurrency, and retry behavior."""
-
-    def test_database_retry_propagates_permanent_os_errors_immediately(self) -> None:
-        """Permanent FileNotFoundError/PermissionError do not retry under HPC_DATABASE_EXCEPTIONS."""
-        attempts = 0
-
-        def _missing_file() -> None:
-            nonlocal attempts
-            attempts += 1
-            raise FileNotFoundError("no such database directory")
-
-        with pytest.raises(FileNotFoundError):
-            database_retry(
-                _missing_file,
-                config=RetryConfig(max_retries=5, initial_delay=0.001, max_delay=0.005),
-                exception_types=HPC_DATABASE_EXCEPTIONS,
-                operation_name="open_missing_db",
-            )
-        assert attempts == 1
 
     def test_context_manager_exception_cleanup(
         self, tmp_path: Path, pt2_atoms: Atoms
@@ -2119,23 +2106,30 @@ def test_database_transaction_ephemeral_connection_nested_and_rollback(
 def test_load_reference_structures_does_not_break_early_on_null_raw_score(
     tmp_path: Path, pt2_atoms: Atoms
 ) -> None:
+    """NULL raw_score rows sort last in DESC order and must still win when lower-energy."""
+    from ase.calculators.singlepoint import SinglePointCalculator
+
     run_dir = tmp_path / "run_20260101_000000"
     run_dir.mkdir(parents=True)
     with _setup_test_db(
         run_dir, "ga_go.db", pt2_atoms, initial_candidate=pt2_atoms
     ) as (da, _):
-        # Insert a relaxed final-minimum row with raw_score=None (sorts first in
-        # SQLite ASC) followed by a valid scored final-minimum row.
+        # Two scored rows fill the max_structures=1 heap and hit the early-break
+        # check (energy >= -local_heap[0][0]) unless NULL raw_score rows keep
+        # streaming alive.
+        for score in (2.0, 1.0):
+            scored = pt2_atoms.copy()
+            scored.info["data"] = {}
+            set_tags(scored, raw_score=score, final_unique_minimum=True)
+            da.add_unrelaxed_candidate(scored, description="mutation: init")
+            da.add_relaxed_step(scored)
+
+        # Lower-energy row (E = -10.0 eV) with raw_score=None (sorts AFTER scored rows).
         null_row = pt2_atoms.copy()
+        null_row.calc = SinglePointCalculator(null_row, energy=-10.0)
         null_row.info["data"] = {}
         null_row.info["key_value_pairs"] = {}
         da.c.write(null_row, relaxed=1, final_unique_minimum=True, gaid=100)
-
-        scored = pt2_atoms.copy()
-        scored.info["data"] = {}
-        set_tags(scored, raw_score=-2.5, final_unique_minimum=True)
-        da.add_unrelaxed_candidate(scored, description="mutation: init")
-        da.add_relaxed_step(scored)
 
     with SCGODatabaseManager(base_dir=str(tmp_path), enable_caching=False) as mgr:
         refs = mgr.load_reference_structures(
@@ -2144,3 +2138,4 @@ def test_load_reference_structures_does_not_break_early_on_null_raw_score(
             max_structures=1,
         )
     assert len(refs) == 1
+    assert refs[0].get_potential_energy() == pytest.approx(-10.0)

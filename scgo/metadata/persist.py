@@ -165,11 +165,17 @@ def mark_final_minima_in_db(
     resolved_to_key: dict[str, str] = {}
     db_files_by_run: dict[str | None, list[Path]] = {}
     explicit_db_files: list[Path] | None = None
-    if db_paths:
+    if db_paths is not None:
         seen_explicit: set[str] = set()
         explicit_db_files = []
         for p in db_paths:
             path_obj = Path(p)
+            if not path_obj.is_file():
+                logger.warning(
+                    "Skipping non-existent database path in mark_final_minima_in_db: %s",
+                    path_obj,
+                )
+                continue
             res = str(path_obj.resolve())
             if res not in seen_explicit:
                 seen_explicit.add(res)
@@ -244,6 +250,8 @@ def mark_final_minima_in_db(
 
     for db_key, db_updates in updates_by_db.items():
         db_path = Path(db_key)
+        if not db_path.is_file():
+            continue
         resolved_db = str(db_path.resolve())
         scoped_run_ids: set[str] | None = (
             {str(u["run_id"]) for u in db_updates}

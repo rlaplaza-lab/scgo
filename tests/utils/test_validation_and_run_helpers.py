@@ -228,69 +228,84 @@ def test_validation_context_prefix() -> None:
 class TestGetOptimizerClass:
     """Tests for get_optimizer_class function."""
 
-    def test_fire_optimizer(self) -> None:
-        assert get_optimizer_class("FIRE") is FIRE
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("FIRE", FIRE),
+            ("BFGS", BFGS),
+            ("LBFGS", LBFGS),
+            ("fire", FIRE),
+            ("Fire", FIRE),
+            ("lbfgs", LBFGS),
+            ("  fire  ", FIRE),
+            ("\tLBFGS\n", LBFGS),
+        ],
+    )
+    def test_valid_optimizer_names(self, name: str, expected: type) -> None:
+        assert get_optimizer_class(name) is expected
 
-    def test_bfgs_optimizer(self) -> None:
-        assert get_optimizer_class("BFGS") is BFGS
-
-    def test_lbfgs_optimizer(self) -> None:
-        assert get_optimizer_class("LBFGS") is LBFGS
-
-    def test_case_insensitive_fire(self) -> None:
-        assert get_optimizer_class("fire") is FIRE
-        assert get_optimizer_class("FIRE") is FIRE
-        assert get_optimizer_class("Fire") is FIRE
-
-    def test_case_insensitive_lbfgs(self) -> None:
-        assert get_optimizer_class("lbfgs") is LBFGS
-        assert get_optimizer_class("LBFGS") is LBFGS
-
-    def test_none_input_raises_error(self) -> None:
-        with pytest.raises(SCGOValidationError, match="optimizer_name cannot be None"):
-            get_optimizer_class(None)  # type: ignore[arg-type]
-
-    def test_non_string_input_raises_error(self) -> None:
-        for bad in (123, 1.5, ["FIRE"]):
-            with pytest.raises(SCGOValidationError, match="must be a string"):
-                get_optimizer_class(bad)  # type: ignore[arg-type]
-
-    def test_whitespace_padded_name_accepted(self) -> None:
-        assert get_optimizer_class("  fire  ") is FIRE
-        assert get_optimizer_class("\tLBFGS\n") is LBFGS
-
-    def test_unknown_optimizer_raises_error(self) -> None:
-        with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
-            get_optimizer_class("UNKNOWN_OPTIMIZER")
-
-    def test_empty_string_raises_error(self) -> None:
-        with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
-            get_optimizer_class("")
-        with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
-            get_optimizer_class("   ")
-
-    def test_numeric_string_raises_error(self) -> None:
-        with pytest.raises(SCGOValidationError, match="Unknown optimizer"):
-            get_optimizer_class("123")
+    @pytest.mark.parametrize(
+        ("bad", "match"),
+        [
+            (None, "optimizer_name cannot be None"),
+            (123, "must be a string"),
+            (1.5, "must be a string"),
+            (["FIRE"], "must be a string"),
+            ("UNKNOWN_OPTIMIZER", "Unknown optimizer"),
+            ("", "Unknown optimizer"),
+            ("   ", "Unknown optimizer"),
+            ("123", "Unknown optimizer"),
+        ],
+    )
+    def test_invalid_optimizer_names_raise(self, bad: Any, match: str) -> None:
+        with pytest.raises(SCGOValidationError, match=match):
+            get_optimizer_class(bad)
 
     def test_error_message_suggests_supported_optimizers(self) -> None:
         with pytest.raises(SCGOValidationError, match="Unknown optimizer") as exc_info:
             get_optimizer_class("INVALID")
-
         error_msg = str(exc_info.value)
-        assert "Supported optimizers" in error_msg
-        assert "FIRE" in error_msg
-        assert "BFGS" in error_msg
-        assert "LBFGS" in error_msg
+        assert all(
+            tok in error_msg
+            for tok in ("Supported optimizers", "FIRE", "BFGS", "LBFGS")
+        )
 
     def test_optimizer_instance_creation(self) -> None:
-        optimizer_class = get_optimizer_class("FIRE")
-        assert optimizer_class is FIRE
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
-
-        optimizer = optimizer_class(atoms)
+        optimizer = get_optimizer_class("FIRE")(atoms)
         assert isinstance(optimizer, FIRE)
         assert getattr(optimizer, "atoms", None) is atoms
+
+
+def test_validation_rejects_dummy_x_and_non_int_atom_index() -> None:
+    from scgo.utils.validation import normalize_atom_index, validate_composition
+
+    with pytest.raises(SCGOValidationError, match="unknown element"):
+        validate_composition(["X"])
+    with pytest.raises(SCGOValidationError, match="int-like"):
+        normalize_atom_index(True, 3)  # type: ignore[arg-type]
+    with pytest.raises(SCGOValidationError, match="int-like"):
+        normalize_atom_index(1.5, 3)  # type: ignore[arg-type]
+
+
+def test_initialize_params_none_calculator_kwargs_uses_defaults() -> None:
+    merged = initialize_params({"calculator_kwargs": None})
+    assert isinstance(merged["calculator_kwargs"], dict)
+    assert merged["calculator_kwargs"]
+
+
+def test_prepare_algorithm_kwargs_preserves_niter_for_simple() -> None:
+    from scgo.utils.run_helpers import prepare_algorithm_kwargs
+
+    params = initialize_params({"calculator": "EMT"})
+    kw = prepare_algorithm_kwargs(
+        {"niter": 3, "optimizer": "FIRE", "fmax": 0.05, "niter_local_relaxation": 50},
+        params,
+        ["Pt", "Pt"],
+        "simple",
+        system_type="gas_cluster",
+    )
+    assert kw["niter"] == 3
 
 
 # ---------------------------------------------------------------------------

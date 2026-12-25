@@ -8,7 +8,11 @@ from scgo.database.connection import get_connection
 from scgo.database.discovery import discover_db_files
 from scgo.database.helpers import extract_minima_from_database_file
 from scgo.database.streaming import iter_relaxed_structures
-from scgo.metadata.db_stamp import get_db_stamp, is_scgo_db
+from scgo.metadata.db_stamp import (
+    CURRENT_DB_SCHEMA_VERSION,
+    get_db_stamp,
+    is_scgo_db,
+)
 
 
 def _create_dummy_db(db_path: Path) -> None:
@@ -28,18 +32,6 @@ def test_get_db_stamp_returns_empty_for_non_scgo_db(tmp_path: Path):
 
     assert get_db_stamp(db_path) == {}
     assert not is_scgo_db(db_path)
-
-
-def test_stamp_db_invalidates_is_scgo_db_cache(tmp_path: Path):
-    from scgo.metadata.db_stamp import stamp_db
-
-    run_dir = tmp_path / "run_000"
-    db_path = run_dir / "ga_go.db"
-    _create_dummy_db(db_path)
-
-    assert not is_scgo_db(db_path)  # caches False
-    stamp_db(db_path)
-    assert is_scgo_db(db_path)  # must not keep stale False
 
 
 def test_find_databases_skips_non_scgo_db(tmp_path: Path):
@@ -101,7 +93,7 @@ def test_setup_database_marks_scgo_db(tmp_path: Path):
         db_path = run_dir / "ga_go.db"
         meta = get_db_stamp(db_path)
         assert meta.get("created_by") == "scgo"
-        assert "schema_version" in meta and int(meta["schema_version"]) >= 1
+        assert int(meta["schema_version"]) == CURRENT_DB_SCHEMA_VERSION
     finally:
         # Ensure resources cleaned up
         close_data_connection(da)

@@ -22,7 +22,6 @@ from scgo.constants import (
 from scgo.database.discovery import list_discovered_db_paths_with_run
 from scgo.exceptions import (
     CAMPAIGN_RECOVERABLE_ERRORS,
-    SCGOConfigurationError,
     SCGOValidationError,
 )
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
@@ -114,7 +113,6 @@ from .neb_interpolation import (
     build_ts_torchsim_relaxer,
     build_validated_neb_band_from_cfg,
     evaluate_bands_single_point,
-    evaluate_neb_image_energies_ase,
     idpp_band_optimization_priority,
     interpolate_path,
     resolve_neb_band_params,
@@ -150,19 +148,20 @@ __all__ = [
 ]
 
 
-def _prioritize_adsorbate_pairs_by_idpp(
+def _screen_pairs_by_geometry(
     pairs: list[tuple[int, int]],
     minima: list[tuple[float, Any]],
     *,
-    max_pairs: int,
-    relaxer: Any | None = None,
-    calculator: Any | None = None,
     neb_cfg: NebRunConfig,
     rng: Any,
     logger: Any,
     verbosity: int = 1,
+    relaxer: Any | None = None,
+    calculator: Any | None = None,
+    stop_at: int | None = None,
+    stage_label: str = "IDPP geometry screen",
 ) -> list[tuple[int, int, list[Any]]]:
-    """Keep up to ``max_pairs`` bands across GPU/CPU backends, preferring IDPP interiors."""
+    """Validate candidate pairs through endpoint prep + IDPP interpolation."""
     valid_pairs: list[tuple[int, int, list[Any]]] = []
     geom_tracker = UnexpectedPairErrorTracker()
     for i, j in pairs:
@@ -175,27 +174,25 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 verbosity=verbosity,
                 relaxer=relaxer,
                 calculator=calculator,
-                prepare_endpoints_fn=prepare_neb_endpoints,
-                align_polish_fn=align_and_polish_frozen_core_pair,
                 interpolate_fn=interpolate_path,
                 validate_path_fn=validate_initial_neb_path,
             )
-        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-            raise
         except SCGOValidationError as exc:
             logger.debug(
-                "Adsorbate pair %s_%s dropped during IDPP geometry screen: %s",
+                "Pair %s_%s dropped during %s: %s",
                 i,
                 j,
+                stage_label,
                 exc,
             )
             continue
         except _UNEXPECTED_PAIR_ERRORS as exc:
             geom_tracker.record(exc)
             logger.error(
-                "Unexpected error for adsorbate pair %s_%s during IDPP geometry screen: %s: %s",
+                "Unexpected error for pair %s_%s during %s: %s: %s",
                 i,
                 j,
+                stage_label,
                 type(exc).__name__,
                 exc,
                 exc_info=True,
@@ -203,10 +200,37 @@ def _prioritize_adsorbate_pairs_by_idpp(
             release_gpu_memory(logger=logger)
             continue
         valid_pairs.append((i, j, images))
+        if stop_at is not None and len(valid_pairs) >= int(stop_at):
+            break
 
     geom_tracker.raise_if_all_failed(
         len(valid_pairs) + geom_tracker.count,
-        label="IDPP geometry screen",
+        label=stage_label,
+    )
+    return valid_pairs
+
+
+def _prioritize_adsorbate_pairs_by_idpp(
+    pairs: list[tuple[int, int]],
+    minima: list[tuple[float, Any]],
+    *,
+    max_pairs: int,
+    relaxer: Any,
+    neb_cfg: NebRunConfig,
+    rng: Any,
+    logger: Any,
+    verbosity: int = 1,
+) -> list[tuple[int, int, list[Any]]]:
+    """Keep up to ``max_pairs`` TorchSim-screened bands, preferring IDPP interiors."""
+    valid_pairs = _screen_pairs_by_geometry(
+        pairs,
+        minima,
+        neb_cfg=neb_cfg,
+        rng=rng,
+        logger=logger,
+        verbosity=verbosity,
+        relaxer=relaxer,
+        stage_label="IDPP geometry screen",
     )
 
     if not valid_pairs:
@@ -219,18 +243,7 @@ def _prioritize_adsorbate_pairs_by_idpp(
         return []
 
     bands = [images for _i, _j, images in valid_pairs]
-    if relaxer is not None:
-        band_energy_lists = evaluate_bands_single_point(bands, relaxer)
-    elif calculator is not None:
-        band_energy_lists = []
-        for band_imgs in bands:
-            for img in band_imgs:
-                img.calc = calculator
-            band_energy_lists.append(evaluate_neb_image_energies_ase(band_imgs))
-            for img in band_imgs:
-                img.calc = None
-    else:
-        return valid_pairs[: int(max_pairs)]
+    band_energy_lists = evaluate_bands_single_point(bands, relaxer)
 
     eff_target = effective_cluster_adsorbate_target_mode(
         neb_cfg.ts_target_mode,
@@ -316,8 +329,6 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 min_saddle_prominence=neb_cfg.min_saddle_prominence,
                 max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
             )
-        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-            raise
         except SCGOValidationError as exc:
             logger.debug(
                 "Adsorbate pair %s_%s dropped during IDPP energy screen: %s",
@@ -395,52 +406,17 @@ def _backfill_pairs_by_geometry(
     calculator: Any | None = None,
 ) -> list[tuple[int, int, list[Any]]]:
     """CPU-only geometry backfill collecting up to ``max_pairs`` valid IDPP bands."""
-    kept: list[tuple[int, int, list[Any]]] = []
-    backfill_tracker = UnexpectedPairErrorTracker()
-    for i, j in pairs:
-        try:
-            images = build_validated_neb_band_from_cfg(
-                minima[i][1],
-                minima[j][1],
-                neb_cfg,
-                rng=rng,
-                verbosity=verbosity,
-                calculator=calculator,
-                prepare_endpoints_fn=prepare_neb_endpoints,
-                align_polish_fn=align_and_polish_frozen_core_pair,
-                interpolate_fn=interpolate_path,
-                validate_path_fn=validate_initial_neb_path,
-            )
-        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-            raise
-        except SCGOValidationError as exc:
-            logger.debug(
-                "Pair %s_%s dropped during CPU geometry backfill: %s",
-                i,
-                j,
-                exc,
-            )
-            continue
-        except _UNEXPECTED_PAIR_ERRORS as exc:
-            backfill_tracker.record(exc)
-            logger.error(
-                "Unexpected error for pair %s_%s during CPU geometry backfill: %s: %s",
-                i,
-                j,
-                type(exc).__name__,
-                exc,
-                exc_info=True,
-            )
-            release_gpu_memory(logger=logger)
-            continue
-        kept.append((i, j, images))
-        if len(kept) >= int(max_pairs):
-            break
-    backfill_tracker.raise_if_all_failed(
-        len(kept) + backfill_tracker.count,
-        label="CPU geometry backfill",
+    return _screen_pairs_by_geometry(
+        pairs,
+        minima,
+        neb_cfg=neb_cfg,
+        rng=rng,
+        logger=logger,
+        verbosity=verbosity,
+        calculator=calculator,
+        stop_at=int(max_pairs),
+        stage_label="CPU geometry backfill",
     )
-    return kept
 
 
 def _run_serial_neb_search(
@@ -530,8 +506,6 @@ def _run_serial_neb_search(
             else:
                 try:
                     react_ep, prod_ep = prepare_neb_endpoints(atoms_i, atoms_j, neb_cfg)
-                except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-                    raise
                 except SCGOValidationError as exc:
                     ts_results.append(
                         session.record_skipped(i, j, energy_i, energy_j, str(exc))
@@ -584,12 +558,12 @@ def _run_serial_neb_search(
                     prebuilt_images=prebuilt_for_pair,
                     require_first_order_saddle=eff_require_first_order_saddle,
                     hessian_max_mobile=eff_hessian_max_mobile,
+                    reference_reactant_energy=float(energy_i),
+                    reference_product_energy=float(energy_j),
                 )
                 unexpected_err = result.pop("_unexpected_error", None)
                 if isinstance(unexpected_err, Exception):
                     session.error_tracker.record(unexpected_err)
-            except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-                raise
             except _PAIR_HANDLED_ERRORS as exc:
                 is_val = isinstance(exc, SCGOValidationError)
                 if not is_val:
@@ -1806,8 +1780,6 @@ def run_transition_state_campaign(
                 **ts_kwargs,
             )
             campaign_results[path_key] = results
-        except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-            raise
         except CAMPAIGN_RECOVERABLE_ERRORS as exc:
             logger.error(
                 "TS search campaign failed for %s: %s: %s",

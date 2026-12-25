@@ -110,17 +110,59 @@ def test_empty_core_surface_adsorbate_allows_detachment() -> None:
     )
     assert ok, msg
 
+    # Default policy auto-enables detachment for empty-core multi-fragment surface deposits.
     validate_structure_for_system_type(
         combined,
         system_type="surface_cluster_adsorbate",
         surface_config=surf,
         adsorbate_definition=ads_def,
-        validation=StructureValidationPolicy(
-            connectivity_factor=1.4,
-            allow_cluster_fragmentation=False,
-            allow_adsorbate_surface_detachment=True,
-        ),
+        validation=StructureValidationPolicy(connectivity_factor=1.4),
     )
+
+
+def test_gas_empty_core_multi_fragment_and_min_distance_factor_validation() -> None:
+    """Gas-phase multi-fragment adsorbate-only passes; policy structure_min_distance_factor is honored."""
+    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
+
+    # Two OH fragments forming one connected dimer (O-O within 1.5*cov threshold):
+    # gas-phase adsorbate-only (core_symbols=[]) must not contradict single-component connectivity.
+    dimer = Atoms(
+        "OHOH",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.96],
+            [1.6, 0.0, 0.0],
+            [1.6, 0.0, 0.96],
+        ],
+        cell=[15.0, 15.0, 15.0],
+        pbc=False,
+    )
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["O", "H", "O", "H"],
+        adsorbate_fragment_lengths=[2, 2],
+    )
+    validate_structure_for_system_type(
+        dimer,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        validation=StructureValidationPolicy(connectivity_factor=1.3),
+    )
+
+    # A tight Pt2 dimer (2.10 A; covalent sum = 2.72 A -> ratio 0.77) passes at 0.6
+    # but must be rejected when ClusterAdsorbateConfig sets structure_min_distance_factor=0.85.
+    tight_pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.10, 0.0, 0.0]])
+    validate_structure_for_system_type(tight_pt2, system_type="gas_cluster")
+    with pytest.raises(SCGOValidationError, match="clashes detected"):
+        validate_structure_for_system_type(
+            tight_pt2,
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(
+                cluster_adsorbate_config=ClusterAdsorbateConfig(
+                    structure_min_distance_factor=0.85
+                )
+            ),
+        )
 
 
 def test_empty_atoms_and_negative_n_slab_rejected() -> None:
@@ -286,20 +328,19 @@ def test_select_scgo_minima_algorithm_rejects_invalid_n_atoms(bad_n: int) -> Non
         select_scgo_minima_algorithm(bad_n, "gas_cluster")
 
 
-def test_select_matches_surface_trimer_uses_bh() -> None:
-    assert runner_select_algorithm(3, "surface_cluster") == "bh"
-
-
-def test_select_surface_five_uses_ga() -> None:
-    assert runner_select_algorithm(5, "surface_cluster") == "ga"
-
-
-def test_select_gas_dimer_uses_simple() -> None:
-    assert runner_select_algorithm(2, "gas_cluster") == "simple"
-
-
-def test_select_gas_adsorbate_trimer_uses_ga() -> None:
-    assert runner_select_algorithm(3, "gas_cluster_adsorbate") == "ga"
+@pytest.mark.parametrize(
+    ("n_atoms", "system_type", "expected"),
+    [
+        (3, "surface_cluster", "bh"),
+        (5, "surface_cluster", "ga"),
+        (2, "gas_cluster", "simple"),
+        (3, "gas_cluster_adsorbate", "ga"),
+    ],
+)
+def test_select_scgo_minima_algorithm_matrix(
+    n_atoms: int, system_type: Any, expected: str
+) -> None:
+    assert runner_select_algorithm(n_atoms, system_type) == expected
 
 
 def test_validate_system_type_settings_type_check_and_message() -> None:

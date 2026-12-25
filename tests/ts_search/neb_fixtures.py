@@ -31,18 +31,22 @@ class StubNebRelaxer:
         sp_energy: float | Callable[[Atoms], float] = 0.0,
         endpoint_energy: float = 0.0,
         interior_energy: float = 0.0,
+        converged: bool = True,
         final_fmax: float = 0.0,
         steps_taken: int = 1,
         force_calls: int = 2,
+        force_value: float = 0.0,
         assert_steps_zero: bool = False,
         **_ignored: Any,
     ) -> None:
         self._sp_energy = sp_energy
         self._endpoint_energy = float(endpoint_energy)
         self._interior_energy = float(interior_energy)
+        self._converged = bool(converged)
         self._final_fmax = float(final_fmax)
         self._steps_taken = int(steps_taken)
         self._force_calls = int(force_calls)
+        self._force_value = float(force_value)
         self._assert_steps_zero = bool(assert_steps_zero)
         self.sp_calls = 0
         self.sp_batch_sizes: list[int] = []
@@ -58,7 +62,7 @@ class StubNebRelaxer:
         out: list[tuple[float, Atoms]] = []
         for a in atoms_list:
             ra = a.copy()
-            ra.arrays["forces"] = np.zeros((len(a), 3))
+            ra.arrays["forces"] = np.full((len(a), 3), self._force_value, dtype=float)
             energy = (
                 float(self._sp_energy(a))
                 if callable(self._sp_energy)
@@ -90,7 +94,7 @@ class StubNebRelaxer:
                 NebBandRelaxOutput(
                     images=imgs,
                     energies=energies,
-                    converged=True,
+                    converged=self._converged,
                     final_fmax=self._final_fmax,
                     steps_taken=self._steps_taken,
                     force_calls=self._force_calls,

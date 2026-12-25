@@ -228,9 +228,9 @@ def test_normalize_connectivity_factor_rejects_invalid_element_case_and_np_bool(
     None
 ):
     """Element symbols are case-sensitive and numpy booleans are rejected."""
-    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+    with pytest.raises(SCGOValidationError, match="unknown element"):
         normalize_connectivity_factor({"PT": 1.5})
-    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+    with pytest.raises(SCGOValidationError, match="unknown element"):
         normalize_connectivity_factor({"Pt-c": 1.5})
     with pytest.raises(SCGOValidationError, match="float or a mapping"):
         normalize_connectivity_factor(np.bool_(True))  # type: ignore[arg-type]
@@ -250,7 +250,7 @@ def test_normalized_connectivity_factor_post_init_validation() -> None:
             element_items=(),
             pair_items=(),
         )
-    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+    with pytest.raises(SCGOValidationError, match="unknown element"):
         NormalizedConnectivityFactor(
             global_factor=None,
             element_items=(("PT", 1.5),),
@@ -262,7 +262,7 @@ def test_normalized_connectivity_factor_post_init_validation() -> None:
             element_items=(("Pt", 1.5), ("Pt", 2.0)),
             pair_items=(),
         )
-    with pytest.raises(SCGOValidationError, match="valid chemical element"):
+    with pytest.raises(SCGOValidationError, match="unknown element"):
         NormalizedConnectivityFactor(
             global_factor=None,
             element_items=(),
