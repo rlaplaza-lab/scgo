@@ -8,10 +8,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-)
+from scgo.ase_ga_patches._slab_clash import unwrap_ga_mobile_pbc
 from scgo.ase_ga_patches.mutations._common import (
     DEFAULT_PROJECTION_MARGIN,
     DEFAULT_RESCUE_MAX_STEPS,
@@ -32,6 +29,7 @@ from scgo.utils.geometry_math import perpendicular_unit
 # so crowded surface/adsorbate clusters reach half-strength after 4 misses instead of 8.
 _STRENGTH_SCALES = (1.0,) * 4 + (0.5,) * 4 + (1.0,) * 4 + (0.5,) * 4
 _KICK_TRIES = 8
+_KICK_STRENGTH_REF = 1.6
 _KICK_MIN_DISPLACEMENT = 0.8
 # Half-strength draws can land near zero. Stretch those to a real step.
 _HALF_STEP_FLOOR_FRACTION = 0.5
@@ -140,9 +138,8 @@ def _run_rattle_trials(
     if operator.use_tags and has_pbc:
         parent_mobile = parent_mobile.copy()
         parent_mobile.set_constraint()
-        gather_atoms_by_tag(
-            parent_mobile,
-            skip_tag=periodic_sheet_tag_to_skip(operator.system_type),
+        unwrap_ga_mobile_pbc(
+            parent_mobile, operator.system_type, gather_tags=True, unwrap_cluster=False
         )
         already_gathered = True
 
@@ -202,21 +199,21 @@ def _run_scaled_rattle_trials(
     operator: MutationOperator,
     atoms: Atoms,
     rattle_prop: float,
-    build_step_sampler: Callable[[float, bool], Callable[[], np.ndarray]],
+    sample_for_scale: Callable[[np.ndarray, float, bool], Callable[[], np.ndarray]],
 ) -> Atoms | None:
     """Shared schedule loop for isotropic and anisotropic rattle."""
     scale_iter = iter(_STRENGTH_SCALES)
 
     def _propose(
         pos_ref: np.ndarray,
-        _num: np.ndarray,
+        num: np.ndarray,
         unique_tags: np.ndarray,
         group_index_map: dict[int, np.ndarray],
         break_rigid: bool,
     ) -> np.ndarray:
         scale = next(scale_iter)
         single_group = scale < 1.0
-        sample_step = build_step_sampler(scale, single_group)
+        sample_step = sample_for_scale(num, scale, single_group)
         pos = pos_ref.copy()
         for tag in _tags_to_move(
             operator.rng, unique_tags, rattle_prop, single_group=single_group
@@ -315,32 +312,26 @@ class RattleMutation(MutationOperator):
         self.last_attempt_count = 0
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        """Applies the rattle mutation to the given Atoms object.
+        """Applies the rattle mutation to the given Atoms object."""
+        base_strength: float | None = None
 
-        Args:
-            atoms: The Atoms object to be mutated.
-
-        Returns:
-            A new Atoms object after applying the rattle mutation, or None if mutation fails.
-
-        """
-        _, mobile_slice, _ = split_slab_and_mobile(atoms, self.n_top)
-        base_strength = _resolve_rattle_amplitude(
-            self.rattle_strength, mobile_slice.get_atomic_numbers(), 0.30
-        )
-        if is_auto_sentinel(self.rattle_strength, include_none=True):
-            base_strength *= float(getattr(self, "_move_scale", 1.0))
-
-        def _make_sampler(scale: float, single_group: bool) -> Callable[[], np.ndarray]:
+        def _make_sampler(
+            num: np.ndarray, scale: float, single_group: bool
+        ) -> Callable[[], np.ndarray]:
+            nonlocal base_strength
+            if base_strength is None:
+                base_strength = _resolve_rattle_amplitude(
+                    self.rattle_strength, num, 0.30
+                )
+                if is_auto_sentinel(self.rattle_strength, include_none=True):
+                    base_strength *= float(getattr(self, "_move_scale", 1.0))
             strength = base_strength * scale
-            st = 2.0 * strength
-            floor = _HALF_STEP_FLOOR_FRACTION * strength
-
-            def _sample() -> np.ndarray:
-                delta = st * (self.rng.random(3) - 0.5)
-                return _ensure_step_length(delta, floor) if single_group else delta
-
-            return _sample
+            st, floor = 2.0 * strength, _HALF_STEP_FLOOR_FRACTION * strength
+            return lambda: (
+                _ensure_step_length(st * (self.rng.random(3) - 0.5), floor)
+                if single_group
+                else st * (self.rng.random(3) - 0.5)
+            )
 
         return _run_scaled_rattle_trials(self, atoms, self.rattle_prop, _make_sampler)
 
@@ -349,12 +340,12 @@ class RattleMutation(MutationOperator):
         atoms: Atoms,
         *,
         n_atoms: int = 3,
-        kick_strength: float = 1.6,
+        kick_strength: float | str = "auto",
         max_tries: int = _KICK_TRIES,
         min_displacement: float | str | None = None,
     ) -> Atoms | None:
         """Kick one to a few atoms or tag groups by a large Gaussian step."""
-        floor_cache: list[float] = []
+        params_cache: list[tuple[float, float]] = []
 
         def _propose(
             pos_ref: np.ndarray,
@@ -363,21 +354,26 @@ class RattleMutation(MutationOperator):
             group_index_map: dict[int, np.ndarray],
             break_rigid: bool,
         ) -> np.ndarray | None:
-            if not floor_cache:
-                if is_auto_sentinel(min_displacement, include_none=True):
-                    d_cov = mean_covalent_bond_length_from_zs(num)
-                    floor_cache.append(
-                        _KICK_MIN_DISPLACEMENT
-                        * (d_cov / DEFAULT_REFERENCE_BOND_DIAMETER_A)
-                    )
-                else:
-                    floor_cache.append(float(min_displacement))  # type: ignore[arg-type]
-            floor = floor_cache[0]
+            if not params_cache:
+                d_cov = mean_covalent_bond_length_from_zs(num)
+                bond_scale = d_cov / DEFAULT_REFERENCE_BOND_DIAMETER_A
+                eff_strength = (
+                    _KICK_STRENGTH_REF * bond_scale
+                    if is_auto_sentinel(kick_strength, include_none=True)
+                    else float(kick_strength)
+                )
+                eff_floor = (
+                    _KICK_MIN_DISPLACEMENT * bond_scale
+                    if is_auto_sentinel(min_displacement, include_none=True)
+                    else float(min_displacement)  # type: ignore[arg-type]
+                )
+                params_cache.append((eff_strength, eff_floor))
+            eff_strength, floor = params_cache[0]
             kick_count = max(1, min(int(n_atoms), len(unique_tags)))
             chosen = self.rng.choice(len(unique_tags), size=kick_count, replace=False)
             pos = pos_ref.copy()
             for index in np.atleast_1d(chosen):
-                step = self.rng.normal(0.0, float(kick_strength), size=3)
+                step = self.rng.normal(0.0, eff_strength, size=3)
                 if float(np.linalg.norm(step)) < floor:
                     return None
                 tag_int = int(unique_tags[int(index)])
@@ -447,23 +443,26 @@ class AnisotropicRattleMutation(MutationOperator):
         self.last_attempt_count = 0
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        _, mobile_slice, _ = split_slab_and_mobile(atoms, self.n_top)
-        num = mobile_slice.get_atomic_numbers()
-        base_in_plane = _resolve_rattle_amplitude(self.in_plane_strength, num, 0.38)
-        base_normal = _resolve_rattle_amplitude(self.normal_strength, num, 0.08)
-        if is_auto_sentinel(self.in_plane_strength, include_none=True):
-            base_in_plane *= float(getattr(self, "_move_scale", 1.0))
-        if is_auto_sentinel(self.normal_strength, include_none=True):
-            base_normal *= float(getattr(self, "_move_scale", 1.0))
-
         surface_normal: np.ndarray | None = None
         if self._policy.uses_surface:
             surface_normal = np.zeros(3)
             surface_normal[int(self.surface_normal_axis)] = 1.0
+        bases: tuple[float, float] | None = None
 
-        def _make_sampler(scale: float, single_group: bool) -> Callable[[], np.ndarray]:
-            in_plane = base_in_plane * scale
-            normal_s = base_normal * scale
+        def _make_sampler(
+            num: np.ndarray, scale: float, single_group: bool
+        ) -> Callable[[], np.ndarray]:
+            nonlocal bases
+            if bases is None:
+                b_ip = _resolve_rattle_amplitude(self.in_plane_strength, num, 0.38)
+                b_n = _resolve_rattle_amplitude(self.normal_strength, num, 0.08)
+                ms = float(getattr(self, "_move_scale", 1.0))
+                if is_auto_sentinel(self.in_plane_strength, include_none=True):
+                    b_ip *= ms
+                if is_auto_sentinel(self.normal_strength, include_none=True):
+                    b_n *= ms
+                bases = (b_ip, b_n)
+            in_plane, normal_s = bases[0] * scale, bases[1] * scale
             normal = (
                 surface_normal
                 if surface_normal is not None
@@ -474,10 +473,11 @@ class AnisotropicRattleMutation(MutationOperator):
             floor = _HALF_STEP_FLOOR_FRACTION * in_plane
 
             def _sample() -> np.ndarray:
-                a = self.rng.uniform(-in_plane, in_plane)
-                b = self.rng.uniform(-in_plane, in_plane)
-                c = self.rng.uniform(-normal_s, normal_s)
-                delta = a * u + b * v + c * normal
+                delta = (
+                    self.rng.uniform(-in_plane, in_plane) * u
+                    + self.rng.uniform(-in_plane, in_plane) * v
+                    + self.rng.uniform(-normal_s, normal_s) * normal
+                )
                 return _ensure_step_length(delta, floor) if single_group else delta
 
             return _sample

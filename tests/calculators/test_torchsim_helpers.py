@@ -331,8 +331,8 @@ def test_torchsim_autobatcher_default_off_on_cpu() -> None:
     assert relaxer.model is not None
     assert type(relaxer.model).__name__ == "_StubModel"
     assert relaxer._runner_kwargs["autobatcher"] is False
-    assert not hasattr(relaxer, "_optimize_batcher")
-    assert not hasattr(relaxer, "_static_batcher")
+    assert relaxer._optimize_batcher is None
+    assert relaxer._static_batcher is None
 
 
 def test_torchsim_autobatcher_true_on_cpu_is_disabled() -> None:
@@ -371,8 +371,8 @@ def test_torchsim_autobatcher_true_on_mps_is_disabled(
     )
     assert str(relaxer.device).startswith("mps")
     assert relaxer._runner_kwargs["autobatcher"] is False
-    assert not hasattr(relaxer, "_optimize_batcher")
-    assert not hasattr(relaxer, "_static_batcher")
+    assert relaxer._optimize_batcher is None
+    assert relaxer._static_batcher is None
 
 
 def test_torchsim_runner_kwargs_autobatcher_is_preserved() -> None:
@@ -386,7 +386,7 @@ def test_torchsim_runner_kwargs_autobatcher_is_preserved() -> None:
         runner_kwargs={"autobatcher": custom_batcher},
     )
     assert relaxer._runner_kwargs["autobatcher"] is custom_batcher
-    assert not hasattr(relaxer, "_optimize_batcher")
+    assert relaxer._optimize_batcher is None
 
 
 def test_torchsim_string_dtype_is_normalized() -> None:
@@ -684,6 +684,7 @@ def _make_bare_relaxer(device: str = "cpu", **overrides: Any) -> Any:
         "model": object(),
         "optimizer": object(),
         "model_kind": "mace",
+        "force_tol": None,
         "max_steps": 100,
         "max_memory_scaler": None,
         "max_atoms_to_try": None,
@@ -695,6 +696,7 @@ def _make_bare_relaxer(device: str = "cpu", **overrides: Any) -> Any:
         "symmetry_tol": 1e-3,
         "_runner_kwargs": {},
         "last_batch_relax_steps": [],
+        "last_batch_converged": [],
         "_announced_autobatcher_kinds": set(),
     }
     defaults.update(overrides)
@@ -1167,6 +1169,10 @@ def test_relax_batch_preserves_tags_constraints_and_info(
             ]
 
     class _FakeTS:
+        @staticmethod
+        def generate_force_convergence_fn(**_kwargs: Any) -> Any:
+            return None
+
         def optimize(self, **_kwargs: Any) -> _FakeState:
             return _FakeState()
 
@@ -1755,6 +1761,10 @@ def _relaxer_with_scripted_batch(script: list[Any]) -> tuple[Any, list[int]]:
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer: Any = TorchSimBatchRelaxer.__new__(TorchSimBatchRelaxer)
+    relaxer._runner_kwargs = {}
+    relaxer._announced_autobatcher_kinds = set()
+    relaxer.last_batch_relax_steps = []
+    relaxer.last_batch_converged = []
     calls: list[int] = []
 
     def _once(atoms_list: list[Any], *, steps: Any) -> Any:
@@ -2358,6 +2368,10 @@ def test_relax_batch_marks_relax_converged_false_on_non_finite_energy_or_positio
             return [a_nan_e.copy(), bad_pos_atoms.copy(), a_ok.copy()]
 
     class _FakeTS:
+        @staticmethod
+        def generate_force_convergence_fn(**_kwargs: Any) -> Any:
+            return None
+
         def optimize(self, **_kwargs: Any) -> _FakeState:
             return _FakeState()
 
@@ -2404,3 +2418,46 @@ def test_is_mace_like_and_build_torchsim_relaxer_rejects_emt() -> None:
     assert is_mace_like_calculator(calc) is False
     with pytest.raises(SCGOValidationError):
         build_torchsim_relaxer(calc, fmax=0.05, max_steps=5, expected_max_atoms=4)
+
+
+def test_reset_and_reprobe_evicts_extra_batcher_before_vram_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B4: ``_reset_and_reprobe(extra_batcher=...)`` evicts cached states before freeing VRAM."""
+    from types import SimpleNamespace
+
+    relaxer = _make_bare_relaxer(device="cpu")
+    events: list[str] = []
+    extra = SimpleNamespace(
+        max_memory_scaler=50.0,
+        _scgo_vram_clamped_groups=2,
+        _scgo_min_group_scaler=10.0,
+        _batched=object(),
+        _first_batch=object(),
+        _pending=[object()],
+    )
+    relaxer._neb_vram_clamped_groups = 3
+
+    def _release(**_kwargs: Any) -> str:
+        assert (
+            extra._batched is None
+            and extra._first_batch is None
+            and extra._pending == []
+        )
+        events.append("release")
+        return ""
+
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.release_gpu_memory", _release
+    )
+    relaxer._reset_and_reprobe(extra_batcher=extra)
+    assert events == ["release"]
+    assert all(
+        getattr(extra, a) is None
+        for a in (
+            "max_memory_scaler",
+            "_scgo_vram_clamped_groups",
+            "_scgo_min_group_scaler",
+        )
+    )
+    assert relaxer._neb_vram_clamped_groups is None

@@ -14,12 +14,17 @@ from scgo.calculators.dispersion import (
 )
 from scgo.calculators.torchsim_params import build_torchsim_params
 from scgo.constants import (
+    DEFAULT_BINDING_PENETRATION_TOLERANCE_A,
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
     DEFAULT_DIVERSITY_MAX_REFERENCES,
     DEFAULT_DIVERSITY_UPDATE_INTERVAL,
+    DEFAULT_ENERGY_GAP_ADSORBATE_EV,
+    DEFAULT_ENERGY_GAP_CLUSTER_EV,
+    DEFAULT_ENERGY_GAP_SURFACE_EV,
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
+    DEFAULT_NEB_INTERPOLATION_BOND_TOLERANCE_A,
     DEFAULT_NEB_TANGENT_METHOD,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
@@ -27,6 +32,7 @@ from scgo.constants import (
     DEFAULT_UMA_TASK,
     DEFAULT_UPET_MODEL,
     DEFAULT_UPET_VERSION,
+    HESSIAN_MAX_MOBILE,
     MAX_SPURIOUS_NEB_BARRIER_EV,
     MAX_SPURIOUS_SURFACE_NEB_BARRIER_EV,
     SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
@@ -36,7 +42,6 @@ from scgo.database.constants import DEFAULT_DB_GLOB
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
-    CONNECTIVITY_FACTOR,
     VACUUM_DEFAULT,
 )
 from scgo.pair_selection_defaults import pair_selection_param_defaults
@@ -47,6 +52,7 @@ from scgo.system_types import (
     OptimizerSlotParams,
     SystemType,
     get_system_policy,
+    validate_system_type_settings,
 )
 from scgo.utils.parallel_workers import DEFAULT_N_JOBS
 from scgo.utils.validation import as_int_like
@@ -163,9 +169,9 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_prescreen_clash_distance": CLASH_HARD_CAP_FACTOR,
     "min_saddle_prominence": DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     "neb_max_spurious_barrier": MAX_SPURIOUS_NEB_BARRIER_EV,
-    "binding_penetration_tolerance_a": 0.1,
+    "binding_penetration_tolerance_a": DEFAULT_BINDING_PENETRATION_TOLERANCE_A,
     "layer_cluster_threshold_ang": "auto",
-    "neb_interpolation_bond_tolerance_a": 0.5,
+    "neb_interpolation_bond_tolerance_a": DEFAULT_NEB_INTERPOLATION_BOND_TOLERANCE_A,
     "parallel_neb_max_bands": None,
     "parallel_neb_max_batch_atoms": "auto",
 }
@@ -208,16 +214,13 @@ def _get_default_params_template() -> GLOptimizerParams:
         "validate_with_hessian": False,
         "calculator": "MACE",
         "seed": None,  # Will be overridden by function parameter
-        "calculator_kwargs": {
-            "model_name": MATPES_R2SCAN_MODEL,
-            "dispersion_xc": R2SCAN_DISPERSION_XC,
-        },
+        "calculator_kwargs": cast(CalculatorKwargs, default_calculator_kwargs("MACE")),
         "fmax_threshold": DEFAULT_FMAX_THRESHOLD,
         "check_hessian": True,
         "imag_freq_threshold": "auto",
         "n_jobs": DEFAULT_N_JOBS,  # Single CPU knob (see DEFAULT_N_JOBS); opt in with -1/-2
         "tag_final_minima": True,
-        "connectivity_factor": CONNECTIVITY_FACTOR,  # Default for cluster validation
+        "connectivity_factor": None,  # None -> ClusterAdsorbateConfig -> SurfaceSystemConfig -> 1.2
         "allow_cluster_fragmentation": False,
         "allow_adsorbate_surface_detachment": False,
         "enforce_adsorbate_subgraph_integrity": True,
@@ -340,13 +343,13 @@ def default_energy_gap_threshold(
     vacancies vs coalesced divacancies) span ~2–4 eV and receive ``4.0`` eV.
     """
     if system_type == "surface":
-        return 4.0
-    return 0.75 if has_adsorbate else 2.0
+        return DEFAULT_ENERGY_GAP_SURFACE_EV
+    return (
+        DEFAULT_ENERGY_GAP_ADSORBATE_EV
+        if has_adsorbate
+        else DEFAULT_ENERGY_GAP_CLUSTER_EV
+    )
 
-
-# Finite-difference Hessian mobile-atom cap for post-NEB saddle verification.
-# Re-exported by ``scgo.ts_search.neb_surface``.
-HESSIAN_MAX_MOBILE: int = 12
 
 TS_POSTPROCESS_DEFAULTS: dict[str, Any] = {
     "dedupe_minima": True,
@@ -413,7 +416,7 @@ def get_minimal_ga_params(
 
     # Set seed if provided
     if seed is not None:
-        params["seed"] = seed
+        params["seed"] = as_int_like("seed", seed)
 
     return params
 
@@ -455,7 +458,7 @@ def _get_base_ga_benchmark_params(seed: int | None = None) -> GLOptimizerParams:
     """Return GA benchmark parameters derived from defaults."""
     params = get_default_params()
     if seed is not None:
-        params["seed"] = seed
+        params["seed"] = as_int_like("seed", seed)
     params["calculator_kwargs"]["default_dtype"] = "float32"
     # HPC: one top-level knob for every CPU stage (slot n_jobs_* remain None).
     params["n_jobs"] = -2
@@ -610,10 +613,7 @@ def get_default_uma_params() -> GLOptimizerParams:
         "UMA",
         effort="default",
         model_name=DEFAULT_UMA_MODEL,
-        calculator_kwargs={
-            "model_name": DEFAULT_UMA_MODEL,
-            "task_name": DEFAULT_UMA_TASK,
-        },
+        calculator_kwargs=default_calculator_kwargs("UMA"),
         relaxer_kind="fairchem",
     )
 
@@ -654,35 +654,9 @@ def get_default_upet_params() -> GLOptimizerParams:
         "UPET",
         effort="default",
         model_name=DEFAULT_UPET_MODEL,
-        calculator_kwargs={
-            "model_name": DEFAULT_UPET_MODEL,
-            "version": DEFAULT_UPET_VERSION,
-        },
+        calculator_kwargs=default_calculator_kwargs("UPET"),
         relaxer_kind="upet",
     )
-
-
-def _validate_preset_surface_config(
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-    *,
-    target_label: str,
-) -> SurfaceSystemConfig | None:
-    """Validate ``surface_config`` against ``system_type`` for param presets."""
-    policy = get_system_policy(system_type)
-    if policy.uses_surface:
-        if not isinstance(surface_config, SurfaceSystemConfig):
-            raise SCGOValidationError(
-                f"system_type={system_type!r} requires surface_config to be provided "
-                f"as a SurfaceSystemConfig when building {target_label}."
-            )
-        return surface_config
-    if surface_config is not None:
-        raise SCGOValidationError(
-            f"system_type={system_type!r} does not allow surface_config when "
-            f"building {target_label}."
-        )
-    return None
 
 
 def get_torchsim_ga_params(
@@ -701,10 +675,9 @@ def get_torchsim_ga_params(
     :class:`~scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer` uses the
     same MACE model name as the ASE calculator.
     """
-    validated_surface = _validate_preset_surface_config(
-        system_type,
-        surface_config,
-        target_label="go_params",
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=surface_config,
     )
 
     params = _build_ga_calculator_params(
@@ -721,8 +694,8 @@ def get_torchsim_ga_params(
     params["optimizer_params"]["ga"]["population_size"] = "auto"
     params["optimizer_params"]["ga"]["niter_local_relaxation"] = "auto"
 
-    if validated_surface is not None:
-        params["surface_config"] = validated_surface
+    if surface_config is not None:
+        params["surface_config"] = surface_config
 
     return params
 
@@ -801,19 +774,25 @@ def get_ts_search_params(
     every system type.
     """
     policy = get_system_policy(system_type)
-    validated_surface = _validate_preset_surface_config(
-        system_type,
-        surface_config,
-        target_label="ts_params",
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=surface_config,
     )
 
-    if not calculator_kwargs:
-        calculator_kwargs = default_calculator_kwargs(calculator)
+    if calculator_kwargs is None:
+        eff_calc_kwargs = default_calculator_kwargs(calculator)
+    elif len(calculator_kwargs) == 0:
+        eff_calc_kwargs = {}
+    else:
+        eff_calc_kwargs = {
+            **default_calculator_kwargs(calculator),
+            **calculator_kwargs,
+        }
 
     params: dict[str, Any] = {
         "calculator": calculator,
-        "calculator_kwargs": dict(calculator_kwargs),
-        "connectivity_factor": CONNECTIVITY_FACTOR,
+        "calculator_kwargs": eff_calc_kwargs,
+        "connectivity_factor": None,
         # Bare-slab search and supported clusters often pass through temporarily
         # fragmented mobile geometries on NEB paths; keep adsorbate metal-cores
         # connected by default.
@@ -843,8 +822,8 @@ def get_ts_search_params(
     )
     params.update(get_ts_defaults(system_type))
 
-    if validated_surface is not None:
-        params["surface_config"] = validated_surface
+    if surface_config is not None:
+        params["surface_config"] = surface_config
 
     if seed is not None:
         params["seed"] = as_int_like("seed", seed)
@@ -858,15 +837,14 @@ def _build_low_effort_mlip_ga_params(
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
     seed: int | None,
-    model_name: str,
-    calculator_kwargs: dict[str, Any],
+    model_name: str | None,
+    calculator_kwargs: dict[str, Any] | None,
     relaxer_kind: str,
 ) -> GLOptimizerParams:
     """Validate surface config, build benchmark MLIP GA params, and apply low-effort budget."""
-    validated_surface = _validate_preset_surface_config(
-        system_type,
-        surface_config,
-        target_label="go_params",
+    validate_system_type_settings(
+        system_type=system_type,
+        surface_config=surface_config,
     )
     params = _build_ga_calculator_params(
         calculator,
@@ -876,9 +854,8 @@ def _build_low_effort_mlip_ga_params(
         calculator_kwargs=calculator_kwargs,
         relaxer_kind=relaxer_kind,
     )
-    params["seed"] = None if seed is None else as_int_like("seed", seed)
-    if validated_surface is not None:
-        params["surface_config"] = validated_surface
+    if surface_config is not None:
+        params["surface_config"] = surface_config
     return _apply_low_effort_ga_budget(params, system_type=system_type)
 
 
@@ -908,22 +885,6 @@ def _apply_low_effort_ga_budget(
     return params
 
 
-def _stamp_surface_config_on_params(
-    params: GLOptimizerParams,
-    *,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-) -> None:
-    """Require and stamp top-level ``surface_config`` for surface system types."""
-    validated_surface = _validate_preset_surface_config(
-        system_type,
-        surface_config,
-        target_label="go_params",
-    )
-    if validated_surface is not None:
-        params["surface_config"] = validated_surface
-
-
 def get_low_effort_torchsim_ga_params(
     *,
     system_type: SystemType,
@@ -933,33 +894,20 @@ def get_low_effort_torchsim_ga_params(
 ) -> GLOptimizerParams:
     """Return reduced-budget GO params (~25% of production) for demos and CI.
 
-    Thin wrapper over :func:`get_torchsim_ga_params`: the calculator, TorchSim
-    relaxer, autobatcher, ``expected_max_atoms`` and float32 dtype are all
-    inherited unchanged, so the *physics* matches a production run. Only the
-    search budget shrinks:
-
-    - ``niter`` / ``population_size`` are scaled to ~25% of the production
-      benchmark reference in ``_get_base_ga_benchmark_params``
-      (``niter=10`` / ``population_size=50``).
-    - ``niter_local_relaxation`` drops to ``_LOW_EFFORT_GA_NITER_LOCAL_RELAXATION``
-      for bare gas clusters and ``_LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION``
-      for gas cluster+adsorbate systems, while surface system types explicitly
-      set ``SURFACE_GA_MIN_LOCAL_RELAX_STEPS`` so supported and slab searches
-      keep production-strength local relaxation.
-    - Population init runs sequentially, early stopping is disabled (so the run
-      length is deterministic), and timing JSON export is off.
-
-    Used by ``examples/example_*.py`` and mirrored by the Kaggle GPU example
-    matrix in ``tests/integration/test_gpu_examples_integration.py`` so the two
-    cannot drift. Pass as-is to ``run_*`` or override individual keys.
+    Shares calculator, TorchSim relaxer, autobatcher, ``expected_max_atoms``,
+    and float32 dtype with :func:`get_torchsim_ga_params`, shrinking only the
+    search budget (``niter``, ``population_size``, ``niter_local_relaxation``,
+    ``n_jobs=1``, ``early_stopping_niter=0``, timing JSON off).
     """
-    params = get_torchsim_ga_params(
+    return _build_low_effort_mlip_ga_params(
+        "MACE",
         system_type=system_type,
         surface_config=surface_config,
         seed=seed,
         model_name=model_name,
+        calculator_kwargs=None,
+        relaxer_kind="mace",
     )
-    return _apply_low_effort_ga_budget(params, system_type=system_type)
 
 
 def get_low_effort_upet_ga_params(

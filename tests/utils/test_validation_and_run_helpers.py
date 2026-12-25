@@ -19,8 +19,6 @@ from scgo.minima_search import core as minima_core
 from scgo.runner_go import _run_go_campaign_compositions
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import resolve_slab_search_partition
-from scgo.utils import messages
-from scgo.utils.helpers import auto_niter_local_relaxation
 from scgo.utils.run_helpers import (
     diff_param_overrides,
     get_optimizer_class,
@@ -30,12 +28,14 @@ from scgo.utils.run_helpers import (
     resolve_auto_params,
     validate_algorithm_params,
 )
+from scgo.utils.search_budget import auto_niter_local_relaxation
 from scgo.utils.validation import (
     as_int_like,
     validate_composition,
     validate_integer,
     validate_positive,
     validate_surface_normal_axis,
+    validation_context_prefix,
 )
 
 # ---------------------------------------------------------------------------
@@ -214,39 +214,10 @@ def test_parse_composition_arg_error_detail(
         parse_composition_arg(formula)
 
 
-# ---------------------------------------------------------------------------
-# scgo.utils.messages
-# ---------------------------------------------------------------------------
-
-
 def test_validation_context_prefix() -> None:
-    assert messages.validation_context_prefix(None) == ""
-    assert messages.validation_context_prefix("") == ""
-    assert messages.validation_context_prefix("run_go") == "run_go: "
-
-
-def test_message_constants() -> None:
-    assert (
-        messages.NO_OUTPUT_DIR_CAMPAIGN_ROOT
-        == "No output_dir provided; using default campaign root %s"
-    )
-    assert (
-        messages.SKIPPING_DATABASE_NO_RUN_ID
-        == "Skipping database %s: could not resolve run_id from path layout"
-    )
-    assert not hasattr(messages, "COULD_NOT_RESOLVE_RUN_ID_UNSET")
-    assert (
-        messages.COULD_NOT_RESOLVE_RUN_ID_FOR_DATABASE
-        == "Could not resolve run_id for database %s under %s"
-    )
-    assert (
-        messages.TS_NEED_AT_LEAST_TWO_MINIMA_TO_PAIR
-        == "Only %d minima, need at least 2 to pair"
-    )
-    assert (
-        messages.TS_NEED_AT_LEAST_TWO_MINIMA_TO_FIND_TS
-        == "Only %d minima found, need at least 2 to find TS"
-    )
+    assert validation_context_prefix(None) == ""
+    assert validation_context_prefix("") == ""
+    assert validation_context_prefix("run_go") == "run_go: "
 
 
 # ---------------------------------------------------------------------------

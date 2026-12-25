@@ -328,3 +328,54 @@ def test_fragment_reposition_mutation_adsorbate_only_on_fixed_slab() -> None:
         out.positions[len(slab) :] - combined.positions[len(slab) :], axis=1
     )
     assert float(np.max(disp)) > 1e-2
+
+
+def test_fragment_reposition_forwards_layer_cluster_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom layer_cluster_threshold_ang is forwarded to layer, cutoff, and deposit helpers."""
+    cfg, part = prepare_slab_search_surface_config(
+        make_n_doped_graphite_surface_config(
+            slab_layers=3, slab_repeat_xy=2, n_dopants=1, seed=0
+        )
+    )
+    n_slab = len(cfg.slab)
+    z_top = float(np.max(cfg.slab.positions[:, 2]))
+    xy = cfg.slab.positions[part.n_fixed, :2]
+    parent = cfg.slab.copy() + Atoms(
+        "OH",
+        positions=[[xy[0], xy[1], z_top + 1.5], [xy[0], xy[1], z_top + 2.46]],
+        cell=cfg.slab.cell,
+        pbc=cfg.slab.pbc,
+    )
+    tags = np.zeros(len(parent), dtype=int)
+    tags[n_slab:] = 1
+    parent.set_tags(tags)
+    seen: dict[str, list[object]] = {"layer": [], "cutoff": [], "validate": []}
+    for key, attr in (
+        ("layer", "slab_surface_layer"),
+        ("cutoff", "resolve_slab_stacking_cutoff"),
+        ("validate", "validate_supported_cluster_deposit"),
+    ):
+        orig = getattr(reposition_mod, attr)
+
+        def _spy(*a, _k=key, _o=orig, **kw):
+            seen[_k].append(kw.get("layer_cluster_threshold_ang"))
+            return _o(*a, **kw)
+
+        monkeypatch.setattr(reposition_mod, attr, _spy)
+    op = FragmentRepositionMutation(
+        build_blmin_from_zs(parent.numbers, ratio=0.7),
+        n_top=part.n_mobile_slab + 2,
+        system_type="surface_adsorbate",
+        adsorbate_definition=AdsorbateDefinition(
+            core_symbols=[],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+        ),
+        fragment_templates=[oh_template()],
+        layer_cluster_threshold_ang=0.75,
+        rng=default_rng(1),
+    )
+    assert op.mutate(parent) is not None
+    assert all(vals == [0.75] for vals in seen.values())

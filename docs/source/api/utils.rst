@@ -31,6 +31,14 @@ Geometry math
    :undoc-members:
    :show-inheritance:
 
+Cache
+-----
+
+.. automodule:: scgo.utils.cache
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 RNG helpers
 -----------
 
@@ -70,15 +78,6 @@ Output path helpers
 -------------------
 
 .. automodule:: scgo.utils.output_paths
-   :members:
-   :undoc-members:
-   :show-inheritance:
-   :exclude-members: _*
-
-Path keys
----------
-
-.. automodule:: scgo.utils.path_keys
    :members:
    :undoc-members:
    :show-inheritance:

@@ -19,7 +19,6 @@ from scgo.surface.layers import (
     validate_slab_layer_count_bounds,
     validate_slab_layer_policy,
 )
-from scgo.surface.pbc import normalize_slab_pbc
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -35,6 +34,34 @@ from scgo.utils.validation import (
 )
 
 logger = get_logger(__name__)
+
+
+def normalize_slab_pbc(
+    slab: Atoms,
+    *,
+    surface_normal_axis: int = 2,
+) -> Atoms:
+    """Ensure ``slab`` uses slab-like PBC: periodic in-plane, open along the vacuum axis.
+
+    Mutates ``slab`` in place. Preserves explicit non-periodic in-plane axes
+    (e.g. 1D nanoribbons) and clears periodicity on degenerate cell vectors.
+    """
+    validate_surface_normal_axis(surface_normal_axis)
+    pbc = np.asarray(slab.pbc, dtype=bool).copy()
+    for axis in (i for i in range(3) if i != surface_normal_axis):
+        pbc[axis] = bool(pbc[axis]) and float(np.linalg.norm(slab.cell[axis])) > 1e-8
+    old = tuple(bool(x) for x in slab.pbc)
+    pbc[surface_normal_axis] = False
+    slab.pbc = pbc
+    if old != tuple(bool(x) for x in slab.pbc):
+        logger.debug(
+            "Normalized slab PBC from %s to %s (vacuum axis %d)",
+            old,
+            tuple(bool(x) for x in slab.pbc),
+            surface_normal_axis,
+        )
+    return slab
+
 
 _SURFACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 DEFAULT_SURFACE_NAME = "slab"
@@ -263,3 +290,19 @@ def describe_surface_config(cfg: SurfaceSystemConfig) -> str:
         f"defect_bias_probability={cfg.defect_bias_probability}, "
         f"layer_cluster_threshold_ang={cfg.layer_cluster_threshold_ang!r})"
     )
+
+
+def full_adsorbate_slab_composition(
+    adsorbate: list[str], surface_config: SurfaceSystemConfig
+) -> list[str]:
+    """Return slab chemical symbols first, then the adsorbate symbols."""
+    return list(surface_config.slab.get_chemical_symbols()) + list(adsorbate)
+
+
+def adsorption_energy(
+    e_adsorbate_slab: float,
+    e_slab: float,
+    e_isolated_cluster: float,
+) -> float:
+    """Classical adsorption energy: ``E(ads+slab) - E(slab) - E(cluster)``."""
+    return e_adsorbate_slab - e_slab - e_isolated_cluster

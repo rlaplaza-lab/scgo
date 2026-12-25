@@ -28,6 +28,7 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.param_presets import (
+    _get_default_params_template,
     default_calculator_kwargs,
     get_default_params,
     get_ts_search_params,
@@ -44,13 +45,16 @@ from scgo.system_types import (
 )
 from scgo.utils.fitness_strategies import resolve_fitness_strategy
 from scgo.utils.helpers import (
-    auto_niter_local_relaxation,
     deep_merge_dicts,
     get_cluster_formula,
 )
 from scgo.utils.logging import get_logger
 from scgo.utils.parallel_workers import inherit_n_jobs
-from scgo.utils.search_budget import bh_auto_budget, ga_auto_budget
+from scgo.utils.search_budget import (
+    auto_niter_local_relaxation,
+    bh_auto_budget,
+    ga_auto_budget,
+)
 from scgo.utils.ts_runner_kwargs import ts_config_log_keys
 
 logger = get_logger(__name__)
@@ -901,7 +905,9 @@ def log_configuration(
         source_label="get_default_params()",
         user_params=user_params,
         merged=params,
-        base=params_base if params_base is not None else dict(get_default_params()),
+        base=(
+            params_base if params_base is not None else _get_default_params_template()
+        ),
         verbosity=verbosity,
     )
 

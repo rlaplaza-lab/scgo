@@ -129,12 +129,12 @@ class TestInitializationModesParameterSensitivity:
                     mode=mode,
                     rng=rng,
                 )
-                assert len(atoms) == 6
-                assert_cluster_valid(atoms, comp, connectivity_factor=cf)
             except (ValueError, SCGOValidationError) as e:
-                if "Validation failed" in str(e):
+                if cf < 1.0 and "Validation failed" in str(e):
                     continue
                 raise
+            assert len(atoms) == 6
+            assert_cluster_valid(atoms, comp, connectivity_factor=cf)
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     def test_mode_placement_radius_scaling_parameter(self, mode, rng):
@@ -152,8 +152,9 @@ class TestInitializationModesParameterSensitivity:
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     def test_mode_vacuum_parameter(self, mode, rng):
-        """Test that vacuum parameter works for all modes."""
+        """Test that vacuum parameter monotonically grows the cell for all modes."""
         comp = ["Pt"] * 5
+        sides: list[float] = []
         for vacuum in [4.0, 6.0, 8.0]:
             atoms = create_initial_cluster(
                 comp,
@@ -163,6 +164,8 @@ class TestInitializationModesParameterSensitivity:
             )
             assert len(atoms) == 5
             assert_cluster_valid(atoms, comp)
+            sides.append(float(atoms.cell.lengths()[0]))
+        assert sides[0] < sides[1] < sides[2]
 
 
 class TestInitializationModesEdgeCases:

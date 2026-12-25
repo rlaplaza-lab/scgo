@@ -17,7 +17,7 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
 )
 from scgo.system_types.policy import SystemType, get_system_policy
-from scgo.utils.messages import validation_context_prefix
+from scgo.utils.validation import validation_context_prefix
 
 AdsorbatesInput: TypeAlias = Atoms | list[Atoms] | tuple[Atoms, ...]  # noqa: UP040
 AdsorbateFragmentInput: TypeAlias = AdsorbatesInput  # noqa: UP040

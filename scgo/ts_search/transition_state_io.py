@@ -27,6 +27,7 @@ from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.atoms import get_tag
 from scgo.metadata.provenance import output_json_provenance
 from scgo.pair_selection_defaults import (
+    PAIR_SCORE_SURF_ADS_D_COV_FLOOR,
     pair_selection_param_defaults,
     resolve_max_endpoint_mismatch,
     resolve_pair_selection_gates,
@@ -38,7 +39,6 @@ from scgo.surface.validation import (
 )
 from scgo.system_types import SystemType
 from scgo.system_types.policy import effective_cluster_adsorbate_target_mode
-from scgo.ts_search.ts_statistics import compute_ts_statistics
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
 from scgo.utils.comparators import (
     ComparatorBlocks,
@@ -55,10 +55,6 @@ from scgo.utils.helpers import (
     validate_pair_id,
 )
 from scgo.utils.logging import get_logger
-from scgo.utils.messages import (
-    SKIPPING_DATABASE_NO_RUN_ID,
-    TS_NEED_AT_LEAST_TWO_MINIMA_TO_PAIR,
-)
 from scgo.utils.phase_logging import format_count_of
 
 from .transition_state import (
@@ -67,6 +63,7 @@ from .transition_state import (
     _Unset,
     _validate_safe_id,
     calculate_structure_similarity,
+    compute_ts_statistics,
     is_verified_first_order_saddle,
     minima_provenance_dict,
     serialize_neb_result_fields,
@@ -183,7 +180,10 @@ def load_minima_by_composition(
 
     for db_file, run_id in db_files_with_run:
         if not run_id:
-            logger.warning(SKIPPING_DATABASE_NO_RUN_ID, db_file)
+            logger.warning(
+                "Skipping database %s: could not resolve run_id from path layout",
+                db_file,
+            )
             continue
         try:
             try:
@@ -337,7 +337,7 @@ def select_structure_pairs(
     mic = bool(use_mic)
 
     if len(minima) < 2:
-        logger.info(TS_NEED_AT_LEAST_TWO_MINIMA_TO_PAIR, len(minima))
+        logger.info("Only %d minima, need at least 2 to pair", len(minima))
         return []
 
     eff_target_mode = effective_cluster_adsorbate_target_mode(
@@ -527,6 +527,23 @@ def select_structure_pairs(
         for k in range(len(energies_f) - 1)
     )
 
+    overlay_fp_cache: dict[tuple[int, int, int], np.ndarray] = {}
+
+    def _skip_mismatch(i_idx: int, j_idx: int, metric: float) -> bool:
+        nonlocal n_skipped_mismatch
+        if mismatch_limit is not None and metric > float(mismatch_limit):
+            n_skipped_mismatch += 1
+            logger.debug(
+                "Skipping pair (%s, %s): endpoint mismatch too large "
+                "(metric=%.3f Å > %.3f Å)",
+                i_idx,
+                j_idx,
+                metric,
+                mismatch_limit,
+            )
+            return True
+        return False
+
     for i in range(len(minima)):
         energy_i = energies_f[i]
         atoms_i = minima[i][1]
@@ -581,21 +598,9 @@ def select_structure_pairs(
                 )
                 continue
 
-            if (
-                adsorbate_aware
-                and fingerprint_core
-                and mismatch_limit is not None
-                and float(max_diff) > float(mismatch_limit)
+            if (not adsorbate_aware or fingerprint_core) and _skip_mismatch(
+                i, j, float(max_diff)
             ):
-                n_skipped_mismatch += 1
-                logger.debug(
-                    "Skipping pair (%s, %s): endpoint mismatch too large "
-                    "(metric=%.3f Å > %.3f Å)",
-                    i,
-                    j,
-                    float(max_diff),
-                    mismatch_limit,
-                )
                 continue
 
             # One shared overlay feeds both adsorbate-hop and core-RMS metrics
@@ -611,24 +616,14 @@ def select_structure_pairs(
                     use_mic=mic,
                     n_adsorbate=n_adsorbate_mobile,
                     max_lattice_shift=max_lattice_shift,
+                    fp_cache=overlay_fp_cache,
                 )
                 if fingerprint_core:
                     core_rms = core_rms_c
-
-            gate_metric = float(max_diff)
-            if adsorbate_aware and not fingerprint_core and ads_hop is not None:
-                gate_metric = float(ads_hop)
-            if mismatch_limit is not None and gate_metric > float(mismatch_limit):
-                n_skipped_mismatch += 1
-                logger.debug(
-                    "Skipping pair (%s, %s): endpoint mismatch too large "
-                    "(metric=%.3f Å > %.3f Å)",
-                    i,
-                    j,
-                    gate_metric,
-                    mismatch_limit,
-                )
-                continue
+                elif _skip_mismatch(
+                    i, j, float(ads_hop if ads_hop is not None else max_diff)
+                ):
+                    continue
 
             if (
                 core_rms is not None
@@ -696,39 +691,36 @@ def select_structure_pairs(
     scored_pairs: list[tuple[float, int, int]] = []
     if surviving_records:
         gaps_arr = np.array([rec[4] for rec in surviving_records], dtype=float)
-
         if is_auto_sentinel(raw_gap_center):
-            if adsorbate_aware:
-                gap_center = float(np.clip(np.percentile(gaps_arr, 35), 0.12, 0.55))
-            else:
-                gap_center = float(np.clip(np.percentile(gaps_arr, 40), 0.15, 0.75))
+            pct, (lo_gc, hi_gc) = (
+                (35, (0.12, 0.55)) if adsorbate_aware else (40, (0.15, 0.75))
+            )
+            gap_center = float(np.clip(np.percentile(gaps_arr, pct), lo_gc, hi_gc))
         else:
             gap_center = float(raw_gap_center)
-
         if is_auto_sentinel(raw_gap_width):
             iqr_g = float(np.percentile(gaps_arr, 75) - np.percentile(gaps_arr, 25))
             gap_width = float(max(0.25, iqr_g, 0.5 * float(np.std(gaps_arr)) + 0.20))
         else:
             gap_width = float(raw_gap_width)
-
-        if is_auto_sentinel(raw_cum_scale):
-            cum_scale = float((0.042 if surface_aware else 0.035) * max(1.8, d_cov_mob))
-        else:
-            cum_scale = float(raw_cum_scale)
-
-        if is_auto_sentinel(raw_mismatch_scale):
-            mismatch_scale = float(
-                (0.18 if surface_aware else 0.14) * max(1.9, d_cov_core)
-            )
-        else:
-            mismatch_scale = float(raw_mismatch_scale)
-
-        if is_auto_sentinel(raw_core_rms_scale):
-            core_rms_scale = float(
-                (0.18 if surface_aware else 0.14) * max(1.9, d_cov_core)
-            )
-        else:
-            core_rms_scale = float(raw_core_rms_scale)
+        cum_scale = (
+            float((0.042 if surface_aware else 0.035) * max(1.8, d_cov_mob))
+            if is_auto_sentinel(raw_cum_scale)
+            else float(raw_cum_scale)
+        )
+        default_core_dist_scale = float(
+            (0.18 if surface_aware else 0.14) * max(1.9, d_cov_core)
+        )
+        mismatch_scale = (
+            default_core_dist_scale
+            if is_auto_sentinel(raw_mismatch_scale)
+            else float(raw_mismatch_scale)
+        )
+        core_rms_scale = (
+            default_core_dist_scale
+            if is_auto_sentinel(raw_core_rms_scale)
+            else float(raw_core_rms_scale)
+        )
 
         for (
             i,
@@ -746,14 +738,9 @@ def select_structure_pairs(
                 distinct_score = 1.0 - math.exp(
                     -max(0.0, cum_diff) / max(1e-8, cum_scale)
                 )
+                mm_w = max(0.15, 0.30 * d_cov_core)
                 mismatch_score = math.exp(
-                    -(
-                        (
-                            (max(0.0, max_diff) - mismatch_scale)
-                            / max(0.15, 0.30 * d_cov_core)
-                        )
-                        ** 2
-                    )
+                    -(((max(0.0, max_diff) - mismatch_scale) / mm_w) ** 2)
                 )
                 base_score = (
                     w_gap * gap_score
@@ -761,11 +748,10 @@ def select_structure_pairs(
                     + w_mismatch * mismatch_score
                 )
                 if core_rms is not None and w_core > 0.0:
-                    target_crms = 0.34 * d_cov_core
                     core_bell = math.exp(
                         -(
                             (
-                                (max(0.0, core_rms) - target_crms)
+                                (max(0.0, core_rms) - 0.34 * d_cov_core)
                                 / max(1e-8, core_rms_scale)
                             )
                             ** 2
@@ -779,25 +765,32 @@ def select_structure_pairs(
             elif adsorbate_aware:
                 if ads_hop is not None:
                     if eff_target_mode == "adsorbate_repositioning":
-                        hop_target = 0.75 * d_cov_core
-                        hop_width = max(0.35, 0.42 * d_cov_core)
                         distinct_score = math.exp(
-                            -(((max(0.0, ads_hop) - hop_target) / hop_width) ** 2)
+                            -(
+                                (
+                                    (max(0.0, ads_hop) - 0.75 * d_cov_core)
+                                    / max(0.35, 0.42 * d_cov_core)
+                                )
+                                ** 2
+                            )
                         )
                     elif eff_sys_type == "surface_adsorbate":
-                        d_surf_ref = max(1.5, d_cov_core)
-                        hop_target = 1.25 * d_surf_ref
-                        hop_width = max(0.55, 0.60 * d_surf_ref)
+                        d_surf_ref = max(PAIR_SCORE_SURF_ADS_D_COV_FLOOR, d_cov_core)
                         distinct_score = math.exp(
-                            -(((max(0.0, ads_hop) - hop_target) / hop_width) ** 2)
+                            -(
+                                (
+                                    (max(0.0, ads_hop) - 1.25 * d_surf_ref)
+                                    / max(0.55, 0.60 * d_surf_ref)
+                                )
+                                ** 2
+                            )
                         )
                     else:
                         rise = 1.0 - math.exp(-max(0.0, ads_hop) / max(1e-8, cum_scale))
                         over = max(0.0, float(ads_hop) - 1.25 * d_cov_core)
-                        antipodal_damp = math.exp(
+                        distinct_score = rise * math.exp(
                             -((over / max(0.40, 0.55 * d_cov_core)) ** 2)
                         )
-                        distinct_score = rise * antipodal_damp
                 else:
                     distinct_score = math.exp(
                         -max(0.0, cum_diff) / max(1e-8, cum_scale)
@@ -811,10 +804,9 @@ def select_structure_pairs(
                     + w_mismatch * mismatch_score
                 )
                 if core_rms is not None and w_core > 0.0:
-                    core_score = math.exp(
+                    base_score += w_core * math.exp(
                         -max(0.0, core_rms) / max(1e-8, core_rms_scale)
                     )
-                    base_score += w_core * core_score
             else:
                 distinct_score = 1.0 - math.exp(
                     -max(0.0, cum_diff) / max(1e-8, cum_scale)

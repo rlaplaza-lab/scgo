@@ -16,9 +16,8 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -29,7 +28,6 @@ from scipy.spatial.distance import pdist as _pdist
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
-    DEFAULT_ENERGY_TOLERANCE,
     DEFAULT_PAIR_COR_BOND_FRACTION,
     DEFAULT_PAIR_COR_MAX,
     DEFAULT_TS_PAIR_COR_BOND_FRACTION,
@@ -41,8 +39,12 @@ from scgo.exceptions import (
 )
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.atoms import get_tag
-from scgo.utils.geometry_math import pairwise_distances
-from scgo.utils.validation import extract_fixatoms_indices, validate_positive
+from scgo.utils.geometry_math import pairwise_distances, triu_indices_cached
+from scgo.utils.validation import (
+    extract_fixatoms_indices,
+    validate_int_bounds,
+    validate_positive,
+)
 
 _SORTED_DIST_FP_ATTR_KEY = "_scgo_sorted_dist_fp_cache"
 _BLOCK_FP_SLOT_PREFIX = "blocks"
@@ -62,16 +64,22 @@ def _validate_block_role(role: str) -> str:
 
 
 def _validate_non_negative_weight(name: str, weight: Any) -> float:
-    if (
-        isinstance(weight, bool)
-        or not isinstance(weight, (int, float))
-        or not math.isfinite(float(weight))
-        or float(weight) < 0.0
-    ):
+    try:
+        validate_positive(name, weight, strict=False)
+    except SCGOValidationError as exc:
         raise SCGOValidationError(
             f"{name} must be a non-negative finite float, got {weight!r}."
-        )
+        ) from exc
     return float(weight)
+
+
+def _same_atomic_composition(nums1: np.ndarray, nums2: np.ndarray) -> bool:
+    """Fast composition equality check without Python ``Counter`` overhead."""
+    if len(nums1) != len(nums2):
+        return False
+    if np.array_equal(nums1, nums2):
+        return True
+    return bool(np.array_equal(np.sort(nums1), np.sort(nums2)))
 
 
 @dataclass(frozen=True)
@@ -103,6 +111,9 @@ class ComparatorBlocks:
     """Ordered, disjoint role blocks used by block-aware comparison."""
 
     blocks: tuple[ComparatorBlock, ...]
+    _signature: str = field(init=False, repr=False, compare=False)
+    _idx_arrays: tuple[np.ndarray, ...] = field(init=False, repr=False, compare=False)
+    _union_idx: np.ndarray = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not self.blocks:
@@ -113,6 +124,8 @@ class ComparatorBlocks:
                 f"ComparatorBlocks roles must be unique, got {roles!r}."
             )
         seen: set[int] = set()
+        parts: list[str] = []
+        idx_arrays: list[np.ndarray] = []
         for block in self.blocks:
             overlap = seen.intersection(block.indices)
             if overlap:
@@ -120,6 +133,20 @@ class ComparatorBlocks:
                     f"ComparatorBlocks overlap at indices {sorted(overlap)[:5]}..."
                 )
             seen.update(block.indices)
+            idx = block.indices
+            if idx[-1] - idx[0] + 1 == len(idx):
+                span = f"{idx[0]}-{idx[-1]}"
+            else:
+                span = ",".join(str(i) for i in idx)
+            parts.append(f"{block.role}:{span}")
+            arr = np.asarray(idx, dtype=int)
+            arr.setflags(write=False)
+            idx_arrays.append(arr)
+        union_idx = np.concatenate(idx_arrays)
+        union_idx.setflags(write=False)
+        object.__setattr__(self, "_signature", ";".join(parts))
+        object.__setattr__(self, "_idx_arrays", tuple(idx_arrays))
+        object.__setattr__(self, "_union_idx", union_idx)
 
     @classmethod
     def from_ranges(cls, ranges: Sequence[tuple[str, int, int]]) -> ComparatorBlocks:
@@ -133,15 +160,7 @@ class ComparatorBlocks:
 
     def signature(self) -> str:
         """Stable string identity for fingerprint cache slotting."""
-        parts = []
-        for block in self.blocks:
-            idx = block.indices
-            if list(idx) == list(range(idx[0], idx[-1] + 1)):
-                span = f"{idx[0]}-{idx[-1]}"
-            else:
-                span = ",".join(str(i) for i in idx)
-            parts.append(f"{block.role}:{span}")
-        return ";".join(parts)
+        return self._signature
 
 
 def _block_unit_sort_key(key: tuple) -> tuple:
@@ -171,16 +190,7 @@ def _validate_n_top(n_top: int | None) -> int:
     """Validate ``n_top`` (``None`` or ``0`` = all atoms; rejects bool/negative/non-int)."""
     if n_top is None:
         return 0
-    if isinstance(n_top, bool) or not isinstance(n_top, (int, np.integer)):
-        raise SCGOValidationError(
-            f"n_top must be a non-negative integer or None, got {n_top!r}."
-        )
-    n_top_i = int(n_top)
-    if n_top_i < 0:
-        raise SCGOValidationError(
-            f"n_top must be a non-negative integer or None, got {n_top!r}."
-        )
-    return n_top_i
+    return validate_int_bounds("n_top", n_top, min_val=0)
 
 
 def _resolve_fingerprint_window(
@@ -242,7 +252,7 @@ def _sorted_dist_content_key(
         positions = np.ascontiguousarray(raw_pos, dtype=np.float64)
         numbers = np.ascontiguousarray(raw_num, dtype=np.int32)
     key: tuple = (hash(positions.tobytes()), hash(numbers.tobytes()), bool(mic))
-    if mic or np.any(atoms.pbc):
+    if mic:
         cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64)
         pbc = tuple(bool(x) for x in atoms.pbc)
         key = (*key, hash(cell.tobytes()), pbc)
@@ -421,7 +431,7 @@ def _compute_sorted_dist_list(
                         "all_d distance matrix is required when use_mic_path=True"
                     )
                 sub = all_d[np.ix_(i_un, i_un)]
-                pair_cor[(z1, z1)] = np.sort(sub[np.triu_indices(len(i_un), k=1)])
+                pair_cor[(z1, z1)] = np.sort(sub[triu_indices_cached(len(i_un))])
 
         for z2 in unique_types[pos_i + 1 :]:
             j_un = idx_by_z[z2]
@@ -501,31 +511,6 @@ def get_sorted_dist_list(
     )
 
 
-def _sorted_subset_distances(
-    pos_i: np.ndarray,
-    pos_j: np.ndarray,
-    *,
-    same_set: bool,
-    cell: np.ndarray | None,
-    pbc: tuple[bool, ...] | None,
-    mic: bool,
-) -> np.ndarray:
-    """Return sorted pairwise distances within one subset or between two."""
-    if mic:
-        if same_set:
-            d = pairwise_distances(pos_i, cell=cell, pbc=pbc, use_mic=True)
-            flat = d[np.triu_indices(len(pos_i), k=1)]
-        else:
-            d = pairwise_distances(pos_i, pos_j, cell=cell, pbc=pbc, use_mic=True)
-            flat = d.ravel()
-    elif same_set:
-        flat = _pdist(pos_i)
-    else:
-        flat = _cdist(pos_i, pos_j).ravel()
-    flat = np.asarray(flat, dtype=np.float64)
-    return np.sort(flat)
-
-
 def _compute_block_distance_units(
     atoms: Atoms,
     mic: bool,
@@ -538,10 +523,10 @@ def _compute_block_distance_units(
     """
     positions = atoms.arrays["positions"]
     numbers = atoms.arrays["numbers"]
-    cell = atoms.cell.array if (mic or np.any(atoms.pbc)) else None
+    cell = atoms.cell.array if mic else None
     pbc = tuple(bool(x) for x in atoms.pbc)
 
-    block_indices = [np.asarray(b.indices, dtype=int) for b in blocks.blocks]
+    block_indices = blocks._idx_arrays
     sub_positions = [positions[idx] for idx in block_indices]
     sub_numbers = [numbers[idx] for idx in block_indices]
 
@@ -578,16 +563,11 @@ def _compute_block_distance_units(
                     u_i = idx_i + off_i
                     sub_d = full_mic_d[np.ix_(u_i, u_i)]
                     units[("intra", bi, z1, z1)] = np.sort(
-                        sub_d[np.triu_indices(u_i.size, k=1)]
+                        sub_d[triu_indices_cached(u_i.size)]
                     )
                 else:
-                    units[("intra", bi, z1, z1)] = _sorted_subset_distances(
-                        sub_positions[bi][idx_i],
-                        sub_positions[bi][idx_i],
-                        same_set=True,
-                        cell=cell,
-                        pbc=pbc,
-                        mic=False,
+                    units[("intra", bi, z1, z1)] = np.sort(
+                        np.asarray(_pdist(sub_positions[bi][idx_i]), dtype=np.float64)
                     )
             for z2 in unique_zs[pos_i + 1 :]:
                 idx_j = idx_by_z[z2]
@@ -598,13 +578,13 @@ def _compute_block_distance_units(
                         full_mic_d[np.ix_(idx_i + off_i, idx_j + off_i)].ravel()
                     )
                 else:
-                    units[("intra", bi, z1, z2)] = _sorted_subset_distances(
-                        sub_positions[bi][idx_i],
-                        sub_positions[bi][idx_j],
-                        same_set=False,
-                        cell=cell,
-                        pbc=pbc,
-                        mic=False,
+                    units[("intra", bi, z1, z2)] = np.sort(
+                        np.asarray(
+                            _cdist(
+                                sub_positions[bi][idx_i], sub_positions[bi][idx_j]
+                            ).ravel(),
+                            dtype=np.float64,
+                        )
                     )
     for bi in range(len(blocks.blocks)):
         idx_by_zi = idx_by_z_per_block[bi]
@@ -621,13 +601,13 @@ def _compute_block_distance_units(
                             full_mic_d[np.ix_(idx_i + off_i, idx_j + off_j)].ravel()
                         )
                     else:
-                        units[("cross", bi, bj, zi, zj)] = _sorted_subset_distances(
-                            sub_positions[bi][idx_i],
-                            sub_positions[bj][idx_j],
-                            same_set=False,
-                            cell=cell,
-                            pbc=pbc,
-                            mic=False,
+                        units[("cross", bi, bj, zi, zj)] = np.sort(
+                            np.asarray(
+                                _cdist(
+                                    sub_positions[bi][idx_i], sub_positions[bj][idx_j]
+                                ).ravel(),
+                                dtype=np.float64,
+                            )
                         )
     return units
 
@@ -649,15 +629,12 @@ def get_block_distance_units(
     """
     mic_b = bool(mic)
     slot = _block_units_cache_slot(blocks, mic_b)
-    union_idx = np.concatenate(
-        [np.asarray(b.indices, dtype=int) for b in blocks.blocks]
-    )
     return _memoized_fingerprint(
         atoms,
         slot=slot,
         mic=mic_b,
         payload_key="units",
-        indices=union_idx,
+        indices=blocks._union_idx,
         compute=lambda: _compute_block_distance_units(atoms, mic_b, blocks),
     )
 
@@ -758,8 +735,6 @@ class PureInteratomicDistanceComparator:
             the reference paper). Defaults to `DEFAULT_COMPARATOR_TOL`.
         pair_cor_max: The tolerance for the maximum single interatomic distance
             difference (eq. 3 in the reference paper). Defaults to `DEFAULT_PAIR_COR_MAX`.
-        dE: A placeholder for API consistency with other ASE comparators; it is
-            not used in this implementation. Defaults to `DEFAULT_ENERGY_TOLERANCE`.
         mic: Whether to use the minimum image convention when calculating
             distances. Defaults to False. Honored literally even when the cell
             has PBC (does not auto-enable MIC from ``atoms.pbc``). Set True for
@@ -784,7 +759,6 @@ class PureInteratomicDistanceComparator:
         n_top: int | None = None,
         tol: float = DEFAULT_COMPARATOR_TOL,
         pair_cor_max: float = DEFAULT_PAIR_COR_MAX,
-        dE: float = DEFAULT_ENERGY_TOLERANCE,
         mic: bool = False,
         blocks: ComparatorBlocks | None = None,
         component_weights: Mapping[str, float] | None = None,
@@ -796,7 +770,6 @@ class PureInteratomicDistanceComparator:
         self.tol = float(tol)
         validate_positive("comparator_pair_cor_max", pair_cor_max, strict=True)
         self.pair_cor_max = float(pair_cor_max)
-        self.dE = dE  # Not used, but kept for API consistency
         self.n_top = _validate_n_top(n_top)
         self.mic = mic
         self.index_start = index_start
@@ -905,9 +878,11 @@ class PureInteratomicDistanceComparator:
                     f"ComparatorBlock {block.role!r} index {block.indices[-1]} "
                     f"out of range for structures of length {n}."
                 )
-        idx_arrays = [np.asarray(b.indices) for b in blocks.blocks]
+        idx_arrays = blocks._idx_arrays
+        nums1 = a1.arrays["numbers"]
+        nums2 = a2.arrays["numbers"]
         for i_arr in idx_arrays:
-            if Counter(a1.numbers[i_arr]) != Counter(a2.numbers[i_arr]):
+            if not _same_atomic_composition(nums1[i_arr], nums2[i_arr]):
                 return (float("inf"), float("inf"))
 
         units1 = get_block_distance_units(a1, mic=self.mic, blocks=blocks)
@@ -979,7 +954,7 @@ class PureInteratomicDistanceComparator:
             sub_nums1 = all_nums1[start:stop]
             sub_nums2 = all_nums2[start:stop]
 
-        if Counter(sub_nums1) != Counter(sub_nums2):
+        if not _same_atomic_composition(sub_nums1, sub_nums2):
             # Different compositions can never "look like" each other; report a
             # maximal difference instead of raising so population dedup and
             # diversity scoring keep working on mixed-composition pools.
@@ -1117,8 +1092,6 @@ class EnergyAndStructureComparator:
         energy_tolerance: float,
         structure_comparator: PureInteratomicDistanceComparator,
     ) -> None:
-        from scgo.utils.validation import validate_positive
-
         validate_positive("energy_tolerance", energy_tolerance, strict=False)
         self.energy_tolerance = float(energy_tolerance)
         self.structure_comparator = structure_comparator

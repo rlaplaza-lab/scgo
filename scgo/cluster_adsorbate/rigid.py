@@ -17,7 +17,7 @@ from scgo.system_types import (
     AdsorbateFragmentInput,
     resolve_adsorbate_fragments,
 )
-from scgo.utils.geometry_math import kabsch_rotation, unwrap_fragment_positions
+from scgo.utils.geometry_math import kabsch_rotation, unwrap_connected_pbc
 
 
 def _kabsch_place_template(template: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -73,7 +73,7 @@ def restore_rigid_adsorbate_fragments(
         start = ads_start + offset
         end = start + frag_len
         template_pos = np.asarray(template.get_positions(), dtype=float)
-        current = unwrap_fragment_positions(positions[start:end], atoms.cell, atoms.pbc)
+        current = unwrap_connected_pbc(positions[start:end], atoms.cell, atoms.pbc)
         positions[start:end] = _kabsch_place_template(template_pos, current)
         offset += frag_len
     atoms.set_positions(positions, apply_constraint=False)

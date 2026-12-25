@@ -138,8 +138,8 @@ def test_register_database_best_effort_handles_bad_atoms_template(tmp_path):
 
 def test_registry_eviction_and_clear(tmp_path):
     """The global registry cache is bounded and can be cleared."""
+    from scgo.database.constants import DEFAULT_REGISTRY_MAX_SIZE
     from scgo.database.registry import (
-        _REGISTRY_MAX_SIZE,
         _global_registries,
         clear_registry,
         get_registry,
@@ -150,13 +150,13 @@ def test_registry_eviction_and_clear(tmp_path):
 
     # Pin the first registry instance; it must be evicted once the cap is exceeded.
     first = get_registry(tmp_path / "oldest")
-    kept = [get_registry(tmp_path / f"d{i}") for i in range(_REGISTRY_MAX_SIZE)]
+    kept = [get_registry(tmp_path / f"d{i}") for i in range(DEFAULT_REGISTRY_MAX_SIZE)]
 
     # Cache stays bounded by the cap.
-    assert len(_global_registries) == _REGISTRY_MAX_SIZE
+    assert len(_global_registries) == DEFAULT_REGISTRY_MAX_SIZE
 
     # Recently-used entries remain cached (exact same instance returned).
-    assert get_registry(tmp_path / f"d{_REGISTRY_MAX_SIZE - 1}") is kept[-1]
+    assert get_registry(tmp_path / f"d{DEFAULT_REGISTRY_MAX_SIZE - 1}") is kept[-1]
     assert get_registry(tmp_path / "d1") is kept[1]
 
     # Oldest entry was evicted; a fresh instance is now returned for it.

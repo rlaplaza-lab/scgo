@@ -11,17 +11,14 @@ from ase.constraints import FixBondLengths
 from ase_ga.utilities import closest_distances_generator, get_all_atom_types
 from numpy.random import Generator
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-)
+from scgo.ase_ga_patches._slab_clash import gather_atoms_by_tag, unwrap_ga_mobile_pbc
 from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
     _max_feasible_both_parent_atoms,
     assert_offspring_integrity,
 )
-from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
+from scgo.ase_ga_patches.mutations._common import _finalize_mutant
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.partition import prepare_slab_search_surface_config
@@ -677,7 +674,7 @@ def test_second_pass_jitters_the_aligned_cuts() -> None:
         return original(*args, **kwargs)
 
     op._jittered_cut_configurations = _counting_jitter  # type: ignore[method-assign]
-    op._get_pairing = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    op._evaluate_cut_positions = lambda *args, **kwargs: None  # type: ignore[method-assign]
     assert op.cross(atoms, other) is None
     assert jitter_calls["n"] == 1
 
@@ -1039,15 +1036,8 @@ def test_gather_unwraps_finite_core_with_tag_zero() -> None:
         pbc=True,
         tags=[0, 0],
     )
-    gather_atoms_by_tag(atoms, skip_tag=periodic_sheet_tag_to_skip("surface_cluster"))
+    unwrap_ga_mobile_pbc(atoms, "surface_cluster", unwrap_cluster=False)
     assert float(np.linalg.norm(atoms.positions[1] - atoms.positions[0])) < 2.0
-
-
-def test_periodic_sheet_tag_skipped_only_for_slab_search() -> None:
-    assert periodic_sheet_tag_to_skip("surface_adsorbate") == 0
-    assert periodic_sheet_tag_to_skip("surface") == 0
-    assert periodic_sheet_tag_to_skip("surface_cluster") is None
-    assert periodic_sheet_tag_to_skip("gas_cluster_adsorbate") is None
 
 
 def test_gather_unwraps_tagged_fragment_across_pbc() -> None:
@@ -1129,3 +1119,46 @@ def test_surface_pairing_with_frozen_oh_does_not_raise() -> None:
     assert child.get_distance(
         len(child) - 2, len(child) - 1, mic=True
     ) == pytest.approx(0.96, abs=1e-6)
+
+
+def test_cut_and_splice_frozen_core_target_tags_keeps_parent_frame() -> None:
+    """When target_tags is set (frozen core), pairing must not rotate parent2 out of frame."""
+    core_pos = np.array([[0.0, 0.0, 0.0], [2.6, 0.0, 0.0], [1.3, 2.25, 0.0]])
+    p1, p2 = (
+        Atoms(
+            "Pt3OHOH",
+            positions=np.vstack(
+                [
+                    core_pos,
+                    [[0, 0, s * 2.2], [0, 0, s * 3.17]],
+                    [[2.6, 0, s * 2.2], [2.6, 0, s * 3.17]],
+                ]
+            ),
+            cell=[18, 18, 18],
+            tags=[0, 0, 0, 1, 1, 2, 2],
+        )
+        for s in (1.0, -1.0)
+    )
+    op = CutAndSplicePairing(
+        Atoms(cell=p1.cell, pbc=False),
+        n_top=len(p1),
+        blmin=build_blmin_from_zs([1, 8, 78], ratio=0.7),
+        system_type="gas_cluster_adsorbate",
+        use_tags=True,
+        target_tags=[1, 2],
+        max_pairing_attempts=3,
+        rng=np.random.default_rng(0),
+    )
+
+    def _forbid(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("target_tags pairing must keep shared parent frame")
+
+    op._align_moving_to_reference = _forbid  # type: ignore[method-assign]
+    op._random_relative_rotation = _forbid  # type: ignore[method-assign]
+    child = op.cross(p1, p2)
+    assert child is not None
+    np.testing.assert_allclose(
+        child.positions[:3] - child.positions[:3].mean(axis=0),
+        core_pos - core_pos.mean(axis=0),
+        atol=1e-8,
+    )

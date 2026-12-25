@@ -22,7 +22,6 @@ from scgo._version import __version__
 from scgo.algorithms import bh_go, ga_go
 
 # Cluster + adsorbate (composable local relax)
-from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import attach_fix_bond_lengths
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
@@ -88,8 +87,11 @@ from scgo.runner_api import (
 )
 
 # Surface / adsorption
-from scgo.surface.config import SurfaceSystemConfig, make_surface_config
-from scgo.surface.objectives import adsorption_energy
+from scgo.surface.config import (
+    SurfaceSystemConfig,
+    adsorption_energy,
+    make_surface_config,
+)
 from scgo.surface.presets import (
     make_defected_graphite_surface_config,
     make_graphene_surface_config,
@@ -97,6 +99,9 @@ from scgo.surface.presets import (
     make_hopg_5x5_defected_graphite_surface_config,
     make_hopg_5x5_graphite_surface_config,
     make_n_doped_graphite_surface_config,
+)
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
 )
 
 # Utilities

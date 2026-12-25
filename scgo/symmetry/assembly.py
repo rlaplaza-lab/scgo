@@ -25,6 +25,12 @@ from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
+from scgo.initialization.initialization_config import (
+    ICO_SIZE_TO_SHELLS as _ICO_SIZE_TO_SHELLS,
+)
+from scgo.initialization.initialization_config import (
+    OCTA_SIZE_TO_PARAMS as _OCTA_SIZE_TO_PARAMS,
+)
 from scgo.symmetry.analyze import (
     ClusterSymmetry,
     _select_point_group_on_analysis,
@@ -43,9 +49,11 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     bond_thresholds_for_pairs,
     effective_clash_factor,
+    min_connectivity_scale,
     normalize_connectivity_factor,
 )
-from scgo.utils.geometry_math import BoundedLRUCache, dense_mst_from_condensed
+from scgo.utils.cache import BoundedLRUCache
+from scgo.utils.geometry_math import dense_mst_from_condensed, triu_indices_cached
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -139,7 +147,7 @@ def _build_linear_axial_cluster(
     tol: float,
     validate_fn: Callable[[Atoms], bool] | None,
     apply_tags: bool = True,
-    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    clash_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms:
@@ -235,35 +243,6 @@ def _typical_bond(zs: list[int]) -> float:
     """Nearest-neighbor length (``BOND_REPAIR_INSET`` × Cordero sum) for metal seeds."""
     mean_r = float(np.mean([get_covalent_radius_by_z(z) for z in zs]))
     return BOND_REPAIR_INSET * 2.0 * mean_r
-
-
-_OCTA_SIZE_TO_PARAMS: dict[int, tuple[int, int]] = {
-    1: (1, 0),
-    6: (2, 0),
-    13: (3, 1),
-    19: (3, 0),
-    38: (4, 1),
-    44: (4, 0),
-    55: (5, 2),
-    79: (5, 1),
-    85: (5, 0),
-    116: (6, 2),
-    140: (6, 1),
-    146: (6, 0),
-    147: (7, 3),
-    201: (7, 2),
-    225: (7, 1),
-    231: (7, 0),
-}
-_ICO_SIZE_TO_SHELLS: dict[int, int] = {
-    1: 1,
-    13: 2,
-    55: 3,
-    147: 4,
-    309: 5,
-    561: 6,
-    923: 7,
-}
 
 
 def _mono_metal_ase_seed_positions(
@@ -450,8 +429,11 @@ def _rescale_min_pairwise(
     xyz: np.ndarray,
     target_nn: float,
     zs: Sequence[int] | None = None,
+    *,
+    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    cf_min: float | None = None,
 ) -> np.ndarray:
-    """Isotropically scale so min ``d_ij / (r_i + r_j)`` equals ``BOND_REPAIR_INSET``."""
+    """Isotropically scale so min ``d_ij / (r_i + r_j)`` sits in ``[clash_factor, min(BOND_REPAIR_INSET, cf_min)]``."""
     if len(xyz) < 2:
         return xyz
     dists = pdist(xyz)
@@ -461,12 +443,27 @@ def _rescale_min_pairwise(
         radii = np.asarray(
             [get_covalent_radius_by_z(int(z)) for z in zs], dtype=np.float64
         )
-        iu, ju = np.triu_indices(len(xyz), k=1)
+        iu, ju = triu_indices_cached(len(xyz))
         r_sum = radii[iu] + radii[ju]
         min_ratio = float(np.min(dists / np.maximum(r_sum, 1e-9)))
         if min_ratio < 1e-12:
             raise RuntimeError("assembled positions have coincident atoms")
-        return xyz * (BOND_REPAIR_INSET / min_ratio)
+        lo = float(clash_factor)
+        hi = (
+            BOND_REPAIR_INSET
+            if cf_min is None
+            else min(BOND_REPAIR_INSET, float(cf_min))
+        )
+        if lo >= hi:
+            target_ratio = lo
+        else:
+            safe_hi = (
+                hi
+                if cf_min is None or hi < float(cf_min) - 1e-6
+                else max(lo, 0.98 * float(cf_min))
+            )
+            target_ratio = float(np.clip(BOND_REPAIR_INSET, lo, safe_hi))
+        return xyz * (target_ratio / min_ratio)
     return xyz * (float(target_nn) / float(dists.min()))
 
 
@@ -517,7 +514,7 @@ def pack_affine_symmetric_basis(
     )
     zs = _symbols_to_z(symbols)
     radii = np.asarray([get_covalent_radius_by_z(z) for z in zs], dtype=np.float64)
-    iu, ju = np.triu_indices(n, k=1)
+    iu, ju = triu_indices_cached(n)
     r_sum = radii[iu] + radii[ju]
     hard_clash = effective_clash_factor(float(steric_floor)) * r_sum
     bond_cutoffs = bond_thresholds_for_pairs(radii, symbols, iu, ju, cf_resolved)
@@ -938,7 +935,7 @@ def _finalize_symmetric_atoms(
     tol: float,
     validate_fn: Callable[[Atoms], bool] | None,
     apply_tags: bool = True,
-    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    clash_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms:
@@ -1196,6 +1193,8 @@ def _progressive_try_wyckoff(
     clash_factor: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
 ) -> Atoms | None:
+    cf_norm = normalize_connectivity_factor(connectivity_factor)
+    cf_min = min_connectivity_scale(cf_norm, symbols)
     pool: list[Atoms] = []
     perm: np.ndarray | None = None
     for _ in range(attempts_per_plan):
@@ -1230,7 +1229,9 @@ def _progressive_try_wyckoff(
                         "Wyckoff assemble size mismatch vs requested composition"
                     )
                 perm = _z_reorder_indices(assembled_zs, zs)
-            xyz = _rescale_min_pairwise(raw[perm], target_nn, zs)
+            xyz = _rescale_min_pairwise(
+                raw[perm], target_nn, zs, clash_factor=clash_factor, cf_min=cf_min
+            )
             atoms = _finalize_symmetric_atoms(
                 zs,
                 symbols,
@@ -1297,7 +1298,7 @@ def _pack_try_wyckoff(
         target_nn=target_nn,
         direction_trials=trials,
         scale_steps=steps,
-        steric_floor=max(float(clash_factor), BLMIN_RATIO_DEFAULT),
+        steric_floor=float(clash_factor),
         cf_norm=cf_norm,
         pool_size=pack_pool_size,
         eval_budget=eval_budget,
@@ -1345,7 +1346,7 @@ def _try_build_via_wyckoff(
     plan_budget_cap: int | None = None,
     apply_tags: bool = True,
     enable_pack_search: bool = True,
-    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    clash_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms | None:
@@ -1564,7 +1565,7 @@ def build_wyckoff_cluster(
     plan_budget_cap: int | None = 8,
     apply_tags: bool = False,
     enable_pack_search: bool = False,
-    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    clash_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms | None:
@@ -1643,7 +1644,7 @@ def build_symmetric_cluster(
     max_attempts: int = 50,
     displace_scale: float | None = None,
     validate_fn: Callable[[Atoms], bool] | None = None,
-    clash_factor: float = CLASH_HARD_CAP_FACTOR,
+    clash_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
 ) -> Atoms:

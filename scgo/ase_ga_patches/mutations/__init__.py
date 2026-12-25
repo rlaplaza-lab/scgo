@@ -2,7 +2,7 @@
 
 This package splits what used to be a single, large ``standardmutations``
 module into one module per mutation family, plus shared helpers
-(``_common.py``, ``_finalize.py``). All public mutation classes are
+(``_common.py``). All public mutation classes are
 re-exported here.
 """
 

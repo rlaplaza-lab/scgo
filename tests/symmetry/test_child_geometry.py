@@ -80,23 +80,44 @@ def test_mobile_region_clashes_uses_atomic_numbers() -> None:
 
 
 def test_operators_module_has_no_eager_molsymm_imports() -> None:
+    import scgo.symmetry.child_geometry as child_geom_mod
     import scgo.symmetry.operators as operators_mod
-
-    source = Path(operators_mod.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    eager_modules: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            eager_modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            eager_modules.add(node.module)
 
     forbidden = {
         "molsymm",
         "scgo.symmetry.analyze",
         "scgo.symmetry.assembly",
-        "scgo.symmetry.child_geometry",
         "scgo.symmetry.fragment_moves",
         "scgo.symmetry.representatives",
     }
-    assert eager_modules.isdisjoint(forbidden), eager_modules & forbidden
+    for mod in (operators_mod, child_geom_mod):
+        assert mod.__file__ is not None
+        source = Path(mod.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        eager_modules: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                eager_modules.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                eager_modules.add(node.module)
+        assert eager_modules.isdisjoint(forbidden), eager_modules & forbidden
+
+
+def test_symmetric_core_mutation_gates_get_new_individual(monkeypatch) -> None:
+    """SymmetricCoreMutation.get_new_individual rejects children failing exact_operator_child_ok."""
+    import numpy as np
+
+    import scgo.symmetry.operators as op_mod
+
+    parent = _pt_pair(_pt_bond_sum())
+    clashing = _pt_pair(_pt_bond_sum() * CLASH_HARD_CAP_FACTOR * 0.5)
+    mut = op_mod.SymmetricCoreMutation(
+        system_type="gas_cluster",
+        target_point_group="Dinfh",
+        rng=np.random.default_rng(0),
+    )
+    monkeypatch.setattr(mut, "mutate", lambda _a: clashing.copy())
+    monkeypatch.setattr(op_mod, "preserve_mutant_symmetry", lambda m, creator=None: m)
+
+    child, _desc = mut.get_new_individual([parent])
+    assert child is None

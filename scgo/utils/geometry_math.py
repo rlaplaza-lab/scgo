@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import itertools
 import math
-import threading
-from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import lru_cache
-from typing import Any, Generic, TypeVar
+from typing import Any
 
 import numpy as np
 from ase.geometry import find_mic, minkowski_reduce, wrap_positions
@@ -17,61 +14,35 @@ from numpy.random import Generator
 from scipy.spatial.distance import cdist
 
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.validation import validate_surface_normal_axis
 
 ROTATION_AXIS_TOLERANCE: float = 1e-10
 _ZERO_VEC_TOL: float = 1e-12
 _CELL_DET_TOL: float = 1e-10
 _ORTHO_REL_TOL: float = 1e-10
+_PRIM_PY_MAX_N: int = 40
 
 DEGENERATE_AXIS: np.ndarray = np.array([0.0, 0.0, 1.0])
 
 _MIC_CACHE_MAX = 64
+_TRIU_CACHE_MAX = 128
 
-_K = TypeVar("_K")
-_V = TypeVar("_V")
-_CACHE_MISSING: Any = object()
+_TRIU_CACHE: BoundedLRUCache[int, tuple[np.ndarray, np.ndarray]] = BoundedLRUCache(
+    _TRIU_CACHE_MAX
+)
 
 
-class BoundedLRUCache(Generic[_K, _V]):
-    """Thread-safe bounded LRU cache backed by ``OrderedDict``."""
-
-    def __init__(self, maxsize: int = 64) -> None:
-        self._maxsize = max(1, int(maxsize))
-        self._lock = threading.Lock()
-        self._data: OrderedDict[_K, _V] = OrderedDict()
-
-    def get(self, key: _K, default: Any = None) -> Any:
-        with self._lock:
-            val = self._data.get(key, _CACHE_MISSING)
-            if val is _CACHE_MISSING:
-                return default
-            self._data.move_to_end(key)
-            return val
-
-    def put(self, key: _K, value: _V) -> _V:
-        with self._lock:
-            self._data[key] = value
-            self._data.move_to_end(key)
-            while len(self._data) > self._maxsize:
-                self._data.popitem(last=False)
-        return value
-
-    def pop(self, key: _K, default: Any = None) -> Any:
-        with self._lock:
-            return self._data.pop(key, default)
-
-    def keys(self) -> list[_K]:
-        with self._lock:
-            return list(self._data.keys())
-
-    def clear(self) -> None:
-        with self._lock:
-            self._data.clear()
-
-    def __len__(self) -> int:
-        with self._lock:
-            return len(self._data)
+def triu_indices_cached(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return cached upper-triangle ``(iu, ju)`` indices for an ``(n, n)`` matrix."""
+    n_i = int(n)
+    cached = _TRIU_CACHE.get(n_i)
+    if cached is None:
+        iu, ju = np.triu_indices(n_i, k=1)
+        iu.setflags(write=False)
+        ju.setflags(write=False)
+        cached = _TRIU_CACHE.put(n_i, (iu, ju))
+    return cached
 
 
 def atoms_has_periodic_cell(atoms: Any) -> bool:
@@ -129,6 +100,41 @@ _PREPARED_PBC_CACHE: BoundedLRUCache[
 ] = BoundedLRUCache(_MIC_CACHE_MAX)
 
 
+_WRAP_INV_CACHE: BoundedLRUCache[bytes, np.ndarray | None] = BoundedLRUCache(
+    _MIC_CACHE_MAX
+)
+
+
+def _build_2d_reduced_stencil(
+    basis_2d: np.ndarray,
+) -> tuple[np.ndarray, bool, np.ndarray, float]:
+    """Return ``(reduced_basis, is_ortho, nonzero_shifts, min_shift_sq)`` for 2 vectors."""
+    b_red, _ = gauss_reduce_2d_vectors(basis_2d)
+    n0_sq = float(np.dot(b_red[0], b_red[0]))
+    n1_sq = float(np.dot(b_red[1], b_red[1]))
+    is_ortho = abs(float(np.dot(b_red[0], b_red[1]))) <= _ORTHO_REL_TOL * math.sqrt(
+        max(n0_sq * n1_sq, 1e-24)
+    )
+    if is_ortho:
+        return (
+            b_red,
+            True,
+            np.zeros((0, b_red.shape[1]), dtype=np.float64),
+            min(n0_sq, n1_sq),
+        )
+    shifts = np.array(
+        [
+            s0 * b_red[0] + s1 * b_red[1]
+            for s0 in (-1, 0, 1)
+            for s1 in (-1, 0, 1)
+            if s0 != 0 or s1 != 0
+        ],
+        dtype=np.float64,
+    )
+    min_s_sq = float(np.min(np.einsum("ij,ij->i", shifts, shifts)))
+    return b_red, False, shifts, min_s_sq
+
+
 def _normalize_cell_pbc(cell: Any, pbc: Any) -> tuple[np.ndarray, np.ndarray]:
     cell_arr = np.ascontiguousarray(cell, dtype=np.float64)
     pbc_arr = np.asarray(pbc, dtype=bool)
@@ -171,7 +177,9 @@ def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _Reduced
             True, 1, False, True, basis, proj_inv, empty, l_min, 0.25 * l_sq
         )
     elif n_pbc == 2:
-        b_red, _ = gauss_reduce_2d_vectors(cell_arr[pbc_axes])
+        b_red, is_ortho, shifts, min_s_sq = _build_2d_reduced_stencil(
+            cell_arr[pbc_axes]
+        )
         gram = b_red @ b_red.T
         det_g = float(gram[0, 0] * gram[1, 1] - gram[0, 1] * gram[1, 0])
         if det_g <= 1e-16:
@@ -180,23 +188,6 @@ def _get_reduced_mic_cell(cell_arr: np.ndarray, pbc_arr: np.ndarray) -> _Reduced
             )
         else:
             proj_inv = b_red.T @ np.linalg.inv(gram)
-            is_ortho = abs(float(gram[0, 1])) <= _ORTHO_REL_TOL * float(
-                np.sqrt(gram[0, 0] * gram[1, 1])
-            )
-            if is_ortho:
-                shifts = empty
-                min_s_sq = float(min(gram[0, 0], gram[1, 1]))
-            else:
-                shifts = np.array(
-                    [
-                        s0 * b_red[0] + s1 * b_red[1]
-                        for s0 in (-1, 0, 1)
-                        for s1 in (-1, 0, 1)
-                        if s0 != 0 or s1 != 0
-                    ],
-                    dtype=np.float64,
-                )
-                min_s_sq = float(np.min(np.einsum("ij,ij->i", shifts, shifts)))
             entry = _ReducedMicCell(
                 True,
                 2,
@@ -270,29 +261,50 @@ def _get_reduced_2d_cell(
     cached = _REDUCED_2D_CACHE.get(key)
     if cached is not None:
         return cached
-    cell_red, _ = gauss_reduce_2d_vectors(arr)
+    cell_red, is_ortho, shifts, min_s_sq = _build_2d_reduced_stencil(arr)
     inv_red = np.linalg.inv(cell_red)
-    n0_sq = float(np.dot(cell_red[0], cell_red[0]))
-    n1_sq = float(np.dot(cell_red[1], cell_red[1]))
-    is_ortho = abs(
-        float(np.dot(cell_red[0], cell_red[1]))
-    ) <= _ORTHO_REL_TOL * math.sqrt(max(n0_sq * n1_sq, 1e-24))
-    if is_ortho:
-        shifts = np.zeros((0, 2), dtype=np.float64)
-        min_s_sq = min(n0_sq, n1_sq)
-    else:
-        shifts = np.array(
-            [
-                s0 * cell_red[0] + s1 * cell_red[1]
-                for s0 in (-1, 0, 1)
-                for s1 in (-1, 0, 1)
-                if s0 != 0 or s1 != 0
-            ],
-            dtype=np.float64,
-        )
-        min_s_sq = float(np.min(np.einsum("ij,ij->i", shifts, shifts)))
     entry = (cell_red, inv_red, is_ortho, shifts, 0.25 * min_s_sq)
     return _REDUCED_2D_CACHE.put(key, entry)
+
+
+def _eval_mic_base(
+    vectors: np.ndarray,
+    mic_cell: _ReducedMicCell,
+    *,
+    return_vectors: bool,
+) -> tuple[np.ndarray | None, np.ndarray]:
+    """Evaluate exact MIC lengths (and optionally vectors) using a reduced cell."""
+    frac = vectors @ mic_cell.proj_inv
+    base = vectors - np.round(frac) @ mic_cell.basis
+    best_sq = np.einsum("ij,ij->i", base, base)
+    if mic_cell.is_orthogonal or float(best_sq.max()) <= mic_cell.safe_radius_sq:
+        return (base if return_vectors else None), np.sqrt(best_sq)
+
+    need = best_sq > mic_cell.safe_radius_sq
+    all_need = bool(np.all(need))
+    sub_base = base if all_need else base[need]
+    sub_sq = best_sq if all_need else best_sq[need].copy()
+    if return_vectors:
+        best_vec = base.copy()
+        sub_vec = best_vec if all_need else sub_base.copy()
+        for shift in mic_cell.shifts_cart:
+            cand = sub_base + shift
+            cand_sq = np.einsum("ij,ij->i", cand, cand)
+            better = cand_sq < sub_sq
+            if np.any(better):
+                sub_sq[better] = cand_sq[better]
+                sub_vec[better] = cand[better]
+        if not all_need:
+            best_sq[need] = sub_sq
+            best_vec[need] = sub_vec
+        return best_vec, np.sqrt(best_sq)
+
+    for shift in mic_cell.shifts_cart:
+        cand = sub_base + shift
+        np.minimum(sub_sq, np.einsum("ij,ij->i", cand, cand), out=sub_sq)
+    if not all_need:
+        best_sq[need] = sub_sq
+    return None, np.sqrt(best_sq)
 
 
 def find_mic_fast(
@@ -322,29 +334,10 @@ def find_mic_fast(
         mic_v, dists = find_mic(vecs, cell_arr, pbc_arr)
         return np.asarray(mic_v, dtype=np.float64), np.asarray(dists, dtype=np.float64)
 
-    frac = vecs @ mic_cell.proj_inv
-    base = vecs - np.round(frac) @ mic_cell.basis
-    best_sq = np.einsum("ij,ij->i", base, base)
-    if mic_cell.is_orthogonal or float(best_sq.max()) <= mic_cell.safe_radius_sq:
-        return base, np.sqrt(best_sq)
-
-    best_vec = base.copy()
-    need = best_sq > mic_cell.safe_radius_sq
-    all_need = bool(np.all(need))
-    sub_base = base if all_need else base[need]
-    sub_vec = best_vec if all_need else sub_base.copy()
-    sub_sq = best_sq if all_need else best_sq[need].copy()
-    for shift in mic_cell.shifts_cart:
-        cand = sub_base + shift
-        cand_sq = np.einsum("ij,ij->i", cand, cand)
-        better = cand_sq < sub_sq
-        if np.any(better):
-            sub_sq[better] = cand_sq[better]
-            sub_vec[better] = cand[better]
-    if not all_need:
-        best_sq[need] = sub_sq
-        best_vec[need] = sub_vec
-    return best_vec, np.sqrt(best_sq)
+    best_vec, dists = _eval_mic_base(vecs, mic_cell, return_vectors=True)
+    if best_vec is None:
+        return vecs.copy(), dists
+    return best_vec, dists
 
 
 def _mic_lengths_fast(
@@ -362,21 +355,8 @@ def _mic_lengths_fast(
         _, dists = find_mic(vectors, cell_arr, pbc_arr)
         return np.asarray(dists, dtype=np.float64)
 
-    frac = vectors @ mic_cell.proj_inv
-    base = vectors - np.round(frac) @ mic_cell.basis
-    best_sq = np.einsum("ij,ij->i", base, base)
-    if mic_cell.is_orthogonal or float(best_sq.max()) <= mic_cell.safe_radius_sq:
-        return np.sqrt(best_sq)
-    need = best_sq > mic_cell.safe_radius_sq
-    all_need = bool(np.all(need))
-    sub_base = base if all_need else base[need]
-    sub_sq = best_sq if all_need else best_sq[need].copy()
-    for shift in mic_cell.shifts_cart:
-        cand = sub_base + shift
-        np.minimum(sub_sq, np.einsum("ij,ij->i", cand, cand), out=sub_sq)
-    if not all_need:
-        best_sq[need] = sub_sq
-    return np.sqrt(best_sq)
+    _, dists = _eval_mic_base(vectors, mic_cell, return_vectors=False)
+    return dists
 
 
 def normalize_or(
@@ -437,7 +417,7 @@ def pairwise_distances(
             n = len(left_arr)
             if n <= 1:
                 return np.zeros((n, n), dtype=np.float64)
-            iu, ju = np.triu_indices(n, k=1)
+            iu, ju = triu_indices_cached(n)
             dists_u = _mic_lengths_fast(left_arr[ju] - left_arr[iu], cell_arr, pbc_arr)
             out = np.zeros((n, n), dtype=np.float64)
             out[iu, ju] = dists_u
@@ -846,17 +826,20 @@ def prepare_reduced_pbc_cell(
     return work_cell.copy(), eff_pbc.copy(), has_pbc
 
 
-@lru_cache(maxsize=_MIC_CACHE_MAX)
 def _cached_wrap_inv(cell_bytes: bytes) -> np.ndarray | None:
+    sentinel = object()
+    cached = _WRAP_INV_CACHE.get(cell_bytes, sentinel)
+    if cached is not sentinel:
+        return cached
     arr = np.frombuffer(cell_bytes, dtype=np.float64).reshape(3, 3)
-    if abs(float(np.linalg.det(arr))) <= 1e-10:
-        return None
-    try:
-        inv = np.linalg.inv(arr)
-        inv.setflags(write=False)
-        return inv
-    except np.linalg.LinAlgError:
-        return None
+    inv: np.ndarray | None = None
+    if abs(float(np.linalg.det(arr))) > _CELL_DET_TOL:
+        try:
+            inv = np.linalg.inv(arr)
+            inv.setflags(write=False)
+        except np.linalg.LinAlgError:
+            inv = None
+    return _WRAP_INV_CACHE.put(cell_bytes, inv)
 
 
 def wrap_periodic_positions(
@@ -1062,9 +1045,17 @@ def _prim_mst_py_rows(
 ) -> tuple[float, list[tuple[int, int, float]]]:
     """Pure-Python list-backed Prim's MST (4-6x faster than NumPy for n <= 40)."""
     inf = float("inf")
+    has_nan = False
+    clean_rows: list[list[float]] = rows
+    for row in rows:
+        if any(math.isnan(w) for w in row):
+            has_nan = True
+            break
+    if has_nan:
+        clean_rows = [[inf if math.isnan(w) else w for w in row] for row in rows]
     in_tree = [False] * n
     in_tree[0] = True
-    min_w = list(rows[0])
+    min_w = list(clean_rows[0])
     min_w[0] = inf
     parent = [0] * n
     edges: list[tuple[int, int, float]] = []
@@ -1084,13 +1075,12 @@ def _prim_mst_py_rows(
         edges.append((parent[nxt], nxt, best_w))
         in_tree[nxt] = True
         min_w[nxt] = inf
-        row = rows[nxt]
+        row = clean_rows[nxt]
         for j in range(n):
             if not in_tree[j] and row[j] < min_w[j]:
                 min_w[j] = row[j]
                 parent[j] = nxt
     if len(edges) < n - 1:
-        has_nan = any(math.isnan(w) for r in rows for w in r)
         return (float("nan") if has_nan else inf), edges
     return bottleneck, edges
 
@@ -1108,7 +1098,7 @@ def dense_mst_from_weights(
     n = int(weight_matrix.shape[0])
     if n <= 1:
         return 0.0, []
-    if n <= 40:
+    if n <= _PRIM_PY_MAX_N:
         return _prim_mst_py_rows(weight_matrix.tolist(), n)
     w_mat = np.asarray(weight_matrix, dtype=float)
     has_nan = bool(np.isnan(w_mat).any())
@@ -1152,7 +1142,7 @@ def dense_mst_from_condensed(
     n_int = int(n)
     if n_int <= 1:
         return 0.0, []
-    if n_int <= 40:
+    if n_int <= _PRIM_PY_MAX_N:
         inf = float("inf")
         w_list = weights_1d.tolist()
         rows: list[list[float]] = [[inf] * n_int for _ in range(n_int)]
@@ -1165,7 +1155,7 @@ def dense_mst_from_condensed(
                 rows[j][i] = val
                 pos += 1
         return _prim_mst_py_rows(rows, n_int)
-    iu, ju = np.triu_indices(n_int, k=1)
+    iu, ju = triu_indices_cached(n_int)
     mat = np.full((n_int, n_int), np.inf, dtype=np.float64)
     mat[iu, ju] = weights_1d
     mat[ju, iu] = weights_1d
@@ -1173,7 +1163,6 @@ def dense_mst_from_condensed(
 
 
 __all__ = [
-    "BoundedLRUCache",
     "DEGENERATE_AXIS",
     "ROTATION_AXIS_TOLERANCE",
     "append_unique_unit_vector",
@@ -1197,6 +1186,7 @@ __all__ = [
     "rotate_positions_about_point",
     "rotation_matrix_a_to_b",
     "rotation_matrix_axis_angle",
+    "triu_indices_cached",
     "unwrap_connected_pbc",
     "unwrap_fragment_positions",
     "wrap_periodic_positions",

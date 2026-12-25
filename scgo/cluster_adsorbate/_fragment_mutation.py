@@ -17,6 +17,7 @@ from scgo.cluster_adsorbate.config import (
     resolve_cluster_adsorbate_config,
 )
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
+from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.surface.validation import resolve_slab_stacking_cutoff
 from scgo.system_types import (
     AdsorbateDefinition,
@@ -26,7 +27,7 @@ from scgo.system_types import (
     SystemType,
     resolve_adsorbate_fragments,
 )
-from scgo.utils.geometry_math import unwrap_fragment_positions
+from scgo.utils.geometry_math import pairwise_distances, unwrap_connected_pbc
 
 _FRAGMENT_MUTATION_MIN_ATTEMPTS = 32
 _FRAGMENT_MUTATION_MAX_ATTEMPTS = 120
@@ -88,7 +89,7 @@ class _FragmentMutation(MutationOperator):
         frag = mobile[mask].copy()
         if len(frag) > 1 and bool(np.any(mobile.pbc)):
             frag.set_positions(
-                unwrap_fragment_positions(frag.get_positions(), mobile.cell, mobile.pbc)
+                unwrap_connected_pbc(frag.get_positions(), mobile.cell, mobile.pbc)
             )
         return frag
 
@@ -111,16 +112,33 @@ class _FragmentMutation(MutationOperator):
             overrides["structure_check_connectivity"] = structure_check_connectivity
         return replace(base, **overrides)  # type: ignore[arg-type]
 
-    def _moved_fragment_clashes_slab(
+    def _moved_fragment_clashes(
         self, slab: Atoms, new_mobile: Atoms, ads_mask: np.ndarray
     ) -> bool:
-        """Check only the moved adsorbate fragment against ``slab`` via cached checker."""
-        if len(slab) == 0 or not self.blmin:
+        """Screen the moved adsorbate fragment against ``slab`` and remaining mobile atoms via ``self.blmin``."""
+        if not self.blmin or not bool(np.any(ads_mask)):
             return False
-        return _get_cached_slab_clash_checker(slab, self.blmin).is_too_close(
-            new_mobile.get_atomic_numbers()[ads_mask],
-            new_mobile.get_positions()[ads_mask],
+        nums = new_mobile.get_atomic_numbers()
+        pos = new_mobile.get_positions()
+        moved_nums = nums[ads_mask]
+        moved_pos = pos[ads_mask]
+        if len(slab) > 0 and _get_cached_slab_clash_checker(
+            slab, self.blmin
+        ).is_too_close(moved_nums, moved_pos):
+            return True
+        other_mask = ~ads_mask
+        if not bool(np.any(other_mask)):
+            return False
+        req = blmin_matrix(moved_nums, self.blmin, nums[other_mask])
+        dists = pairwise_distances(
+            moved_pos,
+            pos[other_mask],
+            cell=new_mobile.get_cell(),
+            pbc=new_mobile.get_pbc(),
+            use_mic=bool(self._policy.uses_surface or np.any(new_mobile.pbc)),
+            require_any_pbc=True,
         )
+        return bool(np.any(dists < req))
 
     def _resolve_core_stacking_cutoff(
         self,
@@ -148,4 +166,5 @@ class _FragmentMutation(MutationOperator):
             connectivity_factor=connectivity_factor,
             use_mic=use_mic,
             mobile_symbols=mobile_symbols or None,
+            layer_cluster_threshold_ang=self.layer_cluster_threshold_ang,
         )

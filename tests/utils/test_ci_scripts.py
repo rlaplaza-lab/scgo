@@ -15,9 +15,12 @@ import pytest
 _SCRIPTS_DIR = Path(__file__).resolve().parents[2] / ".github" / "scripts"
 
 
+@pytest.fixture(autouse=True)
+def _scripts_on_sys_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(_SCRIPTS_DIR))
+
+
 def _load_script_module(name: str, filename: str) -> ModuleType:
-    if str(_SCRIPTS_DIR) not in sys.path:
-        sys.path.insert(0, str(_SCRIPTS_DIR))
     spec = importlib.util.spec_from_file_location(name, _SCRIPTS_DIR / filename)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

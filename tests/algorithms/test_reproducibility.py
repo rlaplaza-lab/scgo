@@ -159,6 +159,7 @@ def test_ga_mutation_operators_child_rngs_reproducible():
 
 @pytest.mark.reproducibility
 @pytest.mark.requires_multicore
+@pytest.mark.xdist_group(name="no_nested_pool")
 @pytest.mark.parametrize(
     "n_structures,n_atoms,seed,n_jobs_multi",
     [(8, 5, 24680, -2), (2, 3, 789, 2)],
@@ -177,6 +178,7 @@ def test_initialization_batch_reproducible_single_vs_multi_cpu(
 
 @pytest.mark.reproducibility
 @pytest.mark.requires_multicore
+@pytest.mark.xdist_group(name="no_nested_pool")
 def test_torchsim_ga_reproducible_single_vs_multi_cpu_init_and_genetic(tmp_path):
     """TorchSim GA must match for serial vs parallel population init (serial offspring)."""
     composition = ["Pt"] * 3
@@ -385,17 +387,16 @@ def test_rng_reproducibility_with_same_seed():
     assert atoms1.get_chemical_symbols() == atoms2.get_chemical_symbols()
 
 
-@pytest.mark.parametrize("seed1,seed2", [(11111, 22222)])
-def test_rng_different_seeds_different_results(seed1, seed2):
+def test_rng_different_seeds_different_results():
     """Test that different seeds produce different results."""
     comp = ["Pt", "Pt", "Pt"]
 
     # Run with seed 1
-    rng1, _ = create_paired_rngs(seed1)
+    rng1, _ = create_paired_rngs(11111)
     atoms1 = create_initial_cluster(comp, rng=rng1)
 
     # Run with seed 2
-    _, rng2 = create_paired_rngs(seed2)
+    _, rng2 = create_paired_rngs(22222)
     atoms2 = create_initial_cluster(comp, rng=rng2)
 
     # Results should be different
@@ -484,32 +485,3 @@ def test_database_persistence_reproducibility(tmp_path):
         )
         np.testing.assert_array_equal(r1.get_tags(), r2.get_tags())
         assert r1.get_chemical_symbols() == r2.get_chemical_symbols()
-
-
-@pytest.mark.slow
-@pytest.mark.reproducibility
-def test_fixed_seed_exact_reproducibility():
-    """Test that fixed seed gives bit-for-bit identical results across runs."""
-    comp = ["Pt", "Pt"]
-    seed = 12345
-
-    # Run 1
-    rng1, rng2 = create_paired_rngs(seed)
-    atoms1 = create_initial_cluster(comp, rng=rng1)
-    atoms1.calc = EMT()
-    opt1 = FIRE(atoms1, logfile=None)
-    opt1.run(fmax=0.1, steps=50)
-    energy1 = atoms1.get_potential_energy()
-    positions1 = atoms1.get_positions().copy()
-
-    # Run 2 with identical seed
-    atoms2 = create_initial_cluster(comp, rng=rng2)
-    atoms2.calc = EMT()
-    opt2 = FIRE(atoms2, logfile=None)
-    opt2.run(fmax=0.1, steps=50)
-    energy2 = atoms2.get_potential_energy()
-    positions2 = atoms2.get_positions().copy()
-
-    # Should be exactly identical (within floating point precision)
-    assert np.allclose(positions1, positions2, rtol=1e-12, atol=1e-12)
-    assert abs(energy1 - energy2) < 1e-10

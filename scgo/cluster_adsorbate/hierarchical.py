@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from ase import Atoms
 from numpy.random import Generator
 
-from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
@@ -41,6 +40,9 @@ from scgo.system_types import (
     AdsorbateFragmentInput,
     resolve_adsorbate_fragments,
 )
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
+)
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import format_count_summary
@@ -59,6 +61,7 @@ def _place_fragments_on_core(
     bond_axis: tuple[int, int] | None,
     batch_site_counts: dict[str, int] | None,
     *,
+    placement_metadata: dict[str, str] | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> tuple[Atoms, list[str]] | None:
@@ -91,7 +94,9 @@ def _place_fragments_on_core(
     if placed is None:
         return None
     combined, site_types = placed
-    stamp_site_metadata(combined, site_types=site_types)
+    stamp_site_metadata(
+        combined, site_types=site_types, placement_metadata=placement_metadata
+    )
     return combined, site_types
 
 
@@ -161,12 +166,10 @@ def build_adsorbate_only_cluster(
             combined = combine_core_adsorbate(combined, placed)
             site_core = combined
         if all_ok:
-            stamp_site_metadata(combined, site_types=site_types)
-            if site_types:
-                record_site_types(batch_site_counts, site_types)
-                if placement_metadata is not None:
-                    placement_metadata["site_types"] = ",".join(site_types)
-                    placement_metadata["site_type"] = site_types[-1]
+            stamp_site_metadata(
+                combined, site_types=site_types, placement_metadata=placement_metadata
+            )
+            record_site_types(batch_site_counts, site_types)
             return combined
     logger.debug(
         "Reached max_placement_attempts=%s in build_adsorbate_only_cluster",
@@ -271,6 +274,7 @@ def build_hierarchical_core_fragment_cluster(
             anchor,
             bond_axis,
             batch_site_counts,
+            placement_metadata=placement_metadata,
             target_point_group=target_point_group,
             symmetry_tol=symmetry_tol,
         )
@@ -279,9 +283,6 @@ def build_hierarchical_core_fragment_cluster(
 
         combined, site_types = placed
         record_site_types(batch_site_counts, site_types)
-        if placement_metadata is not None and site_types:
-            placement_metadata["site_types"] = ",".join(site_types)
-            placement_metadata["site_type"] = site_types[-1]
         return combined
     logger.debug(
         "Reached max_placement_attempts=%s in build_hierarchical_core_fragment_cluster",
@@ -409,12 +410,18 @@ def build_hierarchical_core_fragment_cluster_batch(
 
     results: list[Atoms] = []
     placement_rng = create_child_rng(rng)
+    attempts = max(1, int(max_placement_attempts))
+    per_slot_retries = min(attempts, 8) if fixed_core is not None else 1
     extra_cores = 0
-    max_extra_cores = 0 if fixed_core is not None else max(4, min(32, n_structures * 2))
+    max_extra_cores = (
+        0
+        if fixed_core is not None
+        else max(0, min(attempts - 1, max(4, min(32, n_structures * 2))))
+    )
     core_iter = iter(cores)
     while len(results) < n_structures:
-        core = next(core_iter, None)
-        if core is None:
+        core_opt: Atoms | None = next(core_iter, None)
+        if core_opt is None:
             if extra_cores >= max_extra_cores:
                 break
             if plan is None:
@@ -437,24 +444,31 @@ def build_hierarchical_core_fragment_cluster_batch(
                 symmetry_rmsd_max=symmetry_rmsd_max,
             )
             extra_cores += 1
+        else:
+            core = core_opt
         if fixed_core is None:
             core = reorder_cluster_to_composition(core, core_list)
-        placed = _place_fragments_on_core(
-            core,
-            fragments,
-            placement_rng,
-            ca,
-            anchor,
-            bond_axis,
-            batch_site_counts,
-            target_point_group=target_point_group,
-            symmetry_tol=symmetry_tol,
-        )
+        placed = None
+        for _ in range(per_slot_retries):
+            placed = _place_fragments_on_core(
+                copy_atoms(core) if fixed_core is not None else core,
+                fragments,
+                placement_rng,
+                ca,
+                anchor,
+                bond_axis,
+                batch_site_counts,
+                target_point_group=target_point_group,
+                symmetry_tol=symmetry_tol,
+            )
+            if placed is not None:
+                break
         if placed is None:
+            if fixed_core is not None:
+                break
             continue
         combined, site_types = placed
-        if site_types:
-            record_site_types(batch_site_counts, site_types)
+        record_site_types(batch_site_counts, site_types)
         results.append(combined)
 
     if len(results) < n_structures:

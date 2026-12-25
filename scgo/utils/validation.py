@@ -14,10 +14,16 @@ import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.constraints import FixAtoms as ASEFixAtoms
+from ase.data import atomic_numbers
 
 from scgo.exceptions import (
     SCGOValidationError,
 )
+
+
+def validation_context_prefix(context: str | None) -> str:
+    """Return ``"{context}: "`` when context is set, else ``""``."""
+    return f"{context}: " if context else ""
 
 
 def validate_atoms(atoms: Atoms) -> None:
@@ -170,9 +176,35 @@ def validate_integer(name: str, value: Any, strict: bool = True) -> None:
         )
 
 
+def validate_int_bounds(
+    name: str,
+    value: Any,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    """Validate that ``value`` is a non-bool integer within optional bounds."""
+    if min_val == 0 and max_val is None:
+        desc = "a non-negative integer"
+    elif min_val == 1 and max_val is None:
+        desc = "a positive integer"
+    else:
+        desc = "an integer"
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, numbers.Integral):
+        raise SCGOValidationError(f"{name} must be {desc}, got {value!r}")
+    out = int(value)
+    if min_val is not None and out < min_val:
+        if min_val in (0, 1) and max_val is None:
+            raise SCGOValidationError(f"{name} must be {desc}, got {value!r}")
+        raise SCGOValidationError(f"{name} must be >= {min_val}, got {value!r}")
+    if max_val is not None and out > max_val:
+        raise SCGOValidationError(f"{name} must be <= {max_val}, got {value!r}")
+    return out
+
+
 def validate_surface_normal_axis(axis: int) -> int:
     """Require ``surface_normal_axis`` to be an integer 0, 1, or 2."""
-    if isinstance(axis, bool) or not isinstance(axis, numbers.Integral):
+    if isinstance(axis, (bool, np.bool_)) or not isinstance(axis, numbers.Integral):
         raise SCGOValidationError(
             f"surface_normal_axis must be an integer 0, 1, or 2, got {axis!r}"
         )
@@ -266,6 +298,10 @@ def validate_composition(
             )
         if "/" in symbol or "\\" in symbol or ".." in symbol or "\x00" in symbol:
             raise SCGOValidationError(f"composition contains unsafe symbol {symbol!r}")
+        if symbol not in atomic_numbers:
+            raise SCGOValidationError(
+                f"composition contains unknown element {symbol!r}"
+            )
 
 
 def validate_safe_path_segment(value: Any, label: str) -> str:
@@ -277,7 +313,7 @@ def validate_safe_path_segment(value: Any, label: str) -> str:
     if (
         not value
         or not value.strip()
-        or value in (".", "..")
+        or value.strip() in (".", "..")
         or "/" in value
         or "\\" in value
         or "\x00" in value

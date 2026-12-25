@@ -486,8 +486,8 @@ def test_mace_get_hessian_and_finalize_cuda_cleanup(
         return ""
 
     monkeypatch.setattr(ic, "release_gpu_memory", _fake_release)
-    h_cuda = ic.finalize_analytical_hessian(
-        np.ones((3, 3), dtype=np.float64), 1, device="cuda:0"
+    h_cuda = ic.evaluate_analytical_hessian(
+        lambda: np.ones((3, 3), dtype=np.float64), 1, device="cuda:0"
     )
     assert h_cuda.shape == (3, 3)
     assert gpu_releases == ["cuda:0"]
@@ -568,7 +568,10 @@ def test_finalize_analytical_hessian_grad_tensor_and_cleanup() -> None:
     import numpy as np
 
     torch = pytest.importorskip("torch")
-    from scgo.calculators.inner_calculator import finalize_analytical_hessian
+    from scgo.calculators.inner_calculator import (
+        evaluate_analytical_hessian,
+        finalize_analytical_hessian,
+    )
 
     reset_calls: list[bool] = []
 
@@ -589,8 +592,8 @@ def test_finalize_analytical_hessian_grad_tensor_and_cleanup() -> None:
         requires_grad=True,
     )
     calc = _DummyCalc()
-    hess = finalize_analytical_hessian(
-        raw,
+    hess = evaluate_analytical_hessian(
+        lambda: raw,
         n_atoms=1,
         calculator_to_reset=calc,
         modules_to_zero_grad=[mod],
@@ -602,6 +605,74 @@ def test_finalize_analytical_hessian_grad_tensor_and_cleanup() -> None:
     assert reset_calls == [True]
     assert all(p.grad is None for p in mod.parameters())
     assert calc.results == {}
+    np.testing.assert_allclose(finalize_analytical_hessian(raw, 1), hess)
+
+
+def test_inner_delegating_calculator_passes_all_changes_after_inner_reset() -> None:
+    """After ``_inner.reset()`` (e.g. ``get_hessian``), ``calculate`` passes ``all_changes``."""
+    from ase.calculators.calculator import Calculator, all_changes
+
+    from scgo.calculators.inner_calculator import InnerDelegatingCalculator
+
+    seen: list[list[str]] = []
+
+    class _SpyInner(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def calculate(
+            self, atoms=None, properties=None, system_changes=all_changes
+        ) -> None:
+            seen.append(list(system_changes))
+            super().calculate(atoms, properties or ["energy"], system_changes)
+            self.results = {"energy": -1.0, "forces": [[0.0, 0.0, 0.0]]}
+
+    outer, inner = InnerDelegatingCalculator(), _SpyInner()
+    outer._install_inner(inner)
+    atoms = Atoms("H", positions=[[0, 0, 0]])
+    outer.calculate(atoms, properties=["energy"], system_changes=list(all_changes))
+    inner.reset()
+    assert inner.atoms is None
+    outer.calculate(atoms, properties=["forces"], system_changes=["positions"])
+    assert seen[-1] == list(all_changes)
+
+
+def test_devices_equivalent_resolves_bare_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bare ``'cuda'`` matches ``cuda:<current_device>`` and rejects other CUDA ordinals."""
+    torch = pytest.importorskip("torch")
+    from scgo.calculators.torch_device import as_torch_device, devices_equivalent
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert as_torch_device("cpu") == torch.device("cpu")
+    assert devices_equivalent("cuda", "cuda:1") and devices_equivalent(
+        "cuda:1", torch.device("cuda")
+    )
+    assert not devices_equivalent("cuda", "cuda:0") and not devices_equivalent(
+        "cpu", "cuda"
+    )
+    assert devices_equivalent("mps", "mps:0")
+
+
+def test_mark_non_finite_energy_tags_clears_info_and_kvp() -> None:
+    """``mark_non_finite_energy_tags`` removes stale energy keys from both info and kvp."""
+    from scgo.calculators.ase_batch_relaxer import mark_non_finite_energy_tags
+    from scgo.metadata.atoms import get_tag
+
+    atoms = Atoms("H", positions=[[0, 0, 0]])
+    atoms.info.update(
+        {
+            "potential_energy": -1.0,
+            "raw_score": 1.0,
+            "key_value_pairs": {"potential_energy": -1.0, "raw_score": 1.0},
+        }
+    )
+    mark_non_finite_energy_tags(atoms)
+    assert "potential_energy" not in atoms.info and "raw_score" not in atoms.info
+    assert (
+        get_tag(atoms, "potential_energy") is None
+        and get_tag(atoms, "raw_score") is None
+    )
+    assert get_tag(atoms, "non_finite_energy") is True
 
 
 @pytest.mark.requires_molsymm

@@ -429,6 +429,60 @@
     enforced ``not benchmark`` on custom GPU markers, added ``uma`` to
     ``modal-gpu.yml`` suite options, tightened vacuous/leaky tests, and avoided
     eager weight downloads in fast CPU suites.
+- **Pre-v1.0.0 complexity reduction, module consolidation & deep audit fixes**:
+  - **Module consolidation & deduplication (`utils/`, `database/`, `surface/`, `cluster_adsorbate/`, `algorithms/`, `ase_ga_patches/`, `ts_search/`)**:
+    Consolidated ``BoundedLRUCache``, ``UnifiedCache``, and ``get_global_cache``
+    into ``scgo.utils.cache`` (removing ``scgo/database/cache.py``,
+    ``scgo/database/exceptions.py``, ``scgo/utils/messages.py``,
+    ``scgo/utils/path_keys.py``, ``scgo/surface/composition.py``,
+    ``scgo/surface/objectives.py``, ``scgo/surface/pbc.py``,
+    ``scgo/cluster_adsorbate/combine.py``, ``scgo/algorithms/result_collection.py``,
+    ``scgo/algorithms/run_context.py``, ``scgo/ase_ga_patches/_tag_gather.py``,
+    ``scgo/ase_ga_patches/mutations/_finalize.py``, and
+    ``scgo/ts_search/ts_statistics.py``); converted ``scgo.database`` to lazy
+    exports; eliminated duplicated connectivity/Hungarian/tangent/fingerprint
+    code paths and single-caller constant sprawl.
+  - **Core utils, metadata, runners & presets (`utils/`, `database/`, `metadata/`, `system_types/`, `param_presets.py`, `runner_*.py`, `minima_search/`)**:
+    Fixed ``_prim_mst_py_rows`` NaN edge handling (``n <= 40``),
+    ``filter_unique_minima`` with ``EnergyAndStructureComparator``, nested NumPy
+    scalar tag coercion, ``base_dir == run_*`` path handling, SQL
+    ``json_extract`` projection in ``mark_final_minima_in_db``, and CUDA OOM
+    propagation in parallel Hessian validation and DB helpers; defaulted preset
+    ``connectivity_factor`` to ``None`` so 4-tier resolution works as
+    documented; fixed partial ``calculator_kwargs`` merging, targeted TS
+    ``pair_score_w_*`` unit ordering, ``fragment_anchor_index``/``fragment_bond_axis``
+    preservation when ``adsorbates=`` is passed, slot-level
+    ``freeze_core_geometry`` coherence, and dict ``adsorbate_definition``
+    coercion in final structural gating.
+  - **Surface, cluster-adsorbate, initialization & symmetry (`surface/`, `cluster_adsorbate/`, `initialization/`, `symmetry/`)**:
+    Fixed adsorbate-only physisorption height ceilings
+    (``max_contact_distance_a``), intra-fragment ``skip_mask`` on multi-fragment
+    self-clash checks, stepped-surface local ``z_min_floor`` height bounds,
+    planar ``N >= 4`` Delaunay sites, ``layer_cluster_threshold_ang`` forwarding
+    in reposition/detach mutations, and ``fixed_core`` batch retries; fixed
+    polar 1-DOF sign preservation in ``representatives.py``, ``clash_factor``
+    enforcement in Wyckoff packing, coset replication with
+    ``target_composition=None``, ``SymmetricCoreMutation.get_new_individual``
+    geometry gating, content-keyed AU/RMSD caches, 1D-rod decahedron templates,
+    and centrosymmetric duplicate ``[A, A]`` seed avoidance.
+  - **Algorithms, GA patches, calculators & TS/NEB (`algorithms/`, `ase_ga_patches/`, `calculators/`, `ts_search/`)**:
+    Gated ``PENALTY_ENERGY`` and non-finite positions across ``bh_go``,
+    ``ga_go``, and ``simple_go``; fixed ``bh_go`` slab-search ``n_slab``
+    normalization, input-copy isolation, tag-0 rigid-group splitting, and
+    frozen-core gas projector ``check_connectivity=False``; fixed
+    ``CutAndSplicePairing`` frozen-core frame rotation, ``BreathingMutation``
+    ``scale_max`` cap, ``in_plane_slide`` displacement cap, and strict
+    ``run_id`` batch isolation; fixed ``TorchSimPointGroupProjection``
+    ``_local_offsets`` on ``reindex``/``to``, ``TorchSimFixBondLengths``
+    ``fixed_atom_indices`` in ``select_constraint``, ``r2scan_d3_hessian`` tail
+    OOM backoff, ``InnerDelegatingCalculator`` post-reset ``all_changes``,
+    ``uma_helpers`` ``bincount`` minlength, and reduced PCG/NEB GPU→CPU syncs;
+    forwarded ``binding_penetration_tolerance_a`` to NEB endpoints, union-find
+    merged rigid ``mob_tags`` with $3n-6$ IDPP scaffolds, grouped parallel NEB
+    step budgets, canonicalized reversed ``pair_id``, skipped IDPP screening
+    when all pairs resume, and failed closed on stale image calculators and
+    corrupt resumed endpoints; tightened CI GPU marker intersections and test
+    assertions.
 - **Template initialization robustness (`templates.py`, `symmetry_templates.py`, `initializers.py`)**:
   - Preserved coordination-balanced surface/core alloy placement and
     ``[s_min, s_max]`` rescaling in ``_adjust_template_to_target`` instead of

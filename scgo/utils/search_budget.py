@@ -12,8 +12,12 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import ceil, exp, isfinite, lgamma, log
+from math import ceil, exp, lgamma, log
+from typing import Any, cast
 
+import numpy as np
+
+from scgo.constants import DEFAULT_FMAX_THRESHOLD, SURFACE_GA_MIN_LOCAL_RELAX_STEPS
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.composition import (
@@ -21,16 +25,90 @@ from scgo.system_types.composition import (
     resolve_search_mobile_composition,
 )
 from scgo.system_types.policy import SystemType, get_system_policy
-from scgo.utils.helpers import (
-    POPULATION_MAX,
-    POPULATION_MIN,
-    POPULATION_OFFSET,
-    POPULATION_SLOPE,
-    _scale_by_atom_count,
-)
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import validate_positive
 
 logger = get_logger(__name__)
+
+# Atom-count floor M. GA and BH budgets use this log-scaled floor directly.
+#   M = clip(floor(offset + slope * ln(1 + N)), minimum, maximum)
+POPULATION_OFFSET = 3
+POPULATION_SLOPE = 35.0
+POPULATION_MIN = 3
+POPULATION_MAX = 1000
+
+
+def _scale_by_atom_count(
+    n_atoms: int,
+    *,
+    base: int = POPULATION_OFFSET,
+    scaling: float = POPULATION_SLOPE,
+    min_val: int = POPULATION_MIN,
+    max_val: int = POPULATION_MAX,
+) -> int:
+    """Scale a budget with ``log(1 + n_atoms)``."""
+    count = max(int(n_atoms), 1)
+    scaled = base + scaling * np.log1p(count)
+    return int(np.clip(scaled, min_val, max_val))
+
+
+def auto_niter_local_relaxation(
+    composition: list[str],
+    *,
+    base: int = 50,
+    scaling: float = 50.0,
+    min_steps: int = 50,
+    max_steps: int = 2000,
+    system_type: str | None = None,
+    fmax: float = DEFAULT_FMAX_THRESHOLD,
+    adsorbate_definition: Any | None = None,
+) -> int:
+    """DOF- and force-tolerance-scaled local relaxation step budget."""
+    n_mob = max(1, len(composition))
+    uses_surf = False
+    if system_type is not None:
+        uses_surf = get_system_policy(cast(SystemType, system_type)).uses_surface
+    n_frags = 0
+    n_ads_atoms = 0
+    if adsorbate_definition is not None:
+        frag_lens = getattr(adsorbate_definition, "effective_fragment_lengths", ())
+        n_frags = len(frag_lens)
+        n_ads_atoms = len(getattr(adsorbate_definition, "adsorbate_symbols", ()))
+    soft_dof = (
+        6.0 * float(n_frags)
+        + 1.5 * float(n_ads_atoms)
+        + (3.5 * float(n_mob) if uses_surf else 0.0)
+    )
+    f_eff = max(1e-4, float(fmax))
+    tol_factor = 1.0 + 0.35 * max(0.0, float(np.log(DEFAULT_FMAX_THRESHOLD / f_eff)))
+    base_raw = float(base) + float(scaling) * float(np.log1p(n_mob))
+    extra_dof_steps = (
+        18.0 * float(np.sqrt(max(0.0, soft_dof))) * (3.5 if uses_surf else 1.8)
+        if soft_dof > 0.0
+        else 0.0
+    )
+    raw = (base_raw + extra_dof_steps) * tol_factor
+    if uses_surf:
+        raw = max(raw, float(SURFACE_GA_MIN_LOCAL_RELAX_STEPS) * tol_factor)
+    return int(np.clip(int(np.floor(raw)), min_steps, max_steps))
+
+
+def auto_niter_ts(
+    composition: list[str],
+    *,
+    base: int = 50,
+    scaling: float = 180.0,
+    min_steps: int = 150,
+    max_steps: int = 5000,
+) -> int:
+    """Heuristic NEB/TS relaxation steps scaled by cluster size."""
+    return _scale_by_atom_count(
+        len(composition),
+        base=base,
+        scaling=scaling,
+        min_val=min_steps,
+        max_val=max_steps,
+    )
 
 
 def _moving_atom_count(n_atoms: int) -> int:
@@ -68,6 +146,8 @@ __all__ = [
     "POPULATION_OFFSET",
     "POPULATION_SLOPE",
     "ComplexityEstimate",
+    "auto_niter_local_relaxation",
+    "auto_niter_ts",
     "bh_auto_budget",
     "estimate_search_complexity",
     "ga_auto_budget",
@@ -225,15 +305,8 @@ def estimate_search_complexity(
     replace that anchor; basin hopping passes its three-atom hop count here.
     The atom-count budget is a floor on the split, not the slot count itself.
     """
-    if reference_slots is not None and (
-        isinstance(reference_slots, bool)
-        or not isinstance(reference_slots, (int, float))
-        or not isfinite(reference_slots)
-        or reference_slots <= 0
-    ):
-        raise SCGOValidationError(
-            f"reference_slots must be a positive finite number, got {reference_slots!r}"
-        )
+    if reference_slots is not None:
+        validate_positive("reference_slots", reference_slots, strict=True)
 
     mobile, n_mobile_slab = _mobile_and_slab_counts(
         composition,

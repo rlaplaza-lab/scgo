@@ -18,11 +18,9 @@ import numpy as np
 from ase import Atoms
 
 from scgo.constants import DEFAULT_SYMMETRY_TOL
-from scgo.database.cache import get_global_cache
 from scgo.initialization.atomic_radii import (
     resolve_steric_floor,
 )
-from scgo.initialization.candidate_discovery import _clone_atoms_safely
 from scgo.initialization.geometry_helpers import (
     reorder_cluster_to_composition,
 )
@@ -47,6 +45,8 @@ from scgo.system_types.connectivity_factor import (
     connectivity_factor_cache_key,
     normalize_connectivity_factor,
 )
+from scgo.utils.cache import get_global_cache
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
 
 __all__ = [
@@ -63,6 +63,7 @@ _TYPE_PREFIX = "symmetry:"
 _MAX_ATTEMPTS = 8
 _PLAN_BUDGET = 8
 _MAX_DISCOVERY_ASYMMETRIC_UNIT = 12
+_MAX_DISCOVERY_AU_ALLOY = 4
 _PACK_DISCOVERY_MAX_ATOMS = 60
 _SEED_RETRY_OFFSETS = (0, 1)
 
@@ -156,7 +157,9 @@ def _discovery_groups(composition: Sequence[str] | int) -> tuple[str, ...]:
         return ()
 
     max_au = (
-        _MAX_DISCOVERY_ASYMMETRIC_UNIT if (counts is None or len(counts) <= 1) else 4
+        _MAX_DISCOVERY_ASYMMETRIC_UNIT
+        if (counts is None or len(counts) <= 1)
+        else _MAX_DISCOVERY_AU_ALLOY
     )
     catalog = iter_finite_point_groups()
     out: list[str] = []
@@ -273,7 +276,7 @@ def generate_symmetry_template_for_group(
     cached: Atoms | None = get_global_cache().get_or_compute(_CACHE_NS, key, _compute)
     if cached is None:
         return None
-    return reorder_cluster_to_composition(_clone_atoms_safely(cached), composition)
+    return reorder_cluster_to_composition(copy_atoms(cached), composition)
 
 
 def generate_symmetry_template_matches(

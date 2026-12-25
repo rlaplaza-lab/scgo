@@ -37,8 +37,10 @@ from scgo.algorithms.ga_common import (
     SurfaceClusterStartGenerator,
     SurfaceSlabStartGenerator,
     _extract_cached_forces,
+    _restore_frozen_core_frame,
     apply_adaptive_operator_params,
     apply_unary_exploration,
+    collect_run_minima,
     compute_mutation_weights,
     create_ga_pairing,
     create_mutation_operators,
@@ -53,6 +55,7 @@ from scgo.algorithms.ga_common import (
     setup_diversity_scorer,
     sort_minima_by_fitness,
     update_early_stopping_state_unified,
+    validate_and_resolve_run_context,
     validate_ga_common_params,
     validate_structure_for_ga_storage,
 )
@@ -64,14 +67,12 @@ from scgo.algorithms.ga_cpu_gpu_pipeline import (
     resolve_pipeline_chunk,
     run_double_buffered_with_worker,
 )
-from scgo.algorithms.result_collection import collect_run_minima
-from scgo.algorithms.run_context import validate_and_resolve_run_context
 from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
     assert_offspring_integrity,
 )
-from scgo.ase_ga_patches.mutations._finalize import strip_parent_db_tags
+from scgo.ase_ga_patches.mutations._common import strip_parent_db_tags
 from scgo.ase_ga_patches.population import Population
 from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
 from scgo.calculators.torchsim_helpers import (
@@ -80,9 +81,11 @@ from scgo.calculators.torchsim_helpers import (
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import (
+    _independent_distance_pairs_for_fragment,
     prepare_atoms_for_local_relax,
     resolve_reference_core_atoms,
 )
+from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
 from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
@@ -96,6 +99,7 @@ from scgo.constants import (
     PENALTY_ENERGY,
     SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
     is_auto_sentinel,
+    is_penalty_energy,
 )
 from scgo.database import (
     close_data_connection,
@@ -117,6 +121,7 @@ from scgo.initialization.initialization_config import (
 )
 from scgo.metadata.atoms import get_tag, get_tags, set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.surface.deposition import create_deposited_cluster
 from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.constraints import PointGroupProjection
@@ -196,6 +201,7 @@ from scgo.utils.torchsim_policy import (
     is_ml_calculator,
 )
 from scgo.utils.validation import (
+    extract_fixatoms_indices,
     validate_composition,
     validate_integer,
     validate_positive,
@@ -292,28 +298,6 @@ class OffspringBuildContext:
     reference_core_positions: np.ndarray | None = None
 
 
-def _restore_frozen_core_frame(
-    atoms: Atoms,
-    *,
-    n_slab: int,
-    reference_core_positions: np.ndarray | None,
-    surface_mode: bool,
-) -> None:
-    """Restore bit-identical frozen nanoparticle core positions (undoing gas centering or crossover drift)."""
-    if reference_core_positions is None or len(reference_core_positions) == 0:
-        return
-    n_core = len(reference_core_positions)
-    i0, i1 = int(n_slab), int(n_slab) + n_core
-    if i1 > len(atoms):
-        return
-    pos = atoms.get_positions().copy()
-    if not surface_mode:
-        shift = np.mean(reference_core_positions, axis=0) - np.mean(pos[i0:i1], axis=0)
-        pos += shift
-    pos[i0:i1] = reference_core_positions
-    atoms.set_positions(pos)
-
-
 def _resolve_frozen_core_template(
     *,
     reference_core: Atoms | None,
@@ -368,12 +352,26 @@ def _resolve_frozen_core_template(
             adsorbate_definition=None,
             adsorbate_fragment_templates=None,
         )
-        [(_e_bare, relaxed_bare)] = active_relaxer.relax_batch([prepared_bare])
+        [(e_bare, relaxed_bare)] = active_relaxer.relax_batch([prepared_bare])
+        if is_penalty_energy(float(e_bare)) or not bool(
+            np.all(np.isfinite(relaxed_bare.get_positions()))
+        ):
+            raise SCGORuntimeError(
+                "freeze_core_geometry=True failed to relax bare core template "
+                f"(energy={e_bare!r})."
+            )
         return copy_atoms(relaxed_bare[n_slab:])
 
     bare_gas = create_initial_cluster(core_symbols, vacuum=vacuum, rng=rng, verbosity=0)
     bare_gas = reorder_cluster_to_composition(bare_gas, core_symbols)
-    [(_e_gas, relaxed_gas)] = active_relaxer.relax_batch([bare_gas])
+    [(e_gas, relaxed_gas)] = active_relaxer.relax_batch([bare_gas])
+    if is_penalty_energy(float(e_gas)) or not bool(
+        np.all(np.isfinite(relaxed_gas.get_positions()))
+    ):
+        raise SCGORuntimeError(
+            "freeze_core_geometry=True failed to relax bare core template "
+            f"(energy={e_gas!r})."
+        )
     return reorder_cluster_to_composition(relaxed_gas, core_symbols)
 
 
@@ -788,17 +786,79 @@ class GAWriteContext:
     fitness_strategy: str = "low_energy"
     diversity_scorer: Any | None = None
     static_metadata_extras: dict[str, Any] | None = None
+    static_fix_atoms_indices: list[int] | None = None
+    static_fix_bond_lengths_pairs: list[list[int]] | None = None
+
+
+def _precompute_static_constraint_lists(
+    *,
+    surface_mode: bool,
+    surface_config: SurfaceSystemConfig | None,
+    n_slab: int,
+    freeze_core_geometry: bool,
+    freeze_adsorbate_internal_geometry: bool,
+    adsorbate_definition: AdsorbateDefinition | None,
+    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
+) -> tuple[list[int], list[list[int]] | None]:
+    """Precompute run-invariant FixAtoms indices and static FixBondLengths pairs."""
+    eff_n_slab = int(n_slab) if surface_mode else 0
+    fixed_set: set[int] = set()
+    if (
+        surface_mode
+        and surface_config is not None
+        and eff_n_slab > 0
+        and len(surface_config.slab) == eff_n_slab
+    ):
+        slab_probe = surface_config.slab.copy()
+        attach_slab_constraints_from_surface_config(slab_probe, surface_config)
+        fixed_set.update(extract_fixatoms_indices(slab_probe))
+    if freeze_core_geometry and adsorbate_definition is not None:
+        n_core = len(adsorbate_definition.core_symbols)
+        fixed_set.update(range(eff_n_slab, eff_n_slab + n_core))
+    static_fix_atoms = sorted(fixed_set)
+
+    if not freeze_adsorbate_internal_geometry or adsorbate_definition is None:
+        return static_fix_atoms, []
+
+    raw_lengths = adsorbate_definition.effective_fragment_lengths
+    if not raw_lengths:
+        return static_fix_atoms, []
+    fragment_lengths = parse_positive_fragment_lengths(raw_lengths)
+    templates: list[Atoms] | None = None
+    if isinstance(adsorbate_fragment_templates, Atoms):
+        templates = [adsorbate_fragment_templates]
+    elif adsorbate_fragment_templates is not None:
+        templates = list(adsorbate_fragment_templates)
+
+    pairs: list[list[int]] = []
+    cursor = eff_n_slab + len(adsorbate_definition.core_symbols)
+    for frag_idx, frag_len in enumerate(fragment_lengths):
+        if frag_len == 2:
+            pairs.append([cursor, cursor + 1])
+        elif frag_len >= 3:
+            if (
+                templates is None
+                or len(templates) != len(fragment_lengths)
+                or len(templates[frag_idx]) != frag_len
+            ):
+                return static_fix_atoms, None
+            for a, b in _independent_distance_pairs_for_fragment(
+                templates[frag_idx].get_positions(), cursor
+            ):
+                pairs.append([int(min(a, b)), int(max(a, b))])
+        cursor += frag_len
+    return static_fix_atoms, pairs
 
 
 def _build_ga_write_context(
     *,
-    n_slab: int,
-    n_frozen_prefix: int,
-    composition: list[str] | None,
-    adsorbate_definition: AdsorbateDefinition | None,
-    system_type: SystemType,
-    surface_mode: bool,
-    surface_config: SurfaceSystemConfig | None,
+    n_slab: int = 0,
+    n_frozen_prefix: int = 0,
+    composition: list[str] | None = None,
+    adsorbate_definition: AdsorbateDefinition | None = None,
+    system_type: SystemType = "gas_cluster",
+    surface_mode: bool | None = None,
+    surface_config: SurfaceSystemConfig | None = None,
     validation: StructureValidationPolicy,
     freeze_adsorbate_internal_geometry: bool = False,
     freeze_core_geometry: bool = False,
@@ -806,7 +866,10 @@ def _build_ga_write_context(
     fitness_strategy: str = "low_energy",
     diversity_scorer: Any | None = None,
 ) -> GAWriteContext:
-    """Build a reusable :class:`GAWriteContext` with hoisted static metadata."""
+    """Build a reusable :class:`GAWriteContext` with hoisted static metadata and constraints."""
+    eff_surface_mode = (
+        uses_surface(system_type) if surface_mode is None else bool(surface_mode)
+    )
     comp_meta = list(composition) if composition is not None else []
     static_meta = ga_run_metadata_extras(
         surface_config,
@@ -815,13 +878,22 @@ def _build_ga_write_context(
         comp_meta,
         adsorbate_definition=adsorbate_definition,
     )
+    static_fix_atoms, static_fix_bonds = _precompute_static_constraint_lists(
+        surface_mode=eff_surface_mode,
+        surface_config=surface_config,
+        n_slab=n_slab,
+        freeze_core_geometry=freeze_core_geometry,
+        freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
+        adsorbate_definition=adsorbate_definition,
+        adsorbate_fragment_templates=adsorbate_fragment_templates,
+    )
     return GAWriteContext(
         n_slab=n_slab,
         n_frozen_prefix=n_frozen_prefix,
         composition=composition,
         adsorbate_definition=adsorbate_definition,
         system_type=system_type,
-        surface_mode=surface_mode,
+        surface_mode=eff_surface_mode,
         surface_config=surface_config,
         validation=validation,
         freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
@@ -830,6 +902,8 @@ def _build_ga_write_context(
         fitness_strategy=fitness_strategy,
         diversity_scorer=diversity_scorer,
         static_metadata_extras=static_meta,
+        static_fix_atoms_indices=static_fix_atoms,
+        static_fix_bond_lengths_pairs=static_fix_bonds,
     )
 
 
@@ -854,15 +928,18 @@ def _write_relaxed_candidate(
 
     forces = _extract_cached_forces(relaxed)
     relaxed_pos = relaxed.get_positions()
-    energy_finite = bool(math.isfinite(float(energy)))
+    energy_val = float(energy)
+    energy_finite = bool(math.isfinite(energy_val))
+    energy_bad = is_penalty_energy(energy_val)
     pos_finite = bool(np.all(np.isfinite(relaxed_pos)))
     non_finite_reason: str | None = None
-    if not energy_finite or not pos_finite:
-        non_finite_reason = (
-            "non-finite relaxation energy"
-            if not energy_finite
-            else "non-finite relaxed positions"
-        )
+    if energy_bad or not pos_finite:
+        if not energy_finite:
+            non_finite_reason = "non-finite relaxation energy"
+        elif energy_bad:
+            non_finite_reason = "penalty relaxation energy"
+        else:
+            non_finite_reason = "non-finite relaxed positions"
         logger.warning(
             "Rejecting relaxed candidate (%s; energy=%r); stamping penalty raw_score",
             non_finite_reason,
@@ -940,11 +1017,19 @@ def _write_relaxed_candidate(
     constraint_lists = extract_constraint_index_lists(relaxed)
     fix_atoms_indices = constraint_lists["fix_atoms_indices"]
     fix_bond_lengths_pairs = constraint_lists["fix_bond_lengths_pairs"]
+    if not fix_atoms_indices and ctx.static_fix_atoms_indices is not None:
+        fix_atoms_indices = ctx.static_fix_atoms_indices
+    if not fix_bond_lengths_pairs and ctx.static_fix_bond_lengths_pairs is not None:
+        fix_bond_lengths_pairs = ctx.static_fix_bond_lengths_pairs
     need_fix_atoms = (
-        ctx.surface_mode or ctx.freeze_core_geometry
-    ) and not fix_atoms_indices
+        (ctx.surface_mode or ctx.freeze_core_geometry)
+        and not fix_atoms_indices
+        and ctx.static_fix_atoms_indices is None
+    )
     need_fix_bonds = (
-        ctx.freeze_adsorbate_internal_geometry and not fix_bond_lengths_pairs
+        ctx.freeze_adsorbate_internal_geometry
+        and not fix_bond_lengths_pairs
+        and ctx.static_fix_bond_lengths_pairs is None
     )
     if need_fix_atoms or need_fix_bonds:
         derived = prepare_atoms_for_local_relax(
@@ -1055,7 +1140,7 @@ def _read_candidate_batch(
                     if isinstance(kvp, dict)
                     else getattr(r, "run_id", None)
                 )
-                if row_rid is not None and row_rid != run_id:
+                if row_rid != run_id:
                     continue
             gaid_i = int(gaid)
             if gaid_i in excluded_gaids:
@@ -1087,6 +1172,28 @@ def _eligible_mutation_operator(
     return None
 
 
+def _credit_bucket(
+    stats: dict[str, dict[str, float | int]], name: str
+) -> dict[str, float | int]:
+    """Return (creating if absent) the operator-credit bucket for ``name``."""
+    return stats.setdefault(
+        name,
+        {
+            "trials": 0.0,
+            "unique": 0.0,
+            "improved": 0.0,
+            "raw_trials": 0,
+            "raw_unique": 0,
+        },
+    )
+
+
+def _merge_counts(dst: dict[str, int], src: dict[str, int]) -> None:
+    """Accumulate integer counts from ``src`` into ``dst`` in-place."""
+    for key, count in src.items():
+        dst[key] = dst.get(key, 0) + count
+
+
 def _credit_unique_operators(
     eligible: list[Atoms],
     population: Population,
@@ -1105,16 +1212,7 @@ def _credit_unique_operators(
         name = get_tag(atoms, "mutation_operator", default=None)
         if not isinstance(name, str) or not name:
             continue
-        bucket = stats.setdefault(
-            name,
-            {
-                "trials": 0.0,
-                "unique": 0.0,
-                "improved": 0.0,
-                "raw_trials": 0,
-                "raw_unique": 0,
-            },
-        )
+        bucket = _credit_bucket(stats, name)
         cid = atoms.info.get("confid")
         member = pop_members.get(cid)
         if member is not None:
@@ -1133,29 +1231,38 @@ def _credit_unique_operators(
                 bucket["unique"] = float(bucket.get("unique", 0.0)) + 0.5
 
 
+def _update_population_and_credit(
+    population: Population,
+    eligible: list[Atoms],
+    operator_credit: dict[str, dict[str, float | int]] | None,
+    profiling: dict[str, float] | None,
+) -> None:
+    """Update GA population with newly relaxed eligible structures and credit operators."""
+    t0 = perf_counter()
+    population.update(new_cand=eligible)
+    if operator_credit is not None:
+        _credit_unique_operators(eligible, population, operator_credit)
+    if profiling is not None:
+        profiling["population_update_s"] = profiling.get("population_update_s", 0.0) + (
+            perf_counter() - t0
+        )
+
+
 def _prepare_candidates_for_relax(
     batch: list[Atoms],
-    *,
-    system_type: SystemType,
-    surface_config: SurfaceSystemConfig | None,
-    n_slab: int,
-    freeze_adsorbate_internal_geometry: bool,
-    adsorbate_definition: AdsorbateDefinition | None,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None,
-    freeze_core_geometry: bool = False,
+    write_ctx: GAWriteContext,
 ) -> list[Atoms]:
     """Map DB-linked candidates to frames ready for ``relaxer.relax_batch``."""
-    surface_mode = uses_surface(system_type)
     return [
         prepare_atoms_for_local_relax(
             cand,
-            surface_mode=surface_mode,
-            surface_config=surface_config,
-            n_slab=n_slab,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            freeze_core_geometry=freeze_core_geometry,
-            adsorbate_definition=adsorbate_definition,
-            adsorbate_fragment_templates=adsorbate_fragment_templates,
+            surface_mode=write_ctx.surface_mode,
+            surface_config=write_ctx.surface_config,
+            n_slab=write_ctx.n_slab,
+            freeze_adsorbate_internal_geometry=write_ctx.freeze_adsorbate_internal_geometry,
+            freeze_core_geometry=write_ctx.freeze_core_geometry,
+            adsorbate_definition=write_ctx.adsorbate_definition,
+            adsorbate_fragment_templates=write_ctx.adsorbate_fragment_templates,
         )
         for cand in batch
     ]
@@ -1166,24 +1273,12 @@ def _commit_relaxed_batch(
     batch: list[Atoms],
     relaxed_results: list[tuple[float, Atoms]],
     *,
+    write_ctx: GAWriteContext,
     population: Population | None = None,
     generation: int | None = None,
     run_id: str | None = None,
-    surface_config: SurfaceSystemConfig | None = None,
-    n_slab: int = 0,
-    n_frozen_prefix: int = 0,
-    system_type: SystemType = "gas_cluster",
     profiling: dict[str, float] | None = None,
-    composition: list[str] | None = None,
-    adsorbate_definition: AdsorbateDefinition | None = None,
-    validation: StructureValidationPolicy,
-    freeze_adsorbate_internal_geometry: bool = False,
-    freeze_core_geometry: bool = False,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
     operator_credit: dict[str, dict[str, float | int]] | None = None,
-    fitness_strategy: str = "low_energy",
-    diversity_scorer: Any | None = None,
-    write_ctx: GAWriteContext | None = None,
     eligible_out: list[Atoms] | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Write relaxed results to the DB and optionally update the population.
@@ -1194,26 +1289,6 @@ def _commit_relaxed_batch(
     if len(relaxed_results) != len(batch):
         raise SCGORuntimeError(TORCHSIM_BATCH_SIZE_MISMATCH)
 
-    surface_mode = uses_surface(system_type)
-    resolved_write_ctx = (
-        write_ctx
-        if write_ctx is not None
-        else _build_ga_write_context(
-            n_slab=n_slab,
-            n_frozen_prefix=n_frozen_prefix,
-            composition=composition,
-            adsorbate_definition=adsorbate_definition,
-            system_type=system_type,
-            surface_mode=surface_mode,
-            surface_config=surface_config,
-            validation=validation,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            freeze_core_geometry=freeze_core_geometry,
-            adsorbate_fragment_templates=adsorbate_fragment_templates,
-            fitness_strategy=fitness_strategy,
-            diversity_scorer=diversity_scorer,
-        )
-    )
     successful_count = 0
     ineligible_count = 0
     ineligible_reasons: dict[str, int] = {}
@@ -1242,7 +1317,7 @@ def _commit_relaxed_batch(
                     original,
                     relaxed,
                     energy,
-                    resolved_write_ctx,
+                    write_ctx,
                     generation=generation,
                     run_id=run_id,
                 )
@@ -1282,29 +1357,15 @@ def _commit_relaxed_batch(
 
     if operator_credit is not None:
         for operator_name in relaxed_operator_names:
-            bucket = operator_credit.setdefault(
-                operator_name,
-                {
-                    "trials": 0.0,
-                    "unique": 0.0,
-                    "improved": 0.0,
-                    "raw_trials": 0,
-                    "raw_unique": 0,
-                },
-            )
+            bucket = _credit_bucket(operator_credit, operator_name)
             bucket["trials"] = float(bucket.get("trials", 0.0)) + 1.0
             bucket["raw_trials"] = int(bucket.get("raw_trials", 0)) + 1
     if eligible_out is not None:
         eligible_out.extend(eligible_relaxed)
     if population is not None:
-        t0 = perf_counter()
-        population.update(new_cand=eligible_relaxed)
-        if operator_credit is not None:
-            _credit_unique_operators(eligible_relaxed, population, operator_credit)
-        if profiling is not None:
-            profiling["population_update_s"] = profiling.get(
-                "population_update_s", 0.0
-            ) + (perf_counter() - t0)
+        _update_population_and_credit(
+            population, eligible_relaxed, operator_credit, profiling
+        )
 
     return (successful_count, ineligible_count, ineligible_reasons)
 
@@ -1313,26 +1374,14 @@ def _relax_unrelaxed_candidates(
     da: DataConnection,
     relaxer: TorchSimBatchRelaxer | AseBatchRelaxer,
     *,
+    write_ctx: GAWriteContext,
     population: Population | None = None,
     max_batch: int | None = None,
     generation: int | None = None,
     run_id: str | None = None,
-    surface_config: SurfaceSystemConfig | None = None,
-    n_slab: int = 0,
-    n_frozen_prefix: int = 0,
-    system_type: SystemType = "gas_cluster",
     profiling: dict[str, float] | None = None,
     counters: dict[str, int] | None = None,
-    composition: list[str] | None = None,
-    adsorbate_definition: AdsorbateDefinition | None = None,
-    validation: StructureValidationPolicy,
-    freeze_adsorbate_internal_geometry: bool = False,
-    freeze_core_geometry: bool = False,
-    adsorbate_fragment_templates: AdsorbateFragmentInput | None = None,
     operator_credit: dict[str, dict[str, float | int]] | None = None,
-    fitness_strategy: str = "low_energy",
-    diversity_scorer: Any | None = None,
-    write_ctx: GAWriteContext | None = None,
 ) -> tuple[int, int, dict[str, int]]:
     """Drain all pending unrelaxed candidates in chunks of ``max_batch``.
 
@@ -1343,26 +1392,6 @@ def _relax_unrelaxed_candidates(
         Tuple of (GA-eligible count, ineligible count, compact ineligible
         reason counts) across all chunks drained by this call.
     """
-    surface_mode = uses_surface(system_type)
-    resolved_write_ctx = (
-        write_ctx
-        if write_ctx is not None
-        else _build_ga_write_context(
-            n_slab=n_slab,
-            n_frozen_prefix=n_frozen_prefix,
-            composition=composition,
-            adsorbate_definition=adsorbate_definition,
-            system_type=system_type,
-            surface_mode=surface_mode,
-            surface_config=surface_config,
-            validation=validation,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            freeze_core_geometry=freeze_core_geometry,
-            adsorbate_fragment_templates=adsorbate_fragment_templates,
-            fitness_strategy=fitness_strategy,
-            diversity_scorer=diversity_scorer,
-        )
-    )
     total_eligible = 0
     total_ineligible = 0
     total_reasons: dict[str, int] = {}
@@ -1386,16 +1415,7 @@ def _relax_unrelaxed_candidates(
             break
 
         t0 = perf_counter()
-        prepared = _prepare_candidates_for_relax(
-            batch,
-            system_type=system_type,
-            surface_config=surface_config,
-            n_slab=n_slab,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            freeze_core_geometry=freeze_core_geometry,
-            adsorbate_definition=adsorbate_definition,
-            adsorbate_fragment_templates=adsorbate_fragment_templates,
-        )
+        prepared = _prepare_candidates_for_relax(batch, write_ctx)
         relaxed_results = relaxer.relax_batch(prepared)
         if profiling is not None:
             profiling["relax_batch_s"] = profiling.get("relax_batch_s", 0.0) + (
@@ -1407,43 +1427,25 @@ def _relax_unrelaxed_candidates(
             da,
             batch,
             relaxed_results,
+            write_ctx=write_ctx,
             population=None,
             generation=generation,
             run_id=run_id,
-            surface_config=surface_config,
-            n_slab=n_slab,
-            n_frozen_prefix=n_frozen_prefix,
-            system_type=system_type,
             profiling=profiling,
-            composition=composition,
-            adsorbate_definition=adsorbate_definition,
-            validation=validation,
-            freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-            freeze_core_geometry=freeze_core_geometry,
-            adsorbate_fragment_templates=adsorbate_fragment_templates,
             operator_credit=operator_credit,
-            fitness_strategy=fitness_strategy,
-            diversity_scorer=diversity_scorer,
-            write_ctx=resolved_write_ctx,
             eligible_out=all_eligible_atoms,
         )
         total_eligible += ok
         total_ineligible += bad
-        for reason, count in reasons.items():
-            total_reasons[reason] = total_reasons.get(reason, 0) + count
+        _merge_counts(total_reasons, reasons)
 
         if max_batch is None or len(batch) < max_batch:
             break
 
     if population is not None and (total_eligible > 0 or total_ineligible > 0):
-        t0 = perf_counter()
-        population.update(new_cand=all_eligible_atoms)
-        if operator_credit is not None:
-            _credit_unique_operators(all_eligible_atoms, population, operator_credit)
-        if profiling is not None:
-            profiling["population_update_s"] = profiling.get(
-                "population_update_s", 0.0
-            ) + (perf_counter() - t0)
+        _update_population_and_credit(
+            population, all_eligible_atoms, operator_credit, profiling
+        )
 
     return (total_eligible, total_ineligible, total_reasons)
 
@@ -1877,17 +1879,7 @@ class _PipelineGenerationHooks:
         return []
 
     def prepare(self, batch: list[Atoms]) -> list[Atoms]:
-        kw = self.commit_kwargs
-        return _prepare_candidates_for_relax(
-            batch,
-            system_type=kw["system_type"],
-            surface_config=kw["surface_config"],
-            n_slab=kw["n_slab"],
-            freeze_adsorbate_internal_geometry=kw["freeze_adsorbate_internal_geometry"],
-            freeze_core_geometry=bool(kw.get("freeze_core_geometry", False)),
-            adsorbate_definition=kw["adsorbate_definition"],
-            adsorbate_fragment_templates=kw["adsorbate_fragment_templates"],
-        )
+        return _prepare_candidates_for_relax(batch, self.commit_kwargs["write_ctx"])
 
     def commit(self, result: GpuRelaxResult) -> None:
         _record_relax_batch_steps(
@@ -1909,10 +1901,7 @@ class _PipelineGenerationHooks:
         )
         self.eligible_count += ok
         self.ineligible_count += bad
-        for reason, count in reasons.items():
-            self.ineligible_reasons[reason] = (
-                self.ineligible_reasons.get(reason, 0) + count
-            )
+        _merge_counts(self.ineligible_reasons, reasons)
 
 
 def ga_go(
@@ -2079,8 +2068,7 @@ def ga_go(
         or is_auto_sentinel(population_size, include_none=False)
         or is_auto_sentinel(niter_local_relaxation, include_none=False)
     ):
-        from scgo.utils.helpers import auto_niter_local_relaxation
-        from scgo.utils.search_budget import ga_auto_budget
+        from scgo.utils.search_budget import auto_niter_local_relaxation, ga_auto_budget
 
         slab_cfg_auto = (
             surface_config if isinstance(surface_config, SurfaceSystemConfig) else None
@@ -2747,16 +2735,7 @@ def ga_go(
         for i in range(0, len(inserted_initial_population), batch_size_internal):
             batch = inserted_initial_population[i : i + batch_size_internal]
             t_start = perf_counter()
-            prepared_batch = _prepare_candidates_for_relax(
-                batch,
-                system_type=system_type,
-                surface_config=surface_config,
-                n_slab=n_slab,
-                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                adsorbate_definition=adsorbate_definition,
-                adsorbate_fragment_templates=adsorbate_fragment_template,
-                freeze_core_geometry=freeze_core_geometry,
-            )
+            prepared_batch = _prepare_candidates_for_relax(batch, ga_write_ctx)
             relaxed_results = active_relaxer.relax_batch(prepared_batch)
             t0_relax += perf_counter() - t_start
             _record_relax_batch_steps(
@@ -2768,28 +2747,13 @@ def ga_go(
                 da,
                 batch,
                 relaxed_results,
+                write_ctx=ga_write_ctx,
                 population=None,
                 generation=0,
                 run_id=run_id,
-                surface_config=surface_config,
-                n_slab=n_slab,
-                n_frozen_prefix=n_fixed,
-                system_type=system_type,
-                composition=composition,
-                adsorbate_definition=adsorbate_definition,
-                validation=validation,
-                freeze_adsorbate_internal_geometry=freeze_adsorbate_internal_geometry,
-                freeze_core_geometry=freeze_core_geometry,
-                adsorbate_fragment_templates=adsorbate_fragment_template,
-                fitness_strategy=fitness_strategy,
-                diversity_scorer=diversity_scorer,
-                write_ctx=ga_write_ctx,
             )
             initial_ineligible_relaxed_count += batch_ineligible_count
-            for reason, count in batch_ineligible_reasons.items():
-                initial_ineligible_reasons[reason] = (
-                    initial_ineligible_reasons.get(reason, 0) + count
-                )
+            _merge_counts(initial_ineligible_reasons, batch_ineligible_reasons)
             t0_write += perf_counter() - t_start
 
             initial_pop_count += len(batch)
@@ -2863,19 +2827,7 @@ def ga_go(
         )
         relax_commit_kwargs: dict[str, Any] = {
             "run_id": run_id,
-            "surface_config": surface_config,
-            "n_slab": n_slab,
-            "n_frozen_prefix": n_fixed,
-            "system_type": system_type,
-            "composition": composition,
-            "adsorbate_definition": adsorbate_definition,
-            "validation": validation,
-            "freeze_adsorbate_internal_geometry": (freeze_adsorbate_internal_geometry),
-            "freeze_core_geometry": freeze_core_geometry,
-            "adsorbate_fragment_templates": adsorbate_fragment_template,
             "operator_credit": operator_credit,
-            "fitness_strategy": fitness_strategy,
-            "diversity_scorer": diversity_scorer,
             "write_ctx": ga_write_ctx,
         }
 
@@ -3049,15 +3001,12 @@ def ga_go(
                 # Generational parity: perform one population.update at the end
                 # of the generation across all waves (rather than per wave).
                 if hooks.eligible_count > 0 or hooks.ineligible_count > 0:
-                    t0_pop = perf_counter()
-                    population.update(new_cand=hooks.eligible_relaxed)
-                    if operator_credit is not None:
-                        _credit_unique_operators(
-                            hooks.eligible_relaxed, population, operator_credit
-                        )
-                    profile_timings["population_update_s"] = profile_timings.get(
-                        "population_update_s", 0.0
-                    ) + (perf_counter() - t0_pop)
+                    _update_population_and_credit(
+                        population,
+                        hooks.eligible_relaxed,
+                        operator_credit,
+                        profile_timings,
+                    )
                 relax_call_wall_s = perf_counter() - t0_relax_call
                 unrelaxed_drained = True
                 offspring_queue_s = float(pipe_timings["produce_s"])
@@ -3143,10 +3092,7 @@ def ga_go(
                 profile_counters.get("pairing_cut_attempts_total", 0)
                 + wave_state.pairing_cuts
             )
-            for reason, count in wave_state.retry_failure_reasons.items():
-                profile_retry_failures[reason] = (
-                    profile_retry_failures.get(reason, 0) + count
-                )
+            _merge_counts(profile_retry_failures, wave_state.retry_failure_reasons)
             accumulate_timing(
                 profile_timings, "offspring_mutation_queue_s", offspring_queue_s
             )

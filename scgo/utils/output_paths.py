@@ -182,3 +182,54 @@ def resolve_go_ts_pipeline_paths(
         formula_searches_dir(root, formula),
         formula_ts_results_dir(root, formula),
     )
+
+
+def resolve_run_path_key(
+    composition: list[str],
+    *,
+    system_type: Any | None = None,
+    adsorbate_definition: Any | None = None,
+    surface_config: Any | None = None,
+    params: dict[str, Any] | None = None,
+) -> str:
+    """Resolve component-aware path key for searches / TS / campaign dirs."""
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.system_types import (
+        extract_adsorbate_definition_from_params,
+        get_system_policy,
+    )
+    from scgo.utils.helpers import get_system_path_key
+
+    resolved_system_type = system_type
+    if resolved_system_type is None and params is not None:
+        raw_st = params.get("system_type")
+        if raw_st is not None:
+            resolved_system_type = get_system_policy(raw_st).system_type
+
+    ads_def = adsorbate_definition
+    if ads_def is None and params is not None:
+        ads_def = extract_adsorbate_definition_from_params(params)
+    sc = surface_config
+    if sc is None and params is not None:
+        raw_sc = params.get("surface_config")
+        if isinstance(raw_sc, SurfaceSystemConfig):
+            sc = raw_sc
+    if sc is not None and resolved_system_type is None:
+        raise SCGOValidationError(
+            "surface_config was provided without system_type; pass system_type "
+            "explicitly or include it in params."
+        )
+    surface_name = (
+        sc.name
+        if (
+            resolved_system_type is not None
+            and sc is not None
+            and get_system_policy(resolved_system_type).uses_surface
+        )
+        else None
+    )
+    return get_system_path_key(
+        composition,
+        adsorbate_definition=ads_def,
+        surface_name=surface_name,
+    )

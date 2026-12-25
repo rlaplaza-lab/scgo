@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -20,7 +20,6 @@ from scipy.spatial import (
     QhullError,
 )
 
-from scgo.database.cache import get_global_cache
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -38,6 +37,7 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
+from scgo.utils.cache import get_global_cache
 from scgo.utils.geometry_math import (
     ROTATION_AXIS_TOLERANCE,
     normalize_or,
@@ -731,6 +731,102 @@ def _generate_batch_positions_on_convex_hull(
         candidates.append(candidate_pos)
 
     return candidates
+
+
+def _place_hull_batch_round(
+    atoms: Atoms,
+    lead_symbol: str,
+    lead_radius: float,
+    max_to_place: int,
+    *,
+    rng: np.random.Generator,
+    cf: NormalizedConnectivityFactor,
+    min_distance_factor: float,
+    placement_radius_scaling: float,
+    effective_min_distance: float | None = None,
+    effective_scaling: float | None = None,
+    use_all_facets: bool = False,
+    candidate_generator: Callable[
+        ..., list[np.ndarray]
+    ] = _generate_batch_positions_on_convex_hull,
+) -> tuple[list[np.ndarray], int]:
+    """Generate and greedily accept hull-facet positions for ``lead_symbol`` atoms.
+
+    Returns ``(accepted_positions, n_raw_candidates)``.
+    """
+    if max_to_place <= 0 or len(atoms) < 4:
+        return [], 0
+    current_positions = atoms.get_positions()
+    current_symbols = atoms.get_chemical_symbols()
+    current_radii = covalent_radii_array(current_symbols)
+    mean_existing_radius = float(np.mean(current_radii))
+    eff_min = (
+        effective_min_distance
+        if effective_min_distance is not None
+        else min_distance_factor
+    )
+    bond_distance, min_dist, max_conn = compute_bond_distance_params(
+        mean_existing_radius,
+        lead_radius,
+        cf,
+        min_distance_factor,
+        placement_radius_scaling,
+        effective_min_distance=eff_min,
+        effective_scaling=effective_scaling,
+    )
+    candidates = candidate_generator(
+        atoms,
+        n_candidates=0 if use_all_facets else max_to_place,
+        bond_distance=bond_distance,
+        rng=rng,
+        min_connectivity_dist=min_dist,
+        max_connectivity_dist=max_conn,
+        use_all_facets=use_all_facets,
+        min_distance_factor=eff_min,
+        new_atom_symbol=lead_symbol,
+        connectivity_factor=cf,
+    )
+    if not candidates:
+        return [], 0
+
+    clash_scale = effective_clash_factor(eff_min)
+    min_existing = (current_radii + lead_radius) * clash_scale
+    min_self = 2.0 * lead_radius * clash_scale
+    bond_limits = bond_thresholds_to_atom(
+        current_radii, current_symbols, lead_radius, lead_symbol, cf
+    )
+    query_r = max(float(np.max(min_existing)), float(np.max(bond_limits)))
+    tree = (
+        KDTree(current_positions)
+        if len(current_positions) >= KDTREE_THRESHOLD
+        else None
+    )
+
+    accepted: list[np.ndarray] = []
+    accepted_arr = np.empty((min(max_to_place, len(candidates)), 3), dtype=float)
+    for pos in candidates:
+        if len(accepted) >= max_to_place:
+            break
+        if tree is not None:
+            nbrs = np.asarray(tree.query_ball_point(pos, query_r), dtype=int)
+            if nbrs.size == 0:
+                continue
+            dists = np.linalg.norm(current_positions[nbrs] - pos, axis=1)
+            if np.any(dists < min_existing[nbrs]) or not np.any(
+                dists <= bond_limits[nbrs]
+            ):
+                continue
+        else:
+            dists = np.linalg.norm(current_positions - pos, axis=1)
+            if np.any(dists < min_existing) or not np.any(dists <= bond_limits):
+                continue
+        if accepted:
+            d_acc = np.linalg.norm(accepted_arr[: len(accepted)] - pos, axis=1)
+            if np.any(d_acc < min_self):
+                continue
+        accepted_arr[len(accepted)] = pos
+        accepted.append(pos)
+    return accepted, len(candidates)
 
 
 def _get_cached_facet_properties(hull: ConvexHull, atoms: Atoms) -> list[Any]:
@@ -1547,46 +1643,17 @@ def validate_cluster(
 
 
 def _sort_atoms_by_element(atoms: Atoms) -> Atoms:
-    """Sort atoms by element symbol to ensure consistent ordering.
-
-    This ensures that clusters with the same composition always have
-    the same atom ordering, which is required for GA pairing operations.
-
-    Args:
-        atoms: The Atoms object to sort
-
-    Returns:
-        A new Atoms object with atoms sorted by element symbol
-    """
+    """Sort atoms by element symbol to ensure consistent ordering."""
     if len(atoms) <= 1:
-        return atoms  # No sorting needed for single atoms or empty clusters
-
-    # Get element symbols
-    symbols = atoms.get_chemical_symbols()
-
-    # Early exit: check if already sorted
-    is_sorted = all(symbols[i] <= symbols[i + 1] for i in range(len(symbols) - 1))
-    if is_sorted:
-        # Already sorted, return plain Atoms copy to maintain API contract
-        copied = Atoms(atoms)
-        if atoms.calc is not None:
-            copied.calc = atoms.calc
-        return copied
-
-    # Create tuples of (element_symbol, original_index) for stable sorting
-    indexed_symbols = [(symbol, i) for i, symbol in enumerate(symbols)]
-
-    # Sort by element symbol (alphabetically), then by original index for stability
-    indexed_symbols.sort(key=lambda x: (x[0], x[1]))
-
-    # Extract sorted indices and preserve tags, constraints, cell, pbc, and info
-    sorted_indices = [idx for _, idx in indexed_symbols]
-    sub = atoms[sorted_indices]
-    sorted_atoms = sub if type(sub) is Atoms else Atoms(sub)
+        return atoms
+    reordered = reorder_cluster_to_composition(
+        atoms, sorted(atoms.get_chemical_symbols())
+    )
+    if reordered is atoms:
+        reordered = Atoms(atoms)
     if atoms.calc is not None:
-        sorted_atoms.calc = atoms.calc
-
-    return sorted_atoms
+        reordered.calc = atoms.calc
+    return reordered
 
 
 def should_check_connectivity(atoms: Atoms, *, uses_surface: bool = False) -> bool:

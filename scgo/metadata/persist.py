@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sqlite3
 from collections.abc import Sequence
@@ -16,22 +15,7 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-_FINAL_ID_BATCH_SIZE = DEFAULT_FINAL_ID_BATCH_SIZE
 _STALE_FINAL_KEYS = ["final_unique_minimum", "final_rank", "final_written"]
-
-
-def _parse_kvp_json(kv_json: Any) -> dict[str, Any]:
-    """Parse a ``systems.key_value_pairs`` JSON string into a decoded dict."""
-    if not kv_json:
-        return {}
-    try:
-        parsed = json.loads(kv_json)
-    except (json.JSONDecodeError, TypeError) as exc:
-        logger.debug("Failed to parse key_value_pairs row: %s", exc)
-        return {}
-    if not isinstance(parsed, dict):
-        return {}
-    return {k: _decode_tag_value(v) for k, v in parsed.items()}
 
 
 def _sql_tag_candidates(key: str, values: Sequence[str]) -> list[str]:
@@ -52,24 +36,36 @@ def _fetch_rows_by_final_ids(
     kvp: str,
     final_ids: list[str],
 ) -> dict[str, list[tuple[int, dict[str, Any]]]]:
-    """Batch-fetch ``(row_id, kvp_dict)`` grouped by decoded ``final_id`` in rowid order."""
+    """Batch-fetch ``(row_id, {final_id, run_id, relaxed})`` grouped by decoded ``final_id``."""
     by_final_id: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     unique_ids = _sql_tag_candidates("final_id", list(dict.fromkeys(final_ids)))
     if not unique_ids:
         return by_final_id
 
-    for start in range(0, len(unique_ids), _FINAL_ID_BATCH_SIZE):
-        chunk = unique_ids[start : start + _FINAL_ID_BATCH_SIZE]
+    for start in range(0, len(unique_ids), DEFAULT_FINAL_ID_BATCH_SIZE):
+        chunk = unique_ids[start : start + DEFAULT_FINAL_ID_BATCH_SIZE]
         placeholders = ", ".join("?" for _ in chunk)
         query = (
-            f"SELECT id, {kvp} FROM systems "
+            f"SELECT id, "
+            f"json_extract({kvp}, '$.final_id'), "
+            f"json_extract({kvp}, '$.run_id'), "
+            f"json_extract({kvp}, '$.relaxed') "
+            f"FROM systems "
             f"WHERE CAST(json_extract({kvp}, '$.final_id') AS TEXT) IN ({placeholders}) "
             "ORDER BY rowid ASC"
         )
-        for row_id, kv_json in conn.execute(query, chunk).fetchall():
-            kv_dict = _parse_kvp_json(kv_json)
-            fid = kv_dict.get("final_id")
+        for row_id, raw_fid, raw_run_id, raw_relaxed in conn.execute(
+            query, chunk
+        ).fetchall():
+            fid = _decode_tag_value(raw_fid)
             if fid is not None:
+                kv_dict = {
+                    "final_id": fid,
+                    "run_id": _decode_tag_value(raw_run_id)
+                    if raw_run_id is not None
+                    else None,
+                    "relaxed": bool(raw_relaxed),
+                }
                 by_final_id.setdefault(str(fid), []).append((int(row_id), kv_dict))
     return by_final_id
 
@@ -126,7 +122,7 @@ def _has_stale_final_rows(db: Any) -> bool:
 def mark_final_minima_in_db(
     final_minima_info: list[dict],
     base_dir: str | Path,
-    db_paths: list[str | Path] | None = None,
+    db_paths: Sequence[str | Path] | None = None,
     clear_db_paths: Sequence[str | Path] | None = None,
 ) -> dict:
     """Mark final unique minima in database ``systems.key_value_pairs`` JSON rows.

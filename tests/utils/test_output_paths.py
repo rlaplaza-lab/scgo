@@ -25,9 +25,9 @@ from scgo.utils.output_paths import (
     resolve_go_campaign_searches_dir,
     resolve_go_searches_dir,
     resolve_go_ts_pipeline_paths,
+    resolve_run_path_key,
     resolve_ts_campaign_paths,
 )
-from scgo.utils.path_keys import resolve_run_path_key
 
 
 def test_formula_dirs() -> None:

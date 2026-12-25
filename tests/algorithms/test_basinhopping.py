@@ -277,7 +277,7 @@ def test_move_atoms_tag_groups_supports_force_strategies() -> None:
         cell=[15, 15, 15],
         pbc=False,
     )
-    atoms.set_tags([0, 0, 1, 1])
+    atoms.set_tags([1, 1, 2, 2])
     forces = np.array(
         [
             [0.01, 0.0, 0.0],
@@ -534,3 +534,133 @@ def test_bh_surface_relax_keeps_slab_frame() -> None:
         n_slab=n_slab,
     )
     np.testing.assert_allclose(atoms.get_positions()[:n_slab], slab_before, atol=1e-8)
+
+
+def test_bh_go_does_not_mutate_caller_atoms_and_rejects_penalty_energy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """bh_go preserves caller input atoms and rejects PENALTY_ENERGY seed/trials."""
+    from scgo.constants import PENALTY_ENERGY
+
+    atoms = Atoms(
+        "Pt3",
+        positions=[[0, 0, 0], [2.6, 0, 0], [1.3, 2.25, 0]],
+        cell=[15, 15, 15],
+        tags=[3, 3, 3],
+    )
+    calc = EMT()
+    atoms.calc = calc
+    pos_before, tags_before = atoms.get_positions().copy(), atoms.get_tags().copy()
+
+    calls = 0
+    real_relax = basinhopping_go.perform_local_relaxation
+
+    def _penalty_after_first(a: Atoms, *ar: Any, **kw: Any) -> float:
+        nonlocal calls
+        calls += 1
+        return PENALTY_ENERGY if calls > 1 else real_relax(a, *ar, **kw)
+
+    monkeypatch.setattr(
+        basinhopping_go, "perform_local_relaxation", _penalty_after_first
+    )
+    minima = bh_go(
+        atoms,
+        str(tmp_path / "bh_pen"),
+        niter=2,
+        niter_local_relaxation=2,
+        verbosity=0,
+        clean=True,
+        rng=np.random.default_rng(1),
+    )
+    assert np.allclose(atoms.get_positions(), pos_before) and np.array_equal(
+        atoms.get_tags(), tags_before
+    )
+    assert (
+        atoms.calc is calc and len(minima) == 1 and minima[0][0] < 0.5 * PENALTY_ENERGY
+    )
+
+    monkeypatch.setattr(
+        basinhopping_go, "perform_local_relaxation", lambda *_a, **_k: PENALTY_ENERGY
+    )
+    assert (
+        bh_go(
+            atoms,
+            str(tmp_path / "bh_seed"),
+            niter=2,
+            niter_local_relaxation=2,
+            verbosity=0,
+            clean=True,
+            rng=np.random.default_rng(2),
+        )
+        == []
+    )
+
+
+def test_bh_frozen_core_gas_adsorbate_projector_skips_connectivity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frozen-core gas_cluster_adsorbate BH calls projector with check_connectivity=False."""
+    from scgo.system_types import AdsorbateDefinition
+
+    atoms = Atoms(
+        "Pt3OH",
+        positions=[
+            [0, 0, 0],
+            [2.6, 0, 0],
+            [1.3, 2.25, 0],
+            [1.3, 0.75, 2.1],
+            [1.3, 0.75, 3.07],
+        ],
+        cell=[16, 16, 16],
+    )
+    atoms.calc = EMT()
+    seen: list[bool] = []
+    real_proj = basinhopping_go.project_steric_and_connectivity
+
+    def _spy_proj(*a: Any, **kw: Any) -> np.ndarray:
+        seen.append(bool(kw.get("check_connectivity")))
+        return real_proj(*a, **kw)
+
+    monkeypatch.setattr(basinhopping_go, "project_steric_and_connectivity", _spy_proj)
+    bh_go(
+        atoms,
+        str(tmp_path / "bh_fc"),
+        niter=2,
+        niter_local_relaxation=1,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=AdsorbateDefinition(
+            core_symbols=["Pt", "Pt", "Pt"],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+        ),
+        freeze_core_geometry=True,
+        reference_core=atoms[:3].copy(),
+        verbosity=0,
+        clean=True,
+        rng=np.random.default_rng(4),
+    )
+    assert seen and all(flag is False for flag in seen)
+
+
+def test_move_atoms_splits_tag_zero_per_atom_without_split_mode() -> None:
+    """move_by_tag_groups=True splits tag==0 per-atom while keeping tag>0 rigid."""
+    atoms = Atoms(
+        "Pt2OH",
+        positions=[[0, 0, 0], [2.6, 0, 0], [0, 3.0, 0], [0, 3.97, 0]],
+        cell=[15, 15, 15],
+        pbc=False,
+        tags=[0, 0, 1, 1],
+    )
+    before = atoms.get_positions().copy()
+    moved, _ = _move_atoms(
+        atoms,
+        dr=0.3,
+        move_fraction=1.0,
+        rng=np.random.default_rng(7),
+        move_by_tag_groups=True,
+        recenter_com=False,
+    )
+    delta = moved.get_positions() - before
+    # Tag 0 atoms got independent displacements; tag 1 moiety moved rigidly.
+    assert not np.allclose(delta[0], delta[1])
+    np.testing.assert_allclose(delta[2], delta[3], atol=1e-12)

@@ -57,7 +57,7 @@ def test_slab_search_operators_exclude_cluster_shape_ops() -> None:
     assert "rotational" not in names
     assert "breathing" not in names
     assert "fragment_reposition" not in names
-    assert "in_plane_rotate" in names
+    assert "in_plane_rotate" not in names
     assert len(ops) == len(names)
 
 
@@ -215,11 +215,14 @@ def test_bh_surface_adsorbate_resolves_default_n_slab_before_tagging(
         adsorbate_fragment_lengths=[2],
     )
 
+    orig_tags = list(combined.get_tags())
     seen_ads_movable: list[list[int] | None] = []
+    seen_tags: list[list[int]] = []
     real_move = basinhopping_go._move_atoms
 
     def _spy_move(atoms_in: Atoms, *args: object, **kwargs: object):
         seen_ads_movable.append(kwargs.get("adsorbate_movable_indices"))  # type: ignore[arg-type]
+        seen_tags.append([int(t) for t in atoms_in.get_tags()])
         return real_move(atoms_in, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(basinhopping_go, "_move_atoms", _spy_move)
@@ -238,9 +241,11 @@ def test_bh_surface_adsorbate_resolves_default_n_slab_before_tagging(
         rng=np.random.default_rng(3),
     )
 
-    # Adsorbate atoms (indices n_full, n_full + 1) must be tagged 1; slab stays 0.
-    assert list(combined.get_tags()[:n_full]) == [0] * n_full
-    assert list(combined.get_tags()[n_full:]) == [1, 1]
+    # Caller input must remain unmutated while internal BH copy carries slab=0, ads=1.
+    assert list(combined.get_tags()) == orig_tags
+    assert seen_tags
+    assert seen_tags[0][:n_full] == [0] * n_full
+    assert seen_tags[0][n_full:] == [1, 1]
     assert seen_ads_movable == [[n_full, n_full + 1]]
 
 

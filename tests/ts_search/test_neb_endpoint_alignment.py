@@ -13,7 +13,7 @@ from ase.build import fcc111
 from ase.constraints import FixAtoms, FixBondLengths
 
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
-from scgo.surface.composition import full_adsorbate_slab_composition
+from scgo.surface.config import full_adsorbate_slab_composition
 from scgo.system_types import AdsorbateDefinition
 from scgo.ts_search import transition_state as ts_mod
 from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band

@@ -1137,6 +1137,7 @@ def blend_core_representatives(
             zs_b=zs_b,
         ),
         list(frag_a.free_axes),
+        mults_a=mults_a,
     )
 
     def _build_finite(weight: float) -> Atoms | None:
@@ -1184,6 +1185,7 @@ def _project_aligned_reps_to_free_manifold(
     reps_a: Sequence[int],
     aligned_b_reps: np.ndarray,
     free_axes: Sequence[Sequence[Sequence[float]]],
+    mults_a: Sequence[int] | None = None,
 ) -> np.ndarray:
     """Project matched Parent-B AU targets onto Parent-A's exact Wyckoff free subspace."""
     com_a = pos_a.mean(axis=0)
@@ -1200,7 +1202,14 @@ def _project_aligned_reps_to_free_manifold(
             rb_vec = aligned_b_reps[k] - com_a
             ra_proj = float(np.dot(ra_vec, e_hat))
             fixed_perp = ra_vec - ra_proj * e_hat
-            if np.linalg.norm(fixed_perp) < 1e-6 and abs(ra_proj) > 1e-8:
+            is_polar_site = (
+                mults_a is not None and k < len(mults_a) and int(mults_a[k]) <= 1
+            )
+            if (
+                not is_polar_site
+                and np.linalg.norm(fixed_perp) < 1e-6
+                and abs(ra_proj) > 1e-8
+            ):
                 sgn = 1.0 if ra_proj >= 0.0 else -1.0
                 target_proj = sgn * float(np.linalg.norm(rb_vec))
             else:

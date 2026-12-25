@@ -26,7 +26,6 @@ from scgo.metadata.db_stamp import is_scgo_db
 from scgo.metadata.run_dir import load_run_dir_record, resolve_run_id_from_db_path
 from scgo.utils.helpers import get_cluster_formula, get_composition_counts
 from scgo.utils.logging import get_logger
-from scgo.utils.messages import COULD_NOT_RESOLVE_RUN_ID_FOR_DATABASE
 from scgo.utils.validation import validate_safe_path_segment
 
 if TYPE_CHECKING:
@@ -230,10 +229,17 @@ def discover_db_files(
         for reg_path in registry_files_all:
             try:
                 reg_resolved = reg_path.resolve()
-            except OSError:
+                rel_parts = reg_resolved.relative_to(root_resolved).parts
+            except (OSError, ValueError):
                 continue
-            if not reg_resolved.is_relative_to(root_resolved):
-                continue
+            if not nested_under_run:
+                if len(rel_parts) != 2:
+                    continue
+                if run_id is not None:
+                    if rel_parts[0] != run_id:
+                        continue
+                elif not rel_parts[0].startswith("run_"):
+                    continue
             seen_glob.add(str(reg_resolved))
             registry_files.append(reg_path)
         logger.debug("Registry found %d databases", len(registry_files))
@@ -333,7 +339,7 @@ def annotate_db_paths_with_run(
         run_id = resolve_run_id_from_db_path(db_path_str, base_dir=base_s)
         if not run_id:
             logger.warning(
-                COULD_NOT_RESOLVE_RUN_ID_FOR_DATABASE,
+                "Could not resolve run_id for database %s under %s",
                 db_path_str,
                 base_s,
             )

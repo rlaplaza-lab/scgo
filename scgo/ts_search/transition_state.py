@@ -23,7 +23,6 @@ from ase.calculators.calculator import (
 )
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms, FixBondLengths
-from ase.geometry import find_mic
 from ase.io import read
 from ase.io.formats import UnknownFileTypeError
 from ase.mep import NEB
@@ -84,14 +83,18 @@ from scgo.system_types import (
     normalize_cluster_adsorbate_target_mode,
 )
 from scgo.ts_search.neb_endpoints import (
+    _align_fixbondlengths_to_reactant,
     apply_endpoint_constraints_to_band,
     prepare_neb_endpoints,
 )
 from scgo.ts_search.neb_surface import (
+    _LATTICE_SCORE_TIE_A,
     HESSIAN_MAX_MOBILE,
     _bond_edge_set,
     _cell_array,
+    _central_band_tangent,
     _compact_bonded_positions,
+    _effective_mic_pbc,
     _has_periodic_bonded_component,
     _inplane_lattice_shifts,
     _inplane_periodic_axes,
@@ -119,14 +122,16 @@ from scgo.utils.comparators import (
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
+    find_mic_fast,
     pairwise_distances,
+    rotation_matrix_a_to_b,
+    triu_indices_cached,
     unwrap_fragment_positions,
 )
 from scgo.utils.geometry_math import (
     kabsch_rotation as _kabsch_rotation,
 )
 from scgo.utils.helpers import (
-    auto_niter_ts,
     copy_atoms,
     extract_energy_from_atoms,
     extract_fixatoms_indices,
@@ -143,6 +148,7 @@ from scgo.utils.logging import (
 )
 from scgo.utils.output_paths import _validate_path_segment
 from scgo.utils.phase_logging import format_count_of
+from scgo.utils.search_budget import auto_niter_ts
 from scgo.utils.timing_report import (
     build_timing_payload,
     log_timing_summary,
@@ -188,6 +194,8 @@ _HESSIAN_RECOVERABLE_ERRORS: tuple[type[Exception], ...] = (
 _NEB_STAGE1_ASE_MIN_FMAX: float = 0.15
 _NEB_STAGE1_TORCHSIM_MIN_FMAX: float = 0.30
 _NEB_STAGE1_TORCHSIM_MAX_STEPS_CAP: int = 200
+_FROZEN_CORE_POLISH_STEPS: int = 80
+_IDPP_STERIC_CLASH_FACTOR: float = 0.55
 
 
 class _Unset(Enum):
@@ -361,11 +369,6 @@ def _make_neb_hessian_evaluators(
     return _force_fn, _hessian_fn
 
 
-# Lattice-image ranking compares the max atom displacement first. RMS breaks
-# a tie only when the maxima agree inside this tolerance, so a 1e-15 Å
-# rounding difference cannot flip the chosen cell.
-_LATTICE_SCORE_TIE_A: float = 1e-8
-
 TS_MECHANISM_FLOAT_KEYS: tuple[str, ...] = (
     "endpoint_core_rms",
     "endpoint_ads_hop",
@@ -446,21 +449,43 @@ def attach_singlepoint_from_relax_output(
     set_tags(atoms, potential_energy=energy_f, raw_score=-energy_f)
 
 
-def _image_potential_energy(atoms: Atoms) -> float:
-    """Return image energy from calculator or cached metadata.
+def compute_ts_statistics(
+    ts_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute consistent success/convergence/barrier statistics."""
+    successful = [r for r in ts_results if r.get("status") == "success"]
+    barriers = [
+        float(r["barrier_height"])
+        for r in successful
+        if r.get("barrier_height") is not None
+        and math.isfinite(float(r["barrier_height"]))
+    ]
+    n_ok = len(successful)
+    return {
+        "total_ts_found": n_ok,
+        "converged_ts": sum(1 for r in successful if r.get("neb_converged")),
+        "successful_ts": n_ok,
+        "min_barrier": float(min(barriers)) if barriers else None,
+        "max_barrier": float(max(barriers)) if barriers else None,
+        "avg_barrier": float(sum(barriers) / len(barriers)) if barriers else None,
+    }
 
-    After an ASE optimizer ``step()``, ``SinglePointCalculator`` raises
-    ``PropertyNotImplementedError`` because positions changed. Metadata written
-    by :func:`attach_singlepoint_from_relax_output` remains valid for that
-    pre-step geometry; callers should refresh PES after the final step when
-    possible so positions and energies stay consistent.
+
+def _image_potential_energy(atoms: Atoms) -> float:
+    """Return image energy from attached calculator, or cached metadata when detached.
+
+    A stale or incomplete attached calculator (e.g. a ``SinglePointCalculator``
+    invalidated by a geometry change) fails closed with ``SCGORuntimeError``
+    rather than silently returning stale metadata tags.
     """
     if atoms.calc is not None:
-        with contextlib.suppress(
-            PropertyNotImplementedError,
-            AttributeError,
-        ):
+        try:
             return float(atoms.get_potential_energy())
+        except (PropertyNotImplementedError, AttributeError) as exc:
+            raise SCGORuntimeError(
+                'The property "energy" is not available on NEB image calculator '
+                "(calculator results are missing or stale for the current geometry)."
+            ) from exc
     stored = get_tag(atoms, "potential_energy", default=None)
     if stored is not None:
         return float(stored)
@@ -664,32 +689,22 @@ def calculate_structure_similarity(
     return _scored(comparator, atoms1_cmp, atoms2_cmp)
 
 
-def _local_distance_fingerprints(atoms: Atoms) -> np.ndarray:
+def _local_distance_fingerprints(
+    atoms: Atoms,
+    *,
+    cell: np.ndarray | None = None,
+    pbc: np.ndarray | list[bool] | None = None,
+) -> np.ndarray:
     """Return per-atom sorted distance fingerprint (shape: n_atoms x (n_atoms-1)).
 
-    The fingerprint is used only for robust endpoint atom matching and is
-    intentionally simple and deterministic (no RNG).
+    When ``cell`` and ``pbc`` are provided, uses minimum-image distances.
     """
     pos = atoms.get_positions()
     n = len(atoms)
     if n < 2:
         return np.zeros((n, 0), dtype=float)
-    d = pairwise_distances(pos, use_mic=False)
-    d.sort(axis=1)
-    return d[:, 1:]
-
-
-def _local_distance_fingerprints_mic(
-    atoms: Atoms,
-    cell: np.ndarray,
-    pbc: np.ndarray | list[bool],
-) -> np.ndarray:
-    """MIC-aware distance fingerprints for periodic endpoint matching."""
-    pos = atoms.get_positions()
-    n = len(atoms)
-    if n < 2:
-        return np.zeros((n, 0), dtype=float)
-    d = pairwise_distances(pos, cell=cell, pbc=pbc, use_mic=True)
+    use_mic = cell is not None and pbc is not None
+    d = pairwise_distances(pos, cell=cell, pbc=pbc, use_mic=use_mic)
     d.sort(axis=1)
     return d[:, 1:]
 
@@ -705,45 +720,64 @@ def _mic_matching_context(
     return _cell_array(reactant.cell), _pbc_for_mic_alignment(reactant.pbc)
 
 
+def _hungarian_per_species(
+    nums1: np.ndarray,
+    nums2: np.ndarray,
+    cost_fn: Callable[[list[int], list[int]], np.ndarray],
+    *,
+    indices: Sequence[int] | None = None,
+    error_prefix: str = "endpoint match",
+) -> tuple[list[int], float]:
+    """Solve per-species ``linear_sum_assignment`` on ``indices`` (default all)."""
+    n = len(nums1)
+    if len(nums2) != n:
+        raise SCGOValidationError(f"{error_prefix}: length mismatch")
+    active = list(range(n)) if indices is None else [int(i) for i in indices]
+    mapping = list(range(n))
+    total = 0.0
+    for z in sorted({int(nums1[i]) for i in active}):
+        idx1 = [i for i in active if int(nums1[i]) == z]
+        idx2 = [i for i in active if int(nums2[i]) == z]
+        if len(idx1) != len(idx2):
+            raise SCGOValidationError(f"{error_prefix}: composition mismatch")
+        cost = cost_fn(idx1, idx2)
+        rows, cols = linear_sum_assignment(cost)
+        for ri, ci in zip(rows, cols, strict=True):
+            mapping[idx1[ri]] = idx2[ci]
+            total += float(cost[ri, ci])
+    return mapping, total
+
+
 def _match_atoms_by_fingerprint(
     a1: Atoms,
     a2: Atoms,
     *,
     mic_cell: np.ndarray | None = None,
     mic_pbc: np.ndarray | list[bool] | None = None,
+    fp1: np.ndarray | None = None,
+    fp2: np.ndarray | None = None,
 ) -> list[int]:
-    """Return mapping such that mapped_idx[i] is index in `a2` matching atom i in `a1`.
-
-    Uses per-atom local-distance fingerprints and the Hungarian algorithm to
-    obtain a permutation that is robust to rotations and permutations.
-    When ``mic_cell`` and ``mic_pbc`` are set, fingerprints use minimum-image
-    distances (required for slab endpoints near periodic boundaries).
-    """
+    """Return mapping such that mapped_idx[i] is index in ``a2`` matching atom i in ``a1``."""
     if len(a1) != len(a2):
         raise SCGOValidationError("Atoms objects have different lengths")
-
-    mapping = [-1] * len(a1)
-    if mic_cell is not None and mic_pbc is not None:
-        fp1_all = _local_distance_fingerprints_mic(a1, mic_cell, mic_pbc)
-        fp2_all = _local_distance_fingerprints_mic(a2, mic_cell, mic_pbc)
-    else:
-        fp1_all = _local_distance_fingerprints(a1)
-        fp2_all = _local_distance_fingerprints(a2)
-    # Match separately for each atomic number (handles mixed-species clusters)
-    for z in sorted(set(a1.numbers.tolist())):
-        idx1 = [i for i, x in enumerate(a1.numbers) if x == z]
-        idx2 = [i for i, x in enumerate(a2.numbers) if x == z]
-        if len(idx1) != len(idx2):
-            raise SCGOValidationError("Composition mismatch during endpoint matching")
-
-        fp1 = fp1_all[idx1]
-        fp2 = fp2_all[idx2]
-        # Cost = L2 distance between fingerprints
-        cost = np.linalg.norm(fp1[:, None, :] - fp2[None, :, :], axis=2)
-        r, c = linear_sum_assignment(cost)
-        for ri, ci in zip(r, c, strict=True):
-            mapping[idx1[ri]] = idx2[ci]
-
+    fp1_all = (
+        fp1
+        if fp1 is not None
+        else _local_distance_fingerprints(a1, cell=mic_cell, pbc=mic_pbc)
+    )
+    fp2_all = (
+        fp2
+        if fp2 is not None
+        else _local_distance_fingerprints(a2, cell=mic_cell, pbc=mic_pbc)
+    )
+    mapping, _total = _hungarian_per_species(
+        a1.numbers,
+        a2.numbers,
+        lambda idx1, idx2: np.linalg.norm(
+            fp1_all[idx1][:, None, :] - fp2_all[idx2][None, :, :], axis=2
+        ),
+        error_prefix="Composition mismatch during endpoint matching",
+    )
     return mapping
 
 
@@ -755,33 +789,21 @@ def _hungarian_species_order(
     *,
     squared: bool,
 ) -> tuple[np.ndarray, float]:
-    """Map each atom of ``pos1`` onto ``pos2`` within each element.
-
-    ``squared`` uses the sum of squared Cartesian distances, which makes a
-    rigid translation of identical atoms a unique optimum. The sum of bare
-    distances ties for a homonuclear dimer, and the solver may then swap the
-    endpoints.
-    """
+    """Map each atom of ``pos1`` onto ``pos2`` within each element."""
     if len(pos1) != len(pos2):
         raise SCGOValidationError("spatial block match: length mismatch")
-    mapping = [-1] * len(pos1)
-    total = 0.0
-    for z in sorted(set(nums1.tolist())):
-        idx1 = [i for i, x in enumerate(nums1) if int(x) == int(z)]
-        idx2 = [i for i, x in enumerate(nums2) if int(x) == int(z)]
-        if len(idx1) != len(idx2):
-            raise SCGOValidationError("spatial block match: composition mismatch")
+
+    def _cost(idx1: list[int], idx2: list[int]) -> np.ndarray:
         delta = pos1[idx1][:, None, :] - pos2[idx2][None, :, :]
-        if squared:
-            cost = np.sum(delta * delta, axis=-1)
-        else:
-            cost = np.linalg.norm(delta, axis=-1)
-        rows, cols = linear_sum_assignment(cost)
-        for ri, ci in zip(rows, cols, strict=True):
-            mapping[idx1[ri]] = idx2[ci]
-            total += float(cost[ri, ci])
-    if any(slot < 0 for slot in mapping):
-        raise SCGOValidationError("spatial block match: incomplete assignment")
+        return (
+            np.sum(delta * delta, axis=-1)
+            if squared
+            else np.linalg.norm(delta, axis=-1)
+        )
+
+    mapping, total = _hungarian_per_species(
+        nums1, nums2, _cost, error_prefix="spatial block match"
+    )
     return np.asarray(mapping, dtype=int), total
 
 
@@ -793,6 +815,8 @@ def _permute_atoms_block_to_match(
     mic_pbc: np.ndarray | list[bool] | None = None,
     method: str = "fingerprint",
     max_lattice_shift: int = 1,
+    fp1: np.ndarray | None = None,
+    fp2: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return (positions, atomic_numbers) for a2_block permuted to match a1_block.
 
@@ -813,7 +837,7 @@ def _permute_atoms_block_to_match(
     if method != "fingerprint":
         raise SCGOValidationError(f"Unknown block permute method: {method!r}")
     mapping = _match_atoms_by_fingerprint(
-        a1_block, a2_block, mic_cell=mic_cell, mic_pbc=mic_pbc
+        a1_block, a2_block, mic_cell=mic_cell, mic_pbc=mic_pbc, fp1=fp1, fp2=fp2
     )
     pos2 = a2_block.get_positions()
     nums2 = a2_block.numbers
@@ -855,27 +879,18 @@ def _permute_atoms_block_spatially(
         # Percolating 2D periodic slab layers cannot be unwrapped into one finite
         # molecule; match each species by squared minimum-image distance and place
         # each matched atom on the nearest periodic image to its reactant site.
-        mapping = [-1] * len(pos1)
-        matched_pos = np.empty_like(pos1)
-        for z in sorted(set(nums1.tolist())):
-            idx1 = [i for i, x in enumerate(nums1) if int(x) == int(z)]
-            idx2 = [i for i, x in enumerate(nums2) if int(x) == int(z)]
-            if len(idx1) != len(idx2):
-                raise SCGOValidationError("spatial block match: composition mismatch")
-            raw_delta = pos2[idx2][None, :, :] - pos1[idx1][:, None, :]
-            mic_flat, _ = find_mic(raw_delta.reshape(-1, 3), mic_cell, mic_pbc)
-            mic_delta = np.asarray(mic_flat, dtype=float).reshape(
-                len(idx1), len(idx2), 3
+        def _mic_sq_cost(idx1: list[int], idx2: list[int]) -> np.ndarray:
+            d = pairwise_distances(
+                pos1[idx1], pos2[idx2], cell=mic_cell, pbc=mic_pbc, use_mic=True
             )
-            cost = np.sum(mic_delta * mic_delta, axis=-1)
-            rows, cols = linear_sum_assignment(cost)
-            for ri, ci in zip(rows, cols, strict=True):
-                g_i = idx1[ri]
-                g_j = idx2[ci]
-                mapping[g_i] = g_j
-                matched_pos[g_i] = pos1[g_i] + mic_delta[ri, ci]
+            return d * d
+
+        mapping, _total = _hungarian_per_species(
+            nums1, nums2, _mic_sq_cost, error_prefix="spatial block match"
+        )
         order_arr = np.asarray(mapping, dtype=int)
-        return matched_pos, nums2[order_arr], no_shift
+        mic_win, _ = find_mic_fast(pos2[order_arr] - pos1, mic_cell, mic_pbc)
+        return pos1 + np.asarray(mic_win, dtype=float), nums2[order_arr], no_shift
 
     pos2 = _compact_bonded_positions(a2_block, pbc=mic_pbc)
     axis_a, axis_b = _inplane_periodic_axes(mic_pbc)
@@ -958,36 +973,21 @@ def _match_adsorbate_fragments_by_com(
                 continue
             dlt = p_pos[ps].mean(axis=0) - r_coms[i]
             if mic_cell is not None and mic_pbc is not None and bool(np.any(mic_pbc)):
-                dlt, _ = find_mic(dlt.reshape(1, 3), mic_cell, mic_pbc)
+                dlt, _ = find_mic_fast(dlt.reshape(1, 3), mic_cell, mic_pbc)
                 dlt = np.asarray(dlt, dtype=float).reshape(3)
             cost[i, j] = float(np.linalg.norm(dlt))
 
-    if not np.isfinite(cost).any():
-        # Composition/length mismatch across fragments: whole-block fallback.
-        logger.warning(
-            "Adsorbate fragment COM matching found no compatible fragment pairs "
-            "(lengths=%s); falling back to whole-block permutation",
-            fragment_lengths,
-        )
-        return _permute_atoms_block_to_match(
-            a1_ads, a2_ads, mic_cell=mic_cell, mic_pbc=mic_pbc
-        )
-
     try:
+        if not np.isfinite(cost).any():
+            raise ValueError("no compatible fragment pairs")
         rows, cols = linear_sum_assignment(cost)
-    except ValueError:
+        if not np.isfinite(cost[rows, cols]).all():
+            raise ValueError("non-finite assignment cost")
+    except ValueError as exc:
         logger.warning(
-            "Adsorbate fragment COM assignment infeasible (lengths=%s); "
+            "Adsorbate fragment COM matching infeasible (%s; lengths=%s); "
             "falling back to whole-block permutation",
-            fragment_lengths,
-        )
-        return _permute_atoms_block_to_match(
-            a1_ads, a2_ads, mic_cell=mic_cell, mic_pbc=mic_pbc
-        )
-    if not np.isfinite(cost[rows, cols]).all():
-        logger.warning(
-            "Adsorbate fragment COM assignment produced non-finite cost (lengths=%s); "
-            "falling back to whole-block permutation",
+            exc,
             fragment_lengths,
         )
         return _permute_atoms_block_to_match(
@@ -1160,7 +1160,7 @@ def _remove_anchor_origin_shift(
     out = np.asarray(pos, dtype=float).copy()
     if not np.any(anchor_mask):
         return out
-    disp_mic, _ = find_mic(out[anchor_mask] - ref_pos[anchor_mask], cell=cell, pbc=pbc)
+    disp_mic, _ = find_mic_fast(out[anchor_mask] - ref_pos[anchor_mask], cell, pbc)
     origin = np.mean(np.asarray(disp_mic, dtype=float), axis=0)
     out = out - origin
     out[anchor_mask] = ref_pos[anchor_mask]
@@ -1188,7 +1188,7 @@ def _shared_image_candidates(
     if max_shift >= 1 and idx:
         index = np.asarray(idx, dtype=int)
         disp = prod_pos[index] - ref_pos[index]
-        mic, _ = find_mic(disp, cell=cell, pbc=pbc)
+        mic, _ = find_mic_fast(disp, cell, pbc)
         wrap = disp - np.asarray(mic, dtype=float)
         for vector in wrap:
             shifts.append(-np.asarray(vector, dtype=float))
@@ -1223,7 +1223,7 @@ def _collective_mobile_lattice_snap(
     for comp in components:
         if len(comp) < 2:
             index = np.asarray(comp, dtype=int)
-            disp_mic, _ = find_mic(out[index] - ref_pos[index], cell=cell, pbc=pbc)
+            disp_mic, _ = find_mic_fast(out[index] - ref_pos[index], cell, pbc)
             out[index] = ref_pos[index] + np.asarray(disp_mic, dtype=float)
             continue
         if not enable_cell_remap:
@@ -1303,26 +1303,23 @@ def _rematch_surface_same_species(
         return out
     nums = np.asarray(reactant.numbers, dtype=int)
     ref_pos = reactant.get_positions()
-    for z in np.unique(nums[idxs]):
-        z_idxs = [i for i in idxs if int(nums[i]) == int(z)]
-        n_z = len(z_idxs)
-        if n_z < 2:
-            continue
-        p_ref = ref_pos[z_idxs]
-        p_cur = out[z_idxs]
-        raw_diff = p_cur[None, :, :] - p_ref[:, None, :]
-        if use_mic_cost:
-            dv, _ = find_mic(raw_diff.reshape(-1, 3), cell=cell, pbc=pbc_mic)
-            diff = np.asarray(dv, dtype=float).reshape(n_z, n_z, 3)
-        else:
-            diff = raw_diff
-        cost = np.einsum("ijk,ijk->ij", diff, diff)
-        _ri, ci = linear_sum_assignment(cost)
-        reordered = p_cur[ci]
-        if wrap_periodic_sheet:
-            dv_win, _ = find_mic(reordered - p_ref, cell=cell, pbc=pbc_mic)
-            reordered = p_ref + np.asarray(dv_win, dtype=float)
-        out[z_idxs] = reordered
+
+    def _cost(idx1: list[int], idx2: list[int]) -> np.ndarray:
+        if len(idx1) < 2:
+            return np.zeros((len(idx1), len(idx2)), dtype=float)
+        d = pairwise_distances(
+            ref_pos[idx1], out[idx2], cell=cell, pbc=pbc_mic, use_mic=use_mic_cost
+        )
+        return d * d
+
+    mapping, _total = _hungarian_per_species(
+        nums, nums, _cost, indices=idxs, error_prefix="surface rematch"
+    )
+    reordered = out[[mapping[i] for i in idxs]]
+    if wrap_periodic_sheet:
+        dv_win, _ = find_mic_fast(reordered - ref_pos[idxs], cell, pbc_mic)
+        reordered = ref_pos[idxs] + np.asarray(dv_win, dtype=float)
+    out[idxs] = reordered
     return out
 
 
@@ -1637,6 +1634,7 @@ def _rematch_gas_core_and_kabsch(
     nums_j: np.ndarray,
     *,
     n_core: int,
+    include_fingerprint_seed: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Chirality-aware (``det R in {+1, -1}``) squared-L2 Hungarian + SO(3) Kabsch fixed-point alignment."""
     n_core = max(0, int(n_core))
@@ -1651,7 +1649,7 @@ def _rematch_gas_core_and_kabsch(
     ref_c = ref_core - c_ref
 
     seed_orders: list[tuple[np.ndarray, np.ndarray]] = [(pos_j.copy(), nums_j.copy())]
-    if n_core >= 2:
+    if include_fingerprint_seed and n_core >= 2:
         fp_core, fp_nums = _permute_atoms_block_to_match(
             Atoms(numbers=nums_i, positions=ref_core),
             Atoms(numbers=nums_j[:n_core], positions=pos_j[:n_core]),
@@ -1725,6 +1723,8 @@ def _overlay_product_core(
     mic_cell: np.ndarray | None,
     mic_pbc: np.ndarray | None,
     max_lattice_shift: int = 1,
+    core_fp_i: np.ndarray | None = None,
+    core_fp_j: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Permute product core onto reactant; Kabsch-overlay gas mobile atoms.
 
@@ -1773,24 +1773,29 @@ def _overlay_product_core(
         core_j,
         mic_cell=mic_cell,
         mic_pbc=mic_pbc,
+        fp1=core_fp_i,
+        fp2=core_fp_j,
     )
     pos_j[i0:i1] = matched_core
     nums_j[i0:i1] = matched_nums
     pos_j = _align_product_kabsch_to_reactant(
         atoms_i, pos_j, n_slab=0, n_core_mobile=n_core
     )
-    return _rematch_gas_core_and_kabsch(atoms_i, pos_j, nums_j, n_core=n_core)
+    return _rematch_gas_core_and_kabsch(
+        atoms_i,
+        pos_j,
+        nums_j,
+        n_core=n_core,
+        include_fingerprint_seed=(mic_cell is not None and mic_pbc is not None),
+    )
 
 
 def _pair_mic_context(
-    atoms: Atoms, use_mic: bool
+    atoms: Atoms, use_mic: bool, *, n_slab: int = 0
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
     """Return ``(cell, pbc)`` for MIC pair gates, or ``(None, None)``."""
     if use_mic and bool(np.any(atoms.pbc)):
-        return (
-            np.asarray(atoms.cell.array, dtype=float),
-            np.asarray(atoms.pbc, dtype=bool),
-        )
+        return _cell_array(atoms.cell), _effective_mic_pbc(atoms, n_slab=n_slab)
     return None, None
 
 
@@ -1805,6 +1810,7 @@ def _pair_overlay_metrics(
     max_lattice_shift: int = 1,
     compute_ads_hop: bool = True,
     overlay_fn: Callable[..., tuple[np.ndarray, np.ndarray]] = _overlay_product_core,
+    fp_cache: dict[tuple[int, int, int], np.ndarray] | None = None,
 ) -> tuple[float, float]:
     """``(core_rms, ads_hop)`` from ONE shared product-core overlay."""
     n_slab = max(0, int(n_slab))
@@ -1823,8 +1829,26 @@ def _pair_overlay_metrics(
     else:
         n_ads = max(0, n_atoms - n_slab - n_core)
 
-    mic_cell, mic_pbc = _pair_mic_context(atoms_i, use_mic)
+    mic_cell, mic_pbc = _pair_mic_context(atoms_i, use_mic, n_slab=n_slab)
     pos_i = np.asarray(atoms_i.get_positions(), dtype=float)
+    overlay_extra: dict[str, Any] = {}
+    if (
+        fp_cache is not None
+        and overlay_fn is _overlay_product_core
+        and n_slab == 0
+        and n_core > 0
+        and n_core <= n_atoms
+    ):
+        for tag_key, src_atoms in (("core_fp_i", atoms_i), ("core_fp_j", atoms_j)):
+            ck = (id(src_atoms), 0, n_core)
+            cached_fp = fp_cache.get(ck)
+            if cached_fp is None:
+                cached_fp = _local_distance_fingerprints(
+                    src_atoms[:n_core], cell=mic_cell, pbc=mic_pbc
+                )
+                fp_cache[ck] = cached_fp
+            overlay_extra[tag_key] = cached_fp
+
     pos_j, nums_j = overlay_fn(
         atoms_i,
         np.asarray(atoms_j.get_positions(), dtype=float),
@@ -1834,11 +1858,12 @@ def _pair_overlay_metrics(
         mic_cell=mic_cell,
         mic_pbc=mic_pbc,
         max_lattice_shift=max_lattice_shift,
+        **overlay_extra,
     )
 
     def _mic_norms(dlt: np.ndarray) -> np.ndarray:
         if mic_cell is not None and mic_pbc is not None:
-            dlt, _ = find_mic(dlt, mic_cell, mic_pbc)
+            dlt, _ = find_mic_fast(dlt, mic_cell, mic_pbc)
         return np.linalg.norm(dlt, axis=1)
 
     core_rms = 0.0
@@ -1863,11 +1888,21 @@ def _pair_overlay_metrics(
             cell=atoms_i.cell,
             pbc=atoms_i.pbc,
         )
+        ads_fp_i: np.ndarray | None = None
+        if fp_cache is not None:
+            ak = (id(atoms_i), a0, a1)
+            ads_fp_i = fp_cache.get(ak)
+            if ads_fp_i is None:
+                ads_fp_i = _local_distance_fingerprints(
+                    ads_i, cell=mic_cell, pbc=mic_pbc
+                )
+                fp_cache[ak] = ads_fp_i
         matched_ads, _matched_ads_nums = _permute_atoms_block_to_match(
             ads_i,
             ads_j,
             mic_cell=mic_cell,
             mic_pbc=mic_pbc,
+            fp1=ads_fp_i,
         )
         hop = _mic_norms(matched_ads - pos_i[a0:a1])
         ads_hop = float(np.max(hop))
@@ -1919,7 +1954,7 @@ def align_and_polish_frozen_core_pair(
     ref_pos = np.asarray(react_ep.get_positions(), dtype=float)
     dlt = pos_j[i0:i1] - ref_pos[i0:i1]
     if mic_cell is not None and mic_pbc is not None:
-        dlt, _ = find_mic(dlt, mic_cell, mic_pbc)
+        dlt, _ = find_mic_fast(dlt, mic_cell, mic_pbc)
     core_rms = float(np.sqrt(np.mean(np.sum(dlt * dlt, axis=1))))
 
     fixed_slab = (
@@ -1945,7 +1980,9 @@ def align_and_polish_frozen_core_pair(
 
     if relaxer is not None:
         _clear_cached_energy_tags(prod_ep)
-        [(ep_energy, ep_relaxed)] = relaxer.relax_batch([prod_ep], steps=80)
+        [(ep_energy, ep_relaxed)] = relaxer.relax_batch(
+            [prod_ep], steps=_FROZEN_CORE_POLISH_STEPS
+        )
         if not math.isfinite(float(ep_energy)):
             raise SCGOValidationError(
                 f"Frozen-core product relaxation produced non-finite energy ({ep_energy})"
@@ -1963,7 +2000,7 @@ def align_and_polish_frozen_core_pair(
                 calculator,
                 FIRE,
                 fmax=float(neb_cfg.neb_fmax),
-                steps=80,
+                steps=_FROZEN_CORE_POLISH_STEPS,
                 center_after_relax=False,
                 preserve_frame=True,
             )
@@ -2027,19 +2064,6 @@ def _kabsch_row_rotation(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     return _kabsch_rotation(dst_a, src_a).T
 
 
-def _row_rotation_aligning_directions(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    """Minimal rotation ``R`` with ``src @ R ≈ dst`` (no twist about the axis)."""
-    a = np.asarray(src, dtype=float).reshape(3)
-    b = np.asarray(dst, dtype=float).reshape(3)
-    na = float(np.linalg.norm(a))
-    nb = float(np.linalg.norm(b))
-    if na < 1e-12 or nb < 1e-12:
-        return np.eye(3)
-    # align_vectors: R.apply(a) ≈ b  =>  a @ R.as_matrix().T ≈ b for row vectors.
-    rot, _rssd = Rotation.align_vectors(b.reshape(1, 3), a.reshape(1, 3))
-    return rot.as_matrix().T
-
-
 def _anchor_centered_points_are_collinear(
     centered: np.ndarray, *, tol: float = 1e-8
 ) -> bool:
@@ -2093,7 +2117,7 @@ def _min_distance_to_support(
         1, 3
     )
     if mic and cell is not None and pbc is not None and bool(np.any(pbc)):
-        dlt, _ = find_mic(dlt, cell, pbc)
+        dlt, _ = find_mic_fast(dlt, cell, pbc)
     return float(np.linalg.norm(dlt, axis=1).min())
 
 
@@ -2156,7 +2180,7 @@ def _fragment_pose_rotation(
         norms = np.linalg.norm(src_c, axis=1)
         norms[anchor_row] = -1.0
         far = int(np.argmax(norms))
-        return _row_rotation_aligning_directions(src_c[far], dst_c[far])
+        return rotation_matrix_a_to_b(src_c[far], dst_c[far]).T
     return _kabsch_row_rotation(src_c, dst_c)
 
 
@@ -2291,7 +2315,7 @@ def resolve_neb_band_params(
         )
         if dlt.size > 0:
             if mic and bool(np.any(reactant.pbc)):
-                dlt_mic, _ = find_mic(
+                dlt_mic, _ = find_mic_fast(
                     dlt,
                     _cell_array(reactant.cell),
                     _pbc_for_mic_alignment(reactant.pbc),
@@ -2483,10 +2507,10 @@ def _slerp_rigid_fragment_about_com(
     slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([np.eye(3), rot])))
     d_com = com_p - com_r
     if mic and atoms_has_periodic_cell(images[0]):
-        d_com_mic, _ = find_mic(
+        d_com_mic, _ = find_mic_fast(
             d_com.reshape(1, 3),
-            cell=_cell_array(images[0].cell),
-            pbc=np.asarray(images[0].pbc, dtype=bool),
+            _cell_array(images[0].cell),
+            np.asarray(images[0].pbc, dtype=bool),
         )
         d_com = np.asarray(d_com_mic, dtype=float).reshape(3)
     n_img = len(images)
@@ -2538,6 +2562,35 @@ def _restore_agreed_fixbondlengths_on_subset(
             product_pos=p_pos,
             mic=eff_com_mic,
         )
+
+
+def _minimally_rigid_scaffold_edges(
+    members: Sequence[int], positions: np.ndarray
+) -> list[tuple[int, int]]:
+    """Return a minimally rigid 3D trilateration edge set (3n-6 edges for n >= 4)."""
+    idx = [int(m) for m in members]
+    n = len(idx)
+    if n <= 4:
+        return [(idx[a], idx[b]) for a in range(n) for b in range(a + 1, n)]
+    pts = np.asarray(positions, dtype=float)[idx]
+    a1 = int(np.argmax(np.linalg.norm(pts - pts[0], axis=1))) or 1
+    v01 = pts[a1] - pts[0]
+    areas = np.linalg.norm(np.cross(pts - pts[0], v01), axis=1)
+    areas[[0, a1]] = -1.0
+    a2 = int(np.argmax(areas))
+    vols = np.abs((pts - pts[0]) @ np.cross(v01, pts[a2] - pts[0]))
+    vols[[0, a1, a2]] = -1.0
+    core_local = (0, a1, a2, int(np.argmax(vols)))
+    core = [idx[k] for k in core_local]
+    edges = [(core[i], core[j]) for i in range(4) for j in range(i + 1, 4)]
+    core_set = set(core_local)
+    edges.extend(
+        (anc, g_i)
+        for loc_i, g_i in enumerate(idx)
+        if loc_i not in core_set
+        for anc in core[:3]
+    )
+    return edges
 
 
 def _apply_rigid_adsorbate_pose_interpolation(
@@ -2606,9 +2659,7 @@ def _apply_rigid_adsorbate_pose_interpolation(
     if method == "idpp" and rigid_specs:
         rigid_edges: list[tuple[int, int]] = list(agreed_bond_pairs)
         for members, _anchor in rigid_specs:
-            for a_i in range(len(members)):
-                for b_i in range(a_i + 1, len(members)):
-                    rigid_edges.append((int(members[a_i]), int(members[b_i])))
+            rigid_edges.extend(_minimally_rigid_scaffold_edges(members, r_pos))
         rigid_edges = sorted({(min(a, b), max(a, b)) for a, b in rigid_edges if a != b})
         fixed_set = set(fixed_global_indices or ())
         work_imgs = [img.copy() for img in images]
@@ -2619,9 +2670,14 @@ def _apply_rigid_adsorbate_pose_interpolation(
             work_cons.append(FixBondLengths(rigid_edges))
         for w_img in work_imgs:
             w_img.set_constraint([copy(c) for c in work_cons])
-        neb_refine = NEB(work_imgs, method=DEFAULT_NEB_TANGENT_METHOD)
+        neb_refine = _ConstrainedNEB(work_imgs, method=DEFAULT_NEB_TANGENT_METHOD)
         idpp_interpolate(
-            images=neb_refine, traj=None, log=None, mic=mic, fmax=0.1, steps=60
+            images=neb_refine,
+            traj=None,
+            log=None,
+            mic=mic,
+            fmax=0.1,
+            steps=60,
         )
         for k in range(1, len(images) - 1):
             new_p = neb_refine.images[k].get_positions()
@@ -2845,6 +2901,11 @@ def interpolate_path(
         n_atom = len(a1_copy)
         surface_pbc = _requires_surface_pbc_alignment(a1_copy, n_slab=n_slab_i)
         mic_cell, mic_pbc = _mic_matching_context(a1_copy, n_slab=n_slab_i)
+        react_edges = (
+            _bond_edge_set(a1_copy, connectivity_factor, use_mic=True)
+            if surface_pbc
+            else None
+        )
         if (
             n_core_mobile is not None
             and n_adsorbate_mobile is not None
@@ -2873,6 +2934,7 @@ def interpolate_path(
                         n_core_mobile=0,
                         allow_symmetry_copies=allow_symmetry_copies,
                         connectivity_factor=connectivity_factor,
+                        react_edges=react_edges,
                     )
                     a2_copy.set_positions(pos_j, apply_constraint=False)
             else:
@@ -2896,6 +2958,7 @@ def interpolate_path(
                         n_core_mobile=n_core_b,
                         allow_symmetry_copies=allow_symmetry_copies,
                         connectivity_factor=connectivity_factor,
+                        react_edges=react_edges,
                         core_only_components=True,
                     )
                 if freeze_core_geometry:
@@ -2930,6 +2993,7 @@ def interpolate_path(
                         a2_copy.get_positions(),
                         mobile_mask=ads_mask,
                         connectivity_factor=connectivity_factor,
+                        react_edges=react_edges,
                     )
                     snapped_pos = _collective_mobile_lattice_snap(
                         a1_copy.get_positions(),
@@ -2961,6 +3025,7 @@ def interpolate_path(
                 n_core_mobile=n_core_mobile,
                 allow_symmetry_copies=allow_symmetry_copies,
                 connectivity_factor=connectivity_factor,
+                react_edges=react_edges,
             )
             if not surface_pbc:
                 n_fit = (
@@ -2990,6 +3055,7 @@ def interpolate_path(
             n_slab=int(n_slab),
             connectivity_factor=connectivity_factor,
             max_lattice_shift=int(neb_surface_max_lattice_shift),
+            react_edges=react_edges,
         )
         moiety_unwrapped = bool(np.any(np.abs(unwrapped - pre_unwrap) > 1e-8))
         moiety_breaks_mic = False
@@ -3019,14 +3085,8 @@ def interpolate_path(
             _clear_cached_energy_tags(a2_copy)
         # Re-align FixBondLengths on a2_copy to reactant's index frame so
         # permuted fragments never carry stale pre-alignment bond pairs.
-        a1_fbl = [c for c in a1_copy.constraints if isinstance(c, FixBondLengths)]
-        if a1_fbl and any(isinstance(c, FixBondLengths) for c in a2_copy.constraints):
-            a2_non_fbl = [
-                deepcopy(c)
-                for c in a2_copy.constraints
-                if not isinstance(c, FixBondLengths)
-            ]
-            a2_copy.set_constraint(a2_non_fbl + [deepcopy(c) for c in a1_fbl])
+        if a1_copy.constraints and a2_copy.constraints:
+            _align_fixbondlengths_to_reactant(a2_copy, a1_copy.constraints)
     else:
         moiety_breaks_mic = False
 
@@ -3149,23 +3209,32 @@ def interpolate_path(
         soft_blmin = build_blmin_from_zs(
             all_zs,
             ratio=min(
-                BLMIN_RATIO_DEFAULT, max(0.55, float(CLASH_HARD_CAP_FACTOR) + 0.15)
+                BLMIN_RATIO_DEFAULT,
+                max(_IDPP_STERIC_CLASH_FACTOR, float(CLASH_HARD_CAP_FACTOR) + 0.15),
             ),
         )
         mob_tags = np.arange(-1, -(len(a1_copy) - n_slab_i) - 1, -1, dtype=int)
-        rigid_groups: list[list[int]] = []
+        rigid_merge_edges: list[tuple[int, int]] = list(agreed_bonds)
         if posed_atoms and adsorbate_fragment_lengths:
             for grp in _adsorbate_fragment_slices(
                 n_slab=n_slab_i,
                 n_core=n_core_i,
                 fragment_lengths=adsorbate_fragment_lengths,
             ):
-                if any(g in posed_atoms for g in grp):
-                    rigid_groups.append(grp)
-        if agreed_bonds:
-            for grp_members in union_find_components_from_edges(agreed_bonds).values():
-                if len(grp_members) >= 2:
-                    rigid_groups.append(sorted(grp_members))
+                if len(grp) >= 2 and any(g in posed_atoms for g in grp):
+                    for k_g in range(len(grp) - 1):
+                        rigid_merge_edges.append((grp[k_g], grp[k_g + 1]))
+        rigid_groups = (
+            [
+                sorted(grp_members)
+                for grp_members in union_find_components_from_edges(
+                    rigid_merge_edges
+                ).values()
+                if len(grp_members) >= 2
+            ]
+            if rigid_merge_edges
+            else []
+        )
         for gid, grp in enumerate(rigid_groups, start=1):
             for g_atom in grp:
                 if g_atom >= n_slab_i:
@@ -3184,7 +3253,9 @@ def interpolate_path(
                     mic=bool(mic),
                     include_slab=(n_slab_i > 0),
                 )
-                if dists.size > 0 and bool(np.any(dists < (ri + rj) * 0.55)):
+                if dists.size > 0 and bool(
+                    np.any(dists < (ri + rj) * _IDPP_STERIC_CLASH_FACTOR)
+                ):
                     p_all = img.get_positions().copy()
                     p_all[n_slab_i:] = project_steric_and_connectivity(
                         p_all[n_slab_i:],
@@ -3258,7 +3329,7 @@ def _mobile_pair_index_plan(
     i_parts: list[np.ndarray] = []
     j_parts: list[np.ndarray] = []
     if n_mob >= 2:
-        mi, mj = np.triu_indices(n_mob, k=1)
+        mi, mj = triu_indices_cached(n_mob)
         i_parts.append(mi + start)
         j_parts.append(mj + start)
     if use_slab:
@@ -3291,7 +3362,7 @@ def _mobile_pair_distances(
     pos = atoms.get_positions()
     dlt = pos[pair_j] - pos[pair_i]
     if mic and np.any(atoms.pbc):
-        dlt, _ = find_mic(
+        dlt, _ = find_mic_fast(
             dlt, _cell_array(atoms.cell), _pbc_for_mic_alignment(atoms.pbc)
         )
     return np.linalg.norm(dlt, axis=1), ri, rj
@@ -3310,7 +3381,7 @@ def _endpoint_mobile_max_displacement(
     if dlt.size == 0:
         return 0.0
     if mic and bool(np.any(reactant.pbc)):
-        dlt, _ = find_mic(
+        dlt, _ = find_mic_fast(
             dlt, _cell_array(reactant.cell), _pbc_for_mic_alignment(reactant.pbc)
         )
     return float(np.linalg.norm(dlt, axis=1).max())
@@ -3576,7 +3647,7 @@ def validate_initial_neb_path(
             pos = img.get_positions()
             dlt = pos[pair_j] - pos[pair_i]
             if use_mic_img and cell_arr is not None and pbc_arr is not None:
-                dlt, _ = find_mic(dlt, cell_arr, pbc_arr)
+                dlt, _ = find_mic_fast(dlt, cell_arr, pbc_arr)
             dists = np.linalg.norm(dlt, axis=1)
             bad = dists < thresh
             if np.any(bad):
@@ -3607,11 +3678,14 @@ def build_validated_neb_band_from_cfg(
     validate_path_fn: Callable[..., None] = validate_initial_neb_path,
 ) -> list[Atoms]:
     """Prepare endpoints, build (or constrain prebuilt) NEB band, and validate geometry."""
-    react_ep, prod_ep = prepare_endpoints_fn(atom_i, atom_j, neb_cfg)
     if prebuilt_band is not None:
         imgs = list(prebuilt_band)
+        if imgs and imgs[-1].info.get("scgo_band_geom_verified"):
+            return imgs
+        react_ep, prod_ep = prepare_endpoints_fn(atom_i, atom_j, neb_cfg)
         apply_endpoint_constraints_to_band(imgs, react_ep, prod_ep)
     else:
+        react_ep, prod_ep = prepare_endpoints_fn(atom_i, atom_j, neb_cfg)
         react_ep, prod_ep = align_polish_fn(
             react_ep, prod_ep, neb_cfg, relaxer=relaxer, calculator=calculator
         )
@@ -3640,6 +3714,8 @@ def build_validated_neb_band_from_cfg(
         freeze_core_geometry=bool(neb_cfg.freeze_core_geometry),
         pair_ads_hop_max=neb_cfg.pair_ads_hop_max,
     )
+    if imgs:
+        imgs[-1].info["scgo_band_geom_verified"] = True
     return imgs
 
 
@@ -4113,19 +4189,9 @@ def classify_cluster_adsorbate_ts_mechanism(
         if arr.shape == (n_total, 3) and np.all(np.isfinite(arr)):
             mode_vec = arr
     if mode_vec is None and 0 < k < len(images) - 1:
-        prev_pos = np.asarray(images[k - 1].get_positions(), dtype=float)
-        curr_pos = np.asarray(images[k].get_positions(), dtype=float)
-        next_pos = np.asarray(images[k + 1].get_positions(), dtype=float)
-        if use_mic and bool(np.any(images[k].pbc)):
-            cell_arr = _cell_array(images[k].cell)
-            dp_plus, _ = find_mic(next_pos - curr_pos, cell=cell_arr, pbc=images[k].pbc)
-            dp_minus, _ = find_mic(
-                curr_pos - prev_pos, cell=cell_arr, pbc=images[k].pbc
-            )
-        else:
-            dp_plus = next_pos - curr_pos
-            dp_minus = curr_pos - prev_pos
-        tau = np.asarray(dp_plus + dp_minus, dtype=float).copy()
+        tau = _central_band_tangent(
+            images, k, use_mic=bool(use_mic), n_slab=n_slab_i
+        ).copy()
         fixed_mask = _fixed_atom_mask(images[k])
         if n_slab_i > 0:
             fixed_mask[: min(n_slab_i, n_total)] = True
@@ -4912,9 +4978,14 @@ def find_transition_state(
             verbosity=verbosity,
         )
         # Keep interpolation unconstrained; constraints are applied during NEB.
+        geom_already_verified = False
         if prebuilt_images is not None:
             images = list(prebuilt_images)
-            apply_endpoint_constraints_to_band(images, atoms1, atoms2)
+            geom_already_verified = bool(
+                images and images[-1].info.get("scgo_band_geom_verified")
+            )
+            if not geom_already_verified:
+                apply_endpoint_constraints_to_band(images, atoms1, atoms2)
         else:
             images = interpolate_path(
                 atoms1,
@@ -4938,17 +5009,21 @@ def find_transition_state(
                 freeze_core_geometry=bool(freeze_core_geometry),
                 verbosity=verbosity,
             )
-        validate_initial_neb_path(
-            images,
-            n_slab=n_slab,
-            mic=neb_interpolation_mic,
-            max_endpoint_mismatch=max_endpoint_mismatch,
-            clash_distance=neb_prescreen_clash_distance,
-            system_type=system_type,
-            n_core_mobile=n_core_mobile,
-            ts_target_mode=ts_target_mode,
-            freeze_core_geometry=bool(freeze_core_geometry),
-            pair_ads_hop_max=pair_ads_hop_max,
+        if not geom_already_verified:
+            validate_initial_neb_path(
+                images,
+                n_slab=n_slab,
+                mic=neb_interpolation_mic,
+                max_endpoint_mismatch=max_endpoint_mismatch,
+                clash_distance=neb_prescreen_clash_distance,
+                system_type=system_type,
+                n_core_mobile=n_core_mobile,
+                ts_target_mode=ts_target_mode,
+                freeze_core_geometry=bool(freeze_core_geometry),
+                pair_ads_hop_max=pair_ads_hop_max,
+            )
+        energy_already_verified = bool(
+            images and images[-1].info.get("scgo_band_energy_verified")
         )
         resolved_n_imgs, resolved_k, resolved_steps = resolve_neb_band_params(
             images[0],
@@ -5008,34 +5083,38 @@ def find_transition_state(
                 result["reactant_energy"] = float(band_energies[0])
                 result["product_energy"] = float(band_energies[-1])
             else:
-                ep_needed = [
-                    img
-                    for img, force_eval in (
-                        (images[0], False),
-                        (images[-1], used_sym_copy),
-                    )
-                    if force_eval
-                    or extract_energy_from_atoms(img) is None
-                    or not _image_has_cached_forces(img)
-                ]
+                ep_needed: list[Atoms] = []
+                if result.get("reactant_energy") is None:
+                    ep_needed.append(images[0])
+                if (used_sym_copy and not energy_already_verified) or result.get(
+                    "product_energy"
+                ) is None:
+                    ep_needed.append(images[-1])
                 if ep_needed:
                     evaluate_neb_image_energies(ep_needed, ts_relaxer)
-                result["reactant_energy"] = float(_image_potential_energy(images[0]))
-                result["product_energy"] = float(_image_potential_energy(images[-1]))
+                    if images[0] in ep_needed:
+                        result["reactant_energy"] = float(
+                            _image_potential_energy(images[0])
+                        )
+                    if images[-1] in ep_needed:
+                        result["product_energy"] = float(
+                            _image_potential_energy(images[-1])
+                        )
 
-            ensure_symmetry_copy_energy(
-                result.get("product_energy"),
-                product_energy,
-                used_symmetry_copy=used_sym_copy,
-            )
-            if band_energies is not None:
-                validate_initial_neb_energy_profile(
-                    band_energies,
-                    reference_reactant_energy=reactant_energy,
-                    reference_product_energy=product_energy,
-                    min_saddle_prominence=min_saddle_prominence,
-                    max_spurious_barrier=neb_max_spurious_barrier,
+            if not energy_already_verified:
+                ensure_symmetry_copy_energy(
+                    result.get("product_energy"),
+                    product_energy,
+                    used_symmetry_copy=used_sym_copy,
                 )
+                if band_energies is not None:
+                    validate_initial_neb_energy_profile(
+                        band_energies,
+                        reference_reactant_energy=reactant_energy,
+                        reference_product_energy=product_energy,
+                        min_saddle_prominence=min_saddle_prominence,
+                        max_spurious_barrier=neb_max_spurious_barrier,
+                    )
 
             log_debug_v(
                 logger,
@@ -5079,39 +5158,47 @@ def find_transition_state(
             # InnerDelegatingCalculator wraps one stateful MLIP inner calculator,
             # so serial ASE NEB must declare allow_shared_calculator=True rather
             # than shallow-copying wrappers around the same _inner instance.
-            if isinstance(calculator, InnerDelegatingCalculator):
-                shared_calc = True
-                for img in images:
+            shared_calc = isinstance(calculator, InnerDelegatingCalculator)
+            for img in images:
+                if shared_calc:
                     img.calc = calculator
-            else:
-                shared_calc = False
-                for img in images:
+                else:
                     try:
                         img.calc = deepcopy(calculator)
                     except (TypeError, AttributeError):
                         shared_calc = True
                         img.calc = calculator
 
-            if bool(images[-1].info.get("scgo_symmetry_copy")):
-                ensure_symmetry_copy_energy(
-                    float(images[-1].get_potential_energy()),
-                    product_energy,
-                    used_symmetry_copy=True,
-                )
-
+            used_sym_copy = bool(images[-1].info.get("scgo_symmetry_copy"))
             band_energies = None
             if should_prescreen_neb_energy_profile(
                 max_endpoint_mismatch,
                 min_saddle_prominence,
                 neb_max_spurious_barrier,
             ):
-                band_energies = evaluate_neb_image_energies_ase(images)
-                validate_initial_neb_energy_profile(
-                    band_energies,
-                    reference_reactant_energy=reactant_energy,
-                    reference_product_energy=product_energy,
-                    min_saddle_prominence=min_saddle_prominence,
-                    max_spurious_barrier=neb_max_spurious_barrier,
+                if not energy_already_verified:
+                    band_energies = evaluate_neb_image_energies_ase(images)
+                    ensure_symmetry_copy_energy(
+                        band_energies[-1],
+                        product_energy,
+                        used_symmetry_copy=used_sym_copy,
+                    )
+                    validate_initial_neb_energy_profile(
+                        band_energies,
+                        reference_reactant_energy=reactant_energy,
+                        reference_product_energy=product_energy,
+                        min_saddle_prominence=min_saddle_prominence,
+                        max_spurious_barrier=neb_max_spurious_barrier,
+                    )
+                elif all(_image_has_cached_forces(img) for img in images):
+                    band_energies = [
+                        float(_image_potential_energy(img)) for img in images
+                    ]
+            elif used_sym_copy and not energy_already_verified:
+                ensure_symmetry_copy_energy(
+                    float(images[-1].get_potential_energy()),
+                    product_energy,
+                    used_symmetry_copy=True,
                 )
 
             steps_budget = int(neb_steps)
@@ -5507,12 +5594,14 @@ def _load_completed_neb_result_with_meta(
                 result[key] = read(ep_path)
             except (OSError, ValueError, UnknownFileTypeError) as exc:
                 logger.warning(
-                    "Failed to read %s endpoint XYZ %s for pair %s: %s",
+                    "Failed to read %s endpoint XYZ %s for pair %s (%s); "
+                    "ignoring cached result",
                     label,
                     ep_path,
                     pair_id,
                     exc,
                 )
+                return None, set()
 
     roles_with_constraint_metadata: set[str] = set()
     for role, key in _TS_CONSTRAINT_ROLES:

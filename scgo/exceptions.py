@@ -29,6 +29,10 @@ class SCGODatabaseError(SCGOError):
     """Database operation errors."""
 
 
+class DatabaseSetupError(SCGODatabaseError):
+    """Raised when database setup or initialization fails."""
+
+
 class SCGONotImplementedError(SCGOError):
     """Unimplemented or unavailable functionality."""
 

@@ -32,7 +32,6 @@ from scgo.database.discovery import (
     list_discovered_db_paths_with_run,
     probe_db_stoichiometry,
 )
-from scgo.database.exceptions import DatabaseSetupError
 from scgo.database.registry import get_registry, resolve_registry_root
 from scgo.database.streaming import (
     iter_relaxed_structures,
@@ -40,7 +39,12 @@ from scgo.database.streaming import (
 )
 from scgo.database.sync import PRESET_HPC, database_retry, is_retryable_error
 from scgo.database.transactions import database_transaction
-from scgo.exceptions import SCGODatabaseError, SCGORuntimeError, SCGOValidationError
+from scgo.exceptions import (
+    DatabaseSetupError,
+    SCGODatabaseError,
+    SCGORuntimeError,
+    SCGOValidationError,
+)
 from scgo.metadata.atoms import _encode_tag_value, ensure_final_id, get_tag, set_tags
 from scgo.metadata.db_stamp import (
     CURRENT_DB_SCHEMA_VERSION,
@@ -49,14 +53,14 @@ from scgo.metadata.db_stamp import (
     is_scgo_db,
 )
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
+from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.helpers import (
     _assign_penalty_energy,
     ensure_directory_exists,
     get_composition_counts,
 )
 from scgo.utils.logging import get_logger
-from scgo.utils.messages import SKIPPING_DATABASE_NO_RUN_ID
-from scgo.utils.validation import validate_safe_path_segment
+from scgo.utils.validation import validate_int_bounds, validate_safe_path_segment
 
 logger = get_logger(__name__)
 
@@ -106,7 +110,10 @@ class SCGODataConnection:
                 set_tags(a, raw_score=-energy)
             except SCGORuntimeError:
                 raise
-            except (AttributeError, RuntimeError, ValueError):
+            except (AttributeError, RuntimeError, ValueError) as exc:
+                if is_cuda_oom_error(exc):
+                    release_gpu_memory(logger=logger)
+                    raise
                 logger.warning(
                     "Candidate has no raw_score and its energy could not be "
                     "computed or was non-finite; assigning PENALTY_ENERGY and continuing"
@@ -593,14 +600,7 @@ def load_reference_structures(
     db_files: Sequence[str | Path] | None = None,
 ) -> list[Atoms]:
     """Load up to ``max_structures`` final minima from databases matching pattern."""
-    if (
-        isinstance(max_structures, bool)
-        or not isinstance(max_structures, int)
-        or max_structures < 0
-    ):
-        raise SCGOValidationError(
-            f"max_structures must be a non-negative integer, got {max_structures!r}"
-        )
+    max_structures = validate_int_bounds("max_structures", max_structures, min_val=0)
     if max_structures == 0:
         return []
 
@@ -639,7 +639,10 @@ def load_reference_structures(
         try:
             resolved_run_id = resolve_run_id_from_db_path(db_file, base_dir=base_dir)
             if not resolved_run_id:
-                logger.warning(SKIPPING_DATABASE_NO_RUN_ID, db_file)
+                logger.warning(
+                    "Skipping database %s: could not resolve run_id from path layout",
+                    db_file,
+                )
                 continue
             try:
                 db_relpath = os.path.relpath(

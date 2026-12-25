@@ -23,7 +23,7 @@ def test_algorithm_database_integration(tmp_path, pt3_atoms, rng):
     # Test BH
     atoms_bh = pt3_atoms.copy()
     atoms_bh.calc = EMT()
-    _ = bh_go(
+    bh_minima = bh_go(
         atoms=atoms_bh,
         output_dir=str(tmp_path / "bh_test"),
         niter=1,
@@ -31,6 +31,8 @@ def test_algorithm_database_integration(tmp_path, pt3_atoms, rng):
         niter_local_relaxation=2,
         rng=rng,
     )
+    assert len(bh_minima) >= 1
+    assert all(len(a) == 3 and abs(e) < 1e5 for e, a in bh_minima)
     db_bh = tmp_path / "bh_test" / "bh_go.db"
     assert db_bh.exists()
 
@@ -39,7 +41,7 @@ def test_algorithm_database_integration(tmp_path, pt3_atoms, rng):
 
     # Test GA
     calc_ga = EMT()
-    _ = ga_go(
+    ga_minima = ga_go(
         composition=["Pt", "Pt", "Pt"],
         output_dir=str(tmp_path / "ga_test"),
         calculator=calc_ga,
@@ -48,6 +50,8 @@ def test_algorithm_database_integration(tmp_path, pt3_atoms, rng):
         niter_local_relaxation=2,
         rng=rng,
     )
+    assert len(ga_minima) >= 1
+    assert all(len(a) == 3 and abs(e) < 1e5 for e, a in ga_minima)
     db_ga = tmp_path / "ga_test" / "ga_go.db"
     assert db_ga.exists()
 

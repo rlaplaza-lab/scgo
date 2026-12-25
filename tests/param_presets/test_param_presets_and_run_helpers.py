@@ -29,7 +29,6 @@ from scgo.runner_go import (
     _EXTRA_ACCEPTED_TOP_LEVEL_KEYS,
     _run_go_trials,
 )
-from scgo.utils.helpers import auto_niter_local_relaxation
 from scgo.utils.run_helpers import (
     _VALID_ALGO_PARAMS,
     _get_calculators,
@@ -46,7 +45,11 @@ from scgo.utils.run_helpers import (
     resolve_diversity_params,
     validate_algorithm_params,
 )
-from scgo.utils.search_budget import bh_auto_budget, ga_auto_budget
+from scgo.utils.search_budget import (
+    auto_niter_local_relaxation,
+    bh_auto_budget,
+    ga_auto_budget,
+)
 
 
 def test_get_default_params_structure() -> None:
@@ -1111,9 +1114,9 @@ def _skip_if_model_unavailable(
     pytest.importorskip("torch")
     try:
         return get_params()
-    except (ImportError, OSError, ConnectionError) as exc:  # pragma: no cover
+    except ConnectionError as exc:  # pragma: no cover
         pytest.skip(f"TorchSim model load unavailable in this env: {exc}")
-    except RuntimeError as exc:  # pragma: no cover
+    except (OSError, RuntimeError) as exc:  # pragma: no cover
         msg = str(exc).lower()
         if any(
             token in msg
@@ -1126,6 +1129,8 @@ def _skip_if_model_unavailable(
                 "403",
                 "connection",
                 "offline",
+                "network",
+                "timed out",
             )
         ):
             pytest.skip(f"Model download/auth unavailable in this env: {exc}")

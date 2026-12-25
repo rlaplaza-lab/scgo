@@ -487,7 +487,7 @@ def assert_pt_adatom_hop_ts_vibrations_gpu(
     """Assert CI-NEB on a ``Pt`` adatom ``fcc -> hcp`` hop on ``Pt(111)`` converges to a true ``N_imag == 1`` TS."""
     from ase.build import add_adsorbate, fcc111
 
-    from scgo.surface.pbc import normalize_slab_pbc
+    from scgo.surface import normalize_slab_pbc
     from scgo.ts_search.transition_state import find_transition_state
 
     slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)

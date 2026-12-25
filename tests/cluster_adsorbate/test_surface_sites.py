@@ -346,3 +346,20 @@ def test_fcc111_fcc100_fcc110_and_fcc211_surface_site_discovery() -> None:
     assert len(sites211["vertex"]) == len(layer211)
     assert len(sites211["edge"]) > 3
     assert len(sites211["facet"]) > 0
+
+
+def test_planar_pt7_center_atom_is_vertex_and_hollows_are_facets() -> None:
+    """Planar Pt7 marks center+perimeter atoms as vertices and 6 triangles as facets."""
+    r = 2.75
+    angles = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+    coords = [[0.0, 0.0, 0.0]] + [
+        [r * float(np.cos(a)), r * float(np.sin(a)), 0.0] for a in angles
+    ]
+    pt7 = Atoms("Pt7", positions=coords, pbc=False)
+    sites = compute_surface_site_candidates(pt7)
+    vertex_indices = {c.site_index for c in sites["vertex"]}
+    assert vertex_indices == set(range(7))
+    # 6 Delaunay triangles x 2 sides (+/-z) = 12 true 3-fold hollow facet sites.
+    assert len(sites["facet"]) == 12
+    for facet in sites["facet"]:
+        assert float(np.linalg.norm(facet.anchor - pt7.positions[0])) > 1.0

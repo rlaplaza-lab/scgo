@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from copy import deepcopy
+from typing import Any
 
 from ase import Atoms
 from ase.constraints import FixBondLengths
@@ -81,6 +83,7 @@ def prepare_neb_endpoints(
         allow_cluster_fragmentation=neb_cfg.allow_cluster_fragmentation,
         allow_adsorbate_surface_detachment=neb_cfg.allow_adsorbate_surface_detachment,
         enforce_adsorbate_subgraph_integrity=neb_cfg.enforce_adsorbate_subgraph_integrity,
+        binding_penetration_tolerance_a=neb_cfg.binding_penetration_tolerance_a,
         n_slab_deposit=n_slab_deposit,
     )
     for ep in (react, prod):
@@ -94,6 +97,26 @@ def prepare_neb_endpoints(
             rewrite_point_group=False,
         )
     return react, prod
+
+
+def _align_fixbondlengths_to_reactant(
+    target: Atoms,
+    react_constraints: Sequence[Any],
+    *,
+    source_constraints: Sequence[Any] | None = None,
+) -> None:
+    """Re-align ``FixBondLengths`` on ``target`` to reactant's atom-index frame."""
+    src = list(target.constraints if source_constraints is None else source_constraints)
+    if not src:
+        return
+    react_fbl = [c for c in react_constraints if isinstance(c, FixBondLengths)]
+    if react_fbl and any(isinstance(c, FixBondLengths) for c in src):
+        aligned = [deepcopy(c) for c in src if not isinstance(c, FixBondLengths)] + [
+            deepcopy(c) for c in react_fbl
+        ]
+        target.set_constraint(aligned)
+    elif source_constraints is not None:
+        target.set_constraint([deepcopy(c) for c in src])
 
 
 def apply_endpoint_constraints_to_band(
@@ -116,16 +139,8 @@ def apply_endpoint_constraints_to_band(
         for img in images[1:-1]:
             img.set_constraint([deepcopy(c) for c in react_constraints])
     if prod_constraints:
-        react_fbl = [c for c in react_constraints if isinstance(c, FixBondLengths)]
-        prod_has_fbl = any(isinstance(c, FixBondLengths) for c in prod_constraints)
-        if prod_has_fbl and react_fbl:
-            aligned_prod = [
-                deepcopy(c)
-                for c in prod_constraints
-                if not isinstance(c, FixBondLengths)
-            ] + [deepcopy(c) for c in react_fbl]
-            images[-1].set_constraint(aligned_prod)
-        else:
-            images[-1].set_constraint([deepcopy(c) for c in prod_constraints])
+        _align_fixbondlengths_to_reactant(
+            images[-1], react_constraints, source_constraints=prod_constraints
+        )
     elif react_constraints and not images[-1].constraints:
         images[-1].set_constraint([deepcopy(c) for c in react_constraints])

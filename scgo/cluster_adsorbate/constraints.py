@@ -272,25 +272,26 @@ def prepare_atoms_for_local_relax(
     constraints. Returns the copied, constrained structure (input unmodified).
     """
     from scgo.cluster_adsorbate.rigid import enforce_frozen_adsorbate_geometry
-    from scgo.surface.constraints import attach_slab_constraints
+    from scgo.surface.constraints import (
+        attach_slab_constraints,
+        attach_slab_constraints_from_surface_config,
+    )
 
     eff_n_slab = n_slab if surface_mode else 0
     c = atoms.copy()
     if surface_mode and surface_config is not None and n_slab > 0:
-        attach_slab_constraints(
-            c,
-            n_slab,
-            fix_all_slab_atoms=surface_config.fix_all_slab_atoms,
-            n_fix_bottom_slab_layers=surface_config.n_fix_bottom_slab_layers,
-            n_relax_top_slab_layers=surface_config.n_relax_top_slab_layers,
-            surface_normal_axis=surface_config.surface_normal_axis,
-            layer_cluster_threshold_ang=surface_config.layer_cluster_threshold_ang,
-            reference_slab_positions=(
-                surface_config.slab.get_positions()
-                if len(surface_config.slab) == n_slab
-                else None
-            ),
-        )
+        if len(surface_config.slab) == n_slab:
+            attach_slab_constraints_from_surface_config(c, surface_config)
+        else:
+            attach_slab_constraints(
+                c,
+                n_slab,
+                fix_all_slab_atoms=surface_config.fix_all_slab_atoms,
+                n_fix_bottom_slab_layers=surface_config.n_fix_bottom_slab_layers,
+                n_relax_top_slab_layers=surface_config.n_relax_top_slab_layers,
+                surface_normal_axis=surface_config.surface_normal_axis,
+                layer_cluster_threshold_ang=surface_config.layer_cluster_threshold_ang,
+            )
     if freeze_core_geometry and adsorbate_definition is not None:
         attach_core_fixatoms(
             c,

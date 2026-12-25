@@ -420,15 +420,12 @@ class TestGenerateBatchPositionsOnConvexHull:
         candidates = _generate_batch_positions_on_convex_hull(
             atoms, n_candidates=10, bond_distance=bond_distance, rng=rng
         )
+        assert len(candidates) > 0
 
-        center = atoms.get_center_of_mass()
-
+        pos = atoms.get_positions()
         for candidate in candidates:
-            # Distance from center should be reasonable
-            dist = np.linalg.norm(candidate - center)
-            # Should be roughly around bond_distance (with some variation)
-            assert dist > 0.5  # Not too close
-            assert dist < 10.0  # Not too far
+            min_dist = float(np.min(np.linalg.norm(pos - candidate, axis=1)))
+            assert 0.5 * bond_distance <= min_dist <= 2.0 * bond_distance
 
     @pytest.mark.reproducibility
     def test_reproducibility(self, rng: Generator) -> None:

@@ -22,6 +22,7 @@ from scgo.utils.fitness_strategies import (
     set_fitness_in_atoms,
     validate_fitness_strategy,
 )
+from scgo.utils.geometry_math import triu_indices_cached
 from scgo.utils.helpers import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.rng_helpers import ensure_rng_or_create
@@ -159,7 +160,15 @@ class Population:
         self.pop: list[Any] = []
         self.pairs: set[Any] = set()
         self.all_cand: list[Any] = []
+        self._cache_version: int = 0
+        self._pair_prob_cache: dict[
+            tuple[bool, int], tuple[np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         self.__initialize_pop__()
+
+    def _invalidate_pair_cache(self) -> None:
+        self._cache_version += 1
+        self._pair_prob_cache.clear()
 
     def _filter_candidates_by_run_id(self, candidates):
         if self.run_id is None:
@@ -242,6 +251,7 @@ class Population:
         self._max_generation: int | None = None
         for c in all_cand:
             self._record_generation(c)
+        self._invalidate_pair_cache()
         self.__calc_participation__()
 
     def _record_generation(self, atoms: Atoms) -> None:
@@ -266,6 +276,7 @@ class Population:
             else:
                 a.info["n_paired"] = 0
         self.pairs = pairs
+        self._invalidate_pair_cache()
 
     def update(
         self, new_cand=None, *, _write_log: bool = True, _from_selection: bool = False
@@ -302,6 +313,7 @@ class Population:
             self.__add_candidate__(a)
             self.all_cand.append(a)
             self._record_generation(a)
+        self._invalidate_pair_cache()
         self.__calc_participation__()
         if _write_log:
             self._write_log()
@@ -315,6 +327,7 @@ class Population:
             a.info["looks_like"] = 0
             a.info["_scgo_entered_unique"] = True
             self.pop.append(a)
+            self._invalidate_pair_cache()
             return
 
         # Check duplicates against current population members first so
@@ -337,6 +350,7 @@ class Population:
                 else:
                     # Incumbent keeps its seat; count this as another rediscovery.
                     b.info["looks_like"] = int(b.info.get("looks_like", 0)) + 1
+                self._invalidate_pair_cache()
                 return
 
         # The newcomer is unique; check whether it beats the worst incumbent.
@@ -353,6 +367,7 @@ class Population:
         a.info["_scgo_entered_unique"] = True
         self.pop.append(a)
         self.pop.sort(key=self._candidate_sort_key)
+        self._invalidate_pair_cache()
 
     def __get_fitness__(self, indecies, with_history=True):
         """Outlier-invariant rank-quantile Vilhelmsen fitness (maximizing ``raw_score``)."""
@@ -379,31 +394,37 @@ class Population:
         if n_pop < 2:
             return None
 
-        fit = self.__get_fitness__(range(n_pop), with_history)
-        p = np.clip(np.asarray(fit, dtype=float), 0.0, None)
-        if not np.all(np.isfinite(p)) or int(np.count_nonzero(p > 0.0)) < 2:
-            p = np.ones(n_pop, dtype=float)
+        cache_key = (bool(with_history), self._cache_version)
+        cached = self._pair_prob_cache.get(cache_key)
+        if cached is not None:
+            iu, ju, probs = cached
+        else:
+            fit = self.__get_fitness__(range(n_pop), with_history)
+            p = np.clip(np.asarray(fit, dtype=float), 0.0, None)
+            if not np.all(np.isfinite(p)) or int(np.count_nonzero(p > 0.0)) < 2:
+                p = np.ones(n_pop, dtype=float)
 
-        iu, ju = np.triu_indices(n_pop, k=1)
-        base_weights = p[iu] * p[ju]
-        if float(np.sum(base_weights)) <= 1e-18:
-            base_weights = np.ones(len(iu), dtype=float)
+            iu, ju = triu_indices_cached(n_pop)
+            base_weights = p[iu] * p[ju]
+            if float(np.sum(base_weights)) <= 1e-18:
+                base_weights = np.ones(len(iu), dtype=float)
 
-        unused_mask = np.array(
-            [
-                not _pair_was_used(
-                    self.pop[int(i)].info.get("confid"),
-                    self.pop[int(j)].info.get("confid"),
-                    self.pairs,
-                )
-                for i, j in zip(iu, ju, strict=True)
-            ],
-            dtype=bool,
-        )
-        masked_weights = np.where(unused_mask, base_weights, 0.0)
-        masked_total = float(np.sum(masked_weights))
-        weights = masked_weights if masked_total > 1e-18 else base_weights
-        probs = weights / float(np.sum(weights))
+            unused_mask = np.array(
+                [
+                    not _pair_was_used(
+                        self.pop[int(i)].info.get("confid"),
+                        self.pop[int(j)].info.get("confid"),
+                        self.pairs,
+                    )
+                    for i, j in zip(iu, ju, strict=True)
+                ],
+                dtype=bool,
+            )
+            masked_weights = np.where(unused_mask, base_weights, 0.0)
+            masked_total = float(np.sum(masked_weights))
+            weights = masked_weights if masked_total > 1e-18 else base_weights
+            probs = weights / float(np.sum(weights))
+            self._pair_prob_cache[cache_key] = (iu, ju, probs)
 
         pair_idx = int(self.rng.choice(len(iu), p=probs))
         i_sel, j_sel = int(iu[pair_idx]), int(ju[pair_idx])
@@ -630,5 +651,6 @@ class FitnessStrategyPopulation(Population):
                 for atoms in self.pop:
                     self._candidate_rank_score(atoms)
                 self.pop.sort(key=self._candidate_sort_key)
+                self._invalidate_pair_cache()
             if _write_log:
                 self._write_log()

@@ -65,11 +65,15 @@ def test_planar_cluster_geometry(pt3_atoms):
     # Use fixture Pt3 cluster (already has correct positions)
     atoms = pt3_atoms.copy()
     atoms.calc = EMT()
+    initial_energy = float(atoms.get_potential_energy())
 
     # Should still be able to optimize despite planar geometry
     energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.1, steps=20)
 
     assert np.isfinite(energy)
+    assert energy < 1e5
+    assert energy <= initial_energy + 1e-6
+    assert np.all(np.isfinite(atoms.get_positions()))
 
 
 def test_convergence_failure_handling():

@@ -28,16 +28,16 @@ from numpy.random import Generator
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
-    cluster_passes_ga_blmin,
     get_covalent_radius_by_z,
     resolve_steric_floor,
 )
 from scgo.initialization.candidate_discovery import (
-    _clone_atoms_safely,
+    get_structure_signature,
     is_composition_subset,
 )
 from scgo.initialization.geometry_helpers import (
     _classify_seed_geometry,
+    _clean_seed_atoms,
     _get_positions_hash,
     _set_cubic_cell_and_center,
     validate_cluster,
@@ -50,6 +50,7 @@ from scgo.initialization.initialization_config import (
 )
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.symmetry.analyze import (
+    ClusterSymmetry,
     _atomic_numbers_from_atoms,
     _prepare_molsymm_positions,
     _select_point_group_on_analysis,
@@ -86,6 +87,7 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     normalize_connectivity_factor,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
     random_rotation_matrix,
     rotation_matrix_a_to_b,
@@ -144,23 +146,6 @@ class _CottonGroupData:
     ordered_sites: tuple[Any, ...]
     inv_basis: np.ndarray  # (d_inv, 3) orthonormal rows
     has_inversion: bool = False
-
-
-def _clone_clean_seed(raw_atoms: Atoms) -> Atoms:
-    """Strip stale calculators, constraints, PBC, and prior-run DB tags."""
-    clean = Atoms(
-        symbols=raw_atoms.get_chemical_symbols(),
-        positions=np.asarray(raw_atoms.get_positions(), dtype=np.float64).copy(),
-        pbc=False,
-    )
-    tags = {
-        k: v
-        for k in ("scgo_source_db", "scgo_source_run_id")
-        if (v := get_tag(raw_atoms, k)) is not None
-    }
-    if tags:
-        set_tags(clean, **tags)
-    return clean
 
 
 def _subtract_counts(target: Mapping[str, int], used: Mapping[str, int]) -> list[str]:
@@ -518,12 +503,13 @@ def _finalize_validated_symmetric_seed(
     tol: float,
     steric_floor: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-    blmin_ratio: float | None,
     source: str,
     use_known_higher_groups: bool = False,
+    verified_sym: ClusterSymmetry | None = None,
 ) -> Atoms | None:
-    """Center, validate clashes/connectivity/blmin, verify PG at ``tol``, and stamp tags."""
+    """Center, validate clashes/connectivity, verify PG at ``tol``, and stamp tags."""
     _set_cubic_cell_and_center(atoms, cell_side)
+    reordered = atoms.get_chemical_symbols() != list(composition)
     validated, ok, _ = validate_cluster(
         atoms,
         composition=composition,
@@ -533,26 +519,30 @@ def _finalize_validated_symmetric_seed(
         raise_on_failure=False,
         source=source,
     )
-    if not ok or (
-        blmin_ratio is not None and not cluster_passes_ga_blmin(validated, blmin_ratio)
-    ):
+    if not ok:
         return None
-    try:
-        if use_known_higher_groups:
-            final_sym = analyze_cluster_symmetry(validated, tol=tol)
-            if not contains_required_point_group(
-                final_sym.point_group,
-                point_group,
-                detected_subgroups=final_sym.subgroups,
-                use_known_higher_groups=True,
-            ):
-                return None
-        else:
-            final_sym = _ensure_assembled_point_group(
-                _atomic_numbers_from_atoms(validated), validated, point_group, tol=tol
-            )
-    except SCGOValidationError:
-        return None
+    if verified_sym is not None and not reordered:
+        final_sym = verified_sym
+    else:
+        try:
+            if use_known_higher_groups:
+                final_sym = analyze_cluster_symmetry(validated, tol=tol)
+                if not contains_required_point_group(
+                    final_sym.point_group,
+                    point_group,
+                    detected_subgroups=final_sym.subgroups,
+                    use_known_higher_groups=True,
+                ):
+                    return None
+            else:
+                final_sym = _ensure_assembled_point_group(
+                    _atomic_numbers_from_atoms(validated),
+                    validated,
+                    point_group,
+                    tol=tol,
+                )
+        except SCGOValidationError:
+            return None
     apply_symmetry_tags(
         validated, final_sym, target_point_group=point_group, broken=False
     )
@@ -575,11 +565,12 @@ def rescue_exact_seed_for_point_group(
 ) -> Atoms | None:
     """Keep supergroup/exact matches, snap near-symmetric seeds, discard wrong ones."""
     pg = require_point_group_label(target_point_group)
-    clean = _clone_clean_seed(atoms)
+    clean = _clean_seed_atoms(atoms)
     if len(clean) != len(composition):
         return None
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     use_higher = pg == "C1" or pg in INFINITE_POINT_GROUPS
+    verified_sym: ClusterSymmetry | None = None
 
     if pg != "C1":
         if (
@@ -592,12 +583,14 @@ def rescue_exact_seed_for_point_group(
             sym = analyze_cluster_symmetry(clean, tol=tol)
         except SCGOValidationError:
             return None
-        if not contains_required_point_group(
+        if contains_required_point_group(
             sym.point_group,
             pg,
             detected_subgroups=sym.subgroups,
             use_known_higher_groups=use_higher,
         ):
+            verified_sym = sym
+        else:
             try:
                 clean, _rms, _ = symmetrize_cluster_core(
                     clean,
@@ -618,9 +611,9 @@ def rescue_exact_seed_for_point_group(
         tol=tol,
         steric_floor=steric_floor,
         connectivity_factor=connectivity_factor,
-        blmin_ratio=blmin_ratio,
         source="exact",
         use_known_higher_groups=use_higher,
+        verified_sym=verified_sym,
     )
     if validated is None:
         return None
@@ -714,7 +707,7 @@ def _classify_seed_roles_finite(
         return []
 
     pg = gdata.point_group
-    clean = _clone_clean_seed(atoms)
+    clean = _clean_seed_atoms(atoms)
     try:
         sym = analyze_positions(
             _atomic_numbers_from_atoms(clean), clean.get_positions(), tol=tol
@@ -1284,7 +1277,6 @@ def _pack_and_finalize_blocks(
         tol=tol,
         steric_floor=steric_floor,
         connectivity_factor=connectivity_factor,
-        blmin_ratio=blmin_ratio,
         source="symmetric_seed",
     )
     if validated is None:
@@ -1637,6 +1629,33 @@ def combine_seeds_symmetric(
         if target_composition is not None
         else [sym for s in non_empty for sym in s.get_chemical_symbols()]
     )
+    if target_composition is None and len(non_empty) > 1:
+        collapsed: list[Atoms] = []
+        seen_sigs: set[tuple[tuple[str, ...], Any]] = set()
+        for seed in non_empty:
+            sig = (
+                tuple(sorted(seed.get_chemical_symbols())),
+                get_structure_signature(seed, precision=3),
+            )
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                collapsed.append(seed)
+        if len(collapsed) < len(non_empty):
+            out = grow_or_combine_seeds_symmetric(
+                collapsed,
+                comp,
+                target_point_group,
+                cell_side,
+                rng,
+                tol=tol,
+                rmsd_max=rmsd_max,
+                min_distance_factor=min_distance_factor,
+                connectivity_factor=connectivity_factor,
+                blmin_ratio=blmin_ratio,
+                allow_growth=False,
+            )
+            if out is not None:
+                return out
     return grow_or_combine_seeds_symmetric(
         non_empty,
         comp,
@@ -1671,6 +1690,6 @@ def filter_template_for_point_group(
         use_known_higher_groups=pg in INFINITE_POINT_GROUPS,
     ):
         return None
-    out = _clone_atoms_safely(atoms)
+    out = copy_atoms(atoms)
     apply_symmetry_tags(out, sym, target_point_group=pg, broken=False)
     return out

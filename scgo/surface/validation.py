@@ -43,9 +43,9 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
 )
 from scgo.system_types.structure_validation import StructureValidationPolicy
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.combine_atoms import slab_surface_extreme
 from scgo.utils.geometry_math import (
-    BoundedLRUCache,
     expand_periodic_images,
     in_plane_mic_distance_sq,
     pairwise_distances,
@@ -818,6 +818,8 @@ def validate_supported_cluster_deposit(
         surface_normal_axis=surface_normal_axis,
         slab_stacking_cutoff_a=slab_stacking_cutoff_a,
         layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        precomputed_top_slab_idx=top_slab_idx,
+        precomputed_cross_distances=d_3d,
     )
     if not ok:
         return False, f"Mobile-region validation failed: {msg}"

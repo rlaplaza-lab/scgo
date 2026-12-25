@@ -177,6 +177,7 @@ def test_ga_go_parallel_offspring_deterministic(tmp_path: Path) -> None:
 
 
 @pytest.mark.requires_multicore
+@pytest.mark.xdist_group(name="no_nested_pool")
 def test_ga_go_parallel_offspring_deterministic_adaptive_pt4(tmp_path: Path) -> None:
     calc = EMT()
     kwargs: dict[str, Any] = {
@@ -477,9 +478,11 @@ def test_relax_unrelaxed_relaxes_when_available_below_max_batch(
         da,
         relaxer,  # type: ignore[arg-type]
         max_batch=10,  # larger than available (3)
-        composition=["Pt", "Pt", "Pt"],
-        system_type="gas_cluster",
-        validation=StructureValidationPolicy(),
+        write_ctx=ga_mod._build_ga_write_context(
+            composition=["Pt", "Pt", "Pt"],
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(),
+        ),
     )
 
     # All 3 unrelaxed candidates must be relaxed despite available < max_batch.
@@ -542,9 +545,11 @@ def test_relax_unrelaxed_ineligible_count_stable_across_write_retry(
         da,
         _DisconnectedRelaxer(),  # type: ignore[arg-type]
         max_batch=10,
-        composition=["Pt", "Pt", "Pt"],
-        system_type="gas_cluster",
-        validation=StructureValidationPolicy(),
+        write_ctx=ga_mod._build_ga_write_context(
+            composition=["Pt", "Pt", "Pt"],
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(),
+        ),
     )
     assert eligible == 0
     assert ineligible == 2
@@ -947,7 +952,10 @@ def test_ga_flush_forwards_freeze_core_geometry_and_restores_preserve_frame(
     real_relax_unrelaxed = ga_mod._relax_unrelaxed_candidates
 
     def _spy_relax_unrelaxed(*args: Any, **kwargs: Any) -> Any:
-        seen_freeze_flags.append(bool(kwargs.get("freeze_core_geometry", False)))
+        write_ctx = kwargs.get("write_ctx")
+        seen_freeze_flags.append(
+            bool(getattr(write_ctx, "freeze_core_geometry", False))
+        )
         return real_relax_unrelaxed(*args, **kwargs)
 
     monkeypatch.setattr(ga_mod, "_relax_unrelaxed_candidates", _spy_relax_unrelaxed)
@@ -1432,5 +1440,78 @@ def test_write_relaxed_candidate_overwrites_stale_energy_tags(
         assert float(row.get("potential_energy")) == pytest.approx(-3.25)
         assert float(row.get("raw_score")) == pytest.approx(3.25)
         assert int(row.get("relaxation_steps")) == 3
+    finally:
+        close_data_connection(da)
+
+
+def test_write_relaxed_candidate_rejects_penalty_energy_and_frozen_core_failure(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    """PENALTY_ENERGY is marked ga_eligible=False and fails bare-core template resolution."""
+    from types import SimpleNamespace
+
+    from scgo.constants import PENALTY_ENERGY
+    from scgo.exceptions import SCGORuntimeError
+
+    da = setup_database(tmp_path, "ga_pen.db", pt2_atoms, initial_candidate=pt2_atoms)
+    try:
+        orig = pt2_atoms.copy()
+        orig.info["data"] = {}
+        da.add_unrelaxed_candidate(orig, description="mutation: init")
+        ctx = _build_ga_write_context(
+            composition=["Pt", "Pt"],
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(),
+        )
+        assert (
+            _write_relaxed_candidate(
+                da, orig, pt2_atoms.copy(), PENALTY_ENERGY, ctx, generation=1
+            )
+            == "penalty relaxation energy"
+        )
+        assert bool(next(da.c.select(relaxed=1)).get("ga_eligible")) is False
+    finally:
+        close_data_connection(da)
+
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt"],
+        adsorbate_symbols=["O"],
+        adsorbate_fragment_lengths=[1],
+    )
+    penalty_relaxer = SimpleNamespace(
+        relax_batch=lambda batch: [(PENALTY_ENERGY, a.copy()) for a in batch]
+    )
+    with pytest.raises(SCGORuntimeError, match="bare core template"):
+        ga_mod._resolve_frozen_core_template(
+            reference_core=None,
+            adsorbate_definition=ads_def,
+            surface_mode=False,
+            surface_config=None,
+            slab_ref=None,
+            n_slab=0,
+            blmin={(78, 78): 1.9},
+            vacuum=6.0,
+            rng=np.random.default_rng(0),
+            active_relaxer=penalty_relaxer,  # type: ignore[arg-type]
+        )
+
+
+def test_read_candidate_batch_strict_run_id_isolation(
+    tmp_path: Path, pt2_atoms: Atoms
+) -> None:
+    """_read_candidate_batch(run_id=...) skips both other run_ids and untagged rows."""
+    db_path = tmp_path / "run_id_iso.db"
+    create_preparedb(pt2_atoms, db_path, population_size=6)
+    da = DataConnection(str(db_path))
+    try:
+        with da.c:
+            for tag_rid in (None, "run_a", "run_b"):
+                kvp: dict[str, Any] = {"relaxed": 0, "extinct": 0}
+                if tag_rid is not None:
+                    kvp["run_id"] = tag_rid
+                gaid = da.c.write(pt2_atoms.copy(), **kvp)
+                da.c.update(gaid, gaid=gaid)
+        batch_b = ga_mod._read_candidate_batch(da, None, run_id="run_b")
+        assert len(batch_b) == 1 and get_tag(batch_b[0], "run_id") == "run_b"
     finally:
         close_data_connection(da)

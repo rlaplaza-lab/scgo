@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
+from scgo.ts_search.transition_state import compute_ts_statistics
 from scgo.ts_search.ts_network import save_ts_network_metadata
-from scgo.ts_search.ts_statistics import compute_ts_statistics
 
 
 @pytest.fixture
@@ -223,3 +223,14 @@ def test_compute_ts_statistics_filters_non_finite_barriers() -> None:
     assert stats["min_barrier"] == 0.4
     assert stats["max_barrier"] == 0.6
     assert stats["avg_barrier"] == 0.5
+
+
+def test_canonical_ts_pair_keys_normalizes_reversed_numeric_pair_id() -> None:
+    """Numeric ``i_j`` pair IDs canonicalize to ``min_max`` order."""
+    from scgo.ts_search.ts_network import _canonical_ts_pair_keys
+
+    assert _canonical_ts_pair_keys(pair_id="3_1") == (("pair_id", "1_3"),)
+    assert _canonical_ts_pair_keys(pair_id="1_3") == (("pair_id", "1_3"),)
+    assert _canonical_ts_pair_keys(pair_id="custom_edge") == (
+        ("pair_id", "custom_edge"),
+    )

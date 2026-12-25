@@ -20,13 +20,6 @@ from scgo.surface.layers import (
 from scgo.surface.validation import validate_surface_config_slab_prefix
 
 
-def _replace_slab_fixatoms(
-    atoms: Atoms, fix_indices: list[int] | None, *, n_slab: int
-) -> None:
-    """Replace slab ``FixAtoms`` (< ``n_slab``) while preserving non-slab ``FixAtoms`` and other constraints."""
-    merge_fixatoms(atoms, fix_indices, replace_below=n_slab)
-
-
 def attach_slab_constraints(
     atoms: Atoms,
     n_slab: int,
@@ -86,11 +79,11 @@ def attach_slab_constraints(
     )
 
     if n_slab == 0:
-        _replace_slab_fixatoms(atoms, None, n_slab=0)
+        merge_fixatoms(atoms, None, replace_below=0)
         return
 
     if fix_all_slab_atoms:
-        _replace_slab_fixatoms(atoms, list(range(n_slab)), n_slab=n_slab)
+        merge_fixatoms(atoms, list(range(n_slab)), replace_below=n_slab)
         return
 
     if reference_slab_positions is not None:
@@ -105,7 +98,7 @@ def attach_slab_constraints(
         slab_positions = atoms.get_positions()[:n_slab]
 
     if n_relax_top_slab_layers is None and n_fix_bottom_slab_layers is None:
-        _replace_slab_fixatoms(atoms, None, n_slab=n_slab)
+        merge_fixatoms(atoms, None, replace_below=n_slab)
         return
 
     slab_pos_arr = np.asarray(slab_positions)
@@ -118,7 +111,7 @@ def attach_slab_constraints(
         validate_bounds=True,
         context="attach_slab_constraints: ",
     )
-    _replace_slab_fixatoms(atoms, sorted(fixed), n_slab=n_slab)
+    merge_fixatoms(atoms, sorted(fixed), replace_below=n_slab)
 
 
 def attach_slab_constraints_from_surface_config(

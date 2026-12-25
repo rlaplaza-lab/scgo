@@ -51,7 +51,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "PureInteratomicDistanceComparator",
     ),
     "auto_niter_local_relaxation": (
-        "scgo.utils.helpers",
+        "scgo.utils.search_budget",
         "auto_niter_local_relaxation",
     ),
     "get_cluster_formula": ("scgo.utils.helpers", "get_cluster_formula"),

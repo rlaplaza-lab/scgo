@@ -17,6 +17,7 @@ from scipy.spatial import KDTree
 
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
+from scgo.symmetry.policy import resolve_active_point_group
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -28,13 +29,12 @@ from scgo.system_types.connectivity_factor import (
     min_connectivity_scale,
     normalize_connectivity_factor,
 )
-from scgo.utils.geometry_math import random_unit_vector
+from scgo.utils.geometry_math import random_unit_vector, triu_indices_cached
 from scgo.utils.helpers import get_composition_counts
 from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import InitDiagnosticsCollector
 
 from .atomic_radii import (
-    cluster_passes_ga_blmin,
     covalent_radii_array,
     get_covalent_radius_by_z,
     resolve_steric_floor,
@@ -44,6 +44,7 @@ from .geometry_helpers import (
     _clean_seed_atoms,
     _compute_composition_delta,
     _generate_batch_positions_on_convex_hull,
+    _place_hull_batch_round,
     _set_cubic_cell_and_center,
     _verify_exact_composition,
     compute_bond_distance_params,
@@ -435,7 +436,7 @@ def _pack_spherical_soft_spheres(
 
     from scgo.utils.geometry_math import dense_mst_from_condensed
 
-    iu, ju = np.triu_indices(n, k=1)
+    iu, ju = triu_indices_cached(n)
     min_upper = d_min[iu, ju]
     d_bond_upper = d_bond[iu, ju]
     inv_bond_upper = 1.0 / d_bond_upper
@@ -661,39 +662,25 @@ def random_spherical(
         connectivity_factor, steric_floor, list(composition)
     )
 
-    if target_point_group is not None:
-        from scgo.symmetry.policy import resolve_active_point_group
+    pg = resolve_active_point_group(target_point_group)
+    if pg is not None:
+        # Lazy: assembly → analyze imports composition while this package
+        # ``__init__`` is still on the stack (surface.config → initialization).
+        from scgo.symmetry.assembly import build_symmetric_cluster
 
-        pg = resolve_active_point_group(target_point_group)
-        if pg is not None:
-            # Lazy: assembly → analyze imports composition while this package
-            # ``__init__`` is still on the stack (surface.config → initialization).
-            from scgo.symmetry.assembly import build_symmetric_cluster
-
-            cf_sym = normalize_connectivity_factor(connectivity_factor)
-
-            def _validate_sym(cand: Atoms) -> bool:
-                _atoms, ok, _err = validate_cluster(
-                    cand,
-                    min_distance_factor=steric_floor,
-                    connectivity_factor=cf_sym,
-                    sort_atoms=False,
-                    use_mic=False,
-                )
-                return bool(ok)
-
-            result = build_symmetric_cluster(
-                composition,
-                pg,
-                rng,
-                cell_side=cell_side,
-                tol=symmetry_tol,
-                validate_fn=_validate_sym,
-                clash_factor=steric_floor,
-                connectivity_factor=cf_sym,
-            )
-            result.info["scgo_validation_complete"] = True
-            return result
+        cf_sym = normalize_connectivity_factor(connectivity_factor)
+        result = build_symmetric_cluster(
+            composition,
+            pg,
+            rng,
+            cell_side=cell_side,
+            tol=symmetry_tol,
+            validate_fn=None,
+            clash_factor=steric_floor,
+            connectivity_factor=cf_sym,
+        )
+        result.info["scgo_validation_complete"] = True
+        return result
 
     cf_norm = normalize_connectivity_factor(connectivity_factor)
 
@@ -738,12 +725,7 @@ def random_spherical(
                 raise SCGOValidationError(error_msg)
             continue  # Try again with different random placement
 
-        final_atoms.set_cell([cell_side, cell_side, cell_side])
-        if len(final_atoms) > 0:
-            final_atoms.translate(
-                np.full(3, 0.5 * float(cell_side), dtype=float)
-                - final_atoms.get_center_of_mass()
-            )
+        _set_cubic_cell_and_center(final_atoms, cell_side)
 
         validated_atoms, is_valid, _ = validate_cluster(
             final_atoms,
@@ -755,18 +737,6 @@ def random_spherical(
             source="random_spherical",
         )
         if not is_valid:
-            continue
-
-        if (
-            blmin_ratio is not None
-            and bool(np.any(validated_atoms.pbc))
-            and not cluster_passes_ga_blmin(validated_atoms, blmin_ratio)
-        ):
-            if retry_attempt == max_connectivity_retries - 1:
-                raise SCGOValidationError(
-                    f"[random_spherical] Cluster failed GA blmin validation at "
-                    f"ratio={blmin_ratio} after {max_connectivity_retries} attempts."
-                )
             continue
 
         validated_atoms.info["scgo_validation_complete"] = True
@@ -831,47 +801,44 @@ def grow_from_seed(
             other than ``target_composition``.
 
     """
-    if target_point_group is not None:
-        from scgo.symmetry.policy import resolve_active_point_group
+    pg = resolve_active_point_group(target_point_group)
+    if pg is not None:
+        if not target_composition:
+            out_empty = seed_atoms.copy()
+            _set_cubic_cell_and_center(out_empty, cell_side)
+            return out_empty
+        from scgo.symmetry.seed_symmetry import (
+            grow_or_combine_seeds_symmetric,
+            rescue_exact_seed_for_point_group,
+        )
 
-        pg = resolve_active_point_group(target_point_group)
-        if pg is not None:
-            if not target_composition:
-                out_empty = seed_atoms.copy()
-                _set_cubic_cell_and_center(out_empty, cell_side)
-                return out_empty
-            from scgo.symmetry.seed_symmetry import (
-                grow_or_combine_seeds_symmetric,
-                rescue_exact_seed_for_point_group,
-            )
-
-            if get_composition_counts(
-                seed_atoms.get_chemical_symbols()
-            ) == get_composition_counts(target_composition):
-                return rescue_exact_seed_for_point_group(
-                    seed_atoms,
-                    pg,
-                    composition=target_composition,
-                    cell_side=cell_side,
-                    tol=symmetry_tol,
-                    rmsd_max=symmetry_rmsd_max,
-                    min_distance_factor=min_distance_factor,
-                    connectivity_factor=connectivity_factor,
-                    blmin_ratio=blmin_ratio,
-                )
-            return grow_or_combine_seeds_symmetric(
-                [seed_atoms],
-                target_composition,
+        if get_composition_counts(
+            seed_atoms.get_chemical_symbols()
+        ) == get_composition_counts(target_composition):
+            return rescue_exact_seed_for_point_group(
+                seed_atoms,
                 pg,
-                cell_side,
-                rng,
+                composition=target_composition,
+                cell_side=cell_side,
                 tol=symmetry_tol,
                 rmsd_max=symmetry_rmsd_max,
                 min_distance_factor=min_distance_factor,
                 connectivity_factor=connectivity_factor,
                 blmin_ratio=blmin_ratio,
-                allow_growth=True,
             )
+        return grow_or_combine_seeds_symmetric(
+            [seed_atoms],
+            target_composition,
+            pg,
+            cell_side,
+            rng,
+            tol=symmetry_tol,
+            rmsd_max=symmetry_rmsd_max,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
+            blmin_ratio=blmin_ratio,
+            allow_growth=True,
+        )
 
     base_atoms = _clean_seed_atoms(seed_atoms, preserve_provenance=False)
     base_composition = base_atoms.get_chemical_symbols()
@@ -942,12 +909,6 @@ def grow_from_seed(
             source="grow_from_seed",
         )
         if not is_valid:
-            return None
-        if (
-            blmin_ratio is not None
-            and bool(np.any(validated_atoms.pbc))
-            and not cluster_passes_ga_blmin(validated_atoms, blmin_ratio)
-        ):
             return None
 
         validated_atoms.info["scgo_validation_complete"] = True
@@ -1357,44 +1318,26 @@ def _add_atoms_batch_mode(
         )
         effective_scaling = max(placement_radius_scaling, effective_min_distance)
 
-        current_positions = new_atoms.get_positions()
-        current_symbols = new_atoms.get_chemical_symbols()
-
-        # Calculate placement parameters using the actual next atom species so
-        # multi-element seeds with radius disparity (e.g. Pt-H, Pt-O) trilaterate
-        # facets at species-appropriate bond lengths instead of max_existing_radius.
-        current_radii = covalent_radii_array(current_symbols)
-        mean_existing_radius = float(
-            np.mean(current_radii) if len(current_radii) > 0 else 0.0
-        )
         lead_symbol = atoms_to_add[0]
-        lead_radius = radii_to_add[lead_symbol]
+        batch_slice = atoms_to_add[: min(len(atoms_to_add), 100)]
+        n_lead = sum(1 for sym in batch_slice if sym == lead_symbol)
 
-        bond_distance, min_dist, max_connectivity_dist = compute_bond_distance_params(
-            mean_existing_radius,
-            lead_radius,
-            connectivity_factor,
-            min_distance_factor,
-            placement_radius_scaling,
+        accepted_positions, n_raw = _place_hull_batch_round(
+            new_atoms,
+            lead_symbol,
+            radii_to_add[lead_symbol],
+            n_lead,
+            rng=rng,
+            cf=cf,
+            min_distance_factor=min_distance_factor,
+            placement_radius_scaling=placement_radius_scaling,
             effective_min_distance=effective_min_distance,
             effective_scaling=effective_scaling,
+            use_all_facets=False,
+            candidate_generator=_generate_batch_positions_on_convex_hull,
         )
 
-        # Generate batch of candidate positions with per-vertex species radii
-        batch_size = min(len(atoms_to_add), 100)  # Limit batch size for efficiency
-        candidates = _generate_batch_positions_on_convex_hull(
-            new_atoms,
-            batch_size,
-            bond_distance,
-            rng,
-            min_connectivity_dist=min_dist,
-            max_connectivity_dist=max_connectivity_dist,
-            min_distance_factor=effective_min_distance,
-            new_atom_symbol=lead_symbol,
-            connectivity_factor=connectivity_factor,
-        )
-
-        if not candidates:
+        if n_raw == 0:
             # Fall back to single-atom mode if batch generation fails
             return _add_atoms_single_mode(
                 new_atoms,
@@ -1410,59 +1353,7 @@ def _add_atoms_batch_mode(
                 steric_floor=steric_floor,
             )
 
-        # Validate and greedily place candidates
-        atoms_to_place = atoms_to_add[: len(candidates)]
-        valid_placements: list[tuple[str, np.ndarray]] = []
-        clash_scale = effective_clash_factor(effective_min_distance)
-
-        conn_by_symbol: dict[str, tuple[np.ndarray, float]] = {}
-        if len(current_positions) > 0:
-            for sym in set(atoms_to_place):
-                r_sym = radii_to_add[sym]
-                thresholds = bond_thresholds_to_atom(
-                    current_radii, current_symbols, r_sym, sym, cf
-                )
-                conn_by_symbol[sym] = (thresholds, float(np.max(thresholds)))
-
-        tree = _connectivity_kdtree(current_positions)
-
-        accepted_positions = np.empty((len(atoms_to_place), 3), dtype=float)
-        accepted_radii = np.empty(len(atoms_to_place), dtype=float)
-        n_accepted = 0
-
-        for atom_symbol, candidate_pos in zip(atoms_to_place, candidates, strict=True):
-            atom_radius = radii_to_add[atom_symbol]
-
-            # Check distance to existing atoms
-            if len(current_positions) > 0:
-                min_allowed_dists = (current_radii + atom_radius) * clash_scale
-                max_connectivity_dists, max_conn_r = conn_by_symbol[atom_symbol]
-                if not _passes_existing_distance_gates(
-                    candidate_pos,
-                    current_positions,
-                    min_allowed_dists,
-                    max_connectivity_dists,
-                    max_conn_r,
-                    tree,
-                ):
-                    continue
-
-            # Greedily check clashes against already-accepted candidates in this batch
-            if n_accepted > 0:
-                dists_to_accepted = np.linalg.norm(
-                    accepted_positions[:n_accepted] - candidate_pos, axis=1
-                )
-                min_accepted = (accepted_radii[:n_accepted] + atom_radius) * clash_scale
-                if np.any(dists_to_accepted < min_accepted):
-                    continue
-
-            accepted_positions[n_accepted] = candidate_pos
-            accepted_radii[n_accepted] = atom_radius
-            n_accepted += 1
-            valid_placements.append((atom_symbol, candidate_pos))
-
-        # Place all valid candidates
-        if not valid_placements:
+        if not accepted_positions:
             consecutive_empty_batches += 1
             if consecutive_empty_batches >= 3:
                 return _add_atoms_single_mode(
@@ -1481,18 +1372,19 @@ def _add_atoms_batch_mode(
             continue
         consecutive_empty_batches = 0
 
-        # Remove placed atoms from atoms_to_add (one per placement, not all of each symbol)
-        placed_counts = get_composition_counts([sym for sym, _ in valid_placements])
+        placed_count = len(accepted_positions)
+        rem_drop = placed_count
         remaining = []
         for atom in atoms_to_add:
-            if placed_counts.get(atom, 0) > 0:
-                placed_counts[atom] -= 1
+            if rem_drop > 0 and atom == lead_symbol:
+                rem_drop -= 1
             else:
                 remaining.append(atom)
         atoms_to_add = remaining
 
-        for atom_symbol, pos in valid_placements:
-            new_atoms.append(Atom(atom_symbol, pos))
+        new_atoms.extend(
+            Atoms(symbols=[lead_symbol] * placed_count, positions=accepted_positions)
+        )
 
         if (
             len(new_atoms) >= 2

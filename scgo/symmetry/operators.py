@@ -10,6 +10,7 @@ from numpy.random import Generator
 
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
+from scgo.symmetry.child_geometry import exact_operator_child_ok
 from scgo.symmetry.metadata import (
     SYMMETRY_TAG_KEYS,
     TAG_POINT_GROUP,
@@ -35,15 +36,6 @@ if TYPE_CHECKING:
         ConnectivityFactorInput,
         NormalizedConnectivityFactor,
     )
-
-
-def exact_operator_child_ok(operator: object, atoms: Atoms) -> bool:
-    """Lazily delegate to ``scgo.symmetry.child_geometry.exact_operator_child_ok``."""
-    from scgo.symmetry.child_geometry import (
-        exact_operator_child_ok as _exact_operator_child_ok,
-    )
-
-    return _exact_operator_child_ok(operator, atoms)
 
 
 def operator_symmetry_active(
@@ -225,7 +217,7 @@ def _finish_individual(
     """Preserve symmetry, strip stale parent tags, record parent confids, return ``(child, desc)``."""
     if child is None:
         return None, desc
-    from scgo.ase_ga_patches.mutations._finalize import _EPHEMERAL_PARENT_INFO_KEYS
+    from scgo.ase_ga_patches.mutations._common import _EPHEMERAL_PARENT_INFO_KEYS
 
     detached = child.copy()
     detached.calc = None
@@ -436,7 +428,12 @@ class SymmetricCoreMutation(_SymmetryOperatorBase):
         desc = f"mutation: symmetric_au {self.target_point_group}"
         if len(parents) < 1:
             return None, self.descriptor
-        return _finish_individual(self, self.mutate(parents[0]), parents[:1], desc)
+        child, desc = _finish_individual(
+            self, self.mutate(parents[0]), parents[:1], desc
+        )
+        if child is None or not exact_operator_child_ok(self, child):
+            return None, desc
+        return child, desc
 
 
 class SymmetricCorePairing(_SymmetryOperatorBase):
@@ -609,8 +606,15 @@ class DualSymmetricPairing:
             for inner in (primary, secondary):
                 inner.connectivity_factor = connectivity_factor
 
-    def _accept_geometry(self, indi: Atoms | None) -> bool:
-        return indi is not None and exact_operator_child_ok(self, indi)
+    def _accept_geometry(self, arm: Any, indi: Atoms | None) -> bool:
+        if indi is None:
+            return False
+        if (
+            isinstance(arm, (SymmetricCorePairing, SymmetryFragmentPairing))
+            and getattr(arm, "connectivity_factor", None) == self.connectivity_factor
+        ):
+            return True
+        return exact_operator_child_ok(self, indi)
 
     def get_new_individual(self, parents):
         first, second = (
@@ -620,11 +624,11 @@ class DualSymmetricPairing:
         )
         indi, desc = first.get_new_individual(parents)
         self.last_attempt_count = int(getattr(first, "last_attempt_count", 0))
-        if self._accept_geometry(indi):
+        if self._accept_geometry(first, indi):
             return indi, desc
         indi, desc = second.get_new_individual(parents)
         self.last_attempt_count += int(getattr(second, "last_attempt_count", 0))
-        if self._accept_geometry(indi):
+        if self._accept_geometry(second, indi):
             return indi, desc
         return None, desc
 

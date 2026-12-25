@@ -11,10 +11,8 @@ from ase.build import fcc111, graphene
 from ase.geometry import find_mic
 
 from scgo.exceptions import SCGOValidationError
-from scgo.surface import make_surface_config
-from scgo.surface.composition import full_adsorbate_slab_composition
-from scgo.surface.config import SurfaceSystemConfig
-from scgo.surface.pbc import normalize_slab_pbc
+from scgo.surface import make_surface_config, normalize_slab_pbc
+from scgo.surface.config import SurfaceSystemConfig, full_adsorbate_slab_composition
 from scgo.surface.presets import (
     GRAPHITE_INTERLAYER_DISTANCE,
     build_defected_graphite_slab,

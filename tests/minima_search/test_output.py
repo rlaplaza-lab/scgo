@@ -21,59 +21,34 @@ from scgo.utils.atomic_json import atomic_write_xyz
 from scgo.utils.helpers import prepare_atoms_for_xyz_export
 
 
-def test_xyz_file_format_validation(tmp_path, pt2_with_calc):
-    """Test that SCGO XYZ export writes readable extended-XYZ with metadata."""
-    atoms = pt2_with_calc.copy()
-    set_tags(atoms, raw_score=-10.0, run_id="run_20250124_143022_123456")
-
-    xyz_path = tmp_path / "test.xyz"
-    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    assert xyz_path.exists()
-
-    read_atoms = read(str(xyz_path))
-
-    assert len(read_atoms) == 2
-    assert read_atoms.get_chemical_symbols() == ["Pt", "Pt"]
-    assert np.allclose(read_atoms.get_positions(), atoms.get_positions())
-    assert get_tag(read_atoms, "run_id") == "run_20250124_143022_123456"
-    assert float(get_tag(read_atoms, "raw_score")) == pytest.approx(-10.0)
-
-
-def test_xyz_file_energy_comment_format(tmp_path, pt3_with_calc):
-    """Test that SCGO XYZ export preserves energy/raw_score metadata."""
-    atoms = pt3_with_calc.copy()
-    set_tags(atoms, raw_score=-15.5)
-
-    xyz_path = tmp_path / "test_energy.xyz"
-    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    read_atoms = read(str(xyz_path))
-    assert len(read_atoms) == 3
-    assert read_atoms.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
-    assert np.allclose(read_atoms.get_positions(), atoms.get_positions())
-    assert float(get_tag(read_atoms, "raw_score")) == pytest.approx(-15.5)
-
-
-def test_xyz_file_provenance_tracking(tmp_path, pt2_with_calc):
-    """Test that SCGO XYZ export round-trips provenance tags."""
-    atoms = pt2_with_calc.copy()
+def test_xyz_file_export_round_trip(tmp_path, pt2_with_calc, pt3_with_calc):
+    """SCGO XYZ export writes readable extended-XYZ preserving symbols, geometry, and tags."""
+    atoms2 = pt2_with_calc.copy()
     set_tags(
-        atoms,
+        atoms2,
         raw_score=-10.0,
         run_id="run_20250124_143022_123456",
         optimizer="bh",
     )
+    xyz2 = tmp_path / "test_pt2.xyz"
+    atomic_write_xyz(str(xyz2), prepare_atoms_for_xyz_export(atoms2))
+    read2 = read(str(xyz2))
+    assert len(read2) == 2
+    assert read2.get_chemical_symbols() == ["Pt", "Pt"]
+    assert np.allclose(read2.get_positions(), atoms2.get_positions())
+    assert float(get_tag(read2, "raw_score")) == pytest.approx(-10.0)
+    assert get_tag(read2, "run_id") == "run_20250124_143022_123456"
+    assert get_tag(read2, "optimizer") == "bh"
 
-    xyz_path = tmp_path / "test_provenance.xyz"
-    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    read_atoms = read(str(xyz_path))
-    assert len(read_atoms) == 2
-    assert read_atoms.get_chemical_symbols() == ["Pt", "Pt"]
-    assert np.allclose(read_atoms.get_positions(), atoms.get_positions())
-    assert get_tag(read_atoms, "run_id") == "run_20250124_143022_123456"
-    assert get_tag(read_atoms, "optimizer") == "bh"
+    atoms3 = pt3_with_calc.copy()
+    set_tags(atoms3, raw_score=-15.5)
+    xyz3 = tmp_path / "test_pt3.xyz"
+    atomic_write_xyz(str(xyz3), prepare_atoms_for_xyz_export(atoms3))
+    read3 = read(str(xyz3))
+    assert len(read3) == 3
+    assert read3.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
+    assert np.allclose(read3.get_positions(), atoms3.get_positions())
+    assert float(get_tag(read3, "raw_score")) == pytest.approx(-15.5)
 
 
 def test_bh_run_trials_directory_files_and_db_output(tmp_path, rng):
@@ -145,7 +120,7 @@ def test_ga_database_file_creation(tmp_path, rng):
             "niter": 1,
             "population_size": 4,
             "niter_local_relaxation": 2,
-            "n_jobs_population_init": -2,
+            "n_jobs_population_init": 1,
             "system_type": "gas_cluster",
         },
         output_dir=output_dir,

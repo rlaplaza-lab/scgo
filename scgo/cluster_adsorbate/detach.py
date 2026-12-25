@@ -7,7 +7,6 @@ from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._common import resolve_op_connectivity_factor
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
-from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.feasibility import estimate_fragment_footprint_radius
 from scgo.cluster_adsorbate.helpers import (
     parse_positive_fragment_lengths,
@@ -36,6 +35,9 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
 )
 from scgo.system_types.structure_validation import StructureValidationPolicy
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
+)
 from scgo.utils.geometry_math import (
     pairwise_distances as _geom_pairwise_distances,
 )
@@ -172,7 +174,7 @@ class FragmentDetachMutation(_FragmentMutation):
     ) -> bool:
         tags = new_mobile.get_tags()
         moved_mask = (tags == target_tag) if ads_mask is None else ads_mask
-        if self._moved_fragment_clashes_slab(slab, new_mobile, moved_mask):
+        if self._moved_fragment_clashes(slab, new_mobile, moved_mask):
             return False
         n_slab = len(slab)
         combined = combine_slab_adsorbate(slab, new_mobile)
@@ -203,6 +205,7 @@ class FragmentDetachMutation(_FragmentMutation):
                 allow_adsorbate_surface_detachment=True,
             ),
             slab_stacking_cutoff_a=stacking_cutoff,
+            layer_cluster_threshold_ang=self.layer_cluster_threshold_ang,
         )
         return ok
 
@@ -243,7 +246,11 @@ class FragmentDetachMutation(_FragmentMutation):
             fragment_tmpl, anchor, bond_axis
         )
         axis = int(self.surface_normal_axis)
-        site_layer = slab_surface_layer(slab, axis)
+        site_layer = slab_surface_layer(
+            slab,
+            axis,
+            layer_cluster_threshold_ang=self.layer_cluster_threshold_ang,
+        )
         if len(site_layer) == 0:
             return None
         sites = _filter_spillover_sites(

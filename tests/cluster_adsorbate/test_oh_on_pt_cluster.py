@@ -100,7 +100,7 @@ def test_oh_relax_reports_connected_structure_emt() -> None:
     assert np.isfinite(info["final_energy"])
     assert info["structure_ok_initial"] is True
     assert info["structure_ok_final"] is True
-    assert "oh_distance" in info
+    assert info["bond_lengths"][(0, 1)] == pytest.approx(_OH_BOND, abs=1e-6)
     # Provenance is flattened into ``info`` (no nested ``output_provenance``).
     assert "output_provenance" not in info
     assert info["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION
@@ -264,5 +264,4 @@ def test_relax_periodic_mic_validation_and_bond_lengths() -> None:
     assert len(relaxed) == 4
     assert info["structure_ok_initial"] is True
     assert info["structure_ok_final"] is True
-    assert info["oh_distance"] == pytest.approx(_OH_BOND, abs=1e-6)
     assert info["bond_lengths"][(0, 1)] == pytest.approx(_OH_BOND, abs=1e-6)

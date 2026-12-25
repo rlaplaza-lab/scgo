@@ -60,9 +60,3 @@ Structure tags, DB stamps, and run-dir JSON live in :doc:`metadata`.
    :undoc-members:
    :show-inheritance:
    :exclude-members: _*
-
-.. automodule:: scgo.database.cache
-   :members:
-   :undoc-members:
-   :show-inheritance:
-   :exclude-members: _*

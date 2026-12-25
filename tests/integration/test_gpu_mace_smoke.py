@@ -87,6 +87,7 @@ def test_mace_run_go_gpu_smoke(tmp_path: Path) -> None:
         params,
         output_dir=tmp_path / "mace_go",
         model_kind="mace",
+        require_autobatcher=True,
     )
 
 

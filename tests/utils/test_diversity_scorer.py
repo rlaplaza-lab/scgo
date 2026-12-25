@@ -100,33 +100,36 @@ def test_diversity_scorer_different_compositions():
     comparator = PureInteratomicDistanceComparator()
     scorer = DiversityScorer([ref1], comparator)
 
-    # Candidate with different composition should use fallback pairwise method
-    candidate = Atoms("Pt4", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0], [0, 0, 2]])
-    score = scorer.score(candidate)
+    # Mismatched atom count and mismatched stoichiometry are non-comparable -> 0.0
+    cand_diff_n = Atoms("Pt4", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0], [0, 0, 2]])
+    assert scorer.score(cand_diff_n) == 0.0
+    cand_diff_comp = Atoms("Pt2Au", positions=[[0, 0, 0], [2.5, 0, 0], [1.2, 2.2, 0]])
+    assert scorer.score(cand_diff_comp) == 0.0
 
-    # Should return valid score (may use pairwise fallback)
+    # Distorted same-composition candidate produces finite positive score
+    cand_same = Atoms("Pt3", positions=[[0, 0, 0], [3.0, 0, 0], [1.5, 3.0, 0]])
+    score = scorer.score(cand_same)
     assert np.isfinite(score)
-    assert score >= 0.0
+    assert score > 0.0
 
 
-def test_diversity_scorer_vectorized_performance(rng):
-    """Test vectorized operations are fast."""
-
-    # Create multiple reference structures
+def test_diversity_scorer_vectorized_parity(rng):
+    """Vectorized scoring matches pairwise scoring to floating-point precision."""
     n_refs = 50
     references = [Atoms("Pt5", positions=rng.random((5, 3)) * 5) for _ in range(n_refs)]
 
     comparator = PureInteratomicDistanceComparator()
     scorer = DiversityScorer(references, comparator)
+    assert scorer._ref_descriptors is not None
+    assert scorer._ragged is False
 
-    # Create candidate
     candidate = Atoms("Pt5", positions=rng.random((5, 3)) * 5)
+    vec_score = scorer.score(candidate)
+    pair_score = scorer._score_pairwise(candidate)
 
-    # Time the scoring
-    score = scorer.score(candidate)
-
-    assert np.isfinite(score)
-    assert score >= 0.0
+    assert np.isfinite(vec_score)
+    assert vec_score > 0.0
+    assert vec_score == pytest.approx(pair_score, abs=1e-12)
 
 
 def test_diversity_scorer_average_dissimilarity():

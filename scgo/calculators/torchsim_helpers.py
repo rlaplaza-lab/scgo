@@ -49,7 +49,13 @@ from scgo.calculators.inner_calculator import (
     clear_non_finite_energy_tags,
     evaluate_analytical_hessian,
 )
-from scgo.calculators.torch_device import resolve_torch_device, resolve_torch_dtype
+from scgo.calculators.torch_device import (
+    as_torch_device,
+    devices_equivalent,
+    resolve_torch_device,
+    resolve_torch_dtype,
+    torch,
+)
 from scgo.calculators.torchsim_params import (
     build_torchsim_params,
     canonical_model_kind,
@@ -78,25 +84,28 @@ from scgo.utils.logging import (
     suppress_matching_stdout,
 )
 
-torch: Any
-try:
-    import torch as _torch
-
-    torch = _torch
-except ImportError:
-    torch = None  # TorchSim stack unavailable; module still importable.
-
 logger = get_logger(__name__)
 
 _MODEL_MEMORY_ESTIMATION = "Model Memory Estimation:"
 
-# Autobatcher VRAM calibration and OOM backoff policy constants.
+# Autobatcher VRAM calibration, OOM backoff, and NEB unwrap policy constants.
 _OOM_SCALER_BACKOFF_FACTOR: float = 0.78
 _OOM_SCALER_BACKOFF_STEPS: int = 2
+_OOM_SCALER_BACKOFF_MIN_FACTOR: float = 0.25
+_OOM_SCALER_BACKOFF_MAX_FACTOR: float = 0.95
+_OOM_SCALER_FLOOR_STOP_RATIO: float = 1.001
+_OOM_SCALER_FLOOR_CLAMP_RATIO: float = 1.0001
 _DEFAULT_AUTOBATCHER_PROBE_CAP_ATOMS: int = 500_000
 _DEFAULT_TARGET_VRAM_FRACTION: float = 0.70
 _MIN_TARGET_VRAM_FRACTION: float = 0.05
 _CALIBRATION_METRIC_EPS: float = 1e-6
+_CALIBRATION_SINGLE_GROUP_HEADROOM: float = 0.55
+_CALIBRATION_MIN_MARGINAL_FRACTION: float = 0.35
+_CALIBRATION_VERIFY_ATTEMPTS: int = 4
+_CALIBRATION_OOM_STEPDOWN_FACTOR: float = 0.85
+_NEB_UNWRAP_MIC_TOL_A: float = 1e-8
+_DEFAULT_TORCHSIM_MAX_STEPS: int = 100
+_DEFAULT_TORCHSIM_CUTOFF_A: float = 6.0
 
 _ItemT = TypeVar("_ItemT")
 _ResultT = TypeVar("_ResultT")
@@ -124,22 +133,6 @@ def _classify_torchsim_model(model: Any) -> str | None:
     if cls_name == "MaceModel":
         return "mace"
     return None
-
-
-def _devices_equivalent(dev_a: Any, dev_b: Any) -> bool:
-    """True when two Torch devices refer to the same logical device (``cuda`` == ``cuda:<cur>``)."""
-    a = dev_a if isinstance(dev_a, torch.device) else torch.device(str(dev_a))
-    b = dev_b if isinstance(dev_b, torch.device) else torch.device(str(dev_b))
-    if a.type != b.type:
-        return False
-    if a.type == "cuda":
-        default_idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
-        idx_a = default_idx if a.index is None else a.index
-        idx_b = default_idx if b.index is None else b.index
-        return idx_a == idx_b
-    if a.type in ("cpu", "mps"):
-        return (a.index or 0) == (b.index or 0)
-    return a.index == b.index
 
 
 def _apply_constrained_neb_forces(
@@ -345,11 +338,12 @@ def _tracked_neb_model_cls() -> type[Any]:
                 and band_roles is not None
             ):
                 interior_mask = band_roles == 0
-                if (
-                    bool(interior_mask.any())
-                    and bool(self._has_reactant[band_ids].all())
-                    and bool(self._has_product[band_ids].all())
-                ):
+                can_reuse_endpoints = (
+                    interior_mask.any()
+                    & self._has_reactant[band_ids].all()
+                    & self._has_product[band_ids].all()
+                )
+                if bool(can_reuse_endpoints.item()):
                     interior_sys_idx = torch.nonzero(
                         interior_mask, as_tuple=False
                     ).reshape(-1)
@@ -366,14 +360,12 @@ def _tracked_neb_model_cls() -> type[Any]:
                     )
                     r_mask = band_roles == -1
                     p_mask = band_roles == 1
-                    if bool(r_mask.any()):
-                        energy[r_mask] = self._reactant_energy[band_ids[r_mask]].to(
-                            energy.dtype
-                        )
-                    if bool(p_mask.any()):
-                        energy[p_mask] = self._product_energy[band_ids[p_mask]].to(
-                            energy.dtype
-                        )
+                    energy[r_mask] = self._reactant_energy[band_ids[r_mask]].to(
+                        energy.dtype
+                    )
+                    energy[p_mask] = self._product_energy[band_ids[p_mask]].to(
+                        energy.dtype
+                    )
                     energy[interior_sys_idx] = int_energy
                     raw_forces = torch.zeros(
                         (state.n_atoms, 3),
@@ -394,16 +386,16 @@ def _tracked_neb_model_cls() -> type[Any]:
                     e_flat = output["energy"].reshape(-1)
                     r_mask = band_roles == -1
                     p_mask = band_roles == 1
-                    if bool(r_mask.any()):
-                        self._reactant_energy[band_ids[r_mask]] = (
-                            e_flat[r_mask].detach().to(self._dtype)
-                        )
-                        self._has_reactant[band_ids[r_mask]] = True
-                    if bool(p_mask.any()):
-                        self._product_energy[band_ids[p_mask]] = (
-                            e_flat[p_mask].detach().to(self._dtype)
-                        )
-                        self._has_product[band_ids[p_mask]] = True
+                    r_ids = band_ids[r_mask]
+                    p_ids = band_ids[p_mask]
+                    self._reactant_energy[r_ids] = (
+                        e_flat[r_mask].detach().to(self._dtype)
+                    )
+                    self._has_reactant[r_ids] = True
+                    self._product_energy[p_ids] = (
+                        e_flat[p_mask].detach().to(self._dtype)
+                    )
+                    self._has_product[p_ids] = True
 
             forces = _apply_constrained_neb_forces(
                 state,
@@ -412,11 +404,10 @@ def _tracked_neb_model_cls() -> type[Any]:
                 spring_constant=self.spring_constant,
                 climb=self.climb,
             )
-            if isinstance(state, OptimState):
-                band_ids = state.system_extras.get("scgo_band_id")
-                if band_ids is not None:
-                    uniq = torch.unique(band_ids)
-                    self.band_steps.index_add_(0, uniq, torch.ones_like(uniq))
+            if isinstance(state, OptimState) and band_ids is not None:
+                active_bands = torch.zeros_like(self._has_reactant)
+                active_bands[band_ids] = True
+                self.band_steps.add_(active_bands.long())
             return {**output, "forces": forces}
 
     return _TrackedNEBModel
@@ -471,11 +462,7 @@ def _load_default_mace_model(
         torch_load_weights_only_false,
     )
 
-    model_selector = (
-        MaceUrls[mace_model_name]
-        if mace_model_name in MaceUrls.__members__
-        else mace_model_name
-    )
+    model_selector = MaceUrls.resolve(mace_model_name)
     with torch_load_weights_only_false():
         # Lazy imports: only required for the MACE TorchSim path.
         from mace.calculators.foundations_models import mace_mp  # type: ignore
@@ -972,7 +959,7 @@ def _validate_torchsim_params(
     """Validate ``torchsim_params`` keys against :class:`TorchSimBatchRelaxer` fields."""
     if not torchsim_params:
         return {}
-    known_fields = {f.name for f in dataclasses.fields(TorchSimBatchRelaxer)}
+    known_fields = {f.name for f in dataclasses.fields(TorchSimBatchRelaxer) if f.init}
     unknown = set(torchsim_params) - known_fields
     if unknown:
         raise SCGOConfigurationError(
@@ -1104,7 +1091,7 @@ class TorchSimBatchRelaxer:
     upet_non_conservative: bool = False
     optimizer_name: str = "fire"
     force_tol: float | None = DEFAULT_FMAX_THRESHOLD
-    max_steps: int | None = 100
+    max_steps: int | None = _DEFAULT_TORCHSIM_MAX_STEPS
     # Autobatching: None -> enabled on CUDA only (CPU/MPS cannot probe CUDA memory).
     autobatcher: bool | None = None
     memory_scales_with: str = "n_atoms_x_density"
@@ -1118,7 +1105,7 @@ class TorchSimBatchRelaxer:
     # None -> fall back to expected_max_atoms, dynamic workload cap, or 500,000.
     max_atoms_to_try: int | None = None
     # Forwarded to InFlightAutoBatcher / BinningAutoBatcher (used for "n_edges").
-    cutoff: float = 6.0
+    cutoff: float = _DEFAULT_TORCHSIM_CUTOFF_A
     init_kwargs: dict | None = None
     optimizer_kwargs: dict | None = None  # forwarded as **optimizer_kwargs to step-fn
     runner_kwargs: dict | None = None
@@ -1130,11 +1117,64 @@ class TorchSimBatchRelaxer:
     n_slab: int = 0
     adsorbate_definition: Any = None
 
+    # Private / post-init runtime state (class-level defaults support bare test stubs).
+    _ts: Any = dataclasses.field(init=False, repr=False, default=None)
+    _real_ts_optimize: Any = dataclasses.field(init=False, repr=False, default=None)
+    _optim_registry: Any = dataclasses.field(init=False, repr=False, default=None)
+    _workload_probe_cap: int | None = dataclasses.field(
+        init=False, repr=False, default=None
+    )
+    _explicit_device: bool = dataclasses.field(init=False, repr=False, default=False)
+    _explicit_dtype: bool = dataclasses.field(init=False, repr=False, default=False)
+    _supplied_model: bool = dataclasses.field(init=False, repr=False, default=False)
+    _explicit_mace_model_name: bool = dataclasses.field(
+        init=False, repr=False, default=False
+    )
+    _hessian_calc: Any | None = dataclasses.field(init=False, repr=False, default=None)
+    _d3_hessian_model: Any | None = dataclasses.field(
+        init=False, repr=False, default=None
+    )
+    _optimize_batcher: Any = dataclasses.field(init=False, repr=False, default=None)
+    _static_batcher: Any = dataclasses.field(init=False, repr=False, default=None)
+    _neb_max_memory_scaler: float | None = dataclasses.field(
+        init=False, repr=False, default=None
+    )
+    _neb_scaler_cap_atoms: int | None = dataclasses.field(
+        init=False, repr=False, default=None
+    )
+    _neb_min_group_scaler: float | None = dataclasses.field(
+        init=False, repr=False, default=None
+    )
+    _neb_vram_clamped_groups: int | None = dataclasses.field(
+        init=False, repr=False, default=None
+    )
+    _custom_convergence_fn: bool = dataclasses.field(
+        init=False, repr=False, default=False
+    )
+    _cached_force_tol: float | None = dataclasses.field(
+        init=False, repr=False, default=None
+    )
+    _runner_kwargs: dict[str, Any] = dataclasses.field(
+        init=False, repr=False, default_factory=dict
+    )
+    _announced_autobatcher_kinds: set[str] = dataclasses.field(
+        init=False, repr=False, default_factory=set
+    )
+    last_batch_relax_steps: list[int] = dataclasses.field(
+        init=False, repr=False, default_factory=list
+    )
+    last_batch_converged: list[bool] = dataclasses.field(
+        init=False, repr=False, default_factory=list
+    )
+
     def __post_init__(self) -> None:
         # Lazy import: only require TorchSim when actually instantiating the relaxer.
         import torch_sim as ts  # type: ignore
+        from torch_sim.optimizers import OPTIM_REGISTRY  # type: ignore
 
         self._ts = ts
+        self._real_ts_optimize = ts.optimize
+        self._optim_registry = OPTIM_REGISTRY
         vram_frac = float(self.target_vram_fraction)
         if not (
             math.isfinite(vram_frac) and _MIN_TARGET_VRAM_FRACTION <= vram_frac <= 1.0
@@ -1144,10 +1184,9 @@ class TorchSimBatchRelaxer:
                 f"got {self.target_vram_fraction!r}"
             )
         self.target_vram_fraction = vram_frac
-        self._workload_probe_cap: int | None = None
         self._explicit_device = self.device is not None
         self._explicit_dtype = self.dtype is not None
-        self.device = torch.device(
+        self.device = as_torch_device(
             resolve_torch_device(self.device, allow_mps=True, backend_name="TorchSim")
         )
         if self.dtype is None:
@@ -1181,9 +1220,6 @@ class TorchSimBatchRelaxer:
             self.mace_model_name, _DefaultMaceModelName
         )
         self.mace_model_name = str(self.mace_model_name)
-        self._hessian_calc: Any | None = None
-        self._d3_hessian_model: Any | None = None
-        self._neb_min_group_scaler: float | None = None
         effective_model_kind = self.model_kind
         if supplied_model:
             detected_kind = _classify_torchsim_model(self.model)
@@ -1233,11 +1269,7 @@ class TorchSimBatchRelaxer:
         if self.dispersion_xc is not None:
             self.model = wrap_model_with_r2scan_d3(self.model)
 
-        device_type = torch.device(self.device).type
-        self.last_batch_relax_steps: list[int] = []
-        self.last_batch_converged: list[bool] = []
-        self._neb_max_memory_scaler: float | None = None
-        self._neb_scaler_cap_atoms: int | None = None
+        device_type = as_torch_device(self.device).type
         self._runner_kwargs = dict(self.runner_kwargs or {})
 
         if "autobatcher" not in self._runner_kwargs:
@@ -1253,13 +1285,11 @@ class TorchSimBatchRelaxer:
                     "max_atoms_to_try": cap,
                     "max_memory_padding": self.max_memory_padding,
                 }
-                self._optimize_batcher: Any = self._ts.InFlightAutoBatcher(**kw)  # type: ignore[call-arg]
-                self._static_batcher: Any = self._ts.BinningAutoBatcher(**kw)  # type: ignore[call-arg]
+                self._optimize_batcher = self._ts.InFlightAutoBatcher(**kw)  # type: ignore[call-arg]
+                self._static_batcher = self._ts.BinningAutoBatcher(**kw)  # type: ignore[call-arg]
                 self._runner_kwargs["autobatcher"] = self._optimize_batcher
             else:
                 self._runner_kwargs["autobatcher"] = False
-
-        self._announced_autobatcher_kinds: set[str] = set()
 
         if self.init_kwargs and "init_kwargs" not in self._runner_kwargs:
             self._runner_kwargs["init_kwargs"] = dict(self.init_kwargs)
@@ -1294,9 +1324,7 @@ class TorchSimBatchRelaxer:
                 dtype="float64",
                 compute_stress=False,
             )
-        clean = atoms.copy()
-        clean.constraints = []
-        return hess + r2scan_d3_hessian(clean, self._d3_hessian_model)
+        return hess + r2scan_d3_hessian(atoms, self._d3_hessian_model)
 
     def _base_submodel(self) -> Any:
         return _unwrap_torchsim_base_model(self.model)
@@ -1310,29 +1338,13 @@ class TorchSimBatchRelaxer:
         """True when ``module`` is an ``nn.Module`` already matching ``device`` and ``dtype``."""
         if not isinstance(module, torch.nn.Module):
             return False
-        target_dev = torch.device(device)
         params = list(module.parameters())
         if not params:
             return False
-        for tensor in params:
-            if tensor.dtype != dtype or tensor.device.type != target_dev.type:
+        for tensor in (*params, *module.buffers()):
+            if not devices_equivalent(tensor.device, device):
                 return False
-            if (
-                target_dev.index is not None
-                and tensor.device.index is not None
-                and tensor.device.index != target_dev.index
-            ):
-                return False
-        for buf in module.buffers():
-            if buf.device.type != target_dev.type:
-                return False
-            if (
-                target_dev.index is not None
-                and buf.device.index is not None
-                and buf.device.index != target_dev.index
-            ):
-                return False
-            if buf.is_floating_point() and buf.dtype != dtype:
+            if tensor.is_floating_point() and tensor.dtype != dtype:
                 return False
         return True
 
@@ -1471,20 +1483,18 @@ class TorchSimBatchRelaxer:
         )
 
     def _release_device_vram(self) -> str:
-        dev = getattr(self, "device", None)
-        if dev is not None and str(dev).startswith("cuda"):
-            return release_gpu_memory(logger=logger, device=dev)
+        if self.device is not None and str(self.device).startswith("cuda"):
+            return release_gpu_memory(logger=logger, device=self.device)
         return release_gpu_memory(logger=logger)
 
     def _evict_hessian_caches(self) -> None:
         """Drop lazy Hessian calculators and D3 Hessian models so extra checkpoints free VRAM."""
-        hess_calc = getattr(self, "_hessian_calc", None)
-        if hess_calc is not None:
-            if hasattr(hess_calc, "reset"):
+        if self._hessian_calc is not None:
+            if hasattr(self._hessian_calc, "reset"):
                 with contextlib.suppress(AttributeError, RuntimeError):
-                    hess_calc.reset()
+                    self._hessian_calc.reset()
             self._hessian_calc = None
-        if getattr(self, "_d3_hessian_model", None) is not None:
+        if self._d3_hessian_model is not None:
             self._d3_hessian_model = None
 
     def _evict_and_release_vram(self) -> str:
@@ -1629,8 +1639,8 @@ class TorchSimBatchRelaxer:
 
         def _snapshot_meta() -> tuple[list[int], list[bool]]:
             return (
-                list(getattr(self, "last_batch_relax_steps", [])),
-                list(getattr(self, "last_batch_converged", [])),
+                list(self.last_batch_relax_steps),
+                list(self.last_batch_converged),
             )
 
         def _merge_meta(
@@ -1831,8 +1841,7 @@ class TorchSimBatchRelaxer:
         input geometry (ASE calculator semantics).
         """
         # Persistent BinningAutoBatcher when native batching was enabled; else False.
-        static_batcher = getattr(self, "_static_batcher", None)
-        static_arg = static_batcher if static_batcher is not None else False
+        static_arg = self._static_batcher if self._static_batcher is not None else False
         # Single-point eval must not apply point-group coordinate projection or
         # build optimizer constraints; keep always_state=False so native
         # BinningAutoBatcher converts lazily on GPU.
@@ -1899,11 +1908,7 @@ class TorchSimBatchRelaxer:
             if not self._is_max_metric_value_error(exc):
                 raise
             logger.warning(max_metric_warning, exc)
-            self._reset_and_reprobe()
-            if batcher_override is not None and hasattr(
-                batcher_override, "max_memory_scaler"
-            ):
-                batcher_override.max_memory_scaler = None
+            self._reset_and_reprobe(extra_batcher=batcher_override)
             return self._call_torchsim_quiet(
                 kind,
                 fn,
@@ -1918,11 +1923,10 @@ class TorchSimBatchRelaxer:
 
     def _autobatcher_probe_cap(self) -> int:
         """Atom count cap passed to the native InFlight/Binning probe."""
-        workload_cap = getattr(self, "_workload_probe_cap", None)
         return int(
             self.max_atoms_to_try
             or self.expected_max_atoms
-            or workload_cap
+            or self._workload_probe_cap
             or _DEFAULT_AUTOBATCHER_PROBE_CAP_ATOMS
         )
 
@@ -1931,12 +1935,11 @@ class TorchSimBatchRelaxer:
         if self.max_atoms_to_try is not None or self.expected_max_atoms is not None:
             return
         w_atoms = max(1, int(workload_atoms))
-        prev = getattr(self, "_workload_probe_cap", None)
+        prev = self._workload_probe_cap
         if prev is not None and w_atoms <= int(prev):
             return
         self._workload_probe_cap = w_atoms
-        for batcher_attr in ("_optimize_batcher", "_static_batcher"):
-            batcher = getattr(self, batcher_attr, None)
+        for batcher in (self._optimize_batcher, self._static_batcher):
             if batcher is not None and not isinstance(batcher, bool):
                 if hasattr(batcher, "max_atoms_to_try"):
                     batcher.max_atoms_to_try = w_atoms
@@ -1945,13 +1948,13 @@ class TorchSimBatchRelaxer:
                     and getattr(batcher, "max_memory_scaler", None) is not None
                 ):
                     batcher.max_memory_scaler = None
-                    self._announced_kinds().clear()
+                    self._announced_autobatcher_kinds.clear()
 
     def _evict_batcher_cached_states(self, *extra_batchers: Any) -> None:
         """Release transient GPU ``SimState`` buffers retained on AutoBatcher instances."""
         candidates = (
-            getattr(self, "_optimize_batcher", None),
-            getattr(self, "_static_batcher", None),
+            self._optimize_batcher,
+            self._static_batcher,
             *extra_batchers,
         )
         for batcher in candidates:
@@ -1971,48 +1974,43 @@ class TorchSimBatchRelaxer:
         kind: str | None = None,
     ) -> bool:
         """Step down auto-calibrated batcher scalers after a runtime OOM."""
-        if getattr(self, "max_memory_scaler", None) is not None:
+        if self.max_memory_scaler is not None:
             return False
         backed_off = False
-        f_val = float(np.clip(factor, 0.25, 0.95))
+        f_val = float(
+            np.clip(
+                factor,
+                _OOM_SCALER_BACKOFF_MIN_FACTOR,
+                _OOM_SCALER_BACKOFF_MAX_FACTOR,
+            )
+        )
 
         def _step_down(curr: float, floor_opt: float | None) -> float | None:
             if curr <= 0:
                 return None
             if floor_opt is not None and floor_opt > 0:
-                if curr <= floor_opt * 1.001:
+                if curr <= floor_opt * _OOM_SCALER_FLOOR_STOP_RATIO:
                     return None
-                return max(curr * f_val, floor_opt * 1.0001)
+                return max(curr * f_val, floor_opt * _OOM_SCALER_FLOOR_CLAMP_RATIO)
             return curr * f_val
 
-        if kind in (None, "neb"):
-            neb_scaler = getattr(self, "_neb_max_memory_scaler", None)
-            if neb_scaler is not None:
-                neb_floor = getattr(self, "_neb_min_group_scaler", None)
-                reduced = _step_down(float(neb_scaler), neb_floor)
-                if reduced is not None:
-                    self._neb_max_memory_scaler = reduced
-                    backed_off = True
+        if kind in (None, "neb") and self._neb_max_memory_scaler is not None:
+            reduced = _step_down(
+                float(self._neb_max_memory_scaler), self._neb_min_group_scaler
+            )
+            if reduced is not None:
+                self._neb_max_memory_scaler = reduced
+                self._neb_vram_clamped_groups = None
+                backed_off = True
 
-        batcher_targets: tuple[str, ...]
-        if kind == "relax":
-            batcher_targets = ("_optimize_batcher",)
-        elif kind == "static":
-            batcher_targets = ("_static_batcher",)
-        elif kind == "neb":
-            batcher_targets = ()
-        else:
-            batcher_targets = ("_optimize_batcher", "_static_batcher")
-
-        batchers_to_backoff: list[Any] = [
-            getattr(self, attr, None) for attr in batcher_targets
-        ]
+        batchers_to_backoff: list[Any] = []
         if kind in (None, "relax"):
-            runner_b = getattr(self, "_runner_kwargs", {}).get("autobatcher")
-            if runner_b is not None and not any(
-                runner_b is existing for existing in batchers_to_backoff
-            ):
+            batchers_to_backoff.append(self._optimize_batcher)
+            runner_b = self._runner_kwargs.get("autobatcher")
+            if runner_b is not None and runner_b is not self._optimize_batcher:
                 batchers_to_backoff.append(runner_b)
+        if kind in (None, "static"):
+            batchers_to_backoff.append(self._static_batcher)
 
         for batcher in batchers_to_backoff:
             if batcher is None or isinstance(batcher, bool):
@@ -2035,14 +2033,15 @@ class TorchSimBatchRelaxer:
             return len(system_in)
         return 1
 
-    def _max_incoming_group_scaler(
+    def _batched_state_and_group_scalers(
         self,
         system_in: Any,
         *,
+        device: Any,
         memory_scales_with: str,
         cutoff: float,
-    ) -> float | None:
-        """Return the maximum per-group memory metric of ``system_in``, or None."""
+    ) -> tuple[Any, list[float]] | None:
+        """Convert ``system_in`` to a batched ``SimState`` and compute per-group memory metrics."""
         from torch_sim.autobatching import _group_memory_scalers  # type: ignore
 
         if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
@@ -2053,15 +2052,56 @@ class TorchSimBatchRelaxer:
                 return None
             batched = init_fn(
                 list(system_in),
-                torch.device("cpu"),
+                device,
                 cast(Any, self.dtype),
             )
         else:
             return None
-        scalers = _group_memory_scalers(
-            batched, cast(Any, memory_scales_with), float(cutoff)
+        scalers = [
+            float(s)
+            for s in _group_memory_scalers(
+                batched, cast(Any, memory_scales_with), float(cutoff)
+            )
+        ]
+        return batched, scalers
+
+    def _max_incoming_group_scaler(
+        self,
+        system_in: Any,
+        *,
+        memory_scales_with: str,
+        cutoff: float,
+    ) -> float | None:
+        """Return the maximum per-group memory metric of ``system_in``, or None."""
+        if memory_scales_with == "n_atoms":
+            if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
+                n_groups = int(system_in.n_groups)
+                group_idx = getattr(system_in, "group_idx", None)
+                sys_idx = getattr(system_in, "system_idx", None)
+                if (
+                    isinstance(group_idx, torch.Tensor)
+                    and isinstance(sys_idx, torch.Tensor)
+                    and n_groups > 0
+                ):
+                    counts = torch.bincount(group_idx[sys_idx], minlength=n_groups)
+                    return float(counts.max().item()) if counts.numel() > 0 else None
+                n_per_sys = getattr(system_in, "n_atoms_per_system", None)
+                if isinstance(n_per_sys, torch.Tensor) and n_per_sys.numel() > 0:
+                    return float(n_per_sys.max().item())
+                return float(system_in.n_atoms)
+            if isinstance(system_in, Sequence) and len(system_in) > 0:
+                return float(max(len(a) for a in system_in))
+            return None
+        resolved = self._batched_state_and_group_scalers(
+            system_in,
+            device=torch.device("cpu"),
+            memory_scales_with=memory_scales_with,
+            cutoff=cutoff,
         )
-        return max((float(s) for s in scalers), default=None)
+        if resolved is None:
+            return None
+        _, scalers = resolved
+        return max(scalers, default=None)
 
     def _maybe_calibrate_batcher_vram(
         self,
@@ -2075,10 +2115,7 @@ class TorchSimBatchRelaxer:
         """Seed ``batcher.max_memory_scaler`` to ~``target_vram_fraction`` of free CUDA VRAM."""
         if batcher is None or isinstance(batcher, bool):
             return
-        if (
-            torch.device(cast(Any, self.device)).type != "cuda"
-            or not torch.cuda.is_available()
-        ):
+        if as_torch_device(self.device).type != "cuda" or not torch.cuda.is_available():
             return
         batcher_types = tuple(
             t
@@ -2135,33 +2172,26 @@ class TorchSimBatchRelaxer:
     ) -> tuple[float | None, int | None, float | None]:
         """Return ``(calibrated_scaler, input_clamped_groups, max_single_group_scaler)``."""
         from torch_sim.autobatching import (  # type: ignore
-            _group_memory_scalers,
             _group_system_offsets,
             _systems_of_groups,
         )
 
-        if hasattr(system_in, "n_groups") and hasattr(system_in, "n_atoms"):
-            batched = system_in
-        elif isinstance(system_in, Sequence):
-            if len(system_in) == 0:
-                return None, None, None
-            batched = self._ts.initialize_state(
-                list(system_in),
-                cast(Any, self.device),
-                cast(Any, self.dtype),
-            )
-        else:
-            return None, None, None
-
-        group_scalers = _group_memory_scalers(
-            batched, cast(Any, memory_scales_with), float(cutoff)
+        resolved = self._batched_state_and_group_scalers(
+            system_in,
+            device=self.device,
+            memory_scales_with=memory_scales_with,
+            cutoff=cutoff,
         )
+        if resolved is None:
+            return None, None, None
+        batched, group_scalers = resolved
         if not group_scalers:
             return None, None, None
         n_groups = len(group_scalers)
         max_scaler_val = max(float(max(group_scalers)), _CALIBRATION_METRIC_EPS)
-        raw_padding = float(getattr(self, "max_memory_padding", 1.0))
-        eff_padding = min(1.0, max(raw_padding, _CALIBRATION_METRIC_EPS))
+        eff_padding = min(
+            1.0, max(float(self.max_memory_padding), _CALIBRATION_METRIC_EPS)
+        )
 
         max_idx = int(np.argmax(group_scalers))
         offsets = _group_system_offsets(batched)
@@ -2176,34 +2206,33 @@ class TorchSimBatchRelaxer:
         if b_max <= 1:
             return max_scaler_val, None, max_scaler_val
 
-        dev = torch.device(cast(Any, self.device))
+        dev = as_torch_device(self.device)
 
         def _measure_transient_bytes(
             rep_count: int, ref_group: Any = max_group_state
         ) -> int:
-            probe_state = (
-                ref_group
-                if rep_count == 1
-                else self._ts.concatenate_states([ref_group] * rep_count)
-            )
             torch.cuda.synchronize(dev)
             torch.cuda.empty_cache()
             base_alloc = int(torch.cuda.memory_allocated(dev))
             base_reserved = int(torch.cuda.memory_reserved(dev))
             torch.cuda.reset_peak_memory_stats(dev)
-            model(probe_state)
+            probe_state = (
+                ref_group
+                if rep_count == 1
+                else self._ts.concatenate_states([ref_group] * rep_count)
+            )
+            out = model(probe_state)
+            torch.cuda.synchronize(dev)
             peak_alloc = int(torch.cuda.max_memory_allocated(dev))
             peak_reserved = int(torch.cuda.max_memory_reserved(dev))
+            del out, probe_state
             return max(1, peak_alloc - base_alloc, peak_reserved - base_reserved)
 
         try:
             torch.cuda.synchronize(dev)
             torch.cuda.empty_cache()
             free_bytes, _total_bytes = torch.cuda.mem_get_info(dev)
-            target_frac = float(
-                getattr(self, "target_vram_fraction", _DEFAULT_TARGET_VRAM_FRACTION)
-            )
-            budget_bytes = float(free_bytes) * target_frac
+            budget_bytes = float(free_bytes) * float(self.target_vram_fraction)
 
             try:
                 mem_1 = _measure_transient_bytes(1)
@@ -2215,13 +2244,15 @@ class TorchSimBatchRelaxer:
 
             b_verified = 1
             delta_mem = float(mem_1)
-            if b_max >= 2 and float(mem_1) < (0.55 * float(free_bytes)):
+            if b_max >= 2 and float(mem_1) < (
+                _CALIBRATION_SINGLE_GROUP_HEADROOM * float(free_bytes)
+            ):
                 try:
                     mem_2 = _measure_transient_bytes(2)
                     b_verified = 2
                     delta_mem = max(
                         float(mem_2 - mem_1),
-                        0.35 * float(mem_1),
+                        _CALIBRATION_MIN_MARGINAL_FRACTION * float(mem_1),
                         1.0,
                     )
                 except (MemoryError, RuntimeError) as exc:
@@ -2241,7 +2272,7 @@ class TorchSimBatchRelaxer:
             if b_opt > b_verified:
                 b_try = b_opt
                 hard_cap = budget_bytes
-                for _attempt in range(4):
+                for _attempt in range(_CALIBRATION_VERIFY_ATTEMPTS):
                     if b_try <= b_verified:
                         b_accepted = b_verified
                         break
@@ -2270,7 +2301,7 @@ class TorchSimBatchRelaxer:
                             b_verified,
                             min(
                                 b_try - 1,
-                                math.floor(b_try * 0.85),
+                                math.floor(b_try * _CALIBRATION_OOM_STEPDOWN_FACTOR),
                             ),
                         )
 
@@ -2324,14 +2355,6 @@ class TorchSimBatchRelaxer:
         drain_inductor_filelock_summary(logger)
         return result
 
-    def _announced_kinds(self) -> set[str]:
-        """Return per-instance set of announced autobatcher kinds (stub-safe)."""
-        try:
-            return self._announced_autobatcher_kinds
-        except AttributeError:
-            self._announced_autobatcher_kinds = set()
-            return self._announced_autobatcher_kinds
-
     def _maybe_announce_autobatcher(
         self,
         kind: str,
@@ -2348,15 +2371,15 @@ class TorchSimBatchRelaxer:
         if batcher_override is not None:
             batcher = batcher_override
         else:
-            batcher_attr = "_optimize_batcher" if kind == "relax" else "_static_batcher"
-            batcher = getattr(self, batcher_attr, None)
+            batcher = (
+                self._optimize_batcher if kind == "relax" else self._static_batcher
+            )
         if batcher is None or isinstance(batcher, bool):
             return
         scaler = getattr(batcher, "max_memory_scaler", None)
-        announced = self._announced_kinds()
-        if scaler is None or kind in announced:
+        if scaler is None or kind in self._announced_autobatcher_kinds:
             return
-        announced.add(kind)
+        self._announced_autobatcher_kinds.add(kind)
         logger.info(
             "TorchSim autobatcher (%s): estimated max_memory_scaler=%.4g "
             "(probe cap %d atoms)",
@@ -2369,33 +2392,27 @@ class TorchSimBatchRelaxer:
             ),
         )
 
-    def _reset_and_reprobe(self) -> None:
-        """Drop the sticky native-batcher scalers and re-probe on the next call.
-
-        The native InFlight/Binning ``max_memory_scaler`` is estimated once (on the
-        first workload) and then stays sticky. A later batch whose
-        ``n_atoms_x_density`` metric exceeds the cached scaler raises a hard
-        ``ValueError`` ("... > max_metric ...") instead of being re-binned. Resetting
-        the scalers to ``None`` makes torch-sim re-estimate memory rather than crash.
-        The allocator is also freed so the re-probe starts on a clean GPU.
-        """
+    def _reset_and_reprobe(self, extra_batcher: Any = None) -> None:
+        """Drop sticky native-batcher scalers, evict cached GPU states, and re-probe."""
         self.max_memory_scaler = None
         self._neb_max_memory_scaler = None
         self._neb_scaler_cap_atoms = None
         self._neb_min_group_scaler = None
-        batchers_to_reset: list[Any] = [
-            getattr(self, attr, None)
-            for attr in ("_optimize_batcher", "_static_batcher")
-        ]
-        runner_b = getattr(self, "_runner_kwargs", {}).get("autobatcher")
-        if runner_b is not None and not isinstance(runner_b, bool):
-            batchers_to_reset.append(runner_b)
+        self._neb_vram_clamped_groups = None
+        runner_b = self._runner_kwargs.get("autobatcher")
+        batchers_to_reset = (
+            self._optimize_batcher,
+            self._static_batcher,
+            runner_b,
+            extra_batcher,
+        )
+        self._evict_batcher_cached_states(runner_b, extra_batcher)
         for batcher in batchers_to_reset:
             if batcher is not None and not isinstance(batcher, bool):
                 batcher.max_memory_scaler = None
                 cast(Any, batcher)._scgo_vram_clamped_groups = None
                 cast(Any, batcher)._scgo_min_group_scaler = None
-        self._announced_kinds().clear()
+        self._announced_autobatcher_kinds.clear()
         self._release_device_vram()
 
     def _relax_batch_once(
@@ -2405,14 +2422,12 @@ class TorchSimBatchRelaxer:
         steps: int | None,
     ) -> list[tuple[float, Atoms]]:
         runner_kwargs = self._runner_kwargs.copy()
-        custom_conv = bool(getattr(self, "_custom_convergence_fn", False))
-        force_tol_now = getattr(self, "force_tol", None)
+        custom_conv = bool(self._custom_convergence_fn)
+        force_tol_now = self.force_tol
         if not custom_conv:
-            if force_tol_now is not None and hasattr(
-                self._ts, "generate_force_convergence_fn"
-            ):
+            if force_tol_now is not None:
                 if (
-                    force_tol_now != getattr(self, "_cached_force_tol", None)
+                    force_tol_now != self._cached_force_tol
                     or "convergence_fn" not in self._runner_kwargs
                 ):
                     self._runner_kwargs["convergence_fn"] = (
@@ -2423,7 +2438,7 @@ class TorchSimBatchRelaxer:
                     )
                     self._cached_force_tol = force_tol_now
                 runner_kwargs["convergence_fn"] = self._runner_kwargs["convergence_fn"]
-            elif force_tol_now is None:
+            else:
                 runner_kwargs.pop("convergence_fn", None)
         # Resolve ``max_steps`` at call time so a post-construction
         # ``relaxer.max_steps = N`` (GA ``niter_local_relaxation``) is honoured.
@@ -2442,17 +2457,13 @@ class TorchSimBatchRelaxer:
         prebuilt_state: Any | None = (
             system_in if hasattr(system_in, "n_groups") else None
         )
-        try:
-            import torch_sim as _real_ts  # type: ignore
-            from torch_sim.optimizers import OPTIM_REGISTRY  # type: ignore
-
-            can_count_steps = (
-                getattr(self._ts, "optimize", None) is _real_ts.optimize
-                and callable(getattr(self._ts, "initialize_state", None))
-                and self.optimizer in OPTIM_REGISTRY
-            )
-        except ImportError:
-            can_count_steps = False
+        can_count_steps = (
+            self._real_ts_optimize is not None
+            and self._optim_registry is not None
+            and getattr(self._ts, "optimize", None) is self._real_ts_optimize
+            and callable(getattr(self._ts, "initialize_state", None))
+            and self.optimizer in self._optim_registry
+        )
 
         if can_count_steps:
             if not hasattr(system_in, "system_extras"):
@@ -2465,7 +2476,7 @@ class TorchSimBatchRelaxer:
                 len(atoms_seq), dtype=torch.long, device=self.device
             )
             prebuilt_state = system_in
-            init_fn, step_fn = OPTIM_REGISTRY[self.optimizer]
+            init_fn, step_fn = self._optim_registry[self.optimizer]
 
             def _counted_step(state: Any, model: Any, **kw: Any) -> Any:
                 out = step_fn(state=state, model=model, **kw)
@@ -2585,7 +2596,7 @@ class TorchSimBatchRelaxer:
                     if len(vals) == len(relaxed_atoms):
                         converged_list = [bool(v) for v in vals]
                 except (TypeError, ValueError, AttributeError, RuntimeError) as exc:
-                    logger.debug("Custom convergence_fn evaluation failed: %s", exc)
+                    logger.warning("Custom convergence_fn evaluation failed: %s", exc)
 
         for idx, (energy_i, relaxed_i) in enumerate(
             zip(energies, relaxed_atoms, strict=True)
@@ -2845,7 +2856,7 @@ class TorchSimBatchRelaxer:
                     continue
                 dr_sub = curr_pos[fixed_idx] - prev_pos[fixed_idx]
                 dr_mic, _ = find_mic(dr_sub, cell=cell, pbc=pbc)
-                if np.any(np.abs(dr_mic - dr_sub) > 1e-8):
+                if np.any(np.abs(dr_mic - dr_sub) > _NEB_UNWRAP_MIC_TOL_A):
                     new_pos = curr_pos.copy()
                     new_pos[fixed_idx] = prev_pos[fixed_idx] + dr_mic
                     img_copy = copy_atoms(out[k])
@@ -2857,7 +2868,7 @@ class TorchSimBatchRelaxer:
 
             dr_raw = curr_pos - prev_pos
             dr_mic, _ = find_mic(dr_raw, cell=cell, pbc=pbc)
-            if np.any(np.abs(dr_mic - dr_raw) > 1e-8):
+            if np.any(np.abs(dr_mic - dr_raw) > _NEB_UNWRAP_MIC_TOL_A):
                 new_pos = prev_pos + dr_mic
                 img_copy = copy_atoms(out[k])
                 img_copy.set_positions(new_pos, apply_constraint=False)
@@ -2947,7 +2958,7 @@ class TorchSimBatchRelaxer:
                 else min(explicit_atom_cap, band_atom_cap)
             )
 
-        device_type = torch.device(self.device).type
+        device_type = as_torch_device(self.device).type
         total_neb_atoms = sum(band_atoms) if band_atoms else max_band_atoms
         probe_cap = min(self._autobatcher_probe_cap(), total_neb_atoms)
         if explicit_atom_cap is not None:
@@ -2957,6 +2968,7 @@ class TorchSimBatchRelaxer:
         neb_batcher: Any
         if device_type == "cuda" and self.autobatcher is not False:
             cached_scaler: float | None = None
+            from_neb_cache = False
             if (
                 self._neb_max_memory_scaler is not None
                 and self._neb_scaler_cap_atoms is not None
@@ -2969,6 +2981,7 @@ class TorchSimBatchRelaxer:
                 )
             ):
                 cached_scaler = self._neb_max_memory_scaler
+                from_neb_cache = True
             elif self.max_memory_scaler is not None and explicit_atom_cap is None:
                 cached_scaler = float(self.max_memory_scaler)
             neb_batcher = self._ts.InFlightAutoBatcher(
@@ -2979,10 +2992,15 @@ class TorchSimBatchRelaxer:
                 max_atoms_to_try=probe_cap,
                 max_memory_padding=self.max_memory_padding,
             )
-            if cached_scaler is not None and self._neb_min_group_scaler is not None:
-                cast(
-                    Any, neb_batcher
-                )._scgo_min_group_scaler = self._neb_min_group_scaler
+            if cached_scaler is not None:
+                if self._neb_min_group_scaler is not None:
+                    cast(
+                        Any, neb_batcher
+                    )._scgo_min_group_scaler = self._neb_min_group_scaler
+                if from_neb_cache and self._neb_vram_clamped_groups is not None:
+                    cast(
+                        Any, neb_batcher
+                    )._scgo_vram_clamped_groups = self._neb_vram_clamped_groups
         elif explicit_atom_cap is not None:
             neb_batcher = self._ts.InFlightAutoBatcher(
                 model=neb_model,
@@ -2994,12 +3012,17 @@ class TorchSimBatchRelaxer:
         else:
             neb_batcher = False
 
-        neb_optimizer = (
-            self.optimizer
-            if self.optimizer
-            in {self._ts.Optimizer.fire, self._ts.Optimizer.gradient_descent}
-            else self._ts.Optimizer.fire
-        )
+        if self.optimizer in {
+            self._ts.Optimizer.fire,
+            self._ts.Optimizer.gradient_descent,
+        }:
+            neb_optimizer = self.optimizer
+        else:
+            logger.warning(
+                "TorchSim NEB does not support optimizer %r; overriding to FIRE.",
+                self.optimizer,
+            )
+            neb_optimizer = self._ts.Optimizer.fire
         run_kw: dict[str, Any] = {}
         if self.init_kwargs and neb_optimizer == self._ts.Optimizer.fire:
             init_kw = {
@@ -3056,6 +3079,9 @@ class TorchSimBatchRelaxer:
             ):
                 self._neb_max_memory_scaler = float(neb_batcher.max_memory_scaler)
                 self._neb_scaler_cap_atoms = probe_cap
+                self._neb_vram_clamped_groups = getattr(
+                    neb_batcher, "_scgo_vram_clamped_groups", None
+                )
                 batcher_min_scaler = getattr(
                     neb_batcher, "_scgo_min_group_scaler", None
                 )
@@ -3254,6 +3280,7 @@ class TorchSimBatchRelaxer:
                 fmax=fmax,
             )
 
+        s1_all_outputs: list[NebBandRelaxOutput] | None = None
         if len(s1_finite_bands) < n_bands:
             # Slice Stage-1 results: preserve failed bands as-is from Stage 1 and
             # continue ONLY surviving finite bands directly into Stage 2 without
@@ -3266,66 +3293,36 @@ class TorchSimBatchRelaxer:
                 calls_per_band=calls1,
                 fmax=fmax,
             )
-            s1_atoms_out = stage1_state.to_atoms()
             del stage1_state
             surviving_bands: list[list[Atoms]] = []
             for b in s1_finite_bands:
                 lo, hi = band_sys_ranges[b]
+                s1_imgs = s1_all_outputs[b].images
                 band_imgs: list[Atoms] = []
-                for sys_i in range(lo, hi):
-                    src_at = atoms_seq[sys_i]
-                    cur_at = copy_atoms(src_at)
+                for k, sys_i in enumerate(range(lo, hi)):
+                    cur_at = copy_atoms(atoms_seq[sys_i])
                     cur_at.set_positions(
-                        s1_atoms_out[sys_i].get_positions(), apply_constraint=False
+                        s1_imgs[k].get_positions(), apply_constraint=False
                     )
                     band_imgs.append(cur_at)
                 surviving_bands.append(band_imgs)
-            sub_seq, sub_state, sub_sizes, sub_band_atoms = (
+            stage2_seq, stage2_in, stage2_sizes, stage2_band_atoms = (
                 self._build_grouped_neb_state(surviving_bands)
             )
-            sub_caps = [
-                neb_stage2_step_budget(max_steps, steps1[b]) for b in s1_finite_bands
-            ]
-            sub_final, sub_steps2 = self._run_neb_stage(
-                sub_state,
-                n_bands=len(s1_finite_bands),
-                band_atoms=sub_band_atoms,
-                fmax=fmax,
-                stage_max_steps=max(sub_caps),
-                spring_constant=spring_constant,
-                climb=True,
-                band_caps=sub_caps,
-                max_concurrent_bands=max_concurrent_bands,
-                max_batch_atoms=max_batch_atoms,
-            )
-            sub_total_steps = [
-                steps1[b] + s2
-                for b, s2 in zip(s1_finite_bands, sub_steps2, strict=True)
-            ]
-            sub_total_calls = [
-                calls1[b] + s2 + 1
-                for b, s2 in zip(s1_finite_bands, sub_steps2, strict=True)
-            ]
-            sub_outputs = self._outputs_from_final_neb_state(
-                sub_final,
-                atoms_seq=sub_seq,
-                band_sizes=sub_sizes,
-                steps_per_band=sub_total_steps,
-                calls_per_band=sub_total_calls,
-                fmax=fmax,
-            )
-            merged_outputs = list(s1_all_outputs)
-            for b, sub_out in zip(s1_finite_bands, sub_outputs, strict=True):
-                merged_outputs[b] = sub_out
-            return merged_outputs
+        else:
+            stage2_in = self._ts.SimState.from_state(stage1_state)
+            del stage1_state
+            stage2_seq = atoms_seq
+            stage2_sizes = band_sizes
+            stage2_band_atoms = band_atoms
 
-        stage2_in = self._ts.SimState.from_state(stage1_state)
-        del stage1_state
-        stage2_caps = [neb_stage2_step_budget(max_steps, s) for s in steps1]
+        stage2_caps = [
+            neb_stage2_step_budget(max_steps, steps1[b]) for b in s1_finite_bands
+        ]
         final_state, steps2 = self._run_neb_stage(
             stage2_in,
-            n_bands=n_bands,
-            band_atoms=band_atoms,
+            n_bands=len(s1_finite_bands),
+            band_atoms=stage2_band_atoms,
             fmax=fmax,
             stage_max_steps=max(stage2_caps),
             spring_constant=spring_constant,
@@ -3334,16 +3331,26 @@ class TorchSimBatchRelaxer:
             max_concurrent_bands=max_concurrent_bands,
             max_batch_atoms=max_batch_atoms,
         )
-        total_steps = [s1 + s2 for s1, s2 in zip(steps1, steps2, strict=True)]
-        total_calls = [c1 + s2 + 1 for c1, s2 in zip(calls1, steps2, strict=True)]
-        return self._outputs_from_final_neb_state(
+        total_steps = [
+            steps1[b] + s2 for b, s2 in zip(s1_finite_bands, steps2, strict=True)
+        ]
+        total_calls = [
+            calls1[b] + s2 + 1 for b, s2 in zip(s1_finite_bands, steps2, strict=True)
+        ]
+        stage2_outputs = self._outputs_from_final_neb_state(
             final_state,
-            atoms_seq=atoms_seq,
-            band_sizes=band_sizes,
+            atoms_seq=stage2_seq,
+            band_sizes=stage2_sizes,
             steps_per_band=total_steps,
             calls_per_band=total_calls,
             fmax=fmax,
         )
+        if s1_all_outputs is None:
+            return stage2_outputs
+        merged_outputs = list(s1_all_outputs)
+        for b, sub_out in zip(s1_finite_bands, stage2_outputs, strict=True):
+            merged_outputs[b] = sub_out
+        return merged_outputs
 
     def _outputs_from_final_neb_state(
         self,
@@ -3550,7 +3557,7 @@ class TorchSimBatchRelaxer:
         """
         model_device = getattr(self.model, "device", None)
         if model_device is not None:
-            if getattr(self, "_explicit_device", False) and not _devices_equivalent(
+            if self._explicit_device and not devices_equivalent(
                 self.device, model_device
             ):
                 logger.warning(
@@ -3563,7 +3570,7 @@ class TorchSimBatchRelaxer:
             self.device = model_device
         model_dtype = getattr(self.model, "dtype", None)
         if model_dtype is not None:
-            if getattr(self, "_explicit_dtype", False) and self.dtype != model_dtype:
+            if self._explicit_dtype and self.dtype != model_dtype:
                 logger.warning(
                     "TorchSimBatchRelaxer dtype=%s differs from model.dtype=%s; "
                     "using model dtype %s",

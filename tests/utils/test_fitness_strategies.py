@@ -143,9 +143,9 @@ def test_calculate_fitness_diversity_with_references():
         energy, atoms_candidate, "diversity", diversity_scorer=diversity_scorer
     )
 
-    # Fitness should be average dissimilarity (non-negative)
-    assert fitness >= 0.0
     assert np.isfinite(fitness)
+    assert fitness > 0.0
+    assert fitness == pytest.approx(diversity_scorer.score(atoms_candidate), abs=1e-12)
 
 
 def test_get_set_fitness_in_atoms():

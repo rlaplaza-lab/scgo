@@ -347,3 +347,11 @@ def test_hexagonal_central_atom_index_and_normal_axis_sublattice() -> None:
     assert _classify_graphite_top_sublattice(
         slab_x, [1], layers=2, surface_normal_axis=0
     ) == ["alpha"]
+
+
+def test_defected_graphite_rejects_removing_entire_top_layer() -> None:
+    """n_vacancies == len(top_idx) must be rejected so the top layer is not emptied."""
+    pristine = build_graphite_slab(layers=2, repeat_xy=2)
+    n_top = len(top_slab_layer_indices(pristine.get_positions(), 2))
+    with pytest.raises(SCGOValidationError, match="n_vacancies"):
+        build_defected_graphite_slab(layers=2, repeat_xy=2, n_vacancies=n_top, seed=0)

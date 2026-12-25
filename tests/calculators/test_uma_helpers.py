@@ -433,15 +433,16 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
     from ase.constraints import FixAtoms
 
     from scgo.calculators import uma_helpers as uh
+    from scgo.calculators.torch_device import normalize_torch_dtype_name
     from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 
     class _TaskEnum(Enum):
         OMOL = "omol"
 
-    assert uh._normalize_uma_hessian_dtype("float32") == "float32"
-    assert uh._normalize_uma_hessian_dtype("torch.float64") == "float64"
+    assert normalize_torch_dtype_name("float32", label="UMA Hessian") == "float32"
+    assert normalize_torch_dtype_name("torch.float64", label="UMA Hessian") == "float64"
     with pytest.raises(SCGOValidationError, match="Unsupported UMA Hessian dtype"):
-        uh._normalize_uma_hessian_dtype("bfloat16")
+        normalize_torch_dtype_name("bfloat16", label="UMA Hessian")
 
     assert uh._resolve_uma_hessian_task("uma-s-1p2p1", None) == "oc25"
     assert uh._resolve_uma_hessian_task("uma-s-1p2p1-ft-d4rev", None) == "omol"

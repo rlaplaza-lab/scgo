@@ -12,7 +12,6 @@ from __future__ import annotations
 import threading
 from collections import deque
 from collections.abc import Callable
-from contextlib import suppress
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any
@@ -25,6 +24,9 @@ from ase import Atoms
 
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
+from scgo.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 TORCHSIM_BATCH_SIZE_MISMATCH = "TorchSim relaxer returned mismatched batch size"
 
@@ -264,8 +266,14 @@ def run_double_buffered_with_worker(
         except BaseException:
             # Drain the in-flight GPU job so the worker queue stays aligned
             # before propagating the production failure.
-            with suppress(Exception):
+            try:
                 worker.wait_result()
+            except SCGORuntimeError as drain_exc:
+                logger.warning(
+                    "Failed to drain in-flight GPU relax job after production "
+                    "error: %s",
+                    drain_exc,
+                )
             raise
 
         result = worker.wait_result()

@@ -10,6 +10,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from scgo.database.constants import (
+    DEFAULT_RETRY_BACKOFF_FACTOR,
+    DEFAULT_RETRY_HPC_MAX_RETRIES,
+    DEFAULT_RETRY_INITIAL_DELAY_S,
+    DEFAULT_RETRY_MAX_DELAY_S,
+    DEFAULT_RETRY_MAX_RETRIES,
+)
 from scgo.database.transactions import database_transaction
 from scgo.utils.logging import get_logger
 
@@ -45,10 +52,10 @@ def _is_retryable_os_error(error: OSError) -> bool:
 class RetryConfig:
     """Retry counts and exponential backoff for transient SQLite / I/O errors."""
 
-    max_retries: int = 3
-    initial_delay: float = 0.1
-    max_delay: float = 5.0
-    backoff_factor: float = 2.0
+    max_retries: int = DEFAULT_RETRY_MAX_RETRIES
+    initial_delay: float = DEFAULT_RETRY_INITIAL_DELAY_S
+    max_delay: float = DEFAULT_RETRY_MAX_DELAY_S
+    backoff_factor: float = DEFAULT_RETRY_BACKOFF_FACTOR
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "max_retries", max(1, self.max_retries))
@@ -61,8 +68,8 @@ class RetryConfig:
         return delay * _RETRY_RNG.uniform(0.5, 1.0)
 
 
-PRESET_DEFAULT = RetryConfig(max_retries=3, initial_delay=0.1, backoff_factor=2.0)
-PRESET_HPC = RetryConfig(max_retries=5, initial_delay=0.1, backoff_factor=2.0)
+PRESET_DEFAULT = RetryConfig()
+PRESET_HPC = RetryConfig(max_retries=DEFAULT_RETRY_HPC_MAX_RETRIES)
 
 _LOG_METHODS = {
     "debug": logger.debug,

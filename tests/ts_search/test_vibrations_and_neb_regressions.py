@@ -18,9 +18,9 @@ from scipy.spatial.transform import Rotation
 from scgo import run_go_ts_campaign
 from scgo.exceptions import SCGOValidationError
 from scgo.param_presets import get_testing_params, get_ts_search_params
+from scgo.surface import normalize_slab_pbc
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
-from scgo.surface.pbc import normalize_slab_pbc
 from scgo.ts_search.neb_surface import (
     _mobile_hessian_indices,
     constrained_vibrational_spectrum,

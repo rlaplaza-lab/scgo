@@ -105,6 +105,8 @@ def run_go(
             clean=context.clean,
             output_dir=context.output_dir,
             calculator_for_global_optimization=context.calculator_for_global_optimization,
+            _user_params=context.user_params,
+            _has_user_params=True,
         )
         if log_summary:
             _log_completion(

@@ -10,7 +10,7 @@ the pairing inner loop.  The two key savings are:
 
 2. **No per-call** ``Atoms.copy`` – ``atoms_too_close`` copies the child on
    every call for tag-gathering; the mobile-mobile helper below operates
-   directly on the position / number arrays that ``_get_pairing`` already
+   directly on the position / number arrays that ``_evaluate_cut_positions`` already
    produces.
 
 Semantic equivalence with ASE-GA:
@@ -37,22 +37,83 @@ import numpy as np
 from ase import Atoms
 from scipy.spatial.distance import cdist, pdist
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-)
 from scgo.initialization.steric_scoring import blmin_matrix
-from scgo.system_types import SystemType
+from scgo.system_types import SystemType, slab_is_search_target
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import (
-    BoundedLRUCache,
     _get_reduced_mic_cell,
     _mic_lengths_fast,
     _normalize_cell_pbc,
     expand_periodic_images,
+    find_mic_fast,
     pbc_neighbour_ranges as _pbc_neighbour_ranges,
     prepare_reduced_pbc_cell as _prepare_reduced_pbc_cell,
+    unwrap_connected_pbc,
     wrap_periodic_positions as _wrap_periodic_positions,
 )
+
+
+def gather_atoms_by_tag(atoms: Atoms, *, skip_tag: int | None = None) -> None:
+    """Translate same-tag atoms onto the minimum-image convention (``apply_constraint=False``)."""
+    pbc = atoms.get_pbc()
+    if not bool(np.any(pbc)):
+        return
+    tags = np.asarray(atoms.get_tags())
+    pos = atoms.get_positions()
+    cell = atoms.get_cell()
+    changed = False
+    for tag in np.unique(tags):
+        if skip_tag is not None and int(tag) == int(skip_tag):
+            continue
+        indices = np.flatnonzero(tags == tag)
+        if len(indices) <= 1:
+            continue
+        vectors, _ = find_mic_fast(pos[indices[1:]] - pos[indices[0]], cell, pbc)
+        new_pos = pos[indices[0]] + vectors
+        if not np.allclose(new_pos, pos[indices[1:]], rtol=0.0, atol=1e-12):
+            pos[indices[1:]] = new_pos
+            changed = True
+    if changed:
+        atoms.set_positions(pos, apply_constraint=False)
+
+
+def unwrap_ga_mobile_pbc(
+    atoms: Atoms,
+    system_type: SystemType,
+    *,
+    gather_tags: bool = True,
+    unwrap_cluster: bool = True,
+) -> None:
+    """MIC-unwrap tagged moieties and/or finite mobile cluster across PBC."""
+    pbc = atoms.get_pbc()
+    if not bool(np.any(pbc)):
+        return
+    is_sheet = slab_is_search_target(system_type)
+    if gather_tags:
+        gather_atoms_by_tag(atoms, skip_tag=0 if is_sheet else None)
+    n = len(atoms)
+    if not unwrap_cluster or is_sheet or n <= 1:
+        return
+    pos, tags = atoms.get_positions(), np.asarray(atoms.get_tags())
+    units: list[np.ndarray] = []
+    seen_multi: set[int] = set()
+    for idx, tag in enumerate(tags):
+        t = int(tag)
+        if t != 0 and t not in seen_multi:
+            group = np.flatnonzero(tags == t)
+            if len(group) > 1:
+                seen_multi.add(t)
+                units.append(group)
+                continue
+        if t == 0 or t not in seen_multi:
+            units.append(np.array([idx], dtype=int))
+    if len(units) <= 1:
+        return
+    unwrapped = unwrap_connected_pbc(
+        pos, atoms.get_cell(), pbc, units=None if len(units) == n else units
+    )
+    if not np.allclose(unwrapped, pos, rtol=0.0, atol=1e-8):
+        atoms.set_positions(unwrapped, apply_constraint=False)
 
 
 def _max_blmin_cutoff(blmin: dict) -> float:
@@ -266,7 +327,7 @@ def mobile_too_close_tagged(
         src.set_constraint()
         gather_atoms_by_tag(
             src,
-            skip_tag=periodic_sheet_tag_to_skip(system_type),
+            skip_tag=0 if slab_is_search_target(system_type) else None,
         )
     tags = np.asarray(src.get_tags(), dtype=int)
     same_moiety = (

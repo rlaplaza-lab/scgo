@@ -316,20 +316,13 @@ def test_run_go_partial_params_without_calculator_key_is_not_a_key_error(
     monkeypatch.setattr("scgo.runner_go.run_trials", _fake_run_trials)
     monkeypatch.setattr("scgo.runner_go.get_calculator_class", lambda name: EMT)
 
-    try:
-        minima = run_go(
-            ["Pt", "Pt"],
-            params={"fmax_threshold": 0.01},
-            system_type="gas_cluster",
-            verbosity=0,
-            output_dir=tmp_path,
-        )
-    except KeyError as exc:  # pragma: no cover - regression guard
-        pytest.fail(f"run_go leaked a bare KeyError for partial params: {exc!r}")
-    except SCGOValidationError as exc:
-        # Acceptable only when the resolved default calculator is unavailable.
-        assert "calculator" in str(exc).lower() or "mace" in str(exc).lower()
-        return
+    minima = run_go(
+        ["Pt", "Pt"],
+        params={"fmax_threshold": 0.01},
+        system_type="gas_cluster",
+        verbosity=0,
+        output_dir=tmp_path,
+    )
 
     assert minima == []
     assert captured["fmax_threshold"] == 0.01
@@ -720,13 +713,11 @@ def test_run_ts_campaign_derives_distinct_per_composition_seeds(
     """Multi-composition run_ts_campaign derives distinct deterministic child seeds."""
     seen_seeds: list[int | None] = []
 
-    def _fake_ts_campaign(
-        compositions: list[list[str]], _system_type: str, **kwargs: Any
-    ) -> dict[str, Any]:
+    def _fake_ts_search(composition: list[str], **kwargs: Any) -> list[dict[str, Any]]:
         seen_seeds.append(kwargs.get("seed"))
-        return {"".join(compositions[0]): []}
+        return []
 
-    monkeypatch.setattr(runner_ts_mod, "_ts_campaign", _fake_ts_campaign)
+    monkeypatch.setattr(runner_ts_mod, "_ts_search", _fake_ts_search)
     run_ts_campaign(
         ["Pt3", "Pt4"],
         ts_params={"calculator": "EMT", "use_torchsim": False},

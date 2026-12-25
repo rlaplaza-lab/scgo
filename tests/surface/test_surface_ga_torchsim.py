@@ -75,13 +75,16 @@ def test_ga_go_disconnected_rows_persist_but_are_ineligible(
 @pytest.mark.slow
 def test_ga_go_surface_config_mace_cuda(surface_config_pt111, tmp_path, rng):
     """Optional real GPU path: MACE + CUDA when available (conda scgo on a GPU box)."""
+    import numpy as np
+
     from scgo.calculators.mace_helpers import MACE
+    from scgo.surface.validation import validate_supported_cluster_deposit
 
     slab = surface_config_pt111.slab
     out = tmp_path / "surface_ga_torchsim_cuda"
     out.mkdir(parents=True, exist_ok=True)
 
-    calc = MACE(model_name="small", device="cuda")
+    calc = MACE(model_name="mace_matpes_0", device="cuda")
     minima = ga_go(
         composition=["Pt", "Pt"],
         output_dir=str(out),
@@ -99,5 +102,14 @@ def test_ga_go_surface_config_mace_cuda(surface_config_pt111, tmp_path, rng):
 
     assert isinstance(minima, list)
     assert len(minima) >= 1
-    _e, best = minima[0]
+    e_best, best = minima[0]
+    assert np.isfinite(e_best)
     assert len(best) == len(slab) + 2
+    assert np.all(np.isfinite(best.get_positions()))
+    assert bool(get_tag(best, "ga_eligible", default=False))
+    ok, reason = validate_supported_cluster_deposit(
+        best,
+        n_slab=len(slab),
+        surface_config=surface_config_pt111,
+    )
+    assert ok, f"GPU surface cluster minimum failed structural validation: {reason}"

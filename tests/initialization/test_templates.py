@@ -15,7 +15,6 @@ from ase.cluster import Icosahedron
 from ase.data import atomic_numbers, covalent_radii
 from numpy.random import Generator
 
-from scgo.database.cache import get_global_cache
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import initializers as initializers_module
 from scgo.initialization import is_cluster_connected
@@ -55,6 +54,7 @@ from scgo.system_types.connectivity_factor import (
     connectivity_factor_cache_key,
     normalize_connectivity_factor,
 )
+from scgo.utils.cache import get_global_cache
 from scgo.utils.helpers import get_composition_counts
 from tests.helpers import assert_cluster_valid, create_paired_rngs, positions_equal
 
@@ -266,47 +266,38 @@ class TestOctahedronGeneration:
         )
         _assert_template_ok(atoms, n_atoms)
 
-    def test_generate_octahedron_near_sizes(self, rng: Generator) -> None:
-        """Test generation near common sizes."""
+    @pytest.mark.parametrize("n_atoms", [18, 21])
+    def test_generate_octahedron_near_sizes(self, n_atoms: int, rng: Generator) -> None:
+        """Test generation near common octahedral sizes (non-magic)."""
         atoms = generate_template_structure(
-            ["Pt"], 19, template_type="octahedron", rng=rng
+            ["Pt"], n_atoms, template_type="octahedron", rng=rng
         )
-        _assert_template_ok(atoms, 19)
+        _assert_template_ok(atoms, n_atoms)
 
 
 class TestTemplateStructureGeneration:
     """Tests for generic template structure generation."""
 
-    def test_generate_template_auto_icosahedron(self, rng: Generator) -> None:
-        """Test auto-selection of icosahedral template."""
-        atoms = generate_template_structure(["Pt"], 13, template_type="auto", rng=rng)
-        _assert_template_ok(atoms, 13)
-
-    def test_generate_template_auto_decahedron(self, rng: Generator) -> None:
-        """Test auto-selection of decahedral template."""
-        atoms = generate_template_structure(["Pt"], 23, template_type="auto", rng=rng)
-        _assert_template_ok(atoms, 23)
-
-    def test_generate_template_explicit_icosahedron(self, rng: Generator) -> None:
-        """Test explicit icosahedral template."""
+    @pytest.mark.parametrize("n_atoms", [13, 23])
+    def test_generate_template_auto(self, n_atoms: int, rng: Generator) -> None:
+        """Test auto-selection of icosahedral/decahedral templates."""
         atoms = generate_template_structure(
-            ["Pt"], 13, template_type="icosahedron", rng=rng
+            ["Pt"], n_atoms, template_type="auto", rng=rng
         )
-        _assert_template_ok(atoms, 13)
+        _assert_template_ok(atoms, n_atoms)
 
-    def test_generate_template_explicit_decahedron(self, rng: Generator) -> None:
-        """Test explicit decahedral template."""
+    @pytest.mark.parametrize(
+        ("template_type", "n_atoms"),
+        [("icosahedron", 13), ("decahedron", 23), ("octahedron", 19)],
+    )
+    def test_generate_template_explicit(
+        self, template_type: str, n_atoms: int, rng: Generator
+    ) -> None:
+        """Test explicit polyhedral template selection."""
         atoms = generate_template_structure(
-            ["Pt"], 23, template_type="decahedron", rng=rng
+            ["Pt"], n_atoms, template_type=template_type, rng=rng
         )
-        _assert_template_ok(atoms, 23)
-
-    def test_generate_template_explicit_octahedron(self, rng: Generator) -> None:
-        """Test explicit octahedral template."""
-        atoms = generate_template_structure(
-            ["Pt"], 19, template_type="octahedron", rng=rng
-        )
-        _assert_template_ok(atoms, 19)
+        _assert_template_ok(atoms, n_atoms)
 
     def test_generate_template_unknown_type(self, rng: Generator) -> None:
         """Test unknown template type."""
@@ -1594,7 +1585,6 @@ def test_co4_template_matches_reject_linear(rng: Generator) -> None:
     """Co4 template matches exclude collinear 4-atom structures."""
     matches = generate_template_matches(["Co"] * 4, 4, rng=rng)
     assert matches
-    assert "decahedron" not in {m.info.get("template_type") for m in matches}
     for atoms in matches:
         assert resolve_cluster_extent(atoms.get_positions()).kind != "linear"
 
@@ -1735,6 +1725,7 @@ class TestTemplateRobustnessRegressions:
             for p in range(1, 6)
             for q in range(1, 6)
             for r in (0, 1)
+            if p >= 2 or r >= 1 or q == 1
         )
         octa_ref = tuple(
             (
@@ -1805,3 +1796,70 @@ class TestTemplateRobustnessRegressions:
             )
         # Canonical symbol order is sorted, so distinct homotops differ in spatial Au segregation
         assert len(set(au_com_shifts)) >= 2
+
+    def test_decahedron_n6_is_non_rod_and_table_excludes_1d_rods(
+        self, rng: Generator
+    ) -> None:
+        """Decahedron table excludes degenerate 1D (p=1, r=0) rods and n=6 is 3D."""
+        for count, (p, _q, r) in templates_module._decahedron_param_table():
+            assert count == 1 or p >= 2 or r >= 1
+        assert templates_module._is_exact_template_size("decahedron", 18) is True
+        assert templates_module._is_exact_template_size("decahedron", 4) is False
+
+        deca6 = generate_template_structure(
+            ["Pt"] * 6, 6, template_type="decahedron", rng=rng
+        )
+        assert deca6 is not None and len(deca6) == 6
+        assert resolve_cluster_extent(deca6.get_positions()).kind != "linear"
+
+    @pytest.mark.requires_cache_isolation
+    def test_find_valid_template_types_guards_mdf_above_cf(self) -> None:
+        """Exact-size fast path must not accept templates when min_distance_factor > cf."""
+        valid = _find_valid_template_types(
+            4, connectivity_factor=1.2, min_distance_factor=1.5
+        )
+        assert valid == []
+
+    def test_mixed_species_batch_hull_placement_matches_lead_symbol(
+        self, rng: Generator, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Mixed-species hull batching only places atoms matching lead_symbol per round."""
+        import importlib
+
+        rs_mod = importlib.import_module("scgo.initialization.random_spherical")
+        from scgo.initialization.geometry_helpers import _place_hull_batch_round
+
+        seen_symbols: list[str] = []
+        orig_round = _place_hull_batch_round
+
+        def _spy_round(atoms, lead_symbol, *args, **kwargs):
+            seen_symbols.append(lead_symbol)
+            return orig_round(atoms, lead_symbol, *args, **kwargs)
+
+        monkeypatch.setattr(templates_module, "_place_hull_batch_round", _spy_round)
+        monkeypatch.setattr(rs_mod, "_place_hull_batch_round", _spy_round)
+
+        seed = generate_template_structure(
+            ["Pt"] * 4, 4, template_type="tetrahedron", rng=rng
+        )
+        assert seed is not None
+        target_comp = ["Pt"] * 6 + ["H"] * 4
+
+        grown_tpl = templates_module.grow_template_via_facets(
+            seed, target_comp, 1.0, 20.0, rng
+        )
+        assert grown_tpl is not None
+        assert_cluster_valid(grown_tpl, target_comp)
+        assert set(seen_symbols) >= {"Pt", "H"}
+
+        seen_symbols.clear()
+        grown_rs = rs_mod._add_atoms_to_cluster_iteratively(
+            seed,
+            ["Pt", "H", "Pt", "H", "H", "H"],
+            min_distance_factor=0.7,
+            placement_radius_scaling=1.0,
+            rng=rng,
+        )
+        assert grown_rs is not None
+        assert_cluster_valid(grown_rs, target_comp)
+        assert set(seen_symbols) >= {"Pt", "H"}

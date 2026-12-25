@@ -11,21 +11,19 @@ from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.partition import resolve_slab_search_partition
 from scgo.system_types import AdsorbateDefinition, SystemType
-from scgo.utils.helpers import (
+from scgo.utils.run_helpers import resolve_auto_params
+from scgo.utils.search_budget import (
+    GROWTH_FACTOR,
     POPULATION_MAX,
     POPULATION_MIN,
     POPULATION_OFFSET,
     POPULATION_SLOPE,
-    auto_niter_local_relaxation,
-    auto_niter_ts,
-)
-from scgo.utils.run_helpers import resolve_auto_params
-from scgo.utils.search_budget import (
-    GROWTH_FACTOR,
     SYMMETRY_SUPPORTED,
     SYMMETRY_VACUUM,
     _moving_atom_count,
     _split_slots,
+    auto_niter_local_relaxation,
+    auto_niter_ts,
     bh_auto_budget,
     estimate_search_complexity,
     ga_auto_budget,

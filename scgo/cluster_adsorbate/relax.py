@@ -8,26 +8,28 @@ from typing import Any
 
 from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase.constraints import FixAtoms
 from ase.optimize import LBFGS
 from ase.optimize.optimize import Optimizer
 from numpy.random import Generator
 
-from scgo.cluster_adsorbate.combine import (
-    combine_core_adsorbate,
-    expand_cubic_cell_to_fit,
-)
 from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
 )
-from scgo.cluster_adsorbate.constraints import attach_fix_bond_lengths
+from scgo.cluster_adsorbate.constraints import (
+    attach_core_fixatoms,
+    attach_fix_bond_lengths,
+)
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.constants import DEFAULT_FMAX_THRESHOLD
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.metadata.provenance import output_json_provenance
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
+)
+from scgo.utils.combine_atoms import expand_cubic_cell_to_fit
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
 
@@ -128,8 +130,8 @@ def relax_metal_cluster_with_adsorbate(
                 + err0
             )
 
-    if fix_core:
-        combined.set_constraint([FixAtoms(indices=list(range(n_core)))])
+    if fix_core and n_core > 0:
+        attach_core_fixatoms(combined, n_slab=0, n_core=n_core)
     global_pairs = [(n_core + i, n_core + j) for i, j in bond_pairs]
     if global_pairs:
         attach_fix_bond_lengths(combined, global_pairs)
@@ -193,9 +195,4 @@ def relax_metal_cluster_with_adsorbate(
             }
         )
     )
-    sym = combined.get_chemical_symbols()
-    if n_frag == 2 and sym[n_core] == "O" and sym[n_core + 1] == "H":
-        info["oh_distance"] = float(
-            combined.get_distance(n_core, n_core + 1, mic=use_mic)
-        )
     return combined, info

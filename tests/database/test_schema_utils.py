@@ -110,8 +110,8 @@ def test_setup_database_marks_scgo_db(tmp_path: Path):
 def test_setup_database_raises_when_stamp_fails(tmp_path: Path, monkeypatch):
     from ase import Atoms
 
-    from scgo.database.exceptions import DatabaseSetupError
     from scgo.database.helpers import setup_database
+    from scgo.exceptions import DatabaseSetupError
 
     run_dir = tmp_path / "run_stamp_fail"
     template = Atoms(["Pt", "Pt"], positions=[(0, 0, 0), (0, 0, 1)])

@@ -398,9 +398,11 @@ def test_relax_unrelaxed_candidates_ineligible_not_in_pop(
         da,
         _DisconnectedRelaxer(),  # type: ignore[arg-type]
         population=pop,
-        composition=["Pt", "Pt", "Pt"],
-        system_type="gas_cluster",
-        validation=StructureValidationPolicy(),
+        write_ctx=ga_mod._build_ga_write_context(
+            composition=["Pt", "Pt", "Pt"],
+            system_type="gas_cluster",
+            validation=StructureValidationPolicy(),
+        ),
     )
 
     assert len(pop.pop) == 0

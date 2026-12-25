@@ -7,6 +7,7 @@ from ase import Atoms
 from scipy.spatial.distance import cdist
 
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
+from scgo.symmetry.policy import resolve_active_point_group
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -23,7 +24,6 @@ from scgo.utils.geometry_math import (
 from scgo.utils.logging import get_logger
 
 from .atomic_radii import (
-    cluster_passes_ga_blmin,
     covalent_radii_array,
     resolve_steric_floor,
 )
@@ -206,24 +206,21 @@ def combine_seeds(
     if not non_empty_seeds:
         return Atoms(cell=[cell_side, cell_side, cell_side])
 
-    if target_point_group is not None:
-        from scgo.symmetry.policy import resolve_active_point_group
+    pg = resolve_active_point_group(target_point_group)
+    if pg is not None:
+        from scgo.symmetry.seed_symmetry import combine_seeds_symmetric
 
-        pg = resolve_active_point_group(target_point_group)
-        if pg is not None:
-            from scgo.symmetry.seed_symmetry import combine_seeds_symmetric
-
-            return combine_seeds_symmetric(
-                non_empty_seeds,
-                pg,
-                cell_side,
-                rng,
-                tol=symmetry_tol,
-                rmsd_max=symmetry_rmsd_max,
-                min_distance_factor=min_distance_factor,
-                connectivity_factor=connectivity_factor,
-                blmin_ratio=blmin_ratio,
-            )
+        return combine_seeds_symmetric(
+            non_empty_seeds,
+            pg,
+            cell_side,
+            rng,
+            tol=symmetry_tol,
+            rmsd_max=symmetry_rmsd_max,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
+            blmin_ratio=blmin_ratio,
+        )
 
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     cf = normalize_connectivity_factor(connectivity_factor)
@@ -285,17 +282,6 @@ def combine_seeds(
         logger.debug("combine_seeds output failed cluster validation; discarding")
         return None
 
-    if (
-        blmin_ratio is not None
-        and bool(np.any(validated_atoms.pbc))
-        and not cluster_passes_ga_blmin(validated_atoms, blmin_ratio)
-    ):
-        logger.debug(
-            "combine_seeds output failed GA blmin validation (ratio=%s); discarding",
-            blmin_ratio,
-        )
-        return None
-
     return validated_atoms
 
 
@@ -336,26 +322,23 @@ def combine_and_grow(
         Grown :class:`ase.Atoms` with the target composition, or ``None`` if
         the seed combination, the feasibility check, or the growth step failed.
     """
-    if target_point_group is not None:
-        from scgo.symmetry.policy import resolve_active_point_group
+    pg = resolve_active_point_group(target_point_group)
+    if pg is not None:
+        from scgo.symmetry.seed_symmetry import grow_or_combine_seeds_symmetric
 
-        pg = resolve_active_point_group(target_point_group)
-        if pg is not None:
-            from scgo.symmetry.seed_symmetry import grow_or_combine_seeds_symmetric
-
-            return grow_or_combine_seeds_symmetric(
-                seeds,
-                target_composition,
-                pg,
-                cell_side,
-                rng,
-                tol=symmetry_tol,
-                rmsd_max=symmetry_rmsd_max,
-                min_distance_factor=min_distance_factor,
-                connectivity_factor=connectivity_factor,
-                blmin_ratio=blmin_ratio,
-                allow_growth=True,
-            )
+        return grow_or_combine_seeds_symmetric(
+            seeds,
+            target_composition,
+            pg,
+            cell_side,
+            rng,
+            tol=symmetry_tol,
+            rmsd_max=symmetry_rmsd_max,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=connectivity_factor,
+            blmin_ratio=blmin_ratio,
+            allow_growth=True,
+        )
     base_composition = [sym for seed in seeds for sym in seed.get_chemical_symbols()]
     is_feasible, error_message = _check_composition_feasibility(
         base_composition, target_composition, operation="grow"

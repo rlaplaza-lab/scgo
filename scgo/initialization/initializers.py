@@ -25,10 +25,12 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.metadata.atoms import get_tag, set_tags
+from scgo.symmetry.policy import resolve_active_point_group
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.helpers import (
     get_cluster_formula,
     get_composition_counts,
@@ -39,12 +41,10 @@ from scgo.utils.phase_logging import InitDiagnosticsCollector, format_count_summ
 from scgo.utils.validation import validate_composition
 
 from .atomic_radii import (
-    cluster_passes_ga_blmin,
     get_vdw_radius,
     resolve_steric_floor,
 )
 from .candidate_discovery import (
-    _clone_atoms_safely,
     _discover_all_candidates,
     _find_smaller_candidates,
     get_structure_signature,
@@ -329,14 +329,6 @@ def _template_type_priority(template_type: str) -> tuple[int, float, str]:
     return (is_sym, -float(base_weight), template_type)
 
 
-def _resolve_active_pg(target_point_group: str | None) -> str | None:
-    if target_point_group is None:
-        return None
-    from scgo.symmetry.policy import resolve_active_point_group
-
-    return resolve_active_point_group(target_point_group)
-
-
 def _prepare_template_candidates(
     composition: list[str],
     n_atoms: int,
@@ -356,7 +348,7 @@ def _prepare_template_candidates(
     :func:`generate_template_matches`, sorts deterministically (preferring
     classic polyhedra over ``symmetry:*``), and removes duplicate structures.
     """
-    pg = _resolve_active_pg(target_point_group)
+    pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
     template_candidates = generate_template_matches(
         composition=composition,
@@ -455,9 +447,9 @@ def _apply_template_rotation_and_validate(
     reordering), skips redundant distance, GA ``blmin``, and ``molsymm.analyze``
     re-runs.
     """
-    pg = _resolve_active_pg(target_point_group)
+    pg = resolve_active_point_group(target_point_group)
     already_validated = bool(selected.info.get("scgo_validation_complete"))
-    selected = _clone_atoms_safely(selected)
+    selected = copy_atoms(selected)
     _set_cubic_cell_and_center(selected, cell_side)
 
     rotation_candidates = _get_or_create_rotated_variants(selected, cell_side)
@@ -472,16 +464,6 @@ def _apply_template_rotation_and_validate(
             logger.warning(
                 "Template structure validation failed: %s; discarding this template candidate",
                 error_message,
-            )
-            return None
-        if (
-            blmin_ratio is not None
-            and bool(np.any(selected.pbc))
-            and not cluster_passes_ga_blmin(selected, blmin_ratio)
-        ):
-            logger.warning(
-                "Template structure failed GA blmin validation (ratio=%s); discarding",
-                blmin_ratio,
             )
             return None
 
@@ -499,7 +481,7 @@ def _apply_template_rotation_and_validate(
             and get_tag(selected, "point_group", None) is not None
             and not bool(get_tag(selected, "point_group_broken", False))
             and isinstance(raw_tgt_tag, str)
-            and _resolve_active_pg(raw_tgt_tag) == pg
+            and resolve_active_point_group(raw_tgt_tag) == pg
         )
         if not has_matching_pg_tags:
             from scgo.symmetry.seed_symmetry import filter_template_for_point_group
@@ -956,27 +938,47 @@ def _try_symmetric_seed_growth(
     if len(composition) <= 2 or not symmetric_seed_buckets or not symmetric_seed_plans:
         return None
 
-    from scgo.symmetry.seed_symmetry import assemble_symmetric_seeds
+    from scgo.symmetry.seed_symmetry import (
+        _cotton_group_data,
+        assemble_symmetric_seeds,
+    )
 
+    is_centrosymmetric = _cotton_group_data(target_point_group).has_inversion
     tried_positions: set[str] = set()
     for strategy_idx in range(SEED_COMBINATION_STRATEGY_COUNT):
         plan_combo = symmetric_seed_plans[
             int(rng.integers(0, len(symmetric_seed_plans)))
         ]
         seed_specs: list[tuple[Atoms, Any]] = []
+        chosen_in_combo: set[str] = set()
 
         for bucket_key in plan_combo:
             cands = symmetric_seed_buckets.get(bucket_key)
             if not cands:
                 seed_specs = []
                 break
+            is_centered = getattr(bucket_key[1], "kind", None) == "centered"
             available = [
                 c
                 for c in cands
-                if _get_positions_hash(c.atoms.get_positions()) not in tried_positions
+                if (h := _get_positions_hash(c.atoms.get_positions()))
+                not in tried_positions
+                and (not is_centered or h not in chosen_in_combo)
             ]
             if not available:
-                available = cands
+                non_dup = [
+                    c
+                    for c in cands
+                    if _get_positions_hash(c.atoms.get_positions())
+                    not in chosen_in_combo
+                ]
+                if non_dup:
+                    available = non_dup
+                elif is_centered and is_centrosymmetric:
+                    seed_specs = []
+                    break
+                else:
+                    available = cands
             pairs = [(c.energy, c.atoms) for c in available]
             sel_idx = _sample_seed_index_with_strategy(
                 pairs,
@@ -987,7 +989,10 @@ def _try_symmetric_seed_growth(
                 seed_specs = []
                 break
             chosen = available[sel_idx]
-            tried_positions.add(_get_positions_hash(chosen.atoms.get_positions()))
+            chosen_hash = _get_positions_hash(chosen.atoms.get_positions())
+            tried_positions.add(chosen_hash)
+            if is_centered:
+                chosen_in_combo.add(chosen_hash)
             seed_specs.append((chosen.atoms.copy(), chosen.role))
 
         if len(seed_specs) != len(plan_combo):
@@ -1291,7 +1296,7 @@ def _try_exact_match(
     if not candidates:
         return None
 
-    pg = _resolve_active_pg(target_point_group)
+    pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
 
     # Diverse selection across calls: cycle through the (energy-sorted,
@@ -1305,10 +1310,10 @@ def _try_exact_match(
         if (
             raw_atoms.info.get("scgo_validation_complete")
             and isinstance(raw_tgt_tag, str)
-            and _resolve_active_pg(raw_tgt_tag) == pg
+            and resolve_active_point_group(raw_tgt_tag) == pg
             and list(raw_atoms.get_chemical_symbols()) == list(composition)
         ):
-            cloned = _clone_atoms_safely(raw_atoms)
+            cloned = copy_atoms(raw_atoms)
             if not np.allclose(
                 cloned.cell.lengths(), [cell_side, cell_side, cell_side]
             ):
@@ -1375,7 +1380,7 @@ def _generate_single_structure_internal(
     """Internal helper to generate a single structure using a specific strategy."""
     cell_side = compute_cell_side(composition, vacuum=vacuum)
     n_atoms = len(composition)
-    pg = _resolve_active_pg(target_point_group)
+    pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
 
     def _run_template_strategy() -> Atoms | None:
@@ -1630,7 +1635,7 @@ def plan_batch_initialization(
     if mode not in _VALID_MODES:
         raise SCGOValidationError(f'Unsupported mode: "{mode}"')
 
-    pg = _resolve_active_pg(target_point_group)
+    pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
 
     n_atoms = len(composition)

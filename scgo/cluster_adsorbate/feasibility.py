@@ -10,7 +10,7 @@ from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius, get_vdw_radius
-from scgo.utils.messages import validation_context_prefix
+from scgo.utils.validation import validation_context_prefix
 
 # Tammes spherical-cap packing efficiency on S^2 (covers tetrahedral N=4 at ~0.84
 # down to multi-ligand coordination shells around ~0.78).

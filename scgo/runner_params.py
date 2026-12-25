@@ -38,13 +38,12 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.utils.logging import configure_logging, get_logger
-from scgo.utils.messages import NO_OUTPUT_DIR_CAMPAIGN_ROOT
 from scgo.utils.output_paths import (
     calculator_slug_from_go_params,
     resolve_campaign_root_from_args,
     resolve_go_searches_dir,
+    resolve_run_path_key,
 )
-from scgo.utils.path_keys import resolve_run_path_key
 from scgo.utils.phase_logging import format_count_of
 from scgo.utils.run_helpers import initialize_params, initialize_ts_params
 from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
@@ -83,6 +82,7 @@ class RunGOContext:
     verbosity: int
     calculator_for_global_optimization: Calculator | None
     output_summary_dir: str
+    user_params: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -326,9 +326,8 @@ def _resolve_go_then_ts_surface(
     ts_params: Mapping[str, Any] | None,
 ) -> SurfaceSystemConfig | None:
     resolved = _resolve_surface_config(surface_config, go_params)
-    if resolved is None:
-        resolved = _resolve_surface_config(None, ts_params)
-    return resolved
+    ts_sc = _resolve_surface_config(None, ts_params)
+    return resolved if resolved is not None else ts_sc
 
 
 def _resolve_adsorbate_composition_for_params(
@@ -345,9 +344,7 @@ def _resolve_adsorbate_composition_for_params(
     policy = get_system_policy(system_type)
     comp = _as_composition(composition, allow_empty=policy.slab_is_search_target)
     preset_ads = (
-        extract_adsorbate_definition_from_params(params)
-        if adsorbates is None and params is not None
-        else None
+        extract_adsorbate_definition_from_params(params) if params is not None else None
     )
     conn_src = connectivity_params if connectivity_params is not None else params
     return resolve_adsorbate_run_composition(
@@ -476,20 +473,48 @@ def _validate_go_ts_param_coherence(
         surface_config=surface_config,
         source_label="ts_params['surface_config']",
     )
+    raw_top_freeze = go_prepared.get("freeze_core_geometry", False)
+    top_freeze = False if raw_top_freeze is None else raw_top_freeze
     validate_cluster_adsorbate_targeting(
         system_type=system_type,
         target_mode=go_prepared.get("go_target_mode"),
-        freeze_core_geometry=go_prepared.get("freeze_core_geometry", False),
+        freeze_core_geometry=top_freeze,
         reference_core=go_prepared.get("reference_core"),
         param_prefix="go",
     )
+    any_slot_freeze = bool(top_freeze)
+    opt_params = go_prepared.get("optimizer_params")
+    if isinstance(opt_params, Mapping):
+        for slot_name in ("bh", "ga"):
+            slot_cfg = opt_params.get(slot_name)
+            if not isinstance(slot_cfg, Mapping):
+                continue
+            raw_sf = slot_cfg.get("freeze_core_geometry", top_freeze)
+            slot_freeze = False if raw_sf is None else raw_sf
+            slot_mode = (
+                slot_cfg.get("go_target_mode")
+                if slot_cfg.get("go_target_mode") is not None
+                else go_prepared.get("go_target_mode")
+            )
+            slot_ref = (
+                slot_cfg.get("reference_core")
+                if slot_cfg.get("reference_core") is not None
+                else go_prepared.get("reference_core")
+            )
+            validate_cluster_adsorbate_targeting(
+                system_type=system_type,
+                target_mode=slot_mode,
+                freeze_core_geometry=slot_freeze,
+                reference_core=slot_ref,
+                param_prefix="go",
+            )
+            if bool(slot_freeze):
+                any_slot_freeze = True
     ts_mode = normalize_cluster_adsorbate_target_mode(
         ts_params.get("ts_target_mode"),
         param_name="ts_target_mode",
     )
-    if bool(go_prepared.get("freeze_core_geometry", False)) and (
-        ts_mode == "nanoparticle_restructuring"
-    ):
+    if any_slot_freeze and ts_mode == "nanoparticle_restructuring":
         raise SCGOValidationError(
             "GO/TS coherence error: go_params['freeze_core_geometry']=True "
             "cannot be paired with ts_params['ts_target_mode']='nanoparticle_restructuring'."
@@ -587,7 +612,7 @@ def _default_go_ts_output_path(
         calc_slug=calculator_slug_from_go_params(go_params),
     )
     if output_root is None:
-        logger.info(NO_OUTPUT_DIR_CAMPAIGN_ROOT, path)
+        logger.info("No output_dir provided; using default campaign root %s", path)
     return path
 
 
@@ -668,9 +693,7 @@ def _resolve_campaign_compositions(
 ]:
     """Expand and validate campaign compositions + per-composition adsorbate tuples."""
     preset_ads = (
-        extract_adsorbate_definition_from_params(params)
-        if adsorbates is None and params is not None
-        else None
+        extract_adsorbate_definition_from_params(params) if params is not None else None
     )
     conn_src = connectivity_params if connectivity_params is not None else params
     conn_factor = _connectivity_for_adsorbate_inputs(conn_src, surface_config)
@@ -762,6 +785,7 @@ def _prepare_run_go_context(
         verbosity=verbosity,
         calculator_for_global_optimization=calculator_for_global_optimization,
         output_summary_dir=searches_dir,
+        user_params=dict(params) if params is not None else None,
     )
 
 

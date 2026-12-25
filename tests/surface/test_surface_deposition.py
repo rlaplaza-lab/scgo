@@ -21,7 +21,7 @@ from scgo.initialization.initialization_config import (
 )
 from scgo.metadata.atoms import set_tags
 from scgo.surface import deposition as deposition_module
-from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.config import SurfaceSystemConfig, adsorption_energy
 from scgo.surface.deposition import (
     _MAX_BATCH_OUTER_RETRIES_PER_STRUCTURE,
     _build_slab_deposition_context,
@@ -32,7 +32,6 @@ from scgo.surface.deposition import (
     slab_surface_extreme,
     unwrap_core_for_hull_sites,
 )
-from scgo.surface.objectives import adsorption_energy
 from scgo.surface.presets import make_graphene_surface_config
 from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition
@@ -459,3 +458,70 @@ def test_ray_cast_drop_interval_admits_hollow_h_on_au111() -> None:
     )
     assert dz_floor <= dz_ceil
     assert dz_floor >= 0.0
+
+
+def test_adsorbate_only_physisorption_height_and_site_counts() -> None:
+    """Physisorption heights above covalent ceiling succeed on vdW slabs and tally site counts."""
+    slab = make_graphene_surface_config(nx=3, ny=3).slab
+    cfg = SurfaceSystemConfig(
+        slab=slab,
+        name="graphene_phys",
+        adsorption_height_min=2.8,
+        adsorption_height_max=3.4,
+        max_placement_attempts=60,
+    )
+    co = Atoms("CO", positions=[[0, 0, 0], [0, 0, 1.13]])
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["C", "O"],
+        adsorbate_fragment_lengths=[2],
+        fragment_anchor_index=0,
+    )
+    counts: dict[str, int] = {}
+    placed = create_deposited_cluster(
+        ["C", "O"],
+        slab,
+        _build_surface_blmin(slab, ["C", "O"]),
+        default_rng(7),
+        cfg,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=[co],
+        batch_site_counts=counts,
+        emit_diagnostics=False,
+        verbosity=0,
+    )
+    assert placed is not None
+    assert (
+        float(
+            placed.positions[len(slab), 2] - slab_surface_extreme(slab, 2, upper=True)
+        )
+        >= 2.75
+    )
+    assert sum(counts.values()) == 1
+
+
+def test_multi_fragment_co_n2_skips_intra_fragment_self_clash(pt_slab: Atoms) -> None:
+    """Short intra-fragment triple bonds (CO/N2) are exempted from mobile self-clash."""
+    cfg = SurfaceSystemConfig(slab=pt_slab, max_placement_attempts=60)
+    n2 = Atoms("N2", positions=[[0, 0, 0], [0, 0, 1.10]])
+    ads_def = AdsorbateDefinition(
+        core_symbols=[],
+        adsorbate_symbols=["N"] * 4,
+        adsorbate_fragment_lengths=[2, 2],
+        fragment_anchor_index=0,
+    )
+    blmin = build_blmin_from_zs(
+        list(pt_slab.get_atomic_numbers()) + [7] * 4, ratio=0.90
+    )
+    placed = create_deposited_cluster(
+        ["N"] * 4,
+        pt_slab,
+        blmin,
+        default_rng(13),
+        cfg,
+        adsorbate_definition=ads_def,
+        adsorbate_fragment_template=[n2, n2.copy()],
+        emit_diagnostics=False,
+        verbosity=0,
+    )
+    assert placed is not None and len(placed) == len(pt_slab) + 4

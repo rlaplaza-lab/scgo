@@ -11,6 +11,7 @@ import contextlib
 import math
 import typing
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 from ase import Atoms
@@ -45,9 +46,12 @@ from scgo.ase_ga_patches.mutations import (
 from scgo.ase_ga_patches.mutations._common import (
     _CONNECTIVITY_CHECKED_KEY,
     DEFAULT_LOCAL_RELIEF_MARGIN,
-    IDENTITY_ATOL,
+    DEFAULT_SOFT_RELIEF_MAX_STEPS,
     mobile_is_connected,
+    moved_past_identity,
+    preserves_mobile_connectivity,
     project_steric_and_connectivity,
+    resolve_op_connectivity_factor,
 )
 from scgo.ase_ga_patches.population import FitnessStrategyPopulation, Population
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
@@ -85,7 +89,7 @@ from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
 )
-from scgo.metadata.atoms import get_tag, set_tags
+from scgo.metadata.atoms import filter_by_tags, get_tag, set_tags
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import (
     create_deposited_cluster,
@@ -112,11 +116,14 @@ from scgo.system_types import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
+    SystemPolicy,
     SystemType,
     get_system_policy,
+    resolve_connectivity_factor,
     uses_surface,
     validate_composition_against_adsorbate,
     validate_minimum_structure,
+    validate_system_type_settings,
 )
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
 from scgo.utils.comparators import (
@@ -129,10 +136,12 @@ from scgo.utils.diversity_scorer import DiversityScorer
 from scgo.utils.fitness_strategies import (
     FitnessStrategy,
     get_fitness_from_atoms,
+    resolve_fitness_strategy,
 )
 from scgo.utils.helpers import (
     canonicalize_relaxed_for_storage,
     copy_atoms,
+    extract_minima_from_database,
     normalize_atom_index,
 )
 from scgo.utils.logging import get_logger, log_info_v
@@ -156,7 +165,97 @@ from scgo.utils.validation import (
 
 logger = get_logger(__name__)
 
-_SLAB_PROJECTION_MAX_STEPS: int = 8
+_SLAB_RATTLE_MIN_SIGMA_A: float = 1e-4
+
+
+@dataclass(frozen=True)
+class ResolvedRunContext:
+    """Shared fields resolved once at the start of a BH/GA run."""
+
+    system_type: SystemType
+    policy: SystemPolicy
+    connectivity_factor: NormalizedConnectivityFactor
+    fitness_strategy: FitnessStrategy
+
+
+def validate_and_resolve_run_context(
+    *,
+    system_type: SystemType,
+    surface_config: SurfaceSystemConfig | None = None,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
+    fitness_strategy: str | FitnessStrategy | None = None,
+) -> ResolvedRunContext:
+    """Validate system settings and resolve policy, connectivity, and fitness."""
+    validate_system_type_settings(
+        system_type=system_type, surface_config=surface_config
+    )
+    resolved_cf = resolve_connectivity_factor(
+        connectivity_factor,
+        cluster_adsorbate_config=cluster_adsorbate_config,
+        surface_config=surface_config,
+    )
+    policy = get_system_policy(system_type)
+    strategy_arg = str(fitness_strategy) if fitness_strategy is not None else None
+    resolved_fitness = FitnessStrategy(
+        resolve_fitness_strategy(strategy_arg, allow_none=False)
+    )
+    return ResolvedRunContext(
+        system_type=system_type,
+        policy=policy,
+        connectivity_factor=resolved_cf,
+        fitness_strategy=resolved_fitness,
+    )
+
+
+def collect_run_minima(
+    da: typing.Any,
+    *,
+    run_id: str | None = None,
+    ga_eligible_default: bool = True,
+    operation_name: str | None = None,
+) -> list[tuple[float, Atoms]]:
+    """Load relaxed candidates, filter by ``run_id`` / ``ga_eligible``, return minima.
+
+    GA uses ``ga_eligible_default=False``; BH/simple use ``True`` for legacy rows.
+    """
+    kwargs: dict[str, typing.Any] = {"config": PRESET_HPC}
+    if operation_name is not None:
+        kwargs["operation_name"] = operation_name
+
+    candidates = database_retry(da.get_all_relaxed_candidates, **kwargs)
+    if run_id is not None:
+        candidates = filter_by_tags(candidates, run_id=run_id)
+    candidates = [
+        c
+        for c in candidates
+        if bool(get_tag(c, "ga_eligible", default=ga_eligible_default))
+    ]
+    return extract_minima_from_database(candidates)
+
+
+def _restore_frozen_core_frame(
+    atoms: Atoms,
+    *,
+    n_slab: int,
+    reference_core_positions: np.ndarray | None,
+    surface_mode: bool,
+) -> None:
+    """Restore bit-identical frozen nanoparticle core positions (undoing gas centering or crossover drift)."""
+    if reference_core_positions is None or len(reference_core_positions) == 0:
+        return
+    n_core = len(reference_core_positions)
+    i0, i1 = int(n_slab), int(n_slab) + n_core
+    if i1 > len(atoms):
+        return
+    pos = atoms.get_positions().copy()
+    if not surface_mode:
+        shift = np.mean(reference_core_positions, axis=0) - np.mean(pos[i0:i1], axis=0)
+        pos += shift
+    pos[i0:i1] = reference_core_positions
+    atoms.set_positions(pos)
 
 
 def _extract_cached_forces(atoms: Atoms) -> np.ndarray | None:
@@ -1031,13 +1130,13 @@ def rattle_mobile_slab_positions(
     d_nn = float(np.median(np.min(d_mat_masked, axis=1))) if finite_nn.size else 2.5
     mean_blmin = float(np.mean(list(eff_blmin.values()))) if eff_blmin else 1.5
     sigma = min(
-        float(rattle_strength),
-        0.15 * d_nn,
-        0.35 * max(0.05, d_nn - mean_blmin),
+        float(rattle_strength), 0.15 * d_nn, 0.35 * max(0.05, d_nn - mean_blmin)
     )
 
     pos = base_pos.copy()
-    pos[n_fixed:] += rng.normal(0.0, max(sigma, 1e-4), size=mob_pos.shape)
+    pos[n_fixed:] += rng.normal(
+        0.0, max(sigma, _SLAB_RATTLE_MIN_SIGMA_A), size=mob_pos.shape
+    )
     fixed_slab = slab[:n_fixed] if n_fixed > 0 else None
     projected_mob = project_steric_and_connectivity(
         pos[n_fixed:],
@@ -1049,7 +1148,7 @@ def rattle_mobile_slab_positions(
         test_dist_to_slab=n_fixed > 0,
         use_mic=use_mic,
         check_connectivity=check_connectivity,
-        max_steps=_SLAB_PROJECTION_MAX_STEPS,
+        max_steps=DEFAULT_SOFT_RELIEF_MAX_STEPS,
         margin=DEFAULT_LOCAL_RELIEF_MARGIN,
         rng=rng,
     )
@@ -1169,7 +1268,7 @@ class SurfaceSlabStartGenerator(StartGenerator):
             test_dist_to_slab=self.n_fixed > 0,
             use_mic=self._use_mic,
             check_connectivity=self._check_mobile_connectivity,
-            max_steps=_SLAB_PROJECTION_MAX_STEPS,
+            max_steps=DEFAULT_SOFT_RELIEF_MAX_STEPS,
             margin=DEFAULT_LOCAL_RELIEF_MARGIN,
             rng=self.rng,
         )
@@ -1225,7 +1324,7 @@ class SurfaceSlabStartGenerator(StartGenerator):
         if self.rattle_strength > 0.0:
             pos = fallback.get_positions()
             pos[self.n_fixed :] += self.rng.normal(
-                0.0, 1e-4, size=pos[self.n_fixed :].shape
+                0.0, _SLAB_RATTLE_MIN_SIGMA_A, size=pos[self.n_fixed :].shape
             )
             fallback.set_positions(pos)
             if self._mobile_candidate_ok(fallback, pos[self.n_fixed :]):
@@ -1705,7 +1804,7 @@ def create_mutation_operators(
     mirror_max_tries: int = 12,
     breathing_max_inner_attempts: int = 8,
     in_plane_slide_max_inner_attempts: int = 12,
-    in_plane_slide_max_displacement: float = 10.0,
+    in_plane_slide_max_displacement: float | None = None,
     breathing_scale_min: float = 0.82,
     breathing_scale_max: float = 1.22,
     adsorbate_definition: AdsorbateDefinition | None = None,
@@ -2014,7 +2113,11 @@ def create_mutation_operators(
         )
 
     def _register_surface_ops() -> None:
-        slide_max_disp = max(in_plane_slide_max_displacement, default_max_displacement)
+        slide_max_disp = (
+            max(10.0, default_max_displacement)
+            if in_plane_slide_max_displacement is None
+            else float(in_plane_slide_max_displacement)
+        )
 
         def _slide_kwargs(variant: str) -> dict[str, typing.Any]:
             kw = _partitioned_mutation_kwargs_skeleton(
@@ -2044,18 +2147,19 @@ def create_mutation_operators(
             _add("in_plane_slide_core", InPlaneSlideMutation(**_slide_kwargs("core")))
             if ads_tags:
                 _add("in_plane_slide_ads", InPlaneSlideMutation(**_slide_kwargs("ads")))
-        _add(
-            "in_plane_rotate",
-            InPlaneRotateMutation(
-                blmin,
-                n_to_optimize,
-                system_type=system_type,
-                surface_normal_axis=surface_normal_axis,
-                use_tags=use_partition_tags,
-                target_tags=ads_tags if slab_target_ads else None,
-                rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
-            ),
-        )
+        if system_type != "surface":
+            _add(
+                "in_plane_rotate",
+                InPlaneRotateMutation(
+                    blmin,
+                    n_to_optimize,
+                    system_type=system_type,
+                    surface_normal_axis=surface_normal_axis,
+                    use_tags=use_partition_tags,
+                    target_tags=ads_tags if slab_target_ads else None,
+                    rng=get_child_rng_or_none(rng),  # type: ignore[arg-type]
+                ),
+            )
 
     if include_cluster_shape_ops:
         _register_cluster_shape_ops()
@@ -2268,11 +2372,46 @@ def _mutation_draw_probabilities(weights: np.ndarray) -> np.ndarray:
     return probs
 
 
-def _moved_past_identity(parent: Atoms, mutant: Atoms) -> bool:
-    if len(parent) != len(mutant):
-        return True
-    delta = mutant.get_positions() - parent.get_positions()
-    return float(np.max(np.linalg.norm(delta, axis=1))) > IDENTITY_ATOL
+def _post_process_ga_mutant(
+    operator: typing.Any,
+    parent: Atoms,
+    mutant: Atoms | None,
+) -> Atoms | None:
+    """Apply symmetry preservation, identity check, and post-symmetry connectivity guard."""
+    if mutant is None:
+        return None
+    mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, None)
+    pre_sym_pos = mutant.get_positions()
+    mutant = preserve_mutant_symmetry(mutant, creator=operator)
+    if mutant is None or not exact_operator_child_ok(operator, mutant):
+        return None
+    mutant_pos = mutant.get_positions()
+    if not moved_past_identity(
+        parent.get_positions(),
+        mutant_pos,
+        cell=mutant.get_cell(),
+        pbc=mutant.get_pbc(),
+    ):
+        return None
+    symmetry_modified_pos = not np.array_equal(mutant_pos, pre_sym_pos)
+    n_top = getattr(operator, "n_top", None)
+    n_mobile = len(mutant) if n_top is None else int(n_top)
+    if (
+        symmetry_modified_pos
+        and n_mobile > 0
+        and not getattr(operator, "allow_disconnected_mobile", False)
+        and len(parent) == len(mutant)
+    ):
+        policy = getattr(operator, "_policy", None)
+        use_mic = bool(getattr(policy, "uses_surface", False))
+        if not preserves_mobile_connectivity(
+            parent[len(parent) - n_mobile :],
+            mutant[len(mutant) - n_mobile :],
+            use_mic=use_mic,
+            connectivity_factor=resolve_op_connectivity_factor(operator),
+        ):
+            return None
+    return mutant
 
 
 def draw_successful_mutation(
@@ -2300,13 +2439,8 @@ def draw_successful_mutation(
         name = index_to_name[chosen]
         operator = selector.oplist[chosen]
         tried_names.append(name)
-        mutant = operator.mutate(atoms)
+        mutant = _post_process_ga_mutant(operator, atoms, operator.mutate(atoms))
         if mutant is not None:
-            mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, None)
-            mutant = preserve_mutant_symmetry(mutant, creator=operator)
-        if mutant is not None and not exact_operator_child_ok(operator, mutant):
-            mutant = None
-        if mutant is not None and _moved_past_identity(atoms, mutant):
             return mutant, tried_names
     return None, tried_names
 
@@ -2324,18 +2458,14 @@ def apply_unary_exploration(
         if name not in name_map:
             continue
         operator = operators[name_map[name]]
-        mutant = (
+        raw_mutant = (
             operator.mutate_few_atom_kick(atoms)
             if name == "rattle"
             else operator.mutate_twist(atoms)
         )
         tried_names.append(name)
+        mutant = _post_process_ga_mutant(operator, atoms, raw_mutant)
         if mutant is not None:
-            mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, None)
-            mutant = preserve_mutant_symmetry(mutant, creator=operator)
-        if mutant is not None and not exact_operator_child_ok(operator, mutant):
-            mutant = None
-        if mutant is not None and _moved_past_identity(atoms, mutant):
             return mutant, tried_names
     return None, tried_names
 

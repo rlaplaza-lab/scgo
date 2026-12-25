@@ -10,10 +10,11 @@ from scgo.initialization.atomic_radii import (
     get_covalent_radius_by_z,
 )
 from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import (
-    BoundedLRUCache,
     atoms_has_periodic_cell,
     pairwise_distances,
+    triu_indices_cached,
 )
 
 # Severe-clash screen: ``(r_i + r_j) * CLASH_HARD_CAP_FACTOR``, independent of
@@ -25,19 +26,6 @@ _BLMIN_THRESH_CACHE: BoundedLRUCache[
     tuple[tuple[int, ...], tuple[tuple[int, int], ...]],
     tuple[np.ndarray, np.ndarray],
 ] = BoundedLRUCache(maxsize=128)
-
-# Bounded cache of upper-triangle index pairs for the mobile–mobile clash prefilter,
-# avoiding a fresh O(n²) boolean mask allocation on every offspring.
-_TRIU_CACHE: BoundedLRUCache[int, tuple[np.ndarray, np.ndarray]] = BoundedLRUCache(
-    maxsize=128
-)
-
-
-def _triu_cache(n: int) -> tuple[np.ndarray, np.ndarray]:
-    cached = _TRIU_CACHE.get(n)
-    if cached is None:
-        cached = _TRIU_CACHE.put(n, np.triu_indices(n, k=1))
-    return cached
 
 
 def _blmin_threshold_matrix(
@@ -112,7 +100,7 @@ def fails_fast_geometric_prefilter(
         mm = pairwise_distances(
             mobile_pos, cell=cell, pbc=pbc, use_mic=use_mic, require_any_pbc=True
         )
-        iu, ju = _triu_cache(n_mobile)
+        iu, ju = triu_indices_cached(n_mobile)
         mm_u = mm[iu, ju]
         pt_u = thresh[mobile_idx[iu], mobile_idx[ju]]
         if np.any((pt_u > 0.0) & (mm_u < pt_u)):
@@ -167,7 +155,7 @@ def min_close_contact_distance(
 
     if len(mob_pos) >= 2:
         mm_d = pairwise_distances(mob_pos, cell=cell, pbc=pbc, use_mic=use_mic)
-        iu, ju = _triu_cache(len(mob_pos))
+        iu, ju = triu_indices_cached(len(mob_pos))
         mm_vals = mm_d[iu, ju]
         mm_thresh = np.minimum(max_warning_dist, radius_scale * (mob_r[iu] + mob_r[ju]))
         bad_mm = mm_vals < mm_thresh

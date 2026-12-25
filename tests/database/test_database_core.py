@@ -37,13 +37,12 @@ from scgo.database.discovery import (
     discover_db_files,
     list_discovered_db_paths_with_run,
 )
-from scgo.database.exceptions import DatabaseSetupError
 from scgo.database.helpers import SCGODataConnection
 from scgo.database.streaming import (
     iter_relaxed_structures,
 )
 from scgo.database.sync import HPC_DATABASE_EXCEPTIONS, retry_transaction
-from scgo.exceptions import SCGODatabaseError, SCGOValidationError
+from scgo.exceptions import DatabaseSetupError, SCGODatabaseError, SCGOValidationError
 from scgo.metadata.atoms import (
     get_tag,
     set_tags,

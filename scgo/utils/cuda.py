@@ -103,7 +103,7 @@ def _torch_memory_line(device: object | None = None) -> str | None:
             free, total = torch.cuda.mem_get_info(dev_idx)
             allocated = torch.cuda.memory_allocated(dev_idx)
             reserved = torch.cuda.memory_reserved(dev_idx)
-    except Exception:  # noqa: BLE001 - a failed query must not abort the release
+    except (AttributeError, RuntimeError, ValueError, OSError):
         return None
     return f"torch allocated={allocated} reserved={reserved} free={free} total={total}"
 
@@ -125,7 +125,7 @@ def _warp_memory_line(device: object | None = None) -> str | None:
             f"high={warp.get_mempool_used_mem_high(wp_dev)} "
             f"release_threshold={warp.get_mempool_release_threshold(wp_dev)}"
         )
-    except Exception:  # noqa: BLE001 - a failed query must not abort the release
+    except (AttributeError, RuntimeError, ValueError, OSError):
         return None
 
 

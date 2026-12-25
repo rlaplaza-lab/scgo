@@ -169,6 +169,8 @@ def wait_for_kernel(
     deadline = pushed_at + max(1, int(timeout_seconds)) if timeout_seconds > 0 else None
     max_errors = max(1, int(max_poll_errors))
     consecutive_poll_errors = 0
+    post_active_log_retries = 0
+    max_post_active_log_retries = 3
 
     while True:
         if deadline is not None and time.monotonic() >= deadline:
@@ -221,6 +223,16 @@ def wait_for_kernel(
                         f"Kernel {slug} still shows prior run {terminal_state.upper()} "
                         f"({elapsed:.0f}s after push); waiting for new run to "
                         "transition...",
+                        flush=True,
+                    )
+                    _sleep_before_poll(fetch_seconds, deadline)
+                    continue
+                if saw_active and post_active_log_retries < max_post_active_log_retries:
+                    post_active_log_retries += 1
+                    print(
+                        f"Kernel {slug} reached {terminal_state.upper()} after running "
+                        f"but log artifact lacks nonce (retry {post_active_log_retries}/"
+                        f"{max_post_active_log_retries}); waiting for log flush...",
                         flush=True,
                     )
                     _sleep_before_poll(fetch_seconds, deadline)

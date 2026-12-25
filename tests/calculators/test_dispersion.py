@@ -309,3 +309,60 @@ def test_torchsim_mace_model_name_none_falls_back_to_matpes_r2scan() -> None:
         assert dispersion_xc_for_mace_kwargs({"model_name": bad_name}) == (
             R2SCAN_DISPERSION_XC
         )
+
+
+@pytest.mark.parametrize("bad_delta", [0.0, -1e-3, float("nan"), float("inf")])
+def test_r2scan_d3_hessian_rejects_invalid_delta(bad_delta: float) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from ase import Atoms
+
+    from scgo.calculators.dispersion import r2scan_d3_hessian
+
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    with pytest.raises(SCGOValidationError, match="finite positive delta"):
+        r2scan_d3_hessian(atoms, object(), delta=bad_delta)
+
+
+def test_r2scan_d3_hessian_tail_chunk_oom_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tail chunk OOM halves ``b_len`` (not ``step_chunk``) and raises once ``b_len <= 1``."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from typing import Any
+
+    import numpy as np
+    from ase import Atoms
+
+    from scgo.calculators import dispersion as disp
+
+    atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])  # 6 total displacements
+    seen_chunks: list[int] = []
+
+    class _OomModel:
+        device, dtype = torch.device("cpu"), torch.float64
+
+        def __init__(self, fail_pred: Any) -> None:
+            self._fail_pred = fail_pred
+
+        def __call__(self, state: Any) -> dict[str, Any]:
+            n_sys = int(state.n_systems)
+            seen_chunks.append(n_sys)
+            if self._fail_pred(len(seen_chunks), n_sys):
+                raise RuntimeError("CUDA out of memory")
+            return {"forces": -2.0 * state.positions}
+
+    monkeypatch.setattr(disp, "release_gpu_memory", lambda **_kw: "")
+    hess = disp.r2scan_d3_hessian(
+        atoms, _OomModel(lambda idx, n: idx == 2 and n == 2), delta=1e-2, chunk_size=4
+    )
+    assert seen_chunks == [4, 2, 1, 1]
+    np.testing.assert_allclose(hess, 2.0 * np.eye(3), atol=1e-10)
+
+    seen_chunks.clear()
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        disp.r2scan_d3_hessian(
+            atoms, _OomModel(lambda _i, n: n == 1), delta=1e-2, chunk_size=5
+        )
+    assert seen_chunks.count(1) == 1

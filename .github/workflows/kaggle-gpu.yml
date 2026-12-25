@@ -167,7 +167,7 @@ jobs:
           FULL_MARKER: ${{ matrix.full_marker }}
         run: |
           if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="(${INPUT_MARKER}) and not benchmark"
+            MARKER="(${INPUT_MARKER}) and requires_${{ matrix.suite }} and not benchmark"
           elif [ "${MODE}" = "full" ]; then
             MARKER="${FULL_MARKER}"
           else

@@ -338,8 +338,6 @@ def test_fixbondlengths_survives_simstate_pop_of_system_zero(
 def test_fixbondlengths_survives_simstate_to_cuda_and_pop() -> None:
     """SimState bond constraint survives moving to CUDA and popping system 0."""
     torch = pytest.importorskip("torch")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA unavailable")
     _run_fixbondlengths_simstate_pop(device=torch.device("cuda"))
 
 
@@ -769,3 +767,42 @@ def test_fixatoms_and_fixbondlengths_reject_out_of_range_indices() -> None:
     atoms2.set_constraint(FixBondLengths([(0, 9)]))
     with pytest.raises(SCGOValidationError, match="out of range"):
         collect_ase_fixbondlengths(atoms2)
+
+
+def test_fixbondlengths_validates_fixed_local_lengths_and_preserves_fixed_in_select() -> (
+    None
+):
+    """B2: validate ``_fixed_local_idx``/``_fixed_system_idx`` lengths and preserve ``fixed_atom_indices``."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from scgo.calculators.torchsim_constraints import TorchSimFixBondLengths
+    from scgo.exceptions import SCGOValidationError
+
+    with pytest.raises(SCGOValidationError, match="_fixed_local_idx"):
+        TorchSimFixBondLengths(
+            [[0, 1]],
+            [1.0],
+            [0],
+            fixed_atom_indices=[0],
+            _local_pairs=torch.tensor([[0, 1]], dtype=torch.long),
+        )
+
+    c = TorchSimFixBondLengths(
+        [[0, 1], [2, 3]],
+        [1.0, 1.2],
+        [0, 1],
+        fixed_atom_indices=[0, 2],
+        device=torch.device("cpu"),
+    )
+    # Simulate an unaligned empty _fixed_local_idx while fixed_atom_indices is non-empty.
+    c._local_pairs = torch.tensor([[0, 1], [0, 1]], dtype=torch.long)
+    c._fixed_local_idx = torch.empty(0, dtype=torch.long)
+    c._fixed_system_idx = torch.empty(0, dtype=torch.long)
+
+    kept = c.select_constraint(
+        torch.tensor([False, False, True, True]),
+        torch.tensor([False, True]),
+    )
+    assert kept is not None
+    assert kept.pairs.tolist() == [[0, 1]]
+    assert kept.fixed_atom_indices.tolist() == [0]

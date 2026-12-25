@@ -289,7 +289,8 @@ def test_add_ts_to_database_persists_marker(tmp_path):
     assert get_tag(ts_row, "final_unique_ts") is not True
     assert abs(float(get_tag(ts_row, "raw_score", 0.0)) + 0.5) < 1e-6
     assert get_tag(ts_row, "run_id") == "run_ts_001"
-    assert get_tag(ts_row, "ts_pair_id") == "0_1" or get_tag(ts_row, "pair_id") == "0_1"
+    assert get_tag(ts_row, "ts_pair_id") == "0_1"
+    assert get_tag(ts_row, "pair_id") == "0_1"
 
     prov = get_tag(ts_row, "ts_endpoint_provenance_json")
     assert prov is not None

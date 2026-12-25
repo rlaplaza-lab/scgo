@@ -302,3 +302,31 @@ def test_torchsim_point_group_omits_failed_system_and_preserves_nan() -> None:
     mixed.adjust_forces(state, forces)
     assert bool(torch.isnan(forces[:4]).all().item())
     assert bool(torch.isnan(forces[4:]).all().item())
+
+
+def test_point_group_reindex_and_to_preserve_inferred_local_offsets() -> None:
+    """B1: inferred nonzero ``_local_offsets`` survive ``reindex()`` and ``to()``."""
+    torch = pytest.importorskip("torch")
+    zs = [78, 78, 78, 78]
+    # Single system with core starting at local offset 4 (e.g. 4 leading slab atoms).
+    pg = TorchSimPointGroupProjection(
+        [zs],
+        "Td",
+        tol=1e-2,
+        system_offsets=[4],
+        system_idx=[0],
+    )
+    assert pg._local_offsets == [4]
+
+    reindexed = pg.reindex(atom_offset=10, system_offset=1)
+    assert reindexed.system_offsets == [14]
+    assert reindexed.system_idx.tolist() == [1]
+    assert reindexed._local_offsets == [4]
+
+    moved = reindexed.to(device=torch.device("cpu"))
+    assert moved._local_offsets == [4]
+    assert moved.system_offsets == [14]
+
+    # Permuting system_idx must still resolve start = sys_atom_starts[0] + 4 = 4.
+    moved.system_idx = torch.tensor([0], dtype=torch.long)
+    assert moved._entry_start(0, [0, 8]) == 4

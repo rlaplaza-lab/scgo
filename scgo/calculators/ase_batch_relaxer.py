@@ -52,9 +52,10 @@ def mark_non_finite_energy_tags(
 ) -> None:
     """Clear stale finite energy tags and record ``non_finite_energy=True``."""
     kvp = atoms.info.get("key_value_pairs")
-    if isinstance(kvp, dict):
-        kvp.pop("potential_energy", None)
-        kvp.pop("raw_score", None)
+    for key in ("potential_energy", "raw_score"):
+        atoms.info.pop(key, None)
+        if isinstance(kvp, dict):
+            kvp.pop(key, None)
     tags: dict[str, Any] = dict(extra_tags) if extra_tags else {}
     tags["non_finite_energy"] = True
     set_tags(atoms, **tags)

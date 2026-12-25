@@ -45,15 +45,9 @@ from scgo.system_types import (
     get_system_policy,
     resolve_connectivity_factor,
 )
-from scgo.ts_search.transition_state_run import (
-    run_transition_state_campaign as _ts_campaign,
-)
-from scgo.ts_search.transition_state_run import (
-    run_transition_state_search as _ts_search,
-)
+from scgo.ts_search import transition_state_run as _ts_run_mod
 from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import configure_logging, get_logger
-from scgo.utils.messages import NO_OUTPUT_DIR_CAMPAIGN_ROOT
 from scgo.utils.output_paths import (
     calculator_slug_from_go_params,
     resolve_campaign_root_from_args,
@@ -77,6 +71,11 @@ from scgo.utils.timing_report import (
 from scgo.utils.validation import validate_composition
 
 logger = get_logger(__name__)
+
+
+def _ts_search(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+    """Indirection so monkeypatching either ``runner_ts._ts_search`` or ``transition_state_run.run_transition_state_search`` works."""
+    return _ts_run_mod.run_transition_state_search(*args, **kwargs)
 
 
 def _latest_run_timing_info(
@@ -178,6 +177,7 @@ def _run_go_ts_pipeline(
             verbosity=verbosity,
             output_dir=str(searches_dir),
             calculator_for_global_optimization=calculator_for_global_optimization,
+            _params_prepared=True,
         )
     finally:
         go_wall_s = perf_counter() - go_t0
@@ -201,6 +201,12 @@ def _run_go_ts_pipeline(
         connectivity_factor_raw,
         cluster_adsorbate_config=cluster_cfg,
         surface_config=surface_cfg,
+    )
+
+    log_ts_configuration(
+        ts_kwargs,
+        {**ts_kwargs_local, "connectivity_factor": connectivity_factor},
+        verbosity=verbosity,
     )
 
     ts_results = _ts_search(
@@ -377,7 +383,10 @@ def run_go_ts_campaign(
             calc_slug=calculator_slug_from_go_params(go_mat),
         )
         if output_dir is None and output_root is None:
-            logger.info(NO_OUTPUT_DIR_CAMPAIGN_ROOT, campaign_root)
+            logger.info(
+                "No output_dir provided; using default campaign root %s",
+                campaign_root,
+            )
         out: dict[str, dict[str, Any]] = {}
         t0 = perf_counter()
         num_compositions = len(full_compositions)
@@ -591,11 +600,8 @@ def run_ts_campaign(
                 user_params=ts_params,
                 base=prepared.ts_base,
             )
-        # ``params`` (calculator name/kwargs) is a named argument of the campaign
-        # runner, which forwards it to ``run_transition_state_search`` alongside
-        # ``**ts_kwargs``; pop it after logging so ``log_ts_configuration`` sees it.
-        ts_calc_params = ts_kwargs.pop("params", None)
-
+        # Forward per-composition TS searches directly with uniform recoverable
+        # error isolation instead of re-entering ``_ts_campaign([comp])``.
         out_path = _resolved_path(output_dir)
         rng = ensure_rng(prepared.seed)
         t0 = perf_counter()
@@ -609,17 +615,30 @@ def run_ts_campaign(
                 if comp_ads_def is not None
                 else ts_kwargs
             )
-            campaign.update(
-                _ts_campaign(
-                    [comp],
-                    st,
+            key = resolve_run_path_key(
+                comp,
+                system_type=st,
+                adsorbate_definition=comp_ads_def,
+                surface_config=resolved_surface,
+                params=comp_ts_kwargs,
+            )
+            try:
+                campaign[key] = _ts_search(
+                    comp,
                     output_dir=out_path,
-                    params=ts_calc_params,
                     seed=comp_seed,
                     verbosity=verbosity,
-                    ts_kwargs=comp_ts_kwargs,
+                    system_type=st,
+                    **comp_ts_kwargs,
                 )
-            )
+            except CAMPAIGN_RECOVERABLE_ERRORS as exc:
+                logger.error(
+                    "Transition state search failed for %s: %s",
+                    key,
+                    exc,
+                    exc_info=True,
+                )
+                campaign[key] = []
         if log_summary:
             total = sum(len(v) for v in campaign.values())
             ok = sum(

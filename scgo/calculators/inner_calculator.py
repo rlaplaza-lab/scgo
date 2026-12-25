@@ -67,34 +67,18 @@ def cleanup_analytical_hessian(
 def finalize_analytical_hessian(
     raw_hessian: Any,
     n_atoms: int,
-    *,
-    device: object | None = None,
-    calculator_to_reset: Any = None,
-    results_to_clear: dict[str, Any] | None = None,
-    modules_to_zero_grad: Sequence[Any] = (),
-    cleanup: bool = True,
 ) -> np.ndarray:
-    """Copy ``raw_hessian`` to a symmetrized ``(3N, 3N)`` ``float64`` array and release autograd memory."""
-    try:
-        raw_np = (
-            raw_hessian.detach().cpu().numpy()
-            if hasattr(raw_hessian, "detach") and callable(raw_hessian.detach)
-            else raw_hessian
-        )
-        arr = np.asarray(raw_np, dtype=np.float64)
-        if arr.ndim == 5 and arr.shape[0] > 0:
-            arr = np.mean(arr, axis=0)
-        hess = arr.copy().reshape(3 * n_atoms, 3 * n_atoms)
-        del raw_np, arr
-        return 0.5 * (hess + hess.T)
-    finally:
-        if cleanup:
-            cleanup_analytical_hessian(
-                device=device,
-                calculator_to_reset=calculator_to_reset,
-                results_to_clear=results_to_clear,
-                modules_to_zero_grad=modules_to_zero_grad,
-            )
+    """Copy ``raw_hessian`` to a symmetrized ``(3N, 3N)`` ``float64`` array."""
+    raw_np = (
+        raw_hessian.detach().cpu().numpy()
+        if hasattr(raw_hessian, "detach") and callable(raw_hessian.detach)
+        else raw_hessian
+    )
+    arr = np.asarray(raw_np, dtype=np.float64)
+    if arr.ndim == 5 and arr.shape[0] > 0:
+        arr = np.mean(arr, axis=0)
+    hess = arr.copy().reshape(3 * n_atoms, 3 * n_atoms)
+    return 0.5 * (hess + hess.T)
 
 
 def evaluate_analytical_hessian(
@@ -109,7 +93,7 @@ def evaluate_analytical_hessian(
     raw_h: Any = None
     try:
         raw_h = compute_fn()
-        result = finalize_analytical_hessian(raw_h, n_atoms, cleanup=False)
+        result = finalize_analytical_hessian(raw_h, n_atoms)
         raw_h = None
         return result
     finally:
@@ -164,6 +148,8 @@ class InnerDelegatingCalculator(Calculator):
         self._inner.calculate(
             atoms=self.atoms,
             properties=properties,
-            system_changes=system_changes,
+            system_changes=(
+                list(all_changes) if self._inner.atoms is None else system_changes
+            ),
         )
         self.results = dict(self._inner.results)

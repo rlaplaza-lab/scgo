@@ -87,7 +87,7 @@ jobs:
           REF="${INPUT_REF:-main}"
           MODE="${INPUT_MODE:-full}"
           if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="(${INPUT_MARKER}) and not benchmark"
+            MARKER="(${INPUT_MARKER}) and requires_${{ matrix.suite }} and not benchmark"
           elif [ "${MODE}" = "smoke" ]; then
             MARKER="${SMOKE_MARKER}"
           else
@@ -180,7 +180,7 @@ jobs:
           REF="${INPUT_REF:-main}"
           MODE="${INPUT_MODE:-full}"
           if [ -n "${INPUT_MARKER}" ]; then
-            MARKER="(${INPUT_MARKER}) and not benchmark"
+            MARKER="(${INPUT_MARKER}) and requires_uma and not benchmark"
           elif [ "${MODE}" = "smoke" ]; then
             MARKER="gpu_smoke and requires_uma and not benchmark"
           else

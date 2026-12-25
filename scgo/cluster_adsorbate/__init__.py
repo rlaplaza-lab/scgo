@@ -7,7 +7,6 @@ this package ``__init__``.
 
 from __future__ import annotations
 
-from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.constraints import (
     attach_adsorbate_internal_geometry_constraints,
@@ -18,6 +17,9 @@ from scgo.cluster_adsorbate.placement import (
 )
 from scgo.cluster_adsorbate.relax import relax_metal_cluster_with_adsorbate
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
+)
 from scgo.utils.lazy_exports import lazy_submodule_dir, lazy_submodule_getattr
 
 # Rigid helpers live in ``scgo.cluster_adsorbate.rigid`` (not re-exported here):

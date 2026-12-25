@@ -9,7 +9,6 @@ import numpy as np
 from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._common import (
-    IDENTITY_ATOL,
     MutationOperator,
     _MutationContext,
     _closest_atom_pair,
@@ -20,6 +19,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _rigid_moiety_unit_groups,
     iter_budgeted_candidates,
     lift_positions_clear_of_slab,
+    moved_past_identity,
 )
 from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType
@@ -304,10 +304,7 @@ class FlatteningMutation(MutationOperator):
                     if self.blmin
                     else False,
                 )
-            rms = (
-                np.linalg.norm(new_positions - pos) / max(1, len(new_positions)) ** 0.5
-            )
-            if rms <= IDENTITY_ATOL:
+            if not moved_past_identity(pos, new_positions, cell=cell, pbc=pbc):
                 return None
             accepted = ctx.accept_pos(new_positions, already_gathered=already_gathered)
             if accepted is None:

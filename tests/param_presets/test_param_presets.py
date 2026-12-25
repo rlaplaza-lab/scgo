@@ -234,9 +234,12 @@ def test_ts_defaults_expose_promoted_thresholds() -> None:
 
 
 def test_ts_search_params_allow_cluster_fragmentation_for_surface_regimes() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
     slab.pbc = [True, True, True]
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    cfg_slab_search = SurfaceSystemConfig(
+        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+    )
     assert (
         get_ts_search_params(system_type="gas_cluster")["allow_cluster_fragmentation"]
         is False
@@ -248,7 +251,7 @@ def test_ts_search_params_allow_cluster_fragmentation_for_surface_regimes() -> N
         is True
     )
     assert (
-        get_ts_search_params(system_type="surface", surface_config=cfg)[
+        get_ts_search_params(system_type="surface", surface_config=cfg_slab_search)[
             "allow_cluster_fragmentation"
         ]
         is True
@@ -260,9 +263,9 @@ def test_ts_search_params_allow_cluster_fragmentation_for_surface_regimes() -> N
         is False
     )
     assert (
-        get_ts_search_params(system_type="surface_adsorbate", surface_config=cfg)[
-            "allow_cluster_fragmentation"
-        ]
+        get_ts_search_params(
+            system_type="surface_adsorbate", surface_config=cfg_slab_search
+        )["allow_cluster_fragmentation"]
         is True
     )
 
@@ -341,7 +344,14 @@ def test_adsorbate_ts_presets_enable_climb_and_mismatch_gate() -> None:
     assert surf["pair_score_gap_center"] == "auto"
     assert surf["neb_surface_cell_remap"] is True
 
-    bare_ads = get_ts_search_params(system_type="surface_adsorbate", surface_config=cfg)
+    slab2 = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
+    slab2.pbc = [True, True, True]
+    cfg_slab_ads = SurfaceSystemConfig(
+        slab=slab2, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+    )
+    bare_ads = get_ts_search_params(
+        system_type="surface_adsorbate", surface_config=cfg_slab_ads
+    )
     assert bare_ads["max_endpoint_mismatch"] == "auto"
     assert bare_ads["neb_climb"] is True
 
@@ -706,7 +716,10 @@ def test_low_effort_ts_params_preserve_n_images(system_type: SystemType) -> None
     policy = get_system_policy(system_type)
     if policy.uses_surface:
         low = get_low_effort_ts_search_params(
-            system_type=system_type, surface_config=_surface_config_for_test()
+            system_type=system_type,
+            surface_config=_surface_config_for_test(
+                slab_target=policy.slab_is_search_target
+            ),
         )
     else:
         low = get_low_effort_ts_search_params(system_type=system_type)
@@ -796,12 +809,6 @@ def test_gas_presets_reject_surface_config() -> None:
         get_ts_search_params(system_type="gas_cluster", surface_config=cfg)
     with pytest.raises(SCGOValidationError, match="does not allow surface_config"):
         get_torchsim_ga_params(system_type="gas_cluster", surface_config=cfg)
-    with pytest.raises(SCGOValidationError, match="does not allow surface_config"):
-        param_presets_module._stamp_surface_config_on_params(
-            get_default_params(),
-            system_type="gas_cluster",
-            surface_config=cfg,
-        )
 
 
 # ---------------------------------------------------------------------------

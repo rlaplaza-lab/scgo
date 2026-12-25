@@ -72,6 +72,7 @@ class TestNativeParallelNEB:
             assert len(out.images) == 5
             assert len(out.energies) == 5
 
+    @pytest.mark.slow
     def test_parallel_neb_single_step_and_partial_convergence(
         self, cu3_triangle, cu3_linear, cu3_bent
     ):

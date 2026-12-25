@@ -291,7 +291,7 @@ def test_upet_get_hessian_matches_finite_difference_and_geodesic_curvature_gpu(
     from ase.build import fcc111
 
     from scgo.calculators.upet_helpers import UPET
-    from scgo.surface.pbc import normalize_slab_pbc
+    from scgo.surface import normalize_slab_pbc
     from scgo.utils.cuda import release_gpu_memory
     from tests.integration.gpu_smoke_common import (
         assert_analytical_hessian_matches_fd_and_geodesic,

@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 
 import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.geometry_helpers import (
-    find_connected_components,
-    get_structure_diagnostics,
-)
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.composition import AdsorbateDefinition
@@ -28,7 +25,7 @@ from scgo.system_types.policy import (
     resolve_physical_mic,
 )
 from scgo.system_types.structure_validation import StructureValidationPolicy
-from scgo.utils.messages import validation_context_prefix
+from scgo.utils.validation import validation_context_prefix
 
 
 def _not_connected_message(n_components: int) -> str:
@@ -67,6 +64,8 @@ def validate_connectivity_policy(
     surface_normal_axis: int = 2,
     slab_stacking_cutoff_a: float | None = None,
     layer_cluster_threshold_ang: float | str | None = "auto",
+    precomputed_top_slab_idx: Sequence[int] | None = None,
+    precomputed_cross_distances: np.ndarray | None = None,
 ) -> tuple[bool, str]:
     """Single system-dependent connectivity gate (connected components + slab contact).
 
@@ -95,6 +94,8 @@ def validate_connectivity_policy(
             surface_normal_axis=surface_normal_axis,
             slab_stacking_cutoff_a=slab_stacking_cutoff_a,
             layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+            precomputed_top_slab_idx=precomputed_top_slab_idx,
+            precomputed_cross_distances=precomputed_cross_distances,
         )
     return _validate_gas_connectivity_policy(atoms, connectivity_factor, use_mic)
 
@@ -105,6 +106,8 @@ def _validate_gas_connectivity_policy(
     use_mic: bool,
 ) -> tuple[bool, str]:
     """Non-surface path: the whole structure must be one connected component."""
+    from scgo.initialization.geometry_helpers import find_connected_components
+
     if len(atoms) == 0:
         return False, "Structure is empty"
     components = find_connected_components(atoms, connectivity_factor, use_mic)
@@ -125,6 +128,8 @@ def _validate_surface_connectivity_policy(
     surface_normal_axis: int,
     slab_stacking_cutoff_a: float | None = None,
     layer_cluster_threshold_ang: float | str | None = "auto",
+    precomputed_top_slab_idx: Sequence[int] | None = None,
+    precomputed_cross_distances: np.ndarray | None = None,
 ) -> tuple[bool, str]:
     """Surface path: connected subgroups, each touching the slab.
 
@@ -132,11 +137,14 @@ def _validate_surface_connectivity_policy(
     import inside the function. Hoisting it while that module top-imports
     ``validate_connectivity_policy`` from this package would recreate a cycle.
     """
+    from scgo.initialization.atomic_radii import covalent_radii_array
+    from scgo.initialization.geometry_helpers import find_connected_components
     from scgo.surface.validation import (
         _adsorbate_subgroup_touches_slab,
         _check_mobile_touches_slab,
         _classify_mobile_component,
     )
+    from scgo.system_types.connectivity_factor import bond_threshold_cross_matrix
 
     n = len(atoms)
     if n_slab < 0 or n_slab > n:
@@ -146,54 +154,114 @@ def _validate_surface_connectivity_policy(
 
     mobile = atoms[n_slab:]
     n_ads = len(mobile)
-    # Honor slab_stacking_cutoff_a for adsorbate-only deposits (n_core_mobile == 0)
-    # on vdW slabs; metallic/covalent slabs already pass slab_stacking_cutoff_a=None.
-    if n_ads < 2:
-        return _check_mobile_touches_slab(
+    cf = normalize_connectivity_factor(connectivity_factor)
+
+    d_top: np.ndarray | None = None
+    pair_thresh_top: np.ndarray | None = None
+    if precomputed_cross_distances is not None and precomputed_top_slab_idx is not None:
+        top_idx = list(precomputed_top_slab_idx)
+        if top_idx:
+            syms = atoms.get_chemical_symbols()
+            radii = covalent_radii_array(syms)
+            top_arr = np.asarray(top_idx, dtype=int)
+            d_top = precomputed_cross_distances[:, top_arr]
+            pair_thresh_top = bond_threshold_cross_matrix(
+                radii[n_slab:],
+                syms[n_slab:],
+                radii[top_arr],
+                [syms[j] for j in top_idx],
+                cf,
+            )
+        else:
+            d_top = pair_thresh_top = np.empty((n_ads, 0), dtype=float)
+
+    def _precomp_touches(
+        d_mat: np.ndarray,
+        t_mat: np.ndarray,
+        rows: list[int] | slice,
+        stack_cut: float | None,
+    ) -> tuple[bool, float]:
+        sub_d = d_mat[rows]
+        if sub_d.size == 0:
+            return False, float("inf")
+        min_d = float(np.min(sub_d))
+        ok = bool(np.any(sub_d <= t_mat[rows])) or (
+            stack_cut is not None
+            and float(stack_cut) > 0.0
+            and min_d <= float(stack_cut)
+        )
+        return ok, min_d
+
+    def _touches_all(stack_cut: float | None) -> tuple[bool, str]:
+        if d_top is None or pair_thresh_top is None:
+            return _check_mobile_touches_slab(
+                atoms,
+                n_slab,
+                connectivity_factor=cf,
+                use_mic=use_mic,
+                surface_normal_axis=surface_normal_axis,
+                stacking_cutoff_a=stack_cut,
+                layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+            )
+        ok, min_d = _precomp_touches(d_top, pair_thresh_top, slice(None), stack_cut)
+        if ok:
+            return True, ""
+        extra = (
+            f", stacking_cutoff={float(stack_cut):.3f} Å"
+            if stack_cut is not None
+            else ""
+        )
+        return (
+            False,
+            f"No mobile-slab contact within connectivity distance "
+            f"(min mobile-to-surface-layer distance={min_d:.3f} Å, "
+            f"connectivity_factor={format_connectivity_factor(cf)}{extra})",
+        )
+
+    def _touches_sub(subgroup: list[int], stack_cut: float | None) -> bool:
+        if d_top is not None and pair_thresh_top is not None:
+            return _precomp_touches(d_top, pair_thresh_top, subgroup, stack_cut)[0]
+        return _adsorbate_subgroup_touches_slab(
             atoms,
             n_slab,
-            connectivity_factor=connectivity_factor,
+            subgroup,
+            connectivity_factor=cf,
             use_mic=use_mic,
             surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
+            stacking_cutoff_a=stack_cut,
             layer_cluster_threshold_ang=layer_cluster_threshold_ang,
         )
 
-    components = find_connected_components(mobile, connectivity_factor, use_mic)
-    subgroups = list(components.values())
-    allow_split = allow_cluster_fragmentation or allow_adsorbate_surface_detachment
+    if n_ads < 2:
+        return _touches_all(slab_stacking_cutoff_a)
 
-    if not allow_split:
+    subgroups = list(find_connected_components(mobile, cf, use_mic).values())
+    if not (allow_cluster_fragmentation or allow_adsorbate_surface_detachment):
         if len(subgroups) != 1:
             return False, _not_connected_message(len(subgroups))
-        return _check_mobile_touches_slab(
-            atoms,
-            n_slab,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
-            surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=slab_stacking_cutoff_a,
-            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
-        )
+        return _touches_all(slab_stacking_cutoff_a)
 
     core_like: list[list[int]] = []
     ads_only: list[list[int]] = []
     for subgroup in subgroups:
-        kind = _classify_mobile_component(subgroup, n_core_mobile)
-        if kind == "ads_only":
-            ads_only.append(subgroup)
-        else:
-            core_like.append(subgroup)
+        (
+            ads_only
+            if _classify_mobile_component(subgroup, n_core_mobile) == "ads_only"
+            else core_like
+        ).append(subgroup)
 
-    if allow_cluster_fragmentation and not allow_adsorbate_surface_detachment:
-        if ads_only:
-            return (
-                False,
-                "Detached adsorbate-only mobile subgroups are not allowed "
-                "(set allow_adsorbate_surface_detachment=True to permit adsorbates "
-                "on the slab without cluster contact)",
-            )
-    elif (
+    if (
+        allow_cluster_fragmentation
+        and not allow_adsorbate_surface_detachment
+        and ads_only
+    ):
+        return (
+            False,
+            "Detached adsorbate-only mobile subgroups are not allowed "
+            "(set allow_adsorbate_surface_detachment=True to permit adsorbates "
+            "on the slab without cluster contact)",
+        )
+    if (
         allow_adsorbate_surface_detachment
         and not allow_cluster_fragmentation
         and n_core_mobile > 0
@@ -215,21 +283,12 @@ def _validate_surface_connectivity_policy(
             )
             else slab_stacking_cutoff_a
         )
-        if not _adsorbate_subgroup_touches_slab(
-            atoms,
-            n_slab,
-            subgroup,
-            connectivity_factor=connectivity_factor,
-            use_mic=use_mic,
-            surface_normal_axis=surface_normal_axis,
-            stacking_cutoff_a=sub_stack,
-            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
-        ):
+        if not _touches_sub(subgroup, sub_stack):
             return (
                 False,
                 "Every mobile subgroup must touch the slab "
                 f"(subgroup size {len(subgroup)} has no slab contact within "
-                f"connectivity_factor={format_connectivity_factor(normalize_connectivity_factor(connectivity_factor))})",
+                f"connectivity_factor={format_connectivity_factor(cf)})",
             )
     return True, ""
 
@@ -302,6 +361,7 @@ def validate_structure_for_system_type(
     from scgo.cluster_adsorbate.validation import (
         validate_adsorbate_fragment_integrity,
     )
+    from scgo.initialization.geometry_helpers import get_structure_diagnostics
     from scgo.surface.validation import (
         layer_stacking_cutoff_from_template,
         resolve_slab_stacking_cutoff,
@@ -319,34 +379,39 @@ def validate_structure_for_system_type(
     n_slab_deposit = flags.n_slab_deposit
 
     policy = get_system_policy(system_type)
+    if policy.uses_surface and surface_config is None:
+        raise SCGOValidationError(
+            "surface_config is required for surface system validation."
+        )
 
-    # Lazy: validate → analyze imports molsymm.
-    from scgo.symmetry.validate import apply_point_group_validation
+    def _run_point_group_validation() -> None:
+        # Lazy: validate → analyze imports molsymm.
+        from scgo.symmetry.validate import apply_point_group_validation
 
-    apply_point_group_validation(
-        atoms,
-        system_type=system_type,
-        n_slab=int(
-            _n_slab_for_mobile(
-                system_type=system_type,
-                n_slab=n_slab,
-                surface_config=surface_config,
-            )
-        ),
-        adsorbate_definition=adsorbate_definition,
-        validation=flags,
-        rewrite=rewrite_point_group,
-    )
+        apply_point_group_validation(
+            atoms,
+            system_type=system_type,
+            n_slab=int(
+                _n_slab_for_mobile(
+                    system_type=system_type,
+                    n_slab=n_slab,
+                    surface_config=surface_config,
+                )
+            ),
+            adsorbate_definition=adsorbate_definition,
+            validation=flags,
+            rewrite=rewrite_point_group,
+        )
+
+    defer_point_group = flags.target_point_group is None or not rewrite_point_group
+    if not defer_point_group:
+        _run_point_group_validation()
     cf = resolve_connectivity_factor(
         connectivity_factor,
         cluster_adsorbate_config=cluster_adsorbate_config,
         surface_config=surface_config,
     )
-    if policy.uses_surface:
-        if surface_config is None:
-            raise SCGOValidationError(
-                "surface_config is required for surface system validation."
-            )
+    if policy.uses_surface and surface_config is not None:
         if policy.requires_slab_prefix_validation:
             validate_surface_config_slab_prefix(atoms, surface_config)
         if (
@@ -582,6 +647,9 @@ def validate_structure_for_system_type(
             if not ok:
                 raise SCGOValidationError(msg)
 
+    if defer_point_group:
+        _run_point_group_validation()
+
 
 def _validate_adsorbate_tag_partition(
     atoms: Atoms,
@@ -692,6 +760,8 @@ def _validate_input_adsorbate_fragments_connected(
     | None = None,
 ) -> None:
     """Ensure each provided input adsorbate fragment is internally connected."""
+    from scgo.initialization.geometry_helpers import find_connected_components
+
     prefix = validation_context_prefix(context)
     factor = normalize_connectivity_factor(connectivity_factor)
     for idx, frag in enumerate(adsorbates):

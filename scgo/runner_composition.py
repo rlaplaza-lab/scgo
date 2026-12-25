@@ -125,6 +125,14 @@ def parse_composition_arg(comp_str: str) -> list[str]:
     return composition
 
 
+def _validate_element_symbol(symbol: object, label: str) -> str:
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise SCGOValidationError(f"{label} must be a non-empty element symbol string")
+    if symbol not in atomic_numbers:
+        raise SCGOValidationError(f"{label} contains unknown element symbol {symbol!r}")
+    return symbol
+
+
 def _as_composition(
     composition: CompositionInput, *, allow_empty: bool = False
 ) -> list[str]:
@@ -146,6 +154,7 @@ def _as_composition(
                     "composition list must contain only string element symbols, "
                     f"got {type(symbol).__name__}"
                 )
+            _validate_element_symbol(symbol, "composition")
         return list(composition)
     raise SCGOValidationError(
         f"composition must be str, list[str], or Atoms, got {type(composition).__name__}"
@@ -172,8 +181,7 @@ def build_one_element_compositions(
     element: str, min_atoms: int, max_atoms: int
 ) -> list[list[str]]:
     """Composition list for mono-element size scans (min_atoms..max_atoms)."""
-    if not element or not isinstance(element, str):
-        raise SCGOValidationError("element must be a non-empty string")
+    _validate_element_symbol(element, "element")
     _validate_size_scan_bounds(min_atoms, max_atoms)
     return [[element] * n_atoms for n_atoms in range(min_atoms, max_atoms + 1)]
 
@@ -182,10 +190,8 @@ def build_two_element_compositions(
     element1: str, element2: str, min_atoms: int, max_atoms: int
 ) -> list[list[str]]:
     """Composition list for bimetallic size scans (min_atoms..max_atoms)."""
-    if not element1 or not isinstance(element1, str):
-        raise SCGOValidationError("element1 must be a non-empty string")
-    if not element2 or not isinstance(element2, str):
-        raise SCGOValidationError("element2 must be a non-empty string")
+    _validate_element_symbol(element1, "element1")
+    _validate_element_symbol(element2, "element2")
     _validate_size_scan_bounds(min_atoms, max_atoms)
     compositions: list[list[str]] = []
     for n_atoms in range(min_atoms, max_atoms + 1):

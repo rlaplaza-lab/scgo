@@ -527,3 +527,66 @@ def test_paired_rmsd_and_blend_core_representatives_permuted_c4v_pt8() -> None:
     assert PureInteratomicDistanceComparator(tol=1e-4, pair_cor_max=1e-3).looks_like(
         a, child
     )
+
+
+def test_polar_c2v_projection_and_blend_preserve_signed_polar_axis() -> None:
+    """Multiplicity-1 polar sites project with signed dot product, not forced +|r|."""
+    from scgo.symmetry.representatives import _project_aligned_reps_to_free_manifold
+
+    pos_a = np.array(
+        [[0, 0, 1.8], [1.4, 0, -0.6], [-1.4, 0, -0.6], [0, 0, -0.6]], dtype=np.float64
+    )
+    aligned_b_reps = np.array([[0.0, 0.0, -1.2], [1.6, 0.0, -0.6]], dtype=np.float64)
+    free_axes = [[[0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0]]]
+    assert _project_aligned_reps_to_free_manifold(
+        pos_a, [0, 1], aligned_b_reps, free_axes, mults_a=[1, 2]
+    )[0, 2] == pytest.approx(-1.2, abs=1e-12)
+    assert (
+        _project_aligned_reps_to_free_manifold(
+            pos_a, [0, 1], aligned_b_reps, free_axes, mults_a=[2, 2]
+        )[0, 2]
+        > 0.0
+    )
+
+    parent_a = Atoms(
+        "AuPt2", positions=[[0, 0, 2.0], [1.35, 0, 0], [-1.35, 0, 0]], cell=[20, 20, 20]
+    )
+    parent_b = Atoms(
+        "AuPt2",
+        positions=[[0, 0, -2.0], [1.45, 0, 0], [-1.45, 0, 0]],
+        cell=[20, 20, 20],
+    )
+    child, tried = blend_core_representatives(
+        parent_a,
+        parent_b,
+        np.random.default_rng(7),
+        point_group="C2v",
+        tol=1e-2,
+        rmsd_max=0.5,
+    )
+    assert child is not None and tried >= 1
+    assert analyze_cluster_symmetry(child, tol=1e-2).point_group == "C2v"
+
+
+def test_au_record_and_paired_rmsd_caches_are_content_keyed(rng: Generator) -> None:
+    """In-place position mutations never return stale AuRecord or paired_rmsd entries."""
+    case = _oh_case()
+    atoms = build_case_cluster(case, rng)
+    ref = atoms.copy()
+    rec1 = au_record(atoms, point_group=case.point_group, tol=SYMMETRY_TEST_TOL)
+    assert rec1 is not None and rec1 is au_record(
+        atoms, point_group=case.point_group, tol=SYMMETRY_TEST_TOL
+    )
+    assert paired_rmsd(
+        rec1, rec1, point_group=case.point_group, tol=SYMMETRY_TEST_TOL
+    ) == pytest.approx(0.0, abs=1e-12)
+
+    pos = atoms.get_positions()
+    atoms.set_positions(pos.mean(axis=0) + 1.25 * (pos - pos.mean(axis=0)))
+    rec2 = au_record(atoms, point_group=case.point_group, tol=SYMMETRY_TEST_TOL)
+    rec_ref = au_record(ref, point_group=case.point_group, tol=SYMMETRY_TEST_TOL)
+    assert rec2 is not None and rec_ref is not None and rec2 is not rec1
+    assert (
+        paired_rmsd(rec_ref, rec2, point_group=case.point_group, tol=SYMMETRY_TEST_TOL)
+        > 0.2
+    )

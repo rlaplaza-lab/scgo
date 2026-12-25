@@ -600,7 +600,6 @@ def test_no_duplicates_across_runs(tmp_path):
         n_top=2,
         tol=DEFAULT_COMPARATOR_TOL,
         pair_cor_max=DEFAULT_PAIR_COR_MAX,
-        dE=DEFAULT_ENERGY_TOLERANCE,
         mic=False,
     )
 

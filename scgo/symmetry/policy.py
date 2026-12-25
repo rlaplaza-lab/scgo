@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import re
 from threading import Lock
+from typing import TYPE_CHECKING
 
 from scgo.exceptions import SCGOValidationError
-from scgo.system_types.policy import SystemType
+
+if TYPE_CHECKING:
+    from scgo.system_types.policy import SystemType
 
 # libmolsymm labels use no subscripts; accept common user spellings.
 # Synonym pairs map to one canonical label so subgroup checks agree.

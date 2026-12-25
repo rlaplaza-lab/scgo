@@ -16,6 +16,7 @@ from scgo.calculators.inner_calculator import (
     prepare_hessian_atoms,
 )
 from scgo.calculators.torch_device import (
+    as_torch_device,
     normalize_pbc_tensor,
     normalize_torch_dtype_name,
     resolve_torch_device,
@@ -230,7 +231,7 @@ def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
     except (RuntimeError, TypeError, AttributeError, ValueError, KeyError) as exc:
         msg = str(exc).lower()
         if isinstance(exc, RuntimeError) and (
-            "expand" in msg or "number of sizes" in msg or "size" in msg
+            "expand" in msg or "number of sizes" in msg
         ):
             needs_patch = True
         elif getattr(fti, "__file__", None) is not None:
@@ -262,8 +263,8 @@ def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
     ) -> Any:
         positions = sim_state.positions.to(target_dtype)
         atomic_numbers = sim_state.atomic_numbers.long()
-        n_atoms_per_system = torch.bincount(sim_state.system_idx)
         n_systems = sim_state.n_systems
+        n_atoms_per_system = torch.bincount(sim_state.system_idx, minlength=n_systems)
         if sim_state.cell is not None:
             cell = sim_state.row_vector_cell.to(target_dtype)
         else:
@@ -419,7 +420,6 @@ def try_extract_torchsim_model_from_uma_calculator(
     TorchSim reload the checkpoint).
     """
     try:
-        import torch
         from torch_sim.models.fairchem import FairChemModel  # type: ignore
     except ImportError:
         return None
@@ -453,7 +453,7 @@ def try_extract_torchsim_model_from_uma_calculator(
         device_raw = getattr(calculator, "device", None)
         if device_raw is None:
             device_raw = getattr(predictor, "device", None)
-        device = torch.device(
+        device = as_torch_device(
             resolve_torch_device(device_raw, allow_mps=False, backend_name="UMA")
         )
         return _build_borrowed_fairchem_model(
@@ -470,10 +470,6 @@ def try_extract_torchsim_model_from_uma_calculator(
             exc,
         )
         return None
-
-
-def _normalize_uma_hessian_dtype(dtype: object) -> str:
-    return normalize_torch_dtype_name(dtype, label="UMA Hessian")
 
 
 def _resolve_uma_hessian_task(model_name: str, task_name: Any) -> str:

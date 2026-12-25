@@ -12,7 +12,6 @@ from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
-from scgo.symmetry.analyze import _atomic_numbers_from_atoms, resolve_core_bounds
 from scgo.symmetry.policy import enforce_exact_symmetry, resolve_active_point_group
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
@@ -21,6 +20,7 @@ from scgo.system_types.connectivity_factor import (
     effective_clash_factor,
     normalize_connectivity_factor,
 )
+from scgo.utils.geometry_math import triu_indices_cached
 
 
 def _is_graph_connected(n: int, edge_i: np.ndarray, edge_j: np.ndarray) -> bool:
@@ -50,7 +50,7 @@ def positions_geometry_ok(
     if not np.all(np.isfinite(arr)):
         return False
     radii = np.asarray([get_covalent_radius_by_z(int(z)) for z in zs], dtype=np.float64)
-    iu, ju = np.triu_indices(n, k=1)
+    iu, ju = triu_indices_cached(n)
     dists = pdist(arr)
     r_sum = radii[iu] + radii[ju]
     clash_scale = effective_clash_factor(float(clash_factor))
@@ -77,6 +77,8 @@ def child_geometry_ok(
     n = end - start
     if n < 2:
         return True
+    from scgo.symmetry.analyze import _atomic_numbers_from_atoms
+
     core = atoms[start:end]
     return positions_geometry_ok(
         core.get_positions(),
@@ -93,6 +95,8 @@ def exact_operator_child_ok(operator: object, atoms: Atoms) -> bool:
     target = resolve_active_point_group(getattr(operator, "target_point_group", None))
     if system_type is None or target is None or not enforce_exact_symmetry(system_type):
         return True
+    from scgo.symmetry.analyze import resolve_core_bounds
+
     start, end = resolve_core_bounds(
         atoms,
         n_slab=int(getattr(operator, "symmetry_n_slab", 0)),

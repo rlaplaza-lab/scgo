@@ -9,19 +9,17 @@ from ase import Atoms
 from ase.data import chemical_symbols
 from scipy.spatial.distance import pdist, squareform
 
-from scgo.ase_ga_patches.mutations import _common as _mutation_common
 from scgo.ase_ga_patches.mutations._common import (
     DEFAULT_PROJECTION_MARGIN,
     DEFAULT_RESCUE_MAX_STEPS,
-    IDENTITY_ATOL,
+    DEFAULT_SOFT_RELIEF_MAX_STEPS,
     MutationOperator,
     _MutationContext,
-    _accept_connected_candidate,
-    _accept_connected_kwargs,
     _prepare_mobile_target,
     _rescue_best_candidate,
     _rigid_moiety_unit_groups,
     iter_budgeted_candidates,
+    moved_past_identity,
     project_steric_and_connectivity,
     resolve_op_connectivity_factor,
 )
@@ -120,13 +118,14 @@ class BreathingMutation(MutationOperator):
         positions: np.ndarray,
         atomic_numbers: np.ndarray,
         slab: Atoms,
+        *,
+        feasible_lower: float | None = None,
     ) -> tuple[list[float], list[tuple[float, float]]]:
-        feasible_lower = self._minimum_feasible_scale(positions, atomic_numbers)
-        if not np.isfinite(feasible_lower):
-            return [], []
+        if feasible_lower is None:
+            feasible_lower = self._minimum_feasible_scale(positions, atomic_numbers)
         tol = 1e-9
-        if feasible_lower > self.scale_max + tol:
-            return [float(feasible_lower)], []
+        if not np.isfinite(feasible_lower) or feasible_lower > self.scale_max + tol:
+            return [], []
 
         feasible_lower = max(float(self.scale_min), float(feasible_lower))
         mst_upper = self._maximum_connected_scale(positions, atomic_numbers)
@@ -228,15 +227,14 @@ class BreathingMutation(MutationOperator):
         already_gathered = bool(np.any(pbc))
 
         self.last_attempt_count = 0
+        feasible_lower = self._minimum_feasible_scale(scale_ref_pos, scale_ref_num)
+        if not np.isfinite(feasible_lower):
+            return None
         scales, intervals = self._candidate_scales_and_intervals(
-            scale_ref_pos, scale_ref_num, slab
+            scale_ref_pos, scale_ref_num, slab, feasible_lower=feasible_lower
         )
         needs_proj = False
         if not scales:
-            if not np.isfinite(
-                self._minimum_feasible_scale(scale_ref_pos, scale_ref_num)
-            ):
-                return None
             if not ctx.is_projectable(check_connectivity=ctx.check_connectivity):
                 return None
             needs_proj = True
@@ -272,28 +270,14 @@ class BreathingMutation(MutationOperator):
                 movable_mask=mask,
                 mode="seat",
             )
-            if np.allclose(new_pos, pos, rtol=0.0, atol=IDENTITY_ATOL):
+            if not moved_past_identity(pos, new_pos, cell=cell, pbc=pbc):
                 continue
-            if (
-                _accept_connected_candidate
-                is _mutation_common._ORIGINAL_ACCEPT_CANDIDATE
-            ):
-                has_clash = ctx.mobile_clashes_pos(
-                    new_pos, already_gathered=already_gathered
-                )
-                if not has_clash and ctx.preserves_connectivity_pos(new_pos):
-                    cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
-                    return ctx.assemble_offspring(cand)
-            else:
+            has_clash = ctx.mobile_clashes_pos(
+                new_pos, already_gathered=already_gathered
+            )
+            if not has_clash and ctx.preserves_connectivity_pos(new_pos):
                 cand = Atoms(num, positions=new_pos, cell=cell, pbc=pbc, tags=tags)
-                accepted = _accept_connected_candidate(
-                    top, cand, **_accept_connected_kwargs(self, slab)
-                )
-                if accepted is not None:
-                    return ctx.assemble_offspring(accepted)
-                has_clash = ctx.mobile_clashes_pos(
-                    new_pos, already_gathered=already_gathered
-                )
+                return ctx.assemble_offspring(cand)
             failed_trials.append((has_clash, new_pos))
 
         if failed_trials:
@@ -301,17 +285,19 @@ class BreathingMutation(MutationOperator):
                 ctx,
                 failed_trials,
                 movable_mask=mask,
-                max_steps=DEFAULT_RESCUE_MAX_STEPS if needs_proj else 8,
+                max_steps=(
+                    DEFAULT_RESCUE_MAX_STEPS
+                    if needs_proj
+                    else DEFAULT_SOFT_RELIEF_MAX_STEPS
+                ),
                 margin=DEFAULT_PROJECTION_MARGIN,
                 surface_mode="seat",
                 try_fast_reconnect=False,
                 check_connectivity_proj=(
                     ctx.check_connectivity if needs_proj else True
                 ),
-                require_projectable=not needs_proj and bool(self.blmin),
                 already_gathered=already_gathered,
                 project_fn=project_steric_and_connectivity,
-                accept_fn=_accept_connected_candidate,
             )
             if rescued is not None:
                 return ctx.assemble_offspring(rescued)

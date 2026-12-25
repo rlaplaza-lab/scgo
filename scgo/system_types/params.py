@@ -89,7 +89,7 @@ class GLOptimizerParams(TypedDict, total=False):
     adsorbate_definition: AdsorbateDefinition
     adsorbate_fragment_template: Atoms | list[Atoms]
     cluster_adsorbate_config: Any
-    connectivity_factor: ConnectivityFactorInput
+    connectivity_factor: ConnectivityFactorInput | None
     allow_cluster_fragmentation: bool
     allow_adsorbate_surface_detachment: bool
     enforce_adsorbate_subgraph_integrity: bool

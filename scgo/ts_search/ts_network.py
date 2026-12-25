@@ -18,10 +18,12 @@ from scgo.database import database_transaction, get_connection
 from scgo.database.discovery import list_discovered_db_paths_with_run
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGODatabaseError, SCGOValidationError
-from scgo.metadata.atoms import get_tag, set_tags
+from scgo.metadata.atoms import _decode_tag_value, get_tag, set_tags
 from scgo.metadata.provenance import output_json_provenance
-from scgo.ts_search.transition_state import minima_provenance_dict
-from scgo.ts_search.ts_statistics import compute_ts_statistics
+from scgo.ts_search.transition_state import (
+    compute_ts_statistics,
+    minima_provenance_dict,
+)
 from scgo.utils.atomic_json import atomic_write_json
 from scgo.utils.helpers import (
     finite_float_or_none as _finite_float_or_none,
@@ -31,7 +33,7 @@ from scgo.utils.helpers import (
     validate_pair_id,
 )
 from scgo.utils.logging import get_logger
-from scgo.utils.path_keys import resolve_run_path_key
+from scgo.utils.output_paths import resolve_run_path_key
 
 logger = get_logger(__name__)
 
@@ -299,18 +301,33 @@ def _canonical_ts_pair_keys(
         a, b = sorted((str(minima_confids[0]), str(minima_confids[1])))
         keys.append(("confids", a, b))
     if pair_id is not None and str(pair_id) != "":
-        keys.append(("pair_id", str(pair_id)))
+        pid_str = str(pair_id)
+        parts = pid_str.split("_")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            a_i, b_i = int(parts[0]), int(parts[1])
+            pid_str = f"{min(a_i, b_i)}_{max(a_i, b_i)}"
+        keys.append(("pair_id", pid_str))
     if not keys:
         keys.append(("pair_id", ""))
     return tuple(keys)
 
 
-def _row_ts_energy(row: Atoms) -> float | None:
+def _row_tag(row: Any, key: str) -> Any:
+    """Read a decoded tag from either an ``Atoms`` instance or an ASE DB ``AtomsRow``."""
+    if isinstance(row, Atoms):
+        return get_tag(row, key)
+    kvp = getattr(row, "key_value_pairs", None)
+    if isinstance(kvp, dict) and key in kvp:
+        return _decode_tag_value(kvp[key])
+    return None
+
+
+def _row_ts_energy(row: Any) -> float | None:
     """Extract a finite TS energy from a DB row's tags."""
-    pot = _finite_float_or_none(get_tag(row, "potential_energy"))
+    pot = _finite_float_or_none(_row_tag(row, "potential_energy"))
     if pot is not None:
         return pot
-    raw_score = _finite_float_or_none(get_tag(row, "raw_score"))
+    raw_score = _finite_float_or_none(_row_tag(row, "raw_score"))
     if raw_score is not None:
         return -raw_score
     return None
@@ -358,19 +375,25 @@ def _existing_canonical_ts_entries(
     Reads through :func:`database_retry` with :data:`PRESET_HPC` and fails
     closed on unrecoverable errors so callers never write duplicates blind.
     """
+    select_fn = getattr(getattr(da, "c", None), "select", None)
+    fetch_rows = (
+        (lambda: list(select_fn(relaxed=1, final_unique_ts=True)))
+        if callable(select_fn)
+        else da.get_all_relaxed_candidates
+    )
     rows = database_retry(
-        da.get_all_relaxed_candidates,
+        fetch_rows,
         config=PRESET_HPC,
         operation_name="read existing canonical TS entries",
         exception_types=(sqlite3.OperationalError, OSError),
     )
     existing: dict[tuple[str, ...], list[_CanonicalTsRow]] = defaultdict(list)
     for row in rows:
-        if not bool(get_tag(row, "final_unique_ts")):
+        if not bool(_row_tag(row, "final_unique_ts")):
             continue
-        pid = get_tag(row, "ts_pair_id") or get_tag(row, "pair_id")
-        unique_ids = get_tag(row, "minima_unique_ids")
-        confids = get_tag(row, "minima_confids")
+        pid = _row_tag(row, "ts_pair_id") or _row_tag(row, "pair_id")
+        unique_ids = _row_tag(row, "minima_unique_ids")
+        confids = _row_tag(row, "minima_confids")
         if pid is None and unique_ids is None and confids is None:
             continue
         keys = _canonical_ts_pair_keys(
@@ -378,11 +401,13 @@ def _existing_canonical_ts_entries(
             minima_unique_ids=unique_ids,
             minima_confids=confids,
         )
-        raw_row_id = row.info.get("relax_id")
-        if raw_row_id is None:
-            raw_row_id = get_tag(row, "systems_row_id")
-        if raw_row_id is None:
-            raw_row_id = row.info.get("id")
+        raw_row_id = (
+            row.info.get("relax_id")
+            or get_tag(row, "systems_row_id")
+            or row.info.get("id")
+            if isinstance(row, Atoms)
+            else getattr(row, "id", None) or _row_tag(row, "systems_row_id")
+        )
         if raw_row_id is None:
             logger.warning(
                 "Existing canonical TS row for key %s is missing row_id metadata; "

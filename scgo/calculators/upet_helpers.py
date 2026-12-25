@@ -18,7 +18,11 @@ from scgo.calculators.inner_calculator import (
     evaluate_analytical_hessian,
     prepare_hessian_atoms,
 )
-from scgo.calculators.torch_device import normalize_pbc_tensor, resolve_torch_device
+from scgo.calculators.torch_device import (
+    as_torch_device,
+    normalize_pbc_tensor,
+    resolve_torch_device,
+)
 from scgo.constants import DEFAULT_UPET_MODEL, DEFAULT_UPET_VERSION
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.utils.logging import get_logger
@@ -361,7 +365,6 @@ def try_extract_torchsim_model_from_upet_calculator(
     live model, or ``None`` if extraction fails (caller falls back to reload).
     """
     try:
-        import torch
         from metatomic_torchsim import MetatomicModel  # type: ignore
     except ImportError:
         return None
@@ -381,7 +384,7 @@ def try_extract_torchsim_model_from_upet_calculator(
         device_raw = getattr(calculator, "device", None)
         if device_raw is None:
             device_raw = getattr(meta_calc, "device", None)
-        device = torch.device(
+        device = as_torch_device(
             resolve_torch_device(device_raw, allow_mps=False, backend_name="UPET")
         )
 

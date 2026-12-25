@@ -173,3 +173,33 @@ TEMPLATE_NN_COORDINATION_FACTOR = 1.22  # Nearest-neighbor cutoff for template C
 # Physical and computational
 PACKING_EFFICIENCY_FCC_HCP = 0.74  # FCC/HCP packing efficiency
 KDTREE_THRESHOLD = 50  # Use KDTree for clusters with >= 50 atoms
+
+# Exact magic atom-count tables for ASE Octahedron (length=1..7, cutoff=0..(length-1)//2)
+# and Icosahedron (noshells=1..7), shared by template generation and symmetry assembly.
+OCTA_SIZE_TO_PARAMS: dict[int, tuple[int, int]] = {
+    1: (1, 0),
+    6: (2, 0),
+    19: (3, 0),
+    13: (3, 1),
+    44: (4, 0),
+    38: (4, 1),
+    85: (5, 0),
+    79: (5, 1),
+    55: (5, 2),
+    146: (6, 0),
+    140: (6, 1),
+    116: (6, 2),
+    231: (7, 0),
+    225: (7, 1),
+    201: (7, 2),
+    147: (7, 3),
+}
+ICO_SIZE_TO_SHELLS: dict[int, int] = {
+    1: 1,
+    13: 2,
+    55: 3,
+    147: 4,
+    309: 5,
+    561: 6,
+    923: 7,
+}

@@ -45,9 +45,9 @@ from scgo.utils.logging import (
 from scgo.utils.output_paths import (
     resolve_go_campaign_searches_dir,
     resolve_go_searches_dir,
+    resolve_run_path_key,
 )
 from scgo.utils.parallel_workers import inherit_n_jobs
-from scgo.utils.path_keys import resolve_run_path_key
 from scgo.utils.phase_logging import format_count_of, log_phase_header
 from scgo.utils.rng_helpers import derive_child_seed, ensure_rng
 from scgo.utils.run_helpers import (
@@ -136,6 +136,10 @@ def _run_go_trials(
     clean: bool = False,
     output_dir: str | Path | None = None,
     calculator_for_global_optimization: Calculator | None = None,
+    *,
+    _user_params: Mapping[str, Any] | None = None,
+    _has_user_params: bool = False,
+    _params_prepared: bool = False,
 ) -> list[tuple[float, Atoms]]:
     """Run global optimization for a composition; return unique minima sorted by energy."""
     configure_logging(verbosity)
@@ -144,8 +148,16 @@ def _run_go_trials(
     allow_empty_comp = policy.slab_is_search_target and not policy.has_adsorbate
     validate_composition(composition, allow_empty=allow_empty_comp, allow_tuple=False)
 
-    user_params = dict(params) if params is not None else None
-    params = _prepare_go_params(params)
+    user_params = (
+        (dict(_user_params) if _user_params is not None else None)
+        if _has_user_params
+        else (dict(params) if params is not None else None)
+    )
+    params = (
+        dict(params)
+        if (_params_prepared and params is not None)
+        else _prepare_go_params(params)
+    )
 
     # Validate calculator availability
     calculator_name = params["calculator"]
@@ -346,6 +358,7 @@ def _run_go_campaign_compositions(
                     clean=clean,
                     output_dir=trial_output_dir_str,
                     calculator_for_global_optimization=calculator_for_global_optimization,
+                    _params_prepared=True,
                 )
                 # Always add results (possibly empty) so the API returns a key for each
                 # requested composition; this makes the function predictable for

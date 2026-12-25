@@ -7,19 +7,19 @@ deposition / hierarchical import graph.
 
 from __future__ import annotations
 
-from scgo.surface.composition import full_adsorbate_slab_composition
 from scgo.surface.config import (
     SurfaceSystemConfig,
+    adsorption_energy,
     describe_surface_config,
+    full_adsorbate_slab_composition,
     make_surface_config,
+    normalize_slab_pbc,
 )
-from scgo.surface.objectives import adsorption_energy
 from scgo.surface.partition import (
     SlabSearchPartition,
     prepare_slab_search_surface_config,
     resolve_slab_search_partition,
 )
-from scgo.surface.pbc import normalize_slab_pbc
 from scgo.surface.presets import (
     DEFAULT_GRAPHENE_CELL_HEIGHT,
     DEFAULT_GRAPHENE_NX,
@@ -110,8 +110,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "scgo.surface.deposition",
         "create_deposited_cluster_batch",
     ),
-    # Via combine_atoms (not deposition): combine_atoms ↔ cluster_adsorbate.combine
-    # must stay out of the eager surface package graph.
+    # Via combine_atoms (not deposition): keep deposition out of eager surface imports.
     "slab_surface_extreme": ("scgo.utils.combine_atoms", "slab_surface_extreme"),
     "validate_stored_mobile_partition_metadata": (
         "scgo.surface.validation",

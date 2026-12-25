@@ -24,7 +24,6 @@ from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixAtoms
 from ase.db import connect
 
-from scgo.database import get_global_cache
 from scgo.database.helpers import extract_minima_from_database_file
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import (
@@ -36,6 +35,7 @@ from scgo.initialization import (
     plan_batch_initialization,
     random_spherical,
 )
+from scgo.initialization.atomic_radii import get_vdw_radius
 from scgo.initialization.candidate_discovery import (
     _discover_all_candidates,
     _load_candidates_from_file,
@@ -74,6 +74,7 @@ from scgo.initialization.seed_combiners import (
 )
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import stamp_db
+from scgo.utils.cache import get_global_cache
 from scgo.utils.helpers import get_composition_counts
 from tests.constants import (
     INITIALIZATION_MODES,
@@ -180,13 +181,13 @@ class TestCellSideComputation:
         assert side2 > side
 
     def test_packing_efficiency_applied(self):
-        """Test that packing efficiency factor is applied."""
+        """Test that packing efficiency factor enlarges cell side beyond naive volume."""
         comp = ["Pt"] * 10
-        side_with_efficiency = compute_cell_side(comp, vacuum=10.0)
-
-        # Should be larger than naive calculation (accounts for packing)
-        # This is a sanity check - exact value depends on implementation
-        assert side_with_efficiency > 0
+        vacuum = 10.0
+        side_with_efficiency = compute_cell_side(comp, vacuum=vacuum)
+        r_pt = get_vdw_radius("Pt")
+        naive_diameter = 2.0 * r_pt * (len(comp) ** (1.0 / 3.0))
+        assert side_with_efficiency > vacuum + naive_diameter
 
     def test_large_cell_side_warning(self, caplog):
         """Test that a WARNING is issued when cell_side exceeds MAX_REASONABLE_CELL_SIDE."""
@@ -225,7 +226,7 @@ class TestInvalidElementSymbols:
         """Test that invalid element symbols raise SCGOValidationError."""
         with pytest.raises(SCGOValidationError, match="Unknown element symbol"):
             compute_cell_side(symbols, vacuum=10.0)
-        with pytest.raises(SCGOValidationError, match="Unknown element symbol"):
+        with pytest.raises(SCGOValidationError, match="(?i)unknown element"):
             create_initial_cluster(symbols, rng=rng)
 
 
@@ -1039,7 +1040,8 @@ class TestLoadDbCandidates:
             pass  # Create empty database
 
         mtime, entries = _load_db_candidates(str(db_path))
-        assert mtime >= 0  # mtime can be 0 for new files
+        assert mtime > 0.0
+        assert mtime == pytest.approx(os.path.getmtime(db_path), abs=1e-3)
         assert len(entries) == 0
 
     def test_valid_database(self, tmp_path, pt2_atoms, pt3_atoms):
@@ -1184,33 +1186,6 @@ class TestFindSmallerCandidates:
         candidates = _find_smaller_candidates(target, str(db_path))
         assert candidates == {}
 
-    def test_cache_invalidation_and_requires_final_flag(self, tmp_path, pt2_atoms):
-        """Non-final rows are ignored; adding a final row invalidates cache on mtime update."""
-        db_path = _discovery_db_path(tmp_path, "Pt2")
-        with connect(str(db_path)) as db:
-            pt2 = pt2_atoms.copy()
-            db.write(pt2, relaxed=True, key_value_pairs={"raw_score": -10.0}, gaid=1)
-        _stamp_init_test_db(db_path)
-
-        target = ["Pt", "Pt", "Pt", "Pt"]
-        assert _find_smaller_candidates(target, str(db_path)) == {}
-
-        with connect(str(db_path)) as db:
-            pt_new = Atoms("Pt2", positions=[[0, 0, 0], [2.6, 0, 0]])
-            db.write(
-                pt_new,
-                relaxed=True,
-                key_value_pairs={"raw_score": -11.0, "final_unique_minimum": True},
-                gaid=2,
-            )
-
-        future = time.time() + 2.0
-        os.utime(str(db_path), (future, future))
-
-        candidates2 = _find_smaller_candidates(target, str(db_path))
-        assert set(candidates2.keys()) == {"Pt2"} and len(candidates2["Pt2"]) == 1
-        assert candidates2["Pt2"][0][0] == pytest.approx(11.0)
-
 
 class TestClassifySeedGeometry:
     """Tests for _classify_seed_geometry internal function."""
@@ -1231,8 +1206,7 @@ class TestClassifySeedGeometry:
         """Test classification of planar cluster."""
         atoms = pt3_atoms.copy()
         geometry = _classify_seed_geometry(atoms)
-        # Depends on eigenvalues and ConvexHull behavior
-        assert geometry in ["single", "linear", "planar", "3d"]
+        assert geometry == "planar"
 
     def test_3d(self, pt4_tetrahedron):
         """Test classification of 3D cluster."""
@@ -1242,11 +1216,9 @@ class TestClassifySeedGeometry:
 
     def test_exception_handling(self):
         """Test exception handling for degenerate cases."""
-        # Very close atoms that might cause ConvexHull to fail
         atoms = Atoms("Pt3", positions=[[0, 0, 0], [1e-10, 0, 0], [0, 1e-10, 0]])
         geometry = _classify_seed_geometry(atoms)
-        # Should return some classification, not raise
-        assert geometry in ["single", "linear", "planar", "3d"]
+        assert geometry in ("single", "planar")
 
 
 class TestIsValidPlacement:

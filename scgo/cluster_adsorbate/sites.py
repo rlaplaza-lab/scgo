@@ -22,8 +22,8 @@ from scgo.system_types.connectivity_factor import (
     normalize_connectivity_factor,
     pair_bond_threshold,
 )
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import (
-    BoundedLRUCache,
     gauss_reduce_2d_vectors,
     kabsch_rotation,
     normalize_or,
@@ -218,17 +218,20 @@ def dedupe_sites_by_point_group_orbits(
 
     out = _empty_sites()
     for site_type, candidates in sites.items():
+        if not candidates:
+            continue
         kept: list[SurfaceSiteCandidate] = []
-        seen_list: list[np.ndarray] = []
+        seen_buf = np.empty((len(candidates), 3), dtype=np.float64)
+        n_seen = 0
         for cand in candidates:
             anchor_f = to_frame(np.asarray(cand.anchor, dtype=np.float64))
             orbit = np.einsum("gij,j->gi", ops_arr, anchor_f)  # (|G|, 3)
-            if seen_list:
-                seen_arr = np.asarray(seen_list, dtype=np.float64)  # (K, 3)
-                diffs = orbit[:, None, :] - seen_arr[None, :, :]
+            if n_seen > 0:
+                diffs = orbit[:, None, :] - seen_buf[None, :n_seen, :]
                 if bool(np.any(np.einsum("gki,gki->gk", diffs, diffs) <= match_tol_sq)):
                     continue
-            seen_list.append(anchor_f)
+            seen_buf[n_seen] = anchor_f
+            n_seen += 1
             kept.append(cand)
         out[site_type] = kept
     return out
@@ -313,19 +316,36 @@ def compute_surface_site_candidates(
         if any(bool(p) for p in core.get_pbc()):
             return out
         verts = [int(v) for v in extent.vertices]
+        vert_set = set(verts)
         plane_n = normalize_or(extent.normal)
         if float(np.dot(plane_n, np.mean(pos[verts], axis=0) - com)) < 0.0:
             plane_n = -plane_n
-        for vidx in verts:
-            anchor = pos[vidx]
-            out["vertex"].append(
-                SurfaceSiteCandidate(
-                    site_type="vertex",
-                    anchor=anchor,
-                    normal=normalize_or(anchor - com),
-                    site_index=int(vidx),
+
+        def _add_bilateral(
+            st: SiteType, anchor: np.ndarray, site_index: int | None = None
+        ) -> None:
+            for sign in (1.0, -1.0):
+                out[st].append(
+                    SurfaceSiteCandidate(
+                        site_type=st,
+                        anchor=anchor.copy(),
+                        normal=sign * plane_n,
+                        site_index=site_index,
+                    )
                 )
-            )
+
+        for i in range(n_core):
+            if i in vert_set:
+                out["vertex"].append(
+                    SurfaceSiteCandidate(
+                        site_type="vertex",
+                        anchor=pos[i],
+                        normal=normalize_or(pos[i] - com),
+                        site_index=i,
+                    )
+                )
+            else:
+                _add_bilateral("vertex", pos[i], site_index=i)
         if len(verts) >= 2:
             ref = np.array([1.0, 0.0, 0.0])
             if abs(float(np.dot(ref, plane_n))) > 0.9:
@@ -341,30 +361,50 @@ def compute_surface_site_candidates(
                 if len(order) == 2
                 else list(zip(order, order[1:] + order[:1], strict=True))
             )
-            for a, b in edge_iter:
-                mid = 0.5 * (pos[a] + pos[b])
-                out["edge"].append(
-                    SurfaceSiteCandidate(
-                        site_type="edge",
-                        anchor=mid,
-                        normal=normalize_or(mid - com),
+            perimeter_edges = {(min(a, b), max(a, b)) for a, b in edge_iter}
+            delaunay: Delaunay | None = None
+            if n_core >= 4 and len(vert_set) < n_core:
+                try:
+                    delaunay = Delaunay(
+                        np.column_stack([(pos - com) @ e1, (pos - com) @ e2])
                     )
-                )
-            facet_anchor = np.mean(pos[order], axis=0)
-            out["facet"].append(
-                SurfaceSiteCandidate(
-                    site_type="facet",
-                    anchor=facet_anchor,
-                    normal=plane_n,
-                )
-            )
-            out["facet"].append(
-                SurfaceSiteCandidate(
-                    site_type="facet",
-                    anchor=facet_anchor,
-                    normal=-plane_n,
-                )
-            )
+                except QhullError:
+                    delaunay = None
+            planar_edge_pairs: set[tuple[int, int]] = set(perimeter_edges)
+            if delaunay is not None:
+                for i0, i1, i2 in (
+                    tuple(int(x) for x in s) for s in delaunay.simplices
+                ):
+                    planar_edge_pairs.update(
+                        (
+                            (min(i0, i1), max(i0, i1)),
+                            (min(i1, i2), max(i1, i2)),
+                            (min(i0, i2), max(i0, i2)),
+                        )
+                    )
+                    if (
+                        float(
+                            np.linalg.norm(
+                                np.cross(pos[i1] - pos[i0], pos[i2] - pos[i0])
+                            )
+                        )
+                        > 1e-8
+                    ):
+                        _add_bilateral("facet", np.mean(pos[[i0, i1, i2]], axis=0))
+            else:
+                _add_bilateral("facet", np.mean(pos[order], axis=0))
+            for a, b in sorted(planar_edge_pairs):
+                mid = 0.5 * (pos[a] + pos[b])
+                if (a, b) in perimeter_edges:
+                    out["edge"].append(
+                        SurfaceSiteCandidate(
+                            site_type="edge",
+                            anchor=mid,
+                            normal=normalize_or(mid - com),
+                        )
+                    )
+                else:
+                    _add_bilateral("edge", mid)
         return out
 
     hull = extent.hull
@@ -787,24 +827,35 @@ def planar_layer_site_candidates(
             key = (i, i, sx, sy) if (sx, sy) > (0, 0) else (i, i, -sx, -sy)
         edges.add(key)
 
-    for i in range(n_atoms):
-        d_min = float(setup.nn_dists[i, 1])
-        if d_min <= 0.0 or not np.isfinite(d_min):
-            continue
+    d_mins = setup.nn_dists[:, 1]
+    valid_atoms = np.flatnonzero((d_mins > 0.0) & np.isfinite(d_mins))
+    if len(valid_atoms) > 0:
         # Do not truncate below max_i_bond on mixed-species surfaces where a
         # short bond (e.g. O-H) would otherwise drop genuine metal-O bridges.
-        query_r = max(max_bond_by_sym[symbols[i]], d_min * 1.28)
-        for raw_idx in tree.query_ball_point(query_pts[i], r=query_r):
-            if is_2d:
-                shift_idx, j = divmod(int(raw_idx), n_atoms)
-                sx = int(_PERIODIC_SHIFTS_2D[shift_idx, 0])
-                sy = int(_PERIODIC_SHIFTS_2D[shift_idx, 1])
-            elif is_1d:
-                shift_idx, j = divmod(int(raw_idx), n_atoms)
-                sx, sy = shift_idx - 1, 0
-            else:
-                j, sx, sy = int(raw_idx), 0, 0
-            _maybe_add_edge(i, j, sx, sy, query_r)
+        query_radii = np.array(
+            [
+                max(max_bond_by_sym[symbols[int(i)]], float(d_mins[int(i)]) * 1.28)
+                for i in valid_atoms
+            ],
+            dtype=float,
+        )
+        all_neighbors = tree.query_ball_point(query_pts[valid_atoms], r=query_radii)
+        for idx_v, query_r, neighs in zip(
+            valid_atoms, query_radii, all_neighbors, strict=True
+        ):
+            i = int(idx_v)
+            qr = float(query_r)
+            for raw_idx in neighs:
+                if is_2d:
+                    shift_idx, j = divmod(int(raw_idx), n_atoms)
+                    sx = int(_PERIODIC_SHIFTS_2D[shift_idx, 0])
+                    sy = int(_PERIODIC_SHIFTS_2D[shift_idx, 1])
+                elif is_1d:
+                    shift_idx, j = divmod(int(raw_idx), n_atoms)
+                    sx, sy = shift_idx - 1, 0
+                else:
+                    j, sx, sy = int(raw_idx), 0, 0
+                _maybe_add_edge(i, j, sx, sy, qr)
 
     # Voronoi-ridge dual bridges (e.g. fcc(110) long bridges at sqrt(2)*d_min)
     # while excluding zero-length diagonal ridges (fcc(100)) and 2nd-NN graphene pairs.
@@ -903,27 +954,12 @@ def filter_sites_to_outward(
     ax = validate_surface_normal_axis(int(axis))
     out = _empty_sites()
     for site_type, entries in sites.items():
-        kept = [
+        out[site_type] = [
             candidate
             for candidate in entries
             if float(candidate.normal[ax]) > tol
             and float(candidate.anchor[ax]) >= top_layer_z_min
         ]
-        out[site_type] = kept
-    if count_site_candidates(out) == 0 and tol > 1e-6:
-        logger.debug(
-            "filter_sites_to_outward: no outward sites with normal[%d] > %.3g; "
-            "relaxing tolerance to 1e-6",
-            ax,
-            tol,
-        )
-        for site_type, entries in sites.items():
-            out[site_type] = [
-                candidate
-                for candidate in entries
-                if float(candidate.normal[ax]) > 1e-6
-                and float(candidate.anchor[ax]) >= top_layer_z_min
-            ]
     return out
 
 

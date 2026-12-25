@@ -50,6 +50,7 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
+from scgo.utils.geometry_math import triu_indices_cached
 
 _MIN_CORE_RMS = 0.09
 _MAX_SUBGROUP_PROBES = 8
@@ -126,7 +127,7 @@ def _solve_clash_free_linear_step(
         return min(t_lo, t_hi) if not prefer_max else t_hi
 
     radii = np.asarray([get_covalent_radius_by_z(int(z)) for z in zs], dtype=np.float64)
-    iu, ju = np.triu_indices(n, k=1)
+    iu, ju = triu_indices_cached(n)
     dx = x0[iu] - x0[ju]
     dv = v[iu] - v[ju]
     d_min_sq = ((radii[iu] + radii[ju]) * float(clash_ratio)) ** 2

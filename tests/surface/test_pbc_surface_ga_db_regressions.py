@@ -33,9 +33,9 @@ from scgo.database.registry import get_registry
 from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.metadata.db_stamp import stamp_db
 from scgo.metadata.persist import mark_final_minima_in_db
+from scgo.surface import normalize_slab_pbc
 from scgo.surface.layers import _adaptive_interlayer_threshold
 from scgo.surface.partition import prepare_slab_search_surface_config
-from scgo.surface.pbc import normalize_slab_pbc
 from scgo.surface.presets import (
     make_hopg_5x5_graphite_surface_config,
     make_n_doped_graphite_surface_config,
@@ -400,8 +400,20 @@ def test_multi_fragment_surface_adsorbate_multi_generation_ga_runs_cleanly(
         connectivity_factor=1.8,
     )
     assert len(minima) >= 1
-    for _e, st in minima:
-        assert len(st) == len(cfg.slab) + 4
+    n_slab = len(cfg.slab)
+    ref_fixed_pos = cfg.slab.get_positions()[: _part.n_fixed]
+    for e, st in minima:
+        assert np.isfinite(e) and abs(e) < 1e5
+        assert len(st) == n_slab + 4
+        assert np.allclose(
+            st.get_positions()[: _part.n_fixed], ref_fixed_pos, atol=1e-6
+        )
+        assert float(st.get_distance(n_slab, n_slab + 1, mic=True)) == pytest.approx(
+            0.97, abs=1e-3
+        )
+        assert float(
+            st.get_distance(n_slab + 2, n_slab + 3, mic=True)
+        ) == pytest.approx(0.97, abs=1e-3)
 
 
 def test_mark_final_minima_updates_ase_index_tables_and_db_retry_and_journal_fingerprint(

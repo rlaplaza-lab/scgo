@@ -17,11 +17,7 @@ from scgo.ase_ga_patches._slab_clash import (
     build_same_moiety_mask,
     mobile_self_clash_arrays,
     mobile_too_close_tagged,
-)
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-    unwrap_mobile_cluster_pbc,
+    unwrap_ga_mobile_pbc,
 )
 from scgo.ase_ga_patches.mutations._common import (
     DEFAULT_LOCAL_RELIEF_MAX_STEPS,
@@ -32,7 +28,7 @@ from scgo.ase_ga_patches.mutations._common import (
     project_steric_and_connectivity,
 )
 from scgo.initialization.steric_scoring import blmin_matrix
-from scgo.system_types import SystemType, uses_surface
+from scgo.system_types import SystemType, slab_is_search_target, uses_surface
 from scgo.utils.geometry_math import (
     append_unique_unit_vector as _append_unique_unit_vector,
     find_mic_fast,
@@ -68,11 +64,7 @@ def _principal_axes(positions):
     """Orthonormal axes, largest variance first, with a positive determinant."""
     centered = np.asarray(positions, dtype=float)
     centered = centered - centered.mean(axis=0)
-    try:
-        _values, vectors = np.linalg.eigh(centered.T @ centered)
-    except np.linalg.LinAlgError:
-        return np.eye(centered.shape[1], dtype=float)
-    axes = vectors[:, np.argsort(_values)[::-1]]
+    axes = np.column_stack(_pca_sorted_eigenvectors(centered, descending=True))
     if float(np.linalg.det(axes)) < 0.0:
         axes = axes.copy()
         axes[:, -1] *= -1.0
@@ -353,6 +345,13 @@ class CutAndSplicePairing(OffspringCreator):
 
         return candidates[:6]
 
+    def _effective_nmin(self, total_weight: int) -> int:
+        return (
+            1
+            if self.minfrac is None
+            else max(1, int(np.ceil(self.minfrac * total_weight)))
+        )
+
     def _estimate_cut_balance(
         self,
         centers_a1: np.ndarray,
@@ -367,11 +366,7 @@ class CutAndSplicePairing(OffspringCreator):
         count1 = int(np.sum(weights[distances_a1 > 0.0]))
         count2 = int(np.sum(weights[distances_a2 < 0.0]))
         total_weight = int(np.sum(weights))
-        nmin = (
-            1
-            if self.minfrac is None
-            else max(1, int(np.ceil(self.minfrac * total_weight)))
-        )
+        nmin = self._effective_nmin(total_weight)
         target = 0.5 * total_weight
         balance = abs(count1 - target) + abs(count2 - target)
         deficit = max(0, nmin - count1) + max(0, nmin - count2)
@@ -439,11 +434,7 @@ class CutAndSplicePairing(OffspringCreator):
             return []
 
         total_weight = int(np.sum(weights))
-        nmin = (
-            1
-            if self.minfrac is None
-            else max(1, int(np.ceil(self.minfrac * total_weight)))
-        )
+        nmin = self._effective_nmin(total_weight)
         target = 0.5 * total_weight
         rel_a1 = centers_a1 - base_cut_point
         rel_a2 = centers_a2 - base_cut_point
@@ -661,17 +652,12 @@ class CutAndSplicePairing(OffspringCreator):
             target.set_positions(pos, apply_constraint=False)
             return
         target.set_positions(pos, apply_constraint=False)
-        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
-        if self.use_tags:
-            gather_atoms_by_tag(target, skip_tag=skip_tag)
-            if (
-                uses_surface(self.system_type)
-                and skip_tag is None
-                and bool(np.any(target.get_pbc()))
-            ):
-                unwrap_mobile_cluster_pbc(target)
-        elif skip_tag is None and bool(np.any(target.get_pbc())):
-            unwrap_mobile_cluster_pbc(target)
+        unwrap_ga_mobile_pbc(
+            target,
+            self.system_type,
+            gather_tags=self.use_tags,
+            unwrap_cluster=(not self.use_tags) or uses_surface(self.system_type),
+        )
 
     def _positions_clash(
         self,
@@ -815,9 +801,8 @@ class CutAndSplicePairing(OffspringCreator):
         a2_copy.set_constraint()
         self.last_attempt_count = 0
 
-        preserve_periodic_sheet = (
-            periodic_sheet_tag_to_skip(self.system_type) is not None
-        )
+        preserve_periodic_sheet = slab_is_search_target(self.system_type)
+        keep_parent_frame = preserve_periodic_sheet or (self.target_tags is not None)
         can_project_seam = (not preserve_periodic_sheet) and is_blmin_projectable(
             a1_copy.get_atomic_numbers(),
             self.blmin,
@@ -829,10 +814,6 @@ class CutAndSplicePairing(OffspringCreator):
             np.any(parent_full.get_pbc())
         )
         newcell_arr = np.asarray(newcell, dtype=float)
-        use_fast_eval = (
-            type(self)._get_pairing is CutAndSplicePairing._get_pairing
-            and "_get_pairing" not in self.__dict__
-        )
         pass1_pos: tuple[np.ndarray, np.ndarray] | None = None
         pass1_prep: _PreparedCutParents | None = None
         cached_configs: list[Any] = []
@@ -841,7 +822,7 @@ class CutAndSplicePairing(OffspringCreator):
             if counter == 1:
                 self._reset_and_unwrap_parent(a1_copy, a1)
                 self._reset_and_unwrap_parent(a2_copy, a2)
-                if not preserve_periodic_sheet:
+                if not keep_parent_frame:
                     self._align_moving_to_reference(a1_copy, a2_copy)
                 pass1_pos = (
                     a1_copy.get_positions().copy(),
@@ -858,7 +839,7 @@ class CutAndSplicePairing(OffspringCreator):
                 )
                 cut_configurations = cached_configs
             elif (
-                (counter == 2 or preserve_periodic_sheet)
+                (counter == 2 or keep_parent_frame)
                 and cached_configs
                 and pass1_prep is not None
                 and pass1_pos is not None
@@ -873,7 +854,7 @@ class CutAndSplicePairing(OffspringCreator):
                 if pass1_pos is not None:
                     a1_copy.set_positions(pass1_pos[0], apply_constraint=False)
                     a2_copy.set_positions(pass1_pos[1], apply_constraint=False)
-                if not preserve_periodic_sheet:
+                if not keep_parent_frame:
                     self._random_relative_rotation(a2_copy)
                 prepared = self._build_cut_parent_cache(a1_copy, a2_copy)
                 cut_configurations = (
@@ -886,46 +867,34 @@ class CutAndSplicePairing(OffspringCreator):
             if prepared is None:
                 continue
 
-            fallback_child: Atoms | None = None
             fallback_pos: np.ndarray | None = None
             for _score, cut_p, cut_normal in cut_configurations:
                 self.last_attempt_count += 1
-                if use_fast_eval:
-                    newpos = self._evaluate_cut_positions(
-                        prepared, cut_p, cut_normal, newcell_arr
-                    )
-                    if newpos is None:
-                        continue
-                    clashes = self._positions_clash(
-                        prepared.numbers,
-                        newpos,
-                        prepared.pbc,
-                        newcell_arr,
-                        req_matrix=prepared.req_matrix,
-                        skip_mask=prepared.same_moiety_mask,
+                newpos = self._evaluate_cut_positions(
+                    prepared, cut_p, cut_normal, newcell_arr
+                )
+                if newpos is None:
+                    continue
+                clashes = self._positions_clash(
+                    prepared.numbers,
+                    newpos,
+                    prepared.pbc,
+                    newcell_arr,
+                    req_matrix=prepared.req_matrix,
+                    skip_mask=prepared.same_moiety_mask,
+                    tags=prepared.orig_tags,
+                )
+                if not clashes:
+                    cand = Atoms(
+                        numbers=prepared.numbers,
+                        positions=newpos,
+                        pbc=prepared.pbc,
+                        cell=newcell_arr,
                         tags=prepared.orig_tags,
                     )
-                    if not clashes:
-                        cand = Atoms(
-                            numbers=prepared.numbers,
-                            positions=newpos,
-                            pbc=prepared.pbc,
-                            cell=newcell_arr,
-                            tags=prepared.orig_tags,
-                        )
-                        return self._finalize_child(cand, parent_full, newcell)
-                    if can_project_seam and fallback_pos is None:
-                        fallback_pos = newpos
-                else:
-                    pair_child = self._get_pairing(
-                        a1_copy, a2_copy, cut_p, cut_normal, newcell
-                    )
-                    if pair_child is None:
-                        continue
-                    if not self._child_clashes(pair_child, already_gathered=True):
-                        return self._finalize_child(pair_child, parent_full, newcell)
-                    if can_project_seam and fallback_child is None:
-                        fallback_child = pair_child
+                    return self._finalize_child(cand, parent_full, newcell)
+                if can_project_seam and fallback_pos is None:
+                    fallback_pos = newpos
 
             if fallback_pos is not None:
                 fallback_child = Atoms(
@@ -935,7 +904,6 @@ class CutAndSplicePairing(OffspringCreator):
                     cell=newcell_arr,
                     tags=prepared.orig_tags,
                 )
-            if fallback_child is not None:
                 repaired = self._try_seam_projection(
                     fallback_child, parent_full, newcell, use_mic_seam=use_mic_seam
                 )
@@ -964,7 +932,7 @@ class CutAndSplicePairing(OffspringCreator):
         pos1 = a1.positions
         pos2 = a2.positions
         target_tags_set = None if self.target_tags is None else set(self.target_tags)
-        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
+        skip_tag = 0 if slab_is_search_target(self.system_type) else None
 
         target_groups: list[tuple[tuple[str, bool], np.ndarray, int]] = []
         fixed_groups: list[np.ndarray] = []
@@ -1051,9 +1019,7 @@ class CutAndSplicePairing(OffspringCreator):
             weights = np.asarray(weights_list, dtype=int)
 
         n_mix = int(np.sum(weights))
-        raw_nmin = (
-            1 if self.minfrac is None else max(1, int(np.ceil(self.minfrac * n_mix)))
-        )
+        raw_nmin = self._effective_nmin(n_mix)
         nmin = min(raw_nmin, _max_feasible_both_parent_atoms(weights.tolist()))
 
         req_matrix = blmin_matrix(numbers, self.blmin) if self.blmin else None
@@ -1147,7 +1113,7 @@ class CutAndSplicePairing(OffspringCreator):
 
         n_total = len(prep.numbers)
         newpos = np.empty((n_total, 3), dtype=float)
-        skip_tag = periodic_sheet_tag_to_skip(self.system_type)
+        skip_tag = 0 if slab_is_search_target(self.system_type) else None
         same_parent0_cell = np.array_equal(cell, prep.cell)
 
         for indices in prep.fixed_groups:
@@ -1173,51 +1139,6 @@ class CutAndSplicePairing(OffspringCreator):
                 newpos[indices] = newcop + rel
 
         return newpos
-
-    def _evaluate_cut(
-        self,
-        prep: _PreparedCutParents,
-        cutting_point: Any,
-        cutting_normal: Any,
-        cell: np.ndarray,
-    ) -> Atoms | None:
-        """Vectorized cut evaluation reusing precomputed parent group geometry."""
-        newpos = self._evaluate_cut_positions(prep, cutting_point, cutting_normal, cell)
-        if newpos is None:
-            return None
-        return Atoms(
-            numbers=prep.numbers,
-            positions=newpos,
-            pbc=prep.pbc,
-            cell=cell,
-            tags=prep.orig_tags,
-        )
-
-    def _get_pairing(
-        self,
-        a1: Atoms,
-        a2: Atoms,
-        cutting_point: Any,
-        cutting_normal: Any,
-        cell: Any,
-    ) -> Atoms | None:
-        """Creates a child from two parents using the given cut.
-
-        Returns None if the generated structure does not contain
-        a large enough fraction of each parent (see self.minfrac).
-
-        Does not check whether atoms are too close.
-
-        Assumes the 'slab' parts have been removed from the parent
-        structures and that these have been checked for equal
-        lengths, stoichiometries, and tags (if self.use_tags).
-        """
-        prep = self._build_cut_parent_cache(a1, a2)
-        if prep is None:
-            return None
-        return self._evaluate_cut(
-            prep, cutting_point, cutting_normal, np.asarray(cell, dtype=float)
-        )
 
 
 class DualCutAndSplicePairing:

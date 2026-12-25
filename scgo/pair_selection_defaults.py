@@ -10,7 +10,7 @@ and resolve proportionally to the active block's mean covalent bond length
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 from scgo.constants import is_auto_sentinel
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
@@ -19,6 +19,7 @@ from scgo.system_types.policy import (
     effective_cluster_adsorbate_target_mode,
     get_system_policy,
 )
+from scgo.utils.validation import validate_positive
 
 # Endpoint-mismatch & pair-gate covalent-bond-length (d_cov) multipliers.
 _MISMATCH_REPOS_SURF = 0.28
@@ -39,6 +40,13 @@ _CORE_RMS_MIN_RESTRUCT_SURF = 0.20
 _CORE_RMS_MIN_RESTRUCT_GAS = 0.18
 _ADS_HOP_MIN_REPOS = 0.32
 
+# Shared surface/adsorbate hop-bucket multipliers (used by transition_state_io & transition_state_run).
+PAIR_SCORE_SURF_ADS_D_COV_FLOOR: float = 1.5
+PAIR_HOP_BUCKET_SURF_ADS_MIN_MULT: float = 0.55
+PAIR_HOP_BUCKET_SURF_ADS_MAX_MULT: float = 1.90
+PAIR_HOP_BUCKET_CLUSTER_ANY_MAX_MULT: float = 1.35
+PAIR_HOP_BUCKET_REPOS_MAX_MULT: float = 1.25
+
 
 def resolve_max_endpoint_mismatch(
     max_endpoint_mismatch: float | str | None,
@@ -52,6 +60,11 @@ def resolve_max_endpoint_mismatch(
     if max_endpoint_mismatch is None:
         return None
     if not is_auto_sentinel(max_endpoint_mismatch):
+        validate_positive(
+            "max_endpoint_mismatch",
+            cast(float, max_endpoint_mismatch),
+            strict=False,
+        )
         return float(max_endpoint_mismatch)
     d_cov = mean_covalent_bond_length(symbols or ())
     eff_mode = effective_cluster_adsorbate_target_mode(
@@ -81,20 +94,6 @@ def resolve_max_endpoint_mismatch(
     return float(_MISMATCH_SLAB_HOP_MULT * max(d_cov, _MISMATCH_SLAB_D_COV_FLOOR))
 
 
-def targeted_max_endpoint_mismatch_default(
-    *,
-    target_mode: str | None = "any",
-    freeze_core_geometry: bool = False,
-) -> str | None:
-    """Return ``'auto'`` targeted ``max_endpoint_mismatch`` sentinel, or ``None`` for ``'any'``."""
-    eff_mode = effective_cluster_adsorbate_target_mode(
-        target_mode, freeze_core_geometry=freeze_core_geometry
-    )
-    if eff_mode in {"adsorbate_repositioning", "nanoparticle_restructuring"}:
-        return "auto"
-    return None
-
-
 def resolve_pair_selection_gates(
     *,
     surface_aware: bool,
@@ -120,19 +119,22 @@ def resolve_pair_selection_gates(
         target_mode, freeze_core_geometry=freeze_core_geometry
     )
 
-    def _res(raw: float | str | None, auto_val: float | None) -> float | None:
+    def _res(
+        name: str, raw: float | str | None, auto_val: float | None
+    ) -> float | None:
         if raw is None:
             return None
         if is_auto_sentinel(raw):
             return auto_val
+        validate_positive(name, raw, strict=False)  # type: ignore[arg-type]
         return float(raw)
 
     if not adsorbate_aware:
         return (
-            _res(pair_core_rms_min, None),
-            _res(pair_core_rms_max, None),
-            _res(pair_ads_hop_min, None),
-            _res(pair_ads_hop_max, None),
+            _res("pair_core_rms_min", pair_core_rms_min, None),
+            _res("pair_core_rms_max", pair_core_rms_max, None),
+            _res("pair_ads_hop_min", pair_ads_hop_min, None),
+            _res("pair_ads_hop_max", pair_ads_hop_max, None),
         )
 
     default_core_max = (
@@ -161,10 +163,10 @@ def resolve_pair_selection_gates(
         auto_ads_min = None
 
     return (
-        _res(pair_core_rms_min, auto_core_min),
-        _res(pair_core_rms_max, auto_core_max),
-        _res(pair_ads_hop_min, auto_ads_min),
-        _res(pair_ads_hop_max, None),
+        _res("pair_core_rms_min", pair_core_rms_min, auto_core_min),
+        _res("pair_core_rms_max", pair_core_rms_max, auto_core_max),
+        _res("pair_ads_hop_min", pair_ads_hop_min, auto_ads_min),
+        _res("pair_ads_hop_max", pair_ads_hop_max, None),
     )
 
 
@@ -185,6 +187,10 @@ def pair_selection_param_defaults(
         "pair_score_cum_scale": "auto",
         "pair_score_mismatch_scale": "auto",
         "pair_score_core_rms_scale": "auto",
+        "pair_core_rms_min": None,
+        "pair_core_rms_max": None,
+        "pair_ads_hop_min": None,
+        "pair_ads_hop_max": None,
     }
     if not adsorbate_aware:
         return {
@@ -193,7 +199,6 @@ def pair_selection_param_defaults(
             "pair_score_w_distinct": 0.30,
             "pair_score_w_mismatch": 0.25,
             "pair_score_w_core": 0.0,
-            "pair_core_rms_max": None,
         }
 
     eff_mode = effective_cluster_adsorbate_target_mode(
@@ -206,10 +211,8 @@ def pair_selection_param_defaults(
             "pair_score_w_distinct": 0.25,
             "pair_score_w_mismatch": 0.20,
             "pair_score_w_core": 0.40,
-            "pair_core_rms_min": None,
             "pair_core_rms_max": "auto",
             "pair_ads_hop_min": "auto",
-            "pair_ads_hop_max": None,
         }
     if eff_mode == "nanoparticle_restructuring":
         return {
@@ -220,8 +223,6 @@ def pair_selection_param_defaults(
             "pair_score_w_core": 0.40,
             "pair_core_rms_min": "auto",
             "pair_core_rms_max": "auto",
-            "pair_ads_hop_min": None,
-            "pair_ads_hop_max": None,
         }
     return {
         **base_scales,

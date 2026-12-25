@@ -19,12 +19,9 @@ from scgo.ase_ga_patches._slab_clash import (
     mobile_self_clash_arrays,
     mobile_too_close_no_copy,
     mobile_too_close_tagged,
+    unwrap_ga_mobile_pbc,
 )
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-    unwrap_mobile_cluster_pbc,
-)
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
     get_covalent_radius,
     get_covalent_radius_by_z,
@@ -43,6 +40,8 @@ from scgo.initialization.steric_scoring import (
     steric_deficit as _steric_deficit,
     steric_deficit_two_sets as _steric_deficit_two_sets,
 )
+from scgo.surface.layers import slab_exposed_top_layer_indices
+from scgo.symmetry.operators import preserve_mutant_symmetry
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -52,18 +51,58 @@ from scgo.system_types.connectivity_factor import (
     pair_bond_threshold,
 )
 from scgo.system_types.policy import SystemPolicy, SystemType, get_system_policy
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import (
-    BoundedLRUCache,
     append_unique_unit_vector as _append_unique_unit_vector,
     find_mic_fast,
     in_plane_mic_distance_sq,
     mic_displacement,
     pairwise_distances as _geom_pairwise_distances,
     random_unit_vector as _random_unit_vector,
+    triu_indices_cached,
 )
+from scgo.utils.helpers import copy_atoms, get_composition_counts
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
 _CONNECTIVITY_CHECKED_KEY = "_scgo_connectivity_checked"
+
+_PARENT_DB_SCORE_KEYS: frozenset[str] = frozenset(
+    {
+        "raw_score",
+        "potential_energy",
+        "fitness",
+        "fitness_strategy",
+        "final_id",
+        "relaxed",
+        "queued",
+        "gaid",
+        "final_unique_minimum",
+        "final_rank",
+        "final_written",
+        "systems_row_id",
+        "origin",
+        "generation",
+        "ga_eligible",
+        "ga_ineligible_reason",
+        "non_finite_energy",
+        "relaxation_steps",
+        "final_fmax",
+        "relax_converged",
+        "mutation_operator",
+        "extinct",
+    }
+)
+
+_EPHEMERAL_PARENT_INFO_KEYS: tuple[str, ...] = (
+    "confid",
+    "relax_id",
+    "looks_like",
+    "n_paired",
+    "scgo_validation_complete",
+    "_scgo_cached_diversity_fitness",
+    "_scgo_entered_unique",
+    _CONNECTIVITY_CHECKED_KEY,
+)
 
 __all__ = [
     "DEFAULT_LOCAL_RELIEF_MARGIN",
@@ -71,12 +110,13 @@ __all__ = [
     "DEFAULT_PROJECTION_MARGIN",
     "DEFAULT_PROJECTION_MAX_STEPS",
     "DEFAULT_RESCUE_MAX_STEPS",
+    "DEFAULT_SOFT_RELIEF_MAX_STEPS",
     "MAX_PROJECTABLE_BLMIN_COV_MULTIPLE",
     "IDENTITY_ATOL",
     "MutationOperator",
     "_CONNECTIVITY_CHECKED_KEY",
+    "_EPHEMERAL_PARENT_INFO_KEYS",
     "_MutationContext",
-    "_accept_connected_candidate",
     "_accept_connected_kwargs",
     "_analytical_axis_clearance_shift",
     "_append_unique_unit_vector",
@@ -85,8 +125,10 @@ __all__ = [
     "_ensure_rng",
     "_expand_atomic_tag_zero",
     "_filter_unique_tags",
+    "_finalize_mutant",
     "_geometry_candidate_directions",
     "_get_cached_slab_clash_checker",
+    "_get_slab_top_layer",
     "_mobile_clashes",
     "mobile_is_connected",
     "_mobile_self_clashes",
@@ -106,9 +148,11 @@ __all__ = [
     "is_blmin_projectable",
     "iter_budgeted_candidates",
     "lift_positions_clear_of_slab",
+    "moved_past_identity",
     "project_steric_and_connectivity",
     "seat_positions_onto_slab",
     "split_slab_and_mobile",
+    "strip_parent_db_tags",
     "swap_tag_group_centroids",
 ]
 
@@ -117,6 +161,7 @@ IDENTITY_ATOL = 1e-8
 MAX_PROJECTABLE_BLMIN_COV_MULTIPLE: float = 1.5
 DEFAULT_PROJECTION_MAX_STEPS: int = 12
 DEFAULT_RESCUE_MAX_STEPS: int = 10
+DEFAULT_SOFT_RELIEF_MAX_STEPS: int = 8
 DEFAULT_LOCAL_RELIEF_MAX_STEPS: int = 6
 DEFAULT_PROJECTION_MARGIN: float = 0.02
 DEFAULT_LOCAL_RELIEF_MARGIN: float = 0.015
@@ -125,9 +170,134 @@ _SLAB_CACHE_MAX = 32
 _SLAB_CLASH_CHECKER_CACHE: BoundedLRUCache[tuple[Any, ...], SlabClashChecker] = (
     BoundedLRUCache(_SLAB_CACHE_MAX)
 )
-_SLAB_TOP_LAYER_CACHE: BoundedLRUCache[
-    tuple[Any, ...], tuple[np.ndarray, list[str], np.ndarray]
-] = BoundedLRUCache(_SLAB_CACHE_MAX)
+
+
+def moved_past_identity(
+    parent_pos: np.ndarray,
+    mutant_pos: np.ndarray,
+    *,
+    cell: Any = None,
+    pbc: Any = None,
+    atol: float = IDENTITY_ATOL,
+) -> bool:
+    """Return True iff *mutant_pos* is finite and differs from *parent_pos* past *atol* (MIC-aware)."""
+    p = np.asarray(parent_pos, dtype=float)
+    m = np.asarray(mutant_pos, dtype=float)
+    if p.shape != m.shape:
+        return bool(np.all(np.isfinite(m)))
+    if not (np.all(np.isfinite(p)) and np.all(np.isfinite(m))):
+        return False
+    if p.size == 0:
+        return False
+    delta = m - p
+    if cell is not None and pbc is not None and bool(np.any(pbc)):
+        _, disp = find_mic_fast(delta, cell, pbc)
+        return bool(disp.size > 0 and float(np.max(disp)) > atol)
+    return bool(float(np.max(np.linalg.norm(delta, axis=1))) > atol)
+
+
+def strip_parent_db_tags(atoms: Atoms, *, parent_confid: object | None = None) -> None:
+    """Remove stale parent DB/score/ephemeral cache tags from a newly proposed child or trial."""
+    atoms.calc = None
+    for key in _EPHEMERAL_PARENT_INFO_KEYS:
+        atoms.info.pop(key, None)
+    kvp = atoms.info.get("key_value_pairs")
+    if isinstance(kvp, dict):
+        for key in _PARENT_DB_SCORE_KEYS:
+            kvp.pop(key, None)
+    data = atoms.info.get("data")
+    if isinstance(data, dict):
+        data.pop("parents", None)
+    if parent_confid is not None:
+        if not isinstance(data, dict):
+            data = {}
+            atoms.info["data"] = data
+        data["parents"] = [parent_confid]
+
+
+def _finalize_mutant(
+    creator: Any,
+    parent: Atoms,
+    mutant: Any,
+    description: str,
+) -> tuple[Atoms | None, str]:
+    """Finalize a mutated ``Atoms`` object into a new individual.
+
+    Enforces atom-count + stoichiometry integrity, declines non-finite,
+    identity, or newly disconnected mobile geometries, applies symmetry
+    preservation, and stamps fresh GA metadata without aliasing parent dicts.
+    """
+    if mutant is None:
+        return mutant, description
+
+    if not isinstance(mutant, Atoms):
+        raise SCGOValidationError(
+            f"{getattr(creator, 'descriptor', type(creator).__name__)} produced a "
+            f"non-Atoms mutant ({type(mutant).__name__})."
+        )
+    if len(mutant) != len(parent):
+        raise SCGOValidationError(
+            f"{getattr(creator, 'descriptor', type(creator).__name__)} changed atom "
+            f"count: {len(mutant)} vs {len(parent)}."
+        )
+    mutant_counts = get_composition_counts(mutant.get_chemical_symbols())
+    parent_counts = get_composition_counts(parent.get_chemical_symbols())
+    if mutant_counts != parent_counts:
+        raise SCGOValidationError(
+            f"{getattr(creator, 'descriptor', type(creator).__name__)} changed "
+            f"stoichiometry: {dict(mutant_counts)} vs {dict(parent_counts)}."
+        )
+    if not np.all(np.isfinite(mutant.get_positions())):
+        return None, description
+    connectivity_prechecked = bool(mutant.info.pop(_CONNECTIVITY_CHECKED_KEY, False))
+    detached = copy_atoms(mutant)
+    strip_parent_db_tags(detached)
+    raw_kvp = detached.info.get("key_value_pairs")
+    cleaned_kvp: dict[str, Any] = dict(raw_kvp) if isinstance(raw_kvp, dict) else {}
+    cleaned_kvp["extinct"] = 0
+    detached.info["key_value_pairs"] = cleaned_kvp
+    detached.info["data"] = {}
+    pre_sym_pos = detached.get_positions()
+    mutant = preserve_mutant_symmetry(detached, creator=creator)
+    if mutant is None:
+        return None, description
+
+    mutant_pos = mutant.get_positions()
+    if not moved_past_identity(
+        parent.get_positions(),
+        mutant_pos,
+        cell=mutant.get_cell(),
+        pbc=mutant.get_pbc(),
+    ):
+        return None, description
+
+    symmetry_modified_pos = not np.array_equal(mutant_pos, pre_sym_pos)
+    n_top = getattr(creator, "n_top", None)
+    n_mobile = len(mutant) if n_top is None else int(n_top)
+    if (
+        n_mobile > 0
+        and not getattr(creator, "allow_disconnected_mobile", False)
+        and (not connectivity_prechecked or symmetry_modified_pos)
+    ):
+        mobile = mutant[len(mutant) - n_mobile :]
+        policy = getattr(creator, "_policy", None)
+        use_mic = bool(getattr(policy, "uses_surface", False))
+        if not preserves_mobile_connectivity(
+            parent[len(parent) - n_mobile :],
+            mobile,
+            use_mic=use_mic,
+            connectivity_factor=resolve_op_connectivity_factor(creator),
+        ):
+            return None, description
+
+    preserved_kvp = dict(mutant.info.get("key_value_pairs") or {})
+    indi = creator.initialize_individual(parent, mutant)
+    if preserved_kvp:
+        indi.info.setdefault("key_value_pairs", {}).update(preserved_kvp)
+    indi.info["key_value_pairs"]["extinct"] = 0
+    indi.info["data"]["parents"] = [parent.info.get("confid")]
+
+    return creator.finalize_individual(indi), description
 
 
 def _expand_atomic_tag_zero(tags: np.ndarray) -> np.ndarray:
@@ -156,30 +326,18 @@ def _get_cached_slab_clash_checker(slab: Atoms, blmin: dict) -> SlabClashChecker
     return _SLAB_CLASH_CHECKER_CACHE.put(key, checker)
 
 
-def _get_cached_slab_top_layer(
+def _get_slab_top_layer(
     slab: Atoms, axis: int
 ) -> tuple[np.ndarray, list[str], np.ndarray] | None:
-    from scgo.surface.layers import slab_exposed_top_layer_indices
-
-    pos = np.ascontiguousarray(slab.get_positions(), dtype=np.float64)
-    nums = np.ascontiguousarray(slab.get_atomic_numbers(), dtype=np.int32)
-    cell = np.ascontiguousarray(slab.cell.array, dtype=np.float64)
-    pbc = tuple(bool(x) for x in slab.get_pbc())
-    key = (pos.shape, pos.tobytes(), nums.tobytes(), cell.tobytes(), pbc, int(axis))
-    cached = _SLAB_TOP_LAYER_CACHE.get(key)
-    if cached is not None:
-        return cached
     top_idx = slab_exposed_top_layer_indices(slab, axis)
     if not top_idx:
         return None
+    pos = slab.get_positions()
     slab_syms = slab.get_chemical_symbols()
-    top_pos = pos[top_idx].copy()
+    top_pos = pos[top_idx]
     top_syms = [slab_syms[j] for j in top_idx]
     r_top = np.array([get_covalent_radius(s) for s in top_syms], dtype=float)
-    top_pos.setflags(write=False)
-    r_top.setflags(write=False)
-    entry = (top_pos, top_syms, r_top)
-    return _SLAB_TOP_LAYER_CACHE.put(key, entry)
+    return top_pos, top_syms, r_top
 
 
 def is_blmin_projectable(
@@ -322,9 +480,6 @@ class MutationOperator(OffspringCreator):
         raise NotImplementedError
 
     def get_new_individual(self, parents: Sequence[Atoms]) -> tuple[Atoms | None, str]:
-        # _finalize imports helpers from this module, so the import stays local.
-        from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
-
         parent = parents[0]
         mutant = self.mutate(parent)
         return _finalize_mutant(
@@ -434,12 +589,13 @@ def _pca_sorted_eigenvectors(
     centered: np.ndarray, *, descending: bool = False
 ) -> list[np.ndarray]:
     """Return PCA eigenvectors of *centered* coords, sorted by eigenvalue."""
+    dim = centered.shape[1] if centered.ndim == 2 else 3
     covariance = np.dot(centered.T, centered)
     try:
         eigenvalues, eigenvectors = np.linalg.eigh(covariance)
     except np.linalg.LinAlgError:
-        eye = np.eye(3, dtype=float)
-        return [eye[:, i] for i in range(3)]
+        eye = np.eye(dim, dtype=float)
+        return [eye[:, i] for i in range(dim)]
     order = np.argsort(eigenvalues)
     if descending:
         order = order[::-1]
@@ -1017,46 +1173,6 @@ def _accept_connected_kwargs(operator: Any, slab: Atoms) -> dict[str, Any]:
     }
 
 
-def _accept_connected_candidate(
-    parent_mobile: Atoms,
-    candidate_mobile: Atoms,
-    *,
-    blmin: Any,
-    slab: Atoms,
-    test_dist_to_slab: bool,
-    use_tags: bool,
-    use_mic: bool,
-    check_connectivity: bool = True,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    system_type: SystemType = "gas_cluster",
-    split_tag_zero: bool = True,
-) -> Atoms | None:
-    """Accept ``candidate_mobile`` when it is clash-free and stays connected.
-
-    A disconnected candidate is declined. Callers that want a repair do that
-    once, outside this check, so a fragment pull cannot silently undo the move.
-    """
-    if _mobile_clashes(
-        candidate_mobile,
-        blmin=blmin,
-        slab=slab,
-        test_dist_to_slab=test_dist_to_slab,
-        use_tags=use_tags,
-        system_type=system_type,
-        split_tag_zero=split_tag_zero,
-    ):
-        return None
-    if not check_connectivity or preserves_mobile_connectivity(
-        parent_mobile,
-        candidate_mobile,
-        use_mic=use_mic,
-        connectivity_factor=connectivity_factor,
-    ):
-        return candidate_mobile
-    return None
-
-
 def _pair_separation_vectors(
     vectors: np.ndarray,
     cell,
@@ -1093,13 +1209,12 @@ def _prepare_unwrapped_mobile(
     if not only_when_pbc or has_pbc:
         work = top.copy()
         work.set_constraint()
-        if gather_tags and (operator.use_tags or has_pbc):
-            gather_atoms_by_tag(
-                work,
-                skip_tag=periodic_sheet_tag_to_skip(operator.system_type),
-            )
-        if unwrap_pbc and has_pbc and not operator._policy.slab_is_search_target:
-            unwrap_mobile_cluster_pbc(work)
+        unwrap_ga_mobile_pbc(
+            work,
+            operator.system_type,
+            gather_tags=gather_tags and (operator.use_tags or has_pbc),
+            unwrap_cluster=unwrap_pbc,
+        )
         return slab, work, n_mobile
     return slab, top, n_mobile
 
@@ -1210,7 +1325,7 @@ class _MutationContext:
             return None
         if self._top_slab_bond_cache is not None and self._top_slab_bond_axis == axis:
             return self._top_slab_bond_cache
-        top_layer_info = _get_cached_slab_top_layer(self.slab, axis)
+        top_layer_info = _get_slab_top_layer(self.slab, axis)
         if top_layer_info is None:
             return None
         _top_pos, top_syms, r_top = top_layer_info
@@ -1255,35 +1370,13 @@ class _MutationContext:
     def preserves_connectivity_pos(self, pos: np.ndarray) -> bool:
         if not self.check_connectivity:
             return True
-        if preserves_mobile_connectivity is _ORIGINAL_PRESERVES_CONNECTIVITY:
-            return self.is_connected_pos(pos) or not self.parent_is_connected()
-        cand = Atoms(
-            self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
-        )
-        return preserves_mobile_connectivity(
-            self.parent_mobile,
-            cand,
-            use_mic=self.use_mic,
-            connectivity_factor=self.cf,
-        )
+        return self.is_connected_pos(pos) or not self.parent_is_connected()
 
     def self_clashes_pos(
         self, pos: np.ndarray, *, already_gathered: bool = False
     ) -> bool:
         if not self.blmin or len(pos) < 2:
             return False
-        if _mobile_self_clashes is not _ORIGINAL_MOBILE_SELF_CLASHES:
-            cand = Atoms(
-                self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
-            )
-            return _mobile_self_clashes(
-                cand,
-                blmin=self.blmin,
-                use_tags=self.use_tags,
-                system_type=self.system_type,
-                split_tag_zero=self.split_tag_zero,
-                already_gathered=already_gathered,
-            )
         if self.use_tags and not already_gathered and bool(np.any(self.pbc)):
             cand = Atoms(
                 self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
@@ -1318,22 +1411,9 @@ class _MutationContext:
     def mobile_clashes_pos(
         self, pos: np.ndarray, *, already_gathered: bool = False
     ) -> bool:
-        if _mobile_clashes is _ORIGINAL_MOBILE_CLASHES:
-            return self.self_clashes_pos(
-                pos, already_gathered=already_gathered
-            ) or self.slab_clashes_pos(pos)
-        cand = Atoms(
-            self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
-        )
-        return _mobile_clashes(
-            cand,
-            blmin=self.blmin,
-            slab=self.slab,
-            test_dist_to_slab=self.test_dist_to_slab,
-            use_tags=self.use_tags,
-            system_type=self.system_type,
-            split_tag_zero=self.split_tag_zero,
-        )
+        return self.self_clashes_pos(
+            pos, already_gathered=already_gathered
+        ) or self.slab_clashes_pos(pos)
 
     def classify_pos(
         self, pos: np.ndarray, *, already_gathered: bool = False
@@ -1439,11 +1519,9 @@ def _rescue_best_candidate(
     surface_mode: Literal["seat", "lift", "none"] = "seat",
     try_fast_reconnect: bool = True,
     check_connectivity_proj: bool = True,
-    require_projectable: bool = True,
     already_gathered: bool = False,
     reconnect_fn: Any = None,
     project_fn: Any = None,
-    accept_fn: Any = None,
 ) -> Atoms | None:
     """Lazily rank failed trial positions and run one bounded steric/connectivity rescue."""
     if not failed_candidates:
@@ -1494,15 +1572,6 @@ def _rescue_best_candidate(
         project_fn if project_fn is not None else project_steric_and_connectivity
     )
 
-    def _run_accept(cand_atoms: Atoms) -> Atoms | None:
-        if accept_fn is not None and accept_fn is not _ORIGINAL_ACCEPT_CANDIDATE:
-            return accept_fn(
-                parent, cand_atoms, **_accept_connected_kwargs(ctx.operator, slab)
-            )
-        return ctx.accept_pos(
-            cand_atoms.get_positions(), already_gathered=already_gathered
-        )
-
     if try_fast_reconnect and not best_has_clash:
         cand = Atoms(num, positions=best_pos, cell=cell, pbc=pbc, tags=tags)
         reconnected = do_reconnect(
@@ -1529,13 +1598,13 @@ def _rescue_best_candidate(
                 ),
                 apply_constraint=False,
             )
-        accepted = _run_accept(reconnected)
+        accepted = ctx.accept_pos(
+            reconnected.get_positions(), already_gathered=already_gathered
+        )
         if accepted is not None:
             return accepted
 
-    if (require_projectable or ctx.blmin) and not ctx.is_projectable(
-        check_connectivity=check_connectivity_proj
-    ):
+    if ctx.blmin and not ctx.is_projectable(check_connectivity=check_connectivity_proj):
         return None
 
     repaired_pos = do_project(
@@ -1580,10 +1649,9 @@ def _rescue_best_candidate(
             movable_mask=movable_mask,
             mode="lift",
         )
-    if np.allclose(repaired_pos, parent_pos, rtol=0.0, atol=IDENTITY_ATOL):
+    if not moved_past_identity(parent_pos, repaired_pos, cell=cell, pbc=pbc):
         return None
-    repaired = Atoms(num, positions=repaired_pos, cell=cell, pbc=pbc, tags=tags)
-    return _run_accept(repaired)
+    return ctx.accept_pos(repaired_pos, already_gathered=already_gathered)
 
 
 def _try_swap_with_local_relief(
@@ -1741,7 +1809,7 @@ def seat_positions_onto_slab(
     if not bool(np.any(mask)):
         return out
 
-    top_layer_info = _get_cached_slab_top_layer(slab, axis)
+    top_layer_info = _get_slab_top_layer(slab, axis)
     if top_layer_info is not None:
         top_pos, top_syms, r_top = top_layer_info
         if top_bond_thresh is not None:
@@ -1848,6 +1916,9 @@ def project_steric_and_connectivity(
         if has_blmin and blmin is not None
         else np.zeros((n_mobile, n_mobile), dtype=float)
     )
+    mov_idx = np.flatnonzero(mov_mask)
+    axis = int(surface_normal_axis)
+    pos_origin = pos.copy()
     check_slab = bool(
         has_blmin
         and blmin is not None
@@ -1857,22 +1928,36 @@ def project_steric_and_connectivity(
     )
     if check_slab and slab is not None and blmin is not None:
         slab_pos = slab.get_positions()
-        req_cross = blmin_matrix(num_arr, blmin, slab.get_atomic_numbers())
+        req_cross_mov = blmin_matrix(num_arr[mov_idx], blmin, slab.get_atomic_numbers())
+        slab_pbc_axis = bool(pbc[axis]) if pbc is not None else False
+        if not slab_pbc_axis and disp_cap > 0.0 and req_cross_mov.size > 0:
+            max_req_cross = float(np.max(req_cross_mov))
+            mob_z = pos_origin[mov_idx, axis]
+            z_lo = float(np.min(mob_z)) - disp_cap - max_req_cross - 1e-6
+            z_hi = float(np.max(mob_z)) + disp_cap + max_req_cross + 1e-6
+            near_slab = (slab_pos[:, axis] >= z_lo) & (slab_pos[:, axis] <= z_hi)
+            if bool(np.any(near_slab)):
+                slab_pos = slab_pos[near_slab]
+                req_cross_mov = req_cross_mov[:, near_slab]
+            else:
+                check_slab = False
+                slab_pos = np.zeros((0, 3), dtype=float)
+                req_cross_mov = np.zeros((len(mov_idx), 0), dtype=float)
     else:
         slab_pos = np.zeros((0, 3), dtype=float)
-        req_cross = np.zeros((n_mobile, 0), dtype=float)
+        req_cross_mov = np.zeros((len(mov_idx), 0), dtype=float)
 
     outward_normal = np.zeros(3, dtype=float)
-    outward_normal[int(surface_normal_axis)] = 1.0
+    outward_normal[axis] = 1.0
     local_rng = _ensure_rng(rng)
 
-    iu_all, ju_all = np.triu_indices(n_mobile, k=1)
+    iu_all, ju_all = triu_indices_cached(n_mobile)
+    keep_pairs = mov_mask[iu_all] | mov_mask[ju_all]
     if use_tags:
-        keep_pairs = tag_arr[iu_all] != tag_arr[ju_all]
-        iu_all = iu_all[keep_pairs]
-        ju_all = ju_all[keep_pairs]
+        keep_pairs = keep_pairs & (tag_arr[iu_all] != tag_arr[ju_all])
+    iu_all = iu_all[keep_pairs]
+    ju_all = ju_all[keep_pairs]
 
-    pos_origin = pos.copy()
     steps = max(1, int(max_steps))
 
     def _unit_dirs(
@@ -1917,7 +2002,7 @@ def project_steric_and_connectivity(
                 pos[ju_all] - pos[iu_all], cell, pbc, eff_mic
             )
             req = req_matrix[iu_all, ju_all]
-            clash = (dists + 1e-12 < req) & (mov_mask[iu_all] | mov_mask[ju_all])
+            clash = dists + 1e-12 < req
             if np.any(clash):
                 moved = True
                 ci, cj, cd = iu_all[clash], ju_all[clash], dists[clash]
@@ -1943,9 +2028,9 @@ def project_steric_and_connectivity(
 
         if check_slab:
             vecs_s, dists_s = _pair_separation_vectors(
-                pos[:, None, :] - slab_pos[None, :, :], cell, pbc, eff_mic
+                pos[mov_idx, None, :] - slab_pos[None, :, :], cell, pbc, eff_mic
             )
-            clash_s = (dists_s + 1e-12 < req_cross) & mov_mask[:, None]
+            clash_s = dists_s + 1e-12 < req_cross_mov
             if np.any(clash_s):
                 moved = True
                 ii, jj = np.nonzero(clash_s)
@@ -1953,8 +2038,8 @@ def project_steric_and_connectivity(
                 dirs_s = _unit_dirs(vecs_s[ii, jj], cd_s, use_outward=True)
                 _add_shifts(
                     displacements,
-                    ii,
-                    (req_cross[ii, jj] - cd_s + float(margin))[:, None] * dirs_s,
+                    mov_idx[ii],
+                    (req_cross_mov[ii, jj] - cd_s + float(margin))[:, None] * dirs_s,
                 )
 
         if moved:
@@ -1989,9 +2074,3 @@ def project_steric_and_connectivity(
                 break
 
     return pos
-
-
-_ORIGINAL_PRESERVES_CONNECTIVITY = preserves_mobile_connectivity
-_ORIGINAL_MOBILE_CLASHES = _mobile_clashes
-_ORIGINAL_MOBILE_SELF_CLASHES = _mobile_self_clashes
-_ORIGINAL_ACCEPT_CANDIDATE = _accept_connected_candidate

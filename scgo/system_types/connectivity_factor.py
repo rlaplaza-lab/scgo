@@ -93,14 +93,9 @@ class NormalizedConnectivityFactor:
                 raise SCGOValidationError(
                     f"element_items key must be a chemical element symbol, got {sym!r}."
                 )
-            _validate_element_symbol(sym, context=f"element_items[{sym!r}]")
-            val = _validate_positive_factor(f"element_items[{sym!r}]", raw_val)
-            if sym in element_dict and element_dict[sym] != val:
-                raise SCGOValidationError(
-                    f"element_items has conflicting values for {sym!r}: "
-                    f"{element_dict[sym]} vs {val}."
-                )
-            element_dict[sym] = val
+            _record_element_entry(
+                element_dict, sym, raw_val, context_prefix="element_items"
+            )
 
         pair_dict: dict[PairKey, float] = {}
         for pair_entry in self.pair_items:
@@ -114,15 +109,9 @@ class NormalizedConnectivityFactor:
                 raise SCGOValidationError(
                     f"pair_items key must be a (sym_a, sym_b) tuple, got {raw_pair!r}."
                 )
-            _validate_element_symbol(pair[0], context=f"pair_items[{raw_pair!r}]")
-            _validate_element_symbol(pair[1], context=f"pair_items[{raw_pair!r}]")
-            val = _validate_positive_factor(f"pair_items[{raw_pair!r}]", raw_val)
-            if pair in pair_dict and pair_dict[pair] != val:
-                raise SCGOValidationError(
-                    f"pair_items has conflicting values for pair {pair[0]}-{pair[1]}: "
-                    f"{pair_dict[pair]} vs {val}."
-                )
-            pair_dict[pair] = val
+            _record_pair_entry(
+                pair_dict, pair, raw_pair, raw_val, context_prefix="pair_items"
+            )
 
         object.__setattr__(self, "element_items", tuple(sorted(element_dict.items())))
         object.__setattr__(self, "pair_items", tuple(sorted(pair_dict.items())))
@@ -189,21 +178,63 @@ def _parse_pair_key(key: object) -> PairKey | None:
 
 
 def _validate_positive_factor(name: str, value: object) -> float:
-    if isinstance(value, (bool, np.bool_)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
         raise SCGOValidationError(
             f"connectivity_factor {name} must be a positive number, got {value!r}"
         )
-    try:
-        f = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as e:
-        raise SCGOValidationError(
-            f"connectivity_factor {name} must be a positive number, got {value!r}"
-        ) from e
+    f = float(value)
     if not np.isfinite(f) or f <= 0.0:
         raise SCGOValidationError(
             f"connectivity_factor {name} must be a positive finite number, got {f}"
         )
     return f
+
+
+def _record_element_entry(
+    element_dict: dict[str, float],
+    sym: str,
+    raw_val: object,
+    *,
+    context_prefix: str,
+) -> None:
+    label = f"{context_prefix}[{sym!r}]"
+    _validate_element_symbol(sym, context=label)
+    val = _validate_positive_factor(label, raw_val)
+    if sym in element_dict and element_dict[sym] != val:
+        raise SCGOValidationError(
+            f"{context_prefix} has conflicting values for {sym!r}: "
+            f"{element_dict[sym]} vs {val}."
+        )
+    element_dict[sym] = val
+
+
+def _record_pair_entry(
+    pair_dict: dict[PairKey, float],
+    pair: PairKey,
+    raw_key: object,
+    raw_val: object,
+    *,
+    context_prefix: str,
+) -> None:
+    label = f"{context_prefix}[{raw_key!r}]"
+    _validate_element_symbol(pair[0], context=label)
+    _validate_element_symbol(pair[1], context=label)
+    val = _validate_positive_factor(label, raw_val)
+    if pair in pair_dict and pair_dict[pair] != val:
+        raise SCGOValidationError(
+            f"{context_prefix} has conflicting values for pair {pair[0]}-{pair[1]}: "
+            f"{pair_dict[pair]} vs {val}."
+        )
+    pair_dict[pair] = val
+
+
+_DEFAULT_CONNECTIVITY_FACTOR: NormalizedConnectivityFactor = (
+    NormalizedConnectivityFactor._from_validated(
+        global_factor=float(CONNECTIVITY_FACTOR),
+        element_dict={},
+        pair_dict={},
+    )
+)
 
 
 def normalize_connectivity_factor(
@@ -218,11 +249,7 @@ def normalize_connectivity_factor(
     if isinstance(spec, NormalizedConnectivityFactor):
         return spec
     if spec is None:
-        return NormalizedConnectivityFactor(
-            global_factor=float(CONNECTIVITY_FACTOR),
-            element_items=(),
-            pair_items=(),
-        )
+        return _DEFAULT_CONNECTIVITY_FACTOR
     if isinstance(spec, (bool, np.bool_)):
         raise SCGOValidationError(
             f"{name} must be a float or a mapping, got {type(spec).__name__}"
@@ -245,19 +272,10 @@ def normalize_connectivity_factor(
     for key, raw in spec.items():
         pair = _parse_pair_key(key)
         if pair is not None:
-            _validate_element_symbol(pair[0], context=f"{name}[{key!r}]")
-            _validate_element_symbol(pair[1], context=f"{name}[{key!r}]")
-            val = _validate_positive_factor(f"{name}[{key!r}]", raw)
-            if pair in pair_factors and pair_factors[pair] != val:
-                raise SCGOValidationError(
-                    f"{name} has conflicting values for pair {pair[0]}-{pair[1]}: "
-                    f"{pair_factors[pair]} vs {val}"
-                )
-            pair_factors[pair] = val
+            _record_pair_entry(pair_factors, pair, key, raw, context_prefix=name)
             continue
         if isinstance(key, str) and key and "-" not in key:
-            _validate_element_symbol(key, context=f"{name}[{key!r}]")
-            element_factors[key] = _validate_positive_factor(f"{name}[{key!r}]", raw)
+            _record_element_entry(element_factors, key, raw, context_prefix=name)
             continue
         raise SCGOValidationError(
             f"{name} key {key!r} must be an element symbol (e.g. 'Pt') or a "

@@ -12,11 +12,11 @@ from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
 from scgo.algorithms.ga_common import (
+    collect_run_minima,
     setup_diversity_scorer,
     slab_ga_metadata_extras,
     validate_structure_for_ga_storage,
 )
-from scgo.algorithms.result_collection import collect_run_minima
 from scgo.constants import DEFAULT_VDW_STACKING_SCALE
 from scgo.database import close_data_connection, setup_database
 from scgo.initialization.atomic_radii import build_blmin_from_zs, pair_vdw_threshold
@@ -668,3 +668,32 @@ def test_slab_ga_metadata_extras_and_set_tags(pt_slab_small: Atoms) -> None:
         get_tag(combined, "slab_chemical_symbols_json") == slab.get_chemical_symbols()
     )
     assert get_tag(combined, "run_id") == "run_test"
+
+
+def test_in_plane_slide_max_displacement_honors_explicit_small_cap() -> None:
+    """Explicit in_plane_slide_max_displacement overrides the 10 Å auto default."""
+    from scgo.algorithms.ga_common import create_mutation_operators
+
+    blmin = {(78, 78): 1.9}
+    ops_default, names_default = create_mutation_operators(
+        ["Pt", "Pt", "Pt"],
+        n_to_optimize=3,
+        blmin=blmin,
+        rng=np.random.default_rng(0),
+        system_type="surface_cluster",
+        n_slab=4,
+    )
+    assert ops_default[names_default["in_plane_slide"]].max_displacement >= 10.0
+
+    ops_capped, names_capped = create_mutation_operators(
+        ["Pt", "Pt", "Pt"],
+        n_to_optimize=3,
+        blmin=blmin,
+        rng=np.random.default_rng(0),
+        system_type="surface_cluster",
+        n_slab=4,
+        in_plane_slide_max_displacement=2.5,
+    )
+    assert ops_capped[names_capped["in_plane_slide"]].max_displacement == pytest.approx(
+        2.5
+    )

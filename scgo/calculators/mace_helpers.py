@@ -34,6 +34,7 @@ from scgo.calculators.inner_calculator import (
 from scgo.calculators.torch_device import (
     normalize_torch_dtype_name,
     resolve_torch_device,
+    torch,
 )
 from scgo.exceptions import SCGOConfigurationError
 from scgo.utils.logging import get_logger
@@ -42,14 +43,6 @@ from scgo.utils.mlip_extras import (
     infer_model_name_from_calculator,
     suppress_torch_force_no_weights_only_load_env,
 )
-
-torch: Any
-try:
-    import torch as _torch
-
-    torch = _torch
-except ImportError:
-    torch = None  # PyTorch unavailable; module still importable.
 
 logger = get_logger(__name__)
 
@@ -132,6 +125,11 @@ class MaceUrls(StrEnum):
     mace_off_small = "https://github.com/ACEsuit/mace-off/blob/main/mace_off23/MACE-OFF23_small.model?raw=true"
     mace_matpes_0 = "https://github.com/ACEsuit/mace-foundations/releases/download/mace_matpes_0/MACE-matpes-r2scan-omat-ft.model"
 
+    @classmethod
+    def resolve(cls, model_name: str) -> str:
+        """Resolve a ``MaceUrls`` member name to its URL, else return ``model_name``."""
+        return cls[model_name] if model_name in cls.__members__ else model_name
+
 
 class MACE(InnerDelegatingCalculator):
     """A wrapper for MACE foundation-model calculators for global optimization.
@@ -182,11 +180,7 @@ class MACE(InnerDelegatingCalculator):
         )
         normalized_dtype = normalize_torch_dtype_name(default_dtype, label="MACE")
 
-        # Resolve model name to URL if it's a MaceUrls enum member
-        if model_name in MaceUrls.__members__:
-            model_selector: str = MaceUrls[model_name]
-        else:
-            model_selector = model_name
+        model_selector = MaceUrls.resolve(model_name)
 
         super().__init__(**kwargs)
         self.model_name = model_name
@@ -286,13 +280,7 @@ class MACE(InnerDelegatingCalculator):
         if self.dispersion_xc is None:
             return h_mace
         if self._d3_hessian_model is None:
-            if self.default_dtype == "float64":
-                if self._d3_model is None:
-                    self._d3_model = make_r2scan_d3_model(
-                        device=self.device,
-                        dtype="float64",
-                        compute_stress=False,
-                    )
+            if self.default_dtype == "float64" and self._d3_model is not None:
                 self._d3_hessian_model = self._d3_model
             else:
                 self._d3_hessian_model = make_r2scan_d3_model(
@@ -300,6 +288,8 @@ class MACE(InnerDelegatingCalculator):
                     dtype="float64",
                     compute_stress=False,
                 )
+                if self.default_dtype == "float64":
+                    self._d3_model = self._d3_hessian_model
         return h_mace + r2scan_d3_hessian(clean, self._d3_hessian_model)
 
 

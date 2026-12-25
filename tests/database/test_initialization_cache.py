@@ -19,8 +19,8 @@ from scgo.database import (
     close_data_connection,
     setup_database,
 )
-from scgo.database.cache import UnifiedCache
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.cache import UnifiedCache
 from tests.helpers import final_minima_kvp
 
 

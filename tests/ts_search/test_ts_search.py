@@ -52,17 +52,24 @@ def test_neb_max_atom_force_uses_per_atom_norm() -> None:
 
 
 def test_image_potential_energy_falls_back_to_metadata() -> None:
-    """Finalize helper reads cached potential_energy when SinglePoint is stale."""
+    """Finalize helper falls back to metadata only when detached, failing closed on stale calculators."""
     from ase.calculators.singlepoint import SinglePointCalculator
 
+    from scgo.exceptions import SCGORuntimeError
     from scgo.metadata.atoms import set_tags
     from scgo.ts_search.transition_state import _image_potential_energy
 
     atoms = Atoms("Cu", positions=[[0.0, 0.0, 0.0]])
-    atoms.calc = SinglePointCalculator(atoms, energy=-1.5, forces=np.zeros((1, 3)))
     set_tags(atoms, potential_energy=-1.5, raw_score=1.5)
-    atoms.positions += 0.2  # invalidate SinglePoint
     assert _image_potential_energy(atoms) == pytest.approx(-1.5)
+
+    atoms.calc = SinglePointCalculator(atoms, energy=-1.5, forces=np.zeros((1, 3)))
+    assert _image_potential_energy(atoms) == pytest.approx(-1.5)
+    atoms.positions += (
+        0.2  # invalidate SinglePoint -> must NOT silently return stale metadata
+    )
+    with pytest.raises(SCGORuntimeError, match="stale"):
+        _image_potential_energy(atoms)
 
 
 def test_torchsim_neb_forces_match_ase_neb_with_same_pes(
@@ -247,10 +254,9 @@ def test_find_transition_state_records_align_and_perturb(
 
     assert result.get("align_endpoints") is True
     assert result.get("perturb_sigma") == pytest.approx(0.03)
-    # returned structure should not retain a calculator instance
     ts = result.get("transition_state")
-    if ts is not None:
-        assert ts.calc is None
+    assert ts is not None
+    assert ts.calc is None
 
     # The same metadata must be recorded when the flat kwargs arrive bundled in
     # a single NebRunConfig (the serial runner's call path).
@@ -273,8 +279,8 @@ def test_find_transition_state_records_align_and_perturb(
     assert result_cfg.get("align_endpoints") is True
     assert result_cfg.get("perturb_sigma") == pytest.approx(0.03)
     ts_cfg = result_cfg.get("transition_state")
-    if ts_cfg is not None:
-        assert ts_cfg.calc is None
+    assert ts_cfg is not None
+    assert ts_cfg.calc is None
 
 
 def test_find_ts_endpoint_marked_not_converged(
@@ -1873,6 +1879,7 @@ def test_find_ts_mace_gpu_torchsim(tmp_path: Path) -> None:
     assert result.get("force_calls", 0) > 0
 
 
+@pytest.mark.slow
 @pytest.mark.requires_mace
 class TestTorchSimNativeNEB:
     """TorchSim native batched NEB with MACE (small clusters for fast tests)."""
@@ -1900,6 +1907,8 @@ class TestTorchSimNativeNEB:
 
         assert len(out.images) == 5
         assert len(out.energies) == 5
+        assert all(np.isfinite(e) for e in out.energies)
+        assert out.steps_taken > 0
         assert out.force_calls >= 2
         assert not out.failed
 
@@ -3846,3 +3855,169 @@ def test_overlay_product_core_frozen_core_gas_cluster_adsorbate() -> None:
     assert float(np.linalg.norm(aligned_pos[4] - react.positions[4])) == pytest.approx(
         6.0, abs=1e-4
     )
+
+
+def test_prepare_neb_endpoints_forwards_binding_penetration_tolerance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NebRunConfig.binding_penetration_tolerance_a reaches StructureValidationPolicy."""
+    import scgo.ts_search.neb_endpoints as neb_ep
+    from scgo.utils.ts_runner_kwargs import NebRunConfig
+
+    captured: list[Any] = []
+    monkeypatch.setattr(
+        neb_ep,
+        "validate_structure_for_system_type",
+        lambda *_a, **kw: captured.append(kw["validation"]),
+    )
+    none_fields: dict[str, Any] = dict.fromkeys(
+        (
+            "n_core_mobile",
+            "n_adsorbate_mobile",
+            "adsorbate_fragment_lengths",
+            "max_endpoint_mismatch",
+            "min_saddle_prominence",
+            "neb_max_spurious_barrier",
+            "layer_cluster_threshold_ang",
+            "neb_interpolation_bond_tolerance_a",
+            "adsorbate_definition",
+            "connectivity_factor",
+            "surface_config",
+            "torchsim_params",
+        ),
+        None,
+    )
+    cfg = NebRunConfig(
+        **none_fields,
+        neb_n_images=3,
+        neb_spring_constant=0.1,
+        neb_fmax=0.05,
+        neb_steps=50,
+        neb_climb=True,
+        neb_interpolation_method="idpp",
+        neb_align_endpoints=True,
+        neb_perturb_sigma=0.0,
+        neb_interpolation_mic=False,
+        neb_tangent_method="improvedtangent",
+        neb_surface_cell_remap=False,
+        neb_surface_max_lattice_shift=1,
+        n_slab=0,
+        neb_prescreen_clash_distance=0.4,
+        allow_cluster_fragmentation=False,
+        allow_adsorbate_surface_detachment=False,
+        enforce_adsorbate_subgraph_integrity=True,
+        system_type="gas_cluster",
+        binding_penetration_tolerance_a=0.42,
+    )
+    a1 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    a2 = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]])
+    neb_ep.prepare_neb_endpoints(a1, a2, cfg)
+    assert len(captured) == 2
+    assert all(
+        p.binding_penetration_tolerance_a == pytest.approx(0.42) for p in captured
+    )
+
+
+def test_interpolate_path_merges_overlapping_rigid_mob_tags_and_caps_scaffold_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping posed fragments and agreed FixBondLengths merge into one mob_tag group."""
+    from ase.constraints import FixBondLengths
+
+    import scgo.ts_search.transition_state as ts_mod
+
+    pts6 = np.array(
+        [
+            [0, 0, 0],
+            [1.4, 0, 0],
+            [0.7, 1.2, 0],
+            [0.7, 0.4, 1.1],
+            [2, 1, 0.5],
+            [-0.5, 1, 0.8],
+        ],
+        dtype=float,
+    )
+    assert len(ts_mod._minimally_rigid_scaffold_edges(list(range(6)), pts6)) == 12
+
+    captured_tags: list[np.ndarray] = []
+
+    def _spy_project(pos: np.ndarray, *_a: Any, **kw: Any) -> np.ndarray:
+        captured_tags.append(np.asarray(kw["tags"], dtype=int).copy())
+        return pos
+
+    monkeypatch.setattr(ts_mod, "project_steric_and_connectivity", _spy_project)
+    monkeypatch.setattr(
+        ts_mod,
+        "_mobile_pair_distances",
+        lambda *_a, **_k: (np.array([0.1]), np.array([1.0]), np.array([1.0])),
+    )
+    r = Atoms("Pt2OH", positions=[[0, 0, 0], [2.6, 0, 0], [2.6, 0, 2], [2.6, 0, 3]])
+    p = Atoms("Pt2OH", positions=[[0, 0, 0], [2.6, 0, 0], [2.6, 2, 0], [2.6, 3, 0]])
+    for img in (r, p):
+        img.set_constraint(FixBondLengths([(1, 2), (2, 3)]))
+
+    ts_mod.interpolate_path(
+        r,
+        p,
+        n_images=3,
+        method="idpp",
+        align_endpoints=False,
+        n_slab=0,
+        n_core_mobile=2,
+        n_adsorbate_mobile=2,
+        adsorbate_fragment_lengths=[2],
+        neb_interpolation_bond_tolerance_a=0.2,
+    )
+    assert (
+        captured_tags
+        and captured_tags[0][1] == captured_tags[0][2] == captured_tags[0][3] > 0
+    )
+
+
+def test_run_transition_state_campaign_fails_fast_when_params_none(
+    tmp_path: Path,
+) -> None:
+    """run_transition_state_campaign rejects params=None upfront before the composition loop."""
+    from scgo.ts_search.transition_state_run import run_transition_state_campaign
+
+    with pytest.raises(SCGOValidationError, match="calculator"):
+        run_transition_state_campaign(
+            [["Cu", "Cu"]],
+            system_type="gas_cluster",
+            output_dir=str(tmp_path),
+            params=None,
+        )
+
+
+def test_resume_fails_closed_on_corrupt_endpoint_xyz(tmp_path: Path) -> None:
+    """Corrupt reactant_*.xyz / product_*.xyz returns None so resume cleanly re-runs the pair."""
+    from scgo.ts_search.transition_state import load_completed_neb_result
+
+    pair_dir = tmp_path / "pair_0_1"
+    pair_dir.mkdir()
+    ts_atoms = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]])
+    save_neb_result(
+        {
+            "pair_id": "0_1",
+            "status": "success",
+            "neb_converged": True,
+            "n_images": 3,
+            "spring_constant": 0.1,
+            "reactant_energy": -2.0,
+            "product_energy": -1.9,
+            "ts_energy": -1.5,
+            "ts_image_index": 2,
+            "barrier_height": 0.5,
+            "n_imaginary_modes": 1,
+            "transition_state": ts_atoms,
+            "reactant_structure": ts_atoms.copy(),
+            "product_structure": ts_atoms.copy(),
+        },
+        str(pair_dir),
+        "0_1",
+    )
+    assert load_completed_neb_result(pair_dir, "0_1") is not None
+    (pair_dir / "product_0_1.xyz").write_text(
+        "not_an_integer\nbad xyz\n", encoding="utf-8"
+    )
+    assert load_completed_neb_result(pair_dir, "0_1") is None

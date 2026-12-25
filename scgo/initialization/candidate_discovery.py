@@ -6,7 +6,6 @@ based on composition subsets and structural validation.
 
 from __future__ import annotations
 
-import copy
 import os
 import re
 import sqlite3
@@ -18,12 +17,14 @@ from ase import Atoms
 from ase.data import atomic_numbers
 from scipy.spatial.distance import pdist
 
-from scgo.database.cache import get_global_cache
 from scgo.database.discovery import discover_db_files
 from scgo.database.helpers import extract_minima_from_database_file
 from scgo.exceptions import SCGODatabaseError
 from scgo.metadata.atoms import get_tag as _get_db_tag
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
+from scgo.utils.cache import get_global_cache
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.geometry_math import triu_indices_cached
 from scgo.utils.helpers import (
     energy_bin_index,
     get_cluster_formula,
@@ -71,13 +72,6 @@ _NON_FORMULA_PATH_TOKENS: frozenset[str] = frozenset(
 _SURFACE_FACET_SEGMENT_RE = re.compile(
     r"^[A-Z][a-z]?(?:100|110|111|210|211|221|311|321|0001|1010|1120)$"
 )
-
-
-def _clone_atoms_safely(atom: Atoms) -> Atoms:
-    """Return a copy of ``atom`` with an independent deep copy of ``info``."""
-    cloned = atom.copy()
-    cloned.info = copy.deepcopy(atom.info)
-    return cloned
 
 
 def is_composition_subset(
@@ -145,6 +139,7 @@ def _load_db_candidates(
     db_file: str,
     *,
     require_final: bool = True,
+    clone: bool = True,
 ) -> tuple[float, list[CandidateEntry]]:
     """Load candidates from a database with ``(abspath, mtime_ns, size)`` caching."""
     stat_sig = _safe_file_stat(db_file)
@@ -160,10 +155,9 @@ def _load_db_candidates(
         cache_key,
         lambda: _load_candidates_from_file(db_file, require_final=require_final),
     )
-    cloned = [
-        (symbols, energy, _clone_atoms_safely(atoms))
-        for symbols, energy, atoms in cached
-    ]
+    if not clone:
+        return mtime_ns / 1e9, cached
+    cloned = [(symbols, energy, copy_atoms(atoms)) for symbols, energy, atoms in cached]
     return mtime_ns / 1e9, cloned
 
 
@@ -280,22 +274,26 @@ def get_structure_signature(
         return ()
     distances = np.round(pdist(positions), precision)
     symbols = atoms.get_chemical_symbols()
-    if len(set(symbols)) <= 1:
-        return tuple(float(d) for d in np.sort(distances))
+    unique_syms = sorted(set(symbols))
+    if len(unique_syms) <= 1:
+        return tuple(np.sort(distances).tolist())
 
-    pairs: list[tuple[str, str, float]] = []
-    idx = 0
-    for i in range(n):
-        si = symbols[i]
-        for j in range(i + 1, n):
-            sj = symbols[j]
-            if si <= sj:
-                pairs.append((si, sj, float(distances[idx])))
-            else:
-                pairs.append((sj, si, float(distances[idx])))
-            idx += 1
-    pairs.sort()
-    return tuple(pairs)
+    sym_to_id = {sym: idx for idx, sym in enumerate(unique_syms)}
+    sym_ids = np.fromiter((sym_to_id[s] for s in symbols), dtype=np.int32, count=n)
+    iu, ju = triu_indices_cached(n)
+    a_ids = sym_ids[iu]
+    b_ids = sym_ids[ju]
+    first_ids = np.minimum(a_ids, b_ids)
+    second_ids = np.maximum(a_ids, b_ids)
+    order = np.lexsort((distances, second_ids, first_ids))
+    return tuple(
+        zip(
+            (unique_syms[i] for i in first_ids[order].tolist()),
+            (unique_syms[j] for j in second_ids[order].tolist()),
+            distances[order].tolist(),
+            strict=True,
+        )
+    )
 
 
 def deduplicate_seed_candidates(
@@ -409,11 +407,11 @@ def _copy_candidate_buckets(
     sub, exact = buckets
     return (
         {
-            formula: [(energy, _clone_atoms_safely(atom)) for energy, atom in entries]
+            formula: [(energy, copy_atoms(atom)) for energy, atom in entries]
             for formula, entries in sub.items()
         },
         {
-            formula: [(energy, _clone_atoms_safely(atom)) for energy, atom in entries]
+            formula: [(energy, copy_atoms(atom)) for energy, atom in entries]
             for formula, entries in exact.items()
         },
     )
@@ -505,7 +503,7 @@ def _discover_all_candidates(
 
     for db_file in filtered_matches:
         try:
-            _mtime, entries = _load_db_candidates(db_file)
+            _mtime, entries = _load_db_candidates(db_file, clone=False)
         except (sqlite3.Error, OSError, RuntimeError) as exc:
             logger.debug("Skipping unreadable candidate DB %s: %s", db_file, exc)
             continue

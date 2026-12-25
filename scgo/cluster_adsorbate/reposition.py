@@ -12,7 +12,6 @@ from scgo.ase_ga_patches.mutations._common import (
     split_slab_and_mobile,
 )
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
-from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.helpers import (
     parse_positive_fragment_lengths,
     resolve_fragment_anchor_and_bond_axis,
@@ -33,6 +32,9 @@ from scgo.surface.validation import (
     validate_supported_cluster_deposit,
 )
 from scgo.system_types.structure_validation import StructureValidationPolicy
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
+)
 from scgo.utils.combine_atoms import copy_atoms
 
 
@@ -146,6 +148,30 @@ class FragmentRepositionMutation(_FragmentMutation):
                 metal_core, connectivity_factor=connectivity_factor
             )
             precomputed_sites = None
+        stacking_cutoff: float | None = None
+        if use_mic and is_slab_target:
+            slab_ref = slab if len(slab) > 0 else metal_core
+            stacking_cutoff = resolve_slab_stacking_cutoff(
+                slab_ref,
+                surface_normal_axis=self.surface_normal_axis,
+                connectivity_factor=connectivity_factor,
+                use_mic=use_mic,
+                mobile_symbols=[
+                    str(s) for s in self.adsorbate_definition.adsorbate_symbols
+                ]
+                or None,
+                layer_cluster_threshold_ang=layer_thresh,
+            )
+        elif use_mic and len(slab) > 0:
+            stacking_cutoff = self._resolve_core_stacking_cutoff(
+                slab,
+                connectivity_factor=connectivity_factor,
+                use_mic=use_mic,
+                fallback_to_adsorbate=True,
+            )
+        placement_max_contact = (
+            stacking_cutoff if (is_slab_target or not has_core) else None
+        )
         current_anchor_pos = mobile.get_positions()[ads_mask][eff_anchor].copy()
         placement_cfg = self._placement_config()
         placed = place_fragment_on_cluster(
@@ -161,14 +187,15 @@ class FragmentRepositionMutation(_FragmentMutation):
             uses_surface=use_mic,
             must_not_bond_atoms=other_ads,
             occupied_anchors=[current_anchor_pos],
+            max_contact_distance_a=placement_max_contact,
         )
         if placed is None:
             return None
         new_mobile = mobile.copy()
         new_mobile.positions[ads_mask] = placed.get_positions()
-        if self._moved_fragment_clashes_slab(slab, new_mobile, ads_mask):
+        if self._moved_fragment_clashes(slab, new_mobile, ads_mask):
             return None
-        if not preserves_mobile_connectivity(
+        if not is_slab_target and not preserves_mobile_connectivity(
             mobile,
             new_mobile,
             use_mic=use_mic,
@@ -190,18 +217,6 @@ class FragmentRepositionMutation(_FragmentMutation):
                         allow_adsorbate_surface_detachment=True,
                     )
                 )
-                # Match deposition and post-relaxation validation: vdW-layered
-                # slabs permit Alvarez vdW adsorbate contact; metals stay covalent.
-                stacking_cutoff: float | None = resolve_slab_stacking_cutoff(
-                    combined[:deposit_n_slab],
-                    surface_normal_axis=self.surface_normal_axis,
-                    connectivity_factor=connectivity_factor,
-                    use_mic=use_mic,
-                    mobile_symbols=[
-                        str(s) for s in self.adsorbate_definition.adsorbate_symbols
-                    ]
-                    or None,
-                )
             else:
                 deposit_n_slab = len(slab)
                 deposit_n_core = int(self.adsorbate_definition.n_core)
@@ -214,12 +229,6 @@ class FragmentRepositionMutation(_FragmentMutation):
                     ),
                     allow_adsorbate_surface_detachment=allow_det,
                 )
-                stacking_cutoff = self._resolve_core_stacking_cutoff(
-                    slab,
-                    connectivity_factor=connectivity_factor,
-                    use_mic=use_mic,
-                    fallback_to_adsorbate=True,
-                )
             ok, _msg = validate_supported_cluster_deposit(
                 combined,
                 deposit_n_slab,
@@ -230,6 +239,7 @@ class FragmentRepositionMutation(_FragmentMutation):
                 adsorbate_fragment_lengths=lengths,
                 validation=deposit_validation,
                 slab_stacking_cutoff_a=stacking_cutoff,
+                layer_cluster_threshold_ang=layer_thresh,
             )
             if not ok:
                 return None
@@ -245,11 +255,6 @@ class FragmentRepositionMutation(_FragmentMutation):
             if not ok:
                 return None
         if not self._policy.uses_surface:
-            new_mobile.center()
-        out = (
-            combine_slab_adsorbate(slab, new_mobile)
-            if len(slab) > 0
-            else copy_atoms(new_mobile)
-        )
-        out.info[_CONNECTIVITY_CHECKED_KEY] = True
-        return out
+            combined.center()
+        combined.info[_CONNECTIVITY_CHECKED_KEY] = True
+        return combined

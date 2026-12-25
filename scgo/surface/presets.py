@@ -17,15 +17,15 @@ from ase.geometry import find_mic
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
-from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.config import SurfaceSystemConfig, normalize_slab_pbc
 from scgo.surface.layers import top_slab_layer_indices
-from scgo.surface.pbc import normalize_slab_pbc
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
 
-# Graphite interlayer distance (AB stacking ~3.35 Å)
+# Graphene in-plane lattice constant and graphite AB interlayer spacing (Å)
+GRAPHENE_LATTICE_A = 2.46
 GRAPHITE_INTERLAYER_DISTANCE = 3.35
 
 # HOPG 5×5 × 3-layer slab (150 C atoms; in-plane footprint matches HOPG_5-5_3-layers).
@@ -70,7 +70,7 @@ def build_graphite_slab(
     if vacuum <= 0:
         raise SCGOValidationError(f"vacuum must be > 0, got {vacuum}")
 
-    prim = graphene(formula="C2", a=2.46, vacuum=0.0)
+    prim = graphene(formula="C2", a=GRAPHENE_LATTICE_A, vacuum=0.0)
     prim_positions = prim.get_positions()
     prim_positions[:, 2] = 0.0
     prim.set_positions(prim_positions)
@@ -151,7 +151,7 @@ def build_graphene_slab(
     *,
     nx: int = DEFAULT_GRAPHENE_NX,
     ny: int = DEFAULT_GRAPHENE_NY,
-    a: float = 2.46,
+    a: float = GRAPHENE_LATTICE_A,
     cell_height: float = DEFAULT_GRAPHENE_CELL_HEIGHT,
 ) -> Atoms:
     """Build a single-layer (monolayer) graphene slab.
@@ -188,7 +188,7 @@ def build_monovacancy_graphene_slab(
     *,
     nx: int = DEFAULT_GRAPHENE_NX,
     ny: int = DEFAULT_GRAPHENE_NY,
-    a: float = 2.46,
+    a: float = GRAPHENE_LATTICE_A,
     cell_height: float = DEFAULT_GRAPHENE_CELL_HEIGHT,
     reconstruct: bool = False,
     reconstruction_shift: float = 0.10,
@@ -231,7 +231,7 @@ def make_graphene_surface_config(
     *,
     nx: int = DEFAULT_GRAPHENE_NX,
     ny: int = DEFAULT_GRAPHENE_NY,
-    a: float = 2.46,
+    a: float = GRAPHENE_LATTICE_A,
     cell_height: float = DEFAULT_GRAPHENE_CELL_HEIGHT,
     monovacancy: bool = False,
     reconstruct: bool = False,
@@ -301,9 +301,9 @@ def build_defected_graphite_slab(
         raise SCGOValidationError(f"n_vacancies must be >= 1, got {n_vacancies}")
     slab = build_graphite_slab(layers=layers, vacuum=vacuum, repeat_xy=repeat_xy)
     top_idx = top_slab_layer_indices(np.asarray(slab.get_positions()), 2)
-    if n_vacancies > len(top_idx):
+    if n_vacancies >= len(top_idx):
         raise SCGOValidationError(
-            f"n_vacancies={n_vacancies} exceeds top-layer atom count {len(top_idx)}"
+            f"n_vacancies={n_vacancies} must be < top-layer atom count {len(top_idx)}"
         )
     rng = np.random.default_rng(seed)
     remove = sorted(rng.choice(top_idx, size=n_vacancies, replace=False).tolist())
@@ -401,30 +401,15 @@ def make_defected_graphite_surface_config(
     )
 
 
-def build_hopg_5x5_graphite_slab(
-    *,
-    vacuum: float = HOPG_5X5_VACUUM,
-) -> Atoms:
-    """Build a 5×5 HOPG slab with three Bernal layers (150 C atoms).
-
-    In-plane footprint and atom count match the common ``HOPG_5-5_3-layers``
-    benchmark (~12.3 Å hexagonal in-plane vectors). ``vacuum`` defaults to
-    ``HOPG_5X5_VACUUM`` (~15 Å clearance above and below the slab stack)
-    so large deposited clusters do not interact with the bottom layer through
-    the finite cell.
-    """
+def build_hopg_5x5_graphite_slab(*, vacuum: float = HOPG_5X5_VACUUM) -> Atoms:
+    """Build a 5×5 HOPG slab with three Bernal layers (150 C atoms)."""
     return build_graphite_slab(
-        layers=HOPG_5X5_LAYERS,
-        vacuum=vacuum,
-        repeat_xy=HOPG_5X5_REPEAT_XY,
+        layers=HOPG_5X5_LAYERS, vacuum=vacuum, repeat_xy=HOPG_5X5_REPEAT_XY
     )
 
 
 def build_hopg_5x5_defected_graphite_slab(
-    *,
-    n_vacancies: int = 1,
-    seed: int = 0,
-    vacuum: float = HOPG_5X5_VACUUM,
+    *, n_vacancies: int = 1, seed: int = 0, vacuum: float = HOPG_5X5_VACUUM
 ) -> Atoms:
     """HOPG 5×5 graphite with top-layer vacancies removed."""
     return build_defected_graphite_slab(
@@ -510,6 +495,7 @@ __all__ = [
     "DEFAULT_GRAPHENE_NX",
     "DEFAULT_GRAPHENE_NY",
     "DEFAULT_GRAPHENE_CELL_HEIGHT",
+    "GRAPHENE_LATTICE_A",
     "GRAPHITE_INTERLAYER_DISTANCE",
     "HOPG_5X5_LAYERS",
     "HOPG_5X5_REPEAT_XY",

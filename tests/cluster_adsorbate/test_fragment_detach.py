@@ -356,3 +356,40 @@ def test_fragment_detach_accepts_omitted_fragment_lengths() -> None:
             assert abs(out.get_distance(n_slab + 3, n_slab + 4) - 0.96) < 1e-6
             return
     raise AssertionError("fragment_detach with omitted lengths did not succeed")
+
+
+def test_fragment_detach_forwards_layer_cluster_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Custom layer_cluster_threshold_ang is forwarded by FragmentDetachMutation."""
+    import scgo.cluster_adsorbate._fragment_mutation as frag_mut_mod
+
+    full, n_slab = _supported_oh()
+    seen: dict[str, list[object]] = {"layer": [], "cutoff": [], "validate": []}
+    for key, mod, attr in (
+        ("layer", detach_mod, "slab_surface_layer"),
+        ("cutoff", frag_mut_mod, "resolve_slab_stacking_cutoff"),
+        ("validate", detach_mod, "validate_supported_cluster_deposit"),
+    ):
+        orig = getattr(mod, attr)
+
+        def _spy(*a, _k=key, _o=orig, **kw):
+            seen[_k].append(kw.get("layer_cluster_threshold_ang"))
+            return _o(*a, **kw)
+
+        monkeypatch.setattr(mod, attr, _spy)
+    op = FragmentDetachMutation(
+        build_blmin_from_zs(full.numbers, ratio=0.7),
+        n_top=len(full) - n_slab,
+        system_type="surface_cluster_adsorbate",
+        adsorbate_definition=_ads(),
+        fragment_templates=[oh_template()],
+        layer_cluster_threshold_ang=0.75,
+        rng=default_rng(0),
+    )
+    for seed in range(40):
+        op.rng = default_rng(seed)
+        if op.mutate(full) is not None:
+            assert all(0.75 in vals for vals in seen.values())
+            return
+    raise AssertionError("fragment_detach did not succeed within 40 seeds")

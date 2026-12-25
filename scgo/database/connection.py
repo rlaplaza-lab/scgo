@@ -25,9 +25,9 @@ from scgo.database.sync import (
 )
 from scgo.exceptions import (
     SCGODatabaseError,
-    SCGOValidationError,
 )
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import validate_int_bounds
 
 logger = get_logger(__name__)
 
@@ -287,22 +287,8 @@ def apply_sqlite_pragmas(
 
     Returns True when WAL mode was explicitly enabled and became active.
     """
-    if (
-        isinstance(busy_timeout, bool)
-        or not isinstance(busy_timeout, int)
-        or busy_timeout < 0
-    ):
-        raise SCGOValidationError(
-            f"busy_timeout must be a non-negative integer, got {busy_timeout!r}"
-        )
-    if (
-        isinstance(cache_size_mb, bool)
-        or not isinstance(cache_size_mb, int)
-        or cache_size_mb <= 0
-    ):
-        raise SCGOValidationError(
-            f"cache_size_mb must be a positive integer, got {cache_size_mb!r}"
-        )
+    busy_timeout = validate_int_bounds("busy_timeout", busy_timeout, min_val=0)
+    cache_size_mb = validate_int_bounds("cache_size_mb", cache_size_mb, min_val=1)
 
     _apply_pragma(conn, f"PRAGMA busy_timeout={busy_timeout};")
     wal_active = False

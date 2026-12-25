@@ -116,6 +116,35 @@ def resolve_torch_dtype(dtype: object, *, label: str = "torch") -> Any:
     return torch.float64 if name == "float64" else torch.float32
 
 
+def as_torch_device(device: Any) -> Any:
+    """Coerce ``device`` (string, int, or ``torch.device``) into a ``torch.device``."""
+    if torch is None:
+        raise SCGOConfigurationError(
+            "PyTorch is not installed. Install an MLIP extra "
+            "(e.g. pip install 'scgo[mace]', 'scgo[uma]', or 'scgo[upet]')."
+        )
+    if isinstance(device, torch.device):
+        return device
+    return torch.device(device if isinstance(device, int) else str(device))
+
+
+def devices_equivalent(dev_a: Any, dev_b: Any) -> bool:
+    """True when two Torch devices refer to the same logical device (``cuda`` == ``cuda:<cur>``)."""
+    a, b = as_torch_device(dev_a), as_torch_device(dev_b)
+    if a.type != b.type:
+        return False
+    if a.type == "cuda":
+        cur = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        return (cur if a.index is None else a.index) == (
+            cur if b.index is None else b.index
+        )
+    return (
+        (a.index or 0) == (b.index or 0)
+        if a.type in ("cpu", "mps")
+        else a.index == b.index
+    )
+
+
 def normalize_pbc_tensor(raw_pbc: Any, n_systems: int, device: Any) -> Any:
     """Normalize scalar/1D/2D ``pbc`` into a ``(n_systems, 3)`` boolean tensor."""
     pbc = torch.as_tensor(raw_pbc, dtype=torch.bool, device=device)

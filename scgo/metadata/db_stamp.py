@@ -14,7 +14,7 @@ from scgo.database.constants import (
     DEFAULT_DB_STAMP_CACHE_MAX_SIZE,
     DEFAULT_SQLITE_TIMEOUT_S,
 )
-from scgo.utils.geometry_math import BoundedLRUCache
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -28,8 +28,6 @@ CREATE TABLE IF NOT EXISTS scgo_metadata (
     value TEXT NOT NULL
 )
 """
-
-_RO_CONNECT_TIMEOUT_SECONDS = DEFAULT_SQLITE_TIMEOUT_S
 
 
 def _upsert_scgo_metadata_keys(
@@ -53,7 +51,7 @@ def _read_db_stamp(resolved_path: Path) -> tuple[dict[str, str], bool]:
     """
     uri = f"{resolved_path.as_uri()}?mode=ro"
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=_RO_CONNECT_TIMEOUT_SECONDS)
+        conn = sqlite3.connect(uri, uri=True, timeout=DEFAULT_SQLITE_TIMEOUT_S)
     except (sqlite3.DatabaseError, OSError) as exc:
         logger.debug("Could not open scgo_metadata from %s: %s", resolved_path, exc)
         return {}, False
@@ -174,6 +172,7 @@ def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
     # Local import: scgo.database.connection pulls in the scgo.database package,
     # which imports scgo.database.helpers, which imports this module.
     from scgo.database.connection import run_sqlite
+    from scgo.database.sync import PRESET_HPC, database_retry
 
     ver = schema_version if schema_version is not None else CURRENT_DB_SCHEMA_VERSION
     path = str(db_path)
@@ -181,5 +180,9 @@ def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
     def _stamp(conn: sqlite3.Connection) -> None:
         _upsert_scgo_metadata_keys(conn, schema_version=ver)
 
-    run_sqlite(path, _stamp)
+    database_retry(
+        lambda: run_sqlite(path, _stamp),
+        config=PRESET_HPC,
+        operation_name=f"stamp database {path}",
+    )
     invalidate_db_stamp_cache(db_path)

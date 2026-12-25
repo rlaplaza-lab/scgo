@@ -16,7 +16,6 @@ from ase_ga.utilities import (
 )
 from numpy.random import Generator, default_rng
 
-import scgo.ase_ga_patches.mutations._common as mutation_common
 from scgo.algorithms.ga_common import (
     _mutation_draw_probabilities,
     create_mutation_operators,
@@ -36,6 +35,7 @@ from scgo.ase_ga_patches.mutations import (
     ShellSwapMutation,
 )
 from scgo.ase_ga_patches.mutations._common import (
+    _finalize_mutant,
     _MutationContext,
     _pin_subset_contact_atom,
     _reconnect_mobile_components,
@@ -45,7 +45,6 @@ from scgo.ase_ga_patches.mutations._common import (
     preserves_mobile_connectivity,
     project_steric_and_connectivity,
 )
-from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
 from scgo.cluster_adsorbate import reposition as reposition_mod
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.exceptions import SCGOValidationError
@@ -281,7 +280,7 @@ def test_rattle_accepts_a_later_try(
 ) -> None:
     """A valid geometry found after several clashes must still be accepted."""
     # The tenth try is inside the 16-attempt schedule (half-strength tier).
-    monkeypatch.setattr(mutation_common, "_mobile_self_clashes", _fail_until_call(10))
+    monkeypatch.setattr(_MutationContext, "self_clashes_pos", _fail_until_call(10))
     mut = RattleMutation(
         {(78, 78): 0.5},
         3,
@@ -297,7 +296,7 @@ def test_rattle_accepts_a_later_try(
 def test_rattle_returns_none_when_never_valid(
     monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
 ) -> None:
-    monkeypatch.setattr(mutation_common, "_mobile_self_clashes", lambda *a, **k: True)
+    monkeypatch.setattr(_MutationContext, "self_clashes_pos", lambda *a, **k: True)
     mut = RattleMutation(
         {(78, 78): 0.5},
         3,
@@ -312,7 +311,7 @@ def test_rattle_returns_none_when_never_valid(
 def test_anisotropic_rattle_accepts_a_later_try(
     monkeypatch: pytest.MonkeyPatch, pt3_atoms: Atoms, rng: Generator
 ) -> None:
-    monkeypatch.setattr(mutation_common, "_mobile_self_clashes", _fail_until_call(10))
+    monkeypatch.setattr(_MutationContext, "self_clashes_pos", _fail_until_call(10))
     mut = AnisotropicRattleMutation(
         {(78, 78): 0.5},
         3,
@@ -331,7 +330,7 @@ def test_permutation_accepts_success_on_final_pair(
     """Incremental application keeps trying candidate pairs after clashes."""
     # Au2Pt2 yields four valid swap pairs; the first three clash and the
     # last checked pair succeeds, independent of the shuffle order.
-    monkeypatch.setattr(mutation_common, "_mobile_self_clashes", _fail_until_call(4))
+    monkeypatch.setattr(_MutationContext, "self_clashes_pos", _fail_until_call(4))
     mut = PermutationMutation(
         n_top=4,
         probability=0.5,
@@ -348,7 +347,7 @@ def test_permutation_accepts_success_on_final_pair(
 def test_permutation_returns_none_when_never_valid(
     monkeypatch: pytest.MonkeyPatch, au2pt2_atoms: Atoms, rng: Generator
 ) -> None:
-    monkeypatch.setattr(mutation_common, "_mobile_self_clashes", lambda *a, **k: True)
+    monkeypatch.setattr(_MutationContext, "self_clashes_pos", lambda *a, **k: True)
     mut = PermutationMutation(
         n_top=4,
         probability=0.5,
@@ -692,11 +691,11 @@ def test_anisotropic_rattle_accepts_after_one_reconnect(
         reconnects["n"] += 1
         return real_reconnect(mobile, **kwargs)
 
+    real_preserves_pos = _MutationContext.preserves_connectivity_pos
     monkeypatch.setattr(
-        "scgo.ase_ga_patches.mutations._common.preserves_mobile_connectivity",
-        lambda *args, **kwargs: (
-            reconnects["n"] > 0 and preserves_mobile_connectivity(*args, **kwargs)
-        ),
+        _MutationContext,
+        "preserves_connectivity_pos",
+        lambda self, pos: reconnects["n"] > 0 and real_preserves_pos(self, pos),
     )
     monkeypatch.setattr(
         "scgo.ase_ga_patches.mutations.rattle._reconnect_mobile_components",
@@ -1803,8 +1802,8 @@ class TestFlatteningVectorised:
 
 
 class TestBreathingBoundedCandidates:
-    def test_breathing_relief_when_nominal_scale_max_is_too_small(self) -> None:
-        """Tight clusters requiring s > scale_max apply the minimum relieving expansion."""
+    def test_breathing_enforces_scale_max_when_feasible_lower_exceeds_cap(self) -> None:
+        """_candidate_scales never bypasses scale_max when feasible_lower > scale_max."""
         from scgo.initialization import create_initial_cluster
 
         composition = ["Pt"] * 55
@@ -1840,11 +1839,9 @@ class TestBreathingBoundedCandidates:
             pytest.fail("Could not synthesize a cluster requiring relief expansion")
         feasible_lower = mut._minimum_feasible_scale(pos, num)
         assert feasible_lower > mut.scale_max
-        scales = mut._candidate_scales(pos, num, atoms[:0])
-        assert len(scales) == 1
-        assert np.isclose(scales[0], feasible_lower)
-        assert mut.mutate(atoms) is not None
-        assert mut.last_attempt_count == 1
+        scales, intervals = mut._candidate_scales_and_intervals(pos, num, atoms[:0])
+        assert scales == []
+        assert intervals == []
 
 
 class TestInPlaneSlideBoundedCandidates:
@@ -2166,13 +2163,13 @@ def test_mirror_rescue_reanchors_to_slab(
     }
 
     monkeypatch.setattr(
-        mutation_common,
-        "_mobile_clashes",
+        _MutationContext,
+        "mobile_clashes_pos",
         lambda *args, **kwargs: False,
     )
     monkeypatch.setattr(
-        mutation_common,
-        "preserves_mobile_connectivity",
+        _MutationContext,
+        "preserves_connectivity_pos",
         lambda *args, **kwargs: False,
     )
     probe = MirrorMutation(**mut_kwargs)
@@ -2189,8 +2186,7 @@ def test_mirror_rescue_reanchors_to_slab(
         in_rescue["flag"] = True
         return real_project(*args, **kwargs)
 
-    def _preserves_in_rescue(parent: Atoms, mutant: Atoms, **kwargs: Any) -> bool:
-        _ = (parent, mutant, kwargs)
+    def _preserves_in_rescue(_self: Any, _pos: Any) -> bool:
         return in_rescue["flag"]
 
     monkeypatch.setattr(
@@ -2199,8 +2195,8 @@ def test_mirror_rescue_reanchors_to_slab(
         _tracking_project,
     )
     monkeypatch.setattr(
-        mutation_common,
-        "preserves_mobile_connectivity",
+        _MutationContext,
+        "preserves_connectivity_pos",
         _preserves_in_rescue,
     )
 
@@ -2276,17 +2272,21 @@ def test_breathing_fallback_projector_forwards_split_tag_zero(
     seen_split_tag_zero: list[bool] = []
     projected = {"done": False}
 
-    def _fake_accept(top, cand, **kw):
-        if not projected["done"]:
-            return None
-        return cand
-
     def _fake_project(pos, *args, **kw):
         projected["done"] = True
         seen_split_tag_zero.append(bool(kw.get("split_tag_zero")))
         return pos
 
-    monkeypatch.setattr(breathing_mod, "_accept_connected_candidate", _fake_accept)
+    monkeypatch.setattr(
+        _MutationContext,
+        "mobile_clashes_pos",
+        lambda self, pos, **kw: not projected["done"],
+    )
+    monkeypatch.setattr(
+        _MutationContext,
+        "preserves_connectivity_pos",
+        lambda self, pos: projected["done"],
+    )
     monkeypatch.setattr(breathing_mod, "project_steric_and_connectivity", _fake_project)
 
     out = mut.mutate(atoms)

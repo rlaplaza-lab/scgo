@@ -17,8 +17,10 @@ from ase import Atoms
 from ase.optimize import LBFGS
 from ase.optimize.optimize import Optimizer
 
-from scgo.algorithms.ga_common import bootstrap_unrelaxed_seed_candidate
-from scgo.algorithms.result_collection import collect_run_minima
+from scgo.algorithms.ga_common import (
+    bootstrap_unrelaxed_seed_candidate,
+    collect_run_minima,
+)
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
@@ -26,6 +28,7 @@ from scgo.constants import (
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
     is_auto_sentinel,
+    is_penalty_energy,
 )
 from scgo.database import close_data_connection, setup_database
 from scgo.database.sync import PRESET_HPC, database_retry
@@ -48,12 +51,12 @@ from scgo.system_types import (
 )
 from scgo.utils.geometry_math import random_unit_vector
 from scgo.utils.helpers import (
-    auto_niter_local_relaxation,
     calculator_detached,
     perform_local_relaxation,
 )
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v
 from scgo.utils.rng_helpers import create_child_rng, ensure_rng_or_create
+from scgo.utils.search_budget import auto_niter_local_relaxation
 from scgo.utils.validation import (
     validate_atoms,
     validate_calculator_attached,
@@ -250,6 +253,7 @@ def simple_go(
                 optimizer,
                 fmax,
                 niter_local_relaxation,
+                assign_penalty_on_non_finite=False,
                 **relaxation_kwargs,
             )
         finally:
@@ -263,41 +267,52 @@ def simple_go(
         )
 
         is_valid = True
-        try:
-            n_slab_deposit: int | None = None
-            from scgo.system_types.policy import get_system_policy
-
-            if (
-                get_system_policy(system_type).slab_is_search_target
-                and surface_config is not None
-            ):
-                from scgo.surface.partition import resolve_slab_search_partition
-
-                n_slab_deposit = int(
-                    resolve_slab_search_partition(surface_config).n_fixed
-                )
-            validate_minimum_structure(
-                a_optimized,
-                system_type=system_type,
-                surface_config=surface_config,
-                n_slab=n_slab,
-                adsorbate_definition=adsorbate_definition,
-                rewrite_point_group=False,
-                validation=StructureValidationPolicy.from_search_flags(
-                    connectivity_factor=connectivity_factor,
-                    cluster_adsorbate_config=cluster_adsorbate_config,
-                    allow_cluster_fragmentation=allow_cluster_fragmentation,
-                    allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
-                    enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
-                    n_slab_deposit=n_slab_deposit,
-                    target_point_group=target_point_group,
-                    symmetry_tol=symmetry_tol,
-                    symmetry_rmsd_max=symmetry_rmsd_max,
-                ),
-            )
-        except SCGOValidationError as exc:
+        if is_penalty_energy(float(energy)) or not bool(
+            np.all(np.isfinite(a_optimized.get_positions()))
+        ):
             is_valid = False
-            logger.warning("simple_go rejecting invalid relaxed structure (%s)", exc)
+            logger.warning(
+                "simple_go rejecting failed/non-finite relaxation output (energy=%r)",
+                energy,
+            )
+        else:
+            try:
+                n_slab_deposit: int | None = None
+                from scgo.system_types.policy import get_system_policy
+
+                if (
+                    get_system_policy(system_type).slab_is_search_target
+                    and surface_config is not None
+                ):
+                    from scgo.surface.partition import resolve_slab_search_partition
+
+                    n_slab_deposit = int(
+                        resolve_slab_search_partition(surface_config).n_fixed
+                    )
+                validate_minimum_structure(
+                    a_optimized,
+                    system_type=system_type,
+                    surface_config=surface_config,
+                    n_slab=n_slab,
+                    adsorbate_definition=adsorbate_definition,
+                    rewrite_point_group=False,
+                    validation=StructureValidationPolicy.from_search_flags(
+                        connectivity_factor=connectivity_factor,
+                        cluster_adsorbate_config=cluster_adsorbate_config,
+                        allow_cluster_fragmentation=allow_cluster_fragmentation,
+                        allow_adsorbate_surface_detachment=allow_adsorbate_surface_detachment,
+                        enforce_adsorbate_subgraph_integrity=enforce_adsorbate_subgraph_integrity,
+                        n_slab_deposit=n_slab_deposit,
+                        target_point_group=target_point_group,
+                        symmetry_tol=symmetry_tol,
+                        symmetry_rmsd_max=symmetry_rmsd_max,
+                    ),
+                )
+            except SCGOValidationError as exc:
+                is_valid = False
+                logger.warning(
+                    "simple_go rejecting invalid relaxed structure (%s)", exc
+                )
 
         if is_valid:
             set_tags(a_optimized, ga_eligible=True, run_id=run_id)

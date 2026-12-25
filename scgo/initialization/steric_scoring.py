@@ -8,7 +8,8 @@ from typing import Any
 import numpy as np
 from scipy.spatial.distance import pdist
 
-from scgo.utils.geometry_math import BoundedLRUCache, pairwise_distances
+from scgo.utils.cache import BoundedLRUCache
+from scgo.utils.geometry_math import pairwise_distances, triu_indices_cached
 
 _STERIC_BLMIN_CACHE_MAX = 64
 _STERIC_BLMIN_CACHE: BoundedLRUCache[
@@ -140,7 +141,7 @@ def steric_deficit(
             use_mic=True,
             require_any_pbc=True,
         )
-        triu_idx = np.triu_indices(n_atoms, k=1)
+        triu_idx = triu_indices_cached(n_atoms)
         distances = d_mat[triu_idx]
     else:
         distances = pdist(positions)
@@ -151,7 +152,7 @@ def steric_deficit(
         required_u: float | np.ndarray = float(table[0, 0])
     else:
         idx = np.fromiter((z_to_i[int(z)] for z in numbers), dtype=int, count=n_atoms)
-        iu, ju = triu_idx if triu_idx is not None else np.triu_indices(n_atoms, k=1)
+        iu, ju = triu_idx if triu_idx is not None else triu_indices_cached(n_atoms)
         required_u = table[idx[iu], idx[ju]]
     return float(np.maximum(required_u - distances, 0.0).sum())
 

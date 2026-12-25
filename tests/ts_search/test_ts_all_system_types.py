@@ -31,8 +31,8 @@ from scgo import (  # noqa: E402
 )
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer  # noqa: E402
 from scgo.metadata.atoms import set_tags  # noqa: E402
+from scgo.surface import normalize_slab_pbc  # noqa: E402
 from scgo.surface.partition import prepare_slab_search_surface_config  # noqa: E402
-from scgo.surface.pbc import normalize_slab_pbc  # noqa: E402
 from scgo.system_types import AdsorbateDefinition, SystemType  # noqa: E402
 from scgo.ts_search.neb_surface import constrained_vibrational_spectrum  # noqa: E402
 from scgo.ts_search.transition_state import (  # noqa: E402
@@ -41,7 +41,7 @@ from scgo.ts_search.transition_state import (  # noqa: E402
 from scgo.ts_search.transition_state_run import (  # noqa: E402
     run_transition_state_search,
 )
-from scgo.utils.path_keys import resolve_run_path_key  # noqa: E402
+from scgo.utils.output_paths import resolve_run_path_key  # noqa: E402
 from tests.constants import MLIP_BARRIER_EV  # noqa: E402
 from tests.helpers import (  # noqa: E402
     assert_ts_result_valid,

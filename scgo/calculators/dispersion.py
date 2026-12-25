@@ -7,6 +7,7 @@ TorchSim's ``D3DispersionModel`` (nvalchemiops), not ``mace_mp(dispersion=True)`
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.calculators.torch_device import resolve_torch_dtype
+from scgo.calculators.torch_device import as_torch_device, resolve_torch_dtype
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.cuda import (
     clear_oom_traceback,
@@ -162,14 +163,6 @@ def drop_mace_dispersion_unless_matpes(
     calculator_kwargs.pop("dispersion_xc", None)
 
 
-def _torch_device(device: object) -> Any:
-    import torch
-
-    if isinstance(device, torch.device):
-        return device
-    return torch.device(str(device))
-
-
 # Grimme DFT-D3 tables for elements 1-94, in atomic units (Bohr, Hartree·Bohr^6).
 # TorchSim converts positions from Å before the kernel runs.
 _D3_REFERENCE_NPZ = Path(__file__).parent / "data" / "dftd3_reference.npz"
@@ -200,7 +193,7 @@ def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
     import torch
     from nvalchemiops.torch.interactions.dispersion import D3Parameters
 
-    resolved_device = _torch_device(device)
+    resolved_device = as_torch_device(device)
     resolved_dtype = resolve_torch_dtype(dtype, label="dispersion")
     key = (_device_cache_key(resolved_device), str(resolved_dtype))
     with _d3_parameter_cache_lock:
@@ -247,7 +240,7 @@ def make_r2scan_d3_model(
     """
     from torch_sim.models.dispersion import D3DispersionModel
 
-    resolved_device = _torch_device(device)
+    resolved_device = as_torch_device(device)
     resolved_dtype = resolve_torch_dtype(dtype, label="dispersion")
     return D3DispersionModel(
         a1=R2SCAN_D3BJ_A1,
@@ -308,6 +301,11 @@ def r2scan_d3_hessian(
     import torch
     import torch_sim as ts
 
+    delta_f = float(delta)
+    if not (math.isfinite(delta_f) and delta_f > 0.0):
+        raise SCGOValidationError(
+            f"r2scan_d3_hessian requires finite positive delta, got {delta!r}"
+        )
     n = len(atoms)
     if n == 0:
         return np.zeros((0, 0), dtype=np.float64)
@@ -323,7 +321,6 @@ def r2scan_d3_hessian(
     step_chunk = max(1, int(chunk_size))
     force_chunks: list[np.ndarray] = []
     start = 0
-    delta_f = float(delta)
     while start < total:
         batch_sched = schedule[start : start + step_chunk]
         b_len = len(batch_sched)
@@ -333,8 +330,26 @@ def r2scan_d3_hessian(
         try:
             state = ts.concatenate_states([base_state] * b_len)
             state.positions = state.positions.clone()
-            for b_idx, (atom_i, coord_c, sign) in enumerate(batch_sched):
-                state.positions[b_idx * n + atom_i, coord_c] += sign * delta_f
+            pos_dev = state.positions.device
+            row_idx = torch.tensor(
+                [
+                    b_idx * n + atom_i
+                    for b_idx, (atom_i, _, _) in enumerate(batch_sched)
+                ],
+                dtype=torch.long,
+                device=pos_dev,
+            )
+            col_idx = torch.tensor(
+                [coord_c for _, coord_c, _ in batch_sched],
+                dtype=torch.long,
+                device=pos_dev,
+            )
+            signed_delta = torch.tensor(
+                [sign * delta_f for _, _, sign in batch_sched],
+                dtype=state.positions.dtype,
+                device=pos_dev,
+            )
+            state.positions[row_idx, col_idx] += signed_delta
             with torch.inference_mode():
                 out = model(state)
             f_chunk = (
@@ -350,7 +365,7 @@ def r2scan_d3_hessian(
             out = None
             start += b_len
         except (MemoryError, RuntimeError) as exc:
-            if not is_cuda_oom_error(exc) or step_chunk <= 1:
+            if not is_cuda_oom_error(exc) or b_len <= 1:
                 raise
             clear_oom_traceback(exc)
             state = None
@@ -360,7 +375,7 @@ def r2scan_d3_hessian(
             # Release after exiting the except block so ``exc`` and CUDA tensors
             # are no longer referenced in this frame before retry allocation.
             release_gpu_memory(device=model.device)
-            step_chunk = max(1, step_chunk // 2)
+            step_chunk = max(1, b_len // 2)
     del base_state
     if str(model.device).startswith("cuda"):
         release_gpu_memory(device=model.device)
@@ -368,7 +383,7 @@ def r2scan_d3_hessian(
     forces = np.concatenate(force_chunks, axis=0)
     hess = np.zeros((n_dof, n_dof), dtype=np.float64)
     pair = 0
-    inv_2d = 1.0 / (2.0 * float(delta))
+    inv_2d = 1.0 / (2.0 * delta_f)
     for i in range(n):
         for c in range(3):
             f_plus = forces[pair].ravel()

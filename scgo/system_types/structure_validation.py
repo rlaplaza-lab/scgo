@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
-from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
+from scgo.constants import (
+    DEFAULT_BINDING_PENETRATION_TOLERANCE_A,
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+)
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
+
+if TYPE_CHECKING:
+    from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 
 
 @dataclass(frozen=True)
@@ -27,7 +34,7 @@ class StructureValidationPolicy:
     allow_cluster_fragmentation: bool = False
     allow_adsorbate_surface_detachment: bool = False
     enforce_adsorbate_subgraph_integrity: bool = True
-    binding_penetration_tolerance_a: float = 0.1
+    binding_penetration_tolerance_a: float = DEFAULT_BINDING_PENETRATION_TOLERANCE_A
     n_slab_deposit: int | None = None
     target_point_group: str | None = None
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL

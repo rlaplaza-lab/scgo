@@ -12,6 +12,7 @@ import numpy as np
 from ase import Atoms
 
 from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.comparators import (
     _DISTANCE_SUM_EPS,
@@ -23,7 +24,6 @@ from scgo.utils.comparators import (
     get_sorted_dist_list,
     iter_ordered_units,
 )
-from scgo.utils.geometry_math import BoundedLRUCache
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)

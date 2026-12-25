@@ -52,6 +52,12 @@ def _coerce_numpy_scalar(value: Any) -> Any:
     return value
 
 
+def _json_default_numpy(obj: Any) -> Any:
+    if isinstance(obj, np.generic):
+        return obj.item()
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
 def _encode_tag_value(key: str, value: Any) -> Any:
     """Coerce *value* to an ASE ``key_value_pairs``-compatible scalar."""
     value = _coerce_numpy_scalar(value)
@@ -81,7 +87,10 @@ def _encode_tag_value(key: str, value: Any) -> Any:
             ase_check_kvp({key: wrapped})
             return wrapped
 
-    wrapped = f"{_JSON_PREFIX}{json.dumps(value, allow_nan=False)}"
+    wrapped = (
+        f"{_JSON_PREFIX}"
+        f"{json.dumps(value, allow_nan=False, default=_json_default_numpy)}"
+    )
     ase_check_kvp({key: wrapped})
     return wrapped
 

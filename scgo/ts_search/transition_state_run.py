@@ -11,6 +11,7 @@ from typing import Any, cast
 
 import numpy as np
 
+from scgo import pair_selection_defaults as _psd
 from scgo.algorithms.ga_common import resolve_neb_mobile_dims
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
@@ -30,8 +31,7 @@ from scgo.param_presets import (
     HESSIAN_MAX_MOBILE,
     default_energy_gap_threshold,
 )
-from scgo.surface.composition import full_adsorbate_slab_composition
-from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.config import SurfaceSystemConfig, full_adsorbate_slab_composition
 from scgo.surface.constraints import (
     surface_slab_constraint_summary,
 )
@@ -60,6 +60,7 @@ from scgo.utils.comparators import (
     resolve_pair_cor_max,
 )
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
+from scgo.utils.geometry_math import find_mic_fast
 from scgo.utils.helpers import (
     filter_unique_minima,
     get_cluster_formula,
@@ -71,12 +72,11 @@ from scgo.utils.logging import (
     log_debug_v,
     log_info_v,
 )
-from scgo.utils.messages import TS_NEED_AT_LEAST_TWO_MINIMA_TO_FIND_TS
 from scgo.utils.output_paths import (
     _resolve_child_under,
+    resolve_run_path_key,
     resolve_ts_campaign_paths,
 )
-from scgo.utils.path_keys import resolve_run_path_key
 from scgo.utils.phase_logging import format_count_of, log_neb_search_summaries
 from scgo.utils.rng_helpers import ensure_rng
 from scgo.utils.run_helpers import get_calculator_class
@@ -95,7 +95,7 @@ from scgo.utils.ts_runner_kwargs import (
 from scgo.utils.validation import validate_composition
 
 from .neb_endpoints import prepare_neb_endpoints
-from .neb_surface import ensure_symmetry_copy_energy
+from .neb_surface import _effective_mic_pbc, ensure_symmetry_copy_energy
 from .parallel_neb import run_parallel_neb_search
 from .transition_state import (
     _UNEXPECTED_PAIR_ERRORS,
@@ -134,6 +134,11 @@ from .transition_state_io import (
 from .ts_network import (
     save_ts_network_metadata,
     tag_unique_ts_in_databases,
+)
+
+_PAIR_HANDLED_ERRORS: tuple[type[Exception], ...] = (
+    SCGOValidationError,
+    *_UNEXPECTED_PAIR_ERRORS,
 )
 
 logger = get_logger(__name__)
@@ -287,20 +292,25 @@ def _prioritize_adsorbate_pairs_by_idpp(
             and not bool(band_imgs[-1].info.get("scgo_moiety_breaks_mic"))
         )
         if use_band_mic:
-            from ase.geometry import find_mic
-
-            disp, _ = find_mic(
-                ads_1 - ads_0, cell=band_imgs[0].cell, pbc=band_imgs[0].pbc
+            disp, _ = find_mic_fast(
+                ads_1 - ads_0,
+                band_imgs[0].cell,
+                _effective_mic_pbc(band_imgs[0], n_slab=n_s),
             )
             centroid_hop = float(np.linalg.norm(np.mean(disp, axis=0)))
         else:
             centroid_hop = float(np.linalg.norm(np.mean(ads_1 - ads_0, axis=0)))
         if is_surf_ads:
-            d_ref = max(1.5, d_core)
-            return 0 if (0.55 * d_ref <= centroid_hop <= 1.90 * d_ref) else 1
-        if is_cluster_ads_any:
-            return 0 if centroid_hop <= 1.35 * d_core else 1
-        return 0 if centroid_hop <= 1.25 * d_core else 1
+            d_ref = max(_psd.PAIR_SCORE_SURF_ADS_D_COV_FLOOR, d_core)
+            lo = _psd.PAIR_HOP_BUCKET_SURF_ADS_MIN_MULT * d_ref
+            hi = _psd.PAIR_HOP_BUCKET_SURF_ADS_MAX_MULT * d_ref
+            return 0 if lo <= centroid_hop <= hi else 1
+        cap = (
+            _psd.PAIR_HOP_BUCKET_CLUSTER_ANY_MAX_MULT
+            if is_cluster_ads_any
+            else _psd.PAIR_HOP_BUCKET_REPOS_MAX_MULT
+        ) * d_core
+        return 0 if centroid_hop <= cap else 1
 
     ranked: list[tuple[tuple[int, float, float], int, int, int, list[Any]]] = []
     energy_tracker = UnexpectedPairErrorTracker()
@@ -359,6 +369,8 @@ def _prioritize_adsorbate_pairs_by_idpp(
         )
         if priority[0] <= 0:
             continue
+        if images:
+            images[-1].info["scgo_band_energy_verified"] = True
         ranked.append((priority, _reposition_hop_bucket(images), i, j, images))
 
     energy_tracker.raise_if_all_failed(
@@ -461,6 +473,7 @@ def _run_serial_neb_search(
     write_timing_json: bool = False,
     prebuilt_bands: dict[tuple[int, int], list[Any]] | None = None,
     relaxer: Any | None = None,
+    shared_ase_calc: Any | None = None,
     require_first_order_saddle: bool | None = None,
     hessian_max_mobile: int | None | _Unset = _UNSET,
 ) -> list[dict[str, Any]]:
@@ -481,11 +494,7 @@ def _run_serial_neb_search(
 
     shared_relaxer = relaxer
     owns_relaxer = False
-    if use_torchsim and shared_relaxer is None:
-        shared_relaxer = build_ts_torchsim_relaxer(neb_cfg=neb_cfg, minima=minima)
-        owns_relaxer = True
-
-    shared_ase_calc: Any = None
+    owns_ase_calc = shared_ase_calc is None
     try:
         for idx, (i, j) in enumerate(pairs, 1):
             if not use_torchsim:
@@ -519,6 +528,12 @@ def _run_serial_neb_search(
                 ts_results.append(resumed)
                 continue
 
+            if use_torchsim and shared_relaxer is None:
+                shared_relaxer = build_ts_torchsim_relaxer(
+                    neb_cfg=neb_cfg, minima=minima
+                )
+                owns_relaxer = True
+
             log_debug_v(
                 logger,
                 "Pair %s: finding transition state for %s",
@@ -527,55 +542,50 @@ def _run_serial_neb_search(
                 verbosity=verbosity,
             )
 
-            try:
-                react_ep, prod_ep = prepare_neb_endpoints(atoms_i, atoms_j, neb_cfg)
-            except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
-                raise
-            except SCGOValidationError as e:
-                skipped = record_skipped_pair(
-                    neb_cfg,
-                    minima,
-                    i,
-                    j,
-                    pair_dir=pair_dir,
-                    pair_id=pair_id,
-                    reactant_energy=energy_i,
-                    product_energy=energy_j,
-                    error=str(e),
-                    use_torchsim=use_torchsim,
-                    verbosity=verbosity,
-                    save_fn=save_neb_result,
-                )
-                ts_results.append(skipped)
-                continue
-            except _UNEXPECTED_PAIR_ERRORS as e:
-                error_tracker.record(e)
-                logger.error(
-                    "Unexpected error preparing NEB endpoints for pair %s: %s: %s",
-                    pair_id,
-                    type(e).__name__,
-                    e,
-                    exc_info=True,
-                )
-                release_gpu_memory(logger=logger)
-                ts_results.append(
-                    record_skipped_pair(
-                        neb_cfg,
-                        minima,
-                        i,
-                        j,
-                        pair_dir=pair_dir,
-                        pair_id=pair_id,
-                        reactant_energy=energy_i,
-                        product_energy=energy_j,
-                        error=str(e),
-                        use_torchsim=use_torchsim,
-                        verbosity=verbosity,
-                        save_fn=save_neb_result,
-                        status="failed",
+            prebuilt_for_pair = (
+                None if prebuilt_bands is None else prebuilt_bands.get((i, j))
+            )
+            band_geom_verified = bool(
+                prebuilt_for_pair
+                and prebuilt_for_pair[-1].info.get("scgo_band_geom_verified")
+            )
+            if band_geom_verified and prebuilt_for_pair is not None:
+                react_ep, prod_ep = prebuilt_for_pair[0], prebuilt_for_pair[-1]
+            else:
+                try:
+                    react_ep, prod_ep = prepare_neb_endpoints(atoms_i, atoms_j, neb_cfg)
+                except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
+                    raise
+                except _PAIR_HANDLED_ERRORS as e:
+                    is_val = isinstance(e, SCGOValidationError)
+                    if not is_val:
+                        error_tracker.record(e)
+                        logger.error(
+                            "Unexpected error preparing NEB endpoints for pair %s: %s: %s",
+                            pair_id,
+                            type(e).__name__,
+                            e,
+                            exc_info=True,
+                        )
+                        release_gpu_memory(logger=logger)
+                    ts_results.append(
+                        record_skipped_pair(
+                            neb_cfg,
+                            minima,
+                            i,
+                            j,
+                            pair_dir=pair_dir,
+                            pair_id=pair_id,
+                            reactant_energy=energy_i,
+                            product_energy=energy_j,
+                            error=str(e),
+                            use_torchsim=use_torchsim,
+                            verbosity=verbosity,
+                            save_fn=save_neb_result,
+                            status="skipped" if is_val else "failed",
+                        )
                     )
-                )
-                continue
+                    continue
 
             calculator: Any = None
             if not use_torchsim:
@@ -584,10 +594,6 @@ def _run_serial_neb_search(
                 calculator = shared_ase_calc
                 react_ep.calc = calculator
                 prod_ep.calc = calculator
-
-            prebuilt_for_pair = (
-                None if prebuilt_bands is None else prebuilt_bands.get((i, j))
-            )
 
             try:
                 if prebuilt_for_pair is None:
@@ -620,31 +626,23 @@ def _run_serial_neb_search(
                     error_tracker.record(unexpected_err)
             except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
                 raise
-            except SCGOValidationError as e:
-                result = make_ts_result_from_config(
-                    neb_cfg,
-                    pair_id=pair_id,
-                    use_torchsim=use_torchsim,
-                    reactant_energy=energy_i,
-                    product_energy=energy_j,
-                    error=str(e),
-                )
-                result["status"] = "skipped"
-            except _UNEXPECTED_PAIR_ERRORS as e:
-                error_tracker.record(e)
-                logger.error(
-                    "Unexpected error while finding TS for pair %s: %s: %s",
-                    pair_id,
-                    type(e).__name__,
-                    e,
-                    exc_info=True,
-                )
-                release_gpu_memory(logger=logger)
-                if is_cuda_oom_error(e):
-                    logger.warning(
-                        "Detected CUDA OOM for pair %s; freed cached GPU memory",
+            except _PAIR_HANDLED_ERRORS as e:
+                is_val = isinstance(e, SCGOValidationError)
+                if not is_val:
+                    error_tracker.record(e)
+                    logger.error(
+                        "Unexpected error while finding TS for pair %s: %s: %s",
                         pair_id,
+                        type(e).__name__,
+                        e,
+                        exc_info=True,
                     )
+                    release_gpu_memory(logger=logger)
+                    if is_cuda_oom_error(e):
+                        logger.warning(
+                            "Detected CUDA OOM for pair %s; freed cached GPU memory",
+                            pair_id,
+                        )
                 result = make_ts_result_from_config(
                     neb_cfg,
                     pair_id=pair_id,
@@ -653,7 +651,7 @@ def _run_serial_neb_search(
                     product_energy=energy_j,
                     error=str(e),
                 )
-                result["status"] = "failed"
+                result["status"] = "skipped" if is_val else "failed"
             finally:
                 _detach_calc(react_ep)
                 _detach_calc(prod_ep)
@@ -672,7 +670,7 @@ def _run_serial_neb_search(
             )
             ts_results.append(result)
     finally:
-        if shared_ase_calc is not None:
+        if owns_ase_calc and shared_ase_calc is not None:
             del shared_ase_calc
         if use_torchsim and owns_relaxer and shared_relaxer is not None:
             del shared_relaxer
@@ -1365,7 +1363,7 @@ def run_transition_state_search(
             )
 
     if len(minima) < 2:
-        logger.error(TS_NEED_AT_LEAST_TWO_MINIMA_TO_FIND_TS, len(minima))
+        logger.error("Only %d minima found, need at least 2 to find TS", len(minima))
         release_gpu_memory(logger=logger)
         return []
 
@@ -1502,31 +1500,86 @@ def run_transition_state_search(
         ),
         require_first_order_saddle=bool(require_first_order_saddle),
         hessian_max_mobile=hessian_max_mobile,
+        binding_penetration_tolerance_a=binding_penetration_tolerance_a,
     )
+
+    resumed_prefix_pairs: list[tuple[int, int]] = []
+    pairs_to_screen: list[tuple[int, int]] = list(pairs)
+    remaining_budget: int | None = (
+        int(max_pairs) if (max_pairs is not None and int(max_pairs) > 0) else None
+    )
+    if run_id is not None and str(run_id).strip():
+        cand_dir = _resolve_child_under(
+            ts_results_root, _validate_safe_id(str(run_id).strip(), "run_id"), "run_id"
+        )
+        if cand_dir.is_dir():
+            unresumed: list[tuple[int, int]] = []
+            for i_p, j_p in pairs:
+                resumed = resume_completed_pair(
+                    cand_dir / f"pair_{i_p}_{j_p}",
+                    f"{i_p}_{j_p}",
+                    minima,
+                    i_p,
+                    j_p,
+                    system_type=system_type,
+                    ts_target_mode=neb_cfg.ts_target_mode,
+                    freeze_core_geometry=neb_cfg.freeze_core_geometry,
+                    require_first_order_saddle=bool(require_first_order_saddle),
+                )
+                (resumed_prefix_pairs if resumed is not None else unresumed).append(
+                    (i_p, j_p)
+                )
+            if resumed_prefix_pairs:
+                if (
+                    remaining_budget is not None
+                    and len(resumed_prefix_pairs) >= remaining_budget
+                ):
+                    pairs = resumed_prefix_pairs[:remaining_budget]
+                    resumed_prefix_pairs, pairs_to_screen, remaining_budget = (
+                        list(pairs),
+                        [],
+                        0,
+                    )
+                else:
+                    pairs_to_screen = unresumed
+                    if remaining_budget is not None:
+                        remaining_budget -= len(resumed_prefix_pairs)
 
     # The adsorbate IDPP priority screen needs a TorchSim relaxer, and the
     # parallel NEB runner can reuse the same one. Build it at most once, and only
     # when something will actually use it: the serial path builds and owns its own
     # relaxer inside _run_serial_neb_search.
+    all_pairs_resumed = bool(
+        resumed_prefix_pairs
+        and (
+            (remaining_budget is not None and remaining_budget <= 0)
+            or not pairs_to_screen
+        )
+    )
     needs_idpp_screen = (
         use_torchsim
         and resolved_max_endpoint_mismatch is not None
-        and max_pairs is not None
-        and int(max_pairs) > 0
-        and len(pairs) > int(max_pairs)
+        and remaining_budget is not None
+        and remaining_budget > 0
+        and len(pairs_to_screen) > remaining_budget
     )
     shared_relaxer: Any = None
+    shared_ase_calc: Any = None
     parallel_meta: dict[str, float] = {}
     try:
-        if use_torchsim and (use_parallel_neb or needs_idpp_screen):
+        if (
+            use_torchsim
+            and not all_pairs_resumed
+            and (use_parallel_neb or needs_idpp_screen)
+        ):
             shared_relaxer = build_ts_torchsim_relaxer(neb_cfg=neb_cfg, minima=minima)
 
         prebuilt_bands: dict[tuple[int, int], list[Any]] = {}
-        if needs_idpp_screen and max_pairs is not None:
+        if needs_idpp_screen and remaining_budget is not None:
             screened = _prioritize_adsorbate_pairs_by_idpp(
-                pairs,
+                pairs_to_screen,
                 minima,
-                max_pairs=int(max_pairs),
+                max_pairs=remaining_budget,
                 relaxer=shared_relaxer,
                 neb_cfg=neb_cfg,
                 rng=rng,
@@ -1534,7 +1587,7 @@ def run_transition_state_search(
                 verbosity=verbosity,
             )
 
-            if not screened:
+            if not screened and not resumed_prefix_pairs:
                 logger.error(
                     "No pairs survived IDPP priority screening for TS search. "
                     "Relax neb_prescreen_clash_distance=%.3f (covalent scale), "
@@ -1546,31 +1599,28 @@ def run_transition_state_search(
                     resolved_min_saddle_prominence,
                 )
                 return []
-            pairs = [(i, j) for i, j, _images in screened]
+            pairs = resumed_prefix_pairs + [(i, j) for i, j, _images in screened]
             prebuilt_bands = {(i, j): images for i, j, images in screened}
         elif (
             not use_torchsim
             and resolved_max_endpoint_mismatch is not None
-            and max_pairs is not None
-            and int(max_pairs) > 0
-            and len(pairs) > int(max_pairs)
+            and remaining_budget is not None
+            and remaining_budget > 0
+            and len(pairs_to_screen) > remaining_budget
         ):
-            backfill_calc = (
-                calculator_class(**calculator_kwargs) if freeze_core_geometry else None
-            )
+            if freeze_core_geometry:
+                shared_ase_calc = calculator_class(**calculator_kwargs)
             geo_screened = _backfill_pairs_by_geometry(
-                pairs,
+                pairs_to_screen,
                 minima,
-                max_pairs=int(max_pairs),
+                max_pairs=remaining_budget,
                 neb_cfg=neb_cfg,
                 rng=rng,
                 logger=logger,
                 verbosity=verbosity,
-                calculator=backfill_calc,
+                calculator=shared_ase_calc,
             )
-            if backfill_calc is not None:
-                del backfill_calc
-            if not geo_screened:
+            if not geo_screened and not resumed_prefix_pairs:
                 logger.error(
                     "No pairs survived CPU geometry screening for TS search. "
                     "Relax neb_prescreen_clash_distance=%.3f (covalent scale) "
@@ -1580,7 +1630,7 @@ def run_transition_state_search(
                     resolved_max_endpoint_mismatch,
                 )
                 return []
-            pairs = [(i, j) for i, j, _images in geo_screened]
+            pairs = resumed_prefix_pairs + [(i, j) for i, j, _images in geo_screened]
             prebuilt_bands = {(i, j): images for i, j, images in geo_screened}
         if max_pairs is not None and int(max_pairs) > 0:
             pairs = pairs[: int(max_pairs)]
@@ -1644,10 +1694,12 @@ def run_transition_state_search(
                 write_timing_json=write_timing_json,
                 prebuilt_bands=prebuilt_bands or None,
                 relaxer=shared_relaxer,
+                shared_ase_calc=shared_ase_calc,
                 require_first_order_saddle=require_first_order_saddle,
                 hessian_max_mobile=hessian_max_mobile,
             )
     finally:
+        shared_ase_calc = None
         shared_relaxer = None
         release_gpu_memory(logger=logger)
 
@@ -1807,9 +1859,7 @@ def run_transition_state_campaign(
         surface_cfg = None
     # Upfront config validation fails fast before the per-composition loop.
     validate_system_type_settings(system_type=system_type, surface_config=surface_cfg)
-    if params is not None and (
-        not isinstance(params, dict) or "calculator" not in params
-    ):
+    if not isinstance(params, dict) or "calculator" not in params:
         raise SCGOValidationError(
             "params must be a dict containing 'calculator' for run_transition_state_campaign."
         )

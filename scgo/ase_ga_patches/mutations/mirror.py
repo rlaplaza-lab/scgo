@@ -10,7 +10,6 @@ from ase import Atoms
 from scgo.ase_ga_patches.mutations._common import (
     DEFAULT_LOCAL_RELIEF_MARGIN,
     DEFAULT_LOCAL_RELIEF_MAX_STEPS,
-    IDENTITY_ATOL,
     MutationOperator,
     _MutationContext,
     _analytical_axis_clearance_shift,
@@ -20,6 +19,7 @@ from scgo.ase_ga_patches.mutations._common import (
     _rescue_best_candidate,
     is_blmin_projectable,
     iter_budgeted_candidates,
+    moved_past_identity,
     project_steric_and_connectivity,
 )
 from scgo.system_types import SystemType
@@ -145,7 +145,7 @@ class MirrorMutation(MutationOperator):
 
         def _try_pose(trial_pos: np.ndarray) -> Atoms | None:
             self.last_attempt_count += 1
-            if np.allclose(trial_pos, pos, rtol=0.0, atol=IDENTITY_ATOL):
+            if not moved_past_identity(pos, trial_pos, cell=cell, pbc=pbc):
                 return None
             has_clash = ctx.mobile_clashes_pos(
                 trial_pos, already_gathered=already_gathered
@@ -223,7 +223,6 @@ class MirrorMutation(MutationOperator):
                 margin=DEFAULT_LOCAL_RELIEF_MARGIN,
                 surface_mode="lift",
                 try_fast_reconnect=False,
-                require_projectable=False,
                 already_gathered=already_gathered,
                 project_fn=project_steric_and_connectivity,
             )

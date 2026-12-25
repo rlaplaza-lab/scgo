@@ -266,3 +266,32 @@ def test_simple_go_honors_config_factor(tmp_path: Path, rng: Generator) -> None:
         cluster_adsorbate_config=permissive,
     )
     assert loose != []
+
+
+def test_simple_go_rejects_penalty_and_non_finite_relaxations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+) -> None:
+    """PENALTY_ENERGY or NaN positions must never be persisted as ga_eligible=True."""
+    simple_mod = importlib.import_module("scgo.algorithms.simple_go")
+    from scgo.constants import PENALTY_ENERGY
+
+    monkeypatch.setattr(
+        simple_mod,
+        "perform_local_relaxation",
+        lambda *_a, **_k: PENALTY_ENERGY,
+    )
+    out_dir = tmp_path / "penalty"
+    minima = simple_go(
+        _pt2_with_calc(),
+        str(out_dir),
+        rng=rng,
+        niter_local_relaxation=2,
+        verbosity=0,
+        clean=True,
+    )
+    assert minima == []
+    da = DataConnection(str(out_dir / "simple_go.db"))
+    try:
+        assert da.get_all_relaxed_candidates() == []
+    finally:
+        close_data_connection(da, log_errors=False)

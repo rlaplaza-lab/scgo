@@ -73,8 +73,7 @@ from scgo.metadata.run_dir import (
     ensure_run_id,
     save_run_dir_record,
 )
-from scgo.surface.composition import full_adsorbate_slab_composition
-from scgo.surface.config import SurfaceSystemConfig
+from scgo.surface.config import SurfaceSystemConfig, full_adsorbate_slab_composition
 from scgo.surface.deposition import create_deposited_cluster
 from scgo.surface.partition import (
     SlabSearchPartition,
@@ -114,8 +113,8 @@ from scgo.utils.helpers import (
     resolve_energy_tolerance,
 )
 from scgo.utils.logging import get_logger, log_debug_v, log_info_v, validate_verbosity
+from scgo.utils.output_paths import resolve_run_path_key
 from scgo.utils.parallel_workers import resolve_n_jobs_for_tasks
-from scgo.utils.path_keys import resolve_run_path_key
 from scgo.utils.phase_logging import (
     format_count_of,
     format_count_summary,
@@ -150,10 +149,6 @@ def _require_system_type(system_type: object) -> SystemType:
 
 def _validate_run_id(run_id: str) -> str:
     """Reject ``run_id`` values that could escape ``output_dir``."""
-    if isinstance(run_id, str) and run_id.strip() in {".", ".."}:
-        raise SCGOValidationError(
-            f"Invalid run_id {run_id!r}: must be a single safe path segment."
-        )
     validated = validate_safe_path_segment(run_id, "run_id")
     if Path(validated).name != validated:
         raise SCGOValidationError(
@@ -373,6 +368,8 @@ def _validate_candidates_parallel(
         pickle.PicklingError,
         BrokenProcessPool,
     ) as e:
+        if is_cuda_oom_error(e):
+            raise
         logger.warning(
             "Parallel validation failed (%s); falling back to sequential",
             e,
@@ -813,6 +810,9 @@ def _gate_structurally_valid_candidates(
             global_optimizer_kwargs.get("symmetry_rmsd_max", DEFAULT_SYMMETRY_RMSD_MAX)
         ),
     )
+    coerced_ads_def = as_adsorbate_definition(
+        global_optimizer_kwargs.get("adsorbate_definition")
+    )
     for energy, atoms in candidates:
         resolved_n_slab = (
             n_slab if n_slab is not None else (get_tag(atoms, "n_slab_atoms") or 0)
@@ -823,9 +823,7 @@ def _gate_structurally_valid_candidates(
                 system_type=system_type,
                 surface_config=surface_config,
                 n_slab=resolved_n_slab,
-                adsorbate_definition=global_optimizer_kwargs.get(
-                    "adsorbate_definition"
-                ),
+                adsorbate_definition=coerced_ads_def,
                 validation=validation,
                 rewrite_point_group=False,
             )
@@ -1216,6 +1214,7 @@ def _tag_final_minima_in_scoped_dbs(
         tag_summary = mark_final_minima_in_db(
             final_minima_info,
             base_dir=output_dir,
+            db_paths=scoped_db_paths or None,
             clear_db_paths=scoped_db_paths,
         )
         rows_updated = int(tag_summary.get("rows_updated", 0))
@@ -1400,9 +1399,10 @@ def run_trials(
     # Load previous run results BEFORE running trials (better UX)
     previous_minima = []
     if not clean:
-        # Use database manager for efficient loading with caching
+        # Single-use DB manager: disable throwaway caching to avoid extra
+        # fingerprinting and deep-copying every loaded Atoms.
         with SCGODatabaseManager(
-            base_dir=output_dir, enable_caching=True
+            base_dir=output_dir, enable_caching=False
         ) as db_manager:
             previous_minima = db_manager.load_previous_results(
                 composition=prev_comp,
@@ -1849,17 +1849,18 @@ def run_trials(
             and surface_align_kwargs is not None
             and is_slab_candidate
         ):
-            n_core_mobile = _resolve_n_core_mobile_for_alignment(
-                atoms_clean, align_kwargs_source
-            )
-            _align_slab_minimum_to_reference(
-                reference_atoms,
-                atoms_clean,
-                n_slab=reference_n_slab,
-                enable_cell_remap=surface_align_kwargs["enable_cell_remap"],
-                max_lattice_shift=surface_align_kwargs["max_lattice_shift"],
-                n_core_mobile=n_core_mobile,
-            )
+            if i > 0:
+                n_core_mobile = _resolve_n_core_mobile_for_alignment(
+                    atoms_clean, align_kwargs_source
+                )
+                _align_slab_minimum_to_reference(
+                    reference_atoms,
+                    atoms_clean,
+                    n_slab=reference_n_slab,
+                    enable_cell_remap=surface_align_kwargs["enable_cell_remap"],
+                    max_lattice_shift=surface_align_kwargs["max_lattice_shift"],
+                    n_core_mobile=n_core_mobile,
+                )
             aligned_to_surface_reference = True
             if reference_primary_cell_shift is not None and np.any(
                 reference_primary_cell_shift != 0

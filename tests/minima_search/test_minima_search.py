@@ -450,7 +450,7 @@ class TestRunTrials:
                 "niter": 2,
                 "population_size": 3,
                 "niter_local_relaxation": 3,
-                "n_jobs_population_init": -2,  # Parallel for tests
+                "n_jobs_population_init": 1,
                 "system_type": "gas_cluster",
             },
             output_dir=output_dir,
@@ -682,7 +682,7 @@ class TestRunTrialsSurfaceAlignment:
             verbosity=0,
         )
 
-        assert align_calls == 2
+        assert align_calls == 1
         xyz_dir = os.path.join(output_dir, "final_unique_minima")
         written = sorted(f for f in os.listdir(xyz_dir) if f.endswith(".xyz"))
         assert len(written) == 2
@@ -1008,8 +1008,16 @@ def test_run_trials_dedupe(
     assert captured["n_top"] == 1
 
 
-def test_run_trials_dedupe_n_top_without_comparator_override(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
+@pytest.mark.parametrize(
+    ("search_mobile_count", "expected_n_top"),
+    [(5, 5), (None, 3)],
+)
+def test_run_trials_dedupe_n_top_override_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rng: Generator,
+    search_mobile_count: int | None,
+    expected_n_top: int,
 ) -> None:
     captured: dict[str, Any] = {}
 
@@ -1033,45 +1041,9 @@ def test_run_trials_dedupe_n_top_without_comparator_override(
 
     monkeypatch.setattr(main_mod, "filter_unique_minima", _spy_filter)
 
-    run_trials(
-        composition=["Pt", "Pt", "Pt"],
-        global_optimizer="bh",
-        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-        output_dir=str(tmp_path / "searches"),
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng,
-        clean=True,
-        search_mobile_count=3,
-    )
-
-    assert captured["n_top"] == 3
-
-
-def test_run_trials_dedupe_n_top_falls_back_to_composition(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rng: Generator
-) -> None:
-    captured: dict[str, Any] = {}
-
-    def _fake_scgo(*_args: Any, **_kwargs: Any) -> list[tuple[float, Atoms]]:
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.5]])
-        atoms.calc = EMT()
-        return [(float(atoms.get_potential_energy()), atoms)]
-
-    monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
-
-    def _spy_filter(
-        candidates: list[tuple[float, Atoms]],
-        _energy_tolerance: Any = None,
-        *,
-        n_top: int,
-        **kwargs: Any,
-    ) -> list[tuple[float, Atoms]]:
-        _ = kwargs
-        captured["n_top"] = n_top
-        return candidates
-
-    monkeypatch.setattr(main_mod, "filter_unique_minima", _spy_filter)
+    extra_kw: dict[str, Any] = {}
+    if search_mobile_count is not None:
+        extra_kw["search_mobile_count"] = search_mobile_count
 
     run_trials(
         composition=["Pt", "Pt", "Pt"],
@@ -1082,9 +1054,10 @@ def test_run_trials_dedupe_n_top_falls_back_to_composition(
         validate_with_hessian=False,
         rng=rng,
         clean=True,
+        **extra_kw,
     )
 
-    assert captured["n_top"] == 3
+    assert captured["n_top"] == expected_n_top
 
 
 class TestValidateCandidatesParallel:
@@ -1409,6 +1382,11 @@ def test_bh_surface_gates_accept_conforming_trials(
         rng=rng,
     )
     assert len(minima) >= 1
+    ref_fixed_pos = cfg.slab.get_positions()[:n_fixed]
+    for energy, st in minima:
+        assert np.isfinite(energy) and abs(energy) < 1e5
+        assert len(st) == len(cfg.slab)
+        assert np.allclose(st.get_positions()[:n_fixed], ref_fixed_pos, atol=1e-6)
 
 
 @pytest.mark.parametrize(

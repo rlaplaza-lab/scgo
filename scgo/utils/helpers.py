@@ -14,7 +14,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
 
 import numpy as np
@@ -27,13 +27,16 @@ from ase.optimize.optimize import Optimizer
 from ase.vibrations import Vibrations
 
 from scgo.constants import (
+    AUTO_ENERGY_TOL_BASE_EV,
+    AUTO_ENERGY_TOL_FMAX_COEFF,
+    AUTO_ENERGY_TOL_MAX_EV,
+    AUTO_ENERGY_TOL_MIN_EV,
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_CROSS_WEIGHT,
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_IMAG_FREQ_THRESHOLD,
     MIN_ATOMIC_DISTANCE_WARNING,
     PENALTY_ENERGY,
-    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
     get_composition_counts,
     is_auto_sentinel,
 )
@@ -428,7 +431,6 @@ def prepare_atoms_for_xyz_export(atoms: Atoms) -> Atoms:
     out.calc = None
     if "tags" in out.arrays:
         del out.arrays["tags"]
-    out.info.pop("_scgo_sorted_dist_fp", None)
     out.set_constraint([])
     if isinstance(out.info.get("key_value_pairs"), dict):
         # Decode ``"j:..."`` SQLite scalar strings into native JSON objects so
@@ -669,7 +671,16 @@ def resolve_energy_tolerance(
     f_eff = max(1e-4, float(fmax))
     # Near a stationary point, residual energy scales quadratically with force
     # residual: Delta E ~ 0.5 * ||F||^2 / k_eff ~ O(N_mobile * fmax^2).
-    return float(min(0.12, max(0.015, 0.012 + 0.40 * float(n_eff) * (f_eff * f_eff))))
+    return float(
+        min(
+            AUTO_ENERGY_TOL_MAX_EV,
+            max(
+                AUTO_ENERGY_TOL_MIN_EV,
+                AUTO_ENERGY_TOL_BASE_EV
+                + AUTO_ENERGY_TOL_FMAX_COEFF * float(n_eff) * (f_eff * f_eff),
+            ),
+        )
+    )
 
 
 def _try_analytical_hessian(
@@ -1138,29 +1149,35 @@ def filter_unique_minima(
         raise SCGOValidationError("n_top is required when comparer is not provided")
 
     sample_atoms = valid_minima[0][1]
+    win_start, win_stop = 0, len(sample_atoms)
+    eff_n_mob = len(sample_atoms)
     if n_top is not None:
         win_start, win_stop = _resolve_fingerprint_window(
             len(sample_atoms), n_top=n_top
         )
         eff_n_mob = win_stop - win_start
-    elif comparer is not None and comparer.blocks is not None:
-        eff_n_mob = sum(
-            len(b.indices)
-            for b in comparer.blocks.blocks
-            if comparer.role_weight(b.role) > 0.0
-        ) or len(sample_atoms)
-        win_start, win_stop = 0, len(sample_atoms)
-    elif comparer is not None:
-        win_start, win_stop = _resolve_fingerprint_window(
-            len(sample_atoms),
-            n_top=comparer.n_top,
-            index_start=comparer.index_start,
-            index_stop=comparer.index_stop,
-        )
-        eff_n_mob = win_stop - win_start
-    else:
-        win_start, win_stop = 0, len(sample_atoms)
-        eff_n_mob = len(sample_atoms)
+    elif comparer is not None and is_auto_sentinel(energy_tolerance, include_none=True):
+        base_cmp = getattr(comparer, "structure_comparator", comparer)
+        cmp_blocks = getattr(base_cmp, "blocks", None)
+        if cmp_blocks is not None:
+            role_weight_fn = getattr(base_cmp, "role_weight", None)
+            eff_n_mob = sum(
+                len(b.indices)
+                for b in cmp_blocks.blocks
+                if role_weight_fn is None or role_weight_fn(b.role) > 0.0
+            ) or len(sample_atoms)
+        else:
+            cmp_n_top = getattr(base_cmp, "n_top", None)
+            cmp_start = getattr(base_cmp, "index_start", None)
+            cmp_stop = getattr(base_cmp, "index_stop", None)
+            if cmp_n_top is not None or cmp_start is not None or cmp_stop is not None:
+                win_start, win_stop = _resolve_fingerprint_window(
+                    len(sample_atoms),
+                    n_top=cmp_n_top,
+                    index_start=cmp_start,
+                    index_stop=cmp_stop,
+                )
+                eff_n_mob = win_stop - win_start
 
     if comparer is None:
         tail_syms = sample_atoms.get_chemical_symbols()[win_start:win_stop]
@@ -1205,96 +1222,6 @@ def filter_unique_minima(
             set_tags(atoms, raw_score=-float(energy))
 
     return unique_minima
-
-
-# Atom-count floor M. GA and BH budgets in scgo.utils.search_budget use this
-# log-scaled floor directly.
-#   M = clip(floor(offset + slope * ln(1 + N)), minimum, maximum)
-POPULATION_OFFSET = 3
-POPULATION_SLOPE = 35.0
-POPULATION_MIN = 3
-POPULATION_MAX = 1000
-
-
-def _scale_by_atom_count(
-    n_atoms: int,
-    *,
-    base: int = POPULATION_OFFSET,
-    scaling: float = POPULATION_SLOPE,
-    min_val: int = POPULATION_MIN,
-    max_val: int = POPULATION_MAX,
-) -> int:
-    """Scale a budget with ``log(1 + n_atoms)``."""
-    count = max(int(n_atoms), 1)
-    scaled = base + scaling * np.log1p(count)
-    return int(np.clip(scaled, min_val, max_val))
-
-
-def auto_niter_local_relaxation(
-    composition: list[str],
-    *,
-    base: int = 50,
-    scaling: float = 50.0,
-    min_steps: int = 50,
-    max_steps: int = 2000,
-    system_type: str | None = None,
-    fmax: float = DEFAULT_FMAX_THRESHOLD,
-    adsorbate_definition: Any | None = None,
-) -> int:
-    """DOF- and force-tolerance-scaled local relaxation step budget."""
-    n_mob = max(1, len(composition))
-    uses_surf = False
-    if system_type is not None:
-        from scgo.system_types import SystemType, get_system_policy
-
-        uses_surf = get_system_policy(cast(SystemType, system_type)).uses_surface
-    n_frags = 0
-    n_ads_atoms = 0
-    if adsorbate_definition is not None:
-        frag_lens = getattr(adsorbate_definition, "effective_fragment_lengths", ())
-        n_frags = len(frag_lens)
-        n_ads_atoms = len(getattr(adsorbate_definition, "adsorbate_symbols", ()))
-    soft_dof = (
-        6.0 * float(n_frags)
-        + 1.5 * float(n_ads_atoms)
-        + (3.5 * float(n_mob) if uses_surf else 0.0)
-    )
-    f_eff = max(1e-4, float(fmax))
-    tol_factor = 1.0 + 0.35 * max(0.0, float(np.log(DEFAULT_FMAX_THRESHOLD / f_eff)))
-    base_raw = float(base) + float(scaling) * float(np.log1p(n_mob))
-    extra_dof_steps = (
-        18.0 * float(np.sqrt(max(0.0, soft_dof))) * (3.5 if uses_surf else 1.8)
-        if soft_dof > 0.0
-        else 0.0
-    )
-    raw = (base_raw + extra_dof_steps) * tol_factor
-    if uses_surf:
-        raw = max(raw, float(SURFACE_GA_MIN_LOCAL_RELAX_STEPS) * tol_factor)
-    return int(np.clip(int(np.floor(raw)), min_steps, max_steps))
-
-
-def auto_niter_ts(
-    composition: list[str],
-    *,
-    base: int = 50,
-    scaling: float = 180.0,
-    min_steps: int = 150,
-    max_steps: int = 5000,
-) -> int:
-    """Heuristic NEB/TS relaxation steps scaled by cluster size.
-
-    Increased defaults to provide a larger automatic iteration budget for NEB/TS
-    optimizations (e.g. Pt6 → ≈400 steps). The function preserves the
-    log1p-scaling shape used by other auto helpers but raises the multiplier
-    and minimum so `neb_steps='auto'` is more conservative for difficult NEBs.
-    """
-    return _scale_by_atom_count(
-        len(composition),
-        base=base,
-        scaling=scaling,
-        min_val=min_steps,
-        max_val=max_steps,
-    )
 
 
 def _copy_override_value(value: Any) -> Any:

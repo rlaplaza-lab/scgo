@@ -67,88 +67,40 @@ def _vib_leftovers() -> list[str]:
     return found
 
 
-class MockVibrationsSaddle:
-    def __init__(
-        self,
-        atoms: Atoms,
-        name: str | None = None,
-        indices: list[int] | None = None,
-    ) -> None:
-        self.atoms = atoms
-        self.indices = indices
+def _make_mock_vibrations(freqs: list[float | complex]) -> type:
+    """Build a minimal ``Vibrations`` stub returning *freqs*."""
+    freq_arr = np.array(freqs)
 
-    def run(self) -> None:
-        pass
+    class _MockVibrations:
+        def __init__(
+            self,
+            atoms: Atoms,
+            name: str | None = None,
+            indices: list[int] | None = None,
+        ) -> None:
+            self.atoms = atoms
+            self.indices = indices
 
-    def get_frequencies(self) -> np.ndarray:
-        return np.array([-100.0, 0.0, 0.0, 50.0, 100.0, 150.0])
+        def run(self) -> None:
+            pass
 
-    def clean(self) -> None:
-        pass
+        def get_frequencies(self) -> np.ndarray:
+            return freq_arr
 
+        def clean(self) -> None:
+            pass
 
-class MockVibrationsTrueMinimum:
-    def __init__(
-        self,
-        atoms: Atoms,
-        name: str | None = None,
-        indices: list[int] | None = None,
-    ) -> None:
-        self.atoms = atoms
-        self.indices = indices
-
-    def run(self) -> None:
-        pass
-
-    def get_frequencies(self) -> np.ndarray:
-        return np.array([-0.1, 0.0, 0.1, 50.0, 100.0, 150.0])
-
-    def clean(self) -> None:
-        pass
+    return _MockVibrations
 
 
-class MockVibrationsImaginary:
-    """ASE returns *complex* frequencies for imaginary modes (e.g. ``0+965j``)."""
-
-    def __init__(
-        self,
-        atoms: Atoms,
-        name: str | None = None,
-        indices: list[int] | None = None,
-    ) -> None:
-        self.atoms = atoms
-        self.indices = indices
-
-    def run(self) -> None:
-        pass
-
-    def get_frequencies(self) -> np.ndarray:
-        return np.array([0 + 965j, 0 + 0j, 0 + 0j, 50 + 0j, 100 + 0j, 150 + 0j])
-
-    def clean(self) -> None:
-        pass
-
-
-class MockVibrationsComplexRealMinimum:
-    """Complex dtype but no imaginary modes: still a true minimum."""
-
-    def __init__(
-        self,
-        atoms: Atoms,
-        name: str | None = None,
-        indices: list[int] | None = None,
-    ) -> None:
-        self.atoms = atoms
-        self.indices = indices
-
-    def run(self) -> None:
-        pass
-
-    def get_frequencies(self) -> np.ndarray:
-        return np.array([-0.1 + 0j, 0 + 0j, 0.1 + 0j, 50 + 0j, 100 + 0j, 150 + 0j])
-
-    def clean(self) -> None:
-        pass
+MockVibrationsSaddle = _make_mock_vibrations([-100.0, 0.0, 0.0, 50.0, 100.0, 150.0])
+MockVibrationsTrueMinimum = _make_mock_vibrations([-0.1, 0.0, 0.1, 50.0, 100.0, 150.0])
+MockVibrationsImaginary = _make_mock_vibrations(
+    [0 + 965j, 0 + 0j, 0 + 0j, 50 + 0j, 100 + 0j, 150 + 0j]
+)
+MockVibrationsComplexRealMinimum = _make_mock_vibrations(
+    [-0.1 + 0j, 0 + 0j, 0.1 + 0j, 50 + 0j, 100 + 0j, 150 + 0j]
+)
 
 
 class MockVibrationsCapture:
@@ -314,26 +266,10 @@ def test_is_true_minimum_imag_freq_threshold_variations(
     atoms.calc = EMT()
     perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.01, steps=10)
 
-    class MockVibrationsSmallImag:
-        def __init__(
-            self,
-            atoms: Atoms,
-            name: str | None = None,
-            indices: list[int] | None = None,
-        ) -> None:
-            self.atoms = atoms
-            self.indices = indices
-
-        def run(self) -> None:
-            pass
-
-        def get_frequencies(self) -> np.ndarray:
-            return np.array([-5.0, 0.0, 0.0, 50.0, 100.0, 150.0])
-
-        def clean(self) -> None:
-            pass
-
-    monkeypatch.setattr("scgo.utils.helpers.Vibrations", MockVibrationsSmallImag)
+    monkeypatch.setattr(
+        "scgo.utils.helpers.Vibrations",
+        _make_mock_vibrations([-5.0, 0.0, 0.0, 50.0, 100.0, 150.0]),
+    )
 
     is_min_strict = is_true_minimum(
         atoms,

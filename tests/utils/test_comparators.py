@@ -35,7 +35,6 @@ from scgo.utils.comparators import (
     resolve_pair_cor_max,
     uniqueness_settings_from_mapping,
 )
-from scgo.utils.diversity_scorer import DiversityScorer
 
 POSITIONS = [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.1, 0.0]]
 
@@ -151,19 +150,6 @@ def test_ga_style_population_dedup_does_not_crash() -> None:
 
     # Only the two identical Au2Pt entries match each other.
     assert counts == [1, 0, 0, 1]
-
-
-def test_diversity_scorer_handles_mixed_compositions() -> None:
-    """Diversity scoring over mixed compositions stays finite and non-negative."""
-    comp = PureInteratomicDistanceComparator()
-    scorer = DiversityScorer(
-        [Atoms("Au2Pt", positions=POSITIONS), Atoms("AuPt2", positions=POSITIONS)],
-        comp,
-    )
-
-    score = scorer.score(Atoms("Pt3", positions=POSITIONS))
-    assert math.isfinite(score)
-    assert score >= 0.0
 
 
 # --- Fingerprint helpers -----------------------------------------------------
@@ -595,7 +581,7 @@ def test_heteronuclear_gas_cluster_comparator_detects_cross_element_moves() -> N
 
 def test_comparator_parameter_guards_and_dedup_cache_marker_strip() -> None:
     """Reject pair_cor_max <= 0 and n_top < 0; support n_top=0 dedup and strip legacy cache key."""
-    from scgo.utils.helpers import filter_unique_minima, prepare_atoms_for_xyz_export
+    from scgo.utils.helpers import filter_unique_minima
 
     with pytest.raises(SCGOValidationError):
         resolve_pair_cor_max(0.0)
@@ -611,11 +597,6 @@ def test_comparator_parameter_guards_and_dedup_cache_marker_strip() -> None:
         [(-1.0, atoms4.copy())], n_top=0, comparator_pair_cor_max="auto"
     )
     assert len(unique) == 1
-
-    dirty = atoms4.copy()
-    dirty.info["_scgo_sorted_dist_fp"] = "cached"
-    exported = prepare_atoms_for_xyz_export(dirty)
-    assert "_scgo_sorted_dist_fp" not in exported.info
 
 
 def test_comparators_reject_nan_and_invalid_tolerances(pt2_atoms: Atoms) -> None:

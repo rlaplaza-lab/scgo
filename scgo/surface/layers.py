@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 from ase import Atoms
 
 from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGOValidationError
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import in_plane_mic_distance_sq
 from scgo.utils.validation import validate_surface_normal_axis
 
@@ -18,6 +20,9 @@ _EXPOSED_OCCLUSION_NN_FRACTION = 0.72
 _EXPOSED_OCCLUSION_DZ_A = -0.30
 _EXPOSED_DEFAULT_NN_A = 2.5
 _COLLINEAR_IN_PLANE_TOL_A = 0.25
+_EXPOSED_TOP_LAYER_CACHE: BoundedLRUCache[tuple[Any, ...], tuple[int, ...]] = (
+    BoundedLRUCache(maxsize=64)
+)
 
 
 def effective_layer_cluster_threshold(
@@ -355,17 +360,32 @@ def slab_exposed_top_layer_indices(
     threshold: float | str | None = "auto",
 ) -> list[int]:
     """Return top-layer slab indices, falling back to unoccluded atoms on stepped surfaces."""
-    pos = slab.get_positions()
+    validate_surface_normal_axis(axis)
+    resolved_thresh = resolve_layer_cluster_threshold(threshold)
+    pos = np.ascontiguousarray(slab.get_positions(), dtype=np.float64)
     if len(pos) == 0:
         return []
+    cache_key = (
+        pos.shape,
+        pos.tobytes(),
+        slab.get_atomic_numbers().tobytes(),
+        np.ascontiguousarray(slab.cell.array, dtype=np.float64).tobytes(),
+        tuple(bool(p) for p in slab.get_pbc()),
+        int(axis),
+        resolved_thresh,
+    )
+    cached = _EXPOSED_TOP_LAYER_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
     indices = slab_top_layer_indices(
         pos,
         slab.get_chemical_symbols(),
         axis,
-        threshold=threshold,
+        threshold=resolved_thresh,
     )
     if len(pos) >= 6 and _is_collinear_in_plane(pos[indices], axis):
         exposed = _exposed_surface_atom_indices(slab, axis)
         if len(exposed) > len(indices):
-            return exposed
-    return indices
+            indices = exposed
+    _EXPOSED_TOP_LAYER_CACHE.put(cache_key, tuple(indices))
+    return list(indices)

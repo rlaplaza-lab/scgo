@@ -2,21 +2,23 @@
 
 from __future__ import annotations
 
-import numbers
 from dataclasses import dataclass
 from typing import Any
 
 from scgo.calculators.torchsim_params import build_torchsim_params
-from scgo.constants import is_auto_sentinel, normalize_calculator_name
+from scgo.constants import (
+    DEFAULT_BINDING_PENETRATION_TOLERANCE_A,
+    HESSIAN_MAX_MOBILE,
+    is_auto_sentinel,
+    normalize_calculator_name,
+)
 from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.pair_selection_defaults import (
     pair_selection_param_defaults,
-    targeted_max_endpoint_mismatch_default,
 )
 from scgo.param_presets import (
-    HESSIAN_MAX_MOBILE,
     TS_POSTPROCESS_DEFAULTS,
     get_ts_defaults,
 )
@@ -28,10 +30,18 @@ from scgo.system_types import (
     SystemType,
     get_system_policy,
     validate_cluster_adsorbate_targeting,
-    validate_system_type_settings,
 )
+from scgo.system_types.policy import resolve_and_validate_surface_config
 from scgo.utils.comparators import resolve_pair_cor_max
 from scgo.utils.torchsim_policy import resolve_ts_torchsim_flags
+from scgo.utils.validation import validate_int_bounds
+
+_PAIR_SCORE_WEIGHT_KEYS: tuple[str, ...] = (
+    "pair_score_w_gap",
+    "pair_score_w_distinct",
+    "pair_score_w_mismatch",
+    "pair_score_w_core",
+)
 
 
 def resolve_parallel_neb_batch_atoms(
@@ -40,34 +50,14 @@ def resolve_parallel_neb_batch_atoms(
     """Resolve ``parallel_neb_max_batch_atoms`` (``None`` / ``'auto'`` -> live VRAM calibration, or positive int)."""
     if is_auto_sentinel(raw_val, include_none=True):
         return None
-    if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Integral):
-        raise SCGOValidationError(
-            "parallel_neb_max_batch_atoms must be a non-bool integer, 'auto', or None, "
-            f"got {raw_val!r}."
-        )
-    resolved = int(raw_val)
-    if resolved <= 0:
-        raise SCGOValidationError(
-            f"parallel_neb_max_batch_atoms must be positive when set as an integer, got {raw_val!r}."
-        )
-    return resolved
+    return validate_int_bounds("parallel_neb_max_batch_atoms", raw_val, min_val=1)
 
 
 def resolve_hessian_max_mobile(raw_val: int | None) -> int | None:
     """Resolve ``hessian_max_mobile`` (``None`` -> unlimited FD Hessian, or non-negative int)."""
     if raw_val is None:
         return None
-    if isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Integral):
-        raise SCGOValidationError(
-            "hessian_max_mobile must be a non-negative integer or None, "
-            f"got {raw_val!r}."
-        )
-    resolved = int(raw_val)
-    if resolved < 0:
-        raise SCGOValidationError(
-            f"hessian_max_mobile must be non-negative or None, got {raw_val!r}."
-        )
-    return resolved
+    return validate_int_bounds("hessian_max_mobile", raw_val, min_val=0)
 
 
 def resolve_ts_neb_knobs(
@@ -156,6 +146,7 @@ class NebRunConfig:
     pair_ads_hop_max: float | str | None = None
     require_first_order_saddle: bool = True
     hessian_max_mobile: int | None = HESSIAN_MAX_MOBILE
+    binding_penetration_tolerance_a: float = DEFAULT_BINDING_PENETRATION_TOLERANCE_A
 
 
 # Keys without per-system defaults: pass through as-is (None when missing is
@@ -303,28 +294,12 @@ def coerce_ts_params_to_runner_kwargs(
         ts_params.get("use_torchsim"),
         ts_params.get("use_parallel_neb"),
     )
-    ts_surface_config = ts_params.get("surface_config")
-    if (
-        surface_config is not None
-        and ts_surface_config is not None
-        and surface_config != ts_surface_config
-    ):
-        raise SCGOValidationError(
-            "run surface_config and ts_params['surface_config'] disagree."
-        )
-    resolved_surface_config = (
-        surface_config if surface_config is not None else ts_surface_config
-    )
-    if resolved_surface_config is not None and not isinstance(
-        resolved_surface_config, SurfaceSystemConfig
-    ):
-        raise SCGOValidationError(
-            "surface_config must be a SurfaceSystemConfig instance, "
-            f"got {type(resolved_surface_config).__name__}."
-        )
-    validate_system_type_settings(
-        system_type=system_type,
-        surface_config=resolved_surface_config,
+    resolved_surface_config = resolve_and_validate_surface_config(
+        system_type,
+        [
+            ("run surface_config", surface_config),
+            ("ts_params['surface_config']", ts_params.get("surface_config")),
+        ],
     )
 
     _ts_missing = object()
@@ -334,6 +309,8 @@ def coerce_ts_params_to_runner_kwargs(
         unset_token=_ts_missing,
     )
     ts_batch_atoms: int | None = resolved_neb["parallel_neb_max_batch_atoms"]
+    raw_ts_fmax = ts_params.get("torchsim_fmax")
+    raw_ts_max_steps = ts_params.get("torchsim_max_steps")
     kwargs: dict[str, Any] = {
         "params": {
             "calculator": ts_params["calculator"],
@@ -343,9 +320,13 @@ def coerce_ts_params_to_runner_kwargs(
         "use_torchsim": use_ts,
         "use_parallel_neb": use_pn,
         "torchsim_params": {
-            "force_tol": ts_params.get("torchsim_fmax", ts_defaults["torchsim_fmax"]),
-            "max_steps": ts_params.get(
-                "torchsim_max_steps", ts_defaults["torchsim_max_steps"]
+            "force_tol": (
+                ts_defaults["torchsim_fmax"] if raw_ts_fmax is None else raw_ts_fmax
+            ),
+            "max_steps": (
+                ts_defaults["torchsim_max_steps"]
+                if raw_ts_max_steps is None
+                else raw_ts_max_steps
             ),
         },
     }
@@ -403,11 +384,11 @@ def coerce_ts_params_to_runner_kwargs(
 
     # Generic (system-type-agnostic) defaults.
     for key, def_val in _TS_PARAM_GENERIC_DEFAULTS.items():
-        kwargs[key] = ts_params.get(key, def_val)
-    raw_req_saddle = kwargs.get("require_first_order_saddle")
-    kwargs["require_first_order_saddle"] = (
-        True if raw_req_saddle is None else bool(raw_req_saddle)
-    )
+        raw_val = ts_params.get(key, def_val)
+        if key in ("dedupe_minima", "dedupe_ts", "require_first_order_saddle"):
+            kwargs[key] = bool(def_val) if raw_val is None else bool(raw_val)
+        else:
+            kwargs[key] = raw_val
     kwargs["hessian_max_mobile"] = resolve_hessian_max_mobile(
         kwargs.get("hessian_max_mobile")
     )
@@ -446,20 +427,20 @@ def coerce_ts_params_to_runner_kwargs(
             target_mode=resolved_target_mode,
             freeze_core_geometry=freeze_core,
         )
+        # Only swap the 4 pair-score weights as a unit when all four still
+        # match the generic "any" defaults (never overwrite partial custom weights).
+        weights_unmodified = all(
+            k not in ts_params or kwargs.get(k) == any_pair_defaults[k]
+            for k in _PAIR_SCORE_WEIGHT_KEYS
+        )
         for p_key, targ_val in targeted_pair_defaults.items():
-            cur_val = kwargs.get(p_key)
-            if p_key not in ts_params or (
-                p_key in any_pair_defaults and cur_val == any_pair_defaults[p_key]
+            if p_key in _PAIR_SCORE_WEIGHT_KEYS:
+                if weights_unmodified:
+                    kwargs[p_key] = targ_val
+                continue
+            if p_key not in ts_params or kwargs.get(p_key) == any_pair_defaults.get(
+                p_key
             ):
                 kwargs[p_key] = targ_val
-        if kwargs.get("max_endpoint_mismatch") == ts_defaults.get(
-            "max_endpoint_mismatch"
-        ):
-            targ_mismatch = targeted_max_endpoint_mismatch_default(
-                target_mode=resolved_target_mode,
-                freeze_core_geometry=freeze_core,
-            )
-            if targ_mismatch is not None:
-                kwargs["max_endpoint_mismatch"] = targ_mismatch
 
     return kwargs

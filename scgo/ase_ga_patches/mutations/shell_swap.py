@@ -12,7 +12,7 @@ from scgo.ase_ga_patches.mutations._common import (
     IDENTITY_ATOL,
     MutationOperator,
     _MutationContext,
-    _get_cached_slab_top_layer,
+    _get_slab_top_layer,
     _prepare_unwrapped_mobile,
     _select_target_group_tags,
     _try_swap_with_local_relief,
@@ -116,7 +116,7 @@ class ShellSwapMutation(MutationOperator):
             # Coordination-shell coordinate on surfaces: buried/interface high-CN
             # atoms are inner, under-coordinated exposed shell atoms are outer.
             cf = normalize_connectivity_factor(resolve_op_connectivity_factor(self))
-            top_layer_info = _get_cached_slab_top_layer(slab, self.surface_normal_axis)
+            top_layer_info = _get_slab_top_layer(slab, self.surface_normal_axis)
             mob_r = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
             if top_layer_info is not None:
                 top_pos, top_syms, r_top = top_layer_info

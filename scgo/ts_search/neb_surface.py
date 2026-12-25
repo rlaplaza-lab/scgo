@@ -7,7 +7,7 @@ untouched. Does not change NEB ``status``; fidelity fields are diagnostic only.
 from __future__ import annotations
 
 import math
-from collections import OrderedDict, defaultdict, deque
+from collections import defaultdict, deque
 from collections.abc import Callable, Sequence
 from math import sqrt
 from typing import Any
@@ -15,7 +15,6 @@ from typing import Any
 import numpy as np
 from ase import Atoms, units
 from ase.constraints import FixAtoms, FixBondLengths
-from ase.geometry import find_mic
 
 from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
@@ -30,6 +29,8 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
+from scgo.utils.cache import BoundedLRUCache
+from scgo.utils.geometry_math import find_mic_fast, pairwise_distances
 from scgo.utils.helpers import extract_fixatoms_indices, mass_frequency_scale
 from scgo.utils.logging import get_logger
 
@@ -43,13 +44,19 @@ FD_DELTA_A: float = 0.002
 IMAGINARY_CUTOFF_CM: float = -15.0
 # Same-layer vertical band (Å) used to seed slab sublattice symmetry translations.
 _SYMMETRY_SAME_LAYER_TOL_A: float = 0.45
+# Lattice-image ranking tie tolerance (Å) for (max, rms) displacement scores.
+_LATTICE_SCORE_TIE_A: float = 1e-8
+_SLAB_MAP_DEFAULT_TOL_A: float = 0.1
+_SLAB_MAP_D_COV_FRAC: float = 0.04
+_SYMMETRY_ROT_ATOL: float = 1e-4
+_SYMMETRY_SHIFT_DUP_TOL_A: float = 1e-3
 # Mass-scaled Eckart rigid-body cutoff (cm^-1 at light-atom scale=1.0).
 _ECKART_RIGID_GATE_CM: float = 250.0
 _INPLANE_SYM_CACHE_MAX: int = 64
-_INPLANE_SYM_CACHE: OrderedDict[
+_INPLANE_SYM_CACHE: BoundedLRUCache[
     tuple[bytes, bytes, bytes, bytes, tuple[int, ...], bytes],
     list[tuple[np.ndarray, np.ndarray]],
-] = OrderedDict()
+] = BoundedLRUCache(_INPLANE_SYM_CACHE_MAX)
 # ASE Vibrations conversion (see ase.vibrations.data / vibrations.py).
 _HBAR_TO_ENERGY = units._hbar * units.m / sqrt(units._e * units._amu)
 
@@ -116,7 +123,7 @@ def unwrap_breaks_mic(
     if not bool(np.any(pbc_mic)):
         return False
     raw_disp = unw_arr[changed] - r_arr[changed]
-    mic_disp, _ = find_mic(raw_disp, cell_arr, pbc_mic)
+    mic_disp, _ = find_mic_fast(raw_disp, cell_arr, pbc_mic)
     return bool(
         np.max(np.linalg.norm(raw_disp - np.asarray(mic_disp, dtype=float), axis=1))
         > 1e-5
@@ -189,7 +196,7 @@ def _unwrap_mic_component(
             if nb not in member_set:
                 continue
             raw_d = np.asarray(pos[nb] - pos[parent], dtype=float).reshape(1, 3)
-            target, _ = find_mic(raw_d, cell, pbc)
+            target, _ = find_mic_fast(raw_d, cell, pbc)
             target_v = np.asarray(target, dtype=float).reshape(3)
             dn = _lattice_wrap_integers(raw_d.reshape(3), target_v, cell, pbc)
             w_prop = (w_parent[0] + dn[0], w_parent[1] + dn[1], w_parent[2] + dn[2])
@@ -329,7 +336,7 @@ def consistent_product_positions(
     shift_span = max(0, int(max_lattice_shift))
     unpinned_anchor = sorted(anchor - pin)
     if shift_span >= 1 and unpinned_anchor:
-        d_anc, _ = find_mic(
+        d_anc, _ = find_mic_fast(
             out[unpinned_anchor] - ref_pos[unpinned_anchor], cell, pbc_mic
         )
         out[unpinned_anchor] = ref_pos[unpinned_anchor] + np.asarray(d_anc, dtype=float)
@@ -348,7 +355,7 @@ def consistent_product_positions(
     )
     if not multi_components:
         if mobile_indices:
-            d_lone, _ = find_mic(
+            d_lone, _ = find_mic_fast(
                 out[mobile_indices] - ref_pos[mobile_indices], cell, pbc_mic
             )
             out[mobile_indices] = ref_pos[mobile_indices] + np.asarray(
@@ -364,7 +371,9 @@ def consistent_product_positions(
         # Anchor root on the atom with minimum MIC displacement from reactant,
         # then unwrap intact product bonds around it (product MIC vectors keep
         # bond lengths exact even under 180-deg rotations across PBC).
-        d_m, _ = find_mic(out[mobile_members] - ref_pos[mobile_members], cell, pbc_mic)
+        d_m, _ = find_mic_fast(
+            out[mobile_members] - ref_pos[mobile_members], cell, pbc_mic
+        )
         dists = np.linalg.norm(np.asarray(d_m, dtype=float), axis=1)
         root_idx = min(
             range(len(mobile_members)),
@@ -377,23 +386,25 @@ def consistent_product_positions(
         if unwrapped_comp is None:
             continue
         handled_mobile.update(mobile_members)
+        comp_pos = np.array([unwrapped_comp[m] for m in mobile_members], dtype=float)
+        ref_comp = ref_pos[mobile_members]
         best_shift = np.zeros(3, dtype=float)
-        best_root_err = float(
-            np.linalg.norm(unwrapped_comp[root_atom] - ref_pos[root_atom])
-        )
+        best_score = (float("inf"), float("inf"))
         for shift in images:
-            err_root = float(
-                np.linalg.norm(unwrapped_comp[root_atom] + shift - ref_pos[root_atom])
-            )
-            if err_root < best_root_err - 1e-12:
-                best_root_err = err_root
+            norms = np.linalg.norm(comp_pos + shift - ref_comp, axis=1)
+            score = (float(np.max(norms)), float(np.sqrt(np.mean(norms * norms))))
+            if score[0] < best_score[0] - _LATTICE_SCORE_TIE_A or (
+                abs(score[0] - best_score[0]) <= _LATTICE_SCORE_TIE_A
+                and score[1] < best_score[1] - _LATTICE_SCORE_TIE_A
+            ):
+                best_score = score
                 best_shift = shift
         for m in mobile_members:
             out[m] = unwrapped_comp[m] + best_shift
 
     remaining_mobile = [idx for idx in mobile_indices if idx not in handled_mobile]
     if remaining_mobile:
-        d_rem, _ = find_mic(
+        d_rem, _ = find_mic_fast(
             out[remaining_mobile] - ref_pos[remaining_mobile], cell, pbc_mic
         )
         out[remaining_mobile] = ref_pos[remaining_mobile] + np.asarray(
@@ -556,41 +567,33 @@ def _slab_maps_to_itself(
                 for z in np.unique(nums)
                 if 0 < int(z) < len(chemical_symbols)
             ]
-            tol_eff = 0.04 * mean_covalent_bond_length(syms) if syms else 0.1
+            tol_eff = (
+                _SLAB_MAP_D_COV_FRAC * mean_covalent_bond_length(syms)
+                if syms
+                else _SLAB_MAP_DEFAULT_TOL_A
+            )
         else:
-            tol_eff = 0.1
+            tol_eff = _SLAB_MAP_DEFAULT_TOL_A
     else:
         tol_eff = float(tol)
     rotated = (slab_pos - center) @ rot.T + center
     if shift is not None:
         rotated = rotated + np.asarray(shift, dtype=float).reshape(1, 3)
-    tol_sq = tol_eff * tol_eff
-    pbc_bool = np.asarray(pbc, dtype=bool)
-    use_frac = abs(float(np.linalg.det(cell))) > 1e-12
-    inv_cell = np.linalg.inv(cell) if use_frac else None
-
-    def _subset_maps(ref_pts: np.ndarray, rot_pts: np.ndarray) -> bool:
-        if use_frac and inv_cell is not None:
-            f_ref = ref_pts @ inv_cell
-            f_rot = rot_pts @ inv_cell
-            df = f_ref[None, :, :] - f_rot[:, None, :]
-            if bool(np.any(pbc_bool)):
-                df[:, :, pbc_bool] -= np.rint(df[:, :, pbc_bool])
-            d_cart = df @ cell
-            sq = np.einsum("ijk,ijk->ij", d_cart, d_cart)
-            return float(sq.min(axis=1).max()) <= tol_sq
-        for atom in rot_pts:
-            disp, _ = find_mic(ref_pts - atom, cell=cell, pbc=pbc)
-            if float(np.linalg.norm(disp, axis=1).min()) > tol_eff:
-                return False
-        return True
 
     groups = (
         [(slab_pos, rotated)]
         if nums is None
         else [(slab_pos[m], rotated[m]) for z in np.unique(nums) for m in (nums == z,)]
     )
-    return all(_subset_maps(ref_pts, rot_pts) for ref_pts, rot_pts in groups)
+    return all(
+        float(
+            pairwise_distances(rot_pts, ref_pts, cell=cell, pbc=pbc, use_mic=True)
+            .min(axis=1)
+            .max()
+        )
+        <= tol_eff
+        for ref_pts, rot_pts in groups
+    )
 
 
 def _bravais_2d_proper_rotations(
@@ -670,7 +673,6 @@ def inplane_symmetry_operations(
     )
     cached_ops = _INPLANE_SYM_CACHE.get(cache_key)
     if cached_ops is not None:
-        _INPLANE_SYM_CACHE.move_to_end(cache_key)
         return [(r.copy(), t.copy()) for r, t in cached_ops]
 
     kept: list[tuple[np.ndarray, np.ndarray]] = [(identity, zero_shift)]
@@ -685,7 +687,9 @@ def inplane_symmetry_operations(
         same_z_targets = slab_pos[slab_numbers == ref_z]
     for rot in candidates:
         if not allow_sublattice_shifts:
-            if not np.allclose(rot, identity, atol=1e-4) and _slab_maps_to_itself(
+            if not np.allclose(
+                rot, identity, atol=_SYMMETRY_ROT_ATOL
+            ) and _slab_maps_to_itself(
                 slab_pos,
                 rot,
                 center,
@@ -697,7 +701,7 @@ def inplane_symmetry_operations(
             continue
         rot_ref0 = (slab_pos[0] - center) @ rot.T + center
         raw_taus = same_z_targets - rot_ref0[None, :]
-        mic_taus, _ = find_mic(raw_taus, cell=cell, pbc=pbc_mic)
+        mic_taus, _ = find_mic_fast(raw_taus, cell=cell, pbc=pbc_mic)
         mic_taus_arr = np.asarray(mic_taus, dtype=float).reshape(-1, 3)
         mic_taus_arr[:, normal_axis] = 0.0
         for tau in mic_taus_arr:
@@ -713,18 +717,16 @@ def inplane_symmetry_operations(
                 continue
             is_dup = False
             for r_prev, t_prev in kept:
-                if np.allclose(rot, r_prev, atol=1e-4):
-                    dt, _ = find_mic(
+                if np.allclose(rot, r_prev, atol=_SYMMETRY_ROT_ATOL):
+                    dt, _ = find_mic_fast(
                         (tau - t_prev).reshape(1, 3), cell=cell, pbc=pbc_mic
                     )
-                    if float(np.linalg.norm(dt)) <= 1e-3:
+                    if float(np.linalg.norm(dt)) <= _SYMMETRY_SHIFT_DUP_TOL_A:
                         is_dup = True
                         break
             if not is_dup:
                 kept.append((rot, tau.copy()))
-    _INPLANE_SYM_CACHE[cache_key] = [(r.copy(), t.copy()) for r, t in kept]
-    if len(_INPLANE_SYM_CACHE) > _INPLANE_SYM_CACHE_MAX:
-        _INPLANE_SYM_CACHE.popitem(last=False)
+    _INPLANE_SYM_CACHE.put(cache_key, [(r.copy(), t.copy()) for r, t in kept])
     return kept
 
 
@@ -799,7 +801,7 @@ def symmetry_anchor_center(
         com = _circular_inplane_reference(slab_pos, cell, pbc_mic)
     else:
         com = _circular_inplane_reference(mobile, cell, pbc_mic)
-    disp, _ = find_mic(slab_pos - com, cell=cell, pbc=pbc_mic)
+    disp, _ = find_mic_fast(slab_pos - com, cell=cell, pbc=pbc_mic)
     anchor_idx = int(np.argmin(np.linalg.norm(disp, axis=1)))
     return slab_pos[anchor_idx].copy()
 
@@ -811,17 +813,15 @@ def symmetry_product_rejected(
     used_symmetry_copy: bool,
 ) -> bool:
     """True when a non-identity symmetry copy is non-finite or drifted above ``SYMMETRY_DRIFT_EV``."""
-    if (
-        not used_symmetry_copy
-        or product_energy is None
-        or reference_product_energy is None
-    ):
-        return False
-    pe = float(product_energy)
-    re = float(reference_product_energy)
-    if not (math.isfinite(pe) and math.isfinite(re)):
+    try:
+        ensure_symmetry_copy_energy(
+            product_energy,
+            reference_product_energy,
+            used_symmetry_copy=used_symmetry_copy,
+        )
+    except SCGOValidationError:
         return True
-    return abs(pe - re) > SYMMETRY_DRIFT_EV
+    return False
 
 
 def ensure_symmetry_copy_energy(
@@ -1041,6 +1041,36 @@ def finite_difference_hessian(
     return 0.5 * (h + h.T)
 
 
+def _effective_mic_pbc(atoms: Atoms, *, n_slab: int = 0) -> np.ndarray:
+    """PBC mask honoring open surface-normal axis when slab or 2D PBC applies."""
+    if _requires_surface_pbc_alignment(atoms, n_slab=n_slab):
+        return _pbc_for_mic_alignment(atoms.pbc)
+    return np.asarray(atoms.pbc, dtype=bool)
+
+
+def _central_band_tangent(
+    band_images: Sequence[Atoms],
+    ts_index: int,
+    *,
+    use_mic: bool,
+    n_slab: int = 0,
+) -> np.ndarray:
+    """Central Cartesian band chord ``(next - curr) + (curr - prev)`` with MIC."""
+    k = int(ts_index)
+    prev_pos = np.asarray(band_images[k - 1].get_positions(), dtype=float)
+    curr_pos = np.asarray(band_images[k].get_positions(), dtype=float)
+    next_pos = np.asarray(band_images[k + 1].get_positions(), dtype=float)
+    if use_mic and any(bool(x) for x in band_images[k].pbc):
+        cell_arr = _cell_array(band_images[k].cell)
+        pbc_eff = _effective_mic_pbc(band_images[k], n_slab=n_slab)
+        dp_plus, _ = find_mic_fast(next_pos - curr_pos, cell=cell_arr, pbc=pbc_eff)
+        dp_minus, _ = find_mic_fast(curr_pos - prev_pos, cell=cell_arr, pbc=pbc_eff)
+    else:
+        dp_plus = next_pos - curr_pos
+        dp_minus = curr_pos - prev_pos
+    return np.asarray(dp_plus + dp_minus, dtype=float)
+
+
 def constrained_vibrational_spectrum(
     atoms: Atoms,
     hessian: np.ndarray,
@@ -1101,6 +1131,7 @@ def constrained_vibrational_spectrum(
     pos = np.asarray(atoms.get_positions(), dtype=float)
     has_pbc = any(bool(x) for x in atoms.pbc)
     cell_arr = _cell_array(atoms.cell) if has_pbc else None
+    pbc_eff = _effective_mic_pbc(atoms, n_slab=n_slab_i) if has_pbc else None
 
     bond_pairs: list[tuple[int, int]] = []
     for con in atoms.constraints:
@@ -1114,8 +1145,8 @@ def constrained_vibrational_spectrum(
     bond_geom: list[tuple[int, int, np.ndarray, float]] = []
     for a_g, b_g in bond_pairs:
         r_ab = pos[b_g] - pos[a_g]
-        if has_pbc and cell_arr is not None:
-            r_ab_mic, _ = find_mic(r_ab.reshape(1, 3), cell=cell_arr, pbc=atoms.pbc)
+        if has_pbc and cell_arr is not None and pbc_eff is not None:
+            r_ab_mic, _ = find_mic_fast(r_ab.reshape(1, 3), cell=cell_arr, pbc=pbc_eff)
             r_ab = r_ab_mic.reshape(3)
         dist = float(np.linalg.norm(r_ab))
         if dist < 1e-12:
@@ -1248,17 +1279,9 @@ def constrained_vibrational_spectrum(
         and 0 < int(ts_index) < len(band_images) - 1
         and vecs_sub.shape[1] > 0
     ):
-        k = int(ts_index)
-        prev_pos = np.asarray(band_images[k - 1].get_positions(), dtype=float)
-        curr_pos = pos
-        next_pos = np.asarray(band_images[k + 1].get_positions(), dtype=float)
-        if has_pbc and cell_arr is not None:
-            dp_plus, _ = find_mic(next_pos - curr_pos, cell=cell_arr, pbc=atoms.pbc)
-            dp_minus, _ = find_mic(curr_pos - prev_pos, cell=cell_arr, pbc=atoms.pbc)
-        else:
-            dp_plus = next_pos - curr_pos
-            dp_minus = curr_pos - prev_pos
-        tau_cart = (dp_plus + dp_minus)[mobile]
+        tau_cart = _central_band_tangent(
+            band_images, int(ts_index), use_mic=has_pbc, n_slab=n_slab_i
+        )[mobile]
         tau_mw = (tau_cart * (masses[:, None] ** 0.5)).ravel()
         # Project the finite-step chord onto the internal constrained subspace
         # (removing rigid-body Eckart drift on free gas clusters and secant

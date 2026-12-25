@@ -183,33 +183,28 @@ def test_random_spherical_target_point_group_enforces_blmin_ratio(
             symmetry_tol=SYMMETRY_TEST_TOL,
         )
 
-    # Defense-in-depth: even if build_symmetric_cluster produced a cluster that
-    # violates blmin_ratio (e.g. spaced at 0.35), random_spherical's validate_fn
-    # must reject it.
-    clashing = wider.copy()
-    clashing.set_positions(clashing.get_positions() * 0.25)
+    # random_spherical passes steric_floor as clash_factor and validate_fn=None
+    # so build_symmetric_cluster enforces blmin_ratio inside _finalize_symmetric_atoms
+    # without a redundant outer validation callback.
+    seen_kwargs: dict[str, Any] = {}
 
-    def _bad_builder(
-        *_args: Any, validate_fn: Callable[[Atoms], bool], **_kw: Any
-    ) -> Atoms:
-        if not validate_fn(clashing):
-            raise SCGOValidationError("validate_fn rejected assembled cluster")
-        return clashing
+    def _capture_builder(*_args: Any, **kw: Any) -> Atoms:
+        seen_kwargs.update(kw)
+        return wider.copy()
 
-    monkeypatch.setattr(sym_assembly, "build_symmetric_cluster", _bad_builder)
-    with pytest.raises(
-        SCGOValidationError, match="validate_fn rejected assembled cluster"
-    ):
-        random_spherical(
-            composition,
-            cell_side=cell_side_for_composition(composition),
-            rng=rng,
-            min_distance_factor=0.3,
-            blmin_ratio=0.7,
-            connectivity_factor=1.3,
-            target_point_group="Oh",
-            symmetry_tol=SYMMETRY_TEST_TOL,
-        )
+    monkeypatch.setattr(sym_assembly, "build_symmetric_cluster", _capture_builder)
+    random_spherical(
+        composition,
+        cell_side=cell_side_for_composition(composition),
+        rng=rng,
+        min_distance_factor=0.3,
+        blmin_ratio=0.7,
+        connectivity_factor=1.3,
+        target_point_group="Oh",
+        symmetry_tol=SYMMETRY_TEST_TOL,
+    )
+    assert seen_kwargs["validate_fn"] is None
+    assert seen_kwargs["clash_factor"] == pytest.approx(0.7)
 
 
 def _assembled_validator(composition: list[str]) -> Callable[[Atoms], bool]:
@@ -802,3 +797,32 @@ def test_linear_axial_builder_and_high_mismatch_wyckoff_packing() -> None:
         build_symmetric_cluster(
             ["C", "N", "O", "O"], "Dinfh", local_rng, cell_side=20.0
         )
+
+
+def test_pack_try_wyckoff_respects_low_clash_factor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_pack_try_wyckoff passes caller clash_factor directly without clamping up to 0.7."""
+    from scgo.symmetry.assembly import build_wyckoff_cluster
+
+    seen_floors: list[float] = []
+    orig_pack = assembly_mod.pack_affine_symmetric_basis
+
+    def _spy_pack(*args: Any, **kwargs: Any):
+        seen_floors.append(float(kwargs["steric_floor"]))
+        return orig_pack(*args, **kwargs)
+
+    monkeypatch.setattr(assembly_mod, "pack_affine_symmetric_basis", _spy_pack)
+
+    atoms = build_wyckoff_cluster(
+        ["Pt"] * 4 + ["Pd"] * 2,
+        "C2v",
+        np.random.default_rng(123),
+        cell_side=20.0,
+        tol=1e-2,
+        enable_pack_search=True,
+        clash_factor=0.45,
+        connectivity_factor=0.65,
+    )
+    assert atoms is not None and len(atoms) == 6
+    assert seen_floors and all(f == pytest.approx(0.45) for f in seen_floors)

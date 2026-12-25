@@ -59,7 +59,7 @@ class RunDirRecord:
     """Per-run params/composition snapshot written to ``metadata.json``.
 
     ``path_key`` is the component-aware directory identity (see
-    :func:`scgo.utils.path_keys.resolve_run_path_key`). The single run timestamp
+    :func:`scgo.utils.output_paths.resolve_run_path_key`). The single run timestamp
     is the provenance header's ``created_at``; this record carries no timestamp.
     """
 
@@ -214,6 +214,9 @@ def resolve_run_id_from_db_path(
             parts: tuple[str, ...] = parent_path.relative_to(base_path).parts
         except ValueError:
             parts = parent_path.parts
+        else:
+            if not parts:
+                parts = (base_path.name,)
     else:
         parts = parent_path.parts
 

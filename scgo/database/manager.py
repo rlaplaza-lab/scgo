@@ -13,7 +13,6 @@ from typing import Any, Literal
 from ase import Atoms
 
 from scgo.constants import DEFAULT_DIVERSITY_MAX_REFERENCES
-from scgo.database.cache import get_global_cache
 from scgo.database.connection import SqliteFileFingerprint, stat_sqlite_fingerprint
 from scgo.database.constants import DEFAULT_DB_MANAGER_CACHE_TTL_S
 from scgo.database.discovery import (
@@ -27,6 +26,7 @@ from scgo.database.helpers import (
     load_reference_structures,
 )
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
+from scgo.utils.cache import get_global_cache
 from scgo.utils.helpers import copy_atoms, get_cluster_formula
 from scgo.utils.logging import get_logger
 

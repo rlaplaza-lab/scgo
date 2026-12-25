@@ -16,10 +16,10 @@ from ase import Atoms
 
 from scgo.database.constants import DEFAULT_STREAM_CHUNK_SIZE, SYSTEMS_JSON_COLUMN
 from scgo.database.sync import is_retryable_error
-from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import TRACE, get_logger
+from scgo.utils.validation import validate_int_bounds
 
 logger = get_logger(__name__)
 
@@ -115,12 +115,7 @@ def iter_relaxed_structures(
     exclude_transition_states: bool = False,
 ) -> Generator[tuple[float, Atoms], None, None]:
     """Yield ``(energy, atoms)`` for relaxed rows via a single projected stream."""
-    if (
-        isinstance(chunk_size, bool)
-        or not isinstance(chunk_size, int)
-        or chunk_size <= 0
-    ):
-        raise SCGOValidationError("chunk_size must be a positive integer")
+    chunk_size = validate_int_bounds("chunk_size", chunk_size, min_val=1)
 
     where_sql = relaxed_rows_where_clause(
         require_final_minimum=require_final_minimum,

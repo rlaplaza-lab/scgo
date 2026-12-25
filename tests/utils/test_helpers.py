@@ -23,8 +23,6 @@ from scgo.metadata.atoms import compute_final_id, ensure_final_id, get_tag, get_
 from scgo.utils.helpers import (
     _assign_penalty_energy,
     adsorbate_primary_cell_shift,
-    auto_niter_local_relaxation,
-    auto_niter_ts,
     canonicalize_relaxed_for_storage,
     canonicalize_storage_frame,
     deep_merge_dicts,
@@ -43,6 +41,7 @@ from scgo.utils.logging import (
     suppress_matching_stdout,
     validate_verbosity,
 )
+from scgo.utils.search_budget import auto_niter_local_relaxation, auto_niter_ts
 from tests.helpers import _make_minima_atoms
 
 

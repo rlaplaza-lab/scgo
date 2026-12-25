@@ -474,10 +474,11 @@ class TestRandomSphericalInitialization:
         assert np.allclose(c[0, 0], side)
         assert np.allclose(c[1, 1], side)
         assert np.allclose(c[2, 2], side)
-        # Cluster COM should lie near the cell center for cubic placement.
-        com = atoms.get_center_of_mass()
+        # Cluster bounding box is centered at cell midpoint via _set_cubic_cell_and_center.
+        pos = atoms.get_positions()
+        bbox_center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
         half = side / 2.0
-        assert np.allclose(com, [half, half, half], atol=0.5)
+        assert np.allclose(bbox_center, [half, half, half], atol=1e-8)
 
     def test_random_spherical_placement_failure(self, rng):
         """Test that placement failure raises appropriate error."""
@@ -1013,28 +1014,26 @@ class TestRefactoredSeedGrowth:
     """Tests for refactored seed growth functions."""
 
     def test_filter_candidates_by_geometry(self):
-        """Test geometry filtering helper function."""
+        """Test geometry filtering keeps planar/3D seeds and drops single/linear."""
         from scgo.initialization.initializers import _filter_candidates_by_geometry
 
-        # Create test candidates - use 3D structures that should pass filter
-        # Planar structure (may or may not pass depending on classification)
-        planar = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0.5, 0.866, 0]])
-        # 3D structure (should definitely pass)
+        single = Atoms("Pt", positions=[[0, 0, 0]])
+        linear = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+        planar = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]])
         three_d = Atoms(
             "Pt4",
-            positions=[[0, 0, 0], [1, 0, 0], [0.5, 0.866, 0], [0.5, 0.289, 0.816]],
+            positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0], [1.25, 0.722, 2.041]],
         )
 
         candidates = {
+            "Pt": [(-2.0, single)],
+            "Pt2": [(-5.0, linear)],
             "Pt3": [(-10.0, planar)],
             "Pt4": [(-15.0, three_d)],
         }
 
         filtered = _filter_candidates_by_geometry(candidates)
-        # At least the 3D structure should be in filtered results
-        assert "Pt4" in filtered
-        # Pt3 may or may not be included depending on geometry classification
-        assert len(filtered) > 0
+        assert set(filtered.keys()) == {"Pt3", "Pt4"}
 
     def test_seed_sampling_strategies(self, rng):
         """Test seed sampling index strategy selection."""

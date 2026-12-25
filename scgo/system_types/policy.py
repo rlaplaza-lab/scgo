@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import numbers
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from ase import Atoms
 
+from scgo.constants import DEFAULT_ADSORBATE_MOVE_SCALE
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.connectivity_factor import (
@@ -16,6 +17,7 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     normalize_connectivity_factor,
 )
+from scgo.utils.validation import validate_int_bounds
 
 if TYPE_CHECKING:
     from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
@@ -55,7 +57,7 @@ class SystemPolicy:
 
     @property
     def adsorbate_move_scale(self) -> float:
-        return 0.6 if self.has_adsorbate else 1.0
+        return DEFAULT_ADSORBATE_MOVE_SCALE if self.has_adsorbate else 1.0
 
     @property
     def allow_composition_permutations(self) -> bool:
@@ -146,15 +148,12 @@ def select_scgo_minima_algorithm(
     :mod:`scgo.runner_params` can use it without importing :mod:`scgo.runner_go`,
     which avoids a circular import between those two modules.
     """
-    if (
-        isinstance(n_atoms, bool)
-        or not isinstance(n_atoms, numbers.Integral)
-        or int(n_atoms) < 1
-    ):
+    try:
+        n_atoms_int = validate_int_bounds("n_atoms", n_atoms, min_val=1)
+    except SCGOValidationError as exc:
         raise SCGOValidationError(
             f"select_scgo_minima_algorithm requires n_atoms >= 1, got {n_atoms!r}."
-        )
-    n_atoms_int = int(n_atoms)
+        ) from exc
     policy = get_system_policy(system_type)
     simple_allowed = not policy.uses_surface and not policy.has_adsorbate
     if n_atoms_int <= 2 and simple_allowed:
@@ -273,6 +272,41 @@ def validate_system_type_settings(
         from scgo.surface.partition import validate_slab_search_config
 
         validate_slab_search_config(surface_config)
+
+
+def resolve_and_validate_surface_config(
+    system_type: SystemType,
+    sources: Sequence[tuple[str, Any]],
+    *,
+    validate_settings: bool = True,
+) -> SurfaceSystemConfig | None:
+    """Resolve and validate ``surface_config`` across one or more labeled sources.
+
+    Every non-``None`` source must be a :class:`SurfaceSystemConfig` and all
+    non-``None`` sources must agree. When ``validate_settings`` is True, also
+    calls :func:`validate_system_type_settings`.
+    """
+    resolved: SurfaceSystemConfig | None = None
+    resolved_label: str | None = None
+    for label, candidate in sources:
+        if candidate is None:
+            continue
+        if not isinstance(candidate, SurfaceSystemConfig):
+            raise SCGOValidationError(
+                f"{label} must be a SurfaceSystemConfig instance or None, "
+                f"got {type(candidate).__name__}."
+            )
+        if resolved is None:
+            resolved = candidate
+            resolved_label = label
+        elif candidate != resolved:
+            raise SCGOValidationError(f"{resolved_label} and {label} disagree.")
+    if validate_settings:
+        validate_system_type_settings(
+            system_type=system_type,
+            surface_config=resolved,
+        )
+    return resolved
 
 
 def uses_surface(system_type: SystemType) -> bool:

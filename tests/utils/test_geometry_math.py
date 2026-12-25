@@ -13,20 +13,18 @@ from ase_ga.utilities import get_rotation_matrix
 from scgo.ase_ga_patches.mutations._common import lift_positions_clear_of_slab
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import _unit_vector
-from scgo.utils import geometric_prefilter
+from scgo.utils import geometry_math
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc,
-    top_layer_indices,
 )
 from scgo.utils.geometric_prefilter import (
     _BLMIN_THRESH_CACHE,
-    _triu_cache,
     fails_fast_geometric_prefilter,
 )
 from scgo.utils.geometry_math import (
     DEGENERATE_AXIS,
     ROTATION_AXIS_TOLERANCE,
-    BoundedLRUCache,
     append_unique_unit_vector,
     dense_mst_from_condensed,
     dense_mst_from_weights,
@@ -40,6 +38,7 @@ from scgo.utils.geometry_math import (
     random_unit_vector,
     rotation_matrix_a_to_b,
     rotation_matrix_axis_angle,
+    triu_indices_cached,
     wrap_periodic_positions,
 )
 
@@ -214,18 +213,7 @@ def test_kabsch_rotation_in_plane_aligns_and_fixes_normal_axis() -> None:
         kabsch_rotation_in_plane(ref, moving, surface_normal_axis=3)
 
 
-def test_combine_atoms_top_layer_indices_and_concatenate() -> None:
-    pos = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 5.0], [0.0, 0.0, 3.0], [0.0, 0.0, 4.0]])
-    assert top_layer_indices(pos, 2, thickness=1.5) == [1, 3]
-    assert top_layer_indices(pos, 2, thickness=0.0) == [1]
-    assert top_layer_indices(pos, 2, thickness=-1.0) == []
-    assert top_layer_indices(pos, 2, thickness=float("nan")) == []
-    assert top_layer_indices(np.empty((0, 3)), 2, thickness=2.0) == []
-
-    pos_nan = pos.copy()
-    pos_nan[0, 2] = float("nan")
-    assert top_layer_indices(pos_nan, 2, thickness=2.0) == []
-
+def test_combine_atoms_concatenate_inherit_cell_pbc() -> None:
     base = Atoms(
         "Pt", positions=[[0, 0, 0]], cell=[10, 10, 10], pbc=[True, True, False]
     )
@@ -257,7 +245,7 @@ def test_blmin_mutation_does_not_return_stale_cache_result() -> None:
 
 
 def test_triu_cache_is_lazy_on_cache_hit(monkeypatch: pytest.MonkeyPatch) -> None:
-    geometric_prefilter._TRIU_CACHE.clear()
+    geometry_math._TRIU_CACHE.clear()
     calls = {"n": 0}
     real_triu = np.triu_indices
 
@@ -265,10 +253,10 @@ def test_triu_cache_is_lazy_on_cache_hit(monkeypatch: pytest.MonkeyPatch) -> Non
         calls["n"] += 1
         return real_triu(n, k=k)
 
-    monkeypatch.setattr(geometric_prefilter.np, "triu_indices", _counting_triu)
+    monkeypatch.setattr(geometry_math.np, "triu_indices", _counting_triu)
 
-    first = _triu_cache(5)
-    second = _triu_cache(5)
+    first = triu_indices_cached(5)
+    second = triu_indices_cached(5)
     assert calls["n"] == 1
     assert first is second
 

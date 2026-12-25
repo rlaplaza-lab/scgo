@@ -25,7 +25,7 @@ from scgo.ase_ga_patches.mutations import (
     RattleMutation,
     ShellSwapMutation,
 )
-from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
+from scgo.ase_ga_patches.mutations._common import _finalize_mutant
 from scgo.initialization.atomic_radii import build_blmin
 from scgo.metadata.atoms import set_tags
 from scgo.symmetry.analyze import analyze_cluster_symmetry
@@ -558,7 +558,7 @@ def test_finalize_rejects_identity_after_preserve(
     mutant.positions[0] += 0.2
 
     monkeypatch.setattr(
-        "scgo.ase_ga_patches.mutations._finalize.preserve_mutant_symmetry",
+        "scgo.ase_ga_patches.mutations._common.preserve_mutant_symmetry",
         lambda _m, creator=None, **_k: parent.copy(),
     )
     child, _desc = _finalize_mutant(_DummyFinalizeOp(), parent, mutant, "dummy")
@@ -1101,11 +1101,30 @@ def _ensure_pairing_parents(
         build_case_cluster(case, np.random.default_rng(91_101)),
         build_case_cluster(case, np.random.default_rng(100_000)),
     ]
+
     best = parent_b
     best_sep = _sep(best)
+
+    def _try_candidate(cand: Atoms) -> tuple[Atoms, float] | None:
+        nonlocal best, best_sep
+        sep = _sep(cand)
+        if sep > best_sep:
+            best, best_sep = cand, sep
+        if sep >= SYMMETRY_PAIRING_PARENT_SEP_MIN and _blend_ok(cand):
+            return cand, sep
+        return None
+
+    # Include isotropic-scaled copies of parent_a (critical for single-DOF
+    # radial groups like PtAu4_Td whose only exact-PG move is uniform radial
+    # scaling, where connected mutations cannot reach SYMMETRY_PAIRING_PARENT_SEP_MIN).
+    center_a = parent_a.get_positions().mean(axis=0)
+    for scale in (1.85, 1.9, 1.95, 1.8, 1.75):
+        scaled = parent_a.copy()
+        scaled.set_positions(center_a + scale * (parent_a.get_positions() - center_a))
+        candidates.append(scaled)
     for seed_i, cand in enumerate(candidates):
         cur = cand
-        for strength in (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
+        for strength in (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
             if strength > 0.0:
                 mut = SymmetricCoreMutation(
                     system_type="gas_cluster",
@@ -1122,11 +1141,9 @@ def _ensure_pairing_parents(
                 if moved is None:
                     continue
                 cur = moved
-            sep = _sep(cur)
-            if sep > best_sep:
-                best, best_sep = cur, sep
-            if sep >= SYMMETRY_PAIRING_PARENT_SEP_MIN and _blend_ok(cur):
-                return parent_a, cur, sep
+            hit = _try_candidate(cur)
+            if hit is not None:
+                return parent_a, hit[0], hit[1]
     assert best_sep >= SYMMETRY_PAIRING_PARENT_SEP_MIN, (
         f"{case.label}: could not separate parents "
         f"({best_sep:.4f} Å < {SYMMETRY_PAIRING_PARENT_SEP_MIN})"
@@ -2044,8 +2061,8 @@ def test_finish_individual_and_finalize_mutant_break_metadata_aliasing(
     """Children must not alias parent info dicts or lose symmetry tags."""
     from ase import Atoms
 
-    import scgo.ase_ga_patches.mutations._finalize as finalize_mod
-    from scgo.ase_ga_patches.mutations._finalize import _finalize_mutant
+    import scgo.ase_ga_patches.mutations._common as common_mod
+    from scgo.ase_ga_patches.mutations._common import _finalize_mutant
     from scgo.symmetry.operators import _finish_individual
 
     parent = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
@@ -2092,7 +2109,7 @@ def test_finish_individual_and_finalize_mutant_break_metadata_aliasing(
         mutant.info.setdefault("key_value_pairs", {})["point_group"] = "C2v"
         return mutant
 
-    monkeypatch.setattr(finalize_mod, "preserve_mutant_symmetry", _fake_preserve)
+    monkeypatch.setattr(common_mod, "preserve_mutant_symmetry", _fake_preserve)
     moved = parent.copy()
     moved.positions[1, 0] = 2.9
     final_child, _ = _finalize_mutant(_DummyCreator(), parent, moved, "mut")

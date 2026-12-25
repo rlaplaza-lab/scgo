@@ -59,13 +59,24 @@ DEFAULT_VDW_STACKING_SCALE: float = 1.25
 """Default Alvarez vdW sum scale for layered-substrate physisorption stacking cutoffs."""
 
 DEFAULT_ENERGY_TOLERANCE: float = 0.1
-"""Default energy tolerance (eV) for uniqueness / deduplication.
+"""Fallback scalar energy tolerance (eV); production deduplication uses ``'auto'``.
 
-Independently relaxed copies of the same isomer often differ by tens of meV
-at the default local-relaxation ``fmax`` of :data:`DEFAULT_FMAX_THRESHOLD`
-(0.05 eV/Å); the wider 0.1 eV window collapses those near-copies without
-merging distinct isomers that usually sit farther apart.
+See :func:`scgo.utils.helpers.resolve_energy_tolerance`, which couples the
+auto window to ``(fmax, n_mobile)`` using :data:`AUTO_ENERGY_TOL_MIN_EV`..
+:data:`AUTO_ENERGY_TOL_MAX_EV`.
 """
+
+AUTO_ENERGY_TOL_MIN_EV: float = 0.015
+"""Lower clamp (eV) for ``energy_tolerance='auto'``."""
+
+AUTO_ENERGY_TOL_MAX_EV: float = 0.12
+"""Upper clamp (eV) for ``energy_tolerance='auto'``."""
+
+AUTO_ENERGY_TOL_BASE_EV: float = 0.012
+"""Baseline residual energy offset (eV) for ``energy_tolerance='auto'``."""
+
+AUTO_ENERGY_TOL_FMAX_COEFF: float = 0.40
+"""Quadratic ``N_mobile * fmax**2`` coefficient for ``energy_tolerance='auto'``."""
 
 DEFAULT_COMPARATOR_TOL: float = 0.05
 """Cumulative structure-comparator difference tolerance (normalized, unitless)."""
@@ -127,9 +138,30 @@ NEB_RIGID_FRAGMENT_TOLERANCE_A: float = 0.05
 """Endpoint distance agreement (Å) for treating an adsorbate fragment as rigid.
 
 Used by rigid-pose interpolation and FixBondLengths restore. Distinct from the
-diagnostic ``neb_interpolation_bond_tolerance_a`` (default 0.5 Å), which only
-warns when interior images stretch frozen bonds.
+diagnostic :data:`DEFAULT_NEB_INTERPOLATION_BOND_TOLERANCE_A` (0.5 Å), which
+only warns when interior images stretch frozen bonds.
 """
+
+DEFAULT_NEB_INTERPOLATION_BOND_TOLERANCE_A: float = 0.5
+"""Diagnostic tolerance (Å) for warning when interpolated NEB images stretch frozen bonds."""
+
+DEFAULT_BINDING_PENETRATION_TOLERANCE_A: float = 0.1
+"""Default normal-axis tolerance (Å) for adsorbate/deposit slab penetration checks."""
+
+DEFAULT_ADSORBATE_MOVE_SCALE: float = 0.6
+"""Default mutation displacement scale factor for adsorbate-bearing systems."""
+
+HESSIAN_MAX_MOBILE: int = 12
+"""Default max mobile atoms for finite-difference TS Hessian verification."""
+
+DEFAULT_ENERGY_GAP_SURFACE_EV: float = 4.0
+"""Default pair-selection energy-gap threshold (eV) for bare surface slab searches."""
+
+DEFAULT_ENERGY_GAP_ADSORBATE_EV: float = 0.75
+"""Default pair-selection energy-gap threshold (eV) for adsorbate-bearing systems."""
+
+DEFAULT_ENERGY_GAP_CLUSTER_EV: float = 2.0
+"""Default pair-selection energy-gap threshold (eV) for bare cluster searches."""
 
 SURFACE_GA_MIN_LOCAL_RELAX_STEPS: int = 400
 """Minimum local-relaxation steps for GA with ``surface_config`` (slab adsorption)."""

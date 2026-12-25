@@ -8,11 +8,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches._tag_gather import (
-    gather_atoms_by_tag,
-    periodic_sheet_tag_to_skip,
-    unwrap_mobile_cluster_pbc,
-)
+from scgo.ase_ga_patches._slab_clash import unwrap_ga_mobile_pbc
 from scgo.ase_ga_patches.mutations._common import (
     MutationOperator,
     _MutationContext,
@@ -267,29 +263,6 @@ class RotationalMutation(MutationOperator):
         translation = 0.5 * ((np.sum(cell_arr, axis=0) - p1) - p0)
         return positions + translation
 
-    def _lift_clear_of_slab(
-        self,
-        positions: np.ndarray,
-        numbers: np.ndarray,
-        slab: Atoms,
-        *,
-        movable_mask: np.ndarray | None = None,
-    ) -> np.ndarray | None:
-        """Analytical outward normal lift clearing slab blmin without +x bias."""
-        if not self.blmin or len(slab) == 0:
-            return None
-        lifted = lift_positions_clear_of_slab(
-            positions,
-            numbers,
-            slab,
-            self.blmin,
-            surface_normal_axis=self.surface_normal_axis,
-            movable_mask=movable_mask,
-        )
-        if np.allclose(lifted, positions, rtol=0.0, atol=1e-12):
-            return None
-        return lifted
-
     def _twist_angles(self) -> list[float]:
         """Descending twist magnitudes; smaller angles recover when large ones clash."""
         angles = [float(np.pi), 2.0, 1.0, 0.5, 0.2]
@@ -339,13 +312,9 @@ class RotationalMutation(MutationOperator):
         work = mobile.copy()
         work.set_constraint()
         if not already_unwrapped:
-            if self.use_tags:
-                gather_atoms_by_tag(
-                    work,
-                    skip_tag=periodic_sheet_tag_to_skip(self.system_type),
-                )
-            if bool(np.any(work.pbc)) and not self._policy.slab_is_search_target:
-                unwrap_mobile_cluster_pbc(work)
+            unwrap_ga_mobile_pbc(
+                work, self.system_type, gather_tags=self.use_tags, unwrap_cluster=True
+            )
         positions = work.get_positions()
         numbers = work.get_atomic_numbers()
         orig_tags = work.get_tags()
@@ -423,12 +392,19 @@ class RotationalMutation(MutationOperator):
                 if best_slab is None or score < best_slab[0]:
                     best_slab = (score, trial_pos.copy())
 
-        if best_slab is None:
+        if best_slab is None or not self.blmin or len(slab) == 0:
             return None
-        shifted = self._lift_clear_of_slab(
-            best_slab[1], numbers, slab, movable_mask=eligible_mask
+        shifted = lift_positions_clear_of_slab(
+            best_slab[1],
+            numbers,
+            slab,
+            self.blmin,
+            surface_normal_axis=self.surface_normal_axis,
+            movable_mask=eligible_mask,
+            req_matrix=ctx.slab_req_matrix(),
+            is_projectable=ctx.is_projectable(check_connectivity=False),
         )
-        if shifted is None:
+        if np.allclose(shifted, best_slab[1], rtol=0.0, atol=1e-12):
             return None
         self.last_attempt_count += 1
         accepted = ctx.accept_pos(shifted, already_gathered=True)
@@ -538,12 +514,19 @@ class RotationalMutation(MutationOperator):
                 if best_slab is None or score < best_slab[0]:
                     best_slab = (score, newpos.copy())
 
-        if best_slab is None:
+        if best_slab is None or not self.blmin or len(slab) == 0:
             return None
-        shifted = self._lift_clear_of_slab(
-            best_slab[1], numbers, slab, movable_mask=movable_mask
+        shifted = lift_positions_clear_of_slab(
+            best_slab[1],
+            numbers,
+            slab,
+            self.blmin,
+            surface_normal_axis=self.surface_normal_axis,
+            movable_mask=movable_mask,
+            req_matrix=ctx.slab_req_matrix(),
+            is_projectable=ctx.is_projectable(check_connectivity=False),
         )
-        if shifted is None:
+        if np.allclose(shifted, best_slab[1], rtol=0.0, atol=1e-12):
             return None
         self.last_attempt_count += 1
         accepted = ctx.accept_pos(shifted, already_gathered=True)

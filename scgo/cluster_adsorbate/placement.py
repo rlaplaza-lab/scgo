@@ -10,7 +10,6 @@ import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
-from scgo.cluster_adsorbate.combine import combine_core_adsorbate
 from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
@@ -35,6 +34,9 @@ from scgo.system_types.connectivity_factor import (
     bond_threshold_cross_matrix,
     normalize_connectivity_factor,
     pair_bond_threshold,
+)
+from scgo.utils.combine_atoms import (
+    concatenate_inherit_cell_pbc as combine_core_adsorbate,
 )
 from scgo.utils.geometry_math import (
     normalize_or,
@@ -82,14 +84,16 @@ def _pair_height_bounds(
     r_anchor: float,
     site_sym: str,
     spec: NormalizedConnectivityFactor,
+    *,
+    max_contact_distance_a: float | None = None,
 ) -> tuple[float, float]:
-    """Steric floor and bond-threshold ceiling for ``(anchor_sym, site_sym)``."""
+    """Steric floor and bond-threshold (or vdW stacking) ceiling for ``(anchor_sym, site_sym)``."""
     r_site = get_covalent_radius(site_sym)
     floor = (r_anchor + r_site) * BLMIN_RATIO_DEFAULT
-    ceiling = max(
-        floor,
-        pair_bond_threshold(r_anchor, r_site, anchor_sym, site_sym, spec),
-    )
+    covalent_ceiling = pair_bond_threshold(r_anchor, r_site, anchor_sym, site_sym, spec)
+    if max_contact_distance_a is not None and float(max_contact_distance_a) > 0.0:
+        covalent_ceiling = max(covalent_ceiling, float(max_contact_distance_a))
+    ceiling = max(floor, covalent_ceiling)
     return float(floor), float(ceiling)
 
 
@@ -184,6 +188,14 @@ def _known_site_index(
     return int(idx)
 
 
+def _coordinating_atom_indices(dists: np.ndarray) -> np.ndarray:
+    """Indices of site atoms within coordination tolerance of ``min(dists)``."""
+    min_d = float(np.min(dists))
+    if min_d <= 1e-6:
+        return np.flatnonzero(dists <= 1e-6)
+    return np.flatnonzero(dists <= max(min_d * 1.10, min_d + 0.15))
+
+
 def _pythagorean_site_height_bounds(
     cand: SurfaceSiteCandidate,
     site_pos: np.ndarray,
@@ -215,14 +227,12 @@ def _pythagorean_site_height_bounds(
         else np.linalg.norm(site_pos - cand.anchor, axis=1)
     )
     min_d = float(np.min(dists))
+    coord = _coordinating_atom_indices(dists)
     if min_d <= 1e-6:
-        coord = np.flatnonzero(dists <= 1e-6)
         floor = max(raw_pair_bounds[int(j)][0] for j in coord)
         ceiling = max(raw_pair_bounds[int(j)][1] for j in coord)
         return _intersect_height_window(floor, ceiling, cfg_min, cfg_max)
 
-    tol_d = max(min_d * 1.10, min_d + 0.15)
-    coord = np.flatnonzero(dists <= tol_d)
     floors: list[float] = []
     ceils: list[float] = []
     for j_raw in coord:
@@ -348,8 +358,7 @@ def _precompute_site_sampling_probs(
                         )
                     )
                 else:
-                    min_d = float(np.min(row_d))
-                    coord = np.flatnonzero(row_d <= max(min_d * 1.10, min_d + 0.15))
+                    coord = _coordinating_atom_indices(row_d)
                     if len(coord) < 3 and len(site_syms) >= 3:
                         coord = np.argpartition(row_d, 2)[:3]
                     sig = tuple(sorted(site_syms[int(j)] for j in coord))
@@ -516,6 +525,8 @@ def _prepare_site_candidates_for_fragment(
     cf: NormalizedConnectivityFactor,
     cfg_min: float | None,
     cfg_max: float | None,
+    *,
+    max_contact_distance_a: float | None = None,
 ) -> tuple[
     dict[SiteType, list[tuple[SurfaceSiteCandidate, tuple[float, float]]]],
     list[tuple[float, float] | None],
@@ -527,7 +538,13 @@ def _prepare_site_candidates_for_fragment(
     raw_by_sym: dict[str, tuple[float, float]] = {}
     win_by_sym: dict[str, tuple[float, float] | None] = {}
     for sym in set(site_symbols):
-        d_min, d_max = _pair_height_bounds(anchor_sym, r_anchor, sym, cf)
+        d_min, d_max = _pair_height_bounds(
+            anchor_sym,
+            r_anchor,
+            sym,
+            cf,
+            max_contact_distance_a=max_contact_distance_a,
+        )
         raw_by_sym[sym] = (d_min, d_max)
         win_by_sym[sym] = _intersect_height_window(d_min, d_max, cfg_min, cfg_max)
     raw_pair_bounds: list[tuple[float, float]] = [raw_by_sym[s] for s in site_symbols]
@@ -680,6 +697,7 @@ def place_fragment_on_cluster(
     uses_surface: bool = False,
     must_not_bond_atoms: Atoms | None = None,
     occupied_anchors: Sequence[np.ndarray] | None = None,
+    max_contact_distance_a: float | None = None,
 ) -> Atoms | None:
     """Rigidly place a fragment at a ranked adsorption site near the cluster.
 
@@ -740,6 +758,7 @@ def place_fragment_on_cluster(
     site_pos = site_atoms.get_positions()
     relative_site_pos = site_pos - np.mean(site_pos, axis=0)
     symbols = fragment_template.get_chemical_symbols()
+    site_candidates_supplied = site_candidates is not None
     if site_candidates is None:
         site_candidates = get_or_compute_surface_site_candidates(site_atoms)
 
@@ -754,12 +773,16 @@ def place_fragment_on_cluster(
             cf,
             config.height_min,
             config.height_max,
+            max_contact_distance_a=max_contact_distance_a,
         )
     )
     available_types: list[SiteType] = [
         st for st in _SITE_TYPES if st in prepared_candidates
     ]
-    if not available_types and all(b is None for b in atom_height_bounds):
+    if not available_types and (
+        (uses_surface and site_candidates_supplied)
+        or all(b is None for b in atom_height_bounds)
+    ):
         return None
 
     base_frag_pos = fragment_template.get_positions().astype(float).copy()
@@ -831,21 +854,25 @@ def place_fragment_on_cluster(
             cell=cell,
             pbc=pbc,
         )
-        if config.validate_combined_structure and not uses_surface:
+        if (
+            config.validate_combined_structure
+            and not uses_surface
+            and config.structure_check_connectivity
+        ):
             trial_combined = combine_core_adsorbate(clash_target, frag)
-            ok, _msg = validate_combined_cluster_structure(
-                trial_combined,
-                min_distance_factor=min_dist_factor,
-                connectivity_factor=cf,
-                check_clashes=config.structure_check_clashes,
-                check_connectivity=(
-                    config.structure_check_connectivity
-                    and should_check_connectivity(trial_combined, uses_surface=False)
-                ),
-                use_mic=use_mic,
-            )
-            if not ok:
-                return None
+            if should_check_connectivity(trial_combined, uses_surface=False):
+                # _score_trial_spins already screened all frag-vs-clash_target pairs
+                # against max(blmin_ratio, min_dist_factor), so skip redundant clash scan.
+                ok, _msg = validate_combined_cluster_structure(
+                    trial_combined,
+                    min_distance_factor=min_dist_factor,
+                    connectivity_factor=cf,
+                    check_clashes=False,
+                    check_connectivity=True,
+                    use_mic=use_mic,
+                )
+                if not ok:
+                    return None
 
         if trial.selected_type is not None and within_structure_site_counts is not None:
             within_structure_site_counts[trial.selected_type] = (
@@ -955,6 +982,7 @@ def place_fragments_on_core(
     must_not_bond_atoms: Atoms | None = None,
     first_fragment_site_candidates: dict[SiteType, list[SurfaceSiteCandidate]]
     | None = None,
+    max_contact_distance_a: float | None = None,
 ) -> tuple[Atoms, list[str]] | None:
     """Place each fragment with farthest-point dispersion and non-recombination."""
     mobile = initial_mobile
@@ -992,6 +1020,7 @@ def place_fragments_on_core(
             uses_surface=uses_surface,
             must_not_bond_atoms=placed_ads if len(placed_ads) > 0 else None,
             occupied_anchors=occupied_anchors if occupied_anchors else None,
+            max_contact_distance_a=max_contact_distance_a,
         )
         if placed is None:
             return None

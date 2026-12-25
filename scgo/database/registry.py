@@ -11,13 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from scgo.database.constants import DEFAULT_REGISTRY_MAX_SIZE
-from scgo.utils.geometry_math import BoundedLRUCache
+from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.helpers import get_cluster_formula
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
-
-_REGISTRY_MAX_SIZE = DEFAULT_REGISTRY_MAX_SIZE
 
 
 class DatabaseRegistry:

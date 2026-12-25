@@ -25,10 +25,12 @@ from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.assembly import build_symmetric_cluster
 from scgo.symmetry.policy import contains_required_point_group
 from scgo.symmetry.seed_symmetry import (
+    ScreenedSeedCandidate,
     SymmetricSeedRole,
     _cotton_group_data,
     align_seed_to_cotton_frame,
     assemble_symmetric_seeds,
+    combine_seeds_symmetric,
     rescue_exact_seed_for_point_group,
 )
 from scgo.utils.geometry_math import random_rotation_matrix
@@ -636,3 +638,82 @@ class TestEndToEndSymmetricBatchInitWithDB:
             if get_tag(a1, "scgo_reused_from_previous_search"):
                 reused_exact_count += 1
         assert reused_exact_count >= 1
+
+
+def test_try_symmetric_seed_growth_avoids_duplicate_centrosymmetric_centered_seeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Centrosymmetric centered (k, k) combos never pick duplicate [A, A] seeds."""
+    from scgo.initialization.initializers import _try_symmetric_seed_growth
+    from scgo.symmetry import seed_symmetry as ss_mod
+
+    pt6_a, pt6_b = _octahedron_pt6(bond=2.72), _octahedron_pt6(bond=3.10)
+    role = SymmetricSeedRole(kind="centered", site_symmetry="Oh", multiplicity=1)
+    key = ("Pt6", role)
+    recorded_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+    monkeypatch.setattr(
+        ss_mod,
+        "assemble_symmetric_seeds",
+        lambda specs, *_a, **_kw: recorded_pairs.append(
+            (specs[0][0].get_positions(), specs[1][0].get_positions())
+        ),
+    )
+    cand_a = ScreenedSeedCandidate("Pt6", -10.0, pt6_a, role)
+    cand_b = ScreenedSeedCandidate("Pt6", -9.0, pt6_b, role)
+    assert (
+        _try_symmetric_seed_growth(
+            ["Pt"] * 12,
+            24.0,
+            np.random.default_rng(1),
+            0.7,
+            1.2,
+            {key: [cand_a]},
+            [(key, key)],
+            "Oh",
+            1e-2,
+            0.05,
+        )
+        is None
+    )
+    assert recorded_pairs == []
+
+    _try_symmetric_seed_growth(
+        ["Pt"] * 12,
+        24.0,
+        np.random.default_rng(2),
+        0.7,
+        1.2,
+        {key: [cand_a, cand_b]},
+        [(key, key)],
+        "Oh",
+        1e-2,
+        0.05,
+    )
+    assert len(recorded_pairs) >= 2
+    assert all(not np.allclose(p1, p2) for p1, p2 in recorded_pairs)
+
+
+def test_combine_seeds_symmetric_coset_replication_without_target_composition() -> None:
+    """Identical or rotated isometric seeds collapse for coset replication when target_composition is None."""
+    from scgo.utils.geometry_math import rotation_matrix_axis_angle
+
+    rot = rotation_matrix_axis_angle(np.array([0.3, 1.0, 0.2]), 1.1)
+    for seed_atoms, pg, n_exp, seed in (
+        (Atoms("Pt2", positions=[[-1.325, 0, 0], [1.325, 0, 0]]), "D2h", 4, 11),
+        (Atoms("Pt3", positions=[[0, 0, 0], [2.6, 0, 0], [0.8, 2.3, 0]]), "Ci", 6, 12),
+    ):
+        rotated = Atoms(
+            seed_atoms.get_chemical_symbols(),
+            positions=seed_atoms.get_positions() @ rot.T,
+        )
+        out = combine_seeds_symmetric(
+            [seed_atoms, rotated],
+            pg,
+            cell_side=20.0,
+            rng=np.random.default_rng(seed),
+            target_composition=None,
+            tol=1e-2,
+        )
+        assert out is not None and len(out) == n_exp
+        assert_cluster_valid(out, ["Pt"] * n_exp)
+        _assert_has_pg(out, pg, tol=1e-2)

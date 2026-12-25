@@ -97,7 +97,7 @@ def run_parallel_neb_search(
         if minima
         else []
     )
-    _default_imgs, spring_constant_f, neb_steps_i = resolve_neb_band_params(
+    _default_imgs, spring_constant_f, default_neb_steps_i = resolve_neb_band_params(
         neb_n_images=neb_cfg.neb_n_images,
         neb_spring_constant=neb_cfg.neb_spring_constant,
         neb_steps=neb_cfg.neb_steps,
@@ -106,17 +106,22 @@ def run_parallel_neb_search(
         fmax=float(neb_cfg.neb_fmax),
         mobile_symbols=sample_mob_syms,
     )
-    if relaxer is None:
-        relaxer = build_ts_torchsim_relaxer(
-            neb_cfg=neb_cfg,
-            neb_steps=neb_steps_i,
-            minima=minima,
-            relaxer_cls=_tsh.TorchSimBatchRelaxer,
-        )
+
+    def _ensure_relaxer() -> Any:
+        nonlocal relaxer
+        if relaxer is None:
+            relaxer = build_ts_torchsim_relaxer(
+                neb_cfg=neb_cfg,
+                neb_steps=default_neb_steps_i,
+                minima=minima,
+                relaxer_cls=_tsh.TorchSimBatchRelaxer,
+            )
+        return relaxer
 
     active_bands: list[list[Atoms]] = []
     neb_meta: list[tuple[int, int, int]] = []
     neb_two_stage: list[bool] = []
+    neb_step_budgets: list[int] = []
     pair_results: list[dict[str, Any] | None] = [None] * len(pairs)
     error_tracker = UnexpectedPairErrorTracker()
 
@@ -228,13 +233,18 @@ def run_parallel_neb_search(
         prod_e = float(minima[j][0])
         prebuilt = None if prebuilt_bands is None else prebuilt_bands.get((i, j))
         try:
+            band_relaxer = (
+                _ensure_relaxer()
+                if (prebuilt is None and neb_cfg.freeze_core_geometry)
+                else relaxer
+            )
             images = build_validated_neb_band_from_cfg(
                 minima[i][1],
                 minima[j][1],
                 neb_cfg,
                 rng=rng,
                 verbosity=verbosity,
-                relaxer=relaxer,
+                relaxer=band_relaxer,
                 prebuilt_band=prebuilt,
                 prepare_endpoints_fn=prepare_neb_endpoints,
                 align_polish_fn=align_and_polish_frozen_core_pair,
@@ -274,7 +284,7 @@ def run_parallel_neb_search(
         if need_eval_indices:
             evaluated = evaluate_bands_single_point(
                 [setup_pairs[i][6] for i in need_eval_indices],
-                relaxer,
+                _ensure_relaxer(),
             )
             for local_i, setup_i in enumerate(need_eval_indices):
                 band_energy_lists[setup_i] = evaluated[local_i]
@@ -284,7 +294,9 @@ def run_parallel_neb_search(
     product_sp_by_setup: dict[int, float] = {}
     sym_need_product: list[int] = []
     for setup_i, (_ord, _pid, _i, _j, _re, _pe, imgs) in enumerate(setup_pairs):
-        if not imgs[-1].info.get("scgo_symmetry_copy"):
+        if not imgs[-1].info.get("scgo_symmetry_copy") or imgs[-1].info.get(
+            "scgo_band_energy_verified"
+        ):
             continue
         band_e = band_energy_lists[setup_i] if band_energy_lists else None
         if band_e is not None:
@@ -295,7 +307,7 @@ def run_parallel_neb_search(
             sym_need_product.append(setup_i)
     if sym_need_product:
         ep_atoms = [setup_pairs[i][6][-1] for i in sym_need_product]
-        ep_results = relaxer.relax_batch(ep_atoms, steps=0)
+        ep_results = _ensure_relaxer().relax_batch(ep_atoms, steps=0)
         for setup_i, ep_img, (ep_energy, ep_relaxed) in zip(
             sym_need_product, ep_atoms, ep_results, strict=True
         ):
@@ -307,16 +319,20 @@ def run_parallel_neb_search(
     for setup_i, (pair_ord, pair_id, i, j, react_e, prod_e, images) in enumerate(
         setup_pairs
     ):
-        band_energies: list[float] | None = None
+        band_energies: list[float] | None = (
+            band_energy_lists[setup_i] if band_energy_lists else None
+        )
+        energy_verified = bool(
+            images and images[-1].info.get("scgo_band_energy_verified")
+        )
         try:
-            if setup_i in product_sp_by_setup:
-                ensure_symmetry_copy_energy(
-                    product_sp_by_setup[setup_i],
-                    prod_e,
-                    used_symmetry_copy=True,
-                )
-            if band_energy_lists:
-                band_energies = band_energy_lists[setup_i]
+            if not energy_verified:
+                if setup_i in product_sp_by_setup:
+                    ensure_symmetry_copy_energy(
+                        product_sp_by_setup[setup_i],
+                        prod_e,
+                        used_symmetry_copy=True,
+                    )
                 if band_energies is not None:
                     validate_initial_neb_energy_profile(
                         band_energies,
@@ -359,9 +375,9 @@ def run_parallel_neb_search(
                 neb_cfg.n_adsorbate_mobile
             ),
         )
-        neb_steps_i = max(neb_steps_i, pair_steps_i)
         active_bands.append(images)
         neb_two_stage.append(pair_two_stage)
+        neb_step_budgets.append(int(pair_steps_i))
         if band_energies is not None:
             react_e = float(band_energies[0])
             prod_e = float(band_energies[-1])
@@ -374,10 +390,7 @@ def run_parallel_neb_search(
         neb_meta.append((pair_ord, i, j))
 
     if active_bands:
-        for pair_ord, _i, _j in neb_meta:
-            active_res = pair_results[pair_ord]
-            if active_res is not None:
-                active_res["neb_steps"] = neb_steps_i
+        active_relaxer = _ensure_relaxer()
         t_batch0 = perf_counter()
         band_cap = normalize_parallel_neb_band_cap(parallel_neb_max_bands)
         atom_budget = neb_cfg.parallel_neb_max_batch_atoms
@@ -401,26 +414,35 @@ def run_parallel_neb_search(
                 verbosity=verbosity,
             )
 
-        neb_outputs = relaxer.relax_neb_bands(
-            active_bands,
-            fmax=float(neb_cfg.neb_fmax),
-            max_steps=neb_steps_i,
-            spring_constant=spring_constant_f,
-            climb=bool(neb_cfg.neb_climb),
-            two_stage=neb_two_stage,
-            max_concurrent_bands=band_cap,
-            max_batch_atoms=atom_budget,
-        )
+        # Group bands by their own resolved step budget so shorter bands are
+        # never inflated to the batch maximum.
+        groups_by_steps: dict[int, list[int]] = {}
+        for band_i, steps_b in enumerate(neb_step_budgets):
+            groups_by_steps.setdefault(steps_b, []).append(band_i)
+
+        neb_outputs: list[Any] = [None] * len(active_bands)
+        for group_steps, group_indices in groups_by_steps.items():
+            group_outs = active_relaxer.relax_neb_bands(
+                [active_bands[k] for k in group_indices],
+                fmax=float(neb_cfg.neb_fmax),
+                max_steps=int(group_steps),
+                spring_constant=spring_constant_f,
+                climb=bool(neb_cfg.neb_climb),
+                two_stage=[neb_two_stage[k] for k in group_indices],
+                max_concurrent_bands=band_cap,
+                max_batch_atoms=atom_budget,
+            )
+            if len(group_outs) != len(group_indices):
+                raise SCGORuntimeError(
+                    f"Parallel NEB returned {len(group_outs)} output(s) for "
+                    f"{len(group_indices)} submitted band(s)"
+                )
+            for idx_k, out_k in zip(group_indices, group_outs, strict=True):
+                neb_outputs[idx_k] = out_k
         release_gpu_memory(logger=logger)
         neb_batch_s = perf_counter() - t_batch0
 
-        if len(neb_outputs) != len(neb_meta):
-            raise SCGORuntimeError(
-                f"Parallel NEB returned {len(neb_outputs)} output(s) for "
-                f"{len(neb_meta)} submitted band(s)"
-            )
-
-        _force_fn, _hessian_fn = _make_neb_hessian_evaluators(relaxer=relaxer)
+        _force_fn, _hessian_fn = _make_neb_hessian_evaluators(relaxer=active_relaxer)
 
         for (pair_ord, i, j), out in zip(neb_meta, neb_outputs, strict=True):
             if out is None:
