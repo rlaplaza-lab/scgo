@@ -380,6 +380,7 @@ def test_campaign_accepts_system_type_inside_ts_kwargs(
     run_transition_state_campaign(
         [["Pt", "Pt", "Pt"]],
         "gas_cluster",
+        params=_emt_ts_params(),
         verbosity=0,
         ts_kwargs={"system_type": "gas_cluster"},
     )

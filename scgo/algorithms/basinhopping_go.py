@@ -173,6 +173,7 @@ def _move_atoms(
         in 1-indexed form.
     """
     atoms_new = copy_atoms(atoms)
+    strip_parent_db_tags(atoms_new)
     if rng is None:
         rng = np.random.default_rng()
 

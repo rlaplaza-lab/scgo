@@ -779,15 +779,11 @@ def get_ts_search_params(
         surface_config=surface_config,
     )
 
-    if calculator_kwargs is None:
-        eff_calc_kwargs = default_calculator_kwargs(calculator)
-    elif len(calculator_kwargs) == 0:
-        eff_calc_kwargs = {}
-    else:
-        eff_calc_kwargs = {
-            **default_calculator_kwargs(calculator),
-            **calculator_kwargs,
-        }
+    eff_calc_kwargs = (
+        default_calculator_kwargs(calculator)
+        if calculator_kwargs is None
+        else {**default_calculator_kwargs(calculator), **calculator_kwargs}
+    )
 
     params: dict[str, Any] = {
         "calculator": calculator,

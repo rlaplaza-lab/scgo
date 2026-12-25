@@ -127,7 +127,7 @@ def parse_composition_arg(comp_str: str) -> list[str]:
 
 def _validate_element_symbol(symbol: object, label: str) -> str:
     if not isinstance(symbol, str) or not symbol.strip():
-        raise SCGOValidationError(f"{label} must be a non-empty element symbol string")
+        raise SCGOValidationError(f"{label} must be a non-empty string")
     if symbol not in atomic_numbers:
         raise SCGOValidationError(f"{label} contains unknown element symbol {symbol!r}")
     return symbol
