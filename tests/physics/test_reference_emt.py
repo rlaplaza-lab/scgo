@@ -12,7 +12,8 @@ from numpy.random import default_rng
 from scgo.cluster_adsorbate import ClusterAdsorbateConfig, place_fragment_on_cluster
 from scgo.cluster_adsorbate.placement import radii_derived_height_bounds
 from scgo.initialization import create_initial_cluster
-from scgo.ts_search.transition_state import find_transition_state, interpolate_path
+from scgo.ts_search.neb_interpolation import interpolate_path
+from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.helpers import perform_local_relaxation
 from tests.constants import (
     EMT_PT2_BOND_ANG,

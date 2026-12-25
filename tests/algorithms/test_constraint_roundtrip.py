@@ -22,7 +22,7 @@ from scgo.database import close_data_connection, setup_database
 from scgo.metadata.atoms import get_tag
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import StructureValidationPolicy
-from scgo.ts_search.transition_state import save_neb_result
+from scgo.ts_search.neb_checkpoint import save_neb_result
 from scgo.ts_search.transition_state_io import (
     load_minima_by_composition,
     save_transition_state_results,

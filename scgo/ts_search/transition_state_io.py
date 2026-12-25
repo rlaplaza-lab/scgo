@@ -57,21 +57,23 @@ from scgo.utils.helpers import (
 from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import format_count_of
 
-from .transition_state import (
-    _UNSET,
+from .neb_alignment import (
     _overlay_product_core,
+    calculate_structure_similarity,
+)
+from .neb_alignment import (
+    _pair_overlay_metrics as _pair_overlay_metrics_impl,
+)
+from .neb_checkpoint import (
+    _UNSET,
     _Unset,
     _validate_safe_id,
-    calculate_structure_similarity,
-    compute_ts_statistics,
     is_verified_first_order_saddle,
     minima_provenance_dict,
     serialize_neb_result_fields,
-    support_reference_symbols,
 )
-from .transition_state import (
-    _pair_overlay_metrics as _pair_overlay_metrics_impl,
-)
+from .neb_finalize import compute_ts_statistics
+from .neb_interpolation import support_reference_symbols
 
 
 def _pair_overlay_metrics(
@@ -79,7 +81,7 @@ def _pair_overlay_metrics(
     atoms_j: Atoms,
     **kwargs: Any,
 ) -> tuple[float, float]:
-    """Delegate to :func:`transition_state._pair_overlay_metrics` with local overlay hook."""
+    """Delegate to :func:`neb_alignment._pair_overlay_metrics` with local overlay hook."""
     return _pair_overlay_metrics_impl(
         atoms_i,
         atoms_j,

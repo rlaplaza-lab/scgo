@@ -11,7 +11,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
 from scgo.surface.config import SurfaceSystemConfig
-from scgo.ts_search.transition_state import (
+from scgo.ts_search.neb_checkpoint import (
     _load_completed_neb_result_with_meta,
     resume_completed_pair,
     save_neb_result,
@@ -544,7 +544,7 @@ def test_run_transition_state_search_resolves_neb_steps_auto(
     """When neb_steps is 'auto' the runner resolves it using the helper."""
     from ase import Atoms
 
-    from scgo.ts_search.transition_state import resolve_neb_band_params
+    from scgo.ts_search.neb_interpolation import resolve_neb_band_params
     from scgo.ts_search.transition_state_run import run_transition_state_search
 
     comp = ["Pt", "Pt", "Pt"]
@@ -617,7 +617,7 @@ def test_run_transition_state_search_resolves_torchsim_maxsteps_auto(
     """Ensure torchsim_params['max_steps']='auto' is resolved before NEB/TorchSim use."""
     from ase import Atoms
 
-    from scgo.ts_search.transition_state import resolve_neb_band_params
+    from scgo.ts_search.neb_interpolation import resolve_neb_band_params
     from scgo.ts_search.transition_state_run import run_transition_state_search
 
     comp = ["Pt", "Pt", "Pt", "Pt"]

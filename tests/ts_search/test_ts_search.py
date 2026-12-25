@@ -22,16 +22,20 @@ from scgo.pair_selection_defaults import resolve_pair_selection_gates
 from scgo.param_presets import get_ts_defaults
 from scgo.system_types import SYSTEM_TYPE_POLICIES, SystemType
 from scgo.ts_search import transition_state_run as ts_run_mod
-from scgo.ts_search.transition_state import (
+from scgo.ts_search.neb_alignment import (
     _overlay_product_core,
-    _select_fragment_anchor,
     calculate_structure_similarity,
-    find_transition_state,
-    interpolate_path,
+)
+from scgo.ts_search.neb_checkpoint import (
     load_completed_neb_result,
-    neb_max_atom_force,
     save_neb_result,
 )
+from scgo.ts_search.neb_finalize import neb_max_atom_force
+from scgo.ts_search.neb_interpolation import (
+    _select_fragment_anchor,
+    interpolate_path,
+)
+from scgo.ts_search.transition_state import find_transition_state
 from scgo.ts_search.transition_state_io import (
     _pair_overlay_metrics,
     resolve_ts_pair_select_cap,
@@ -57,7 +61,7 @@ def test_image_potential_energy_falls_back_to_metadata() -> None:
 
     from scgo.exceptions import SCGORuntimeError
     from scgo.metadata.atoms import set_tags
-    from scgo.ts_search.transition_state import _image_potential_energy
+    from scgo.ts_search.neb_interpolation import _image_potential_energy
 
     atoms = Atoms("Cu", positions=[[0.0, 0.0, 0.0]])
     set_tags(atoms, potential_energy=-1.5, raw_score=1.5)
@@ -83,7 +87,7 @@ def test_torchsim_neb_forces_match_ase_neb_with_same_pes(
     from torch_sim.models.interface import ModelInterface
 
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-    from scgo.ts_search.transition_state import neb_max_atom_force
+    from scgo.ts_search.neb_finalize import neb_max_atom_force
 
     images_ase = interpolate_path(cu3_triangle, cu3_linear, n_images=3, method="idpp")
     images_ts = [img.copy() for img in images_ase]
@@ -950,7 +954,7 @@ def test_serial_resume_skips_completed_pair(
     assert calls["n"] == 0
 
     # Strict first-order saddle gate rejects unverified n_imaginary_modes=None on resume.
-    from scgo.ts_search.transition_state import resume_completed_pair
+    from scgo.ts_search.neb_checkpoint import resume_completed_pair
 
     meta_path = pair_dir / "neb_0_1_metadata.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -2211,7 +2215,7 @@ def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Serial ASE path skips the energy-profile screen only when all energy-profile gates are None."""
-    import scgo.ts_search.transition_state as ts_mod
+    import scgo.ts_search.neb_execution as ts_mod
 
     calls: list[object] = []
 
@@ -2807,7 +2811,7 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(
     """Non-finite band energies fail finalize; non-finite final_fmax skips finalize."""
     from ase.calculators.singlepoint import SinglePointCalculator
 
-    from scgo.ts_search.transition_state import _finalize_neb_result
+    from scgo.ts_search.neb_finalize import _finalize_neb_result
 
     a = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
     imgs = [a.copy(), a.copy(), a.copy()]
@@ -2891,7 +2895,7 @@ def test_save_and_load_neb_result_roundtrips_barriers_and_fidelity(
     """save_neb_result and load_completed_neb_result preserve directional barriers & fidelity."""
     import json
 
-    from scgo.ts_search.transition_state import (
+    from scgo.ts_search.neb_checkpoint import (
         load_completed_neb_result,
         save_neb_result,
     )
@@ -2945,7 +2949,7 @@ def test_path_traversal_rejected_for_pair_id_path_key_and_run_id(
     tmp_path: Path, bad_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Path traversal values must be rejected for pair_id, path_key, and run_id."""
-    from scgo.ts_search.transition_state import (
+    from scgo.ts_search.neb_checkpoint import (
         load_completed_neb_result,
         save_neb_result,
     )
@@ -3145,7 +3149,7 @@ def test_interpolate_path_and_torchsim_neb_ignore_stale_arrays_forces_without_ca
     None
 ):
     """Endpoints carrying stale arrays['forces'] and calc=None must not poison cached-force checks."""
-    from scgo.ts_search.transition_state import (
+    from scgo.ts_search.neb_interpolation import (
         _image_has_cached_forces,
         evaluate_neb_image_energies,
     )
@@ -3393,10 +3397,10 @@ def test_select_structure_pairs_and_classify_mechanism_discriminate_hop_vs_restr
     """Mixed Pt5+OH pool separates adsorbate site hops from core restructuring and gates post-NEB."""
     from ase.calculators.singlepoint import SinglePointCalculator
 
-    from scgo.ts_search.transition_state import (
+    from scgo.ts_search.neb_checkpoint import make_ts_result
+    from scgo.ts_search.neb_finalize import (
         _finalize_neb_result,
         classify_cluster_adsorbate_ts_mechanism,
-        make_ts_result,
     )
 
     tbp = _pt5_tbp_core()
@@ -3509,7 +3513,7 @@ def test_surface_frozen_core_deposition_and_targeted_mutation_weights(
     from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
     from scgo.surface import SurfaceSystemConfig, normalize_slab_pbc
     from scgo.system_types import AdsorbateDefinition
-    from scgo.ts_search.transition_state import align_and_polish_frozen_core_pair
+    from scgo.ts_search.neb_alignment import align_and_polish_frozen_core_pair
     from scgo.utils.mutation_weights import get_adaptive_mutation_config
     from scgo.utils.ts_runner_kwargs import NebRunConfig
 
@@ -3622,7 +3626,7 @@ def test_surface_frozen_core_deposition_and_targeted_mutation_weights(
 
 def test_ts_resume_preserves_constraints_and_legacy_fallback(tmp_path: Path) -> None:
     """save_neb_result / load_completed_neb_result round-trips FixAtoms & FixBondLengths."""
-    from scgo.ts_search.transition_state import resume_completed_pair
+    from scgo.ts_search.neb_checkpoint import resume_completed_pair
     from scgo.utils.helpers import extract_fixatoms_indices
 
     atoms = Atoms(
@@ -3677,7 +3681,7 @@ def test_legacy_resume_constraint_restore_uses_min_i_not_unpermuted_min_j(
     tmp_path: Path,
 ) -> None:
     """Legacy fallback must apply min_i constraints to product_structure, never unpermuted min_j."""
-    from scgo.ts_search.transition_state import resume_completed_pair
+    from scgo.ts_search.neb_checkpoint import resume_completed_pair
     from scgo.utils.helpers import extract_fixatoms_indices
 
     min_i = Atoms(
@@ -3771,7 +3775,7 @@ def test_serial_two_stage_climb(
 
 def test_is_verified_first_order_saddle_strict_types() -> None:
     """is_verified_first_order_saddle accepts only integer 1 and rejects None, bool, and other counts."""
-    from scgo.ts_search.transition_state import is_verified_first_order_saddle
+    from scgo.ts_search.neb_checkpoint import is_verified_first_order_saddle
 
     assert is_verified_first_order_saddle({"n_imaginary_modes": 1}) is True
     assert is_verified_first_order_saddle({"n_imaginary_modes": np.int64(1)}) is True
@@ -3787,7 +3791,7 @@ def test_is_torchsim_band_unusable_classifies_outcomes() -> None:
     """_is_torchsim_band_unusable distinguishes usable, non-finite forces, batch never ran, and hard failure."""
     from types import SimpleNamespace
 
-    from scgo.ts_search.transition_state import _is_torchsim_band_unusable
+    from scgo.ts_search.neb_finalize import _is_torchsim_band_unusable
 
     ok = SimpleNamespace(
         error=None, final_fmax=0.02, force_calls=10, steps_taken=5, failed=False
@@ -3924,7 +3928,7 @@ def test_interpolate_path_merges_overlapping_rigid_mob_tags_and_caps_scaffold_ed
     """Overlapping posed fragments and agreed FixBondLengths merge into one mob_tag group."""
     from ase.constraints import FixBondLengths
 
-    import scgo.ts_search.transition_state as ts_mod
+    import scgo.ts_search.neb_interpolation as ts_mod
 
     pts6 = np.array(
         [
@@ -3991,7 +3995,7 @@ def test_run_transition_state_campaign_fails_fast_when_params_none(
 
 def test_resume_fails_closed_on_corrupt_endpoint_xyz(tmp_path: Path) -> None:
     """Corrupt reactant_*.xyz / product_*.xyz returns None so resume cleanly re-runs the pair."""
-    from scgo.ts_search.transition_state import load_completed_neb_result
+    from scgo.ts_search.neb_checkpoint import load_completed_neb_result
 
     pair_dir = tmp_path / "pair_0_1"
     pair_dir.mkdir()

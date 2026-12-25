@@ -704,15 +704,15 @@ class TestRunTrialsSurfaceAlignment:
 
         monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
 
-        from scgo.ts_search import transition_state as ts_mod
+        from scgo.ts_search import neb_alignment as align_mod
 
-        orig_pbc = ts_mod._align_product_surface_pbc
+        orig_pbc = align_mod._align_product_surface_pbc
 
         def _spy_pbc(reactant: Atoms, product_positions: Any, **kwargs: Any) -> Any:
             captured["max_lattice_shift"] = kwargs.get("max_lattice_shift", -1)
             return orig_pbc(reactant, product_positions, **kwargs)
 
-        monkeypatch.setattr(ts_mod, "_align_product_surface_pbc", _spy_pbc)
+        monkeypatch.setattr(align_mod, "_align_product_surface_pbc", _spy_pbc)
 
         from scgo.surface.config import SurfaceSystemConfig
 

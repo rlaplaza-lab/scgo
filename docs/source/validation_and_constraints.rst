@@ -180,7 +180,7 @@ Surface NEB path preparation
 ----------------------------
 
 For slab prefixes (``n_slab > 0``) or exactly two periodic axes,
-:func:`~scgo.ts_search.transition_state.interpolate_path` uses surface PBC
+:func:`~scgo.ts_search.neb_interpolation.interpolate_path` uses surface PBC
 alignment (not gas Kabsch):
 
 - One shared in-plane lattice image per bonded mobile fragment, ranked by
@@ -207,16 +207,16 @@ NEB pre-screen gates
 --------------------
 
 Before any NEB optimization,
-:func:`~scgo.ts_search.transition_state.validate_initial_neb_path` runs for
+:func:`~scgo.ts_search.neb_interpolation.validate_initial_neb_path` runs for
 every system type, and
-:func:`~scgo.ts_search.transition_state.validate_initial_neb_energy_profile`
+:func:`~scgo.ts_search.neb_interpolation.validate_initial_neb_energy_profile`
 runs whenever any energy-profile or mismatch threshold
 (``max_endpoint_mismatch``, ``min_saddle_prominence``, or
 ``neb_max_spurious_barrier``) is set:
 
 - ``validate_initial_neb_path`` always checks that the aligned endpoints are
   actually distinct (maximum mobile displacement at least
-  :func:`~scgo.ts_search.transition_state.resolve_min_neb_endpoint_displacement`,
+  :func:`~scgo.ts_search.neb_interpolation.resolve_min_neb_endpoint_displacement`,
   ``~0.11 * d_cov`` clipped to ``[0.15, 0.35]`` Å; a label-swap or symmetry
   image of the same minimum has no transition path) and that interior images do
   not clash (any mobile–mobile or mobile–slab pair closer than
@@ -336,7 +336,7 @@ in ``go_params``) pins ``[fixed_slab | core]`` via ``FixAtoms``
 (:func:`~scgo.cluster_adsorbate.constraints.attach_core_fixatoms`) across GO
 initialization, adsorbate-only GA/BH moves, IDPP subset interpolation, and NEB
 endpoint alignment/polish
-(:func:`~scgo.ts_search.transition_state.align_and_polish_frozen_core_pair`). On
+(:func:`~scgo.ts_search.neb_alignment.align_and_polish_frozen_core_pair`). On
 batched TorchSim runs, those ``FixAtoms`` indices map directly to
 ``torch_sim.constraints.FixAtoms``.
 

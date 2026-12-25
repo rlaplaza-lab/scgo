@@ -15,6 +15,12 @@ from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.ts_search import neb_surface as ns
+from scgo.ts_search.neb_alignment import _align_product_surface_pbc
+from scgo.ts_search.neb_finalize import _finalize_neb_result
+from scgo.ts_search.neb_interpolation import (
+    _forces_from_relaxer,
+    interpolate_path,
+)
 from scgo.ts_search.neb_surface import (
     SYMMETRY_DRIFT_EV,
     apply_inplane_symmetry,
@@ -28,13 +34,7 @@ from scgo.ts_search.neb_surface import (
     symmetry_anchor_center,
     symmetry_product_rejected,
 )
-from scgo.ts_search.transition_state import (
-    _align_product_surface_pbc,
-    _finalize_neb_result,
-    _forces_from_relaxer,
-    find_transition_state,
-    interpolate_path,
-)
+from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
 
 
@@ -495,7 +495,7 @@ def test_parallel_neb_symmetry_veto_without_mismatch_screen(tmp_path):
             side_effect=_fake_interpolate,
         ),
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path"),
-        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
     ):
         results, _meta = run_parallel_neb_search(
             [(0, 1)],
@@ -950,8 +950,8 @@ def test_finalize_neb_result_falls_back_to_fd_when_hessian_fn_raises() -> None:
 
     from ase.calculators.singlepoint import SinglePointCalculator
 
+    from scgo.ts_search.neb_finalize import _finalize_neb_result
     from scgo.ts_search.neb_surface import FD_DELTA_A
-    from scgo.ts_search.transition_state import _finalize_neb_result
 
     assert pytest.approx(0.002) == FD_DELTA_A
 
@@ -1052,6 +1052,7 @@ def test_constrained_vibrational_spectrum_edge_and_validation_guards() -> None:
 
 def test_reflection_seeded_gas_alignment_and_2d_bravais_nonsymmorphic_shift() -> None:
     """Verify reflection-seeded gas core matching, exact integer BFS winding, and nonsymmorphic 2D slab shifts."""
+    from scgo.ts_search.neb_alignment import _rematch_gas_core_and_kabsch
     from scgo.ts_search.neb_surface import (
         _slab_maps_to_itself,
         _unwrap_mic_component,
@@ -1059,7 +1060,6 @@ def test_reflection_seeded_gas_alignment_and_2d_bravais_nonsymmorphic_shift() ->
         inplane_symmetry_operations,
         symmetry_anchor_center,
     )
-    from scgo.ts_search.transition_state import _rematch_gas_core_and_kabsch
     from scgo.utils.geometry_math import rotation_matrix_axis_angle
 
     # 1. Near-planar scrambled gas cluster rotated by 155 deg around (1, 2, 1):

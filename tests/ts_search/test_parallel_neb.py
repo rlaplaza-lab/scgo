@@ -12,11 +12,11 @@ from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 from scgo.calculators.torchsim_neb import NebBandRelaxOutput
 from scgo.exceptions import SCGOValidationError
 from scgo.ts_search.neb_endpoints import prepare_neb_endpoints
-from scgo.ts_search.parallel_neb import run_parallel_neb_search
-from scgo.ts_search.transition_state import (
+from scgo.ts_search.neb_interpolation import (
     interpolate_path,
     validate_initial_neb_path,
 )
+from scgo.ts_search.parallel_neb import run_parallel_neb_search
 from tests.ts_search.neb_fixtures import StubNebRelaxer, _gas_neb_cfg
 
 SIMULATED_OOM = (
@@ -190,7 +190,7 @@ def test_run_parallel_neb_preserves_batch_oom_error(tmp_path, cu3_triangle, cu3_
     relaxer.relax_neb_bands = _oom_neb  # type: ignore[method-assign]
 
     with patch(
-        "scgo.ts_search.parallel_neb._finalize_neb_result",
+        "scgo.ts_search.neb_execution._finalize_neb_result",
         MagicMock(side_effect=AssertionError("finalize must be skipped")),
     ) as finalize_mock:
         results, _meta = run_parallel_neb_search(
@@ -226,8 +226,8 @@ def test_parallel_climb_selects_single_vs_two_stage_from_idpp_profile(
             "scgo.ts_search.parallel_neb.evaluate_bands_single_point",
             return_value=profiles,
         ),
-        patch("scgo.ts_search.parallel_neb._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.parallel_neb.save_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
     ):
         results, _meta = run_parallel_neb_search(
             [(0, 1), (0, 2)],
@@ -272,8 +272,8 @@ def test_run_parallel_neb_batches_single_screen_and_forwards_caps(
             "scgo.ts_search.parallel_neb.validate_initial_neb_energy_profile",
             MagicMock(),
         ),
-        patch("scgo.ts_search.parallel_neb._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.parallel_neb.save_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
     ):
         run_parallel_neb_search(
             pairs,
@@ -320,8 +320,8 @@ def test_run_parallel_neb_screen_skip_records_correct_pair_indices(
             "scgo.ts_search.parallel_neb.validate_initial_neb_energy_profile",
             _profile,
         ),
-        patch("scgo.ts_search.parallel_neb._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.parallel_neb.save_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
     ):
         results, _meta = run_parallel_neb_search(
             [(0, 1), (2, 3)],
@@ -349,8 +349,8 @@ def test_run_parallel_neb_reuses_injected_relaxer_and_reports_avg_timings(
     minima = [(0.0, cu3_triangle), (1.0, cu3_linear)]
     with (
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path", MagicMock()),
-        patch("scgo.ts_search.parallel_neb._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.parallel_neb.save_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution.save_neb_result", MagicMock()),
         patch(
             "scgo.ts_search.parallel_neb._tsh.TorchSimBatchRelaxer",
             MagicMock(),

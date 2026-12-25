@@ -180,7 +180,7 @@ floor :math:`M`:
 - ``neb_steps="auto"`` (now the default across **all six** system types)
   scales strictly with the **moving-atom count** :math:`N_{\mathrm{mobile}}`
   (never frozen slab atoms), the resolved image count, and ``neb_fmax`` via
-  :func:`~scgo.ts_search.transition_state.resolve_neb_band_params`, floored at
+  :func:`~scgo.ts_search.neb_interpolation.resolve_neb_band_params`, floored at
   ``1400`` steps on bare surfaces and ``2500`` steps on adsorbate presets.
 
 Those limits bound one relaxation or one NEB band, not how many distinct

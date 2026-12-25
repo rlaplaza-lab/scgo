@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from scgo.ts_search.transition_state import compute_ts_statistics
+from scgo.ts_search.neb_finalize import compute_ts_statistics
 from scgo.ts_search.ts_network import save_ts_network_metadata
 
 

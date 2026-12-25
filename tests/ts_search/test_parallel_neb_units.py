@@ -25,16 +25,16 @@ from scgo.exceptions import SCGORuntimeError, SCGOValidationError  # noqa: E402
 from scgo.initialization.initialization_config import (  # noqa: E402
     CLASH_HARD_CAP_FACTOR,
 )
+from scgo.ts_search.neb_checkpoint import attach_singlepoint_from_relax_output  # noqa: E402
+from scgo.ts_search.neb_interpolation import (  # noqa: E402
+    _forces_from_relaxer,
+    _image_has_cached_forces,
+    evaluate_bands_single_point,
+    neb_stage2_step_budget,
+)
 from scgo.ts_search.parallel_neb import (  # noqa: E402
     normalize_parallel_neb_band_cap,
     run_parallel_neb_search,
-)
-from scgo.ts_search.transition_state import (  # noqa: E402
-    _forces_from_relaxer,
-    _image_has_cached_forces,
-    attach_singlepoint_from_relax_output,
-    evaluate_bands_single_point,
-    neb_stage2_step_budget,
 )
 from tests.ts_search.neb_fixtures import _gas_neb_cfg  # noqa: E402
 
@@ -396,8 +396,8 @@ def test_run_parallel_neb_forwards_bond_tolerance_to_interpolate(
             side_effect=_fake_interpolate,
         ),
         patch("scgo.ts_search.parallel_neb.validate_initial_neb_path"),
-        patch("scgo.ts_search.parallel_neb._finalize_neb_result", MagicMock()),
-        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result", MagicMock()),
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
     ):
         results, _meta = run_parallel_neb_search(
             [(0, 1)],
@@ -448,10 +448,10 @@ def test_parallel_neb_hard_fail_skips_finalize(tmp_path: Path) -> None:
 
     with (
         patch(
-            "scgo.ts_search.parallel_neb._finalize_neb_result",
+            "scgo.ts_search.neb_execution._finalize_neb_result",
             side_effect=_fake_finalize_ok,
         ) as fin_ok,
-        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
     ):
         results, _ = run_parallel_neb_search(
             [(0, 1)],
@@ -481,8 +481,8 @@ def test_parallel_neb_hard_fail_skips_finalize(tmp_path: Path) -> None:
         )
     ]
     with (
-        patch("scgo.ts_search.parallel_neb._finalize_neb_result") as fin_fail,
-        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+        patch("scgo.ts_search.neb_execution._finalize_neb_result") as fin_fail,
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
     ):
         results2, _ = run_parallel_neb_search(
             [(0, 1)],
@@ -499,10 +499,10 @@ def test_parallel_neb_hard_fail_skips_finalize(tmp_path: Path) -> None:
 
     with (
         patch(
-            "scgo.ts_search.parallel_neb._finalize_neb_result",
+            "scgo.ts_search.neb_execution._finalize_neb_result",
             side_effect=SCGOValidationError("bad band endpoint"),
         ),
-        patch("scgo.ts_search.parallel_neb.save_neb_result"),
+        patch("scgo.ts_search.neb_execution.save_neb_result"),
     ):
         results3, _ = run_parallel_neb_search(
             [(0, 1)],

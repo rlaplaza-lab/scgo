@@ -13,7 +13,7 @@ from scgo.constants import (
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
-from scgo.ts_search.transition_state import calculate_structure_similarity
+from scgo.ts_search.neb_alignment import calculate_structure_similarity
 from scgo.utils.comparators import (
     ComparatorBlocks,
     PureInteratomicDistanceComparator,

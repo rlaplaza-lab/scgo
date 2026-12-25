@@ -702,7 +702,7 @@ def relax_neb_subset_once(
             finalize_atoms_fn=finalize_atoms_fn,
         )
 
-    from scgo.ts_search.transition_state import (
+    from scgo.ts_search.neb_interpolation import (
         neb_stage1_schedule,
         neb_stage2_step_budget,
     )

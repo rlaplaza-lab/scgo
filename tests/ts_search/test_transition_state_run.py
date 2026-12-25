@@ -13,16 +13,13 @@ from ase import Atoms
 from ase.build import fcc111
 from ase.calculators.emt import EMT
 
-import scgo.ts_search.transition_state as ts_mod
 from scgo.exceptions import SCGOValidationError
 from scgo.surface import make_surface_config
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import AdsorbateDefinition, SystemType
 from scgo.ts_search import transition_state_run as ts_run_mod
-from scgo.ts_search.transition_state import (
-    find_transition_state,
-    validate_initial_neb_energy_profile,
-)
+from scgo.ts_search.neb_interpolation import validate_initial_neb_energy_profile
+from scgo.ts_search.transition_state import find_transition_state
 from scgo.ts_search.transition_state_io import select_structure_pairs
 from scgo.ts_search.transition_state_run import _prioritize_adsorbate_pairs_by_idpp
 from scgo.utils.helpers import copy_atoms, get_cluster_formula
@@ -141,7 +138,9 @@ def test_find_transition_state_ase_rejects_discontinuous_band(
     def _bad_energies(_images: list[Atoms]) -> list[float]:
         return [0.0, 100.0, 0.0]
 
-    monkeypatch.setattr(ts_mod, "evaluate_neb_image_energies_ase", _bad_energies)
+    monkeypatch.setattr(
+        "scgo.ts_search.neb_execution.evaluate_neb_image_energies_ase", _bad_energies
+    )
 
     result = find_transition_state(
         h2_reactant,

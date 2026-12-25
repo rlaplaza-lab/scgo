@@ -15,20 +15,24 @@ from ase.constraints import FixAtoms, FixBondLengths
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.surface.config import full_adsorbate_slab_composition
 from scgo.system_types import AdsorbateDefinition
-from scgo.ts_search import transition_state as ts_mod
-from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
-from scgo.ts_search.neb_surface import consistent_product_positions
-from scgo.ts_search.transition_state import (
+from scgo.ts_search import neb_interpolation as interp_mod
+from scgo.ts_search.neb_alignment import (
     _align_product_kabsch_to_reactant,
     _align_product_surface_pbc,
     _lattice_translation_candidates,
     _match_adsorbate_block,
-    _mobile_pair_distances,
-    _requires_surface_pbc_alignment,
     align_product_for_neb,
+)
+from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
+from scgo.ts_search.neb_interpolation import (
+    _mobile_pair_distances,
     idpp_band_optimization_priority,
     interpolate_path,
     validate_initial_neb_path,
+)
+from scgo.ts_search.neb_surface import (
+    _requires_surface_pbc_alignment,
+    consistent_product_positions,
 )
 from scgo.ts_search.transition_state_io import ts_pair_select_cap
 from scgo.utils.helpers import get_cluster_formula
@@ -217,13 +221,13 @@ def test_interpolate_path_surface_uses_pbc_align_entrypoint(monkeypatch):
     b = slab.copy() + Atoms("Pt", positions=[[slab.cell[0, 0] - 0.1, 0.1, z0]])
 
     called = {"for_neb": 0}
-    orig_for_neb = ts_mod.align_product_for_neb
+    orig_for_neb = interp_mod.align_product_for_neb
 
     def _track_for_neb(*args, **kwargs):
         called["for_neb"] += 1
         return orig_for_neb(*args, **kwargs)
 
-    monkeypatch.setattr(ts_mod, "align_product_for_neb", _track_for_neb)
+    monkeypatch.setattr(interp_mod, "align_product_for_neb", _track_for_neb)
 
     interpolate_path(
         a,
@@ -369,7 +373,7 @@ def test_run_transition_state_search_forwards_alignment_kwargs(
     )
     monkeypatch.setattr(ts_run_mod, "select_structure_pairs", _fake_select_pairs)
     monkeypatch.setattr(ts_run_mod, "get_calculator_class", lambda _n: object)
-    monkeypatch.setattr("scgo.ts_search.transition_state.auto_niter_ts", lambda _c: 10)
+    monkeypatch.setattr("scgo.ts_search.neb_interpolation.auto_niter_ts", lambda _c: 10)
 
     results = ts_run_mod.run_transition_state_search(
         composition=["Pt"],
@@ -447,7 +451,7 @@ def test_run_transition_state_search_empty_core_sets_block_dims(
     )
     monkeypatch.setattr(ts_run_mod, "select_structure_pairs", _fake_select_pairs)
     monkeypatch.setattr(ts_run_mod, "get_calculator_class", lambda _n: object)
-    monkeypatch.setattr("scgo.ts_search.transition_state.auto_niter_ts", lambda _c: 10)
+    monkeypatch.setattr("scgo.ts_search.neb_interpolation.auto_niter_ts", lambda _c: 10)
 
     ts_run_mod.run_transition_state_search(
         composition=["O", "H"],
@@ -616,7 +620,9 @@ def test_interpolate_path_forwards_max_lattice_shift(monkeypatch) -> None:
         captured["max_shift"] = kwargs.get("max_lattice_shift", -1)
         return _align_product_surface_pbc(reactant, product_positions, **kwargs)
 
-    monkeypatch.setattr(ts_mod, "_align_product_surface_pbc", _spy_align)
+    from scgo.ts_search import neb_alignment as align_mod
+
+    monkeypatch.setattr(align_mod, "_align_product_surface_pbc", _spy_align)
     interpolate_path(
         a,
         b,
@@ -904,7 +910,7 @@ def test_validate_initial_neb_path_allows_short_but_real_motion() -> None:
 
 
 def test_validate_initial_neb_energy_profile_rejects_huge_barrier() -> None:
-    from scgo.ts_search.transition_state import validate_initial_neb_energy_profile
+    from scgo.ts_search.neb_interpolation import validate_initial_neb_energy_profile
 
     with pytest.raises(SCGOValidationError, match="discontinuous"):
         validate_initial_neb_energy_profile(
@@ -913,14 +919,14 @@ def test_validate_initial_neb_energy_profile_rejects_huge_barrier() -> None:
 
 
 def test_validate_initial_neb_energy_profile_allows_endpoint_max() -> None:
-    from scgo.ts_search.transition_state import validate_initial_neb_energy_profile
+    from scgo.ts_search.neb_interpolation import validate_initial_neb_energy_profile
 
     # Adsorbate OH hops often start endpoint-max on IDPP; climb can still succeed.
     validate_initial_neb_energy_profile([0.0, 0.2, 0.5, 1.0], max_spurious_barrier=8.0)
 
 
 def test_validate_initial_neb_energy_profile_accepts_modest_barrier() -> None:
-    from scgo.ts_search.transition_state import validate_initial_neb_energy_profile
+    from scgo.ts_search.neb_interpolation import validate_initial_neb_energy_profile
 
     validate_initial_neb_energy_profile([0.0, 0.5, 1.1, 0.2], max_spurious_barrier=8.0)
 
@@ -947,7 +953,7 @@ def test_idpp_priority_sort_prefers_simpler_robust_barrier() -> None:
 
 
 def test_neb_uses_two_stage_climb_skips_soft_interior_barriers() -> None:
-    from scgo.ts_search.transition_state import neb_uses_two_stage_climb
+    from scgo.ts_search.neb_interpolation import neb_uses_two_stage_climb
 
     assert (
         neb_uses_two_stage_climb(True, 100, initial_energies=[0.0, 0.2, 0.5, 1.0])
@@ -964,7 +970,7 @@ def test_neb_uses_two_stage_climb_skips_soft_interior_barriers() -> None:
 
 
 def test_validate_initial_neb_energy_profile_rejects_endpoint_drift() -> None:
-    from scgo.ts_search.transition_state import validate_initial_neb_energy_profile
+    from scgo.ts_search.neb_interpolation import validate_initial_neb_energy_profile
 
     with pytest.raises(SCGOValidationError, match="product energy drifted"):
         validate_initial_neb_energy_profile(
@@ -976,7 +982,7 @@ def test_validate_initial_neb_energy_profile_rejects_endpoint_drift() -> None:
 
 
 def test_validate_initial_neb_energy_profile_rejects_one_sided_slide() -> None:
-    from scgo.ts_search.transition_state import validate_initial_neb_energy_profile
+    from scgo.ts_search.neb_interpolation import validate_initial_neb_energy_profile
 
     # Interior max only 0.1 eV above the higher endpoint.
     with pytest.raises(SCGOValidationError, match="prominence"):
@@ -1253,7 +1259,7 @@ def test_apply_endpoint_constraints_deepcopies_fixbondlengths() -> None:
 
 def test_fragment_matching_partially_infeasible_cost_falls_back() -> None:
     """F4/F62: partially infeasible fragment cost matrix falls back cleanly."""
-    from scgo.ts_search.transition_state import _match_adsorbate_fragments_by_com
+    from scgo.ts_search.neb_alignment import _match_adsorbate_fragments_by_com
 
     r = Atoms(
         "OHCOH",

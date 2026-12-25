@@ -94,7 +94,7 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
-from scgo.ts_search.transition_state import align_product_for_neb
+from scgo.ts_search.neb_alignment import align_product_for_neb
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
 from scgo.utils.comparators import ComparatorBlocks, uniqueness_settings_from_mapping
 from scgo.utils.cuda import is_cuda_oom_error

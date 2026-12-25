@@ -21,14 +21,14 @@ from scgo.param_presets import get_testing_params, get_ts_search_params
 from scgo.surface import normalize_slab_pbc
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
+from scgo.ts_search.neb_interpolation import (
+    interpolate_path,
+    validate_initial_neb_path,
+)
 from scgo.ts_search.neb_surface import (
     _mobile_hessian_indices,
     constrained_vibrational_spectrum,
     finite_difference_hessian,
-)
-from scgo.ts_search.transition_state import (
-    interpolate_path,
-    validate_initial_neb_path,
 )
 from scgo.ts_search.transition_state_io import select_structure_pairs
 from scgo.ts_search.transition_state_run import _prioritize_adsorbate_pairs_by_idpp

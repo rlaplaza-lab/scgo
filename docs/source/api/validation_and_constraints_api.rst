@@ -67,6 +67,36 @@ are documented in :doc:`cluster_adsorbate`.
    :show-inheritance:
    :exclude-members: _*
 
+.. automodule:: scgo.ts_search.neb_alignment
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_interpolation
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_checkpoint
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_finalize
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
+.. automodule:: scgo.ts_search.neb_execution
+   :members:
+   :undoc-members:
+   :show-inheritance:
+   :exclude-members: _*
+
 .. automodule:: scgo.ts_search.neb_surface
    :members:
    :undoc-members:

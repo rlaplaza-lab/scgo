@@ -20,10 +20,8 @@ from scgo.database.sync import PRESET_HPC, database_retry
 from scgo.exceptions import SCGODatabaseError, SCGOValidationError
 from scgo.metadata.atoms import _decode_tag_value, get_tag, set_tags
 from scgo.metadata.provenance import output_json_provenance
-from scgo.ts_search.transition_state import (
-    compute_ts_statistics,
-    minima_provenance_dict,
-)
+from scgo.ts_search.neb_checkpoint import minima_provenance_dict
+from scgo.ts_search.neb_finalize import compute_ts_statistics
 from scgo.utils.atomic_json import atomic_write_json
 from scgo.utils.helpers import (
     finite_float_or_none as _finite_float_or_none,

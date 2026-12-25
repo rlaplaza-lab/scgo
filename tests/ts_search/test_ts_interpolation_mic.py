@@ -11,11 +11,11 @@ from ase.build import fcc111
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
 
-from scgo.ts_search.transition_state import (
+from scgo.ts_search.neb_interpolation import (
     _slerp_rigid_fragment_about_com,
-    find_transition_state,
     interpolate_path,
 )
+from scgo.ts_search.transition_state import find_transition_state
 
 
 def test_find_transition_state_records_neb_interpolation_mic(

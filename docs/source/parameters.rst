@@ -628,7 +628,7 @@ Across all six system types, ``neb_n_images``, ``neb_spring_constant``,
 default to ``"auto"``: band image count, spring stiffness, and step budget are
 resolved from the **mobile-only** composition, aligned path arc length, and
 mean covalent bond diameter ``d_cov`` via
-:func:`~scgo.ts_search.transition_state.resolve_neb_band_params` (frozen slab
+:func:`~scgo.ts_search.neb_interpolation.resolve_neb_band_params` (frozen slab
 atoms never inflate ``neb_steps``). MIC and cell remap follow the system
 policy.
 

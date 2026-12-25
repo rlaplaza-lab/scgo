@@ -389,7 +389,7 @@ def test_interpolate_path_does_not_modify_endpoints() -> None:
     """Interpolation preserves endpoints."""
     import numpy as np
 
-    from scgo.ts_search.transition_state import interpolate_path
+    from scgo.ts_search.neb_interpolation import interpolate_path
 
     a1 = Atoms("Cu2", positions=[[0, 0, 0], [2.5, 0, 0]])
     a2 = Atoms("Cu2", positions=[[0, 0, 0], [1.8, 1.8, 0]])

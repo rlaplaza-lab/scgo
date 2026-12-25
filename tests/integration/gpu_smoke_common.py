@@ -188,7 +188,8 @@ def assert_parallel_nebbatch_matches_serial_ase_neb(
     from ase.mep import NEB as AseNEB
     from ase.optimize import FIRE as AseFIRE
 
-    from scgo.ts_search.transition_state import interpolate_path, neb_max_atom_force
+    from scgo.ts_search.neb_finalize import neb_max_atom_force
+    from scgo.ts_search.neb_interpolation import interpolate_path
 
     images_a = interpolate_path(cu3_triangle, cu3_linear, n_images=5, method="idpp")
     images_b = interpolate_path(cu3_linear, cu3_bent, n_images=5, method="idpp")
