@@ -25,7 +25,9 @@ from scgo.exceptions import SCGORuntimeError, SCGOValidationError  # noqa: E402
 from scgo.initialization.initialization_config import (  # noqa: E402
     CLASH_HARD_CAP_FACTOR,
 )
-from scgo.ts_search.neb_checkpoint import attach_singlepoint_from_relax_output  # noqa: E402
+from scgo.ts_search.neb_checkpoint import (  # noqa: E402
+    attach_singlepoint_from_relax_output,
+)
 from scgo.ts_search.neb_interpolation import (  # noqa: E402
     _forces_from_relaxer,
     _image_has_cached_forces,

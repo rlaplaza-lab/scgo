@@ -283,6 +283,7 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(
             return [system.pbc for system in systems]
 
     orig_compute = _UpstreamUpdatedCalc.compute
+    ase_neighbors.__file__ = "/fake/metatomic_ase/_neighbors.py"
     ase_neighbors.AllNeighborsCalculator = _UpstreamUpdatedCalc
     monkeypatch.setattr(
         "scgo.calculators.upet_helpers.package_version_at_least",
@@ -391,6 +392,7 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(
             return bool(state.pbc.ndim == 1)
 
     orig_forward = _UpstreamUpdatedModel.forward
+    model_mod.__file__ = "/fake/metatomic_torchsim/_model.py"
     model_mod.MetatomicModel = _UpstreamUpdatedModel
     monkeypatch.setattr(
         "scgo.calculators.upet_helpers.package_version_at_least",

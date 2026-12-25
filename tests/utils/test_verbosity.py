@@ -610,7 +610,7 @@ def test_parallel_neb_forwards_verbosity_to_interpolate_and_save(
     monkeypatch.setattr(
         "scgo.ts_search.parallel_neb.interpolate_path", _fake_interpolate
     )
-    monkeypatch.setattr("scgo.ts_search.parallel_neb.save_neb_result", _fake_save)
+    monkeypatch.setattr("scgo.ts_search.neb_execution.save_neb_result", _fake_save)
     monkeypatch.setattr(
         "scgo.ts_search.parallel_neb.validate_initial_neb_path", _fake_validate
     )
