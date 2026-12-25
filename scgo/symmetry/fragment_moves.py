@@ -553,6 +553,9 @@ def mutate_core_operators(
     adsorbate_definition: AdsorbateDefinition | None = None,
     tol: float = DEFAULT_SYMMETRY_TOL,
     displace_strength: float = 0.25,
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor
+    | None = None,
 ) -> Atoms | None:
     """Drop to the listed subgroup that unlocks the most free axes, then kick."""
     if resolve_active_point_group(point_group) is not None:
@@ -655,7 +658,11 @@ def mutate_core_operators(
             continue
         child = _write_core_positions(atoms, start, end, full)
         if not child_geometry_ok(
-            child, start=start, end=end, clash_factor=BLMIN_RATIO_DEFAULT
+            child,
+            start=start,
+            end=end,
+            clash_factor=BLMIN_RATIO_DEFAULT,
+            connectivity_factor=connectivity_factor,
         ):
             continue
         try:

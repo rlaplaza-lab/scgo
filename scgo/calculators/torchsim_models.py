@@ -11,6 +11,7 @@ from ase import Atoms
 
 from scgo.calculators.dispersion import (
     MATPES_R2SCAN_MODEL,
+    add_r2scan_d3_hessian,
     make_r2scan_d3_model,
     r2scan_d3_hessian,
 )
@@ -319,15 +320,13 @@ def _add_d3_hessian_if_enabled(
     relaxer: Any, atoms: Atoms, hess: np.ndarray
 ) -> np.ndarray:
     """Add ``float64`` r²SCAN-D3(BJ) Hessian when ``dispersion_xc`` is active."""
-    if relaxer.dispersion_xc is None or len(atoms) == 0:
-        return hess
-    if relaxer._d3_hessian_model is None:
-        relaxer._d3_hessian_model = make_r2scan_d3_model(
-            device=relaxer.device,
-            dtype="float64",
-            compute_stress=False,
-        )
-    return hess + r2scan_d3_hessian(atoms, relaxer._d3_hessian_model)
+    return add_r2scan_d3_hessian(
+        relaxer,
+        atoms,
+        hess,
+        make_model_fn=make_r2scan_d3_model,
+        hessian_fn=r2scan_d3_hessian,
+    )
 
 
 def compute_relaxer_analytical_hessian(relaxer: Any, atoms: Atoms) -> np.ndarray | None:

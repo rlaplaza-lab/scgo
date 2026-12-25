@@ -18,7 +18,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.metadata.run_dir import ensure_run_id
 from scgo.minima_search import run_trials
 from scgo.runner_params import (
-    _merge_adsorbate_context_into_params,
+    _build_campaign_items,
     _resolve_go_params,
     _run_campaign_loop,
     resolve_workflow_seed,
@@ -32,6 +32,7 @@ from scgo.system_types import (
     resolve_search_mobile_composition,
     select_scgo_minima_algorithm,
 )
+from scgo.system_types.policy import validate_system_composition
 from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import (
     configure_logging,
@@ -54,7 +55,6 @@ from scgo.utils.run_helpers import (
     resolve_run_formula,
     validate_algorithm_params,
 )
-from scgo.utils.validation import validate_composition
 
 logger = get_logger(__name__)
 
@@ -78,8 +78,7 @@ def _run_go_trials(
     configure_logging(verbosity)
 
     policy = get_system_policy(system_type)
-    allow_empty_comp = policy.slab_is_search_target and not policy.has_adsorbate
-    validate_composition(composition, allow_empty=allow_empty_comp, allow_tuple=False)
+    validate_system_composition(composition, policy)
 
     user_params = (
         (dict(_user_params) if _user_params is not None else None)
@@ -100,6 +99,8 @@ def _run_go_trials(
         seed_kw=seed,
         go_params=None if (seed is not None and _params_prepared) else params,
     )
+    if seed is not None and _params_prepared:
+        params["seed"] = seed
 
     # Convert seed to generator at API boundary
     rng = ensure_rng(seed)
@@ -221,6 +222,7 @@ def _run_go_campaign_compositions(
             f"(got {len(composition_adsorbate)} vs {len(compositions_list)})."
         )
 
+    raw_user_params = dict(params) if params is not None else None
     params = _resolve_go_params(params)
     configure_logging(verbosity)
 
@@ -250,32 +252,33 @@ def _run_go_campaign_compositions(
             **calculator_kwargs,
         )
 
-    def _trial_params_for(idx: int) -> dict[str, Any]:
-        if composition_adsorbate is None:
-            return params
-        ads_def, ads_temp = composition_adsorbate[idx]
-        return _merge_adsorbate_context_into_params(
-            params,
-            adsorbate_definition=ads_def,
-            adsorbate_fragment_template=ads_temp,
-        )
-
-    def _key_fn(idx: int, composition: list[str]) -> str:
-        return resolve_run_path_key(
-            composition, system_type=system_type, params=_trial_params_for(idx)
-        )
+    surface_cfg = (
+        params.get("surface_config")
+        if isinstance(params.get("surface_config"), SurfaceSystemConfig)
+        else None
+    )
+    campaign_items = _build_campaign_items(
+        compositions_list,
+        composition_adsorbate,
+        system_type=system_type,
+        surface_config=surface_cfg,
+        base_params=params,
+    )
 
     def _step_fn(
-        idx: int, composition: list[str], path_key: str
+        idx: int,
+        item: tuple[list[str], AdsorbateDefinition | None, dict[str, Any], str],
+        path_key: str,
     ) -> list[tuple[float, Atoms]]:
-        trial_params = _trial_params_for(idx)
+        composition, _ads_def, trial_params, _ = item
+        comp_seed = derive_child_seed(rng)
         log_phase_header(
             logger,
             f"Running minima search for {path_key} "
-            f"({format_count_of(idx + 1, num_compositions, after='compositions')})",
+            f"({format_count_of(idx + 1, num_compositions, after='compositions')}, "
+            f"seed={comp_seed})",
             verbosity=verbosity,
         )
-        comp_seed = derive_child_seed(rng)
         trial_output_dir = resolve_go_campaign_searches_dir(output_dir, path_key)
         trial_output_dir_str = (
             str(trial_output_dir) if trial_output_dir is not None else None
@@ -283,13 +286,15 @@ def _run_go_campaign_compositions(
         results = _run_go_trials(
             composition,
             system_type,
-            trial_params,
+            {**trial_params, "seed": comp_seed},
             seed=comp_seed,
             verbosity=verbosity,
             run_id=run_id,
             clean=clean,
             output_dir=trial_output_dir_str,
             calculator_for_global_optimization=calculator_for_global_optimization,
+            _user_params=raw_user_params,
+            _has_user_params=True,
             _params_prepared=True,
         )
         if not results:
@@ -311,9 +316,12 @@ def _run_go_campaign_compositions(
         return results
 
     def _error_detail_fn(
-        idx: int, composition: list[str], path_key: str, exc: Exception
+        _idx: int,
+        item: tuple[list[str], AdsorbateDefinition | None, dict[str, Any], str],
+        path_key: str,
+        exc: Exception,
     ) -> str:
-        trial_params = _trial_params_for(idx)
+        composition, _ads_def, trial_params, _ = item
         formula_str = resolve_run_formula(
             composition,
             surface_config=trial_params.get("surface_config")
@@ -341,8 +349,8 @@ def _run_go_campaign_compositions(
 
     try:
         all_results: dict[str, list[tuple[float, Atoms]]] = _run_campaign_loop(
-            compositions_list,
-            key_fn=_key_fn,
+            campaign_items,
+            key_fn=lambda _i, item: item[3],
             step_fn=_step_fn,
             empty_factory=list,
             campaign_name="campaign",

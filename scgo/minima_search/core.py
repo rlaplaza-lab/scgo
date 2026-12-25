@@ -35,7 +35,6 @@ from scgo.cluster_adsorbate.hierarchical import (
     build_hierarchical_core_fragment_cluster,
 )
 from scgo.constants import (
-    DEFAULT_CROSS_WEIGHT,
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
     DEFAULT_REFERENCE_BOND_DIAMETER_A,
@@ -82,6 +81,7 @@ from scgo.surface.validation import (
     validate_stored_slab_adsorbate_metadata,
 )
 from scgo.system_types import (
+    SYSTEM_TYPE_POLICIES,
     AdsorbateDefinition,
     StructureValidationPolicy,
     SystemPolicy,
@@ -95,10 +95,13 @@ from scgo.system_types import (
     validate_minimum_structure,
 )
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
-from scgo.system_types.policy import resolve_and_validate_surface_config
+from scgo.system_types.policy import (
+    resolve_and_validate_surface_config,
+    validate_system_composition,
+)
 from scgo.ts_search.neb_alignment import align_product_for_neb
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
-from scgo.utils.comparators import ComparatorBlocks, uniqueness_settings_from_mapping
+from scgo.utils.comparators import uniqueness_settings_from_mapping
 from scgo.utils.cuda import is_cuda_oom_error
 from scgo.utils.fitness_strategies import resolve_fitness_strategy
 from scgo.utils.helpers import (
@@ -148,12 +151,7 @@ def _resolve_system_policy(system_type: object) -> SystemPolicy:
 
 def _validate_run_id(run_id: str) -> str:
     """Reject ``run_id`` values that could escape ``output_dir``."""
-    validated = validate_safe_path_segment(run_id, "run_id")
-    if Path(validated).name != validated:
-        raise SCGOValidationError(
-            f"Invalid run_id {run_id!r}: must be a single safe path segment."
-        )
-    return validated
+    return validate_safe_path_segment(run_id, "run_id")
 
 
 def _sanitize_atoms_run_id(raw: object) -> str:
@@ -163,14 +161,7 @@ def _sanitize_atoms_run_id(raw: object) -> str:
             return _validate_run_id(raw)
         except SCGOValidationError:
             pass
-    text = str(raw or "")
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", text).strip("._")
-    if not cleaned:
-        return "unknown"
-    try:
-        return _validate_run_id(cleaned)
-    except SCGOValidationError:
-        return "unknown"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "")).strip("._") or "unknown"
 
 
 def _prune_stale_final_xyz(
@@ -515,18 +506,14 @@ def _create_gas_cluster_adsorbate_initial_atoms(
 
 def _is_slab_surface_minimum(atoms: Atoms) -> tuple[bool, int]:
     """Return whether ``atoms`` is a slab surface minimum and its ``n_slab_atoms``."""
-    raw_system_type = get_tag(atoms, "system_type")
+    raw_st = get_tag(atoms, "system_type")
     n_slab = int(get_tag(atoms, "n_slab_atoms", 0) or 0)
-    if isinstance(raw_system_type, str) and n_slab > 0:
-        try:
-            uses_surf = get_system_policy(
-                cast(SystemType, raw_system_type)
-            ).uses_surface
-        except SCGOValidationError:
-            uses_surf = False
-        if uses_surf:
-            return True, n_slab
-    return False, n_slab
+    policy = (
+        SYSTEM_TYPE_POLICIES.get(cast(SystemType, raw_st))
+        if isinstance(raw_st, str)
+        else None
+    )
+    return bool(policy and policy.uses_surface and n_slab > 0), n_slab
 
 
 def _resolve_surface_alignment_kwargs(
@@ -721,25 +708,8 @@ def _validate_common_run_inputs(
     output_dir: str,
     rng: np.random.Generator,
     verbosity: int,
-    require_system_type: bool = False,
-) -> SystemPolicy | None:
+) -> SystemPolicy:
     """Validate arguments shared by :func:`scgo` and :func:`run_trials`."""
-    raw_system_type = global_optimizer_kwargs.get("system_type")
-    policy: SystemPolicy | None = None
-    if isinstance(raw_system_type, str):
-        try:
-            policy = get_system_policy(cast(SystemType, raw_system_type))
-        except SCGOValidationError:
-            if require_system_type:
-                raise
-    allow_empty = bool(
-        policy is not None and policy.slab_is_search_target and not policy.has_adsorbate
-    )
-    validate_composition(composition, allow_empty=allow_empty, allow_tuple=False)
-
-    if require_system_type and policy is None:
-        policy = _resolve_system_policy(raw_system_type)
-
     if not isinstance(output_dir, str) or not output_dir:
         raise SCGOValidationError("output_dir must be a non-empty string")
 
@@ -747,7 +717,14 @@ def _validate_common_run_inputs(
         raise SCGOValidationError("rng must be a numpy.random.Generator")
 
     validate_verbosity(verbosity)
-    return policy
+
+    raw_system_type = global_optimizer_kwargs.get("system_type")
+    if isinstance(raw_system_type, str):
+        policy = get_system_policy(cast(SystemType, raw_system_type))
+        validate_system_composition(composition, policy)
+        return policy
+    validate_composition(composition, allow_empty=False, allow_tuple=False)
+    return _resolve_system_policy(raw_system_type)
 
 
 def _compact_structural_gate_reason(message: str) -> str:
@@ -882,7 +859,7 @@ def scgo(
             missing ``system_type``, missing calculator, or unusable
             ``surface_config`` / ``adsorbate_definition``).
     """
-    _validate_common_run_inputs(
+    policy = _validate_common_run_inputs(
         composition=composition,
         global_optimizer_kwargs=global_optimizer_kwargs,
         output_dir=output_dir,
@@ -918,6 +895,7 @@ def scgo(
     ):
         return _run_scgo_body(
             composition=composition,
+            policy=policy,
             optimizer_name_lower=optimizer_name_lower,
             optimizer_kwargs=optimizer_kwargs,
             timing_kwargs=timing_kwargs,
@@ -933,6 +911,7 @@ def scgo(
 def _run_scgo_body(
     *,
     composition: list[str],
+    policy: SystemPolicy,
     optimizer_name_lower: str,
     optimizer_kwargs: dict[str, Any],
     timing_kwargs: dict[str, Any],
@@ -949,7 +928,6 @@ def _run_scgo_body(
         )
     if run_id is not None:
         _validate_run_id(run_id)
-    policy = _resolve_system_policy(optimizer_kwargs.get("system_type"))
     system_type = policy.system_type
     surface_cfg = resolve_and_validate_surface_config(
         system_type,
@@ -1271,10 +1249,7 @@ def run_trials(
         output_dir=output_dir,
         rng=rng,
         verbosity=verbosity,
-        require_system_type=True,
     )
-    if policy is None:
-        raise SCGOValidationError(_SYSTEM_TYPE_REQUIRED_MSG)
     system_type = policy.system_type
 
     if not isinstance(validate_with_hessian, bool):
@@ -1498,12 +1473,8 @@ def run_trials(
     # Block-aware geometry mirrors the GA/BH in-search comparators; an explicit
     # comparator_n_top forces the legacy trailing-window comparison instead.
     # Adsorbate types without any split info stay on the legacy rule too.
-    dedupe_blocks: ComparatorBlocks | None = None
-    dedupe_weights: dict[str, float] | None = None
-    dedupe_cross_weight = DEFAULT_CROSS_WEIGHT
-    dedupe_settings = uniqueness
-    ads_info_available = not policy.has_adsorbate or ads_def is not None
-    if comparator_n_top is None and ads_info_available:
+    comparer = None
+    if comparator_n_top is None and (not policy.has_adsorbate or ads_def is not None):
         sample_min_atoms = all_minima_for_filtering[0][1]
         resolved_geo = resolve_uniqueness_geometry(
             system_type=system_type,
@@ -1513,26 +1484,16 @@ def run_trials(
             settings=uniqueness,
             symbols=sample_min_atoms.get_chemical_symbols(),
         )
-        dedupe_blocks = resolved_geo.blocks
-        dedupe_settings = resolved_geo.settings
-        if dedupe_blocks is not None:
-            dedupe_weights = resolved_geo.component_weights
-            dedupe_cross_weight = resolved_geo.cross_weight
+        comparer = resolved_geo.build_comparator(n_top=dedupe_n_top, mic=dedupe_mic)
 
     unique_candidates = filter_unique_minima(
         all_minima_for_filtering,
         float(energy_tol),
         n_top=dedupe_n_top,
         mic=dedupe_mic,
-        comparator_tol=dedupe_settings.comparator_tol,
-        comparator_pair_cor_max=dedupe_settings.comparator_pair_cor_max,
-        supported_deposit=(
-            dedupe_blocks is not None
-            and system_type in {"surface_cluster", "surface_cluster_adsorbate"}
-        ),
-        blocks=dedupe_blocks,
-        component_weights=dedupe_weights,
-        cross_weight=dedupe_cross_weight,
+        comparator_tol=uniqueness.comparator_tol,
+        comparator_pair_cor_max=uniqueness.comparator_pair_cor_max,
+        comparer=comparer,
     )
     log_info_v(
         logger,
@@ -1835,7 +1796,9 @@ def run_trials(
             else:
                 canonicalize_storage_frame(atoms_clean)
 
-        atomic_write_xyz(filepath, prepare_atoms_for_xyz_export(atoms_clean))
+        atomic_write_xyz(
+            filepath, prepare_atoms_for_xyz_export(atoms_clean, copy=False)
+        )
         written_xyz.add(Path(filepath))
 
         final_minima_info.append(

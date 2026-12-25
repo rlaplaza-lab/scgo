@@ -22,7 +22,6 @@ from scgo.ts_search.neb_interpolation import (
     interpolate_path,
 )
 from scgo.ts_search.neb_surface import (
-    SYMMETRY_DRIFT_EV,
     apply_inplane_symmetry,
     bond_set,
     classify_band,
@@ -32,7 +31,6 @@ from scgo.ts_search.neb_surface import (
     finite_difference_hessian,
     inplane_symmetry_operations,
     symmetry_anchor_center,
-    symmetry_product_rejected,
 )
 from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.geometry_math import rotation_matrix_axis_angle
@@ -378,20 +376,6 @@ def test_hex_symmetry_matrices_exclude_reflections():
     assert len(mats) > 1
     for m in mats:
         assert abs(float(np.linalg.det(m)) - 1.0) < 1e-8
-
-
-def test_symmetry_product_rejected_thresholds():
-    assert symmetry_product_rejected(0.2, 0.0, used_symmetry_copy=True) is True
-    assert symmetry_product_rejected(0.05, 0.0, used_symmetry_copy=True) is False
-    assert symmetry_product_rejected(0.2, 0.0, used_symmetry_copy=False) is False
-    assert symmetry_product_rejected(0.2, None, used_symmetry_copy=True) is False
-    assert (
-        symmetry_product_rejected(float("nan"), -1.0, used_symmetry_copy=True) is True
-    )
-    assert (
-        symmetry_product_rejected(-1.0, float("nan"), used_symmetry_copy=True) is True
-    )
-    assert SYMMETRY_DRIFT_EV == 0.1
 
 
 def test_find_transition_state_symmetry_drift_skips(monkeypatch, tmp_path) -> None:
@@ -927,34 +911,44 @@ def test_finite_difference_hessian_and_imaginary_modes_exclude_fixatoms():
     )
 
 
-def test_finalize_neb_result_falls_back_to_fd_when_hessian_fn_raises() -> None:
-    """When ``hessian_fn`` raises, ``_finalize_neb_result`` falls back to unconstrained FD."""
+@pytest.mark.parametrize(
+    ("exc", "expect_fd_fallback"),
+    [
+        (NotImplementedError("analytical hessian unavailable"), True),
+        (RuntimeError("CUDA out of memory"), True),
+        (RuntimeError("unexpected kernel failure"), False),
+        (ValueError("bad hessian shape"), False),
+    ],
+)
+def test_finalize_neb_result_falls_back_to_fd_only_for_unavailable_or_oom(
+    exc: Exception, expect_fd_fallback: bool
+) -> None:
+    """FD fallback runs for ``NotImplementedError`` / CUDA OOM, not arbitrary errors."""
     from typing import Any
 
-    from ase.calculators.singlepoint import SinglePointCalculator
-
-    from scgo.ts_search.neb_finalize import _finalize_neb_result
     from scgo.ts_search.neb_surface import FD_DELTA_A
 
     assert pytest.approx(0.002) == FD_DELTA_A
 
     bands: list[Atoms] = []
-    for k, (x_val, e_val) in enumerate([(-0.5, 0.0), (0.0, 0.8), (0.5, 0.1)]):
+    for x_val, e_val in [(-0.5, 0.0), (0.0, 0.8), (0.5, 0.1)]:
         img = Atoms("Pt", positions=[[x_val, 0.0, 0.0]])
         img.calc = SinglePointCalculator(img, energy=e_val, forces=np.zeros((1, 3)))
         bands.append(img)
-        _ = k
+
+    fd_calls = 0
 
     def _saddle_forces(imgs: list[Atoms]) -> list[np.ndarray]:
-        out: list[np.ndarray] = []
-        for im in imgs:
-            p = im.get_positions()[0]
-            # Unstable along x (+8*x), stable along y, z (-8*y, -8*z)
-            out.append(np.array([[8.0 * p[0], -8.0 * p[1], -8.0 * p[2]]]))
-        return out
+        nonlocal fd_calls
+        fd_calls += 1
+        return [
+            np.array([[8.0 * p[0], -8.0 * p[1], -8.0 * p[2]]])
+            for im in imgs
+            for p in (im.get_positions()[0],)
+        ]
 
     def _broken_hessian(_atoms: Atoms) -> np.ndarray | None:
-        raise RuntimeError("unsupported custom op in analytical hessian")
+        raise exc
 
     res: dict[str, Any] = {
         "pair_id": "0_1",
@@ -969,13 +963,20 @@ def test_finalize_neb_result_falls_back_to_fd_when_hessian_fn_raises() -> None:
         force_fn=_saddle_forces,
         hessian_fn=_broken_hessian,
     )
-    assert res["status"] == "success"
-    assert res["n_imaginary_modes"] == 1
-    assert (
-        res["ts_imaginary_freq_cm"] is not None
-        and float(res["ts_imaginary_freq_cm"]) < -15.0
-    )
-    assert res["ts_mode_tangent_overlap"] == pytest.approx(1.0, abs=1e-6)
+    if expect_fd_fallback:
+        assert fd_calls == 1
+        assert res["status"] == "success"
+        assert res["n_imaginary_modes"] == 1
+        assert (
+            res["ts_imaginary_freq_cm"] is not None
+            and float(res["ts_imaginary_freq_cm"]) < -15.0
+        )
+        assert res["ts_mode_tangent_overlap"] == pytest.approx(1.0, abs=1e-6)
+    else:
+        assert fd_calls == 0
+        assert res["status"] == "failed"
+        assert res["n_imaginary_modes"] is None
+        assert res["saddle_verified"] is False
 
 
 def test_constrained_vibrational_spectrum_edge_and_validation_guards() -> None:
@@ -1206,3 +1207,33 @@ def test_surface_symmetry_alignment_transforms_unfixed_top_slab_layer() -> None:
     assert aligned[unfixed_top[0], 2] == pytest.approx(
         indented[unfixed_top[0], 2], abs=1e-4
     )
+
+
+def test_3d_periodic_nonslab_mic_preserves_z_axis() -> None:
+    """With ``n_slab=0`` and ``pbc=[True, True, True]``, MIC preserves z-axis wrapping."""
+    from scgo.ts_search.neb_alignment import _pair_mic_context
+    from scgo.ts_search.neb_surface import _central_band_tangent, _effective_mic_pbc
+
+    bulk = Atoms(
+        "Pt",
+        positions=[[0.0, 0.0, 0.2]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=[True, True, True],
+    )
+    assert _effective_mic_pbc(bulk, n_slab=0).tolist() == [True, True, True]
+    assert _effective_mic_pbc(bulk, n_slab=1).tolist() == [True, True, False]
+
+    _cell, mic_pbc = _pair_mic_context(bulk, use_mic=True, n_slab=0)
+    assert mic_pbc is not None and mic_pbc.tolist() == [True, True, True]
+
+    # Band hopping +0.4 A across the z=0/10 periodic boundary: MIC chord must be +0.4, not -9.6.
+    prev_img = bulk.copy()
+    prev_img.positions[0, 2] = 9.8
+    curr_img = bulk.copy()
+    curr_img.positions[0, 2] = 0.0
+    next_img = bulk.copy()
+    next_img.positions[0, 2] = 0.2
+    tangent = _central_band_tangent(
+        [prev_img, curr_img, next_img], ts_index=1, use_mic=True, n_slab=0
+    )
+    assert tangent[0, 2] == pytest.approx(0.4, abs=1e-8)

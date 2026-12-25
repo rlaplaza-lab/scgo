@@ -5,20 +5,14 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._operator_base import resolve_op_connectivity_factor
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
 from scgo.cluster_adsorbate.feasibility import estimate_fragment_footprint_radius
-from scgo.cluster_adsorbate.helpers import (
-    parse_positive_fragment_lengths,
-    resolve_fragment_anchor_and_bond_axis,
-    resolve_fragment_local_anchor_and_bond_axis,
-)
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.sites import (
     SiteType,
     SurfaceSiteCandidate,
-    _empty_sites,
     count_site_candidates,
+    empty_site_candidates,
 )
 from scgo.initialization.atomic_radii import covalent_radii_array, get_covalent_radius
 from scgo.initialization.geometry_helpers import find_connected_components
@@ -46,6 +40,10 @@ from scgo.utils.geometry_math import (
 
 # 3D spillover neighborhood around the core, in bond-threshold units.
 _NEIGHBORHOOD_LENGTHS = 3.0
+_SPILLOVER_HEIGHT_COVALENT_SCALE = 0.95
+_SPILLOVER_MIN_LENGTH_SCALE = 0.75
+_SPILLOVER_FOOTPRINT_DISCOUNT = 0.25
+_SPILLOVER_MIN_WINDOW_SCALE = 1.5
 
 
 def _spillover_3d_bounds(
@@ -67,18 +65,21 @@ def _spillover_3d_bounds(
     r_anchor = get_covalent_radius(anchor_sym)
     slab_syms = slab.get_chemical_symbols()
     r_slab_mean = (
-        float(np.mean([get_covalent_radius(s) for s in set(slab_syms)]))
-        if slab_syms
-        else 1.0
+        float(np.mean(covalent_radii_array(list(set(slab_syms))))) if slab_syms else 1.0
     )
-    est_height = 0.95 * (r_anchor + r_slab_mean)
+    est_height = _SPILLOVER_HEIGHT_COVALENT_SCALE * (r_anchor + r_slab_mean)
     ext = (
         estimate_fragment_footprint_radius(fragment, anchor_index)
         if len(fragment) > 1
         else 0.0
     )
-    minimum = max(0.75 * length, length - ext * 0.25)
-    maximum = max(_NEIGHBORHOOD_LENGTHS * length, minimum + 1.5 * length)
+    minimum = max(
+        _SPILLOVER_MIN_LENGTH_SCALE * length,
+        length - ext * _SPILLOVER_FOOTPRINT_DISCOUNT,
+    )
+    maximum = max(
+        _NEIGHBORHOOD_LENGTHS * length, minimum + _SPILLOVER_MIN_WINDOW_SCALE * length
+    )
     return est_height, minimum, maximum
 
 
@@ -92,7 +93,7 @@ def _filter_spillover_sites(
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
 ) -> dict[SiteType, list[SurfaceSiteCandidate]]:
     """Keep slab sites beside the cluster using true 3D MIC distances to the core."""
-    kept = _empty_sites()
+    kept = empty_site_candidates()
     if len(core) == 0 or len(slab) == 0:
         return kept
     est_height, minimum, maximum = _spillover_3d_bounds(
@@ -189,6 +190,7 @@ class FragmentDetachMutation(_FragmentMutation):
         use_mic: bool,
         *,
         ads_mask: np.ndarray | None = None,
+        combined: Atoms | None = None,
     ) -> bool:
         tags = new_mobile.get_tags()
         moved_mask = (tags == target_tag) if ads_mask is None else ads_mask
@@ -198,13 +200,10 @@ class FragmentDetachMutation(_FragmentMutation):
             new_mobile, tags == 0, moved_mask, connectivity_factor, use_mic
         ):
             return False
-        combined = combine_slab_adsorbate(slab, new_mobile)
-        stacking_cutoff = (
-            None
-            if self._policy.slab_is_search_target
-            else self._resolve_stacking_cutoff(
-                slab, connectivity_factor=connectivity_factor, use_mic=use_mic
-            )
+        if combined is None:
+            combined = combine_slab_adsorbate(slab, new_mobile)
+        stacking_cutoff = self._resolve_stacking_cutoff(
+            slab, connectivity_factor=connectivity_factor, use_mic=use_mic
         )
         return self._validate_surface_deposit(
             combined,
@@ -220,41 +219,20 @@ class FragmentDetachMutation(_FragmentMutation):
         )
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        if self._policy.slab_is_search_target:
+        if (
+            self._policy.slab_is_search_target
+            or int(self.adsorbate_definition.n_core) <= 0
+        ):
             return None
-        n_top = int(self.n_top)
-        if n_top <= 0 or len(atoms) <= n_top:
-            return None
-        if int(self.adsorbate_definition.n_core) <= 0:
-            return None
-        slab = atoms[: len(atoms) - n_top]
-        mobile = atoms[-n_top:].copy()
-        tags = mobile.get_tags()
-        ads_tags = sorted({int(tag) for tag in tags if int(tag) > 0})
-        if not ads_tags or not np.any(tags == 0):
-            return None
-
-        lengths = parse_positive_fragment_lengths(
-            self.adsorbate_definition.effective_fragment_lengths
+        sel = self._select_target_fragment(
+            atoms,
+            require_slab=True,
+            require_core=True,
+            tag_filter=self._bonded_tags,
         )
-        connectivity_factor = resolve_op_connectivity_factor(self)
-        use_mic = self._resolve_physical_mic(atoms)
-        bonded = self._bonded_tags(mobile, tags, ads_tags, connectivity_factor, use_mic)
-        if not bonded:
+        if sel is None:
             return None
-        target_tag = int(self.rng.choice(bonded))
-        frag_index = target_tag - 1
-        if not (0 <= frag_index < len(lengths)):
-            return None
-        ads_mask = tags == target_tag
-
-        fragment_tmpl = self._fragment_template_for_tag(mobile, target_tag, frag_index)
-        anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(
-            self.adsorbate_definition
-        )
-        eff_anchor, frag_bond_axis = resolve_fragment_local_anchor_and_bond_axis(
-            fragment_tmpl, anchor, bond_axis
-        )
+        slab, mobile = sel.slab, sel.mobile
         axis = int(self.surface_normal_axis)
         site_layer = slab_surface_layer(
             slab,
@@ -265,27 +243,30 @@ class FragmentDetachMutation(_FragmentMutation):
             return None
         sites = _filter_spillover_sites(
             outward_slab_site_candidates(
-                site_layer, axis, connectivity_factor=connectivity_factor
+                site_layer, axis, connectivity_factor=sel.connectivity_factor
             ),
-            core=mobile[tags == 0],
+            core=mobile[sel.core_mask],
             slab=slab,
-            fragment=fragment_tmpl,
-            anchor_index=eff_anchor,
-            connectivity_factor=connectivity_factor,
+            fragment=sel.fragment_tmpl,
+            anchor_index=sel.eff_anchor,
+            connectivity_factor=sel.connectivity_factor,
         )
         if count_site_candidates(sites) == 0:
             return None
 
-        clash_mobile = mobile[~ads_mask]
+        clash_mobile = mobile[~sel.ads_mask]
         clash_target = combine_core_adsorbate(slab, clash_mobile)
-        cfg = self._placement_config(structure_check_connectivity=False)
+        cfg = self._placement_config(
+            structure_check_connectivity=False,
+            connectivity_factor=sel.connectivity_factor,
+        )
         placed = place_fragment_on_cluster(
             site_layer,
-            fragment_tmpl,
+            sel.fragment_tmpl,
             self.rng,
             cfg,
-            anchor_index=eff_anchor,
-            bond_axis=frag_bond_axis,
+            anchor_index=sel.eff_anchor,
+            bond_axis=sel.frag_bond_axis,
             site_core=site_layer,
             clash_atoms=clash_target,
             site_candidates=sites,
@@ -295,14 +276,16 @@ class FragmentDetachMutation(_FragmentMutation):
         if placed is None:
             return None
         new_mobile = mobile.copy()
-        new_mobile.positions[ads_mask] = placed.get_positions()
+        new_mobile.positions[sel.ads_mask] = placed.get_positions()
+        combined = combine_slab_adsorbate(slab, new_mobile)
         if self._accepts(
             slab,
             new_mobile,
-            target_tag,
-            connectivity_factor,
-            use_mic,
-            ads_mask=ads_mask,
+            sel.target_tag,
+            sel.connectivity_factor,
+            sel.use_mic,
+            ads_mask=sel.ads_mask,
+            combined=combined,
         ):
-            return combine_slab_adsorbate(slab, new_mobile)
+            return combined
         return None

@@ -10,7 +10,7 @@ from scipy.sparse.csgraph import connected_components
 
 from scgo.cluster_adsorbate.helpers import parse_positive_fragment_lengths
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import get_covalent_radius
+from scgo.initialization.atomic_radii import covalent_radii_array
 from scgo.initialization.geometry_helpers import (
     pairwise_distances,
     validate_cluster_structure,
@@ -104,7 +104,7 @@ def validate_adsorbate_fragment_integrity(
     all_symbols = atoms.get_chemical_symbols()
     ads_symbols = all_symbols[ads_start : ads_start + ads_mobile_len]
     cf = normalize_connectivity_factor(connectivity_factor)
-    ads_radii = np.array([get_covalent_radius(s) for s in ads_symbols], dtype=float)
+    ads_radii = covalent_radii_array(ads_symbols)
     full_ads_dist = (
         pairwise_distances(ads_positions, ads_positions, atoms, use_mic=use_mic)
         if ads_mobile_len >= 2

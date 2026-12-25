@@ -8,7 +8,6 @@ from typing import Any, Literal
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from ase.calculators.emt import EMT
 from ase.io import read
 from numpy.random import Generator
@@ -22,7 +21,10 @@ from scgo.system_types import AdsorbateDefinition
 from scgo.utils.helpers import is_true_minimum
 from tests.helpers import (
     assert_minima_structurally_valid,
+    build_pt111_slab,
     create_test_atoms,
+    disconnected_gas_cluster,
+    make_pt111_surface_config,
     setup_test_atoms,
 )
 
@@ -47,46 +49,32 @@ class TestRequireCalculator:
 class TestScgoFunction:
     """Tests for scgo() function - single GO run orchestration."""
 
-    def test_scgo_with_bh_optimizer(self, tmp_path: Path, rng: Generator) -> None:
-        """Test scgo() with basin hopping optimizer."""
-        composition = ["Pt", "Pt", "Pt"]
-        output_dir = str(tmp_path / "test_bh")
-        optimizer_kwargs = {
-            "niter": 2,
-            "niter_local_relaxation": 3,
-            "system_type": "gas_cluster",
-        }
-
+    @pytest.mark.parametrize(
+        ("optimizer", "composition", "extra_kwargs"),
+        [
+            ("bh", ["Pt", "Pt", "Pt"], {"niter": 2, "niter_local_relaxation": 3}),
+            (
+                "ga",
+                ["Pt", "Pt", "Pt"],
+                {"niter": 2, "population_size": 3, "niter_local_relaxation": 3},
+            ),
+            ("simple", ["Pt", "Pt"], {"niter": 1}),
+        ],
+    )
+    def test_scgo_with_optimizer(
+        self,
+        tmp_path: Path,
+        rng: Generator,
+        optimizer: Literal["bh", "ga", "simple"],
+        composition: list[str],
+        extra_kwargs: dict[str, Any],
+    ) -> None:
+        """Test scgo() across bh, ga, and simple optimizers."""
+        output_dir = str(tmp_path / f"test_{optimizer}")
         results = scgo(
             composition=composition,
-            global_optimizer="bh",
-            global_optimizer_kwargs=optimizer_kwargs,
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
-        )
-
-        assert len(results) >= 1
-        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
-        # Should create output directory
-        assert os.path.exists(output_dir)
-
-    def test_scgo_with_ga_optimizer(self, tmp_path: Path, rng: Generator) -> None:
-        """Test scgo() with genetic algorithm optimizer."""
-        composition = ["Pt", "Pt", "Pt"]
-        output_dir = str(tmp_path / "test_ga")
-        optimizer_kwargs = {
-            "niter": 2,
-            "population_size": 3,
-            "niter_local_relaxation": 3,
-            "system_type": "gas_cluster",
-        }
-
-        results = scgo(
-            composition=composition,
-            global_optimizer="ga",
-            global_optimizer_kwargs=optimizer_kwargs,
+            global_optimizer=optimizer,
+            global_optimizer_kwargs={"system_type": "gas_cluster", **extra_kwargs},
             output_dir=output_dir,
             rng=rng,
             calculator_for_global_optimization=EMT(),
@@ -96,25 +84,6 @@ class TestScgoFunction:
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
         assert os.path.exists(output_dir)
-
-    def test_scgo_with_simple_optimizer(self, tmp_path: Path, rng: Generator) -> None:
-        """Test scgo() with simple optimizer."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "test_simple")
-        optimizer_kwargs = {"niter": 1, "system_type": "gas_cluster"}
-
-        results = scgo(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs=optimizer_kwargs,
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            verbosity=0,
-        )
-
-        assert len(results) >= 1
-        assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
 
     def test_scgo_requires_system_type(self, tmp_path: Path, rng: Generator) -> None:
         with pytest.raises(SCGOValidationError, match="system_type must be set"):
@@ -131,12 +100,13 @@ class TestScgoFunction:
     def test_scgo_surface_bh_is_supported(
         self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-        surface_config = main_mod.SurfaceSystemConfig(
-            slab=slab,
+        surface_config = make_pt111_surface_config(
+            size=(2, 2, 1),
+            pbc=(True, True, False),
             adsorption_height_min=1.0,
             adsorption_height_max=2.5,
         )
+        slab = surface_config.slab
 
         captured: dict[str, Any] = {}
 
@@ -326,7 +296,7 @@ class TestRunTrials:
     """Tests for run_trials() function - single run orchestration."""
 
     def test_run_trials_single_run(self, tmp_path: Path, rng: Generator) -> None:
-        """Test run_trials() with a single datetime-tagged run."""
+        """run_trials() runs once, creates run_*/, and places the DB at the run root."""
         composition = ["Pt", "Pt", "Pt"]
         output_dir = str(tmp_path / "trials_test")
 
@@ -347,30 +317,6 @@ class TestRunTrials:
 
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
-        assert os.path.exists(output_dir)
-
-    def test_run_trials_creates_db_at_run_root(
-        self, tmp_path: Path, rng: Generator
-    ) -> None:
-        """Test run_trials() places database directly under run_*/."""
-        composition = ["Pt", "Pt", "Pt"]
-        output_dir = str(tmp_path / "trials_multi")
-
-        run_trials(
-            composition=composition,
-            global_optimizer="bh",
-            global_optimizer_kwargs={
-                "niter": 2,
-                "niter_local_relaxation": 3,
-                "system_type": "gas_cluster",
-            },
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
-        )
-
         run_dirs = [d for d in os.listdir(output_dir) if d.startswith("run_")]
         assert len(run_dirs) == 1
         run_dir = os.path.join(output_dir, run_dirs[0])
@@ -393,28 +339,6 @@ class TestRunTrials:
                 rng=rng,
                 verbosity=0,
             )
-
-    def test_run_trials_creates_run_directory(
-        self, tmp_path: Path, rng: Generator
-    ) -> None:
-        """Test run_trials() creates run-specific directory."""
-        composition = ["Pt", "Pt"]
-        output_dir = str(tmp_path / "trials_run_dir")
-
-        run_trials(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
-        )
-
-        # Should create run_* directory
-        run_dirs = [d for d in os.listdir(output_dir) if d.startswith("run_")]
-        assert len(run_dirs) == 1
 
     def test_run_trials_with_run_id(self, tmp_path: Path, rng: Generator) -> None:
         """Test run_trials() uses provided run_id."""
@@ -489,8 +413,7 @@ def _slab_pt_adsorbate_pair(
     *, mobile_xy: tuple[float, float] = (0.1, 0.1), wrap_x: bool = False
 ) -> tuple[Atoms, Atoms, int]:
     """Build reference and x-wrapped slab+Pt adsorbate minima with surface metadata."""
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 1), pbc=(True, True, False))
     n_slab = len(slab)
     z0 = float(slab.get_positions()[:, 2].max()) + 2.1
     ref = slab.copy() + Atoms("Pt", positions=[[mobile_xy[0], mobile_xy[1], z0]])
@@ -533,11 +456,9 @@ class TestRunTrialsSurfaceAlignment:
         )
 
     def test_resolve_surface_alignment_reads_params(self) -> None:
-        from scgo.surface.config import SurfaceSystemConfig
         from scgo.system_types import get_system_policy
 
-        slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-        cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+        cfg = make_pt111_surface_config(size=(2, 2, 1), fix_all_slab_atoms=True)
         kwargs = main_mod._resolve_surface_alignment_kwargs(
             get_system_policy("surface_cluster"),
             {
@@ -606,8 +527,9 @@ class TestRunTrialsSurfaceAlignment:
             symmetry_anchor_center,
         )
 
-        slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=False)
-        slab.pbc = [True, True, False]
+        slab = build_pt111_slab(
+            size=(2, 2, 1), vacuum=8.0, pbc=(True, True, False), orthogonal=False
+        )
         n_slab = len(slab)
         z0 = float(slab.get_positions()[:, 2].max()) + 2.1
         ref = slab.copy() + Atoms(
@@ -669,10 +591,7 @@ class TestRunTrialsSurfaceAlignment:
 
         monkeypatch.setattr(main_mod, "_align_slab_minimum_to_reference", _spy_align)
 
-        from scgo.surface.config import SurfaceSystemConfig
-
-        slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-        cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+        cfg = make_pt111_surface_config(size=(2, 2, 1), fix_all_slab_atoms=True)
         output_dir = str(tmp_path / "slab_align")
 
         run_trials(
@@ -723,10 +642,7 @@ class TestRunTrialsSurfaceAlignment:
 
         monkeypatch.setattr(align_mod, "_align_product_surface_pbc", _spy_pbc)
 
-        from scgo.surface.config import SurfaceSystemConfig
-
-        slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-        cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+        cfg = make_pt111_surface_config(size=(2, 2, 1), fix_all_slab_atoms=True)
 
         run_trials(
             composition=["Pt"],
@@ -915,16 +831,12 @@ def test_run_trials_backfills_run_id_before_xyz_filename(
 
 def test_sanitize_global_optimizer_kwargs_for_metadata_surface_config() -> None:
     """surface_config must not embed ASE Atoms in JSON metadata."""
-    from ase.build import fcc111
-
-    from scgo.surface.config import SurfaceSystemConfig
-
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
+        size=(2, 2, 1),
         adsorption_height_min=1.0,
         adsorption_height_max=2.0,
     )
+    slab = cfg.slab
     raw = {"niter": 1, "surface_config": cfg, "relaxer": object()}
     clean = main_mod._sanitize_global_optimizer_kwargs_for_metadata(raw)
     assert "relaxer" not in clean
@@ -1300,10 +1212,8 @@ def _prepared_slab_search_config() -> tuple[Any, int, int]:
     """Return a prepared slab-search config plus (n_fixed, n_full)."""
     from scgo.surface.partition import prepare_slab_search_surface_config
 
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    cfg = main_mod.SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
+        size=(2, 2, 3),
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=1,
         comparator_use_mic=True,
@@ -1575,16 +1485,6 @@ def test_create_surface_initialized_atoms_large_hopg_slab_over_118_atoms(
     assert np.all(np.isfinite(atoms.get_positions()))
 
 
-def _disconnected_gas_cluster() -> Atoms:
-    """Two isolated Pt atoms far apart — not a single connected component."""
-    return Atoms(
-        "Pt2",
-        positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-
-
 def _connected_cu3() -> Atoms:
     """Cu3 triangle — stable and connected under EMT relaxation."""
     return Atoms(
@@ -1599,7 +1499,7 @@ def test_run_trials_final_gate_drops_fragmented_candidate(
     tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     connected = _connected_cu3()
-    disconnected = _disconnected_gas_cluster()
+    disconnected = disconnected_gas_cluster()
 
     monkeypatch.setitem(
         main_mod._ALGORITHM_REGISTRY,

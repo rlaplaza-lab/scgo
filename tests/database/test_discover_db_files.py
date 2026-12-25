@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 from ase import Atoms
 
-from scgo.database import close_data_connection, setup_database
 from scgo.database.discovery import discover_db_files
 from scgo.database.registry import get_registry
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.db_stamp import stamp_db
+from tests.helpers import write_minima_db
 
 
 def _touch_scgo_db(path: Path) -> None:
@@ -24,22 +24,11 @@ def _touch_scgo_db(path: Path) -> None:
 def _create_relaxed_scgo_db(
     run_dir: Path, symbols: str, filename: str = "ga_go.db"
 ) -> Path:
-    run_dir.mkdir(parents=True, exist_ok=True)
-    n = len(Atoms(symbols))
-    positions = [[i * 2.5, 0.0, 0.0] for i in range(n)]
-    atoms = Atoms(symbols, positions=positions)
-    da = setup_database(run_dir, filename, atoms, initial_candidate=atoms)
-    try:
-        cand = atoms.copy()
-        cand.info["key_value_pairs"] = {
-            "raw_score": -1.0,
-            "final_unique_minimum": True,
-        }
-        cand.info["data"] = {}
-        da.add_relaxed_step(cand)
-    finally:
-        close_data_connection(da)
-    return run_dir / filename
+    atoms = Atoms(
+        symbols,
+        positions=[[i * 2.5, 0.0, 0.0] for i in range(len(Atoms(symbols)))],
+    )
+    return write_minima_db(run_dir / filename, [(atoms, 1.0)])
 
 
 def test_nested_db_under_run_is_discovered(tmp_path):

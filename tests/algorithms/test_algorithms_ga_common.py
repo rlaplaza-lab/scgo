@@ -7,7 +7,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
@@ -34,6 +33,7 @@ from scgo.system_types import (
 )
 from scgo.utils.helpers import extract_energy_from_atoms
 from scgo.utils.logging import get_logger
+from tests.helpers import build_pt111_slab, make_pt111_surface_config
 
 
 def test_setup_diversity_scorer_uses_base_dir(
@@ -75,8 +75,7 @@ def test_setup_diversity_scorer_uses_base_dir(
 
 def test_validate_structure_for_ga_storage_uses_canonical_frame() -> None:
     """Storage validation canonicalizes periodic mobile COM into [0, 1) and validates with physical slab PBC."""
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = True
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=6.0)
     n_slab = len(slab)
     blmin = build_blmin_from_zs(get_all_atom_types(slab, [78]), ratio=0.7)
 
@@ -121,10 +120,7 @@ def test_validate_structure_for_ga_storage_uses_canonical_frame() -> None:
 
 
 def test_core_adsorbate_partition_allow_empty_core() -> None:
-    from scgo.algorithms.partition_metadata import (
-        core_adsorbate_partition_counts,
-        core_adsorbate_partition_details,
-    )
+    from scgo.algorithms.partition_metadata import core_adsorbate_partition_details
 
     ads_def = AdsorbateDefinition(
         core_symbols=[],
@@ -132,24 +128,21 @@ def test_core_adsorbate_partition_allow_empty_core() -> None:
         adsorbate_fragment_lengths=[2],
     )
     assert (
-        core_adsorbate_partition_counts("gas_cluster_adsorbate", ["O", "H"], ads_def)
+        core_adsorbate_partition_details("gas_cluster_adsorbate", ["O", "H"], ads_def)
         is None
     )
-    assert core_adsorbate_partition_counts(
+    details = core_adsorbate_partition_details(
         "gas_cluster_adsorbate", ["O", "H"], ads_def, allow_empty_core=True
-    ) == (0, 2)
-    assert core_adsorbate_partition_details(
-        "gas_cluster_adsorbate", ["O", "H"], ads_def, allow_empty_core=True
-    ) == (0, [2])
+    )
+    assert details == (0, [2])
+    assert sum(details[1]) == 2
 
 
 def test_ga_storage_slab_search_empty_core_uses_deposit_prefix() -> None:
     """Empty-core surface_adsorbate needs n_slab=full and n_slab_deposit=n_fixed."""
-
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
+        size=(2, 2, 3),
+        vacuum=8.0,
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=1,
         adsorption_height_min=1.0,
@@ -334,11 +327,10 @@ def test_surface_adsorbate_mobile_top_layer_vdw_contact_and_penetration() -> Non
     )
 
     # Metallic Pt(111) with mobile top layer stays strictly covalent at cf=1.2.
-    pt_slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
-    pt_slab.pbc = [True, True, False]
     pt_cfg, pt_part = prepare_slab_search_surface_config(
-        SurfaceSystemConfig(
-            slab=pt_slab,
+        make_pt111_surface_config(
+            size=(2, 2, 3),
+            vacuum=8.0,
             fix_all_slab_atoms=False,
             n_relax_top_slab_layers=1,
             comparator_use_mic=True,
@@ -453,17 +445,17 @@ def test_layer_stacking_cutoff_follows_template_physics() -> None:
     )
     assert g_cut == pytest.approx(max(expected_vdw, gap * 1.15), rel=1e-6)
 
-    pt = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
-    pt.pbc = [True, True, False]
-    pt_cfg = SurfaceSystemConfig(
-        slab=pt,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
-        adsorption_height_min=1.0,
-        adsorption_height_max=3.0,
-        comparator_use_mic=True,
+    pt_cfg, pt_part = prepare_slab_search_surface_config(
+        make_pt111_surface_config(
+            size=(2, 2, 3),
+            vacuum=8.0,
+            fix_all_slab_atoms=False,
+            n_relax_top_slab_layers=1,
+            adsorption_height_min=1.0,
+            adsorption_height_max=3.0,
+            comparator_use_mic=True,
+        )
     )
-    pt_cfg, pt_part = prepare_slab_search_surface_config(pt_cfg)
     pt_cut = layer_stacking_cutoff_from_template(
         pt_cfg.slab,
         int(pt_part.n_fixed),

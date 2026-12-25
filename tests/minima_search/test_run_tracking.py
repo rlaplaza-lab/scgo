@@ -245,44 +245,14 @@ def test_extract_minima_from_database_file(tmp_path):
     # Full database testing is covered by integration tests
 
 
-def test_extract_minima_persist_run_id_writes_to_db(test_database):
-    """When persist=True, run_id should be written back into DB rows."""
-    from scgo.database import extract_minima_from_database_file
-
-    db_path = test_database
-    run_id = "run_persist_001"
-
-    # Ensure DB initially has no run_id stored in key_value_pairs
-    import sqlite3
-
-    with sqlite3.connect(db_path) as conn:
-        cur = conn.execute(
-            "SELECT COUNT(*) FROM systems WHERE json_extract(key_value_pairs, '$.run_id') IS NOT NULL"
-        )
-        assert cur.fetchone()[0] == 0
-
-    # Call with persist=True
-    minima = extract_minima_from_database_file(db_path, run_id, persist=True)
-    assert minima, "Expected minima to be returned from test DB"
-
-    # At least one DB row should now contain the run_id in key_value_pairs
-    with sqlite3.connect(db_path) as conn:
-        cur = conn.execute(
-            "SELECT COUNT(*) FROM systems WHERE json_extract(key_value_pairs, '$.run_id') = ?",
-            (run_id,),
-        )
-        assert cur.fetchone()[0] >= 1
-
-
-def test_extract_minima_no_persist_leaves_db_unchanged(test_database):
-    """Default (persist=False) should only annotate returned Atoms, not DB rows."""
+def test_extract_minima_leaves_db_unchanged(test_database):
+    """Default extraction only annotates returned Atoms, leaving DB rows unchanged."""
     from scgo.database import extract_minima_from_database_file
 
     db_path = test_database
     run_id = "run_no_persist"
 
-    # Call without persistence
-    minima = extract_minima_from_database_file(db_path, run_id, persist=False)
+    minima = extract_minima_from_database_file(db_path, run_id)
     assert minima, "Expected minima to be returned from test DB"
 
     # DB should remain unchanged (no run_id written into key_value_pairs)

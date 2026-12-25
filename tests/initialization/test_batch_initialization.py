@@ -90,55 +90,24 @@ def test_batch_multi_element_reproducible():
 
 
 @pytest.mark.slow
-def test_batch_allocation_metropolis(rng):
-    """Test that batch allocation uses Metropolis algorithm for diversity."""
-    # Use smaller magic number (13) with large n_structures for diversity testing
-    composition = ["Pt"] * 13  # Magic number (faster than 55)
-    n_structures = 100  # Large n_structures for diversity testing
-
+@pytest.mark.parametrize(
+    ("n_atoms", "n_structures", "min_unique"),
+    [(13, 100, 50), (30, 30, 20)],
+    ids=["magic_13", "non_magic_30"],
+)
+def test_batch_allocation_diversity(rng, n_atoms, n_structures, min_unique):
+    """Metropolis batch allocation produces diverse structures for magic and non-magic sizes."""
+    composition = ["Pt"] * n_atoms
     batch = create_initial_cluster_batch(
         composition=composition,
         n_structures=n_structures,
         rng=rng,
         mode="smart",
-        n_jobs=-2,  # Use all CPUs except one for stress testing
+        n_jobs=-2,
     )
-
-    # Count unique structures (proxy for strategy diversity)
-    signatures = [get_structure_signature(a) for a in batch]
-    unique_count = len(set(signatures))
-
-    # With Metropolis allocation, we should get good diversity
-    # (much more than the ~3 unique templates alone would provide)
-    assert unique_count >= 50, (
-        f"Expected at least 50 unique structures with Metropolis allocation, "
-        f"got {unique_count}"
-    )
-
-
-@pytest.mark.slow
-def test_batch_allocation_non_magic(rng):
-    """Test batch allocation for non-magic numbers."""
-    # Test non-magic number cluster (30 atoms) with fewer structures for speed
-    composition = ["Pt"] * 30  # Not a magic number
-    n_structures = 30  # Reduced from 100 for faster execution
-
-    batch = create_initial_cluster_batch(
-        composition=composition,
-        n_structures=n_structures,
-        rng=rng,
-        mode="smart",
-        n_jobs=-2,  # Use all CPUs except one for stress testing
-    )
-
-    # For non-magic numbers, Metropolis allocation will use templates from nearest magic number,
-    # seed+growth, and random_spherical based on availability
-    signatures = [get_structure_signature(a) for a in batch]
-    unique_count = len(set(signatures))
-
-    # Should have good diversity (adjusted for smaller n_structures)
-    assert unique_count >= 20, (
-        f"Expected at least 20 unique structures for non-magic number, "
+    unique_count = len({get_structure_signature(a) for a in batch})
+    assert unique_count >= min_unique, (
+        f"Expected at least {min_unique} unique structures for Pt{n_atoms}, "
         f"got {unique_count}"
     )
 

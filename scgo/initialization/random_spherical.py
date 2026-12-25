@@ -14,6 +14,7 @@ import numpy as np
 from ase import Atom, Atoms
 from ase.data import atomic_masses, atomic_numbers
 from scipy.spatial import KDTree
+from scipy.spatial.distance import cdist, pdist
 
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
@@ -29,7 +30,11 @@ from scgo.system_types.connectivity_factor import (
     min_connectivity_scale,
     normalize_connectivity_factor,
 )
-from scgo.utils.geometry_math import random_unit_vector, triu_indices_cached
+from scgo.utils.geometry_math import (
+    dense_mst_from_condensed,
+    random_unit_vector,
+    triu_indices_cached,
+)
 from scgo.utils.helpers import get_composition_counts
 from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import InitDiagnosticsCollector
@@ -105,16 +110,10 @@ def _group_atoms_by_element(atoms_to_add: list[str]) -> dict[str, list[str]]:
 def _growth_order_random(
     atoms_to_add: list[str], rng: np.random.Generator
 ) -> list[str]:
-    """Strategy 0: Keep random order (already shuffled).
-
-    Args:
-        atoms_to_add: List of element symbols to add
-        rng: Random number generator (unused, kept for API consistency)
-
-    Returns:
-        List of element symbols in original random order
-    """
-    return atoms_to_add
+    """Strategy 0: Uniform random shuffle of ``atoms_to_add``."""
+    shuffled = list(atoms_to_add)
+    rng.shuffle(shuffled)
+    return shuffled
 
 
 def _growth_order_by_element(
@@ -206,7 +205,12 @@ def _sample_atoms_to_add_order(
     if rng.random() < MASS_FIRST_PLACEMENT_PROB:
         return _growth_order_by_mass(atoms_to_add, rng)
 
-    strategy = int(rng.integers(0, GROWTH_ORDER_STRATEGY_COUNT))
+    n_strategies = (
+        GROWTH_ORDER_STRATEGY_COUNT
+        if base_composition is not None and target_composition is not None
+        else GROWTH_ORDER_STRATEGY_COUNT - 1
+    )
+    strategy = int(rng.integers(0, n_strategies))
     return _apply_growth_order_strategy(
         atoms_to_add,
         strategy,
@@ -285,49 +289,20 @@ def _growth_order_by_composition_balance(
     target_composition: list[str],
     rng: np.random.Generator,
 ) -> list[str]:
-    """Strategy 5: Order growth to maintain target composition ratios.
-
-    Calculates composition deficit for each element and prioritizes
-    adding atoms that bring composition closer to target ratios.
-    This helps maintain balanced composition throughout growth.
-
-    Args:
-        atoms_to_add: List of element symbols to add
-        base_composition: Current composition of the seed/cluster
-        target_composition: Target composition to achieve
-        rng: Random number generator
-
-    Returns:
-        Reordered list of atoms to add, prioritizing elements with largest deficits
-    """
+    """Strategy 5: Order growth by largest element deficit (counts in ``atoms_to_add``)."""
     if not base_composition or not target_composition:
-        # Fallback to random if compositions are missing
-        return atoms_to_add
+        return _growth_order_random(atoms_to_add, rng)
 
-    base_counts = get_composition_counts(base_composition)
-    target_counts = get_composition_counts(target_composition)
+    deficits = Counter(atoms_to_add)
+    deficit_groups: dict[int, list[str]] = defaultdict(list)
+    for atom in atoms_to_add:
+        deficit_groups[deficits[atom]].append(atom)
 
-    # Calculate deficit for each element relative to current base composition
-    deficits = {
-        elem: target_counts.get(elem, 0) - base_counts.get(elem, 0)
-        for elem in set(target_composition) | set(atoms_to_add)
-    }
-
-    atoms_with_deficit = [(atom, deficits.get(atom, 0)) for atom in atoms_to_add]
-    atoms_with_deficit.sort(key=lambda x: x[1], reverse=True)
-
-    # Group atoms by deficit and shuffle within each group for diversity
-    deficit_groups = defaultdict(list)
-    for atom, deficit in atoms_with_deficit:
-        deficit_groups[deficit].append(atom)
-
-    # Sort by deficit (descending) and shuffle within each group
-    result = []
-    for deficit in sorted(deficit_groups.keys(), reverse=True):
+    result: list[str] = []
+    for deficit in sorted(deficit_groups, reverse=True):
         group = deficit_groups[deficit]
         rng.shuffle(group)
         result.extend(group)
-
     return result
 
 
@@ -368,6 +343,14 @@ def _placement_scale_infeasible(
         n_atoms > 2
         and placement_radius_scaling * (1.0 + min(1.0, clash_scale)) < clash_scale
     )
+
+
+_PACK_MIN_WINDOW_RATIO = 1.07
+_PACK_FILL_FRACTION = 0.52
+_PACK_MAX_STEPS = 28
+_PACK_STRICT_STEPS = 22
+_PACK_PUSH_GAIN = 0.52
+_PACK_PULL_GAIN = 0.48
 
 
 def _pack_spherical_soft_spheres(
@@ -412,8 +395,8 @@ def _pack_spherical_soft_spheres(
     if _placement_scale_infeasible(n, placement_radius_scaling, clash_scale):
         return None
 
-    # If connectivity equals steric floor within <2%, exact tree growth handles 1D chains better.
-    if float(np.min(d_bond / np.maximum(d_min, 1e-9))) <= 1.02:
+    # Narrow (steric_floor, connectivity_factor) windows are handled better by tree growth.
+    if float(np.min(d_bond / np.maximum(d_min, 1e-9))) <= _PACK_MIN_WINDOW_RATIO:
         return None
 
     r_rms = float(np.sqrt(np.mean(radii * radii)))
@@ -421,39 +404,37 @@ def _pack_spherical_soft_spheres(
         float(placement_radius_scaling), max_connectivity_scale(cf, ordered_symbols)
     )
     sphere_r = max(
-        r_rms * max(scale_eff, clash_scale) * ((n / 0.52) ** (1.0 / 3.0)), r_rms
+        r_rms
+        * max(scale_eff, clash_scale)
+        * ((n / _PACK_FILL_FRACTION) ** (1.0 / 3.0)),
+        r_rms,
     )
 
     dirs = rng.standard_normal((n, 3))
     norms = np.linalg.norm(dirs, axis=1, keepdims=True)
-    norms = np.where(norms > 1e-12, norms, 1.0)
-    dirs /= norms
+    dirs /= np.where(norms > 1e-12, norms, 1.0)
     # Ordered radial shells preserve the caller's chosen element ordering (e.g. heavy core).
     u_rad = np.sort(rng.uniform(0.05, 1.0, size=n)) ** (1.0 / 3.0)
     pos = dirs * (sphere_r * u_rad[:, None])
 
+    hi_target = d_bond * 0.96
+    lo_target = np.minimum(d_min * 1.02, hi_target)
     d_target = np.clip(
-        (radii[:, None] + radii[None, :]) * scale_eff,
-        d_min * 1.02,
-        d_bond * 0.96,
+        (radii[:, None] + radii[None, :]) * scale_eff, lo_target, hi_target
     )
-    from scipy.spatial.distance import pdist as _pdist
-
-    from scgo.utils.geometry_math import dense_mst_from_condensed
 
     iu, ju = triu_indices_cached(n)
     min_upper = d_min[iu, ju]
     d_bond_upper = d_bond[iu, ju]
     inv_bond_upper = 1.0 / d_bond_upper
+    safe_cap = np.minimum(d_target[iu, ju], d_bond_upper * 0.94)
     desired_floor = np.maximum(min_upper * 1.18, d_target[iu, ju] * 0.92)
     safe_min_upper = np.maximum(
-        min_upper * 1.01,
-        np.minimum(desired_floor, np.minimum(d_target[iu, ju], d_bond_upper * 0.94)),
+        np.minimum(min_upper * 1.01, safe_cap), np.minimum(desired_floor, safe_cap)
     )
 
-    for step_i in range(28):
-        dist_upper = _pdist(pos)
-
+    for step_i in range(_PACK_MAX_STEPS):
+        dist_upper = pdist(pos)
         clash_mask = dist_upper < safe_min_upper
         bottleneck_w, mst_edges_w = dense_mst_from_condensed(
             dist_upper * inv_bond_upper, n
@@ -461,7 +442,7 @@ def _pack_spherical_soft_spheres(
 
         min_satisfied = (
             not np.any(clash_mask)
-            if step_i < 22
+            if step_i < _PACK_STRICT_STEPS
             else not np.any(dist_upper < min_upper)
         )
         if min_satisfied and bottleneck_w <= 1.0:
@@ -481,7 +462,9 @@ def _pack_spherical_soft_spheres(
                 u_vecs[nz] = vecs[nz] / d_vals[nz, None]
             for idx_zero in np.flatnonzero(~nz):
                 u_vecs[idx_zero] = random_unit_vector(rng)
-            pushes = (0.52 * (safe_min_upper[clash_mask] - d_vals))[:, None] * u_vecs
+            pushes = (_PACK_PUSH_GAIN * (safe_min_upper[clash_mask] - d_vals))[
+                :, None
+            ] * u_vecs
             np.add.at(disp, ci, pushes)
             np.add.at(disp, cj, -pushes)
 
@@ -490,7 +473,11 @@ def _pack_spherical_soft_spheres(
                 vec = pos[v_i] - pos[u_i]
                 d_val = float(np.linalg.norm(vec))
                 if d_val > 1e-12:
-                    pull = 0.48 * (d_val - float(d_target[u_i, v_i])) * (vec / d_val)
+                    pull = (
+                        _PACK_PULL_GAIN
+                        * (d_val - float(d_target[u_i, v_i]))
+                        * (vec / d_val)
+                    )
                     disp[u_i] += pull
                     disp[v_i] -= pull
 
@@ -500,28 +487,39 @@ def _pack_spherical_soft_spheres(
     return None
 
 
-def _select_outward_surface_anchor_and_direction(
+def _surface_anchor_graph(
     current_positions: np.ndarray,
     current_radii: np.ndarray,
-    rng: np.random.Generator,
-) -> tuple[int, np.ndarray]:
-    """Pick an under-coordinated surface atom and an outward-hemisphere unit ray."""
-    n_curr = len(current_positions)
-    if n_curr <= 1:
-        return 0, random_unit_vector(rng)
-
-    diff = current_positions[:, None, :] - current_positions[None, :, :]
-    dist = np.linalg.norm(diff, axis=2)
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute ``(adj, surface_pool)`` once per outer atom step using ``cdist``."""
+    dist = cdist(current_positions, current_positions)
     cutoff = (
         current_radii[:, None] + current_radii[None, :]
     ) * SURFACE_ANCHOR_COORDINATION_FACTOR
     adj = (dist <= cutoff) & (dist > 1e-12)
     coord_nums = np.sum(adj, axis=1)
-
     min_cn = int(np.min(coord_nums))
     surface_pool = np.flatnonzero(coord_nums <= min_cn + 2)
     if surface_pool.size == 0:
-        surface_pool = np.arange(n_curr)
+        surface_pool = np.arange(len(current_positions))
+    return adj, surface_pool
+
+
+def _select_outward_surface_anchor_and_direction(
+    current_positions: np.ndarray,
+    current_radii: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    anchor_graph: tuple[np.ndarray, np.ndarray] | None = None,
+) -> tuple[int, np.ndarray]:
+    """Pick an under-coordinated surface atom and an outward-hemisphere unit ray."""
+    if len(current_positions) <= 1:
+        return 0, random_unit_vector(rng)
+    adj, surface_pool = (
+        anchor_graph
+        if anchor_graph is not None
+        else _surface_anchor_graph(current_positions, current_radii)
+    )
     anchor_idx = int(rng.choice(surface_pool))
 
     nbrs = np.flatnonzero(adj[anchor_idx])
@@ -1124,6 +1122,7 @@ def _add_atoms_single_mode(
                 )
             )
 
+        anchor_graph: tuple[np.ndarray, np.ndarray] | None = None
         for _ in range(max_attempts_per_atom):
             if two_atom_step:
                 candidate_pos = _sample_connectivity_anchored_position(
@@ -1150,8 +1149,15 @@ def _add_atoms_single_mode(
                     # Hull generator already validated clash and connectivity gates.
                     new_pos = candidates[0]
                     break
+                if anchor_graph is None and n_current > 1:
+                    anchor_graph = _surface_anchor_graph(
+                        current_positions, current_radii
+                    )
                 anchor_idx, out_ray = _select_outward_surface_anchor_and_direction(
-                    current_positions, current_radii, rng
+                    current_positions,
+                    current_radii,
+                    rng,
+                    anchor_graph=anchor_graph,
                 )
                 anchor_bond_distance, _, _ = compute_bond_distance_params(
                     float(current_radii[anchor_idx]),

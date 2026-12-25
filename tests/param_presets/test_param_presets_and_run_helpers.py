@@ -708,13 +708,10 @@ class TestResolveAutoParams:
         }
 
     def test_prepare_algorithm_kwargs_surface_ga_floors_niter_local(self) -> None:
-        from ase.build import fcc111
-
         from scgo.constants import SURFACE_GA_MIN_LOCAL_RELAX_STEPS
-        from scgo.surface.config import SurfaceSystemConfig
+        from tests.helpers import make_pt111_surface_config
 
-        slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-        cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+        cfg = make_pt111_surface_config(size=(2, 2, 1), fix_all_slab_atoms=True)
         composition = ["Pt"] * 4
         top = {"surface_config": cfg}
         assert (
@@ -760,118 +757,89 @@ class TestNormalizeOptimizerClass:
 class TestResolveFitnessStrategy:
     """Tests for _resolve_fitness_strategy helper function."""
 
-    def test_resolve_fitness_strategy_from_top_level(self) -> None:
-        """Test _resolve_fitness_strategy inherits from top-level params."""
-        algo_params: dict[str, Any] = {}
-        params = {"fitness_strategy": "high_energy"}
-
-        strategy = _resolve_fitness_strategy(algo_params, params)
-
-        assert strategy == "high_energy"
-
-    def test_resolve_fitness_strategy_none_inherits_from_top_level(self) -> None:
-        """Preset None in optimizer_params should inherit from top-level."""
-        algo_params: dict[str, Any] = {"fitness_strategy": None}
-        params = {"fitness_strategy": "high_energy"}
-
-        strategy = _resolve_fitness_strategy(algo_params, params)
-
-        assert strategy == "high_energy"
-
-    def test_resolve_fitness_strategy_algorithm_override(self) -> None:
-        """Test _resolve_fitness_strategy uses algorithm-specific override."""
-        algo_params = {"fitness_strategy": "diversity"}
-        params = {"fitness_strategy": "high_energy"}
-
-        strategy = _resolve_fitness_strategy(algo_params, params)
-
-        assert strategy == "diversity"
+    @pytest.mark.parametrize(
+        ("algo_params", "params", "expected"),
+        [
+            ({}, {"fitness_strategy": "high_energy"}, "high_energy"),
+            (
+                {"fitness_strategy": None},
+                {"fitness_strategy": "high_energy"},
+                "high_energy",
+            ),
+            (
+                {"fitness_strategy": "diversity"},
+                {"fitness_strategy": "high_energy"},
+                "diversity",
+            ),
+        ],
+    )
+    def test_resolve_fitness_strategy(
+        self, algo_params: dict[str, Any], params: dict[str, Any], expected: str
+    ) -> None:
+        """_resolve_fitness_strategy inherits from top-level and honors algo override."""
+        assert _resolve_fitness_strategy(algo_params, params) == expected
 
 
 class TestResolveDiversityParams:
     """Tests for resolve_diversity_params function."""
 
-    def test_resolve_diversity_params_from_algo_params(self) -> None:
-        """Test resolve_diversity_params extracts from algo_params."""
-        algo_params = {
-            "diversity_reference_db": "test.db",
-            "diversity_max_references": 50,
-            "diversity_update_interval": 10,
+    @pytest.mark.parametrize(
+        ("algo_params", "params", "expected"),
+        [
+            (
+                {
+                    "diversity_reference_db": "test.db",
+                    "diversity_max_references": 50,
+                    "diversity_update_interval": 10,
+                },
+                {},
+                ("test.db", 50, 10),
+            ),
+            (
+                {},
+                {
+                    "diversity_reference_db": "top_level.db",
+                    "diversity_max_references": 75,
+                    "diversity_update_interval": 15,
+                },
+                ("top_level.db", 75, 15),
+            ),
+            (
+                {"diversity_reference_db": "algo.db", "diversity_max_references": 30},
+                {
+                    "diversity_reference_db": "top.db",
+                    "diversity_max_references": 100,
+                    "diversity_update_interval": 5,
+                },
+                ("algo.db", 30, 5),
+            ),
+            ({"diversity_reference_db": "test.db"}, {}, ("test.db", 100, 5)),
+        ],
+    )
+    def test_resolve_diversity_params(
+        self,
+        algo_params: dict[str, Any],
+        params: dict[str, Any],
+        expected: tuple[str, int, int],
+    ) -> None:
+        """resolve_diversity_params merges algo overrides, top-level params, and defaults."""
+        ref_db, max_refs, interval = expected
+        assert resolve_diversity_params(algo_params, params, "ga") == {
+            "diversity_reference_db": ref_db,
+            "diversity_max_references": max_refs,
+            "diversity_update_interval": interval,
         }
-        params: dict[str, Any] = {}
 
-        diversity = resolve_diversity_params(algo_params, params, "ga")
-
-        assert diversity["diversity_reference_db"] == "test.db"
-        assert diversity["diversity_max_references"] == 50
-        assert diversity["diversity_update_interval"] == 10
-
-    def test_resolve_diversity_params_from_top_level(self) -> None:
-        """Test resolve_diversity_params extracts from top-level params."""
-        algo_params: dict[str, Any] = {}
-        params = {
-            "diversity_reference_db": "top_level.db",
-            "diversity_max_references": 75,
-            "diversity_update_interval": 15,
-        }
-
-        diversity = resolve_diversity_params(algo_params, params, "ga")
-
-        assert diversity["diversity_reference_db"] == "top_level.db"
-        assert diversity["diversity_max_references"] == 75
-        assert diversity["diversity_update_interval"] == 15
-
-    def test_resolve_diversity_params_algo_overrides_top_level(self) -> None:
-        """Test algo_params override top-level params."""
-        algo_params = {
-            "diversity_reference_db": "algo.db",
-            "diversity_max_references": 30,
-        }
-        params = {
-            "diversity_reference_db": "top.db",
-            "diversity_max_references": 100,
-            "diversity_update_interval": 5,
-        }
-
-        diversity = resolve_diversity_params(algo_params, params, "ga")
-
-        assert diversity["diversity_reference_db"] == "algo.db"
-        assert diversity["diversity_max_references"] == 30
-        assert diversity["diversity_update_interval"] == 5
-
-    def test_resolve_diversity_params_defaults(self) -> None:
-        """Test resolve_diversity_params uses defaults when not provided."""
-        algo_params = {"diversity_reference_db": "test.db"}
-        params: dict[str, Any] = {}
-
-        diversity = resolve_diversity_params(algo_params, params, "ga")
-
-        assert diversity["diversity_reference_db"] == "test.db"
-        assert diversity["diversity_max_references"] == 100
-        assert diversity["diversity_update_interval"] == 5
-
-    def test_resolve_diversity_params_missing_reference_db_raises(self) -> None:
-        """Test resolve_diversity_params raises error when reference_db missing."""
-        algo_params: dict[str, Any] = {}
-        params: dict[str, Any] = {}
-
-        with pytest.raises(
-            SCGOValidationError, match="diversity_reference_db is required"
-        ):
-            resolve_diversity_params(algo_params, params, "ga")
-
-    def test_resolve_diversity_params_error_message_includes_algorithm(self) -> None:
-        """Test error message includes algorithm name."""
-        algo_params: dict[str, Any] = {}
-        params: dict[str, Any] = {}
-
+    @pytest.mark.parametrize("algorithm", ["ga", "bh"])
+    def test_resolve_diversity_params_missing_reference_db_raises(
+        self, algorithm: str
+    ) -> None:
+        """Missing reference_db raises SCGOValidationError naming the algorithm."""
         with pytest.raises(
             SCGOValidationError, match="diversity_reference_db is required"
         ) as exc_info:
-            resolve_diversity_params(algo_params, params, "bh")
-
-        error_msg = str(exc_info.value)
-        assert "bh" in error_msg
+            resolve_diversity_params({}, {}, algorithm)
+        assert algorithm in str(exc_info.value)
 
 
 class TestLogConfiguration:
@@ -982,34 +950,61 @@ class TestGetCalculatorClass:
             get_calculator_class("TEST")
 
 
-@pytest.mark.requires_upet
 @pytest.mark.slow
-def test_get_low_effort_upet_ga_params_structure() -> None:
-    """UPET low-effort GO preset: reduced budget + attached relaxer (no CUDA)."""
-    pytest.importorskip("upet")
-    from scgo.param_presets import get_low_effort_upet_ga_params
+@pytest.mark.parametrize(
+    ("pkg", "factory_name", "calculator", "expected_kwargs", "relaxer_attrs"),
+    [
+        pytest.param(
+            "upet",
+            "get_low_effort_upet_ga_params",
+            "UPET",
+            {"model_name": "pet-mad-s", "version": "1.6.0"},
+            {
+                "upet_model_name": "pet-mad-s",
+                "upet_version": "1.6.0",
+                "max_steps": None,
+            },
+            marks=pytest.mark.requires_upet,
+            id="upet",
+        ),
+        pytest.param(
+            "fairchem",
+            "get_low_effort_uma_ga_params",
+            "UMA",
+            {"model_name": "uma-s-1p2p1", "task_name": "oc25"},
+            {"fairchem_model_name": "uma-s-1p2p1"},
+            marks=pytest.mark.requires_uma,
+            id="uma",
+        ),
+    ],
+)
+def test_get_low_effort_mlip_ga_params_structure(
+    pkg: str,
+    factory_name: str,
+    calculator: str,
+    expected_kwargs: dict[str, Any],
+    relaxer_attrs: dict[str, Any],
+) -> None:
+    """UPET/UMA low-effort GO presets share reduced budget and attached relaxer invariants."""
+    pytest.importorskip(pkg)
+    import scgo.param_presets as presets
 
-    params = get_low_effort_upet_ga_params(
-        system_type="gas_cluster",
-        seed=42,
+    factory = getattr(presets, factory_name)
+    params = _skip_if_model_unavailable(
+        lambda: factory(system_type="gas_cluster", seed=42)
     )
-    assert params["calculator"] == "UPET"
+    assert params["calculator"] == calculator
     assert params["n_jobs"] == 1
-    assert params["calculator_kwargs"] == {
-        "model_name": "pet-mad-s",
-        "version": "1.6.0",
-    }
+    assert params["calculator_kwargs"] == expected_kwargs
     ga = params["optimizer_params"]["ga"]
     assert ga["niter"] == 3
     assert ga["population_size"] == 13
     assert ga["niter_local_relaxation"] == 70
-    assert params["n_jobs"] == 1
     assert ga["n_jobs_population_init"] is None
     assert ga["early_stopping_niter"] == 0
     assert ga["relaxer"] is not None
-    assert ga["relaxer"].upet_model_name == "pet-mad-s"
-    assert ga["relaxer"].upet_version == "1.6.0"
-    assert ga["relaxer"].max_steps is None
+    for attr, expected in relaxer_attrs.items():
+        assert getattr(ga["relaxer"], attr) == expected
 
 
 def test_get_low_effort_upet_ga_params_relaxer_matches_nondefault_model(
@@ -1037,35 +1032,6 @@ def test_get_low_effort_upet_ga_params_relaxer_matches_nondefault_model(
         "version": "2.0.0",
     }
     assert params["optimizer_params"]["ga"]["relaxer"].max_steps is None
-
-
-@pytest.mark.requires_uma
-@pytest.mark.slow
-def test_get_low_effort_uma_ga_params_structure() -> None:
-    """UMA low-effort GO preset: reduced budget + attached default uma-s-1p2p1 relaxer."""
-    pytest.importorskip("fairchem")
-    from scgo.param_presets import get_low_effort_uma_ga_params
-
-    params = _skip_if_model_unavailable(
-        lambda: get_low_effort_uma_ga_params(
-            system_type="gas_cluster",
-            seed=42,
-        )
-    )
-    assert params["calculator"] == "UMA"
-    assert params["calculator_kwargs"] == {
-        "model_name": "uma-s-1p2p1",
-        "task_name": "oc25",
-    }
-    ga = params["optimizer_params"]["ga"]
-    assert ga["niter"] == 3
-    assert ga["population_size"] == 13
-    assert ga["niter_local_relaxation"] == 70
-    assert params["n_jobs"] == 1
-    assert ga["n_jobs_population_init"] is None
-    assert ga["early_stopping_niter"] == 0
-    assert ga["relaxer"] is not None
-    assert ga["relaxer"].fairchem_model_name == "uma-s-1p2p1"
 
 
 def test_low_effort_ts_search_params_upet_keeps_auto_neb_steps() -> None:
@@ -1193,3 +1159,85 @@ def test_mlip_ga_presets_relaxer_invariants(
         assert relaxer.model_kind == "mace"
         assert ga["niter"] == "auto"
         assert ga["population_size"] == "auto"
+
+
+def test_initialize_ts_params_dispersion_inheritance_and_none_kwargs() -> None:
+    """go_params explicit MACE dispersion_xc survives partial TS overrides; None restores defaults."""
+    go = {
+        "calculator": "MACE",
+        "calculator_kwargs": {"model_name": "mace_mp_small", "dispersion_xc": "pbe"},
+    }
+    ts = initialize_ts_params({"max_pairs": 4}, system_type="gas_cluster", go_params=go)
+    assert ts["max_pairs"] == 4
+    assert ts["calculator_kwargs"] == {
+        "model_name": "mace_mp_small",
+        "dispersion_xc": "pbe",
+    }
+
+    restored = initialize_ts_params(
+        {"calculator_kwargs": None}, system_type="gas_cluster"
+    )
+    assert restored["calculator_kwargs"] == {
+        "model_name": "mace_matpes_0",
+        "dispersion_xc": "r2scan",
+    }
+
+
+def test_coerce_ts_params_preserves_explicit_none_min_gates_in_targeted_modes() -> None:
+    """Explicit pair_ads_hop_min=None / pair_core_rms_min=None survive targeted modes."""
+    from scgo.param_presets import get_ts_search_params
+    from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
+
+    base = {
+        **get_ts_search_params(calculator="EMT", system_type="gas_cluster_adsorbate"),
+        "use_torchsim": False,
+        "use_parallel_neb": False,
+    }
+    ads_kw = coerce_ts_params_to_runner_kwargs(
+        {
+            **base,
+            "ts_target_mode": "adsorbate_repositioning",
+            "pair_ads_hop_min": None,
+        },
+        system_type="gas_cluster_adsorbate",
+    )
+    assert ads_kw["pair_ads_hop_min"] is None
+
+    core_kw = coerce_ts_params_to_runner_kwargs(
+        {
+            **base,
+            "ts_target_mode": "nanoparticle_restructuring",
+            "pair_core_rms_min": None,
+        },
+        system_type="gas_cluster_adsorbate",
+    )
+    assert core_kw["pair_core_rms_min"] is None
+
+
+def test_neb_run_config_from_resolved_knobs_standalone() -> None:
+    """NebRunConfig.from_resolved_knobs works standalone and populates neb_tangent_method."""
+    from scgo.utils.ts_runner_kwargs import NebRunConfig, resolve_ts_neb_knobs
+
+    knobs = resolve_ts_neb_knobs("gas_cluster", {})
+    base_overrides: dict[str, Any] = {
+        "n_slab": 0,
+        "n_core_mobile": None,
+        "n_adsorbate_mobile": None,
+        "adsorbate_fragment_lengths": None,
+        "adsorbate_definition": None,
+        "connectivity_factor": None,
+        "allow_cluster_fragmentation": False,
+        "allow_adsorbate_surface_detachment": False,
+        "enforce_adsorbate_subgraph_integrity": True,
+        "system_type": "gas_cluster",
+        "surface_config": None,
+        "torchsim_params": None,
+    }
+    cfg = NebRunConfig.from_resolved_knobs(knobs, **base_overrides)
+    assert cfg.neb_tangent_method == knobs["neb_tangent_method"]
+    assert isinstance(cfg.neb_tangent_method, str) and cfg.neb_tangent_method
+
+    custom = NebRunConfig.from_resolved_knobs(
+        knobs, neb_tangent_method="itangent", **base_overrides
+    )
+    assert custom.neb_tangent_method == "itangent"

@@ -93,10 +93,14 @@ class SCGODatabaseManager:
         self,
         candidate_paths: list[Path],
         composition: list[str],
+        *,
+        run_id_by_path: dict[Path, str | None] | None = None,
     ) -> list[tuple[str, str | None]]:
         """Filter already-discovered DB paths to SCGO + matching composition with run IDs."""
         scgo_paths = _filter_scgo_databases(candidate_paths)
         matching_paths = _filter_by_composition(self.base_dir, scgo_paths, composition)
+        if run_id_by_path is not None:
+            return [(str(p), run_id_by_path[p]) for p in matching_paths]
         return annotate_db_paths_with_run(self.base_dir, matching_paths)
 
     def _get_valid_cached(
@@ -180,26 +184,29 @@ class SCGODatabaseManager:
             nested_under_run=True,
         )
         base_s = str(self.base_dir)
-        candidate_paths = [
-            p
-            for p in raw_candidates
-            if (
-                resolve_run_id_from_db_path(str(p), base_dir=base_s) != current_run_id
-                if current_run_id
-                else True
-            )
-        ]
-        fp = self._compute_files_fingerprint(candidate_paths)
+        run_id_by_path: dict[Path, str | None] = {}
+        candidate_paths: list[Path] = []
+        for p in raw_candidates:
+            rid = resolve_run_id_from_db_path(str(p), base_dir=base_s)
+            if current_run_id and rid == current_run_id:
+                continue
+            run_id_by_path[p] = rid
+            candidate_paths.append(p)
 
-        if not force_reload:
-            hit, cached = self._get_valid_cached(cache_key, fp)
-            if hit:
-                logger.debug("Using cached previous results for %s", formula)
-                return [(float(e), copy_atoms(a)) for e, a in cached]
+        fp: _FilesFingerprint | None = None
+        if self.enable_caching:
+            fp = self._compute_files_fingerprint(candidate_paths)
+            if not force_reload:
+                hit, cached = self._get_valid_cached(cache_key, fp)
+                if hit:
+                    logger.debug("Using cached previous results for %s", formula)
+                    return [(float(e), copy_atoms(a)) for e, a in cached]
 
         logger.info("Attempting to load previous results for %s", formula)
 
-        discovered = self._resolve_discovered_entries(candidate_paths, composition)
+        discovered = self._resolve_discovered_entries(
+            candidate_paths, composition, run_id_by_path=run_id_by_path
+        )
         minima = load_previous_run_results(
             base_output_dir=str(self.base_dir),
             db_filename=db_filename,
@@ -210,7 +217,7 @@ class SCGODatabaseManager:
         )
 
         logger.debug("Loaded %s minima from previous runs", len(minima))
-        if self.enable_caching:
+        if self.enable_caching and fp is not None:
             self._store_cached(cache_key, minima, fp)
             return [(float(e), copy_atoms(a)) for e, a in minima]
         return minima
@@ -248,17 +255,20 @@ class SCGODatabaseManager:
             merge_registry=False,
             require_scgo=False,
         )
-        fp = self._compute_files_fingerprint(matched_paths)
-
-        if not force_reload:
-            hit, cached = self._get_valid_cached(cache_key, fp)
-            if hit:
-                if composition:
-                    formula = get_cluster_formula(composition)
-                    logger.debug("Using cached reference structures for %s", formula)
-                else:
-                    logger.debug("Using cached reference structures")
-                return [copy_atoms(a) for a in cached]
+        fp: _FilesFingerprint | None = None
+        if self.enable_caching:
+            fp = self._compute_files_fingerprint(matched_paths)
+            if not force_reload:
+                hit, cached = self._get_valid_cached(cache_key, fp)
+                if hit:
+                    if composition:
+                        formula = get_cluster_formula(composition)
+                        logger.debug(
+                            "Using cached reference structures for %s", formula
+                        )
+                    else:
+                        logger.debug("Using cached reference structures")
+                    return [copy_atoms(a) for a in cached]
 
         if composition:
             formula = get_cluster_formula(composition)
@@ -275,7 +285,7 @@ class SCGODatabaseManager:
         )
 
         logger.debug("Loaded %s reference structures", len(structures))
-        if self.enable_caching:
+        if self.enable_caching and fp is not None:
             self._store_cached(cache_key, structures, fp)
             return [copy_atoms(a) for a in structures]
         return structures

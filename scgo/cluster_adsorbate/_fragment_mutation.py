@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 
 import numpy as np
 from ase import Atoms
 from numpy.random import Generator
 
-from scgo.ase_ga_patches.mutations._geometry import _get_cached_slab_clash_checker
-from scgo.ase_ga_patches.mutations._operator_base import MutationOperator
+from scgo.ase_ga_patches.mutations._geometry import (
+    _get_cached_slab_clash_checker,
+    split_slab_and_mobile,
+)
+from scgo.ase_ga_patches.mutations._operator_base import (
+    MutationOperator,
+    resolve_op_connectivity_factor,
+)
 from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
+)
+from scgo.cluster_adsorbate.helpers import (
+    parse_positive_fragment_lengths,
+    resolve_fragment_anchor_and_bond_axis,
+    resolve_fragment_local_anchor_and_bond_axis,
 )
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.initialization.steric_scoring import blmin_matrix
@@ -40,6 +51,24 @@ from scgo.utils.geometry_math import (
 
 _FRAGMENT_MUTATION_MIN_ATTEMPTS = 32
 _FRAGMENT_MUTATION_MAX_ATTEMPTS = 120
+_CFInput = ConnectivityFactorInput | NormalizedConnectivityFactor
+_TagFilter = Callable[[Atoms, np.ndarray, list[int], _CFInput, bool], list[int]]
+
+
+@dataclass(frozen=True)
+class _SelectedFragment:
+    slab: Atoms
+    mobile: Atoms
+    tags: np.ndarray
+    core_mask: np.ndarray
+    ads_mask: np.ndarray
+    target_tag: int
+    lengths: list[int]
+    fragment_tmpl: Atoms
+    eff_anchor: int
+    frag_bond_axis: tuple[int, int] | None
+    connectivity_factor: _CFInput
+    use_mic: bool
 
 
 class _FragmentMutation(MutationOperator):
@@ -110,10 +139,74 @@ class _FragmentMutation(MutationOperator):
             )
         return frag
 
+    def _select_target_fragment(
+        self,
+        atoms: Atoms,
+        *,
+        require_slab: bool = False,
+        require_core: bool = False,
+        tag_filter: _TagFilter | None = None,
+    ) -> _SelectedFragment | None:
+        """Split ``atoms``, pick a target adsorbate fragment tag, and resolve its template/anchor."""
+        n_top = int(self.n_top)
+        if n_top <= 0 or n_top > len(atoms) or (require_slab and len(atoms) <= n_top):
+            return None
+        slab, mobile_slice, _ = split_slab_and_mobile(atoms, n_top)
+        mobile = mobile_slice.copy()
+        tags = mobile.get_tags()
+        ads_tags = sorted({int(t) for t in tags if int(t) > 0})
+        core_mask = tags == 0
+        if not ads_tags or (require_core and not bool(np.any(core_mask))):
+            return None
+        lengths = parse_positive_fragment_lengths(
+            self.adsorbate_definition.effective_fragment_lengths
+        )
+        cf = resolve_op_connectivity_factor(self)
+        use_mic = self._resolve_physical_mic(atoms)
+        eligible = (
+            tag_filter(mobile, tags, ads_tags, cf, use_mic) if tag_filter else ads_tags
+        )
+        if not eligible:
+            return None
+        target_tag = int(self.rng.choice(eligible))
+        frag_index = target_tag - 1
+        ads_mask = tags == target_tag
+        if not (0 <= frag_index < len(lengths)) or not bool(np.any(ads_mask)):
+            return None
+        anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(
+            self.adsorbate_definition
+        )
+        fragment_tmpl = self._fragment_template_for_tag(mobile, target_tag, frag_index)
+        eff_anchor, frag_bond_axis = resolve_fragment_local_anchor_and_bond_axis(
+            fragment_tmpl, anchor, bond_axis
+        )
+        return _SelectedFragment(
+            slab,
+            mobile,
+            tags,
+            core_mask,
+            ads_mask,
+            target_tag,
+            lengths,
+            fragment_tmpl,
+            eff_anchor,
+            frag_bond_axis,
+            cf,
+            use_mic,
+        )
+
     def _placement_config(
-        self, *, structure_check_connectivity: bool | None = None
+        self,
+        *,
+        structure_check_connectivity: bool | None = None,
+        connectivity_factor: _CFInput | None = None,
     ) -> ClusterAdsorbateConfig:
         base = resolve_cluster_adsorbate_config(self.cluster_adsorbate_config)
+        cf = (
+            resolve_op_connectivity_factor(self)
+            if connectivity_factor is None
+            else connectivity_factor
+        )
         overrides: dict[str, object] = {
             "max_placement_attempts": min(
                 max(base.max_placement_attempts, _FRAGMENT_MUTATION_MIN_ATTEMPTS),
@@ -124,6 +217,7 @@ class _FragmentMutation(MutationOperator):
             "structure_min_distance_factor": max(
                 base.structure_min_distance_factor, BLMIN_RATIO_DEFAULT
             ),
+            "structure_connectivity_factor": cf,
         }
         if structure_check_connectivity is not None:
             overrides["structure_check_connectivity"] = structure_check_connectivity
@@ -200,18 +294,16 @@ class _FragmentMutation(MutationOperator):
         """Shared supported-deposit validation policy for fragment mutations."""
         base_policy = StructureValidationPolicy(
             allow_cluster_fragmentation=(
-                bool(getattr(self, "allow_cluster_fragmentation", False))
+                self.allow_cluster_fragmentation
                 if allow_cluster_fragmentation is None
                 else bool(allow_cluster_fragmentation)
             ),
             allow_adsorbate_surface_detachment=(
-                bool(getattr(self, "allow_adsorbate_surface_detachment", False))
+                self.allow_adsorbate_surface_detachment
                 if allow_adsorbate_surface_detachment is None
                 else bool(allow_adsorbate_surface_detachment)
             ),
-            enforce_adsorbate_subgraph_integrity=bool(
-                getattr(self, "enforce_adsorbate_subgraph_integrity", True)
-            ),
+            enforce_adsorbate_subgraph_integrity=self.enforce_adsorbate_subgraph_integrity,
         )
         eff_policy = effective_deposit_validation_policy(
             base_policy,

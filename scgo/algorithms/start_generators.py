@@ -13,7 +13,10 @@ from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
     mobile_too_close_no_copy,
 )
-from scgo.ase_ga_patches.mutations._geometry import mobile_is_connected
+from scgo.ase_ga_patches.mutations._geometry import (
+    _get_cached_slab_clash_checker,
+    mobile_is_connected,
+)
 from scgo.ase_ga_patches.mutations._projection import (
     DEFAULT_LOCAL_RELIEF_MARGIN,
     DEFAULT_SOFT_RELIEF_MAX_STEPS,
@@ -54,6 +57,7 @@ from scgo.system_types import (
     SystemType,
     get_system_policy,
 )
+from scgo.utils.geometry_math import pairwise_distances as _pw_dist
 from scgo.utils.helpers import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.parallel_workers import resolve_n_jobs
@@ -422,6 +426,7 @@ def rattle_mobile_slab_positions(
     rng: Generator,
     blmin: dict | None = None,
     check_connectivity: bool = False,
+    surface_normal_axis: int = 2,
 ) -> Atoms:
     """Rattle mobile top-layer slab atoms with nearest-neighbor scaling + steric projection."""
     atoms = copy_atoms(slab)
@@ -436,8 +441,6 @@ def rattle_mobile_slab_positions(
         else build_blmin_from_zs(nums, ratio=BLMIN_RATIO_DEFAULT)
     )
     use_mic = bool(np.any(atoms.pbc))
-
-    from scgo.utils.geometry_math import pairwise_distances as _pw_dist
 
     mob_pos = base_pos[n_fixed:]
     d_mat = _pw_dist(mob_pos, base_pos, cell=atoms.cell, pbc=atoms.pbc, use_mic=use_mic)
@@ -464,6 +467,7 @@ def rattle_mobile_slab_positions(
         test_dist_to_slab=n_fixed > 0,
         use_mic=use_mic,
         check_connectivity=check_connectivity,
+        surface_normal_axis=int(surface_normal_axis),
         max_steps=DEFAULT_SOFT_RELIEF_MAX_STEPS,
         margin=DEFAULT_LOCAL_RELIEF_MARGIN,
         rng=rng,
@@ -524,12 +528,8 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
         )
         self._slab_clash_checker: SlabClashChecker | None = None
         if self.n_fixed > 0:
-            checker = SlabClashChecker(
-                slab_numbers=self.slab.numbers[: self.n_fixed],
-                slab_positions=self.slab.positions[: self.n_fixed],
-                cell=self.slab.cell,
-                pbc=self.slab.pbc,
-                blmin=self._blmin,
+            checker = _get_cached_slab_clash_checker(
+                self.slab[: self.n_fixed], self._blmin
             )
             if not checker.is_too_close(
                 self._mobile_numbers, mobile_template.positions
@@ -583,6 +583,7 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
             test_dist_to_slab=self.n_fixed > 0,
             use_mic=self._use_mic,
             check_connectivity=self._check_mobile_connectivity,
+            surface_normal_axis=self._surface_normal_axis,
             max_steps=DEFAULT_SOFT_RELIEF_MAX_STEPS,
             margin=DEFAULT_LOCAL_RELIEF_MARGIN,
             rng=self.rng,
@@ -612,10 +613,12 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
 
     def _make_candidate(self, *, slot_idx: int = 0) -> Atoms:
         base_slab = self._diversify_alloy_ordering(self.slab, slot_idx)
-        for strength in (
-            self.rattle_strength,
-            min(5e-3, max(0.0, self.rattle_strength)),
-        ):
+        strengths = (
+            (self.rattle_strength, 5e-3)
+            if self.rattle_strength > 5e-3
+            else (self.rattle_strength,)
+        )
+        for strength in strengths:
             atoms = rattle_mobile_slab_positions(
                 base_slab,
                 n_fixed=self.n_fixed,
@@ -623,6 +626,7 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
                 rng=self.rng,
                 blmin=self._blmin,
                 check_connectivity=self._check_mobile_connectivity,
+                surface_normal_axis=self._surface_normal_axis,
             )
             if self._mobile_candidate_ok(atoms, atoms.get_positions()[self.n_fixed :]):
                 return atoms

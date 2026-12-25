@@ -6,9 +6,8 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from ase.constraints import FixBondLengths
-from ase_ga.utilities import closest_distances_generator, get_all_atom_types
+from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
 from scgo.ase_ga_patches._slab_clash import gather_atoms_by_tag, unwrap_ga_mobile_pbc
@@ -25,7 +24,7 @@ from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.surface.presets import make_n_doped_graphite_surface_config
-from tests.helpers import create_paired_rngs
+from tests.helpers import blmin_for_atoms, build_pt111_slab, create_paired_rngs
 
 
 def test_cut_and_splice_preserves_stoichiometry_and_is_deterministic(
@@ -69,10 +68,7 @@ def test_dual_cut_and_splice_returns_offspring(
     pt3_atoms: Atoms, rng: Generator
 ) -> None:
     n_top = len(pt3_atoms)
-    blmin = closest_distances_generator(
-        get_all_atom_types(pt3_atoms, range(n_top)),
-        ratio_of_covalent_radii=0.7,
-    )
+    blmin = blmin_for_atoms(pt3_atoms)
     slab = Atoms(cell=pt3_atoms.get_cell(), pbc=pt3_atoms.get_pbc())
     primary = CutAndSplicePairing(
         slab,
@@ -396,10 +392,6 @@ def test_max_feasible_both_parent_atoms_for_rigid_groups() -> None:
     assert _max_feasible_both_parent_atoms([3, 2, 2]) == 3
 
 
-def _permissive_blmin(*zs: int) -> dict[tuple[int, int], float]:
-    return {(z1, z2): 0.01 for z1 in zs for z2 in zs}
-
-
 def test_split_core_tag_enables_ag4_o_pairing(rng: Generator) -> None:
     """Split core yields per-atom cut units and reliable Ag4+O pairing."""
     p1 = Atoms(
@@ -418,7 +410,7 @@ def test_split_core_tag_enables_ag4_o_pairing(rng: Generator) -> None:
     p2.positions += [0.12, 0.08, -0.05]
     p1.set_tags([0, 0, 0, 0, 1])
     p2.set_tags([0, 0, 0, 0, 1])
-    blmin = _permissive_blmin(47, 8)
+    blmin = blmin_for_atoms(p1, ratio=0.01)
     slab = Atoms(cell=p1.get_cell(), pbc=False)
 
     rigid = CutAndSplicePairing(
@@ -490,7 +482,7 @@ def test_two_oh_fragments_can_mix_across_parents() -> None:
     p1.set_tags([0, 0, 0, 0, 1, 1, 2, 2])
     p2.set_tags([0, 0, 0, 0, 1, 1, 2, 2])
     p1_len = float(p1.get_distance(4, 5))
-    blmin = _permissive_blmin(47, 8, 1)
+    blmin = blmin_for_atoms(p1, ratio=0.01)
     mixed = False
     for seed in range(40):
         pairing = CutAndSplicePairing(
@@ -732,7 +724,7 @@ def test_pairing_use_tags_false_preserves_original_tags_and_filters_target_tags(
     op = CutAndSplicePairing(
         slab=Atoms(cell=p1.cell, pbc=False),
         n_top=4,
-        blmin=_permissive_blmin(78),
+        blmin=blmin_for_atoms(p1, ratio=0.01),
         use_tags=False,
         target_tags=[0],
         system_type="gas_cluster",
@@ -790,7 +782,7 @@ def test_pairing_surface_adsorbate_periodic_sheet_tag_zero_preserves_slab_coords
     op = CutAndSplicePairing(
         slab=fixed_slab,
         n_top=len(p1_top),
-        blmin=_permissive_blmin(1, 6, 8),
+        blmin=blmin_for_atoms(p1, ratio=0.01),
         use_tags=True,
         target_tags=[1, 2],
         system_type="surface_adsorbate",
@@ -824,7 +816,7 @@ def test_pairing_unsorted_interleaved_tags_preserves_species_coordinates() -> No
     op = CutAndSplicePairing(
         slab=Atoms(cell=p1.cell, pbc=False),
         n_top=4,
-        blmin=_permissive_blmin(1, 8, 78),
+        blmin=blmin_for_atoms(p1, ratio=0.01),
         use_tags=True,
         split_core_tag=True,
         system_type="gas_cluster_adsorbate",
@@ -871,7 +863,7 @@ def test_pairing_pbc_straddling_oh_preserves_internal_bond() -> None:
     op = CutAndSplicePairing(
         slab=Atoms(),
         n_top=4,
-        blmin=_permissive_blmin(1, 8, 78),
+        blmin=blmin_for_atoms(p1, ratio=0.01),
         use_tags=True,
         split_core_tag=True,
         system_type="gas_cluster_adsorbate",
@@ -881,11 +873,6 @@ def test_pairing_pbc_straddling_oh_preserves_internal_bond() -> None:
     assert child is not None
     assert all(child.get_pbc())
     assert child.get_distance(2, 3, mic=True) == pytest.approx(0.96, abs=1e-6)
-
-
-def _blmin_for_atoms(atoms: Atoms, ratio: float = 0.7) -> dict[Any, float]:
-    all_types = get_all_atom_types(atoms, range(len(atoms)))
-    return closest_distances_generator(all_types, ratio_of_covalent_radii=ratio)
 
 
 def _impossible_blmin(
@@ -922,7 +909,7 @@ class TestCutAndSpliceRankedCandidates:
         pairing = CutAndSplicePairing(
             slab=Atoms(cell=atoms1.get_cell(), pbc=atoms1.get_pbc()),
             n_top=len(atoms1),
-            blmin=_blmin_for_atoms(atoms1),
+            blmin=blmin_for_atoms(atoms1),
             rng=np.random.default_rng(14),
         )
         child = pairing.cross(atoms1, atoms2)
@@ -967,7 +954,7 @@ class TestCutAndSpliceFixedCellBound:
         pairing = CutAndSplicePairing(
             slab=Atoms(cell=cell, pbc=False),
             n_top=len(atoms1),
-            blmin=_blmin_for_atoms(atoms1),
+            blmin=blmin_for_atoms(atoms1),
             rng=np.random.default_rng(11),
         )
         base = pairing._candidate_cut_configurations(atoms1, atoms2, cell)
@@ -1056,8 +1043,7 @@ def test_gather_unwraps_tagged_fragment_across_pbc() -> None:
 
 
 def test_gather_does_not_fold_fcc_surface_layer() -> None:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=8.0, pbc=[True, True, False])
     top = slab[-4:]
     top.set_tags(np.zeros(len(top), dtype=int))
     before = top.get_positions().copy()

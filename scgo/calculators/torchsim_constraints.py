@@ -114,6 +114,13 @@ __all__ = [
 
 def _complete_cell(cell: torch.Tensor, pbc: torch.Tensor) -> torch.Tensor:
     """Complete zero rows of batched ``(B, 3, 3)`` row-vector cells."""
+    batch_size = int(cell.shape[0])
+    if (
+        batch_size > 1
+        and bool((cell[1:] == cell[0:1]).all())
+        and bool((pbc[1:] == pbc[0:1]).all())
+    ):
+        return _complete_cell(cell[0:1], pbc[0:1]).expand(batch_size, 3, 3).clone()
     out = cell.clone()
     eye = torch.eye(3, dtype=cell.dtype, device=cell.device)
     for b in range(out.shape[0]):
@@ -896,6 +903,9 @@ class TorchSimFixBondLengths(SystemConstraint):
                 self.bond_lengths[sys_mask][valid],
                 torch.zeros(local_pairs.shape[0], dtype=torch.long, device=dev),
                 local_fixed,
+                local_pairs=local_pairs,
+                fixed_local_idx=local_fixed,
+                fixed_system_idx=torch.zeros_like(local_fixed),
             )
 
         pairs = self.pairs[sys_mask]
@@ -926,6 +936,9 @@ class TorchSimFixBondLengths(SystemConstraint):
             self.bond_lengths[sys_mask][present],
             torch.zeros(pairs.shape[0], dtype=torch.long, device=dev),
             local_fixed,
+            local_pairs=local_pairs,
+            fixed_local_idx=local_fixed,
+            fixed_system_idx=torch.zeros_like(local_fixed),
         )
 
     def reindex(self, atom_offset: int, system_offset: int) -> TorchSimFixBondLengths:

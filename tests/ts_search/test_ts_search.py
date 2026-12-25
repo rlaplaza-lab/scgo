@@ -322,7 +322,7 @@ def test_interpolate_path_different_lengths_fails() -> None:
     atoms1.center(vacuum=5.0)
     atoms2.center(vacuum=5.0)
 
-    with pytest.raises((ValueError, SCGOValidationError), match="different lengths"):
+    with pytest.raises(SCGOValidationError, match="different lengths"):
         interpolate_path(atoms1, atoms2, n_images=3)
 
 
@@ -393,10 +393,9 @@ def test_calculate_similarity_uses_mic_for_periodic_surfaces() -> None:
     assert bool(mic_similar) is True
 
 
-def test_calculate_similarity_uses_adsorbate_slice_when_n_slab_from_surface_config() -> (
-    None
-):
-    """Explicit n_slab (from SurfaceSystemConfig) scopes comparison without metadata."""
+@pytest.mark.parametrize("source", ["n_slab_arg", "metadata"])
+def test_calculate_similarity_uses_adsorbate_slice_for_slab(source: str) -> None:
+    """Explicit n_slab or n_slab_atoms metadata scopes comparison to non-slab atoms."""
     atoms1 = Atoms(
         "Pt4OH",
         positions=[
@@ -413,40 +412,21 @@ def test_calculate_similarity_uses_adsorbate_slice_when_n_slab_from_surface_conf
     pos2[:4, 0] += 0.7  # slab-only displacement
     atoms2.set_positions(pos2)
 
-    cum_diff, _, are_similar = calculate_structure_similarity(atoms1, atoms2, n_slab=4)
+    kwargs: dict[str, Any] = {}
+    if source == "n_slab_arg":
+        kwargs["n_slab"] = 4
+    else:
+        atoms1.info.setdefault("key_value_pairs", {})["n_slab_atoms"] = 4
+        atoms2.info.setdefault("key_value_pairs", {})["n_slab_atoms"] = 4
+
+    cum_diff, _, are_similar = calculate_structure_similarity(atoms1, atoms2, **kwargs)
     assert cum_diff == pytest.approx(0.0, abs=1e-10)
     assert are_similar is True
 
 
-def test_calculate_similarity_uses_adsorbate_slice_when_surface_metadata_present() -> (
-    None
-):
-    """When slab constraints are absent, n_slab metadata should scope comparison."""
-    atoms1 = Atoms(
-        "Pt4OH",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [0.6, 0.4, 2.0],
-            [0.6, 0.4, 2.9],
-        ],
-    )
-    atoms2 = atoms1.copy()
-    atoms1.info.setdefault("key_value_pairs", {})["n_slab_atoms"] = 4
-    atoms2.info.setdefault("key_value_pairs", {})["n_slab_atoms"] = 4
-    pos2 = atoms2.get_positions()
-    pos2[:4, 0] += 0.7  # slab-only displacement
-    atoms2.set_positions(pos2)
-
-    cum_diff, _, are_similar = calculate_structure_similarity(atoms1, atoms2)
-    assert cum_diff == pytest.approx(0.0, abs=1e-10)
-    assert are_similar is True
-
-
-def test_select_structure_pairs_ignores_slab_when_n_slab_from_surface_config() -> None:
-    """Pair selection uses n_slab from surface_config, not FixAtoms on loaded minima."""
+@pytest.mark.parametrize("slab_mode", ["n_slab_arg", "fixatoms"])
+def test_select_structure_pairs_ignores_slab_differences(slab_mode: str) -> None:
+    """Pair selection ignores slab-only differences via explicit n_slab or FixAtoms."""
     base = Atoms(
         "Pt5",
         positions=[
@@ -457,6 +437,8 @@ def test_select_structure_pairs_ignores_slab_when_n_slab_from_surface_config() -
             [1.8, 0.4, 1.8],
         ],
     )
+    if slab_mode == "fixatoms":
+        base.set_constraint(FixAtoms(indices=[0, 1, 2]))
     slab_shifted = base.copy()
     shifted_pos = slab_shifted.get_positions()
     shifted_pos[:3, 1] += 0.35
@@ -467,85 +449,18 @@ def test_select_structure_pairs_ignores_slab_when_n_slab_from_surface_config() -
     mobile_changed.set_positions(mobile_pos)
 
     minima = [(-1.0, base), (-0.95, slab_shifted), (-0.90, mobile_changed)]
+    kwargs: dict[str, Any] = {"n_slab": 3} if slab_mode == "n_slab_arg" else {}
     pairs = select_structure_pairs(
         minima,
         max_pairs=None,
         similarity_tolerance=0.01,
         similarity_pair_cor_max=0.2,
         use_mic=False,
-        n_slab=3,
+        **kwargs,
     )
 
     assert (0, 1) not in pairs
     assert (0, 2) in pairs
-
-
-def test_select_structure_pairs_ignores_fixed_slab_atom_differences() -> None:
-    """Pair filtering should reject endpoint pairs that differ only in frozen slab atoms."""
-    base = Atoms(
-        "Pt5",
-        positions=[
-            [0.0, 0.0, 0.0],
-            [1.2, 0.0, 0.0],
-            [0.6, 1.0, 0.0],
-            [0.6, 0.4, 1.8],
-            [1.8, 0.4, 1.8],
-        ],
-    )
-    base.set_constraint(FixAtoms(indices=[0, 1, 2]))
-    slab_shifted = base.copy()
-    slab_shifted.set_constraint(FixAtoms(indices=[0, 1, 2]))
-    shifted_pos = slab_shifted.get_positions()
-    shifted_pos[:3, 1] += 0.35
-    slab_shifted.set_positions(shifted_pos)
-    mobile_changed = base.copy()
-    mobile_pos = mobile_changed.get_positions()
-    mobile_pos[4, 0] += 0.8
-    mobile_changed.set_positions(mobile_pos)
-
-    minima = [(-1.0, base), (-0.95, slab_shifted), (-0.90, mobile_changed)]
-    pairs = select_structure_pairs(
-        minima,
-        max_pairs=None,
-        similarity_tolerance=0.01,
-        similarity_pair_cor_max=0.2,
-        use_mic=False,
-    )
-
-    assert (0, 1) not in pairs
-    assert (0, 2) in pairs
-
-
-@pytest.mark.slow
-def test_find_ts_simple(
-    tmp_path: Path, _cu111_adatom_hop_pair: tuple[Atoms, Atoms, int]
-) -> None:
-    """Test basic TS finding with EMT calculator on a genuine 1st-order saddle."""
-    reactant, product, n_slab = _cu111_adatom_hop_pair
-    result = find_transition_state(
-        reactant,
-        product,
-        calculator=EMT(),
-        output_dir=str(tmp_path),
-        pair_id="test_cu111",
-        n_images=3,
-        n_slab=n_slab,
-        spring_constant=0.05,
-        climb=True,
-        fmax=0.1,
-        neb_steps=200,
-        verbosity=0,
-    )
-
-    assert result["status"] == "success"
-    assert result["neb_converged"] is True
-    assert result["transition_state"] is not None
-    assert result["ts_energy"] is not None
-    assert result["barrier_height"] is not None and result["barrier_height"] > 0.0
-    assert result["n_imaginary_modes"] == 1
-    assert result["saddle_verified"] is True
-    assert result["pair_id"] == "test_cu111"
-    assert result["n_images"] == 3
 
 
 @pytest.fixture(scope="module")
@@ -579,33 +494,55 @@ def _cu111_adatom_hop_pair(
 
 
 @pytest.mark.slow
-def test_find_ts_with_climb(
-    tmp_path: Path, _cu111_adatom_hop_pair: tuple[Atoms, Atoms, int]
+@pytest.mark.parametrize(
+    ("pair_id", "n_images", "interpolation_method"),
+    [
+        ("test_cu111", 3, None),
+        ("cu111_climb", 5, None),
+        ("linear_test", 5, "linear"),
+    ],
+)
+def test_find_ts_cu111_hop_variants(
+    tmp_path: Path,
+    _cu111_adatom_hop_pair: tuple[Atoms, Atoms, int],
+    pair_id: str,
+    n_images: int,
+    interpolation_method: str | None,
 ) -> None:
-    """Test TS finding with climbing image NEB on CPU EMT converges to a 1st-order saddle."""
+    """EMT CI-NEB on Cu/Cu(111) converges to a verified 1st-order saddle across band sizes/methods."""
     reactant, product, n_slab = _cu111_adatom_hop_pair
+    extra: dict[str, Any] = (
+        {"interpolation_method": interpolation_method}
+        if interpolation_method is not None
+        else {}
+    )
     result = find_transition_state(
         reactant,
         product,
         calculator=EMT(),
         output_dir=str(tmp_path),
-        pair_id="cu111_climb",
-        n_images=5,
+        pair_id=pair_id,
+        n_images=n_images,
         n_slab=n_slab,
         spring_constant=0.05,
         climb=True,
         fmax=0.1,
         neb_steps=200,
         verbosity=0,
+        **extra,
     )
 
     assert result["use_torchsim"] is False
-    assert result["n_images"] == 5
     assert result["climb"] is True
+    assert result["pair_id"] == pair_id
+    assert result["n_images"] == n_images
     assert result["status"] == "success"
-    assert result["transition_state"] is not None
     assert result["neb_converged"] is True
+    assert result["transition_state"] is not None
+    assert result["ts_energy"] is not None
+    assert result["barrier_height"] is not None and result["barrier_height"] > 0.0
     assert result["n_imaginary_modes"] == 1
+    assert result["saddle_verified"] is True
 
 
 def test_find_transition_state_endpoint_failure_h2(
@@ -629,34 +566,6 @@ def test_find_transition_state_endpoint_failure_h2(
     assert result["status"] == "failed"
     assert result["neb_converged"] is False
     assert "endpoint" in str(result.get("error", "")).lower()
-
-
-@pytest.mark.slow
-def test_find_ts_linear_interpolation(
-    tmp_path: Path, _cu111_adatom_hop_pair: tuple[Atoms, Atoms, int]
-) -> None:
-    """Test TS finding with linear interpolation instead of IDPP converges to an interior TS."""
-    reactant, product, n_slab = _cu111_adatom_hop_pair
-    result = find_transition_state(
-        reactant,
-        product,
-        calculator=EMT(),
-        output_dir=str(tmp_path),
-        pair_id="linear_test",
-        n_images=5,
-        n_slab=n_slab,
-        spring_constant=0.05,
-        climb=True,
-        interpolation_method="linear",
-        fmax=0.1,
-        neb_steps=200,
-        verbosity=0,
-    )
-
-    assert result["status"] == "success"
-    assert result["neb_converged"] is True
-    assert result["transition_state"] is not None
-    assert result["n_imaginary_modes"] == 1
 
 
 @pytest.mark.slow
@@ -1963,13 +1872,18 @@ def test_find_ts_high_spring_constant(
 
 
 def test_interpolate_path_many_images(h2_reactant: Atoms, h2_product: Atoms) -> None:
-    """Test interpolation with many images."""
+    """Test interpolation with many images preserves endpoints and progresses monotonically."""
     n_images = 50
     images = interpolate_path(
         h2_reactant, h2_product, n_images=n_images, method="linear"
     )
 
     assert len(images) == n_images + 2
+    np.testing.assert_allclose(images[0].get_positions(), h2_reactant.get_positions())
+    dists = np.array([float(img.get_distance(0, 1)) for img in images])
+    assert dists[0] == pytest.approx(float(h2_reactant.get_distance(0, 1)), abs=1e-12)
+    assert dists[-1] == pytest.approx(float(h2_product.get_distance(0, 1)), abs=1e-12)
+    assert bool(np.all(np.diff(dists) > 0.0))
 
 
 # ---------------------------------------------------------------------------
@@ -2191,11 +2105,16 @@ def test_find_transition_state_skips_energy_profile_when_mismatch_unset(
     import scgo.ts_search.neb_execution as ts_mod
 
     calls: list[object] = []
+    real_validate = ts_mod.validate_prescreened_band_energy
 
-    def _spy(*args: Any, **kwargs: Any) -> None:
-        calls.append((args, kwargs))
+    def _spy(band_energies: Any, **kwargs: Any) -> None:
+        real_validate(
+            band_energies,
+            validate_profile_fn=lambda *a, **k: calls.append((a, k)),
+            **kwargs,
+        )
 
-    monkeypatch.setattr(ts_mod, "validate_initial_neb_energy_profile", _spy)
+    monkeypatch.setattr(ts_mod, "validate_prescreened_band_energy", _spy)
 
     find_transition_state(
         h2_reactant,
@@ -2291,11 +2210,22 @@ def _bonded_dimer(positions: np.ndarray) -> Atoms:
     return atoms
 
 
-def test_interpolate_path_bond_check_passes_when_preserved(
+@pytest.mark.parametrize(
+    ("len1", "len2", "tol", "expect_warning"),
+    [
+        (1.2, 1.2, 0.5, False),
+        (1.0, 1.5, 0.1, True),
+    ],
+)
+def test_interpolate_path_bond_check_warning(
     caplog: pytest.LogCaptureFixture,
+    len1: float,
+    len2: float,
+    tol: float,
+    expect_warning: bool,
 ) -> None:
-    a1 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]]))
-    a2 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.2]]))
+    a1 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, len1]]))
+    a2 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, len2]]))
     with caplog.at_level("WARNING", logger="scgo.ts_search.neb_interpolation"):
         images = interpolate_path(
             a1,
@@ -2303,10 +2233,10 @@ def test_interpolate_path_bond_check_passes_when_preserved(
             n_images=3,
             method="linear",
             align_endpoints=False,
-            neb_interpolation_bond_tolerance_a=0.5,
+            neb_interpolation_bond_tolerance_a=tol,
         )
     assert len(images) == 5
-    assert not any("FixBondLengths" in r.message for r in caplog.records)
+    assert any("FixBondLengths" in r.message for r in caplog.records) is expect_warning
 
 
 def test_interpolate_path_restores_rotated_fixbondlengths() -> None:
@@ -2324,23 +2254,6 @@ def test_interpolate_path_restores_rotated_fixbondlengths() -> None:
     )
     for img in images[1:-1]:
         assert img.get_distance(0, 1) == pytest.approx(length, abs=1e-6)
-
-
-def test_interpolate_path_bond_check_warns_when_stretched(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    a1 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]]))
-    a2 = _bonded_dimer(np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]]))
-    with caplog.at_level("WARNING", logger="scgo.ts_search.neb_interpolation"):
-        interpolate_path(
-            a1,
-            a2,
-            n_images=3,
-            method="linear",
-            align_endpoints=False,
-            neb_interpolation_bond_tolerance_a=0.1,
-        )
-    assert any("FixBondLengths" in r.message for r in caplog.records)
 
 
 def _cluster_oh_pair(*, product_side: str = "side") -> tuple[Atoms, Atoms]:
@@ -3980,3 +3893,73 @@ def test_resume_fails_closed_on_corrupt_endpoint_xyz(tmp_path: Path) -> None:
         "not_an_integer\nbad xyz\n", encoding="utf-8"
     )
     assert load_completed_neb_result(pair_dir, "0_1") is None
+
+
+def test_write_final_unique_ts_removes_stale_summary_when_zero_candidates(
+    tmp_path: Path,
+) -> None:
+    """0 qualifying candidates prunes stale ``final_unique_ts_summary.json`` and xyz files."""
+    from scgo.ts_search.transition_state_io import write_final_unique_ts
+
+    final_dir = tmp_path / "final_unique_ts"
+    final_dir.mkdir()
+    stale_summary = final_dir / "final_unique_ts_summary.json"
+    stale_xyz = final_dir / "Cu2_ts_01_pair_0_1.xyz"
+    stale_summary.write_text('{"unique_ts": [{"pair_id": "0_1"}]}', encoding="utf-8")
+    stale_xyz.write_text("2\nstale\nCu 0 0 0\nCu 2.5 0 0\n", encoding="utf-8")
+
+    out = write_final_unique_ts(
+        [{"status": "failed", "pair_id": "0_1"}],
+        str(tmp_path),
+        composition=["Cu", "Cu"],
+    )
+    assert out == []
+    assert not stale_summary.exists()
+    assert not stale_xyz.exists()
+
+
+def test_find_transition_state_torchsim_routes_through_build_torchsim_relaxer(
+    tmp_path: Path,
+    h2_reactant: Atoms,
+    h2_product: Atoms,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``use_torchsim=True`` with ``calculator`` and ``relaxer=None, torchsim_params=None`` uses ``build_torchsim_relaxer``."""
+    from scgo.ts_search import transition_state as ts_mod
+    from tests.ts_search.neb_fixtures import StubNebRelaxer
+
+    stub_calc: Any = object()
+    built_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def _fake_build(calc: Any, **kw: Any) -> StubNebRelaxer:
+        built_calls.append((calc, kw))
+        return StubNebRelaxer()
+
+    monkeypatch.setattr(ts_mod, "require_torchsim", lambda: None)
+    monkeypatch.setattr(ts_mod, "build_torchsim_relaxer", _fake_build)
+    monkeypatch.setattr(
+        ts_mod,
+        "build_ts_torchsim_relaxer",
+        lambda **_k: (_ for _ in ()).throw(
+            AssertionError("must route through build_torchsim_relaxer")
+        ),
+    )
+
+    find_transition_state(
+        h2_reactant,
+        h2_product,
+        calculator=stub_calc,
+        output_dir=str(tmp_path),
+        pair_id="ts_route",
+        n_images=3,
+        fmax=0.1,
+        neb_steps=5,
+        verbosity=0,
+        use_torchsim=True,
+        relaxer=None,
+        torchsim_params=None,
+    )
+    assert len(built_calls) == 1
+    assert built_calls[0][0] is stub_calc
+    assert built_calls[0][1]["fmax"] == pytest.approx(0.1)
+    assert built_calls[0][1]["max_steps"] == 5

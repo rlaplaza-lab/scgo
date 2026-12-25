@@ -66,13 +66,19 @@ from scgo.utils.ts_runner_kwargs import (
 
 logger = get_logger(__name__)
 
-_HESSIAN_RECOVERABLE_ERRORS: tuple[type[Exception], ...] = (
+_HESSIAN_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (
     NotImplementedError,
     SCGONotImplementedError,
-    RuntimeError,
-    ValueError,
-    OSError,
 )
+_HESSIAN_OUTER_ERRORS: tuple[type[Exception], ...] = (
+    *_HESSIAN_UNAVAILABLE_ERRORS,
+    *_UNEXPECTED_PAIR_ERRORS,
+)
+
+_MECHANISM_ADS_FLOOR_SCALE: float = 0.80
+_MECHANISM_MIN_ADS_MODE_WEIGHT: float = 0.50
+_MECHANISM_MIN_CORE_MODE_WEIGHT: float = 0.20
+_MECHANISM_TIE_CORE_MODE_WEIGHT: float = 0.40
 
 _MECH_KWARG_DEFAULTS: dict[str, Any] = {
     "system_type": None,
@@ -362,7 +368,7 @@ def classify_cluster_adsorbate_ts_mechanism(
     reposition_ads_floor = (
         float(amin_eff)
         if (eff_target == "adsorbate_repositioning" and amin_eff is not None)
-        else float(default_reposition_ads_floor * 0.80)
+        else float(default_reposition_ads_floor * _MECHANISM_ADS_FLOOR_SCALE)
     )
     reposition_ads_ceiling = (
         float(amax_eff)
@@ -375,8 +381,14 @@ def classify_cluster_adsorbate_ts_mechanism(
         else float(default_restructure_core_floor)
     )
 
-    ads_weight_ok = ts_mode_adsorbate_weight is None or ts_mode_adsorbate_weight >= 0.50
-    core_weight_ok = ts_mode_core_weight is None or ts_mode_core_weight >= 0.20
+    ads_weight_ok = (
+        ts_mode_adsorbate_weight is None
+        or ts_mode_adsorbate_weight >= _MECHANISM_MIN_ADS_MODE_WEIGHT
+    )
+    core_weight_ok = (
+        ts_mode_core_weight is None
+        or ts_mode_core_weight >= _MECHANISM_MIN_CORE_MODE_WEIGHT
+    )
 
     is_reposition = (
         max_core_excursion <= reposition_core_cap
@@ -388,7 +400,10 @@ def classify_cluster_adsorbate_ts_mechanism(
     )
     is_restructure = max_core_excursion >= restructure_core_floor and core_weight_ok
     if is_reposition and is_restructure:
-        if ts_mode_core_weight is not None and ts_mode_core_weight >= 0.40:
+        if (
+            ts_mode_core_weight is not None
+            and ts_mode_core_weight >= _MECHANISM_TIE_CORE_MODE_WEIGHT
+        ):
             ts_mechanism = "nanoparticle_restructuring"
         else:
             ts_mechanism = "adsorbate_repositioning"
@@ -614,10 +629,7 @@ def _finalize_neb_result(
                     hess = hessian_fn(ts_atoms)
                 except (SCGOConfigurationError, SCGOValidationError):
                     raise
-                except (
-                    NotImplementedError,
-                    SCGONotImplementedError,
-                ) as h_exc:  # fall back to FD
+                except _HESSIAN_UNAVAILABLE_ERRORS as h_exc:  # fall back to FD
                     hessian_skip_reason = f"Hessian evaluation unavailable: {type(h_exc).__name__}: {h_exc}"
                     if logger is not None:
                         log_fn = (
@@ -631,15 +643,16 @@ def _finalize_neb_result(
                             pair_id,
                             h_exc,
                         )
-                except _UNEXPECTED_PAIR_ERRORS as h_exc:  # fall back to FD
-                    if is_cuda_oom_error(h_exc):
-                        release_gpu_memory(logger=logger)
+                except RuntimeError as h_exc:  # fall back to FD on CUDA OOM only
+                    if not is_cuda_oom_error(h_exc):
+                        raise
+                    release_gpu_memory(logger=logger)
                     hessian_skip_reason = (
                         f"Hessian evaluation failed: {type(h_exc).__name__}: {h_exc}"
                     )
                     if logger is not None:
                         logger.warning(
-                            "Analytical Hessian failed for pair %s (%s: %s); "
+                            "Analytical Hessian hit CUDA OOM for pair %s (%s: %s); "
                             "falling back to finite differences if within cap",
                             pair_id,
                             type(h_exc).__name__,
@@ -697,7 +710,7 @@ def _finalize_neb_result(
                 lowest_mode_cart = spec.get("lowest_mode_cartesian")
         except (SCGOConfigurationError, SCGOValidationError):
             raise
-        except _HESSIAN_RECOVERABLE_ERRORS as exc:
+        except _HESSIAN_OUTER_ERRORS as exc:
             if is_cuda_oom_error(exc):
                 release_gpu_memory(logger=logger)
             hessian_skip_reason = (

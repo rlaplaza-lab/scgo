@@ -88,6 +88,7 @@ from tests.helpers import (
     positions_equal,
     run_batch_connectivity_test,
     validate_structure_with_diagnostics,
+    write_minima_db,
 )
 
 
@@ -163,12 +164,6 @@ class TestCellSideComputation:
     def test_compute_cell_side_empty(self):
         """Test cell side computation with empty composition."""
         assert compute_cell_side([]) == pytest.approx(0.0, abs=1e-8)
-
-    def test_compute_cell_side_simple(self):
-        """Test cell side computation with simple composition."""
-        side = compute_cell_side(["H", "H"], vacuum=5.0)
-        assert side > 0.0
-        assert isinstance(side, float)
 
     def test_compute_cell_side_positive(self):
         """Test cell side computation with different vacuum values."""
@@ -1493,50 +1488,24 @@ class TestReliabilityAllModes:
 class TestExactMatchReuse:
     """Tests for the additive exact-match reuse tier (Tier E)."""
 
-    def _write_minimum(self, tmp_path, formula_hint, atoms, energy, *, final=True):
-        """Write a relaxed minimum to a *_searches DB so discovery can find it."""
-        db_path = _discovery_db_path(tmp_path, formula_hint)
-        atoms = atoms.copy()
-        set_tags(
-            atoms,
-            final_unique_minimum=final,
-            raw_score=-float(energy),
-        )
-        with connect(db_path) as db:
-            db.write(
-                atoms,
-                relaxed=True,
-                gaid=1,
-                key_value_pairs={
-                    "raw_score": -float(energy),
-                    "final_unique_minimum": final,
-                },
-            )
-        _stamp_init_test_db(db_path)
-        return db_path
-
     def _build_db(self, tmp_path, rng):
         """Populate a DB set with sub / exact / larger / non-subset minima."""
-        glob = str(tmp_path / "**" / "*.db")
         pt3 = create_initial_cluster(["Pt"] * 3, mode="random_spherical", rng=rng)
         pt5 = create_initial_cluster(["Pt"] * 5, mode="random_spherical", rng=rng)
         pt6 = create_initial_cluster(["Pt"] * 6, mode="random_spherical", rng=rng)
         au2 = create_initial_cluster(["Au"] * 2, mode="random_spherical", rng=rng)
-        self._write_minimum(tmp_path, "Pt3", pt3, 10.0)
-        pt5_path = self._write_minimum(tmp_path, "Pt5", pt5, 15.0)
-        # A Pt5 row WITHOUT the final flag must be ignored by both tiers.
-        pt5_nf = pt5.copy()
-        set_tags(pt5_nf, final_unique_minimum=False, raw_score=-99.0)
-        with connect(pt5_path) as db:
-            db.write(
-                pt5_nf,
-                relaxed=True,
-                gaid=2,
-                key_value_pairs={"raw_score": -99.0, "final_unique_minimum": False},
-            )
-        self._write_minimum(tmp_path, "Pt6", pt6, 20.0)
-        self._write_minimum(tmp_path, "Au2", au2, 8.0)
-        return glob
+        write_minima_db(_discovery_db_path(tmp_path, "Pt3"), [(pt3, 10.0, {"gaid": 1})])
+        # Second Pt5 row WITHOUT final_unique_minimum must be ignored by both tiers.
+        write_minima_db(
+            _discovery_db_path(tmp_path, "Pt5"),
+            [
+                (pt5, 15.0, {"gaid": 1}),
+                (pt5.copy(), 99.0, {"gaid": 2, "final_unique_minimum": False}),
+            ],
+        )
+        write_minima_db(_discovery_db_path(tmp_path, "Pt6"), [(pt6, 20.0, {"gaid": 1})])
+        write_minima_db(_discovery_db_path(tmp_path, "Au2"), [(au2, 8.0, {"gaid": 1})])
+        return str(tmp_path / "**" / "*.db")
 
     def test_find_exact_candidates(self, tmp_path, rng):
         """Exact candidates: only same-composition final minima; no smaller/larger."""
@@ -1565,8 +1534,10 @@ class TestExactMatchReuse:
     def test_find_exact_candidates_dedups_geometry(self, tmp_path, rng):
         """Two identical-geometry exact minima deduplicate to a single entry."""
         pt5 = create_initial_cluster(["Pt"] * 5, mode="random_spherical", rng=rng)
-        self._write_minimum(tmp_path, "Pt5", pt5, 15.0)
-        self._write_minimum(tmp_path, "Pt5", pt5.copy(), 15.0)
+        write_minima_db(
+            _discovery_db_path(tmp_path, "Pt5"),
+            [(pt5, 15.0, {"gaid": 1}), (pt5.copy(), 15.0, {"gaid": 2})],
+        )
         glob = str(tmp_path / "**" / "*.db")
         _sub, exact = _discover_all_candidates(["Pt"] * 5, glob)
         assert "Pt5" in exact

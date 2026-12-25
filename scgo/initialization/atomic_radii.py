@@ -23,7 +23,10 @@ from ase.data import (
     vdw_radii,
 )
 
-from scgo.constants import DEFAULT_REFERENCE_BOND_DIAMETER_A
+from scgo.constants import (
+    DEFAULT_REFERENCE_BOND_DIAMETER_A,
+    DEFAULT_VDW_STACKING_SCALE,
+)
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -237,6 +240,8 @@ def mean_covalent_bond_length_from_zs(zs: Iterable[int]) -> float:
     return float(2.0 * np.mean([get_covalent_radius_by_z(z) for z in z_list]))
 
 
-def pair_vdw_threshold(sym_a: str, sym_b: str, scale: float = 1.25) -> float:
+def pair_vdw_threshold(
+    sym_a: str, sym_b: str, scale: float = DEFAULT_VDW_STACKING_SCALE
+) -> float:
     """Alvarez van-der-Waals contact cutoff ``scale * (r_vdW(a) + r_vdW(b))`` (Å)."""
     return (get_vdw_radius(str(sym_a)) + get_vdw_radius(str(sym_b))) * float(scale)

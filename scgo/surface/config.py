@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
@@ -65,6 +65,9 @@ def normalize_slab_pbc(
 
 _SURFACE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 DEFAULT_SURFACE_NAME = "slab"
+_VALID_INIT_MODES: frozenset[str] = frozenset(
+    {"smart", "template", "seed+growth", "random_spherical"}
+)
 
 
 def _validate_surface_name(name: str) -> str:
@@ -184,6 +187,11 @@ class SurfaceSystemConfig:
             )
 
         validate_positive("cluster_init_vacuum", self.cluster_init_vacuum, strict=True)
+        if self.init_mode not in _VALID_INIT_MODES:
+            raise SCGOValidationError(
+                f"init_mode must be one of {sorted(_VALID_INIT_MODES)}, "
+                f"got {self.init_mode!r}"
+            )
         if self.max_placement_attempts < 1:
             raise SCGOValidationError(
                 f"max_placement_attempts must be >= 1, got {self.max_placement_attempts}"
@@ -249,12 +257,14 @@ def make_surface_config(
     comparator_use_mic: bool = True,
     max_placement_attempts: int = 200,
     layer_cluster_threshold_ang: float | str | None = "auto",
+    **kwargs: Any,
 ) -> SurfaceSystemConfig:
     """Build a :class:`~scgo.surface.config.SurfaceSystemConfig` from an arbitrary ASE slab.
 
     Leaving ``adsorption_height_min`` / ``adsorption_height_max`` as ``None``
     derives non-clashing contact heights analytically from covalent radii;
     explicit Ångström overrides are intersected with the physical contact window.
+    Additional keyword arguments are forwarded to :class:`SurfaceSystemConfig`.
     """
     return SurfaceSystemConfig(
         slab=slab,
@@ -265,6 +275,7 @@ def make_surface_config(
         comparator_use_mic=comparator_use_mic,
         max_placement_attempts=max_placement_attempts,
         layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        **kwargs,
     )
 
 

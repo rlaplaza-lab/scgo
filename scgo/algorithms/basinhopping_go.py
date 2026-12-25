@@ -32,6 +32,7 @@ from scgo.algorithms.search_context import (
     kill_candidate_if_present,
     open_search_db,
     resolve_auto_relax_budget,
+    resolve_exact_point_group,
     resolve_run_uniqueness_comparator,
     setup_diversity_scorer,
     sort_minima_by_fitness,
@@ -81,7 +82,7 @@ from scgo.symmetry.operators import (
     bh_uses_representative_moves,
     preserve_mutant_symmetry,
 )
-from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
+from scgo.symmetry.policy import resolve_active_point_group
 from scgo.symmetry.representatives import (
     displace_core_representatives_along_free_axes,
 )
@@ -254,13 +255,10 @@ def _move_atoms(
         if not group_ids:
             return atoms_new, "Moved_atoms: none"
 
-        def _is_ads_group(group_id: int) -> bool:
-            return use_split and any(int(i) in ads_set for i in groups[group_id])
-
-        core_group_ids = [g for g in group_ids if not _is_ads_group(g)]
-        ads_group_ids = [g for g in group_ids if _is_ads_group(g)]
-
-        if use_split and (core_group_ids or ads_group_ids):
+        if use_split:
+            ads_group_ids = [
+                g for g in group_ids if any(int(i) in ads_set for i in groups[g])
+            ]
             # In mixed core+adsorbate runs, tag 0 is the mutable core/mobile slab
             # (move atoms independently) while adsorbate tags >= 1 move rigidly.
             pools = [
@@ -485,15 +483,11 @@ def bh_go(
         connectivity_factor=connectivity_factor,
         cluster_adsorbate_config=cluster_adsorbate_config,
         fitness_strategy=fitness_strategy,
+        diversity_update_interval=diversity_update_interval,
     )
     connectivity_factor = run_ctx.connectivity_factor
     policy = run_ctx.policy
     fitness_strategy = run_ctx.fitness_strategy
-    if fitness_strategy == FitnessStrategy.DIVERSITY:
-        validate_integer("diversity_update_interval", diversity_update_interval)
-        validate_positive(
-            "diversity_update_interval", diversity_update_interval, strict=True
-        )
     surface_mode = policy.uses_surface
 
     movable_indices = list(range(len(atoms)))
@@ -648,8 +642,8 @@ def bh_go(
         int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
     )
     n_slab_sym = 0 if not surface_mode else n_slab
-    normalized_pg = normalize_point_group(target_point_group)
-    exact_pg = normalized_pg if enforce_exact_symmetry(system_type) else None
+    normalized_pg = resolve_active_point_group(target_point_group)
+    exact_pg = resolve_exact_point_group(system_type, target_point_group)
 
     def _attach_exact_pg(structure: Atoms) -> bool:
         if exact_pg is None:
@@ -844,6 +838,11 @@ def bh_go(
                     not policy.uses_surface and not freeze_core_geometry
                 ),
                 connectivity_factor=connectivity_factor,
+                surface_normal_axis=(
+                    int(surface_config.surface_normal_axis)
+                    if surface_config is not None
+                    else 2
+                ),
                 max_steps=DEFAULT_SOFT_RELIEF_MAX_STEPS,
                 margin=DEFAULT_LOCAL_RELIEF_MARGIN,
                 rng=rng,

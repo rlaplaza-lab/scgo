@@ -165,7 +165,6 @@ TEMPLATE_DIVERSITY_BOOST_FACTOR = 0.15
 
 # Tolerance and thresholds
 LINEAR_GEOMETRY_TOLERANCE = 1e-4  # Tolerance for linear geometry detection
-POSITION_COMPARISON_TOLERANCE_FACTOR = 0.05  # 5% of bond length for position comparison
 CONNECTIVITY_SUGGESTION_BUFFER = 1.05  # Buffer for connectivity factor suggestions
 SURFACE_ANCHOR_COORDINATION_FACTOR = 1.30  # Covalent-radii cutoff for anchor CN
 TEMPLATE_NN_COORDINATION_FACTOR = 1.22  # Nearest-neighbor cutoff for template CN

@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.exceptions import SCGOValidationError
 from scgo.runner_api import select_scgo_minima_algorithm as runner_select_algorithm
@@ -29,10 +28,11 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.system_types.policy import normalize_cluster_adsorbate_target_mode
+from tests.helpers import build_pt111_slab
 
 
 def _pt_slab_large() -> Atoms:
-    return fcc111("Pt", size=(4, 4, 2), vacuum=8.0, orthogonal=True)
+    return build_pt111_slab(size=(4, 4, 2), vacuum=8.0, pbc=(True, True, False))
 
 
 def test_surface_adsorbate_fragment_integrity_uses_effective_lengths() -> None:
@@ -446,13 +446,10 @@ def test_adsorbate_definition_post_init_validation() -> None:
 
 def test_resolve_physical_mic_decoupled_from_comparator_use_mic() -> None:
     """Physical validation MIC follows slab.pbc, independent of comparator_use_mic."""
-    from ase.build import fcc111
-
     from scgo.surface.config import SurfaceSystemConfig
     from scgo.system_types.policy import resolve_physical_mic, resolve_structure_mic
 
-    pbc_slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    pbc_slab.pbc = [True, True, False]
+    pbc_slab = build_pt111_slab(size=(2, 2, 2), pbc=(True, True, False))
     cfg_no_comp_mic = SurfaceSystemConfig(slab=pbc_slab, comparator_use_mic=False)
 
     assert resolve_structure_mic("surface_cluster", cfg_no_comp_mic) is False
@@ -462,3 +459,14 @@ def test_resolve_physical_mic_decoupled_from_comparator_use_mic() -> None:
     non_pbc_slab = pbc_slab.copy()
     non_pbc_slab.pbc = False
     assert resolve_physical_mic("surface_cluster", None, atoms=non_pbc_slab) is False
+
+    non_periodic_axis_only = Atoms(
+        "Pt",
+        positions=[[0.0, 0.0, 0.0]],
+        cell=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 10.0]],
+        pbc=[True, True, False],
+    )
+    assert (
+        resolve_physical_mic("surface_cluster", None, atoms=non_periodic_axis_only)
+        is False
+    )

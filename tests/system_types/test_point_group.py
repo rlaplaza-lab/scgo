@@ -33,7 +33,7 @@ from scgo.symmetry.representatives import (
 )
 from scgo.symmetry.validate import apply_point_group_validation
 from scgo.system_types.structure_validation import StructureValidationPolicy
-from tests.helpers import water_c2v_atoms
+from tests.helpers import pt4_td_atoms, water_c2v_atoms
 
 pytestmark = pytest.mark.requires_molsymm
 
@@ -321,23 +321,8 @@ def test_rewrite_restores_mirror_on_mild_break() -> None:
     )
 
 
-def _pt4_td_atoms() -> Atoms:
-    a = 2.7 / (2.0 * np.sqrt(2.0))
-    return Atoms(
-        "Pt4",
-        positions=[
-            [a, a, a],
-            [a, -a, -a],
-            [-a, a, -a],
-            [-a, -a, a],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-
-
 def test_apply_point_group_validation_rewrite_restores_perturbed_td() -> None:
-    atoms = _pt4_td_atoms()
+    atoms = pt4_td_atoms()
     rng = np.random.default_rng(7)
     atoms.set_positions(atoms.get_positions() + rng.normal(scale=0.015, size=(4, 3)))
     assert analyze_cluster_symmetry(atoms, tol=1e-3).point_group == "C1"
@@ -356,7 +341,7 @@ def test_apply_point_group_validation_rewrite_restores_perturbed_td() -> None:
     sym_after = analyze_cluster_symmetry(fixed, tol=1e-3)
     assert sym_after.point_group == "Td"
 
-    broken = _pt4_td_atoms()
+    broken = pt4_td_atoms()
     bpos = broken.get_positions()
     bpos[0] += [0.4, 0.25, -0.3]
     broken.set_positions(bpos)

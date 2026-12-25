@@ -1,6 +1,6 @@
 """Shared test helpers; re-exports selected names from tests.constants."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import chdir, contextmanager
 from pathlib import Path
 from typing import Any
@@ -29,13 +29,11 @@ BATCH_TEST_SAMPLES = _tc.BATCH_TEST_SAMPLES
 BATCH_TEST_SAMPLES_SLOW = _tc.BATCH_TEST_SAMPLES_SLOW
 UNIQUENESS_THRESHOLD = _tc.UNIQUENESS_THRESHOLD
 RNG_SEED_RANGE = _tc.RNG_SEED_RANGE
-DIVERSITY_TEST_SAMPLES_SMALL = _tc.DIVERSITY_TEST_SAMPLES_SMALL
 DIVERSITY_TEST_SAMPLES_MEDIUM = _tc.DIVERSITY_TEST_SAMPLES_MEDIUM
 DIVERSITY_TEST_SAMPLES_LARGE = _tc.DIVERSITY_TEST_SAMPLES_LARGE
 DIVERSITY_THRESHOLD_MIN = _tc.DIVERSITY_THRESHOLD_MIN
 DIVERSITY_THRESHOLD_DEFAULT = _tc.DIVERSITY_THRESHOLD_DEFAULT
 EMT_PT2_BOND_ANG = _tc.EMT_PT2_BOND_ANG
-EMT_PT2_BOND_TOL_ANG = _tc.EMT_PT2_BOND_TOL_ANG
 EMT_H2_BARRIER_EV = _tc.EMT_H2_BARRIER_EV
 NN_DISTANCE_BAND = _tc.NN_DISTANCE_BAND
 TS_FMAX_CONVERGED = _tc.TS_FMAX_CONVERGED
@@ -69,7 +67,7 @@ def build_pt111_slab(
     size=(2, 2, 2),
     vacuum: float | None = None,
     *,
-    pbc: bool | tuple = True,
+    pbc: bool | Sequence[bool] = True,
     orthogonal: bool = True,
 ):
     """Build a Pt(111) fcc slab for tests."""
@@ -78,6 +76,110 @@ def build_pt111_slab(
     slab = fcc111("Pt", size=size, vacuum=vacuum, orthogonal=orthogonal)
     slab.pbc = pbc
     return slab
+
+
+def make_pt111_surface_config(
+    size=(2, 2, 2),
+    vacuum: float | None = None,
+    *,
+    pbc: bool | tuple = (True, True, False),
+    orthogonal: bool = True,
+    **kwargs: Any,
+):
+    """Build a ``SurfaceSystemConfig`` on a Pt(111) slab for tests."""
+    from scgo.surface import SurfaceSystemConfig
+
+    slab = build_pt111_slab(size=size, vacuum=vacuum, pbc=pbc, orthogonal=orthogonal)
+    return SurfaceSystemConfig(slab=slab, **kwargs)
+
+
+def pt4_td_atoms() -> Atoms:
+    """Idealized Td Pt4 tetrahedron in a 20 Å gas cell."""
+    a = 2.7 / (2.0 * np.sqrt(2.0))
+    return Atoms(
+        "Pt4",
+        positions=[
+            [a, a, a],
+            [a, -a, -a],
+            [-a, a, -a],
+            [-a, -a, a],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def build_layered_slab(n_per_layer: int = 2, n_layers: int = 3) -> Atoms:
+    """Minimal layered C/N slab for slab-search and dedup-geometry tests."""
+    pos = np.zeros((n_per_layer * n_layers, 3))
+    symbols: list[str] = []
+    for layer in range(n_layers):
+        for j in range(n_per_layer):
+            idx = layer * n_per_layer + j
+            pos[idx, 0] = j * 1.5
+            pos[idx, 2] = float(layer)
+            symbols.append("C" if layer < n_layers - 1 or j == 0 else "N")
+    return Atoms(
+        symbols=symbols,
+        positions=pos,
+        cell=[8, 8, 12],
+        pbc=[True, True, False],
+    )
+
+
+def disconnected_gas_cluster() -> Atoms:
+    """Two isolated Pt atoms far apart — not a single connected component."""
+    return Atoms(
+        "Pt2",
+        positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+
+
+def blmin_for_atoms(atoms: Atoms, ratio: float = 0.7) -> dict[tuple[int, int], float]:
+    """Build a GA ``blmin`` dict for ``atoms`` at the given covalent-radius ratio."""
+    from scgo.initialization.atomic_radii import build_blmin
+
+    return build_blmin(atoms.get_chemical_symbols(), ratio=ratio)
+
+
+def write_minima_db(
+    db_path: Path | str,
+    entries: Sequence[tuple[Atoms, float] | tuple[Atoms, float, dict[str, Any]]],
+    *,
+    stamp: bool = True,
+    final: bool = True,
+    run_id: str | None = None,
+) -> Path:
+    """Write relaxed (and optionally final-marked) minima rows to a stamped SCGO DB."""
+    from ase.db import connect
+
+    from scgo.metadata.atoms import compute_final_id
+    from scgo.metadata.db_stamp import stamp_db
+
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with connect(str(path)) as db:
+        for rank, item in enumerate(entries, start=1):
+            atoms, energy = item[0], float(item[1])
+            extra = dict(item[2]) if len(item) > 2 else {}
+            kvp: dict[str, Any] = {
+                "relaxed": True,
+                "raw_score": -energy,
+                "potential_energy": energy,
+            }
+            if run_id is not None:
+                kvp["run_id"] = run_id
+            if final:
+                kvp["final_unique_minimum"] = True
+                kvp["final_rank"] = rank
+                kvp.setdefault("final_id", compute_final_id(atoms, energy))
+            kvp.update(extra)
+            db.write(atoms, key_value_pairs=kvp)
+    if stamp:
+        stamp_db(path)
+    return path
 
 
 def gas_fixture_atoms(
@@ -1007,7 +1109,6 @@ def assert_supported_cluster_binding(
         use_mic=use_mic,
         mobile_symbols=core_syms_for_vdw or None,
         adsorption_height_min=surface_config.adsorption_height_min,
-        adsorption_height_max=surface_config.adsorption_height_max,
     )
     validation = StructureValidationPolicy(
         allow_cluster_fragmentation=allow_cluster_fragmentation,

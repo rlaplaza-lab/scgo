@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 from ase.constraints import FixConstraint
+from scipy.spatial.distance import pdist
 
 from scgo.constants import (
     DEFAULT_SYMMETRY_TOL,
@@ -185,7 +186,7 @@ def build_point_group_representation(
         )
         return empty_rep, pos.copy()
 
-    if pg == "C1" or (pg == "Kh" and n == 1):
+    if pg == "C1" or (n == 1 and contains_required_point_group("Kh", pg)):
         ops = np.eye(3, dtype=np.float64)[None, :, :]
         perms = np.arange(n, dtype=np.int64)[None, :]
         rep = PointGroupRepresentation(
@@ -280,10 +281,7 @@ def _has_collapsed_orbit(projected: np.ndarray) -> bool:
     """True when >=2 atoms collapse onto virtually identical coordinates."""
     if len(projected) < 2:
         return False
-    diff = projected[:, None, :] - projected[None, :, :]
-    dist_sq = np.sum(diff * diff, axis=2)
-    np.fill_diagonal(dist_sq, np.inf)
-    return bool(np.min(dist_sq) < MIN_ORBIT_SEPARATION_A**2)
+    return bool(np.min(pdist(projected, "sqeuclidean")) < MIN_ORBIT_SEPARATION_A**2)
 
 
 class PointGroupProjection(FixConstraint):

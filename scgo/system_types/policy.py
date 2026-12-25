@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
 from ase import Atoms
 
 from scgo.constants import DEFAULT_ADSORBATE_MOVE_SCALE
@@ -17,7 +16,8 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     normalize_connectivity_factor,
 )
-from scgo.utils.validation import validate_int_bounds
+from scgo.utils.geometry_math import atoms_has_periodic_cell
+from scgo.utils.validation import validate_composition, validate_int_bounds
 
 if TYPE_CHECKING:
     from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
@@ -205,7 +205,7 @@ def resolve_physical_mic(
     ref = surface_config.slab if surface_config is not None else atoms
     if ref is None:
         return False
-    return bool(np.any(ref.pbc) and float(np.linalg.norm(ref.cell.array)) > 0.0)
+    return atoms_has_periodic_cell(ref)
 
 
 def resolve_neb_mic(system_type: SystemType) -> bool:
@@ -310,6 +310,17 @@ def resolve_and_validate_surface_config(
     return resolved
 
 
+def validate_system_composition(
+    composition: Sequence[str],
+    policy: SystemPolicy,
+) -> None:
+    """Validate ``composition`` allowing empty lists on bare slab-as-search-target systems."""
+    validate_composition(
+        composition,
+        allow_empty=policy.slab_is_search_target and not policy.has_adsorbate,
+    )
+
+
 def uses_surface(system_type: SystemType) -> bool:
     return get_system_policy(system_type).uses_surface
 
@@ -329,11 +340,9 @@ CLUSTER_ADSORBATE_SYSTEM_TYPES: frozenset[SystemType] = frozenset(
     {"gas_cluster_adsorbate", "surface_cluster_adsorbate"}
 )
 
-_TARGET_MODE_ALIASES: dict[str, ClusterAdsorbateTargetMode] = {
-    "any": "any",
-    "adsorbate_repositioning": "adsorbate_repositioning",
-    "nanoparticle_restructuring": "nanoparticle_restructuring",
-}
+_VALID_TARGET_MODES: frozenset[str] = frozenset(
+    {"any", "adsorbate_repositioning", "nanoparticle_restructuring"}
+)
 
 
 def normalize_cluster_adsorbate_target_mode(
@@ -349,13 +358,12 @@ def normalize_cluster_adsorbate_target_mode(
             f"{param_name} must be a string or None, got {type(mode).__name__}."
         )
     key = mode.strip().lower()
-    resolved = _TARGET_MODE_ALIASES.get(key)
-    if resolved is None:
+    if key not in _VALID_TARGET_MODES:
         raise SCGOValidationError(
             f"Unsupported {param_name}={mode!r}. Expected one of "
             "['any', 'adsorbate_repositioning', 'nanoparticle_restructuring']."
         )
-    return resolved
+    return key  # type: ignore[return-value]
 
 
 def effective_cluster_adsorbate_target_mode(

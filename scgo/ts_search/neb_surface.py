@@ -825,34 +825,13 @@ def symmetry_anchor_center(
     return slab_pos[anchor_idx].copy()
 
 
-def symmetry_product_rejected(
-    product_energy: float | None,
-    reference_product_energy: float | None,
-    *,
-    used_symmetry_copy: bool,
-) -> bool:
-    """True when a non-identity symmetry copy is non-finite or drifted above ``SYMMETRY_DRIFT_EV``."""
-    try:
-        ensure_symmetry_copy_energy(
-            product_energy,
-            reference_product_energy,
-            used_symmetry_copy=used_symmetry_copy,
-        )
-    except SCGOValidationError:
-        return True
-    return False
-
-
 def ensure_symmetry_copy_energy(
     product_energy: float | None,
     reference_product_energy: float | None,
     *,
     used_symmetry_copy: bool,
 ) -> None:
-    """Raise when a non-identity symmetry copy is not the stored product minimum.
-
-    Uses the same drift limit as :func:`symmetry_product_rejected`
-    (``SYMMETRY_DRIFT_EV``).
+    """Raise when a non-identity symmetry copy drifted above ``SYMMETRY_DRIFT_EV``.
 
     Raises:
         SCGOValidationError: If the drift check fails.

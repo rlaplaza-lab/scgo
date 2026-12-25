@@ -121,6 +121,7 @@ def analyze_positions(
     positions: np.ndarray,
     *,
     tol: float = DEFAULT_SYMMETRY_TOL,
+    compute_representatives: bool = True,
 ) -> ClusterSymmetry:
     """Analyze a bare Cartesian geometry (no slab/adsorbate context)."""
     tol_f = _validate_tol(tol)
@@ -152,7 +153,11 @@ def analyze_positions(
     pg = normalize_point_group(raw_pg) or "C1"
     subgroups = [normalize_point_group(s) or s for s in list(analysis.subgroups)]
     reps: list[int] = []
-    if int(analysis.order) > 0 and pg not in INFINITE_POINT_GROUPS:
+    if (
+        compute_representatives
+        and int(analysis.order) > 0
+        and pg not in INFINITE_POINT_GROUPS
+    ):
         try:
             frag = analysis.fragmentation()
             reps = [int(i) for i in frag.representatives]
@@ -181,6 +186,7 @@ def analyze_cluster_symmetry(
     n_core: int | None = None,
     adsorbate_definition: AdsorbateDefinition | None = None,
     tol: float = DEFAULT_SYMMETRY_TOL,
+    compute_representatives: bool = True,
 ) -> ClusterSymmetry:
     """Run molsymm on the nanoparticle/core slice of ``atoms``."""
     start, end = resolve_core_bounds(
@@ -192,7 +198,12 @@ def analyze_cluster_symmetry(
     core = atoms[start:end]
     zs = _atomic_numbers_from_atoms(core)
     return replace(
-        analyze_positions(zs, core.get_positions(), tol=tol),
+        analyze_positions(
+            zs,
+            core.get_positions(),
+            tol=tol,
+            compute_representatives=compute_representatives,
+        ),
         core_start=start,
     )
 

@@ -17,19 +17,21 @@ from __future__ import annotations
 import atexit
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Literal
 
 import molsymm
 import numpy as np
 from ase import Atoms
+from ase.data import atomic_numbers as _symbol_to_z
 from numpy.random import Generator
 
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
     get_covalent_radius_by_z,
+    mean_covalent_bond_length_from_zs,
     resolve_steric_floor,
 )
 from scgo.initialization.candidate_discovery import (
@@ -39,14 +41,15 @@ from scgo.initialization.candidate_discovery import (
 from scgo.initialization.geometry_helpers import (
     _classify_seed_geometry,
     _clean_seed_atoms,
+    _compute_composition_delta,
     _get_positions_hash,
-    _set_cubic_cell_and_center,
     validate_cluster,
 )
 from scgo.initialization.initialization_config import (
     _MAX_VALID_SEED_COMBINATIONS,
     _SYMMETRY_SEED_SCREEN_LIMIT,
     BLMIN_RATIO_DEFAULT,
+    BOND_REPAIR_INSET,
     CONNECTIVITY_FACTOR,
 )
 from scgo.metadata.atoms import get_tag, set_tags
@@ -65,14 +68,14 @@ from scgo.symmetry.analyze import (
 )
 from scgo.symmetry.assembly import (
     _cached_site_chamber_info,
-    _ensure_assembled_point_group,
     _estimate_wyckoff_plan_count,
+    _finalize_symmetric_atoms,
     _get_or_sample_wyckoff_plans,
     _orbit_radius_hint,
     _sample_wyckoff_au_position,
     _symbols_to_z,
-    _typical_bond,
     _wyckoff_pack_sort_key,
+    _z_reorder_indices,
     pack_affine_symmetric_basis,
 )
 from scgo.symmetry.metadata import TAG_POINT_GROUP, apply_symmetry_tags
@@ -95,6 +98,7 @@ from scgo.system_types.connectivity_factor import (
 )
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
+    perpendicular_unit,
     random_rotation_matrix,
     rotation_matrix_a_to_b,
 )
@@ -151,14 +155,6 @@ class _CottonGroupData:
     ordered_sites: tuple[Any, ...]
     inv_basis: np.ndarray  # (d_inv, 3) orthonormal rows
     has_inversion: bool = False
-
-
-def _subtract_counts(target: Mapping[str, int], used: Mapping[str, int]) -> list[str]:
-    return [
-        el
-        for el in sorted(target)
-        for _ in range(max(0, int(target[el]) - int(used.get(el, 0))))
-    ]
 
 
 def _origin_occupied(positions: np.ndarray, zs: Sequence[int]) -> bool:
@@ -305,18 +301,14 @@ def _sample_site_interior_unit(
     return None
 
 
-def _align_atoms_to_ops(
-    atoms: Atoms,
+def _align_analysis_to_ops(
+    analysis: Any,
     point_group: str,
     target_ops: np.ndarray,
     *,
-    tol: float,
     rng: Generator | None = None,
 ) -> np.ndarray | None:
-    zs = _atomic_numbers_from_atoms(atoms)
-    f_pos = _prepare_molsymm_positions(atoms.get_positions(), len(zs))
     try:
-        analysis = molsymm.analyze(zs, f_pos, primary=float(tol))
         _select_point_group_on_analysis(analysis, point_group)
     except (RuntimeError, SCGOValidationError):
         return None
@@ -331,6 +323,23 @@ def _align_atoms_to_ops(
         if rot is None
         else np.asarray(analysis.frame_xyz, dtype=np.float64) @ rot.T
     )
+
+
+def _align_atoms_to_ops(
+    atoms: Atoms,
+    point_group: str,
+    target_ops: np.ndarray,
+    *,
+    tol: float,
+    rng: Generator | None = None,
+) -> np.ndarray | None:
+    zs = _atomic_numbers_from_atoms(atoms)
+    f_pos = _prepare_molsymm_positions(atoms.get_positions(), len(zs))
+    try:
+        analysis = molsymm.analyze(zs, f_pos, primary=float(tol))
+    except RuntimeError:
+        return None
+    return _align_analysis_to_ops(analysis, point_group, target_ops, rng=rng)
 
 
 def align_seed_to_cotton_frame(
@@ -378,8 +387,7 @@ def _orient_linear_seed_for_stabilizer(
         raw = rng.normal(size=3)
         in_plane = raw - float(np.dot(raw, n_hat)) * n_hat
         if float(np.linalg.norm(in_plane)) < 1e-8:
-            ref = np.array([1.0, 0.0, 0.0] if abs(n_hat[0]) < 0.9 else [0.0, 1.0, 0.0])
-            in_plane = np.cross(n_hat, ref)
+            in_plane = perpendicular_unit(n_hat)
         dirs.append(in_plane / max(float(np.linalg.norm(in_plane)), 1e-12))
         if seed_pg == "Dinfh":
             dirs.append(n_hat)
@@ -421,7 +429,7 @@ def _orient_seed_for_stabilizer(
 
     zs = _atomic_numbers_from_atoms(seed)
     try:
-        sym = analyze_positions(zs, pos, tol=tol)
+        sym = analyze_positions(zs, pos, tol=tol, compute_representatives=False)
     except SCGOValidationError:
         return None
     if sym.point_group in ("Dinfh", "Cinfv"):
@@ -498,49 +506,48 @@ def _finalize_validated_symmetric_seed(
     tol: float,
     steric_floor: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
-    source: str,
     use_known_higher_groups: bool = False,
     verified_sym: ClusterSymmetry | None = None,
 ) -> Atoms | None:
-    """Center, validate clashes/connectivity, verify PG at ``tol``, and stamp tags."""
-    _set_cubic_cell_and_center(atoms, cell_side)
-    reordered = atoms.get_chemical_symbols() != list(composition)
-    validated, ok, _ = validate_cluster(
-        atoms,
-        composition=composition,
-        min_distance_factor=steric_floor,
-        connectivity_factor=connectivity_factor,
-        sort_atoms=True,
-        raise_on_failure=False,
-        source=source,
-    )
-    if not ok:
+    """Reorder, validate clashes/connectivity, center, verify PG at ``tol``, and stamp tags."""
+    symbols = list(composition)
+    raw_zs = _atomic_numbers_from_atoms(atoms)
+    target_zs = _symbols_to_z(symbols)
+    try:
+        perm = _z_reorder_indices(raw_zs, target_zs)
+    except SCGOValidationError:
         return None
-    if verified_sym is not None and not reordered:
-        final_sym = verified_sym
-    else:
-        try:
-            if use_known_higher_groups:
-                final_sym = analyze_cluster_symmetry(validated, tol=tol)
-                if not contains_required_point_group(
-                    final_sym.point_group,
-                    point_group,
-                    detected_subgroups=final_sym.subgroups,
-                    use_known_higher_groups=True,
-                ):
-                    return None
-            else:
-                final_sym = _ensure_assembled_point_group(
-                    _atomic_numbers_from_atoms(validated),
-                    validated,
-                    point_group,
-                    tol=tol,
-                )
-        except SCGOValidationError:
-            return None
-    apply_symmetry_tags(
-        validated, final_sym, target_point_group=point_group, broken=False
-    )
+    xyz = np.asarray(atoms.get_positions(), dtype=np.float64)[perm]
+    sym_in = verified_sym
+    if sym_in is not None and not np.array_equal(perm, np.arange(len(perm))):
+        inv = {int(old): new for new, old in enumerate(perm)}
+        sym_in = replace(
+            sym_in,
+            representative_indices=[
+                inv[r] for r in sym_in.representative_indices if r in inv
+            ],
+            atomic_numbers=target_zs,
+        )
+    try:
+        validated = _finalize_symmetric_atoms(
+            target_zs,
+            symbols,
+            xyz,
+            point_group,
+            cell_side=cell_side,
+            tol=tol,
+            apply_tags=True,
+            clash_factor=steric_floor,
+            connectivity_factor=connectivity_factor,
+            use_known_higher_groups=use_known_higher_groups,
+            verified_sym=sym_in,
+        )
+    except SCGOValidationError:
+        return None
+    source_db = get_tag(atoms, "scgo_source_db")
+    source_run = get_tag(atoms, "scgo_source_run_id")
+    if source_db is not None or source_run is not None:
+        set_tags(validated, scgo_source_db=source_db, scgo_source_run_id=source_run)
     validated.info["scgo_validation_complete"] = True
     return validated
 
@@ -613,7 +620,6 @@ def rescue_exact_seed_for_point_group(
         tol=tol,
         steric_floor=steric_floor,
         connectivity_factor=connectivity_factor,
-        source="exact",
         use_known_higher_groups=use_higher,
         verified_sym=verified_sym,
     )
@@ -711,29 +717,35 @@ def _classify_seed_roles_finite(
 
     pg = gdata.point_group
     clean = _clean_seed_atoms(atoms)
+    zs = _atomic_numbers_from_atoms(clean)
     try:
-        sym = analyze_positions(
-            _atomic_numbers_from_atoms(clean), clean.get_positions(), tol=tol
+        analysis = molsymm.analyze(
+            zs,
+            _prepare_molsymm_positions(clean.get_positions(), len(zs)),
+            primary=float(tol),
         )
-    except SCGOValidationError:
+    except (RuntimeError, SCGOValidationError):
         return []
+    det_pg = normalize_point_group(str(analysis.point_group).strip()) or "C1"
+    det_subs = [normalize_point_group(s) or s for s in list(analysis.subgroups)]
 
     roles_out: list[ScreenedSeedCandidate] = []
-    is_linear = sym.point_group in ("Dinfh", "Cinfv")
+    is_linear = det_pg in ("Dinfh", "Cinfv")
 
     # 1) Centered role (k = 1)
     n_seed = sum(seed_counts.values())
     n_target = sum(target_counts.values())
     size_ok = n_seed <= n_target if allow_exact_centered else n_seed < n_target
     if size_ok and _classify_seed_geometry(clean) in ("planar", "3d"):
+        already_pg = contains_required_point_group(
+            det_pg,
+            pg,
+            detected_subgroups=det_subs,
+            use_known_higher_groups=False,
+        )
         centered_atoms = (
             clean
-            if contains_required_point_group(
-                sym.point_group,
-                pg,
-                detected_subgroups=sym.subgroups,
-                use_known_higher_groups=False,
-            )
+            if already_pg
             else _snap_and_validate_seed(
                 clean,
                 pg,
@@ -744,8 +756,12 @@ def _classify_seed_roles_finite(
             )
         )
         if centered_atoms is not None:
-            aligned = align_seed_to_cotton_frame(centered_atoms, pg, tol=tol)
-            if aligned is not None:
+            cotton_xyz = (
+                _align_analysis_to_ops(analysis, pg, gdata.ops)
+                if already_pg
+                else _align_atoms_to_ops(centered_atoms, pg, gdata.ops, tol=tol)
+            )
+            if cotton_xyz is not None:
                 roles_out.append(
                     ScreenedSeedCandidate(
                         formula=formula,
@@ -755,7 +771,7 @@ def _classify_seed_roles_finite(
                             kind="centered",
                             site_symmetry=pg,
                             multiplicity=1,
-                            occupies_origin=aligned[1],
+                            occupies_origin=_origin_occupied(cotton_xyz, zs),
                         ),
                     )
                 )
@@ -778,15 +794,15 @@ def _classify_seed_roles_finite(
             or (
                 is_linear
                 and contains_required_point_group(
-                    sym.point_group, stab, use_known_higher_groups=True
+                    det_pg, stab, use_known_higher_groups=True
                 )
             )
             or (
                 not is_linear
                 and contains_required_point_group(
-                    sym.point_group,
+                    det_pg,
                     stab,
-                    detected_subgroups=sym.subgroups,
+                    detected_subgroups=det_subs,
                     use_known_higher_groups=False,
                 )
             )
@@ -914,7 +930,7 @@ def screen_sub_candidates_for_point_group(
     for k in keys:
         if _has_feasible_wyckoff_completion(
             gdata,
-            _subtract_counts(target_counts, key_counts[k]),
+            _compute_composition_delta(key_counts[k], target_counts)[0],
             origin_blocked=key_origin[k],
         ):
             valid_plans.append((k,))
@@ -942,7 +958,7 @@ def screen_sub_candidates_for_point_group(
                 c_sum, target_counts
             ) and _has_feasible_wyckoff_completion(
                 gdata,
-                _subtract_counts(target_counts, c_sum),
+                _compute_composition_delta(c_sum, target_counts)[0],
                 origin_blocked=key_origin[k1] or key_origin[k2],
             ):
                 valid_plans.append((k1, k2))
@@ -951,49 +967,6 @@ def screen_sub_candidates_for_point_group(
 
     used = {k for plan in valid_plans for k in plan}
     return {k: buckets[k] for k in used}, valid_plans
-
-
-def _pack_affine_symmetric_components(
-    x_const: np.ndarray,
-    basis: np.ndarray,
-    bounds: list[tuple[float, float]],
-    init_theta: np.ndarray,
-    symbols: list[str],
-    rigid_group_ids: np.ndarray,
-    *,
-    steric_floor: float,
-    cf_norm: NormalizedConnectivityFactor,
-    rng: Generator,
-    max_iter: int = 40,
-    solve_budget: list[int] | None = None,
-) -> np.ndarray | None:
-    """Affine-linear L-BFGS-B packing preserving rigid internal seed bond lengths."""
-    if not bounds:
-        starts: list[np.ndarray] = []
-    else:
-        lo_arr = np.asarray([b[0] for b in bounds], dtype=np.float64)
-        hi_arr = np.asarray([b[1] for b in bounds], dtype=np.float64)
-        starts = [np.clip(init_theta, lo_arr, hi_arr)] + [
-            np.clip(
-                init_theta + rng.normal(scale=0.65, size=len(bounds)), lo_arr, hi_arr
-            )
-            for _ in range(2)
-        ]
-    return pack_affine_symmetric_basis(
-        x_const,
-        basis,
-        bounds,
-        starts,
-        symbols,
-        steric_floor=steric_floor,
-        cf_norm=cf_norm,
-        rigid_group_ids=rigid_group_ids,
-        clash_weight=4.0,
-        allow_uniform_rescale=False,
-        max_iter=max_iter,
-        ftol=1e-8,
-        solve_budget=solve_budget,
-    )
 
 
 _ParamBlock = tuple[int, int, np.ndarray, tuple[float, float], float]
@@ -1290,16 +1263,30 @@ def _pack_and_finalize_blocks(
         bounds.append(bnd)
         init_theta[k] = t_init
 
-    packed = _pack_affine_symmetric_components(
+    if not bounds:
+        starts: list[np.ndarray] = []
+    else:
+        lo_arr = np.asarray([b[0] for b in bounds], dtype=np.float64)
+        hi_arr = np.asarray([b[1] for b in bounds], dtype=np.float64)
+        starts = [np.clip(init_theta, lo_arr, hi_arr)] + [
+            np.clip(
+                init_theta + rng.normal(scale=0.65, size=len(bounds)), lo_arr, hi_arr
+            )
+            for _ in range(2)
+        ]
+    packed = pack_affine_symmetric_basis(
         np.vstack(d_const),
         basis,
         bounds,
-        init_theta,
+        starts,
         d_syms,
-        np.concatenate(d_rigid),
         steric_floor=steric_floor,
         cf_norm=cf_norm,
-        rng=rng,
+        rigid_group_ids=np.concatenate(d_rigid),
+        clash_weight=4.0,
+        allow_uniform_rescale=False,
+        max_iter=40,
+        ftol=1e-8,
         solve_budget=solve_budget,
     )
     if packed is None:
@@ -1313,7 +1300,6 @@ def _pack_and_finalize_blocks(
         tol=tol,
         steric_floor=steric_floor,
         connectivity_factor=connectivity_factor,
-        source="symmetric_seed",
     )
     if validated is None:
         return None
@@ -1355,9 +1341,11 @@ def assemble_symmetric_seeds(
     if not is_composition_subset(used_counts, target_counts):
         return None
 
-    delta_syms = _subtract_counts(target_counts, used_counts)
+    delta_syms = _compute_composition_delta(used_counts, target_counts)[0]
     delta_zs = _symbols_to_z(delta_syms) if delta_syms else []
-    target_nn = _typical_bond(_symbols_to_z(target_composition))
+    target_nn = BOND_REPAIR_INSET * mean_covalent_bond_length_from_zs(
+        _symbols_to_z(target_composition)
+    )
     steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
     cf_norm = normalize_connectivity_factor(connectivity_factor)
     n_total = len(target_composition)
@@ -1381,7 +1369,7 @@ def assemble_symmetric_seeds(
     else:
         delta_plans_all = [None]
 
-    z_to_sym = {int(_symbols_to_z([s])[0]): s for s in set(target_composition)}
+    z_to_sym = {int(_symbol_to_z[s]): s for s in set(target_composition)}
     n_inv = len(gdata.inv_basis)
     solve_budget = [_MAX_SEED_ASSEMBLY_LBFGS_SOLVES]
 
@@ -1506,7 +1494,7 @@ def _iter_pruned_seed_specs(
                 running.get(el, 0) != int(cnt) for el, cnt in target_counts.items()
             ):
                 return
-            delta_syms = _subtract_counts(target_counts, running)
+            delta_syms = _compute_composition_delta(running, target_counts)[0]
             if not _has_feasible_wyckoff_completion(
                 gdata, delta_syms, origin_blocked=any_origin
             ):

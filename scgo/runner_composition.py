@@ -44,12 +44,12 @@ def _parse_lowercase_single_element(comp_str: str) -> list[str] | None:
     count = int(count_str) if count_str else 1
 
     sym = raw[0].upper() + raw[1:]
-    if sym not in atomic_numbers:
+    if atomic_numbers.get(sym, 0) <= 0:
         return None
 
     if len(raw) == 2:
         one_char = raw[0].upper()
-        if one_char in atomic_numbers:
+        if atomic_numbers.get(one_char, 0) > 0:
             tail = raw[1:] + (count_str or "")
             alt_str = one_char + (tail[0].upper() + tail[1:] if tail else "")
             try:
@@ -91,7 +91,7 @@ def parse_composition_arg(comp_str: str) -> list[str]:
         if not parts:
             raise _compact_formula_error(comp_str, "Empty composition string.")
         normalized = [p[0].upper() + p[1:].lower() for p in parts]
-        unknown = [p for p in normalized if p not in atomic_numbers]
+        unknown = [p for p in normalized if atomic_numbers.get(p, 0) <= 0]
         if unknown:
             raise _compact_formula_error(
                 comp_str, f"Unknown element symbol(s) {sorted(set(unknown))!r}."
@@ -108,7 +108,7 @@ def parse_composition_arg(comp_str: str) -> list[str]:
         m = re.fullmatch(r"([a-z]{1,2})(\d+)?", comp_str)
         if m:
             sym = m.group(1)[0].upper() + m.group(1)[1:]
-            if sym not in atomic_numbers:
+            if atomic_numbers.get(sym, 0) <= 0:
                 raise _compact_formula_error(
                     comp_str, f"Unknown element symbol {sym!r}."
                 )
@@ -123,6 +123,11 @@ def parse_composition_arg(comp_str: str) -> list[str]:
         raise _compact_formula_error(comp_str, "Invalid compact formula.") from exc
     if not composition:
         raise _compact_formula_error(comp_str, "Zero atom count is not allowed.")
+    unknown = [s for s in composition if atomic_numbers.get(s, 0) <= 0]
+    if unknown:
+        raise _compact_formula_error(
+            comp_str, f"Unknown element symbol(s) {sorted(set(unknown))!r}."
+        )
     return composition
 
 
@@ -179,6 +184,11 @@ def build_two_element_compositions(
     """Composition list for bimetallic size scans (min_atoms..max_atoms)."""
     validate_element_symbol(element1, label="element1")
     validate_element_symbol(element2, label="element2")
+    if element1 == element2:
+        raise SCGOValidationError(
+            f"element1 and element2 must be distinct (got {element1!r}); "
+            "use build_one_element_compositions for mono-element scans."
+        )
     min_val, max_val = _validate_size_scan_bounds(min_atoms, max_atoms)
     compositions: list[list[str]] = []
     for n_atoms in range(min_val, max_val + 1):

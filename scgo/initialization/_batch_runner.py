@@ -14,8 +14,9 @@ from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
 )
-from scgo.utils.parallel_workers import resolve_n_jobs_for_tasks
+from scgo.utils.parallel_workers import resolve_n_jobs, resolve_n_jobs_for_tasks
 from scgo.utils.phase_logging import format_count_summary
+from scgo.utils.site_counts import record_atoms_site_types
 
 
 def run_indexed_tasks[T, R](
@@ -128,6 +129,42 @@ def validate_fixed_core_symbols(
         raise SCGOValidationError(
             f"{label} symbols {actual} do not match expected core composition {expected}."
         )
+
+
+def default_max_extra_cores(n_structures: int) -> int:
+    """Default extra-core retry budget for core-seeded batch placement."""
+    return max(4, min(32, int(n_structures) * 2))
+
+
+def run_parallel_site_counted_tasks[T](
+    items: Sequence[T],
+    worker: Callable[[int, T, dict[str, int] | None, bool], Atoms | None],
+    *,
+    n_jobs: int | None,
+    batch_site_counts: dict[str, int] | None = None,
+    thread_name_prefix: str = "scgo_init",
+    failure_context: str = "complete task(s)",
+) -> list[Atoms | None]:
+    """Run indexed ``Atoms`` tasks with thread-safe ``batch_site_counts`` aggregation."""
+    eff_jobs = resolve_n_jobs(n_jobs)
+    record_in_worker = eff_jobs == 1
+    worker_sc = (
+        dict(batch_site_counts)
+        if (not record_in_worker and batch_site_counts is not None)
+        else batch_site_counts
+    )
+    results = run_indexed_tasks(
+        items,
+        lambda idx, item: worker(idx, item, worker_sc, record_in_worker),
+        n_jobs=eff_jobs,
+        thread_name_prefix=thread_name_prefix,
+        failure_context=failure_context,
+    )
+    if not record_in_worker and batch_site_counts is not None:
+        for item in results:
+            if item is not None:
+                record_atoms_site_types(batch_site_counts, item)
+    return results
 
 
 def emit_site_init_diagnostics(

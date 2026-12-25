@@ -6,7 +6,6 @@ import inspect
 from typing import Any
 
 import pytest
-from ase.build import fcc111
 
 import scgo.param_presets as param_presets_module
 from scgo.constants import DEFAULT_NEB_TANGENT_METHOD, SURFACE_GA_MIN_LOCAL_RELAX_STEPS
@@ -30,17 +29,18 @@ from scgo.system_types import SYSTEM_TYPE_POLICIES, SystemType, get_system_polic
 from scgo.utils.run_helpers import initialize_ts_params, prepare_algorithm_kwargs
 from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 from tests.constants import TS_FMAX_CONVERGED
+from tests.helpers import make_pt111_surface_config
 
 
 def _surface_config_for_test(*, slab_target: bool = False) -> SurfaceSystemConfig:
-    layers = 2 if slab_target else 1
-    slab = fcc111("Pt", size=(2, 2, layers), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
     if slab_target:
-        return SurfaceSystemConfig(
-            slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+        return make_pt111_surface_config(
+            size=(2, 2, 2),
+            pbc=True,
+            fix_all_slab_atoms=False,
+            n_relax_top_slab_layers=1,
         )
-    return SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    return make_pt111_surface_config(size=(2, 2, 1), pbc=True, fix_all_slab_atoms=True)
 
 
 def _ts_search_params_for(system_type: SystemType) -> dict[str, Any]:
@@ -203,12 +203,8 @@ def test_ts_defaults_expose_promoted_thresholds() -> None:
 
 
 def test_ts_search_params_allow_cluster_fragmentation_for_surface_regimes() -> None:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
-    cfg_slab_search = SurfaceSystemConfig(
-        slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
-    )
+    cfg = make_pt111_surface_config(size=(2, 2, 2), pbc=True, fix_all_slab_atoms=True)
+    cfg_slab_search = _surface_config_for_test(slab_target=True)
     assert (
         get_ts_search_params(system_type="gas_cluster")["allow_cluster_fragmentation"]
         is False
@@ -292,9 +288,7 @@ def test_adsorbate_ts_presets_enable_climb_and_mismatch_gate() -> None:
     assert bare["pair_core_rms_max"] is None
     assert bare["pair_score_w_core"] == pytest.approx(0.0)
 
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    cfg = _surface_config_for_test()
     surf = get_ts_search_params(
         system_type="surface_cluster_adsorbate", surface_config=cfg
     )
@@ -313,11 +307,7 @@ def test_adsorbate_ts_presets_enable_climb_and_mismatch_gate() -> None:
     assert surf["pair_score_gap_center"] == "auto"
     assert surf["neb_surface_cell_remap"] is True
 
-    slab2 = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab2.pbc = [True, True, True]
-    cfg_slab_ads = SurfaceSystemConfig(
-        slab=slab2, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
-    )
+    cfg_slab_ads = _surface_config_for_test(slab_target=True)
     bare_ads = get_ts_search_params(
         system_type="surface_adsorbate", surface_config=cfg_slab_ads
     )
@@ -376,9 +366,7 @@ def test_ts_search_params_allow_overrides(_stub_mace_torchsim: None) -> None:
 def test_ts_search_params_embed_surface_config_for_surface_systems(
     _stub_mace_torchsim: None,
 ) -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    cfg = _surface_config_for_test()
     ts = get_ts_search_params(system_type="surface_cluster", surface_config=cfg)
     assert ts["surface_config"] is cfg
     kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="surface_cluster")
@@ -401,9 +389,7 @@ def test_coerce_ts_requires_valid_system_type() -> None:
 
 
 def test_ts_search_surface_regime_mic_and_fmax(_stub_mace_torchsim: None) -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    cfg = _surface_config_for_test()
     ts = get_ts_search_params(system_type="surface_cluster", surface_config=cfg)
     assert ts["neb_interpolation_mic"] is True
     assert ts["neb_n_images"] == "auto"
@@ -589,9 +575,7 @@ def test_production_style_mace_go_ts_surface_has_surface_config(
         "scgo.param_presets.get_torchsim_ga_params",
         _fake_torchsim_go,
     )
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    cfg = _surface_config_for_test()
     go_params, ts_params = _build_mace_go_ts_like_runner(
         7,
         niter=8,
@@ -858,8 +842,7 @@ def test_missing_or_empty_calculator_raises_validation_error() -> None:
 
 
 def test_surface_config_rejected_on_non_surface_system_type() -> None:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    sc = SurfaceSystemConfig(slab=slab, name="pt111")
+    sc = make_pt111_surface_config(size=(2, 2, 2), name="pt111")
     with pytest.raises(SCGOValidationError, match="does not allow surface_config"):
         coerce_ts_params_to_runner_kwargs(
             _gas_emt_ts_params(), system_type="gas_cluster", surface_config=sc

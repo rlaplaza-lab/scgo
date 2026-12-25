@@ -71,27 +71,15 @@ def test_try_extract_torchsim_model_from_mace_calculator() -> None:
 @pytest.mark.requires_mace
 def test_torchsim_basic_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test basic TorchSimBatchRelaxer initialization without downloading weights."""
-    import torch
-    from torch_sim.models.interface import ModelInterface, SumModel
+    from torch_sim.models.interface import SumModel
 
+    from scgo.calculators import torchsim_models as tm
     from scgo.calculators.dispersion import R2SCAN_D3BJ_A1
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
-    class _DummyMace(ModelInterface):  # type: ignore[misc]
-        def __init__(self) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float64
-            self._compute_stress = False
-            self._compute_forces = True
-
-        def forward(self, state: Any, **kwargs: Any) -> dict[str, Any]:
-            _ = kwargs
-            return {"energy": torch.zeros(state.n_systems)}
-
-    from scgo.calculators import torchsim_models as tm
-
-    monkeypatch.setattr(tm, "load_default_mace_model", lambda *_a, **_k: _DummyMace())
+    monkeypatch.setattr(
+        tm, "load_default_mace_model", lambda *_a, **_k: _make_zero_model()
+    )
 
     relaxer = TorchSimBatchRelaxer(
         device="cpu",
@@ -122,40 +110,61 @@ class _StubModel:
 
 
 class _StubBatcher:
-    """Minimal autobatcher stub tracking ``max_memory_scaler``."""
-
     def __init__(self, max_memory_scaler: float | None = None) -> None:
         self.max_memory_scaler = max_memory_scaler
 
 
-class _SingleAtomFakeState:
-    """Minimal single-H ``SimState`` stand-in for ``ts.optimize`` tests."""
-
-    def __init__(self, energy: float = 1.0) -> None:
+class _FakeState:
+    def __init__(
+        self,
+        energy: Any = 1.0,
+        *,
+        atoms: list[Any] | None = None,
+        forces: Any = None,
+        system_extras: dict[str, Any] | None = None,
+    ) -> None:
         import torch
 
-        self.energy = torch.tensor([energy])
+        self.energy = (
+            energy
+            if isinstance(energy, torch.Tensor)
+            else torch.tensor([float(energy)])
+        )
+        self._atoms = atoms
+        if forces is not None:
+            self.forces = forces
+        if system_extras is not None:
+            self.system_extras = system_extras
 
-    @staticmethod
-    def to_atoms() -> list[Any]:
+    def to_atoms(self) -> list[Any]:
         from ase import Atoms
 
-        return [Atoms("H", positions=[[0.0, 0.0, 0.0]])]
+        return (
+            [a.copy() for a in self._atoms]
+            if self._atoms is not None
+            else [Atoms("H", positions=[[0.0, 0.0, 0.0]])]
+        )
 
 
-class _StaticFakeTS:
-    """Minimal ``torch_sim`` module stand-in for ``steps=0`` static-path tests."""
-
+class _FakeTS:
     def __init__(
         self,
         *,
+        on_optimize: Any = None,
+        on_static: Any = None,
+        forbid_optimize: bool = False,
+        assert_no_optimizer: bool = False,
         captured: dict[str, Any] | None = None,
         calls: dict[str, int] | None = None,
-        assert_no_optimizer: bool = False,
     ) -> None:
-        self._captured = captured
-        self._calls = calls
+        self._on_optimize, self._on_static = on_optimize, on_static
+        self._forbid_optimize = forbid_optimize
         self._assert_no_optimizer = assert_no_optimizer
+        self._captured, self._calls = captured, calls
+
+    @staticmethod
+    def generate_force_convergence_fn(**_kwargs: Any) -> Any:
+        return None
 
     def static(self, **kwargs: Any) -> list[dict[str, Any]]:
         import torch
@@ -166,24 +175,104 @@ class _StaticFakeTS:
             assert "optimizer" not in kwargs
         if self._captured is not None:
             self._captured["autobatcher"] = kwargs["autobatcher"]
-        n = len(kwargs["system"]) if isinstance(kwargs["system"], list) else 1
+        if self._on_static is not None:
+            return self._on_static(kwargs)
+        items = (
+            kwargs["system"]
+            if isinstance(kwargs["system"], list)
+            else [kwargs["system"]]
+        )
         return [
             {
                 "potential_energy": torch.tensor([1.5]),
-                "forces": torch.zeros((1, 3)),
+                "forces": torch.zeros((len(it) if hasattr(it, "__len__") else 1, 3)),
             }
-            for _ in range(n)
+            for it in items
         ]
 
     def optimize(self, **kwargs: Any) -> Any:
-        _ = kwargs
         if self._calls is not None:
             self._calls["optimize"] = self._calls.get("optimize", 0) + 1
-        raise AssertionError("optimize must not be used for steps=0")
+        if self._forbid_optimize:
+            raise AssertionError("optimize must not be used for steps=0")
+        return self._on_optimize(kwargs) if self._on_optimize else _FakeState()
 
     def initialize_state(self, *args: Any, **kwargs: Any) -> Any:
-        _ = (args, kwargs)
         raise AssertionError("unused in this stub path")
+
+
+def _make_fake_mace_model_cls(*, cast_in_place: bool = False) -> type[Any]:
+    class _FakeMaceModel:
+        def __init__(
+            self,
+            *,
+            model: Any,
+            device: Any,
+            dtype: Any,
+            compute_forces: bool,
+            compute_stress: bool,
+        ) -> None:
+            self.model = model.to(dtype=dtype) if cast_in_place else model
+            self.device, self.dtype = device, dtype
+            self.compute_forces, self.compute_stress = compute_forces, compute_stress
+
+    return _FakeMaceModel
+
+
+def _make_zero_model(*, dtype: Any = None) -> Any:
+    import torch
+    from torch_sim.models.interface import ModelInterface
+
+    dt = torch.float64 if dtype is None else dtype
+
+    class _ZeroModel(ModelInterface):
+        def __init__(self) -> None:
+            super().__init__()
+            self._device, self._dtype = torch.device("cpu"), dt
+            self._compute_forces, self._compute_stress = True, False
+
+        def forward(self, state: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "energy": torch.zeros(state.n_systems, dtype=self._dtype),
+                "forces": torch.zeros_like(state.positions, dtype=self._dtype),
+            }
+
+    return _ZeroModel()
+
+
+def _patch_bare_relaxer_env(
+    monkeypatch: pytest.MonkeyPatch,
+    relaxer: Any,
+    fake_ts: Any,
+    *,
+    disable_metatomic: bool = True,
+) -> None:
+    relaxer._ts = fake_ts
+    monkeypatch.setattr(
+        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
+        lambda *_a, **_k: None,
+    )
+    if disable_metatomic:
+        monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
+
+
+def _patch_fake_cuda_vram(
+    monkeypatch: pytest.MonkeyPatch, sim_state: dict[str, int], *, free_bytes_fn: Any
+) -> None:
+    import torch
+
+    for attr, fn in (
+        ("is_available", lambda: True),
+        ("synchronize", lambda *_a, **_k: None),
+        ("empty_cache", lambda: None),
+        ("memory_allocated", lambda *_a, **_k: 0),
+        ("memory_reserved", lambda *_a, **_k: 0),
+        ("reset_peak_memory_stats", lambda *_a, **_k: None),
+        ("max_memory_allocated", lambda *_a, **_k: sim_state["peak_bytes"]),
+        ("max_memory_reserved", lambda *_a, **_k: sim_state["peak_bytes"]),
+        ("mem_get_info", free_bytes_fn),
+    ):
+        monkeypatch.setattr(torch.cuda, attr, fn)
 
 
 def test_torchsim_optimizer_kwargs_flatten_into_runner_kwargs() -> None:
@@ -422,22 +511,13 @@ def test_torchsim_vram_calibrator_scales_to_datacenter_vram_and_backs_off(
             "forces": torch.zeros((st.n_atoms, 3)),
         }
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *_a, **_k: 0)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a, **_k: 0)
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        torch.cuda, "max_memory_allocated", lambda *_a, **_k: sim_state["peak_bytes"]
-    )
-    monkeypatch.setattr(
-        torch.cuda, "max_memory_reserved", lambda *_a, **_k: sim_state["peak_bytes"]
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "mem_get_info",
-        lambda *_a, **_k: (sim_state["free_bytes"], sim_state["free_bytes"]),
+    _patch_fake_cuda_vram(
+        monkeypatch,
+        sim_state,
+        free_bytes_fn=lambda *_a, **_k: (
+            sim_state["free_bytes"],
+            sim_state["free_bytes"],
+        ),
     )
 
     from scgo.calculators.torchsim_autobatch import calibrate_vram_with_meta
@@ -475,10 +555,7 @@ def test_torchsim_vram_calibrator_scales_to_datacenter_vram_and_backs_off(
     assert scaler_backed_off == pytest.approx(12_800.0)
 
     # Runtime scaler backoff steps down active batchers by 0.82x.
-    class _DummyBatcher:
-        max_memory_scaler = 10_000.0
-
-    relaxer._optimize_batcher = _DummyBatcher()  # type: ignore[assignment]
+    relaxer._optimize_batcher = _StubBatcher(10_000.0)  # type: ignore[assignment]
     relaxer._get_neb_vram_state().max_memory_scaler = 5_000.0
     assert relaxer._backoff_batcher_scalers(0.82) is True
     assert relaxer._optimize_batcher.max_memory_scaler == pytest.approx(8_200.0)
@@ -554,13 +631,10 @@ def test_single_point_autobatcher_routing(
     relaxer = _make_bare_relaxer(device=device)
     fake_binning = object() if with_static_batcher else None
     captured: dict[str, Any] = {}
-    relaxer._ts = _StaticFakeTS(captured=captured)
     relaxer._static_batcher = fake_binning
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    _patch_bare_relaxer_env(
+        monkeypatch, relaxer, _FakeTS(captured=captured, forbid_optimize=True)
     )
-    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
 
     relaxer.relax_batch([Atoms("H", positions=[[0.0, 0.0, 0.0]])], steps=0)
     assert captured["autobatcher"] is (fake_binning if with_static_batcher else False)
@@ -634,41 +708,6 @@ def test_build_torchsim_relaxer_uma_suppresses_warning_only_for_nitro_skip(
 
     from scgo.calculators.torchsim_helpers import build_torchsim_relaxer
 
-    for settings in ("default", SimpleNamespace(merge_mole=True)):
-        calc = SimpleNamespace(
-            model_name="uma-s-1p2",
-            task_name="oc25",
-            device="cpu",
-            inference_settings=settings,
-        )
-        caplog.clear()
-        with (
-            patch(
-                "scgo.utils.torchsim_policy.is_uma_like_calculator",
-                return_value=True,
-            ),
-            patch(
-                "scgo.calculators.uma_helpers.try_extract_torchsim_model_from_uma_calculator",
-                return_value=None,
-            ),
-            patch(
-                "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
-                side_effect=lambda **kw: MagicMock(**kw),
-            ),
-            caplog.at_level(
-                logging.WARNING, logger="scgo.calculators.torchsim_helpers"
-            ),
-        ):
-            build_torchsim_relaxer(calc, fmax=0.05, max_steps=10, expected_max_atoms=32)
-        assert "Could not extract live FairChem predictor" not in caplog.text
-
-    broken_batch_calc = SimpleNamespace(
-        model_name="uma-s-1p2",
-        task_name="oc25",
-        device="cpu",
-        inference_settings="batch",
-    )
-    caplog.clear()
     with (
         patch("scgo.utils.torchsim_policy.is_uma_like_calculator", return_value=True),
         patch(
@@ -681,10 +720,22 @@ def test_build_torchsim_relaxer_uma_suppresses_warning_only_for_nitro_skip(
         ),
         caplog.at_level(logging.WARNING, logger="scgo.calculators.torchsim_helpers"),
     ):
-        build_torchsim_relaxer(
-            broken_batch_calc, fmax=0.05, max_steps=10, expected_max_atoms=32
-        )
-    assert "Could not extract live FairChem predictor" in caplog.text
+        for settings, expect_warn in (
+            ("default", False),
+            (SimpleNamespace(merge_mole=True), False),
+            ("batch", True),
+        ):
+            caplog.clear()
+            calc = SimpleNamespace(
+                model_name="uma-s-1p2",
+                task_name="oc25",
+                device="cpu",
+                inference_settings=settings,
+            )
+            build_torchsim_relaxer(calc, fmax=0.05, max_steps=10, expected_max_atoms=32)
+            assert (
+                "Could not extract live FairChem predictor" in caplog.text
+            ) is expect_warn
 
 
 def test_build_torchsim_relaxer_mace_preserves_dispersion_and_device() -> None:
@@ -701,8 +752,6 @@ def test_build_torchsim_relaxer_mace_preserves_dispersion_and_device() -> None:
         captured.update(kwargs)
         return MagicMock(**kwargs)
 
-    # Raw MACECalculator has no dispersion_xc attribute -> keeps matpes r2scan default.
-    raw_calc = SimpleNamespace(model_name="mace_matpes_0", device="cpu")
     with (
         patch("scgo.utils.torchsim_policy.is_uma_like_calculator", return_value=False),
         patch("scgo.utils.torchsim_policy.is_upet_like_calculator", return_value=False),
@@ -716,31 +765,26 @@ def test_build_torchsim_relaxer_mace_preserves_dispersion_and_device() -> None:
             side_effect=_fake_relaxer,
         ),
     ):
-        build_torchsim_relaxer(raw_calc, fmax=0.05, max_steps=20, expected_max_atoms=50)
-    assert captured["device"] == "cpu"
-    assert captured["dispersion_xc"] == "r2scan"
-
-    # SCGO MACE with explicit dispersion_xc=None propagates None.
-    scgo_calc = SimpleNamespace(
-        model_name="mace_matpes_0", device="cpu", dispersion_xc=None
-    )
-    with (
-        patch("scgo.utils.torchsim_policy.is_uma_like_calculator", return_value=False),
-        patch("scgo.utils.torchsim_policy.is_upet_like_calculator", return_value=False),
-        patch("scgo.utils.torchsim_policy.is_mace_like_calculator", return_value=True),
-        patch(
-            "scgo.calculators.mace_helpers.try_extract_torchsim_model_from_mace_calculator",
-            return_value=None,
-        ),
-        patch(
-            "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer",
-            side_effect=_fake_relaxer,
-        ),
-    ):
+        # Raw MACECalculator has no dispersion_xc attribute -> keeps matpes r2scan default.
         build_torchsim_relaxer(
-            scgo_calc, fmax=0.05, max_steps=20, expected_max_atoms=50
+            SimpleNamespace(model_name="mace_matpes_0", device="cpu"),
+            fmax=0.05,
+            max_steps=20,
+            expected_max_atoms=50,
         )
-    assert captured["dispersion_xc"] is None
+        assert captured["device"] == "cpu"
+        assert captured["dispersion_xc"] == "r2scan"
+
+        # SCGO MACE with explicit dispersion_xc=None propagates None.
+        build_torchsim_relaxer(
+            SimpleNamespace(
+                model_name="mace_matpes_0", device="cpu", dispersion_xc=None
+            ),
+            fmax=0.05,
+            max_steps=20,
+            expected_max_atoms=50,
+        )
+        assert captured["dispersion_xc"] is None
 
 
 def test_load_fairchem_for_relaxer_validates_uma_task() -> None:
@@ -786,32 +830,15 @@ def test_ensure_torchsim_mace_wrapper_does_not_upcast_shared_module(
 
     from scgo.calculators.torchsim_models import ensure_torchsim_mace_wrapper
 
-    class _FakeMaceModel:
-        """Mirrors ``MaceModel``: casts the module it is given, in place."""
-
-        def __init__(
-            self,
-            *,
-            model: Any,
-            device: Any,
-            dtype: Any,
-            compute_forces: bool,
-            compute_stress: bool,
-        ) -> None:
-            self.model = model.to(dtype=dtype)
-            self.device = device
-            self.dtype = dtype
-            self.compute_forces = compute_forces
-            self.compute_stress = compute_stress
-
-    monkeypatch.setattr(ts_mace, "MaceModel", _FakeMaceModel)
+    fake_cls = _make_fake_mace_model_cls(cast_in_place=True)
+    monkeypatch.setattr(ts_mace, "MaceModel", fake_cls)
 
     source = _make_fake_mace_module()
     assert next(source.parameters()).dtype == torch.float32
 
     wrapper = ensure_torchsim_mace_wrapper(source, torch.device("cpu"), torch.float64)
 
-    assert isinstance(wrapper, _FakeMaceModel)
+    assert isinstance(wrapper, fake_cls)
     assert next(wrapper.model.parameters()).dtype == torch.float64
     # The shared ASE calculator module must keep its own precision.
     assert next(source.parameters()).dtype == torch.float32
@@ -830,23 +857,8 @@ def test_ensure_torchsim_mace_wrapper_falls_back_when_deepcopy_fails(
 
     from scgo.calculators.torchsim_models import ensure_torchsim_mace_wrapper
 
-    class _FakeMaceModel:
-        def __init__(
-            self,
-            *,
-            model: Any,
-            device: Any,
-            dtype: Any,
-            compute_forces: bool,
-            compute_stress: bool,
-        ) -> None:
-            self.model = model
-            self.device = device
-            self.dtype = dtype
-            self.compute_forces = compute_forces
-            self.compute_stress = compute_stress
-
-    monkeypatch.setattr(ts_mace, "MaceModel", _FakeMaceModel)
+    fake_cls = _make_fake_mace_model_cls(cast_in_place=False)
+    monkeypatch.setattr(ts_mace, "MaceModel", fake_cls)
 
     def _boom(_obj: Any, _memo: Any = None) -> Any:
         raise TypeError("cannot deepcopy this module")
@@ -871,7 +883,7 @@ def test_ensure_torchsim_mace_wrapper_falls_back_when_deepcopy_fails(
         wrapper_match: Any = ensure_torchsim_mace_wrapper(
             source, torch.device("cpu"), torch.float32
         )
-    assert isinstance(wrapper_match, _FakeMaceModel)
+    assert isinstance(wrapper_match, fake_cls)
     assert wrapper_match.model is source
     assert any("deep-copy" in rec.message for rec in caplog.records)
 
@@ -907,15 +919,15 @@ def test_relaxer_max_steps_is_resolved_at_call_time(
 
     captured: list[dict[str, Any]] = []
 
-    class _FakeTS:
-        def optimize(self, **kwargs: Any) -> _SingleAtomFakeState:
-            captured.append(kwargs)
-            return _SingleAtomFakeState(energy=1.25)
+    def _capture(kw: dict[str, Any]) -> _FakeState:
+        captured.append(kw)
+        return _FakeState(energy=1.25)
 
-    relaxer._ts = _FakeTS()  # type: ignore[assignment]
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(on_optimize=_capture),
+        disable_metatomic=False,
     )
 
     atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
@@ -965,34 +977,21 @@ def test_relax_batch_preserves_tags_constraints_and_info(
     inputs = [_make_input(0.0), _make_input(0.1)]
 
     relaxer = _make_bare_relaxer(device="cpu", max_steps=1)
-
-    class _FakeState:
-        energy = torch.tensor([-1.0, -2.0])
-        forces = torch.zeros((4, 3))
-
-        @staticmethod
-        def to_atoms() -> list[Atoms]:
-            # ``SimState.to_atoms`` returns bare Atoms: no tags, no constraints,
-            # no info.
-            return [
-                Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.7]])
-                for _ in range(2)
-            ]
-
-    class _FakeTS:
-        @staticmethod
-        def generate_force_convergence_fn(**_kwargs: Any) -> Any:
-            return None
-
-        def optimize(self, **_kwargs: Any) -> _FakeState:
-            return _FakeState()
-
-    relaxer._ts = _FakeTS()
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    # ``SimState.to_atoms`` returns bare Atoms: no tags, no constraints, no info.
+    bare_out = [
+        Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.7]]) for _ in range(2)
+    ]
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(
+            on_optimize=lambda _kw: _FakeState(
+                torch.tensor([-1.0, -2.0]),
+                atoms=bare_out,
+                forces=torch.zeros((4, 3)),
+            )
+        ),
     )
-    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
 
     results = relaxer.relax_batch(inputs, steps=1)
     assert len(results) == 2
@@ -1028,12 +1027,11 @@ def test_relax_batch_steps_zero_routes_to_static(
     )
 
     calls = {"static": 0, "optimize": 0}
-    relaxer._ts = _StaticFakeTS(calls=calls, assert_no_optimizer=True)
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(calls=calls, forbid_optimize=True, assert_no_optimizer=True),
     )
-    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
 
     atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
     results = relaxer.relax_batch([atoms], steps=0)
@@ -1115,35 +1113,29 @@ def test_relax_batch_retries_on_max_metric_sticky_scaler(
         "than max_metric 605.0, please set a larger max_metric"
     )
 
-    class _FakeTS:
-        def optimize(self, **kwargs: Any) -> _SingleAtomFakeState:
-            _ = kwargs
-            calls["count"] += 1
-            if calls["count"] == 1:
-                raise ValueError(max_metric_err)
-            return _SingleAtomFakeState(energy=1.0)
+    def _fail_once_opt(_kw: dict[str, Any]) -> _FakeState:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise ValueError(max_metric_err)
+        return _FakeState(energy=1.0)
 
-        def static(self, **kwargs: Any) -> list[dict[str, Any]]:
-            calls["count"] += 1
-            if calls["count"] == 1:
-                raise ValueError(max_metric_err)
-            n = len(kwargs["system"]) if isinstance(kwargs["system"], list) else 1
-            return [
-                {
-                    "potential_energy": torch.tensor([1.5]),
-                    "forces": torch.zeros((1, 3)),
-                }
-                for _ in range(n)
-            ]
+    def _fail_once_static(kw: dict[str, Any]) -> list[dict[str, Any]]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise ValueError(max_metric_err)
+        n = len(kw["system"]) if isinstance(kw["system"], list) else 1
+        return [
+            {"potential_energy": torch.tensor([1.5]), "forces": torch.zeros((1, 3))}
+            for _ in range(n)
+        ]
 
-    relaxer._ts = _FakeTS()
     relaxer._optimize_batcher = _StubBatcher(605.0)
     relaxer._static_batcher = _StubBatcher(605.0)
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(on_optimize=_fail_once_opt, on_static=_fail_once_static),
     )
-    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
 
     releases: list[str] = []
     oom_seen: list[BaseException] = []
@@ -1175,7 +1167,9 @@ def test_relax_batch_retries_on_max_metric_sticky_scaler(
     assert relaxer.max_memory_scaler is None
 
 
-def _make_lj_relaxer(max_steps: int = 10, force_tol: float = 0.05) -> Any:
+def _make_lj_relaxer(
+    max_steps: int = 10, force_tol: float = 0.05, *, model_kind: str = "mace"
+) -> Any:
     """CPU TorchSim relaxer backed by the built-in LennardJonesModel (no weights)."""
     import torch
     from torch_sim.models.lennard_jones import LennardJonesModel
@@ -1192,7 +1186,7 @@ def _make_lj_relaxer(max_steps: int = 10, force_tol: float = 0.05) -> Any:
     )
     return TorchSimBatchRelaxer(
         model=model,
-        model_kind="mace",
+        model_kind=model_kind,
         device=torch.device("cpu"),
         force_tol=force_tol,
         max_steps=max_steps,
@@ -1222,28 +1216,10 @@ def test_torchsim_fixbondlengths_preserved_during_relaxation() -> None:
 
 def test_torchsim_fixbondlengths_survives_upet_zeroed_slab_cell() -> None:
     """UPET cell prep zeros vacuum; FIRE + FixBondLengths must still relax."""
-    import torch
     from ase import Atoms
     from ase.constraints import FixBondLengths
-    from torch_sim.models.lennard_jones import LennardJonesModel
 
-    from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
-
-    model = LennardJonesModel(
-        sigma=3.405,
-        epsilon=0.0104,
-        cutoff=8.5,
-        device=torch.device("cpu"),
-        compute_forces=True,
-        compute_stress=False,
-    )
-    relaxer = TorchSimBatchRelaxer(
-        model=model,
-        model_kind="upet",
-        device=torch.device("cpu"),
-        force_tol=0.05,
-        max_steps=10,
-    )
+    relaxer = _make_lj_relaxer(max_steps=10, model_kind="upet")
 
     init_length = 0.96
     atoms = Atoms(
@@ -1430,36 +1406,25 @@ def test_autobatcher_memory_estimation_prints_suppressed_with_summary(
         _runner_kwargs={"max_steps": 10},
     )
 
-    class _FakeTS:
-        def optimize(self, **kwargs: Any) -> _SingleAtomFakeState:
-            _ = kwargs
-            print(
-                "Model Memory Estimation: Running forward pass on state with 1 atoms."
-            )
-            relaxer._optimize_batcher.max_memory_scaler = 42.5
-            return _SingleAtomFakeState(energy=1.0)
+    def _opt_print(_kw: dict[str, Any]) -> _FakeState:
+        print("Model Memory Estimation: Running forward pass on state with 1 atoms.")
+        relaxer._optimize_batcher.max_memory_scaler = 42.5
+        return _FakeState(energy=1.0)
 
-        def static(self, **kwargs: Any) -> list[dict[str, Any]]:
-            _ = kwargs
-            print(
-                "Model Memory Estimation: Running forward pass on state with 1 atoms."
-            )
-            relaxer._static_batcher.max_memory_scaler = 18.0
-            return [
-                {
-                    "potential_energy": torch.tensor([1.5]),
-                    "forces": torch.zeros((1, 3)),
-                }
-            ]
+    def _static_print(_kw: dict[str, Any]) -> list[dict[str, Any]]:
+        print("Model Memory Estimation: Running forward pass on state with 1 atoms.")
+        relaxer._static_batcher.max_memory_scaler = 18.0
+        return [
+            {"potential_energy": torch.tensor([1.5]), "forces": torch.zeros((1, 3))}
+        ]
 
-    relaxer._ts = _FakeTS()
     relaxer._optimize_batcher = _StubBatcher(None)
     relaxer._static_batcher = _StubBatcher(None)
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(on_optimize=_opt_print, on_static=_static_print),
     )
-    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
     monkeypatch.setattr(
         "scgo.calculators.torchsim_helpers.release_gpu_memory",
         lambda **_k: "before -> after",
@@ -1595,21 +1560,14 @@ def test_optimize_warp_oom_retries_after_one_release(
 
     events: list[str] = []
 
-    class _FakeTS:
-        def optimize(self, **kwargs: Any) -> _SingleAtomFakeState:
-            _ = kwargs
-            events.append("optimize")
-            if events.count("optimize") == 1:
-                raise RuntimeError("Failed to allocate 108 bytes on device 'cuda:0'")
-            return _SingleAtomFakeState(energy=1.0)
+    def _oom_once_opt(_kw: dict[str, Any]) -> _FakeState:
+        events.append("optimize")
+        if events.count("optimize") == 1:
+            raise RuntimeError("Failed to allocate 108 bytes on device 'cuda:0'")
+        return _FakeState(energy=1.0)
 
-    relaxer._ts = _FakeTS()
     relaxer._optimize_batcher = _StubBatcher(10.0)
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
-    )
-    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
+    _patch_bare_relaxer_env(monkeypatch, relaxer, _FakeTS(on_optimize=_oom_once_opt))
 
     def _release(logger: Any = None) -> str:
         _ = logger
@@ -1682,22 +1640,11 @@ def test_relax_batch_handles_zero_dim_scalar_energy_tensor(
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
     relaxer = TorchSimBatchRelaxer(device="cpu", model=_StubModel(), max_steps=1)
-
-    class _ScalarState:
-        energy = torch.tensor(-3.25)
-
-        @staticmethod
-        def to_atoms() -> list[Atoms]:
-            return [Atoms("H", positions=[[0.0, 0.0, 0.0]])]
-
-    class _FakeTS:
-        def optimize(self, **_kwargs: Any) -> _ScalarState:
-            return _ScalarState()
-
-    relaxer._ts = _FakeTS()  # type: ignore[assignment]
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(on_optimize=lambda _kw: _FakeState(torch.tensor(-3.25))),
+        disable_metatomic=False,
     )
     out = relaxer.relax_batch([Atoms("H", positions=[[0.0, 0.0, 0.0]])], steps=1)
     assert len(out) == 1
@@ -1790,7 +1737,6 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     import numpy as np
     import torch
     from ase import Atoms
-    from torch_sim.models.interface import ModelInterface
 
     import scgo.calculators.uma_helpers as uma_mod
     import scgo.calculators.upet_helpers as upet_mod
@@ -1798,30 +1744,16 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
 
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
     eye6 = np.eye(6, dtype=np.float64)
-
-    class _PlainCustomModel(ModelInterface):
-        def __init__(self) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float64
-            self._compute_forces = True
-            self._compute_stress = False
-
-        def forward(self, state: Any, **_kwargs: Any) -> dict[str, Any]:
-            n_sys = state.n_systems
-            return {
-                "energy": torch.zeros(n_sys, dtype=torch.float64),
-                "forces": torch.zeros_like(state.positions),
-            }
+    plain_cls = type(_make_zero_model())
 
     # Unknown custom ModelInterface without get_hessian returns None (triggers FD backup)
     rel_plain = TorchSimBatchRelaxer(
-        model=_PlainCustomModel(), device="cpu", dtype=torch.float64
+        model=_make_zero_model(), device="cpu", dtype=torch.float64
     )
     assert rel_plain.get_hessian(atoms) is None
 
     # Custom ModelInterface with get_hessian returns its analytical matrix
-    custom_with_h: Any = _PlainCustomModel()
+    custom_with_h: Any = _make_zero_model()
     custom_with_h.get_hessian = lambda _a: 2.0 * eye6
     rel_custom = TorchSimBatchRelaxer(
         model=custom_with_h, device="cpu", dtype=torch.float64
@@ -1831,7 +1763,7 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     np.testing.assert_allclose(h_custom, 2.0 * eye6)
 
     # MetatomicModel routes to compute_metatomic_analytical_hessian without reloading
-    MetatomicModel = type("MetatomicModel", (_PlainCustomModel,), {})
+    MetatomicModel = type("MetatomicModel", (plain_cls,), {})
     monkeypatch.setattr(
         upet_mod,
         "compute_metatomic_analytical_hessian",
@@ -1845,7 +1777,7 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     np.testing.assert_allclose(h_upet, 3.0 * eye6)
 
     # FairChemModel routes to build_uma_hessian_calculator + compute_uma_analytical_hessian
-    FairChemModel = type("FairChemModel", (_PlainCustomModel,), {})
+    FairChemModel = type("FairChemModel", (plain_cls,), {})
     monkeypatch.setattr(
         uma_mod, "build_uma_hessian_calculator", lambda *_a, **_k: "fake_uma_hc"
     )
@@ -1874,7 +1806,7 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     import scgo.calculators.torchsim_helpers as ts_helpers
     import scgo.calculators.torchsim_models as ts_models
 
-    class _SumStub(_PlainCustomModel):
+    class _SumStub(plain_cls):  # type: ignore[valid-type,misc]
         def __init__(self, submodel: Any) -> None:
             super().__init__()
             self.models = [submodel]
@@ -1897,7 +1829,7 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     np.testing.assert_allclose(h_sum_d3, 2.5 * eye6)
 
     # MaceModel routes to lazy MACE(...).get_hessian
-    MaceModel = type("MaceModel", (_PlainCustomModel,), {})
+    MaceModel = type("MaceModel", (plain_cls,), {})
     monkeypatch.setattr(
         mace_mod,
         "MACE",
@@ -2046,22 +1978,8 @@ def test_calibrate_vram_with_meta_does_not_advance_b_accepted_on_oom(
             "forces": torch.zeros((st.n_atoms, 3)),
         }
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_a, **_k: None)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *_a, **_k: 0)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a, **_k: 0)
-    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        torch.cuda, "max_memory_allocated", lambda *_a, **_k: sim_state["peak_bytes"]
-    )
-    monkeypatch.setattr(
-        torch.cuda, "max_memory_reserved", lambda *_a, **_k: sim_state["peak_bytes"]
-    )
-    monkeypatch.setattr(
-        torch.cuda,
-        "mem_get_info",
-        lambda *_a, **_k: (80 * gib, 80 * gib),
+    _patch_fake_cuda_vram(
+        monkeypatch, sim_state, free_bytes_fn=lambda *_a, **_k: (80 * gib, 80 * gib)
     )
 
     systems = [
@@ -2100,29 +2018,18 @@ def test_relax_batch_marks_relax_converged_false_on_non_finite_energy_or_positio
 
     bad_pos_atoms = a_nan_pos.copy()
     bad_pos_atoms.positions[0, 0] = float("nan")
-
-    class _FakeState:
-        energy = torch.tensor([float("nan"), -1.0, -2.0], dtype=torch.float64)
-        forces = torch.zeros((6, 3), dtype=torch.float64)
-        system_extras: dict[str, Any] = {}
-
-        def to_atoms(self) -> list[Atoms]:
-            return [a_nan_e.copy(), bad_pos_atoms.copy(), a_ok.copy()]
-
-    class _FakeTS:
-        @staticmethod
-        def generate_force_convergence_fn(**_kwargs: Any) -> Any:
-            return None
-
-        def optimize(self, **_kwargs: Any) -> _FakeState:
-            return _FakeState()
-
-    relaxer._ts = _FakeTS()
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.build_torchsim_fixatoms_from_ase_batch",
-        lambda *_a, **_k: None,
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(
+            on_optimize=lambda _kw: _FakeState(
+                torch.tensor([float("nan"), -1.0, -2.0], dtype=torch.float64),
+                atoms=[a_nan_e, bad_pos_atoms, a_ok],
+                forces=torch.zeros((6, 3), dtype=torch.float64),
+                system_extras={},
+            )
+        ),
     )
-    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
 
     out = relaxer._relax_batch_once([a_nan_e, a_nan_pos, a_ok], steps=5)
     assert relaxer.last_batch_converged == [False, False, True]
@@ -2212,7 +2119,6 @@ def test_neb_fire_step_keys_and_max_steps_zero_oom_scaler_routing(
     import torch
     import torch_sim as ts
     from ase import Atoms
-    from torch_sim.models.interface import ModelInterface
 
     from scgo.calculators import torchsim_neb as ts_neb
     from scgo.calculators.torchsim_helpers import (
@@ -2220,23 +2126,9 @@ def test_neb_fire_step_keys_and_max_steps_zero_oom_scaler_routing(
         _finalize_torchsim_atoms,
     )
 
-    class _ZeroModel(ModelInterface):
-        def __init__(self) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float64
-            self._compute_forces = True
-            self._compute_stress = False
-
-        def forward(self, state: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {
-                "energy": torch.zeros(state.n_systems, dtype=torch.float64),
-                "forces": torch.zeros_like(state.positions),
-            }
-
     # 1) Non-FIRE optimizer overridden to FIRE filters out invalid dt_min and keeps alpha_start/fire_flavor.
     relaxer = TorchSimBatchRelaxer(
-        model=_ZeroModel(),
+        model=_make_zero_model(),
         device="cpu",
         dtype=torch.float64,
         optimizer_name="lbfgs",
@@ -2312,25 +2204,13 @@ def test_compute_relaxer_analytical_hessian_handles_mace_deepcopy_error(
 
     import torch
     from ase import Atoms
-    from torch_sim.models.interface import ModelInterface
 
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
     from scgo.calculators.torchsim_models import compute_relaxer_analytical_hessian
 
-    class MaceModel(ModelInterface):
-        def __init__(self) -> None:
-            super().__init__()
-            self._device = torch.device("cpu")
-            self._dtype = torch.float32
-            self._compute_forces = True
-            self._compute_stress = False
-            self.model = torch.nn.Linear(2, 2).to(dtype=torch.float32)
-
-        def forward(self, state: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {
-                "energy": torch.zeros(state.n_systems),
-                "forces": torch.zeros_like(state.positions),
-            }
+    MaceModel = type("MaceModel", (type(_make_zero_model(dtype=torch.float32)),), {})
+    mace_stub: Any = MaceModel()
+    mace_stub.model = torch.nn.Linear(2, 2).to(dtype=torch.float32)
 
     fake_mace_calcs = ModuleType("mace.calculators")
     fake_mace_calcs.MACECalculator = object  # type: ignore[attr-defined]
@@ -2345,6 +2225,55 @@ def test_compute_relaxer_analytical_hessian_handles_mace_deepcopy_error(
 
     monkeypatch.setattr(copy, "deepcopy", _fail_module_deepcopy)
 
-    relaxer = TorchSimBatchRelaxer(model=MaceModel(), device="cpu", dtype=torch.float32)
+    relaxer = TorchSimBatchRelaxer(model=mace_stub, device="cpu", dtype=torch.float32)
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
     assert compute_relaxer_analytical_hessian(relaxer, atoms) is None
+
+
+def test_relax_batch_once_clamps_steps_between_swaps_for_non_multiple_of_five(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_relax_batch_once`` clamps ``steps_between_swaps`` when ``steps % 5 != 0``."""
+    from ase import Atoms
+
+    relaxer = _make_bare_relaxer(device="cpu", force_tol=None, max_steps=10)
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _capture_seen(kw: dict[str, Any]) -> _FakeState:
+        seen_kwargs.append(kw)
+        return _FakeState(energy=-1.0)
+
+    _patch_bare_relaxer_env(
+        monkeypatch,
+        relaxer,
+        _FakeTS(on_optimize=_capture_seen),
+    )
+
+    atom = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    relaxer._relax_batch_once([atom], steps=7)
+    assert seen_kwargs[-1]["max_steps"] == 7
+    assert seen_kwargs[-1]["steps_between_swaps"] == 1
+
+    relaxer._relax_batch_once([atom], steps=10)
+    assert seen_kwargs[-1]["max_steps"] == 10
+    assert "steps_between_swaps" not in seen_kwargs[-1]
+
+
+def test_single_point_batch_tolerates_unsupported_ase_constraints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_single_point_batch`` skips constraint translation so unsupported ASE constraints do not raise."""
+    from ase import Atoms
+    from ase.constraints import FixCartesian
+
+    relaxer = _make_bare_relaxer(device="cpu", _static_batcher=None)
+    calls = {"static": 0, "optimize": 0}
+    relaxer._ts = _FakeTS(calls=calls, forbid_optimize=True)
+    monkeypatch.setattr(relaxer, "_uses_metatomic_model", lambda: False)
+
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
+    atoms.set_constraint(FixCartesian([0], mask=(True, True, True)))
+    out = relaxer._single_point_batch([atoms])
+    assert calls["static"] == 1
+    assert len(out) == 1
+    assert out[0][0] == pytest.approx(1.5)

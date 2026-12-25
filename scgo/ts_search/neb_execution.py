@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from scgo.ts_search.neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
     UnexpectedPairErrorTracker,
     _detach_result_calculators,
+    attach_singlepoint_from_relax_output,
     record_pair_result,
     record_skipped_pair,
     resume_completed_pair,
@@ -28,6 +29,7 @@ from scgo.ts_search.neb_finalize import (
 from scgo.ts_search.neb_interpolation import (
     _image_has_cached_forces,
     _image_potential_energy,
+    evaluate_bands_single_point,
     evaluate_neb_image_energies,
     evaluate_neb_image_energies_ase,
     neb_two_stage_barrier_floor,
@@ -161,6 +163,7 @@ def validate_prescreened_band_energy(
     min_saddle_prominence: float | None,
     max_spurious_barrier: float | None,
     energy_already_verified: bool,
+    validate_profile_fn: Callable[..., None] = validate_initial_neb_energy_profile,
 ) -> None:
     """Run symmetry-copy drift and initial energy-profile validation when not yet verified."""
     if energy_already_verified:
@@ -171,13 +174,71 @@ def validate_prescreened_band_energy(
         used_symmetry_copy=used_symmetry_copy,
     )
     if band_energies is not None:
-        validate_initial_neb_energy_profile(
+        validate_profile_fn(
             band_energies,
             reference_reactant_energy=reference_reactant_energy,
             reference_product_energy=reference_product_energy,
             min_saddle_prominence=min_saddle_prominence,
             max_spurious_barrier=max_spurious_barrier,
         )
+
+
+def prescreen_band_energies_batch(
+    bands: Sequence[list[Atoms]],
+    ensure_relaxer: Callable[[], Any],
+    *,
+    prescreen_energy: bool,
+    evaluate_bands_fn: Callable[
+        [Sequence[Sequence[Atoms]], Any], list[list[float]]
+    ] = evaluate_bands_single_point,
+) -> tuple[list[list[float] | None], dict[int, float]]:
+    """Batch-evaluate cached/missing band and symmetry-copy product energies via TorchSim."""
+    band_energy_lists: list[list[float] | None] = [None] * len(bands)
+    if bands and prescreen_energy:
+        need_eval: list[int] = []
+        for idx, imgs in enumerate(bands):
+            if all(_image_has_cached_forces(img) for img in imgs):
+                band_energy_lists[idx] = [
+                    float(_image_potential_energy(img)) for img in imgs
+                ]
+            else:
+                need_eval.append(idx)
+        if need_eval:
+            evaluated = evaluate_bands_fn(
+                [bands[k] for k in need_eval],
+                ensure_relaxer(),
+            )
+            for local_i, idx in enumerate(need_eval):
+                band_energy_lists[idx] = evaluated[local_i]
+
+    product_sp_by_idx: dict[int, float] = {}
+    sym_need_product: list[int] = []
+    for idx, imgs in enumerate(bands):
+        if (
+            not imgs
+            or not imgs[-1].info.get("scgo_symmetry_copy")
+            or imgs[-1].info.get("scgo_band_energy_verified")
+        ):
+            continue
+        band_e = band_energy_lists[idx]
+        if band_e is not None:
+            product_sp_by_idx[idx] = float(band_e[-1])
+        elif _image_has_cached_forces(imgs[-1]):
+            product_sp_by_idx[idx] = float(_image_potential_energy(imgs[-1]))
+        else:
+            sym_need_product.append(idx)
+    if sym_need_product:
+        ep_atoms = [bands[k][-1] for k in sym_need_product]
+        ep_results = ensure_relaxer().relax_batch(ep_atoms, steps=0)
+        for idx, ep_img, (ep_energy, ep_relaxed) in zip(
+            sym_need_product, ep_atoms, ep_results, strict=True
+        ):
+            attach_singlepoint_from_relax_output(
+                ep_img, ep_energy, ep_relaxed, require_forces=False
+            )
+            product_sp_by_idx[idx] = float(ep_energy)
+
+    return band_energy_lists, product_sp_by_idx
 
 
 def prescreen_single_band_energy(
@@ -207,22 +268,26 @@ def prescreen_single_band_energy(
     prod_e_check: float | None = None
 
     if use_torchsim:
-        if prescreen_energy:
-            band_energies = (
-                [float(_image_potential_energy(img)) for img in images]
-                if all(_image_has_cached_forces(img) for img in images)
-                else evaluate_neb_image_energies(images, relaxer)
-            )
+        batch_energies, sym_prod = prescreen_band_energies_batch(
+            [images],
+            lambda: relaxer,
+            prescreen_energy=prescreen_energy,
+        )
+        band_energies = batch_energies[0]
+        if band_energies is not None:
             result["reactant_energy"] = float(band_energies[0])
             result["product_energy"] = float(band_energies[-1])
         else:
-            ep_needed: list[Atoms] = []
-            if result.get("reactant_energy") is None:
-                ep_needed.append(images[0])
-            if (used_sym_copy and not energy_already_verified) or result.get(
-                "product_energy"
-            ) is None:
-                ep_needed.append(images[-1])
+            if 0 in sym_prod:
+                result["product_energy"] = sym_prod[0]
+            ep_needed = [
+                ep
+                for key, ep in (
+                    ("reactant_energy", images[0]),
+                    ("product_energy", images[-1]),
+                )
+                if result.get(key) is None
+            ]
             if ep_needed:
                 evaluate_neb_image_energies(ep_needed, relaxer)
                 if images[0] in ep_needed:

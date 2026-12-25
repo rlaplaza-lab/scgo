@@ -6,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 from ase import Atoms
-from ase.build import fcc111
 from ase.constraints import FixAtoms, FixBondLengths
 from ase.io import write as ase_write
 
@@ -29,6 +28,7 @@ from scgo.ts_search.transition_state_io import (
     save_transition_state_results,
 )
 from scgo.utils.helpers import prepare_atoms_for_xyz_export
+from tests.helpers import build_pt111_slab
 
 
 def _make_combined() -> Atoms:
@@ -238,7 +238,7 @@ def test_prepare_atoms_for_xyz_export_roundtrips_json_tags_via_ase_read(
 
 def test_prepare_atoms_for_xyz_export_drops_ase_adsorbate_info(tmp_path) -> None:
     """ASE surface builders stash ndarray site metadata that extxyz cannot encode."""
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0)
     assert "adsorbate_info" in slab.info
 
     exported = prepare_atoms_for_xyz_export(slab)

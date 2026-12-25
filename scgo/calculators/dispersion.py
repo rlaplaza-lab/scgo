@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -249,8 +249,13 @@ def make_r2scan_d3_model(
 
 def wrap_model_with_r2scan_d3(model: Any) -> Any:
     """Return ``SumModel(model, r2scan_d3)`` at the parent device and dtype."""
+    from torch_sim.models.dispersion import D3DispersionModel
     from torch_sim.models.interface import SumModel
 
+    if isinstance(model, SumModel) and any(
+        isinstance(m, D3DispersionModel) for m in getattr(model, "models", ())
+    ):
+        return model
     d3 = make_r2scan_d3_model(
         device=model.device,
         dtype=model.dtype,
@@ -372,3 +377,30 @@ def r2scan_d3_hessian(
     forces_paired = np.concatenate(force_chunks, axis=0).reshape(n_dof, 2, n_dof)
     hess = ((forces_paired[:, 1, :] - forces_paired[:, 0, :]) / (2.0 * delta_f)).T
     return 0.5 * (hess + hess.T)
+
+
+def add_r2scan_d3_hessian(
+    owner: Any,
+    atoms: Atoms,
+    hessian: np.ndarray,
+    *,
+    reuse_f64_model: bool = False,
+    make_model_fn: Callable[..., Any] = make_r2scan_d3_model,
+    hessian_fn: Callable[[Atoms, Any], np.ndarray] = r2scan_d3_hessian,
+) -> np.ndarray:
+    """Add ``float64`` r²SCAN-D3(BJ) Hessian to ``hessian`` when enabled on ``owner``."""
+    if owner.dispersion_xc is None or len(atoms) == 0:
+        return hessian
+    if owner._d3_hessian_model is None:
+        existing = getattr(owner, "_d3_model", None) if reuse_f64_model else None
+        if existing is not None:
+            owner._d3_hessian_model = existing
+        else:
+            owner._d3_hessian_model = make_model_fn(
+                device=owner.device,
+                dtype="float64",
+                compute_stress=False,
+            )
+            if reuse_f64_model:
+                owner._d3_model = owner._d3_hessian_model
+    return hessian + hessian_fn(atoms, owner._d3_hessian_model)

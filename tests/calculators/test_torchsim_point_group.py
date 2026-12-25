@@ -19,6 +19,7 @@ from scgo.symmetry.constraints import (  # noqa: E402
     PointGroupProjection,
     attach_point_group_constraint,
 )
+from tests.helpers import pt4_td_atoms  # noqa: E402
 
 pytestmark = pytest.mark.requires_molsymm
 
@@ -192,27 +193,12 @@ def test_point_group_projection_survives_permuted_simstate_slice_and_split() -> 
     )
 
 
-def _pt4_td_atoms() -> Atoms:
-    a = 2.7 / (2.0 * np.sqrt(2.0))
-    return Atoms(
-        "Pt4",
-        positions=[
-            [a, a, a],
-            [a, -a, -a],
-            [-a, a, -a],
-            [-a, -a, a],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-
-
 def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import molsymm
 
-    td = _pt4_td_atoms()
+    td = pt4_td_atoms()
     attach_point_group_constraint(td, point_group="Td", tol=1e-3)
     proj = next(c for c in td.constraints if isinstance(c, PointGroupProjection))
     assert proj.get_removed_dof(td) == 11
@@ -242,7 +228,7 @@ def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
         n_systems = 1
         device = torch.device("cpu")
         n_atoms_per_system = torch.tensor([4], dtype=torch.long)
-        positions = torch.tensor(_pt4_td_atoms().get_positions(), dtype=torch.float64)
+        positions = torch.tensor(pt4_td_atoms().get_positions(), dtype=torch.float64)
 
     st = _DummyState()
     assert int(ts_proj.get_removed_dof(st)[0].item()) == 11
@@ -261,7 +247,7 @@ def test_cached_reynolds_projector_zero_molsymm_calls_under_large_steps(
 
 def test_torchsim_point_group_omits_failed_system_and_preserves_nan() -> None:
     """Mixed batch retains valid PG systems while omitting failed ones; NaN forces stay NaN."""
-    valid_td = _pt4_td_atoms()
+    valid_td = pt4_td_atoms()
     asymmetric = Atoms(
         "Pt4",
         positions=[[0.0, 0.0, 0.0], [2.4, 0.1, 0.0], [0.2, 3.1, 0.4], [1.1, 0.7, 4.2]],

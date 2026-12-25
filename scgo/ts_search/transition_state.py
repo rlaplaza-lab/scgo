@@ -15,6 +15,7 @@ from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 
 from scgo.calculators.inner_calculator import InnerDelegatingCalculator
+from scgo.calculators.torchsim_helpers import build_torchsim_relaxer
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
@@ -57,7 +58,7 @@ from scgo.ts_search.neb_interpolation import (
     interpolate_path,
     neb_stage1_schedule,
     neb_stage2_step_budget,
-    resolve_neb_band_params,
+    resolve_neb_band_params_for_cfg,
     validate_initial_neb_path,
 )
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
@@ -314,19 +315,12 @@ def find_transition_state(
         energy_already_verified = bool(
             images and images[-1].info.get("scgo_band_energy_verified")
         )
-        resolved_n_imgs, resolved_k, resolved_steps = resolve_neb_band_params(
-            images[0],
-            images[-1],
+        resolved_n_imgs, resolved_k, resolved_steps = resolve_neb_band_params_for_cfg(
+            eff_cfg,
+            reactant=images[0],
+            product=images[-1],
             neb_n_images=len(images) - 2,
-            neb_spring_constant=eff_cfg.neb_spring_constant,
-            neb_steps=eff_cfg.neb_steps,
             system_type=eff_system_type,
-            n_slab=eff_cfg.n_slab,
-            fmax=eff_cfg.neb_fmax,
-            mic=bool(
-                eff_cfg.neb_interpolation_mic
-                and not images[-1].info.get("scgo_moiety_breaks_mic")
-            ),
         )
         result["n_images"] = resolved_n_imgs
         result["spring_constant"] = resolved_k
@@ -344,15 +338,26 @@ def find_transition_state(
         ts_relaxer: Any = None
 
         if use_torchsim:
-            ts_relaxer = (
-                relaxer
-                if relaxer is not None
-                else build_ts_torchsim_relaxer(
+            if relaxer is not None:
+                ts_relaxer = relaxer
+            elif eff_torchsim_params is None and calculator is not None:
+                expected_atoms = (
+                    int(hessian_budget)
+                    if hessian_budget is not None and int(hessian_budget) > 0
+                    else sum(len(img) for img in images)
+                )
+                ts_relaxer = build_torchsim_relaxer(
+                    calculator,
+                    fmax=float(eff_cfg.neb_fmax),
+                    max_steps=int(resolved_steps),
+                    expected_max_atoms=expected_atoms,
+                )
+            else:
+                ts_relaxer = build_ts_torchsim_relaxer(
                     torchsim_params=eff_torchsim_params,
                     neb_steps=resolved_steps,
                     parallel_neb_max_batch_atoms=hessian_budget,
                 )
-            )
             _band_energies, use_two_stage = prescreen_single_band_energy(
                 images,
                 result,

@@ -25,6 +25,7 @@ from scgo.database.sync import PRESET_HPC
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import filter_by_tags, get_tag, set_tags
 from scgo.surface.config import SurfaceSystemConfig
+from scgo.symmetry.policy import enforce_exact_symmetry, resolve_active_point_group
 from scgo.system_types import (
     AdsorbateDefinition,
     ConnectivityFactorInput,
@@ -79,6 +80,14 @@ class ResolvedRunContext:
     fitness_strategy: FitnessStrategy
 
 
+def resolve_exact_point_group(
+    system_type: SystemType, target_point_group: str | None
+) -> str | None:
+    """Return active canonical point group when *system_type* enforces exact symmetry."""
+    pg = resolve_active_point_group(target_point_group)
+    return pg if (pg is not None and enforce_exact_symmetry(system_type)) else None
+
+
 def validate_and_resolve_run_context(
     *,
     system_type: SystemType,
@@ -88,6 +97,7 @@ def validate_and_resolve_run_context(
     | None = None,
     cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
     fitness_strategy: str | FitnessStrategy | None = None,
+    diversity_update_interval: int | None = None,
 ) -> ResolvedRunContext:
     """Validate system settings and resolve policy, connectivity, and fitness."""
     validate_system_type_settings(
@@ -103,6 +113,14 @@ def validate_and_resolve_run_context(
     resolved_fitness = FitnessStrategy(
         resolve_fitness_strategy(strategy_arg, allow_none=False)
     )
+    if (
+        resolved_fitness == FitnessStrategy.DIVERSITY
+        and diversity_update_interval is not None
+    ):
+        validate_integer("diversity_update_interval", diversity_update_interval)
+        validate_positive(
+            "diversity_update_interval", diversity_update_interval, strict=True
+        )
     return ResolvedRunContext(
         system_type=system_type,
         policy=policy,

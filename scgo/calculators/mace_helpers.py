@@ -21,6 +21,7 @@ from scgo.calculators.dispersion import (
     DISPERSION_UNSET,
     MATPES_R2SCAN_MODEL,
     DispersionXC,
+    add_r2scan_d3_hessian,
     make_r2scan_d3_model,
     r2scan_d3_energy_forces,
     r2scan_d3_hessian,
@@ -104,16 +105,26 @@ _MISSING_MACE_MSG = (
     "(do not combine with the [uma] or [upet] extras in the same environment)."
 )
 
-# Soft-import so ``import mace_helpers`` works without the [mace] extra
-# (``_get_calculators`` / TorchSim helpers). Raise in ``MACE.__init__`` instead.
-# e3nn still needs the torch.load patch for the duration of a successful import.
-mace_mp: Any | None
-try:
-    with torch_load_weights_only_false():
-        from mace.calculators import mace_mp as _mace_mp
-    mace_mp = _mace_mp
-except ImportError:
-    mace_mp = None
+# Defer importing ``mace``/``e3nn`` until ``MACE.__init__`` so importing
+# ``mace_helpers`` stays fast and works without ``[mace]``; keep module-level
+# ``mace_mp`` so tests can monkeypatch it directly.
+_MACE_MP_UNLOADED = object()
+mace_mp: Any = _MACE_MP_UNLOADED
+
+
+def _resolve_mace_mp() -> Any:
+    """Import ``mace.calculators.mace_mp`` lazily (honoring test monkeypatches)."""
+    global mace_mp
+    if mace_mp is _MACE_MP_UNLOADED:
+        try:
+            with torch_load_weights_only_false():
+                from mace.calculators import mace_mp as _mace_mp
+            mace_mp = _mace_mp
+        except ImportError:
+            mace_mp = None
+    if mace_mp is None:
+        raise SCGOConfigurationError(_MISSING_MACE_MSG)
+    return mace_mp
 
 
 class MaceUrls(StrEnum):
@@ -171,8 +182,7 @@ class MACE(InnerDelegatingCalculator):
                 Calculator class.
         """
         ensure_mace_uma_not_both_installed()
-        if mace_mp is None:
-            raise SCGOConfigurationError(_MISSING_MACE_MSG)
+        mace_mp_fn = _resolve_mace_mp()
         self.dispersion_xc = resolve_mace_dispersion_xc(model_name, dispersion_xc)
         selected_device = resolve_torch_device(
             device, allow_mps=True, backend_name="MACE"
@@ -198,7 +208,7 @@ class MACE(InnerDelegatingCalculator):
 
         # Patch torch.load only while loading the checkpoint (PyTorch >=2.6).
         with torch_load_weights_only_false():
-            inner = mace_mp(
+            inner = mace_mp_fn(
                 model=model_selector,
                 device=selected_device,
                 default_dtype=normalized_dtype,
@@ -276,20 +286,14 @@ class MACE(InnerDelegatingCalculator):
             calculator_to_reset=self._inner,
             modules_to_zero_grad=modules,
         )
-        if self.dispersion_xc is None:
-            return h_mace
-        if self._d3_hessian_model is None:
-            if self.default_dtype == "float64" and self._d3_model is not None:
-                self._d3_hessian_model = self._d3_model
-            else:
-                self._d3_hessian_model = make_r2scan_d3_model(
-                    device=self.device,
-                    dtype="float64",
-                    compute_stress=False,
-                )
-                if self.default_dtype == "float64":
-                    self._d3_model = self._d3_hessian_model
-        return h_mace + r2scan_d3_hessian(clean, self._d3_hessian_model)
+        return add_r2scan_d3_hessian(
+            self,
+            clean,
+            h_mace,
+            reuse_f64_model=(self.default_dtype == "float64"),
+            make_model_fn=make_r2scan_d3_model,
+            hessian_fn=r2scan_d3_hessian,
+        )
 
 
 def try_extract_torchsim_model_from_mace_calculator(

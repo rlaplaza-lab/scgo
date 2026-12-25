@@ -20,6 +20,7 @@ from scgo.ase_ga_patches.mutations._geometry import (
     _pca_sorted_eigenvectors,
     _reanchor_positions_to_slab,
     center_positions_in_cell,
+    moved_past_identity,
     split_slab_and_mobile,
 )
 from scgo.ase_ga_patches.mutations._operator_base import (
@@ -336,9 +337,7 @@ class RotationalMutation(MutationOperator):
                 return None
             n_cap_units = min(max(1, len(units) // 2), 4, len(units) - 1)
         else:
-            n_cap_units = min(4, len(units) - 2)
-            if n_cap_units < 2:
-                n_cap_units = min(2, len(units) - 1)
+            n_cap_units = max(1, min(4, len(units) - 2))
 
         unit_centers = np.asarray(
             [np.mean(positions[unit], axis=0) for unit in units], dtype=float
@@ -360,7 +359,7 @@ class RotationalMutation(MutationOperator):
             order = np.argsort(signed)
             cap = np.concatenate([units[int(u)] for u in order[-n_cap_units:]])
             core = np.setdiff1d(all_indices, cap, assume_unique=False)
-            if core.size == 0:
+            if core.size == 0 or (len(slab) == 0 and core.size <= 1):
                 continue
             core_index, _ = _closest_atom_pair(positions[core], positions[cap])
             pivot = positions[int(core[core_index])]
@@ -369,9 +368,17 @@ class RotationalMutation(MutationOperator):
                     positions, numbers, normal, cap, pivot, angle=angle
                 )
                 self.last_attempt_count += 1
+                if not moved_past_identity(
+                    positions, newpos, cell=work.cell, pbc=work.pbc
+                ):
+                    continue
                 trial_pos = self._place_trial(
                     positions, newpos, slab, work.cell, movable_mask=eligible_mask
                 )
+                if self._policy.uses_surface and not moved_past_identity(
+                    positions, trial_pos, cell=work.cell, pbc=work.pbc
+                ):
+                    continue
                 status = ctx.classify_pos(trial_pos, already_gathered=True)
                 if status == "accepted":
                     trial = work.copy()
@@ -484,6 +491,8 @@ class RotationalMutation(MutationOperator):
                     self.surface_normal_axis,
                     movable_mask=movable_mask,
                 )
+            if not moved_past_identity(pos, newpos, cell=cell, pbc=pbc):
+                continue
 
             status = ctx.classify_pos(newpos, already_gathered=True)
             if status == "accepted":

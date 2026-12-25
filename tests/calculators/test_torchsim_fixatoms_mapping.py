@@ -580,36 +580,55 @@ def test_fixbondlengths_rejects_mismatched_system_idx() -> None:
         )
 
 
-def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
-    """BinningAutoBatcher slices SimState in permuted system order; pairs and fixed atoms must remap."""
-    # Heterogeneous sizes (3, 4, 5 atoms) with distinct target bond lengths and FixAtoms.
-    s0 = Atoms(
-        "PtOH", positions=[[0, 0, 0], [0, 0, 2.0], [0, 0, 2.96]], cell=[14, 14, 14]
-    )
-    s0.set_constraint([ASEFixAtoms(indices=[0]), FixBondLengths([(1, 2)])])
-
-    s1 = Atoms(
-        "Pt2OH",
-        positions=[[0, 0, 0], [2.6, 0, 0], [1.3, 2.0, 0], [1.3, 3.05, 0]],
-        cell=[16, 16, 16],
-    )
-    s1.set_constraint([ASEFixAtoms(indices=[0]), FixBondLengths([(2, 3)])])
-
-    s2 = Atoms(
-        "Pt3OH",
-        positions=[
-            [0, 0, 0],
-            [2.6, 0, 0],
-            [1.3, 2.2, 0],
-            [1.3, 0.7, 2.1],
-            [1.3, 0.7, 3.22],
-        ],
-        cell=[18, 18, 18],
-    )
-    s2.set_constraint([ASEFixAtoms(indices=[0]), FixBondLengths([(3, 4)])])
-
+def _heterogeneous_fixatoms_bond_state(
+    fixed_lists: tuple[list[int], list[int], list[int]] = ([0], [0], [0]),
+) -> tuple[Any, list[tuple[list[int], list[list[int]], float]]]:
+    """Build a 3-system (3, 4, 5 atom) SimState with FixAtoms + FixBondLengths."""
+    specs = [
+        (
+            Atoms(
+                "PtOH",
+                positions=[[0, 0, 0], [0, 0, 2.0], [0, 0, 2.96]],
+                cell=[14, 14, 14],
+            ),
+            fixed_lists[0],
+            [[1, 2]],
+            0.96,
+        ),
+        (
+            Atoms(
+                "Pt2OH",
+                positions=[[0, 0, 0], [2.6, 0, 0], [1.3, 2.0, 0], [1.3, 3.05, 0]],
+                cell=[16, 16, 16],
+            ),
+            fixed_lists[1],
+            [[2, 3]],
+            1.05,
+        ),
+        (
+            Atoms(
+                "Pt3OH",
+                positions=[
+                    [0, 0, 0],
+                    [2.6, 0, 0],
+                    [1.3, 2.2, 0],
+                    [1.3, 0.7, 2.1],
+                    [1.3, 0.7, 3.22],
+                ],
+                cell=[18, 18, 18],
+            ),
+            fixed_lists[2],
+            [[3, 4]],
+            1.12,
+        ),
+    ]
+    batch: list[Atoms] = []
+    for atoms, fixed_idx, pairs, _length in specs:
+        atoms.set_constraint(
+            [ASEFixAtoms(indices=fixed_idx), FixBondLengths([tuple(p) for p in pairs])]
+        )
+        batch.append(atoms)
     dev = torch.device("cpu")
-    batch = [s0, s1, s2]
     state = torch_sim.initialize_state(batch, dev, torch.float64)
     ts_fix = build_torchsim_fixatoms_from_ase_batch(batch, device=dev)
     assert ts_fix is not None
@@ -618,6 +637,35 @@ def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
     )
     assert ts_bond is not None
     state.constraints = [ts_fix, ts_bond]
+    return state, [(f, p, d) for _, f, p, d in specs]
+
+
+def _assert_substate_bond_and_fixed(
+    sub: Any, exp_fixed: list[int], exp_pairs: list[list[int]], exp_len: float
+) -> TorchSimFixBondLengths:
+    bond_cs = [c for c in sub.constraints if isinstance(c, TorchSimFixBondLengths)]
+    assert len(bond_cs) == 1
+    bc = bond_cs[0]
+    assert bc.pairs.tolist() == exp_pairs
+    assert bc.fixed_atom_indices.tolist() == exp_fixed
+    assert bc.bond_lengths.tolist() == pytest.approx([exp_len], abs=1e-6)
+    p_fixed = sub.positions[exp_fixed].clone()
+    stretched = sub.positions.clone()
+    stretched[exp_pairs[0][1], 2] += 0.35
+    sub.set_constrained_positions(stretched)
+    assert torch.allclose(sub.positions[exp_fixed], p_fixed, atol=1e-12)
+    dist = float(
+        torch.linalg.norm(
+            sub.positions[exp_pairs[0][1]] - sub.positions[exp_pairs[0][0]]
+        ).item()
+    )
+    assert dist == pytest.approx(exp_len, abs=1e-8)
+    return bc
+
+
+def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
+    """BinningAutoBatcher slices SimState in permuted system order; pairs and fixed atoms must remap."""
+    state, specs = _heterogeneous_fixatoms_bond_state()
 
     # Slice in permuted order [2, 0, 1] (sizes 5, 3, 4 -> offsets 0, 5, 8).
     permuted = state[[2, 0, 1]]
@@ -631,32 +679,10 @@ def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
         torch.linalg.norm(filtered.positions[4] - filtered.positions[3]).item()
     ) == pytest.approx(1.12, abs=1e-8)
 
-    sub_states = permuted.split()
-    expected_local_pairs = [[[3, 4]], [[1, 2]], [[2, 3]]]
-    expected_lengths = [1.12, 0.96, 1.05]
-
-    for sub, exp_pairs, exp_len in zip(
-        sub_states, expected_local_pairs, expected_lengths, strict=True
+    for sub, (exp_fixed, exp_pairs, exp_len) in zip(
+        permuted.split(), [specs[2], specs[0], specs[1]], strict=True
     ):
-        bond_cs = [c for c in sub.constraints if isinstance(c, TorchSimFixBondLengths)]
-        assert len(bond_cs) == 1
-        bc = bond_cs[0]
-        assert bc.pairs.tolist() == exp_pairs
-        assert bc.fixed_atom_indices.tolist() == [0]
-        assert bc.bond_lengths.tolist() == pytest.approx([exp_len], abs=1e-6)
-
-        # Perturb the O-H bond and verify SHAKE restores exp_len while keeping atom 0 fixed.
-        p0 = sub.positions[0].clone()
-        stretched = sub.positions.clone()
-        stretched[exp_pairs[0][1], 2] += 0.35
-        sub.set_constrained_positions(stretched)
-        assert torch.allclose(sub.positions[0], p0, atol=1e-12)
-        dist = float(
-            torch.linalg.norm(
-                sub.positions[exp_pairs[0][1]] - sub.positions[exp_pairs[0][0]]
-            ).item()
-        )
-        assert dist == pytest.approx(exp_len, abs=1e-8)
+        _assert_substate_bond_and_fixed(sub, exp_fixed, exp_pairs, exp_len)
 
 
 def test_fixatoms_and_fixbondlengths_reject_out_of_range_indices() -> None:
@@ -760,3 +786,23 @@ def test_fixbondlengths_isolates_nan_inf_system_in_batch(bad_val: float) -> None
     expected_healthy = torch.full((3, 3), 0.0, dtype=torch.float64)
     expected_healthy[:, 2] = 2.0 / 3.0
     assert torch.allclose(forces[:3], expected_healthy, atol=1e-10)
+
+
+def test_fixbondlengths_select_sub_constraint_split_concat_permuted_with_fixatoms() -> (
+    None
+):
+    """``select_sub_constraint`` preserves local bond/fixed indices across split -> concat -> permuted slice."""
+    from torch_sim.state import concatenate_states
+
+    state, specs = _heterogeneous_fixatoms_bond_state(([0], [0, 1], [0, 1, 2]))
+    subs = state.split()
+    recombined = concatenate_states([subs[2], subs[0], subs[1]])
+    for sub, (exp_fixed, exp_pairs, exp_len) in zip(
+        recombined[[1, 2, 0]].split(), specs, strict=True
+    ):
+        bc = _assert_substate_bond_and_fixed(sub, exp_fixed, exp_pairs, exp_len)
+        assert bc._local_pairs is not None and bc._local_pairs.tolist() == exp_pairs
+        assert (
+            bc._fixed_local_idx is not None
+            and bc._fixed_local_idx.tolist() == exp_fixed
+        )

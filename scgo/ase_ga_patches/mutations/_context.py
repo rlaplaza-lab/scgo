@@ -12,8 +12,8 @@ from ase import Atoms
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
     build_same_moiety_mask,
+    gather_atoms_by_tag,
     mobile_self_clash_arrays,
-    mobile_too_close_tagged,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
     _disconnection_gap,
@@ -45,7 +45,7 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
     normalize_connectivity_factor,
 )
-from scgo.system_types.policy import SystemType
+from scgo.system_types.policy import SystemType, slab_is_search_target
 from scgo.utils.geometry_math import pairwise_distances as _geom_pairwise_distances
 
 
@@ -201,22 +201,19 @@ class _MutationContext:
     ) -> bool:
         if not self.blmin or len(pos) < 2:
             return False
+        check_pos = pos
         if self.use_tags and not already_gathered and bool(np.any(self.pbc)):
             cand = Atoms(
                 self.num, positions=pos, cell=self.cell, pbc=self.pbc, tags=self.tags
             )
-            return mobile_too_close_tagged(
+            gather_atoms_by_tag(
                 cand,
-                self.blmin,
-                system_type=self.system_type,
-                split_tag_zero=self.split_tag_zero,
-                already_gathered=False,
-                req_matrix=self.req_matrix(),
-                same_moiety_mask=self.same_moiety_mask(),
+                skip_tag=0 if slab_is_search_target(self.system_type) else None,
             )
+            check_pos = cand.get_positions()
         return mobile_self_clash_arrays(
             self.num,
-            pos,
+            check_pos,
             self.pbc,
             self.cell,
             self.blmin,
@@ -396,6 +393,8 @@ def _rescue_best_candidate(
     best_pos: np.ndarray | None = None
     best_has_clash = True
     for has_clash, trial_pos in failed_candidates:
+        if has_clash and not best_has_clash:
+            continue
         steric = (
             _mutation_steric_score(
                 trial_pos,
@@ -405,11 +404,18 @@ def _rescue_best_candidate(
                 cell=eff_cell,
                 pbc=eff_pbc,
             )
-            if ctx.blmin
+            if (has_clash and ctx.blmin)
             else 0.0
         )
-        cand = Atoms(num, positions=trial_pos, cell=cell, pbc=pbc, tags=tags)
-        gap = _disconnection_gap(cand, use_mic=ctx.use_mic, connectivity_factor=ctx.cf)
+        gap = (
+            _disconnection_gap(
+                Atoms(num, positions=trial_pos, cell=cell, pbc=pbc, tags=tags),
+                use_mic=ctx.use_mic,
+                connectivity_factor=ctx.cf,
+            )
+            if ctx.check_connectivity
+            else 0.0
+        )
         rank = (1 if has_clash else 0, float(steric + gap))
         if best_rank is None or rank < best_rank:
             best_rank = rank

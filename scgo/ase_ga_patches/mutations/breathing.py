@@ -31,7 +31,7 @@ from scgo.ase_ga_patches.mutations._projection import (
 )
 from scgo.initialization.steric_scoring import blmin_matrix
 from scgo.system_types import SystemType
-from scgo.utils.geometry_math import dense_mst_from_weights
+from scgo.utils.geometry_math import dense_mst_from_weights, triu_indices_cached
 
 __all__ = ["BreathingMutation"]
 
@@ -86,7 +86,7 @@ class BreathingMutation(MutationOperator):
             return float(np.inf)
 
         req_blmin = blmin_matrix(atomic_numbers, self.blmin)
-        required_condensed = req_blmin[np.triu_indices(n_atoms, k=1)]
+        required_condensed = req_blmin[triu_indices_cached(n_atoms)]
         lower_bound = float(np.max(required_condensed / distances))
         return max(float(self.scale_min), lower_bound * (1.0 + 1e-6))
 

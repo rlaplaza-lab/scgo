@@ -16,6 +16,7 @@ from scgo.initialization.templates import (
     generate_template_matches,
     generate_template_structure,
 )
+from scgo.metadata.atoms import get_tag
 from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.policy import contains_required_point_group, iter_finite_point_groups
 
@@ -248,3 +249,21 @@ def test_symmetry_template_cache_shared_across_retry_on_miss(
     assert first is not None and second is not None
     assert calls == 1
     assert np.allclose(first.get_positions(), second.get_positions())
+
+
+def test_large_alloy_d2h_and_monatomic_kh_symmetry_templates() -> None:
+    """Pt12Au12 D2h succeeds via Wyckoff sampling with point_group tag; Pt1 Kh succeeds."""
+    comp = ["Pt"] * 12 + ["Au"] * 12
+    d2h = generate_symmetry_template_for_group(comp, "D2h")
+    assert d2h is not None
+    assert len(d2h) == 24
+    assert d2h.get_chemical_symbols() == comp
+    pg_tag = get_tag(d2h, "point_group")
+    assert isinstance(pg_tag, str)
+    assert contains_required_point_group(pg_tag, "D2h")
+
+    kh = generate_symmetry_template_for_group(["Pt"], "Kh")
+    assert kh is not None
+    assert len(kh) == 1
+    assert kh.get_chemical_symbols() == ["Pt"]
+    assert kh.info["template_type"] == symmetry_template_type("Kh")

@@ -7,14 +7,37 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 
+import numpy as np
+
 from scgo.constants import DEFAULT_UNIFIED_CACHE_MAX_SIZE
 from scgo.exceptions import SCGOValidationError
 
 __all__ = [
     "BoundedLRUCache",
     "UnifiedCache",
+    "atoms_geometry_cache_key",
     "get_global_cache",
 ]
+
+
+def atoms_geometry_cache_key(
+    atoms: Any,
+    *,
+    include_species: bool = True,
+    include_cell: bool = True,
+) -> tuple[Any, ...]:
+    """Return a hashable geometry key for ``Atoms`` LRU caches."""
+    pos = np.ascontiguousarray(atoms.get_positions(), dtype=np.float64)
+    parts: list[Any] = [pos.shape, pos.tobytes()]
+    if include_species:
+        nums = np.ascontiguousarray(atoms.get_atomic_numbers(), dtype=np.int32)
+        parts.append(nums.tobytes())
+    if include_cell:
+        cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64)
+        pbc = tuple(bool(x) for x in atoms.pbc)
+        parts.extend((cell.tobytes(), pbc))
+    return tuple(parts)
+
 
 _K = TypeVar("_K")
 _V = TypeVar("_V")

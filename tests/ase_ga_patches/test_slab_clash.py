@@ -25,7 +25,6 @@ from ase_ga.utilities import (
     atoms_too_close,
     atoms_too_close_two_sets,
     closest_distances_generator,
-    get_all_atom_types,
 )
 
 from scgo.algorithms.ga_operators import create_mutation_operators
@@ -49,6 +48,7 @@ from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
 from scgo.system_types import StructureValidationPolicy
 from scgo.utils.geometry_math import append_unique_unit_vector
 from scgo.utils.mutation_weights import get_adaptive_mutation_config
+from tests.helpers import blmin_for_atoms, build_pt111_slab
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -71,12 +71,6 @@ def _graphite_slab(layers: int = 3, repeat_xy: int = 3) -> Atoms:
         all_sym += list(layer.get_chemical_symbols())
     cell[2, 2] = (layers - 1) * interlayer + 20.0
     return Atoms(symbols=all_sym, positions=all_pos, cell=cell, pbc=[True, True, False])
-
-
-def _blmin_for(slab: Atoms, mobile: Atoms) -> dict[Any, float]:
-    combined = slab + mobile
-    types = get_all_atom_types(combined, list(range(len(slab), len(combined))))
-    return closest_distances_generator(types, ratio_of_covalent_radii=0.7)
 
 
 def _make_checker(slab: Atoms, bl: dict[Any, float]) -> SlabClashChecker:
@@ -126,7 +120,7 @@ class TestSlabCheckerEquivalence:
             cell=slab.cell,
             pbc=slab.pbc,
         )
-        bl = _blmin_for(slab, mobile)
+        bl = blmin_for_atoms(slab + mobile)
         self._assert_equiv(slab, mobile, bl, expect=False)
 
     def test_clash_top_layer_graphite(self) -> None:
@@ -141,7 +135,7 @@ class TestSlabCheckerEquivalence:
             cell=slab.cell,
             pbc=slab.pbc,
         )
-        bl = _blmin_for(slab, mobile)
+        bl = blmin_for_atoms(slab + mobile)
         self._assert_equiv(slab, mobile, bl, expect=True)
 
     def test_clash_buried_layer_graphite(self) -> None:
@@ -156,7 +150,7 @@ class TestSlabCheckerEquivalence:
             cell=slab.cell,
             pbc=slab.pbc,
         )
-        bl = _blmin_for(slab, mobile)
+        bl = blmin_for_atoms(slab + mobile)
         self._assert_equiv(slab, mobile, bl, expect=True)
 
     def test_pbc_clash_across_cell_boundary(self) -> None:
@@ -175,7 +169,7 @@ class TestSlabCheckerEquivalence:
             cell=slab.cell,
             pbc=slab.pbc,
         )
-        bl = _blmin_for(slab, mobile)
+        bl = blmin_for_atoms(slab + mobile)
         # Verify the PBC collapse actually makes this a clash.
         self._assert_equiv(slab, mobile, bl, expect=True)
 
@@ -198,7 +192,7 @@ class TestSlabCheckerEquivalence:
             cell=slab.cell,
             pbc=slab.pbc,
         )
-        bl = _blmin_for(slab, mobile)
+        bl = blmin_for_atoms(slab + mobile)
         ase_result = atoms_too_close_two_sets(slab, mobile, bl)
         checker_result = _make_checker(slab, bl).is_too_close(
             mobile.get_atomic_numbers(), mobile.get_positions()
@@ -221,8 +215,7 @@ class TestSlabCheckerEquivalence:
 
     def test_fcc111_slab_3d_pbc(self) -> None:
         """Equivalence on FCC(111) slab with full 3D PBC."""
-        slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
-        slab.pbc = True
+        slab = build_pt111_slab(size=(2, 2, 3), vacuum=8.0)
         slab_top = slab.positions[:, 2].max()
         # Clear case.
         mobile_clear = Atoms(
@@ -231,7 +224,7 @@ class TestSlabCheckerEquivalence:
             cell=slab.cell,
             pbc=slab.pbc,
         )
-        bl = _blmin_for(slab, mobile_clear)
+        bl = blmin_for_atoms(slab + mobile_clear)
         self._assert_equiv(slab, mobile_clear, bl, expect=False)
         # Clash case: place right on top of a surface atom.
         top_pt = slab.positions[slab.positions[:, 2] > slab_top - 0.1][0]
@@ -261,7 +254,9 @@ def test_buried_layer_missed_by_top_layer_only() -> None:
     buried_c = slab.positions[np.abs(slab.positions[:, 2] - buried_z) < 0.1][0]
     # Place Pt just 0.4 Å above a buried-layer C.
     pt_pos = np.array([[buried_c[0], buried_c[1], buried_c[2] + 0.4]])
-    bl = _blmin_for(slab, Atoms("Pt", positions=pt_pos, cell=slab.cell, pbc=slab.pbc))
+    bl = blmin_for_atoms(
+        slab + Atoms("Pt", positions=pt_pos, cell=slab.cell, pbc=slab.pbc)
+    )
 
     # Full slab: clash detected.
     full_checker = _make_checker(slab, bl)
@@ -383,8 +378,7 @@ class TestMobileTooCloseNoCopy:
 def test_cut_and_splice_surface_children_pass_clash_check() -> None:
     """Children from cut-and-splice pairing must not clash with the slab (verified
     independently using atoms_too_close_two_sets)."""
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
-    slab.pbc = True
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=8.0)
     n_slab = len(slab)
     slab_top = slab.positions[:, 2].max()
 
@@ -393,10 +387,7 @@ def test_cut_and_splice_surface_children_pass_clash_check() -> None:
     dummy_ads = Atoms(
         ads_sym, positions=[[0, 0, 0]] * n_top, cell=slab.cell, pbc=slab.pbc
     )
-    all_types = get_all_atom_types(
-        slab + dummy_ads, list(range(n_slab, n_slab + n_top))
-    )
-    blmin = closest_distances_generator(all_types, ratio_of_covalent_radii=0.5)
+    blmin = blmin_for_atoms(slab + dummy_ads, ratio=0.5)
 
     def _make_parent(seed: int) -> Atoms:
         r = np.random.default_rng(seed)
@@ -451,8 +442,7 @@ def test_cut_and_splice_surface_children_pass_clash_check() -> None:
 def test_mobile_only_copy_and_reconstruct() -> None:
     """_mobile_only_copy strips the frozen prefix; _reconstruct_full_frame restores it
     exactly - correct atom count, positions, and info at both ends."""
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
-    slab.pbc = True
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=8.0)
     n_slab = len(slab)
     slab_top = slab.positions[:, 2].max()
     n_top = 3
@@ -501,8 +491,7 @@ def _make_offspring_context(
         pbc=False,
     )
     atoms_template.calc = EMT()
-    all_atom_types = get_all_atom_types(atoms_template, [78])
-    blmin = closest_distances_generator(all_atom_types, ratio_of_covalent_radii=0.7)
+    blmin = blmin_for_atoms(atoms_template)
     operators_list, name_map = create_mutation_operators(
         composition=composition,
         n_to_optimize=3,

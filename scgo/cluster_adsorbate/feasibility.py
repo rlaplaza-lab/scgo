@@ -9,13 +9,22 @@ import numpy as np
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import get_covalent_radius, get_vdw_radius
+from scgo.initialization.atomic_radii import (
+    covalent_radii_array,
+    get_covalent_radius,
+    get_vdw_radius,
+)
 from scgo.utils.validation import validation_context_prefix
 
 # Tammes spherical-cap packing efficiency on S^2 (covers tetrahedral N=4 at ~0.84
 # down to multi-ligand coordination shells around ~0.78).
 _SPHERICAL_CAP_PACKING_EFFICIENCY: float = 0.82
 _CORE_PACKING_FRACTION: float = 0.52
+_STERIC_VDW_SCALE: float = 0.80
+_MIN_SIN_THETA: float = 0.15
+_MAX_SIN_THETA: float = 0.96
+_ADSORBATE_ONLY_PACKING_EFFICIENCY: float = 0.55
+_ADSORBATE_ONLY_MAX_DIAMETER_A: float = 60.0
 
 
 def estimate_fragment_footprint_radius(fragment: Atoms, anchor_index: int = 0) -> float:
@@ -45,7 +54,7 @@ def _estimate_lateral_steric_radius(fragment: Atoms, anchor_index: int = 0) -> f
     rel = pos - anchor
     dists = np.linalg.norm(rel, axis=1)
     if len(fragment) == 1 or float(np.max(dists)) <= 1e-8:
-        return 0.80 * get_vdw_radius(symbols[int(anchor_index)])
+        return _STERIC_VDW_SCALE * get_vdw_radius(symbols[int(anchor_index)])
 
     # Outward axis is the mean unit vector from anchor to non-zero atoms
     nonzero = dists > 1e-8
@@ -57,7 +66,9 @@ def _estimate_lateral_steric_radius(fragment: Atoms, anchor_index: int = 0) -> f
     # Lateral offset perpendicular to outward binding axis + clash radius
     proj = (rel @ axis)[:, None] * axis[None, :]
     perp = np.linalg.norm(rel - proj, axis=1)
-    atom_steric = np.array([0.80 * get_vdw_radius(s) for s in symbols], dtype=float)
+    atom_steric = np.array(
+        [_STERIC_VDW_SCALE * get_vdw_radius(s) for s in symbols], dtype=float
+    )
     return float(np.max(perp + atom_steric))
 
 
@@ -72,7 +83,7 @@ def estimate_core_site_capacity(
     n_core = len(core_symbols)
     if n_core <= 0:
         return 0
-    core_radii = [get_covalent_radius(s) for s in core_symbols]
+    core_radii = covalent_radii_array(core_symbols)
     r_core_rms = float(np.sqrt(np.mean(np.square(core_radii))))
     r_core_sphere = r_core_rms * ((n_core / _CORE_PACKING_FRACTION) ** (1.0 / 3.0))
 
@@ -105,7 +116,7 @@ def estimate_core_site_capacity(
     r_shell = r_core_sphere + r_anchor
     # Two tangent spherical caps of lateral radius r_lat on sphere r_shell meet
     # at chord 2 * r_shell * sin(theta) = 2 * r_lat => sin(theta) = r_lat / r_shell.
-    sin_theta = min(0.96, max(0.15, r_lat / max(r_shell, 1e-6)))
+    sin_theta = min(_MAX_SIN_THETA, max(_MIN_SIN_THETA, r_lat / max(r_shell, 1e-6)))
     theta = asin(sin_theta)
     omega = max(1e-6, 2.0 * pi * (1.0 - cos(theta)))
     raw_cap = floor((4.0 * pi * _SPHERICAL_CAP_PACKING_EFFICIENCY) / omega)
@@ -143,8 +154,10 @@ def validate_adsorbate_placement_feasibility(
             ]
             # 2D packing disk diameter needed for n_frags lateral footprints
             total_area = sum(pi * (r**2) for r in lat_radii)
-            equiv_diameter = 2.0 * float(np.sqrt(total_area / (0.55 * pi)))
-            if equiv_diameter > 60.0:
+            equiv_diameter = 2.0 * float(
+                np.sqrt(total_area / (_ADSORBATE_ONLY_PACKING_EFFICIENCY * pi))
+            )
+            if equiv_diameter > _ADSORBATE_ONLY_MAX_DIAMETER_A:
                 raise SCGOValidationError(
                     f"{prefix}adsorbate-only system with {n_frags} fragments appears "
                     f"too extended for reliable placement (packing diameter {equiv_diameter:.1f} Å)."

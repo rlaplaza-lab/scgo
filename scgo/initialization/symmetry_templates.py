@@ -9,7 +9,6 @@ any finite group molsymm can plan. Used alongside magic-number polyhedra in
 from __future__ import annotations
 
 import hashlib
-from collections import Counter
 from collections.abc import Sequence
 from logging import Logger
 from math import ceil
@@ -71,9 +70,11 @@ _SEED_RETRY_OFFSETS = (0, 1)
 
 
 def _wyckoff_plan_exists(point_group: str, composition: Sequence[str]) -> bool:
-    """True when ``point_group`` admits enumerable Wyckoff plans for ``composition``."""
+    """True when ``point_group`` admits at least one Wyckoff plan for ``composition``."""
+    if point_group == "Kh":
+        return len(composition) == 1
     if point_group in ("Cinfv", "Dinfh"):
-        return True
+        return len(composition) >= 2
     try:
         sites = cached_wyckoff_positions(point_group)
         zs = _symbols_to_z(list(composition))
@@ -100,64 +101,25 @@ def _stable_rng_seed(point_group: str, composition: Sequence[str]) -> int:
     return int.from_bytes(digest[:8], "little") % (2**31)
 
 
-def _group_stoichiometry_feasible(
-    point_group: str,
-    counts: Counter[str],
-    n_atoms: int,
-) -> bool:
-    """Fast group-theoretic feasibility screen before enumerating Wyckoff plans."""
-    if n_atoms <= 1:
-        return False
-    # Heteronuclear singletons can only sit on the origin (at most 1) or along
-    # a polar symmetry axis / mirror plane (Cn, Cnv, Cs).
-    n_singletons = sum(1 for c in counts.values() if c == 1)
-    if n_singletons > 1 and not (
-        point_group == "Cs"
-        or (
-            point_group.startswith("C")
-            and point_group != "Ci"
-            and not point_group.endswith("h")
-        )
-    ):
-        return False
-    # Pure tetrahedral/octahedral/icosahedral groups allow at most 1 origin atom;
-    # every other Wyckoff orbit has multiplicity >= 4 (Td/T), 6 (Oh/O), or 12 (Ih/I).
-    min_non_origin_mult = {
-        "T": 4,
-        "Td": 4,
-        "Th": 6,
-        "O": 6,
-        "Oh": 6,
-        "I": 12,
-        "Ih": 12,
-    }.get(point_group, 1)
-    if min_non_origin_mult > 1:
-        small_species = [c for c in counts.values() if c < min_non_origin_mult]
-        if len(small_species) > 1 or (small_species and small_species[0] != 1):
-            return False
-    return True
-
-
 def _discovery_groups(composition: Sequence[str] | int) -> tuple[str, ...]:
     """Filter discovery groups by 3D crystallographic/polyhedral axes (n <= 6), AU bound, and stoichiometry."""
     if isinstance(composition, int):
         n_atoms = composition
-        counts: Counter[str] | None = None
+        zs: list[int] | None = None
+        n_species = 1
     else:
         comp_list = list(composition)
         n_atoms = len(comp_list)
-        counts = Counter(comp_list)
+        zs = _symbols_to_z(comp_list) if n_atoms > 1 else None
+        n_species = len(set(comp_list))
     if n_atoms <= 1:
         return ()
 
     max_au = (
-        _MAX_DISCOVERY_ASYMMETRIC_UNIT
-        if (counts is None or len(counts) <= 1)
-        else _MAX_DISCOVERY_AU_ALLOY
+        _MAX_DISCOVERY_ASYMMETRIC_UNIT if n_species <= 1 else _MAX_DISCOVERY_AU_ALLOY
     )
-    catalog = iter_finite_point_groups()
     out: list[str] = []
-    for pg in catalog:
+    for pg in iter_finite_point_groups():
         order = group_order_hint(pg)
         if order is None or order < 2:
             continue
@@ -167,8 +129,8 @@ def _discovery_groups(composition: Sequence[str] | int) -> tuple[str, ...]:
             continue
         if ceil(n_atoms / order) > max_au:
             continue
-        if counts is not None and not _group_stoichiometry_feasible(
-            pg, counts, n_atoms
+        if zs is not None and not has_enumerable_wyckoff_plans(
+            cached_wyckoff_positions(pg), zs
         ):
             continue
         out.append(pg)
@@ -245,7 +207,7 @@ def generate_symmetry_template_for_group(
                 max_attempts=_MAX_ATTEMPTS,
                 validate_fn=None,
                 plan_budget_cap=_PLAN_BUDGET,
-                apply_tags=False,
+                apply_tags=True,
                 enable_pack_search=use_pack,
                 clash_factor=clash_scale,
                 connectivity_factor=connectivity_factor,

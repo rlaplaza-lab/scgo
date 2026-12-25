@@ -30,6 +30,7 @@ from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc as combine_core_adsorbate,
 )
 from scgo.utils.combine_atoms import expand_cubic_cell_to_fit
+from scgo.utils.geometry_math import atoms_has_periodic_cell
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
 
@@ -45,7 +46,7 @@ def _validate_combined(
         connectivity_factor=config.structure_connectivity_factor,
         check_clashes=config.structure_check_clashes,
         check_connectivity=config.structure_check_connectivity,
-        use_mic=bool(any(combined.pbc)),
+        use_mic=atoms_has_periodic_cell(combined),
     )
 
 
@@ -118,7 +119,7 @@ def relax_metal_cluster_with_adsorbate(
     combined = combine_core_adsorbate(core_work, frag)
     # Only gas-phase (non-periodic) systems get a cubic bounding box; a periodic
     # core keeps its own cell/pbc.
-    if not any(combined.pbc):
+    if not atoms_has_periodic_cell(combined):
         expand_cubic_cell_to_fit(combined, config.cell_margin)
 
     ok0, err0 = True, ""
@@ -151,7 +152,7 @@ def relax_metal_cluster_with_adsorbate(
                 "Combined structure failed validation after relax: " + err1
             )
 
-    use_mic = bool(any(combined.pbc))
+    use_mic = atoms_has_periodic_cell(combined)
     bond_lengths: dict[tuple[int, int], float] = {}
     for i, j in bond_pairs:
         gi, gj = n_core + i, n_core + j

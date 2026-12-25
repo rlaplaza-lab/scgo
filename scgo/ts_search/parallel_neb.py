@@ -20,25 +20,23 @@ from scgo.ts_search.neb_checkpoint import (
     _UNSET,
     _resolve_saddle_gate_opts,
     _Unset,
-    attach_singlepoint_from_relax_output,
     make_ts_result_from_config,
 )
 from scgo.ts_search.neb_execution import (
     PairExecutionSession,
     apply_torchsim_band_output,
+    prescreen_band_energies_batch,
     validate_prescreened_band_energy,
 )
 from scgo.ts_search.neb_finalize import _make_neb_hessian_evaluators
 from scgo.ts_search.neb_interpolation import (
-    _image_has_cached_forces,
-    _image_potential_energy,
     build_ts_torchsim_relaxer,
     build_validated_neb_band_from_cfg,
     evaluate_bands_single_point,
     interpolate_path,
     neb_two_stage_barrier_floor,
     neb_uses_two_stage_climb,
-    resolve_neb_band_params,
+    resolve_neb_band_params_for_cfg,
     should_prescreen_neb_energy_profile,
     validate_initial_neb_path,
 )
@@ -98,14 +96,11 @@ def run_parallel_neb_search(
         if minima
         else []
     )
-    _default_imgs, spring_constant_f, default_neb_steps_i = resolve_neb_band_params(
-        neb_n_images=neb_cfg.neb_n_images,
-        neb_spring_constant=neb_cfg.neb_spring_constant,
-        neb_steps=neb_cfg.neb_steps,
-        system_type=system_type,
-        n_slab=neb_cfg.n_slab,
-        fmax=float(neb_cfg.neb_fmax),
-        mobile_symbols=sample_mob_syms,
+    _default_imgs, spring_constant_f, default_neb_steps_i = (
+        resolve_neb_band_params_for_cfg(
+            neb_cfg,
+            mobile_symbols=sample_mob_syms,
+        )
     )
 
     def _ensure_relaxer() -> Any:
@@ -184,53 +179,16 @@ def run_parallel_neb_search(
             continue
         setup_pairs.append(_SetupPair(pair_ord, pair_id, i, j, react_e, prod_e, images))
 
-    band_energy_lists: list[list[float] | None] = []
-    if setup_pairs and should_prescreen_neb_energy_profile(
-        neb_cfg.max_endpoint_mismatch,
-        neb_cfg.min_saddle_prominence,
-        neb_cfg.neb_max_spurious_barrier,
-    ):
-        need_eval_indices: list[int] = []
-        band_energy_lists = [None] * len(setup_pairs)
-        for setup_i, sp in enumerate(setup_pairs):
-            if all(_image_has_cached_forces(img) for img in sp.images):
-                band_energy_lists[setup_i] = [
-                    float(_image_potential_energy(img)) for img in sp.images
-                ]
-            else:
-                need_eval_indices.append(setup_i)
-        if need_eval_indices:
-            evaluated = evaluate_bands_single_point(
-                [setup_pairs[k].images for k in need_eval_indices],
-                _ensure_relaxer(),
-            )
-            for local_i, setup_i in enumerate(need_eval_indices):
-                band_energy_lists[setup_i] = evaluated[local_i]
-
-    product_sp_by_setup: dict[int, float] = {}
-    sym_need_product: list[int] = []
-    for setup_i, sp in enumerate(setup_pairs):
-        if not sp.images[-1].info.get("scgo_symmetry_copy") or sp.images[-1].info.get(
-            "scgo_band_energy_verified"
-        ):
-            continue
-        band_e = band_energy_lists[setup_i] if band_energy_lists else None
-        if band_e is not None:
-            product_sp_by_setup[setup_i] = float(band_e[-1])
-        elif _image_has_cached_forces(sp.images[-1]):
-            product_sp_by_setup[setup_i] = float(_image_potential_energy(sp.images[-1]))
-        else:
-            sym_need_product.append(setup_i)
-    if sym_need_product:
-        ep_atoms = [setup_pairs[k].images[-1] for k in sym_need_product]
-        ep_results = _ensure_relaxer().relax_batch(ep_atoms, steps=0)
-        for setup_i, ep_img, (ep_energy, ep_relaxed) in zip(
-            sym_need_product, ep_atoms, ep_results, strict=True
-        ):
-            attach_singlepoint_from_relax_output(
-                ep_img, ep_energy, ep_relaxed, require_forces=False
-            )
-            product_sp_by_setup[setup_i] = float(ep_energy)
+    band_energy_lists, product_sp_by_setup = prescreen_band_energies_batch(
+        [sp.images for sp in setup_pairs],
+        _ensure_relaxer,
+        prescreen_energy=should_prescreen_neb_energy_profile(
+            neb_cfg.max_endpoint_mismatch,
+            neb_cfg.min_saddle_prominence,
+            neb_cfg.neb_max_spurious_barrier,
+        ),
+        evaluate_bands_fn=evaluate_bands_single_point,
+    )
 
     for setup_i, sp in enumerate(setup_pairs):
         band_energies = band_energy_lists[setup_i] if band_energy_lists else None
@@ -266,19 +224,12 @@ def run_parallel_neb_search(
             continue
 
         pair_n_imgs = max(1, len(sp.images) - 2)
-        _n_img_p, _k_p, pair_steps_i = resolve_neb_band_params(
-            sp.images[0],
-            sp.images[-1],
+        _n_img_p, _k_p, pair_steps_i = resolve_neb_band_params_for_cfg(
+            neb_cfg,
+            reactant=sp.images[0],
+            product=sp.images[-1],
             neb_n_images=pair_n_imgs,
             neb_spring_constant=spring_constant_f,
-            neb_steps=neb_cfg.neb_steps,
-            system_type=system_type,
-            n_slab=neb_cfg.n_slab,
-            fmax=float(neb_cfg.neb_fmax),
-            mic=bool(
-                neb_cfg.neb_interpolation_mic
-                and not sp.images[-1].info.get("scgo_moiety_breaks_mic")
-            ),
             mobile_symbols=sample_mob_syms,
         )
         active_bands.append(sp.images)

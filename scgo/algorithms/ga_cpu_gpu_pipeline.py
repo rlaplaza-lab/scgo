@@ -135,12 +135,7 @@ class GpuRelaxWorker:
             thread = self._thread
             if thread is None:
                 return
-            while (
-                len(self._jobs) >= self._max_pending
-                and not self._dead
-                and thread.is_alive()
-            ):
-                self._cond.wait()
+            self._jobs.clear()
             if not self._dead and thread.is_alive():
                 self._jobs.append(self._STOP)
                 self._cond.notify_all()

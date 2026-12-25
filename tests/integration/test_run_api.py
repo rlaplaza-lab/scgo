@@ -10,7 +10,6 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 from ase.calculators.emt import EMT
 
 import scgo.runner_ts as runner_ts_mod
@@ -47,9 +46,9 @@ from tests.helpers import (
     adsorbates_oh as _adsorbates_oh,
 )
 from tests.helpers import (
-    build_pt111_slab,
     capture_logger_records,
     emt_ts_search_kwargs,
+    make_pt111_surface_config,
 )
 
 CORE_LOGGER_NAME = "scgo.minima_search.core"
@@ -67,16 +66,13 @@ def _emt_ts_surf_ads(surface_config: SurfaceSystemConfig) -> dict[str, Any]:
 
 
 def _surface_cfg() -> SurfaceSystemConfig:
-    slab = build_pt111_slab(size=(2, 2, 1))
-    slab.pbc = [True, True, True]
-    return SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    return make_pt111_surface_config(size=(2, 2, 1), pbc=True, fix_all_slab_atoms=True)
 
 
 def _slab_search_cfg() -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    return SurfaceSystemConfig(
-        slab=slab,
+    return make_pt111_surface_config(
+        size=(2, 2, 2),
+        pbc=True,
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=1,
         name="pt_slab",
@@ -759,10 +755,9 @@ def test_run_go_ts_campaign_accepts_params_only_surface_config(
 
 
 def test_run_go_campaign_allows_empty_surface_composition(tmp_path: Path) -> None:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
+        size=(2, 2, 2),
+        pbc=True,
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=1,
     )
@@ -1011,35 +1006,19 @@ def test_run_go_ts_rejects_mismatched_seeds() -> None:
         )
 
 
-def test_run_go_ts_rejects_mismatched_go_run_surface_config() -> None:
+@pytest.mark.parametrize("mismatch_side", ["go", "ts"])
+def test_run_go_ts_rejects_mismatched_run_surface_config(mismatch_side: str) -> None:
     cfg = _surface_cfg()
-    slab_b = fcc111("Pt", size=(4, 4, 1), vacuum=6.0, orthogonal=True)
-    slab_b.pbc = [True, True, True]
-    cfg_b = SurfaceSystemConfig(slab=slab_b, fix_all_slab_atoms=True)
+    cfg_b = make_pt111_surface_config(size=(4, 4, 1), pbc=True, fix_all_slab_atoms=True)
+    ts_cfg = cfg if mismatch_side == "go" else cfg_b
+    run_cfg = cfg_b if mismatch_side == "go" else cfg
     with pytest.raises(SCGOValidationError, match="surface_config"):
         run_go_ts(
             ["Pt", "Pt", "Pt", "Pt", "Pt"],
             go_params={"surface_config": cfg, "optimizer_params": {"ga": {}}},
-            ts_params=_emt_ts_surf_ads(cfg),
+            ts_params=_emt_ts_surf_ads(ts_cfg),
             verbosity=0,
-            surface_config=cfg_b,
-            system_type="surface_cluster_adsorbate",
-            adsorbates=_adsorbates_oh(n=2),
-        )
-
-
-def test_run_go_ts_rejects_mismatched_ts_run_surface_config() -> None:
-    cfg = _surface_cfg()
-    slab_b = fcc111("Pt", size=(4, 4, 1), vacuum=6.0, orthogonal=True)
-    slab_b.pbc = [True, True, True]
-    cfg_b = SurfaceSystemConfig(slab=slab_b, fix_all_slab_atoms=True)
-    with pytest.raises(SCGOValidationError, match="surface_config"):
-        run_go_ts(
-            ["Pt", "Pt", "Pt", "Pt", "Pt"],
-            go_params={"surface_config": cfg, "optimizer_params": {"ga": {}}},
-            ts_params=_emt_ts_surf_ads(cfg_b),
-            verbosity=0,
-            surface_config=cfg,
+            surface_config=run_cfg,
             system_type="surface_cluster_adsorbate",
             adsorbates=_adsorbates_oh(n=2),
         )

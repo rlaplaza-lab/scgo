@@ -150,58 +150,56 @@ def test_ga_go_offspring_fraction_creates_expected_offspring(
     assert len(unique_confids) - population_size == expected_offspring
 
 
-def test_ga_go_parallel_offspring_deterministic(tmp_path: Path) -> None:
-    calc = EMT()
+@pytest.mark.parametrize(
+    ("seed", "prefix", "n_pt", "offs_frac", "n_relax", "adaptive"),
+    [
+        pytest.param(1234, "torchsim", 3, 0.34, 1, False, id="pt3_basic"),
+        pytest.param(
+            271828,
+            "adaptive",
+            4,
+            0.5,
+            2,
+            True,
+            marks=[
+                pytest.mark.requires_multicore,
+                pytest.mark.xdist_group(name="no_nested_pool"),
+            ],
+            id="adaptive_pt4",
+        ),
+    ],
+)
+def test_ga_go_parallel_offspring_deterministic(
+    tmp_path: Path,
+    seed: int,
+    prefix: str,
+    n_pt: int,
+    offs_frac: float,
+    n_relax: int,
+    adaptive: bool,
+) -> None:
     kwargs: dict[str, Any] = {
-        "composition": ["Pt"] * 3,
-        "calculator": calc,
+        "composition": ["Pt"] * n_pt,
+        "calculator": EMT(),
         "relaxer": MockRelaxer(max_steps=1),
         "niter": 1,
-        "population_size": 3,
-        "offspring_fraction": 0.34,
-        "niter_local_relaxation": 1,
+        "population_size": n_pt,
+        "offspring_fraction": offs_frac,
+        "niter_local_relaxation": n_relax,
         "batch_size": None,
         "verbosity": 0,
         "clean": True,
         "previous_search_glob": ".__scgo_no_prior_runs__/**/*.db",
+        **({"use_adaptive_mutations": True} if adaptive else {}),
     }
     assert_serial_parallel_offspring_equal(
         tmp_path,
-        seed=1234,
+        seed=seed,
         ga_kwargs=kwargs,
         rtol=0.0,
         atol=1e-12,
-        output_suffix_serial="torchsim_single_worker",
-        output_suffix_parallel="torchsim_parallel_worker",
-    )
-
-
-@pytest.mark.requires_multicore
-@pytest.mark.xdist_group(name="no_nested_pool")
-def test_ga_go_parallel_offspring_deterministic_adaptive_pt4(tmp_path: Path) -> None:
-    calc = EMT()
-    kwargs: dict[str, Any] = {
-        "composition": ["Pt"] * 4,
-        "calculator": calc,
-        "relaxer": MockRelaxer(max_steps=1),
-        "niter": 1,
-        "population_size": 4,
-        "offspring_fraction": 0.5,
-        "niter_local_relaxation": 2,
-        "batch_size": None,
-        "verbosity": 0,
-        "use_adaptive_mutations": True,
-        "clean": True,
-        "previous_search_glob": ".__scgo_no_prior_runs__/**/*.db",
-    }
-    assert_serial_parallel_offspring_equal(
-        tmp_path,
-        seed=271828,
-        ga_kwargs=kwargs,
-        rtol=0.0,
-        atol=1e-12,
-        output_suffix_serial="adaptive_single_worker",
-        output_suffix_parallel="adaptive_parallel_worker",
+        output_suffix_serial=f"{prefix}_single_worker",
+        output_suffix_parallel=f"{prefix}_parallel_worker",
     )
 
 

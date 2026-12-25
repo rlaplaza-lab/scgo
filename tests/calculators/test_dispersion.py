@@ -400,3 +400,45 @@ def test_r2scan_d3_hessian_releases_cuda_vram_on_error(
             Atoms("H", positions=[[0.0, 0.0, 0.0]]), _CudaErrorModel()
         )
     assert released == ["cuda:0"]
+
+
+def test_wrap_model_with_r2scan_d3_does_not_double_wrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``wrap_model_with_r2scan_d3`` is idempotent on a ``SumModel`` containing D3."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from torch_sim.models.dispersion import D3DispersionModel
+    from torch_sim.models.interface import ModelInterface, SumModel
+
+    from scgo.calculators import dispersion as disp
+
+    def _init_stub(self: object) -> None:
+        ModelInterface.__init__(self)  # type: ignore[arg-type]
+        self._device, self._dtype = torch.device("cpu"), torch.float64  # type: ignore[attr-defined]
+        self._compute_forces, self._compute_stress = True, False  # type: ignore[attr-defined]
+
+    base_cls = type(
+        "_BaseModel",
+        (ModelInterface,),
+        {"__init__": _init_stub, "forward": lambda self, s, **k: {}},
+    )
+    d3_cls = type(
+        "_StubD3",
+        (D3DispersionModel,),
+        {"__init__": _init_stub, "forward": lambda self, s, **k: {}},
+    )
+    make_calls = 0
+
+    def _fake_make_d3(**_kw: object) -> object:
+        nonlocal make_calls
+        make_calls += 1
+        return d3_cls()
+
+    monkeypatch.setattr(disp, "make_r2scan_d3_model", _fake_make_d3)
+    wrapped = disp.wrap_model_with_r2scan_d3(base_cls())
+    assert (
+        isinstance(wrapped, SumModel) and len(wrapped.models) == 2 and make_calls == 1
+    )
+    assert disp.wrap_model_with_r2scan_d3(wrapped) is wrapped
+    assert len(wrapped.models) == 2 and make_calls == 1

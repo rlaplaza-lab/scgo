@@ -30,6 +30,7 @@ from tests.helpers import (
     create_cu2_ts_searches_dir,
     create_preparedb,
     mark_test_minima_as_final,
+    write_minima_db,
 )
 from tests.ts_search.neb_fixtures import StubNebRelaxer
 
@@ -426,29 +427,18 @@ def test_find_transition_state_reports_final_fmax_and_neb_converged(
         assert res["neb_converged"] == (res["final_fmax"] < 1e-6)
 
 
-def _make_pt2_relaxed_db(
-    run_dir: Path, db_name: str, geometries: list[list[list[float]]]
-) -> str:
-    """Create a populated final-tagged Pt2 minima database under ``run_dir``."""
-    from scgo.database import get_connection
-
-    run_dir.mkdir(parents=True, exist_ok=True)
-    db_path = run_dir / db_name
-    db = create_preparedb(Atoms("Pt2"), db_path, population_size=10)
-    for idx, pos in enumerate(geometries):
+def _pt2_entries(
+    geometries: list[list[list[float]]],
+) -> list[tuple[Atoms, float, dict[str, Any]]]:
+    entries: list[tuple[Atoms, float, dict[str, Any]]] = []
+    for idx, pos in enumerate(geometries, start=1):
         atoms = Atoms("Pt2", positions=pos)
         atoms.center(vacuum=5.0)
-        atoms.info.setdefault("key_value_pairs", {})["raw_score"] = -1.0 - 0.1 * idx
-        db.add_unrelaxed_candidate(atoms, description=f"pt2_{db_name}_{idx}")
-    with get_connection(str(db_path)) as da:
-        while da.get_number_of_unrelaxed_candidates() > 0:
-            cand = da.get_an_unrelaxed_candidate()
-            cand.info.setdefault("key_value_pairs", {})
-            cand.calc = EMT()
-            cand.info["key_value_pairs"]["raw_score"] = -cand.get_potential_energy()
-            da.add_relaxed_step(cand)
-    mark_test_minima_as_final(db_path)
-    return str(db_path)
+        atoms.calc = EMT()
+        energy = float(atoms.get_potential_energy())
+        atoms.calc = None
+        entries.append((atoms, energy, {"gaid": idx}))
+    return entries
 
 
 def _stub_pt2_find_ts(
@@ -501,8 +491,11 @@ def test_run_transition_state_search_tags_non_ga_db_files(
     ]
     for db_name in ("bh_go.db", "simple_go.db"):
         sub_root = tmp_path / db_name.replace(".db", "")
-        db_file = _make_pt2_relaxed_db(
-            sub_root / "Pt2_searches" / "run_20260101_120000", db_name, geoms
+        db_file = str(
+            write_minima_db(
+                sub_root / "Pt2_searches" / "run_20260101_120000" / db_name,
+                _pt2_entries(geoms),
+            )
         )
         results = run_transition_state_search(
             composition=["Pt", "Pt"],
@@ -613,11 +606,17 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(
     from scgo.metadata.atoms import get_tag
 
     run_dir = tmp_path / "Pt2_searches" / "run_20260102_120000"
-    bh_db = _make_pt2_relaxed_db(
-        run_dir, "bh_go.db", [[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]]
+    bh_db = str(
+        write_minima_db(
+            run_dir / "bh_go.db",
+            _pt2_entries([[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]]),
+        )
     )
-    simple_db = _make_pt2_relaxed_db(
-        run_dir, "simple_go.db", [[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]]]
+    simple_db = str(
+        write_minima_db(
+            run_dir / "simple_go.db",
+            _pt2_entries([[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]]]),
+        )
     )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.find_transition_state",

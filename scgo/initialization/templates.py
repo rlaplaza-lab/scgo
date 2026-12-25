@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from logging import Logger
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 from ase import Atom, Atoms
@@ -97,7 +97,6 @@ from .initialization_config import (
     MAGIC_NUMBERS,
     OCTA_SIZE_TO_PARAMS,
     PLACEMENT_RADIUS_SCALING_DEFAULT,
-    POSITION_COMPARISON_TOLERANCE_FACTOR,
     TEMPLATE_NN_COORDINATION_FACTOR,
     TEMPLATE_ROTATION_CANDIDATES,
 )
@@ -151,8 +150,6 @@ def _get_or_create_rotated_variant(
 ICOSAHEDRON_SHELL_TO_ATOMS: dict[int, int] = {
     shells: count for count, shells in ICO_SIZE_TO_SHELLS.items() if shells <= 5
 }
-
-_TEMPLATE_REGISTRY: dict[str, dict[str, Any]] = {}
 
 
 def _get_base_element(composition: list[str]) -> str:
@@ -836,47 +833,6 @@ def _assign_balanced_composition_if_multi(
     )
 
 
-def _deduplicate_positions(
-    positions: list[np.ndarray] | list[list[float]], bond_length: float
-) -> list[np.ndarray]:
-    """Remove duplicate positions from a list using bond-length-based tolerance.
-
-    Args:
-        positions: List of position arrays or lists
-        bond_length: Typical bond length for calculating tolerance
-
-    Returns:
-        List of unique positions as numpy arrays
-    """
-    position_tolerance: float = bond_length * POSITION_COMPARISON_TOLERANCE_FACTOR
-    unique_positions: list[np.ndarray] = []
-    for pos in positions:
-        pos_array: np.ndarray[tuple[Any, ...], np.dtype[Any]] = np.array(pos)
-        if not any(
-            np.allclose(pos_array, up, atol=position_tolerance)
-            for up in unique_positions
-        ):
-            unique_positions.append(pos_array)
-    return unique_positions
-
-
-def _validate_n_atoms(n_atoms: int, expected: int | None) -> bool:
-    """Validate that n_atoms matches expected value for a template.
-
-    Args:
-        n_atoms: Number of atoms to validate
-        expected: Expected number of atoms (None means no specific requirement)
-
-    Returns:
-        True if n_atoms is positive and matches ``expected``, False otherwise
-    """
-    if n_atoms <= 0:
-        return False
-    # Silently skip - this is expected during template discovery
-    # Debug logging here creates excessive noise
-    return expected is None or n_atoms == expected
-
-
 def _finalize_base_template(
     cluster: Atoms,
     composition: list[str],
@@ -953,51 +909,6 @@ def _run_template_builder(
         return None
 
 
-def _generate_custom_template(
-    template_name: str,
-    composition: list[str],
-    n_atoms: int,
-    position_generator: Callable[
-        [list[str], int, float], list[np.ndarray] | list[list[float]]
-    ],
-    rng: np.random.Generator | None = None,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    n_atoms_validator: Callable[[int], tuple[bool, str | None]] | None = None,
-    post_process: Callable[[Atoms, list[str], int], Atoms] | None = None,
-    expected_n_atoms: int | None = None,
-    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
-    prefer_centered_singleton: bool = False,
-) -> Atoms | None:
-    if expected_n_atoms is not None and not _validate_n_atoms(
-        n_atoms, expected_n_atoms
-    ):
-        return None
-    if n_atoms_validator is not None and not n_atoms_validator(n_atoms)[0]:
-        return None
-
-    def _build(base_element: str) -> Atoms:
-        a = _get_typical_bond_length(composition)
-        positions = position_generator(composition, n_atoms, a)
-        cluster = Atoms([base_element] * len(positions), positions=positions)
-        return (
-            post_process(cluster, composition, n_atoms)
-            if post_process is not None
-            else cluster
-        )
-
-    return _run_template_builder(
-        template_name,
-        composition,
-        n_atoms,
-        rng,
-        _build,
-        connectivity_factor=connectivity_factor,
-        min_distance_factor=min_distance_factor,
-        prefer_centered_singleton=prefer_centered_singleton,
-    )
-
-
 def _rescale_cluster_to_bond_length(
     atoms: Atoms,
     composition: list[str],
@@ -1012,98 +923,6 @@ def _rescale_cluster_to_bond_length(
     current_scale = float(np.min(dist_matrix, axis=1).mean())
     if current_scale > 0:
         _scale_positions_about_com(atoms, positions, a / current_scale)
-
-
-def _register_ase_template(
-    template_name: str,
-    find_params_func: Callable[[int], Any],
-    generate_base_func: Callable[[str, Any], Atoms],
-) -> None:
-    """Register an ASE-based template generator in the template registry.
-
-    Args:
-        template_name: Name of the template type
-        find_params_func: Function to find parameters for the template
-        generate_base_func: Function to generate base cluster from parameters
-    """
-    _TEMPLATE_REGISTRY[template_name] = {
-        "find_params": find_params_func,
-        "generate_base": generate_base_func,
-    }
-
-
-_register_ase_template(
-    "icosahedron",
-    find_params_func=_find_icosahedron_shells,
-    generate_base_func=lambda elem, params: Atoms(
-        Icosahedron(
-            symbol=elem,
-            noshells=params,
-            latticeconstant=_get_ase_lattice_constant(elem),
-        )
-    ),
-)
-
-_register_ase_template(
-    "decahedron",
-    find_params_func=_find_decahedron_params,
-    generate_base_func=lambda elem, params: Atoms(
-        Decahedron(
-            symbol=elem,
-            p=params[0],
-            q=params[1],
-            r=params[2],
-            latticeconstant=_get_ase_lattice_constant(elem),
-        )
-    ),
-)
-
-_register_ase_template(
-    "octahedron",
-    find_params_func=_find_octahedron_params,
-    generate_base_func=lambda elem, params: Atoms(
-        Octahedron(
-            symbol=elem,
-            length=params[0],
-            cutoff=params[1],
-            latticeconstant=_get_ase_lattice_constant(elem),
-        )
-    ),
-)
-
-
-def _generate_ase_template_with_common_pattern(
-    composition: list[str],
-    n_atoms: int,
-    rng: np.random.Generator | None,
-    template_name: str,
-    find_params_func: Callable[[int], Any],
-    generate_base_func: Callable[[str, Any], Atoms],
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
-    prefer_centered_singleton: bool = False,
-) -> Atoms | None:
-    """Generate and rescale an ASE-based polyhedral template."""
-    params = find_params_func(n_atoms)
-    if params is None:
-        return None
-
-    def _build(base_element: str) -> Atoms:
-        cluster = generate_base_func(base_element, params)
-        _rescale_cluster_to_bond_length(cluster, composition)
-        return cluster
-
-    return _run_template_builder(
-        template_name,
-        composition,
-        n_atoms,
-        rng,
-        _build,
-        connectivity_factor=connectivity_factor,
-        min_distance_factor=min_distance_factor,
-        prefer_centered_singleton=prefer_centered_singleton,
-    )
 
 
 def _set_template_info(atoms: Atoms, template_name: str) -> None:
@@ -1269,7 +1088,7 @@ def _adjust_template_to_target(
                 return None
             gated = _drop_linear_template(adjusted, template_name)
             if gated is None:
-                return None
+                continue
             _set_template_info(gated, template_name)
             return gated
         return None
@@ -1294,52 +1113,6 @@ def _adjust_template_to_target(
     return _drop_linear_template(cluster, template_name)
 
 
-def _generate_ase_template_from_registry(
-    template_name: str,
-    composition: list[str],
-    n_atoms: int,
-    rng: np.random.Generator | None = None,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
-    prefer_centered_singleton: bool = False,
-) -> Atoms | None:
-    """Helper to generate ASE-based template from registry.
-
-    Args:
-        template_name: Name of template type (e.g., "icosahedron")
-        composition: List of element symbols
-        n_atoms: Target number of atoms
-        rng: Optional random number generator
-        connectivity_factor: Factor for connectivity threshold
-        min_distance_factor: Factor for minimum distance checks
-        prefer_centered_singleton: When True, place a unique singleton species
-            at the center atom of centered polyhedra.
-
-    Returns:
-        Atoms object with template structure, or None if generation fails
-    """
-    config = _TEMPLATE_REGISTRY.get(template_name)
-    if config is None:
-        logger.warning("%s template not registered", template_name.capitalize())
-        return None
-
-    find_params = cast(Callable[[int], Any], config["find_params"])
-    generate_base = cast(Callable[[str, Any], Atoms], config["generate_base"])
-
-    return _generate_ase_template_with_common_pattern(
-        composition=composition,
-        n_atoms=n_atoms,
-        rng=rng,
-        template_name=template_name,
-        find_params_func=find_params,
-        generate_base_func=generate_base,
-        connectivity_factor=connectivity_factor,
-        min_distance_factor=min_distance_factor,
-        prefer_centered_singleton=prefer_centered_singleton,
-    )
-
-
 def _generate_tetrahedron_positions(
     comp: list[str], n: int, bond_length: float
 ) -> list[np.ndarray]:
@@ -1358,16 +1131,6 @@ def _generate_tetrahedron_positions(
     ]
 
 
-def _validate_cube(n: int) -> tuple[bool, str | None]:
-    cube_root = round(n ** (1 / 3))
-    if cube_root**3 == n:
-        return True, None
-    return False, (
-        f"cube template only supports perfect cubes (n³), got {n}. "
-        f"Returning None instead of falling back to other template."
-    )
-
-
 def _generate_cube_positions(
     comp: list[str], n: int, bond_length: float
 ) -> list[np.ndarray]:
@@ -1381,12 +1144,6 @@ def _generate_cube_positions(
     ]
 
 
-def _validate_cuboctahedron(n: int) -> tuple[bool, str | None]:
-    if n in (12, 13):
-        return True, None
-    return False, f"cuboctahedron template only supports 12 or 13 atoms, got {n}."
-
-
 def _generate_cuboctahedron_positions(
     comp: list[str],
     n: int,
@@ -1394,20 +1151,19 @@ def _generate_cuboctahedron_positions(
 ) -> list[np.ndarray]:
     _ = (comp, n)
     s: float = float(bond_length / np.sqrt(2.0))
-    positions = []
-    for sign1 in [-1, 1]:
-        for sign2 in [-1, 1]:
-            positions.append([sign1 * s, sign2 * s, 0.0])
-            positions.append([sign1 * s, 0.0, sign2 * s])
-            positions.append([0.0, sign1 * s, sign2 * s])
-    return _deduplicate_positions(positions, bond_length)
+    positions: list[np.ndarray] = []
+    for sign1 in (-1, 1):
+        for sign2 in (-1, 1):
+            positions.append(np.array([sign1 * s, sign2 * s, 0.0]))
+            positions.append(np.array([sign1 * s, 0.0, sign2 * s]))
+            positions.append(np.array([0.0, sign1 * s, sign2 * s]))
+    return positions
 
 
 def _post_process_cuboctahedron(cluster: Atoms, comp: list[str], n: int) -> Atoms:
     if n == 13:
         base_element: str = _get_base_element(comp)
-        center_pos = np.array([0.0, 0.0, 0.0])
-        cluster.append(Atom(base_element, center_pos))
+        cluster.append(Atom(base_element, np.array([0.0, 0.0, 0.0])))
     return cluster
 
 
@@ -1418,73 +1174,138 @@ def _generate_truncated_octahedron_positions(
 ) -> list[np.ndarray]:
     _ = (comp, n)
     s: float = float(bond_length / np.sqrt(2.0))
-    positions: list[list[float]] = []
-    for x_sign in [-1, 1]:
-        for y_sign in [-1, 1]:
-            for z_sign in [-1, 1]:
-                minus_count: int = sum([x_sign < 0, y_sign < 0, z_sign < 0])
-                if minus_count % 2 == 0:
+    positions: list[np.ndarray] = []
+    for x_sign in (-1, 1):
+        for y_sign in (-1, 1):
+            for z_sign in (-1, 1):
+                if ((x_sign < 0) + (y_sign < 0) + (z_sign < 0)) % 2 == 0:
                     positions.extend(
                         [
-                            [2 * s * x_sign, s * y_sign, 0.0],
-                            [2 * s * x_sign, 0.0, s * z_sign],
-                            [s * x_sign, 2 * s * y_sign, 0.0],
-                            [s * x_sign, 0.0, 2 * s * z_sign],
-                            [0.0, 2 * s * y_sign, s * z_sign],
-                            [0.0, s * y_sign, 2 * s * z_sign],
+                            np.array([2 * s * x_sign, s * y_sign, 0.0]),
+                            np.array([2 * s * x_sign, 0.0, s * z_sign]),
+                            np.array([s * x_sign, 2 * s * y_sign, 0.0]),
+                            np.array([s * x_sign, 0.0, 2 * s * z_sign]),
+                            np.array([0.0, 2 * s * y_sign, s * z_sign]),
+                            np.array([0.0, s * y_sign, 2 * s * z_sign]),
                         ]
                     )
-    unique_positions = _deduplicate_positions(positions, bond_length)
-    if len(unique_positions) != 24:
-        raise SCGOValidationError(
-            f"truncated_octahedron template requires exactly 24 positions, "
-            f"got {len(unique_positions)}"
+    return positions
+
+
+@dataclass(frozen=True)
+class _TemplateSpec:
+    """Unified specification for an ASE-cluster or analytic polyhedral template."""
+
+    build_base: Callable[[str, list[str], int], Atoms | None]
+    is_exact_size: Callable[[int], bool]
+    exact_only: bool = False
+
+
+def _build_ase_base(
+    find_params: Callable[[int], Any],
+    make_atoms: Callable[[str, Any], Atoms],
+) -> Callable[[str, list[str], int], Atoms | None]:
+    def _builder(
+        base_element: str, composition: list[str], n_atoms: int
+    ) -> Atoms | None:
+        params = find_params(n_atoms)
+        if params is None:
+            return None
+        cluster = make_atoms(base_element, params)
+        _rescale_cluster_to_bond_length(cluster, composition)
+        return cluster
+
+    return _builder
+
+
+def _build_custom_base(
+    pos_fn: Callable[[list[str], int, float], list[np.ndarray]],
+    post_process: Callable[[Atoms, list[str], int], Atoms] | None = None,
+) -> Callable[[str, list[str], int], Atoms | None]:
+    def _builder(base_element: str, composition: list[str], n_atoms: int) -> Atoms:
+        positions = pos_fn(composition, n_atoms, _get_typical_bond_length(composition))
+        cluster = Atoms([base_element] * len(positions), positions=positions)
+        return (
+            post_process(cluster, composition, n_atoms)
+            if post_process is not None
+            else cluster
         )
-    return unique_positions
+
+    return _builder
 
 
-@dataclass
-class _CustomTemplateSpec:
-    """Specification for a custom (position-generator based) template.
-
-    Attributes:
-        position_generator: Function producing unscaled positions for the
-            template given (composition, n_atoms, bond_length).
-        expected_n_atoms: Optional exact atom count the template must produce.
-        n_atoms_validator: Optional validator returning (is_valid, error_message).
-        post_process: Optional hook run after composition assignment.
-    """
-
-    position_generator: Callable[
-        [list[str], int, float], list[np.ndarray] | list[list[float]]
-    ]
-    expected_n_atoms: int | None = None
-    n_atoms_validator: Callable[[int], tuple[bool, str | None]] | None = None
-    post_process: Callable[[Atoms, list[str], int], Atoms] | None = None
-
-
-_CUSTOM_TEMPLATE_SPECS: dict[str, _CustomTemplateSpec] = {
-    "tetrahedron": _CustomTemplateSpec(
-        position_generator=_generate_tetrahedron_positions,
-        expected_n_atoms=4,
+_TEMPLATE_SPECS: dict[str, _TemplateSpec] = {
+    "icosahedron": _TemplateSpec(
+        build_base=_build_ase_base(
+            _find_icosahedron_shells,
+            lambda elem, p: Atoms(
+                Icosahedron(
+                    symbol=elem,
+                    noshells=p,
+                    latticeconstant=_get_ase_lattice_constant(elem),
+                )
+            ),
+        ),
+        is_exact_size=lambda n: n in ICOSAHEDRON_SHELL_TO_ATOMS.values(),
     ),
-    "cube": _CustomTemplateSpec(
-        position_generator=_generate_cube_positions,
-        n_atoms_validator=_validate_cube,
+    "decahedron": _TemplateSpec(
+        build_base=_build_ase_base(
+            _find_decahedron_params,
+            lambda elem, p: Atoms(
+                Decahedron(
+                    symbol=elem,
+                    p=p[0],
+                    q=p[1],
+                    r=p[2],
+                    latticeconstant=_get_ase_lattice_constant(elem),
+                )
+            ),
+        ),
+        is_exact_size=lambda n: any(
+            c == n and (c == 1 or p[0] >= 2 or p[2] >= 1)
+            for c, p in _DECAHEDRON_PARAM_TABLE
+        ),
     ),
-    "cuboctahedron": _CustomTemplateSpec(
-        position_generator=_generate_cuboctahedron_positions,
-        n_atoms_validator=_validate_cuboctahedron,
-        post_process=_post_process_cuboctahedron,
+    "cuboctahedron": _TemplateSpec(
+        build_base=_build_custom_base(
+            _generate_cuboctahedron_positions, _post_process_cuboctahedron
+        ),
+        is_exact_size=lambda n: n in (12, 13),
+        exact_only=True,
     ),
-    "truncated_octahedron": _CustomTemplateSpec(
-        position_generator=_generate_truncated_octahedron_positions,
-        expected_n_atoms=24,
+    "truncated_octahedron": _TemplateSpec(
+        build_base=_build_custom_base(_generate_truncated_octahedron_positions),
+        is_exact_size=lambda n: n == 24,
+        exact_only=True,
+    ),
+    "octahedron": _TemplateSpec(
+        build_base=_build_ase_base(
+            _find_octahedron_params,
+            lambda elem, p: Atoms(
+                Octahedron(
+                    symbol=elem,
+                    length=p[0],
+                    cutoff=p[1],
+                    latticeconstant=_get_ase_lattice_constant(elem),
+                )
+            ),
+        ),
+        is_exact_size=lambda n: any(c == n for c, _ in _OCTAHEDRON_PARAM_TABLE),
+    ),
+    "cube": _TemplateSpec(
+        build_base=_build_custom_base(_generate_cube_positions),
+        is_exact_size=lambda n: n > 0 and round(n ** (1.0 / 3.0)) ** 3 == n,
+        exact_only=True,
+    ),
+    "tetrahedron": _TemplateSpec(
+        build_base=_build_custom_base(_generate_tetrahedron_positions),
+        is_exact_size=lambda n: n == 4,
+        exact_only=True,
     ),
 }
 
 
-def _generate_custom_template_by_name(
+def _generate_template_from_spec(
     template_name: str,
     composition: list[str],
     n_atoms: int,
@@ -1494,82 +1315,34 @@ def _generate_custom_template_by_name(
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     prefer_centered_singleton: bool = False,
 ) -> Atoms | None:
-    """Generate a custom template by consulting the ``_CUSTOM_TEMPLATE_SPECS`` table.
-
-    Args:
-        template_name: Key in ``_CUSTOM_TEMPLATE_SPECS``.
-        composition: List of element symbols.
-        n_atoms: Target number of atoms.
-        rng: Optional random number generator.
-        connectivity_factor: Factor for connectivity threshold.
-        min_distance_factor: Factor for minimum distance checks.
-        prefer_centered_singleton: When True, place a unique singleton species
-            at the center atom of centered polyhedra.
-
-    Returns:
-        Atoms object with template structure, or None if generation fails.
-    """
-    spec = _CUSTOM_TEMPLATE_SPECS.get(template_name)
-    if spec is None:
-        logger.warning("%s template not registered", template_name.capitalize())
+    spec = _TEMPLATE_SPECS.get(template_name)
+    if (
+        spec is None
+        or n_atoms <= 0
+        or (spec.exact_only and not spec.is_exact_size(n_atoms))
+    ):
         return None
-    return _generate_custom_template(
-        template_name=template_name,
-        composition=composition,
-        n_atoms=n_atoms,
-        position_generator=spec.position_generator,
-        rng=rng,
+    return _run_template_builder(
+        template_name,
+        composition,
+        n_atoms,
+        rng,
+        lambda base_el: spec.build_base(base_el, composition, n_atoms),
         connectivity_factor=connectivity_factor,
-        n_atoms_validator=spec.n_atoms_validator,
-        post_process=spec.post_process,
-        expected_n_atoms=spec.expected_n_atoms,
         min_distance_factor=min_distance_factor,
         prefer_centered_singleton=prefer_centered_singleton,
     )
 
 
 _TEMPLATE_GENERATORS: dict[str, Callable[..., Atoms | None]] = {
-    "icosahedron": partial(_generate_ase_template_from_registry, "icosahedron"),
-    "decahedron": partial(_generate_ase_template_from_registry, "decahedron"),
-    "cuboctahedron": partial(_generate_custom_template_by_name, "cuboctahedron"),
-    "truncated_octahedron": partial(
-        _generate_custom_template_by_name, "truncated_octahedron"
-    ),
-    "octahedron": partial(_generate_ase_template_from_registry, "octahedron"),
-    "cube": partial(_generate_custom_template_by_name, "cube"),
-    "tetrahedron": partial(_generate_custom_template_by_name, "tetrahedron"),
+    name: partial(_generate_template_from_spec, name) for name in _TEMPLATE_SPECS
 }
-
-_DEFAULT_TEMPLATE_GENERATORS: dict[str, Callable[..., Atoms | None]] = dict(
-    _TEMPLATE_GENERATORS
-)
-_EXACT_ONLY_TEMPLATES: frozenset[str] = frozenset(
-    {"tetrahedron", "cube", "cuboctahedron", "truncated_octahedron"}
-)
 
 
 def _is_exact_template_size(template_type: str, n_atoms: int) -> bool:
     """True when ``n_atoms`` is an exact non-linear base size of ``template_type``."""
-    if n_atoms <= 0:
-        return False
-    if template_type == "tetrahedron":
-        return n_atoms == 4
-    if template_type == "cube":
-        return round(n_atoms ** (1.0 / 3.0)) ** 3 == n_atoms
-    if template_type == "cuboctahedron":
-        return n_atoms in (12, 13)
-    if template_type == "truncated_octahedron":
-        return n_atoms == 24
-    if template_type == "icosahedron":
-        return n_atoms in ICOSAHEDRON_SHELL_TO_ATOMS.values()
-    if template_type == "decahedron":
-        return any(
-            count == n_atoms and (count == 1 or params[0] >= 2 or params[2] >= 1)
-            for count, params in _DECAHEDRON_PARAM_TABLE
-        )
-    if template_type == "octahedron":
-        return any(count == n_atoms for count, _ in _OCTAHEDRON_PARAM_TABLE)
-    return False
+    spec = _TEMPLATE_SPECS.get(template_type)
+    return spec is not None and n_atoms > 0 and spec.is_exact_size(n_atoms)
 
 
 def generate_template_structure(
@@ -1604,16 +1377,7 @@ def generate_template_structure(
         Atoms object with template structure, or None if generation fails
     """
     if is_auto_sentinel(template_type):
-        preferred_order: list[str] = [
-            "icosahedron",
-            "decahedron",
-            "cuboctahedron",
-            "truncated_octahedron",
-            "octahedron",
-            "cube",
-            "tetrahedron",
-        ]
-        for template_name in preferred_order:
+        for template_name in _TEMPLATE_SPECS:
             gen_func = _TEMPLATE_GENERATORS.get(template_name)
             if gen_func is not None:
                 result: Atoms | None = gen_func(
@@ -1718,12 +1482,14 @@ def _find_valid_template_types(
         )
         for template_type in sorted(_TEMPLATE_GENERATORS.keys()):
             gen_func: Callable[..., Atoms | None] = _TEMPLATE_GENERATORS[template_type]
-            if gen_func is _DEFAULT_TEMPLATE_GENERATORS.get(template_type):
-                is_exact = _is_exact_template_size(template_type, n_atoms)
+            if (spec := _TEMPLATE_SPECS.get(template_type)) is not None and getattr(
+                gen_func, "func", None
+            ) is _generate_template_from_spec:
+                is_exact = spec.is_exact_size(n_atoms)
                 if is_exact and allow_exact_fast_path:
                     valid_types.append(template_type)
                     continue
-                if not is_exact and template_type in _EXACT_ONLY_TEMPLATES:
+                if not is_exact and spec.exact_only:
                     continue
             try:
                 if non_default_mdf:

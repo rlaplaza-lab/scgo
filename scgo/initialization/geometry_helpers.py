@@ -844,30 +844,33 @@ def _place_hull_batch_round(
         return [], 0
 
     clash_scale = effective_clash_factor(eff_min)
-    min_existing = (current_radii + lead_radius) * clash_scale
     min_self = 2.0 * lead_radius * clash_scale
-    bond_limits = bond_thresholds_to_atom(
-        current_radii, current_symbols, lead_radius, lead_symbol, cf
-    )
-    query_r = max(float(np.max(min_existing)), float(np.max(bond_limits)))
-    tree = (
-        KDTree(current_positions)
-        if len(current_positions) >= KDTREE_THRESHOLD
-        else None
-    )
+    gate_ctx: tuple[np.ndarray, np.ndarray, float, KDTree | None] | None = None
+    if candidate_generator is not _generate_batch_positions_on_convex_hull:
+        min_existing = (current_radii + lead_radius) * clash_scale
+        bond_limits = bond_thresholds_to_atom(
+            current_radii, current_symbols, lead_radius, lead_symbol, cf
+        )
+        query_r = max(float(np.max(min_existing)), float(np.max(bond_limits)))
+        tree = (
+            KDTree(current_positions)
+            if len(current_positions) >= KDTREE_THRESHOLD
+            else None
+        )
+        gate_ctx = (min_existing, bond_limits, query_r, tree)
 
     accepted: list[np.ndarray] = []
     accepted_arr = np.empty((min(max_to_place, len(candidates)), 3), dtype=float)
     for pos in candidates:
         if len(accepted) >= max_to_place:
             break
-        if not passes_existing_distance_gates(
+        if gate_ctx is not None and not passes_existing_distance_gates(
             pos,
             current_positions,
-            min_existing,
-            bond_limits,
-            tree=tree,
-            query_r=query_r,
+            gate_ctx[0],
+            gate_ctx[1],
+            tree=gate_ctx[3],
+            query_r=gate_ctx[2],
         ):
             continue
         if accepted:
@@ -1374,6 +1377,10 @@ def get_structure_diagnostics(
     min_distance_factor: float,
     connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor,
     use_mic: bool = False,
+    *,
+    check_clashes: bool = True,
+    check_connectivity: bool = True,
+    compute_gap: bool = True,
 ) -> StructureDiagnostics:
     """Get comprehensive diagnostics for a cluster structure.
 
@@ -1385,6 +1392,9 @@ def get_structure_diagnostics(
         min_distance_factor: Factor to scale covalent radii for minimum distance checks
         connectivity_factor: Connectivity multiplier (float or dict)
         use_mic: If True, use minimum image convention for distance calculations
+        check_clashes: Whether to compute atomic clash diagnostics
+        check_connectivity: Whether to compute connected-component diagnostics
+        compute_gap: Whether to compute closest inter-component gap when disconnected
 
     Returns:
         StructureDiagnostics object containing detailed analysis results. At
@@ -1406,46 +1416,53 @@ def get_structure_diagnostics(
 
     symbols = atoms.get_chemical_symbols()
     radii_arr = covalent_radii_array(symbols)
-    dist = _distance_matrix(atoms, use_mic=use_mic)
+    need_dist = check_clashes or (
+        check_connectivity and (compute_gap or use_mic or len(atoms) < KDTREE_THRESHOLD)
+    )
+    dist = _distance_matrix(atoms, use_mic=use_mic) if need_dist else None
 
-    clash_thresh = clash_threshold_matrix(radii_arr, min_distance_factor)
-    clash_i, clash_j = np.nonzero(np.triu(dist < clash_thresh, k=1))
-    total_clashes = int(len(clash_i))
+    total_clashes = 0
     clash_details: list[str] = []
-    for i, j in zip(clash_i[:10].tolist(), clash_j[:10].tolist(), strict=True):
-        distance = float(dist[i, j])
-        min_allowed = float(clash_thresh[i, j])
-        clash_details.append(
-            f"{symbols[i]}({i})-{symbols[j]}({j}): "
-            f"{distance:.3f}Å < {min_allowed:.3f}Å "
-            f"(gap: {min_allowed - distance:.3f}Å)"
-        )
+    if check_clashes and dist is not None:
+        clash_thresh = clash_threshold_matrix(radii_arr, min_distance_factor)
+        clash_i, clash_j = np.nonzero(np.triu(dist < clash_thresh, k=1))
+        total_clashes = int(len(clash_i))
+        for i, j in zip(clash_i[:10].tolist(), clash_j[:10].tolist(), strict=True):
+            distance = float(dist[i, j])
+            min_allowed = float(clash_thresh[i, j])
+            clash_details.append(
+                f"{symbols[i]}({i})-{symbols[j]}({j}): "
+                f"{distance:.3f}Å < {min_allowed:.3f}Å "
+                f"(gap: {min_allowed - distance:.3f}Å)"
+            )
     has_clashes = total_clashes > 0
 
-    components = find_connected_components(
-        atoms, cf, use_mic, dist=dist, radii=radii_arr
-    )
-    n_components = len(components)
-    is_disconnected = n_components > 1
-
+    n_components = 1
+    is_disconnected = False
     closest_inter_component_distance = 0.0
     suggested_connectivity_factor = cf_scale
     disconnection_message = ""
-
-    gap = _closest_inter_component_gap(components, dist, radii_arr)
-    if gap is not None:
-        (
-            closest_inter_component_distance,
-            suggested_connectivity_factor,
-            closest_pair,
-        ) = gap
-        disconnection_message = _format_disconnection_message(
-            n_components,
-            closest_inter_component_distance,
-            suggested_connectivity_factor,
-            closest_pair,
-            symbols,
+    if check_connectivity:
+        components = find_connected_components(
+            atoms, cf, use_mic, dist=dist, radii=radii_arr
         )
+        n_components = len(components)
+        is_disconnected = n_components > 1
+        if is_disconnected and compute_gap and dist is not None:
+            gap = _closest_inter_component_gap(components, dist, radii_arr)
+            if gap is not None:
+                (
+                    closest_inter_component_distance,
+                    suggested_connectivity_factor,
+                    closest_pair,
+                ) = gap
+                disconnection_message = _format_disconnection_message(
+                    n_components,
+                    closest_inter_component_distance,
+                    suggested_connectivity_factor,
+                    closest_pair,
+                    symbols,
+                )
 
     summary_parts = []
     if has_clashes:
@@ -1514,8 +1531,15 @@ def validate_cluster_structure(
         return True, ""
 
     cf = normalize_connectivity_factor(connectivity_factor)
-    # Use get_structure_diagnostics for the actual analysis
-    diagnostics = get_structure_diagnostics(atoms, min_distance_factor, cf, use_mic)
+    diagnostics = get_structure_diagnostics(
+        atoms,
+        min_distance_factor,
+        cf,
+        use_mic,
+        check_clashes=check_clashes,
+        check_connectivity=check_connectivity,
+        compute_gap=False,
+    )
 
     # Filter based on what checks are requested
     has_issues = False
@@ -1611,7 +1635,17 @@ def reorder_cluster_to_composition(cluster: Atoms, composition: Sequence[str]) -
             )
         selection.append(matching.pop(0))
     sub = cluster[selection]
-    return sub if type(sub) is Atoms else Atoms(sub)
+    out = sub if type(sub) is Atoms else Atoms(sub)
+    kvp = out.info.get("key_value_pairs")
+    if isinstance(kvp, dict) and isinstance(
+        reps := kvp.get("point_group_representatives_json"), list
+    ):
+        inv = {old_idx: new_idx for new_idx, old_idx in enumerate(selection)}
+        out.info["key_value_pairs"] = {
+            **kvp,
+            "point_group_representatives_json": [inv[r] for r in reps if r in inv],
+        }
+    return out
 
 
 def validate_cluster(

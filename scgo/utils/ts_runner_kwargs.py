@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 from scgo.calculators.torchsim_params import build_torchsim_params
@@ -102,6 +102,39 @@ def resolve_ts_neb_knobs(
     return resolved
 
 
+_NEB_RUN_CONTEXT_EXCLUDED = frozenset(
+    {
+        "neb_steps",
+        "max_endpoint_mismatch",
+        "neb_prescreen_clash_distance",
+        "min_saddle_prominence",
+        "neb_max_spurious_barrier",
+        "binding_penetration_tolerance_a",
+        "layer_cluster_threshold_ang",
+        "neb_interpolation_bond_tolerance_a",
+        "parallel_neb_max_bands",
+    }
+)
+
+
+def _coerce_neb_field(type_str: str, val: Any) -> Any:
+    if type_str == "bool":
+        return bool(val)
+    if type_str == "int":
+        return int(val)
+    if type_str == "float":
+        return float(val)
+    if type_str == "str":
+        return str(val)
+    if type_str == "float | None":
+        return None if val is None else float(val)
+    if type_str == "int | str":
+        return val if isinstance(val, str) else int(val)
+    if type_str == "float | str":
+        return val if isinstance(val, str) else float(val)
+    return val
+
+
 @dataclass(frozen=True)
 class NebRunConfig:
     """Shared NEB geometry knobs. ``neb_prescreen_clash_distance`` is a covalent scale."""
@@ -159,58 +192,25 @@ class NebRunConfig:
         **overrides: Any,
     ) -> NebRunConfig:
         """Build a ``NebRunConfig`` directly from ``resolve_ts_neb_knobs`` output."""
-
-        def _opt_float(val: Any) -> float | None:
-            return None if val is None else float(val)
-
-        raw_imgs = knobs["neb_n_images"]
-        raw_k = (
-            knobs["neb_spring_constant"]
-            if neb_spring_constant is None
-            else neb_spring_constant
-        )
-        kwargs: dict[str, Any] = {
-            **overrides,
-            "neb_n_images": raw_imgs if isinstance(raw_imgs, str) else int(raw_imgs),
-            "neb_spring_constant": raw_k if isinstance(raw_k, str) else float(raw_k),
-            "neb_fmax": float(knobs["neb_fmax"]),
-            "neb_steps": knobs["neb_steps"],
-            "neb_climb": bool(knobs["neb_climb"]),
-            "neb_interpolation_method": str(knobs["neb_interpolation_method"]),
-            "neb_align_endpoints": bool(knobs["neb_align_endpoints"]),
-            "neb_perturb_sigma": float(knobs["neb_perturb_sigma"]),
-            "neb_interpolation_mic": (
-                bool(knobs["neb_interpolation_mic"])
-                if neb_interpolation_mic is None
-                else bool(neb_interpolation_mic)
-            ),
-            "neb_surface_cell_remap": (
-                bool(knobs["neb_surface_cell_remap"])
-                if neb_surface_cell_remap is None
-                else bool(neb_surface_cell_remap)
-            ),
-            "neb_surface_max_lattice_shift": int(
-                knobs["neb_surface_max_lattice_shift"]
-            ),
-            "max_endpoint_mismatch": knobs["max_endpoint_mismatch"],
-            "neb_prescreen_clash_distance": float(
-                knobs["neb_prescreen_clash_distance"]
-            ),
-            "min_saddle_prominence": _opt_float(knobs["min_saddle_prominence"]),
-            "neb_max_spurious_barrier": _opt_float(knobs["neb_max_spurious_barrier"]),
-            "layer_cluster_threshold_ang": knobs["layer_cluster_threshold_ang"],
-            "neb_interpolation_bond_tolerance_a": _opt_float(
-                knobs["neb_interpolation_bond_tolerance_a"]
-            ),
-            "parallel_neb_max_batch_atoms": knobs["parallel_neb_max_batch_atoms"],
-            "freeze_core_geometry": bool(overrides.get("freeze_core_geometry", False)),
-            "require_first_order_saddle": bool(
-                overrides.get("require_first_order_saddle", True)
-            ),
-            "binding_penetration_tolerance_a": float(
-                knobs["binding_penetration_tolerance_a"]
-            ),
+        explicit = {
+            "neb_spring_constant": neb_spring_constant,
+            "neb_interpolation_mic": neb_interpolation_mic,
+            "neb_surface_cell_remap": neb_surface_cell_remap,
+            "neb_tangent_method": overrides.get("neb_tangent_method"),
         }
+        field_types = {f.name: str(f.type) for f in fields(cls)}
+        kwargs: dict[str, Any] = dict(overrides)
+        for key in _TS_PARAM_NEB_KEYS:
+            if key not in field_types:
+                continue
+            val = explicit[key] if explicit.get(key) is not None else knobs[key]
+            kwargs[key] = _coerce_neb_field(field_types[key], val)
+        kwargs["freeze_core_geometry"] = bool(
+            overrides.get("freeze_core_geometry", False)
+        )
+        kwargs["require_first_order_saddle"] = bool(
+            overrides.get("require_first_order_saddle", True)
+        )
         return cls(**kwargs)
 
     def to_run_context(
@@ -226,22 +226,15 @@ class NebRunConfig:
         return {
             "system_type": self.system_type,
             "calculator_name": calculator_name,
-            "neb_fmax": self.neb_fmax,
             "neb_steps_resolved": int(neb_steps_resolved),
             "neb_backend": "torchsim" if use_torchsim else "ase",
             "use_parallel_neb": use_parallel_neb,
             "parallel_neb_max_bands": parallel_neb_max_bands,
-            "parallel_neb_max_batch_atoms": self.parallel_neb_max_batch_atoms,
-            "neb_climb": self.neb_climb,
-            "neb_interpolation_method": self.neb_interpolation_method,
-            "neb_n_images": self.neb_n_images,
-            "neb_spring_constant": self.neb_spring_constant,
-            "neb_align_endpoints": self.neb_align_endpoints,
-            "neb_perturb_sigma": self.neb_perturb_sigma,
-            "neb_interpolation_mic": self.neb_interpolation_mic,
-            "neb_surface_cell_remap": self.neb_surface_cell_remap,
-            "neb_surface_max_lattice_shift": self.neb_surface_max_lattice_shift,
-            "neb_tangent_method": self.neb_tangent_method,
+            **{
+                k: getattr(self, k)
+                for k in _TS_PARAM_NEB_KEYS
+                if k not in _NEB_RUN_CONTEXT_EXCLUDED
+            },
             "ts_target_mode": self.ts_target_mode,
             "freeze_core_geometry": bool(self.freeze_core_geometry),
             "require_first_order_saddle": bool(self.require_first_order_saddle),
@@ -251,18 +244,23 @@ class NebRunConfig:
     def to_mechanism_kwargs(self) -> dict[str, Any]:
         """Forward mechanism-classification kwargs to ``classify_cluster_adsorbate_ts_mechanism``."""
         return {
-            "system_type": self.system_type,
-            "n_slab": self.n_slab,
-            "n_core_mobile": self.n_core_mobile,
-            "n_adsorbate_mobile": self.n_adsorbate_mobile,
+            **{
+                k: getattr(self, k)
+                for k in (
+                    "system_type",
+                    "n_slab",
+                    "n_core_mobile",
+                    "n_adsorbate_mobile",
+                    "ts_target_mode",
+                    "pair_core_rms_min",
+                    "pair_core_rms_max",
+                    "pair_ads_hop_min",
+                    "pair_ads_hop_max",
+                )
+            },
             "use_mic": self.neb_interpolation_mic,
             "max_lattice_shift": self.neb_surface_max_lattice_shift,
-            "ts_target_mode": self.ts_target_mode,
             "freeze_core_geometry": bool(self.freeze_core_geometry),
-            "pair_core_rms_min": self.pair_core_rms_min,
-            "pair_core_rms_max": self.pair_core_rms_max,
-            "pair_ads_hop_min": self.pair_ads_hop_min,
-            "pair_ads_hop_max": self.pair_ads_hop_max,
         }
 
 
@@ -555,8 +553,9 @@ def coerce_ts_params_to_runner_kwargs(
                 if weights_unmodified:
                     kwargs[p_key] = targ_val
                 continue
-            if p_key not in ts_params or kwargs.get(p_key) == any_pair_defaults.get(
-                p_key
+            any_default = any_pair_defaults.get(p_key)
+            if p_key not in ts_params or (
+                any_default is not None and kwargs.get(p_key) == any_default
             ):
                 kwargs[p_key] = targ_val
 

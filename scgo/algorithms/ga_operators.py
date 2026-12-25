@@ -13,6 +13,7 @@ from ase_ga.utilities import get_all_atom_types
 from numpy.random import Generator
 
 from scgo.algorithms.partition_metadata import core_adsorbate_partition_details
+from scgo.algorithms.search_context import resolve_exact_point_group
 from scgo.ase_ga_patches.cutandsplicepairing import (
     CutAndSplicePairing,
     DualCutAndSplicePairing,
@@ -58,7 +59,6 @@ from scgo.symmetry.operators import (
     stamp_operator_symmetry,
     stamp_pairing_symmetry,
 )
-from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
@@ -121,8 +121,8 @@ def create_ga_pairing(
     n_core_sym = (
         int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
     )
-    pg = normalize_point_group(target_point_group)
-    if pg is not None and enforce_exact_symmetry(system_type):
+    pg = resolve_exact_point_group(system_type, target_point_group)
+    if pg is not None:
         exact_sym_kw: dict[str, typing.Any] = {
             "system_type": system_type,
             "target_point_group": pg,
@@ -519,7 +519,7 @@ def create_mutation_operators(
         CONNECTIVITY_FACTOR if connectivity_factor is None else connectivity_factor
     )
     split_core_for_ops = bool(use_partition_tags and not freeze_core_geometry)
-    exact_pg = normalize_point_group(target_point_group)
+    exact_pg = resolve_exact_point_group(system_type, target_point_group)
     n_core_sym = (
         int(adsorbate_definition.n_core) if adsorbate_definition is not None else None
     )
@@ -537,7 +537,7 @@ def create_mutation_operators(
             "connectivity_factor": resolved_cf,
         }
 
-    if exact_pg is not None and enforce_exact_symmetry(system_type):
+    if exact_pg is not None:
         sym_kw = _sym_kw(exact_pg)
         exact_ops: list[typing.Any] = [
             SymmetricCoreMutation(**sym_kw, rng=get_child_rng_or_none(rng)),
@@ -556,12 +556,13 @@ def create_mutation_operators(
         rattle_strength=eff_rattle_strength,
         rattle_prop=min(0.4, 0.4 * shared_move_scale),
         use_tags=use_partition_tags,
+        split_core_tag=split_core_for_ops,
         target_tags=ads_only_rattle_tags,
         system_type=system_type,
         surface_normal_axis=surface_normal_axis,
+        move_scale=shared_move_scale,
         rng=get_child_rng_or_none(rng),
     )
-    rattle._move_scale = shared_move_scale  # type: ignore[attr-defined]
     operators.append(rattle)
     name_map["rattle"] = 0
 
@@ -584,7 +585,7 @@ def create_mutation_operators(
             "blmin": blmin,
             "test_dist_to_slab": uses_surface(system_type),
             "use_tags": use_partition_tags,
-            "split_core_tag": use_partition_tags,
+            "split_core_tag": split_core_for_ops,
             "target_tags": core_only_tags,
             "system_type": system_type,
             "surface_normal_axis": surface_normal_axis,
@@ -644,6 +645,7 @@ def create_mutation_operators(
                     n_top=n_to_optimize,
                     target_tags=core_only_tags,
                     use_tags=use_partition_tags,
+                    split_core_tag=split_core_for_ops,
                     rng=get_child_rng_or_none(rng),
                     max_inner_attempts=rotational_max_inner_attempts,
                     surface_normal_axis=surface_normal_axis,
@@ -657,6 +659,7 @@ def create_mutation_operators(
                         n_to_optimize,
                         reflect=True,
                         use_tags=use_partition_tags,
+                        split_core_tag=split_core_for_ops,
                         system_type=system_type,
                         target_tags=core_only_tags,
                         rng=get_child_rng_or_none(rng),
@@ -680,12 +683,13 @@ def create_mutation_operators(
             ),
             rattle_prop=min(0.5, 0.5 * shared_move_scale),
             use_tags=use_partition_tags,
+            split_core_tag=split_core_for_ops,
             target_tags=ads_only_rattle_tags,
             system_type=system_type,
             surface_normal_axis=surface_normal_axis,
+            move_scale=shared_move_scale,
             rng=get_child_rng_or_none(rng),
         )
-        anisotropic._move_scale = shared_move_scale  # type: ignore[attr-defined]
         _add("anisotropic_rattle", anisotropic)
 
         def _breathing_kwargs(variant: str) -> dict[str, typing.Any]:
@@ -733,6 +737,7 @@ def create_mutation_operators(
                 rng=rng,
                 surface_normal_axis=surface_normal_axis,
                 use_tags=use_partition_tags,
+                split_core_tag=split_core_for_ops,
                 max_inner_attempts=in_plane_slide_max_inner_attempts,
                 max_displacement=slide_max_disp,
             )
@@ -762,6 +767,7 @@ def create_mutation_operators(
                     system_type=system_type,
                     surface_normal_axis=surface_normal_axis,
                     use_tags=use_partition_tags,
+                    split_core_tag=split_core_for_ops,
                     target_tags=ads_tags if slab_target_ads else None,
                     rng=get_child_rng_or_none(rng),
                 ),
@@ -823,8 +829,6 @@ def create_mutation_operators(
 
     for op in operators:
         op.connectivity_factor = resolved_cf
-        if split_core_for_ops and hasattr(op, "split_core_tag"):
-            op.split_core_tag = True
 
     stamp_operator_symmetry(
         operators,
@@ -858,7 +862,7 @@ def apply_adaptive_operator_params(
     """Mutate rattle/permutation operator params from ``adaptive_config``."""
     if "rattle" in name_map:
         rattle_op = operators_list[name_map["rattle"]]
-        scale = float(getattr(rattle_op, "_move_scale", 1.0))
+        scale = float(getattr(rattle_op, "move_scale", 1.0))
         raw_strength = float(adaptive_config["rattle_strength"])
         raw_prop = float(adaptive_config["rattle_prop"])
         if isinstance(rattle_op, SymmetricCoreMutation):
@@ -870,7 +874,7 @@ def apply_adaptive_operator_params(
 
     if "anisotropic_rattle" in name_map:
         anisotropic_op = operators_list[name_map["anisotropic_rattle"]]
-        scale = float(getattr(anisotropic_op, "_move_scale", 1.0))
+        scale = float(getattr(anisotropic_op, "move_scale", 1.0))
         if "anisotropic_in_plane_strength" in adaptive_config:
             anisotropic_op.in_plane_strength = (
                 float(adaptive_config["anisotropic_in_plane_strength"]) * scale

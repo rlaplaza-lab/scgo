@@ -19,7 +19,6 @@ from scgo.ts_search import neb_interpolation as interp_mod
 from scgo.ts_search.neb_alignment import (
     _align_product_kabsch_to_reactant,
     _align_product_surface_pbc,
-    _lattice_translation_candidates,
     _match_adsorbate_block,
     align_product_for_neb,
 )
@@ -31,6 +30,7 @@ from scgo.ts_search.neb_interpolation import (
     validate_initial_neb_path,
 )
 from scgo.ts_search.neb_surface import (
+    _inplane_lattice_shifts,
     _requires_surface_pbc_alignment,
     consistent_product_positions,
 )
@@ -568,11 +568,11 @@ def test_surface_alignment_diagonal_two_cell_wrap():
     assert float(np.linalg.norm(disp[-1])) < 0.5
 
 
-def test_lattice_translation_candidates_span_grows_with_max_shift():
+def test_inplane_lattice_shifts_span_grows_with_max_shift():
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cell = np.asarray(slab.cell.array, dtype=float)
-    small = _lattice_translation_candidates(cell, 0, 1, max_shift=1)
-    large = _lattice_translation_candidates(cell, 0, 1, max_shift=2)
+    small = _inplane_lattice_shifts(cell, 0, 1, max_shift=1)
+    large = _inplane_lattice_shifts(cell, 0, 1, max_shift=2)
     assert len(large) > len(small)
     assert len(small) == 9
     assert len(large) == 25
@@ -706,9 +706,13 @@ def test_blockwise_reorders_adsorbate_block_to_reactant() -> None:
 
 def test_interpolate_path_accepts_block_dims_for_gas_adsorbate() -> None:
     sym = ["Pt", "Pt", "H"]
-    pos = np.random.default_rng(0).random((3, 3))
-    a1 = Atoms(symbols=sym, positions=pos, pbc=False, cell=[20, 20, 20])
-    a2 = Atoms(symbols=sym, positions=pos.copy(), pbc=False, cell=[20, 20, 20])
+    pos1 = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 1.6, 0.0]])
+    # Product: 90 deg rotation + translation of the Pt2 core, plus H hopped to the other Pt.
+    pos2_local = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [2.5, 1.6, 0.0]])
+    rot90 = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    pos2 = pos2_local @ rot90.T + np.array([3.0, -1.5, 2.0])
+    a1 = Atoms(symbols=sym, positions=pos1, pbc=False, cell=[20, 20, 20])
+    a2 = Atoms(symbols=sym, positions=pos2, pbc=False, cell=[20, 20, 20])
     out = interpolate_path(
         a1,
         a2,
@@ -721,8 +725,14 @@ def test_interpolate_path_accepts_block_dims_for_gas_adsorbate() -> None:
         n_core_mobile=2,
         n_adsorbate_mobile=1,
     )
-    assert len(out) == 2 + 2
-    assert len(out[0]) == 3 and len(out[-1]) == 3
+    assert len(out) == 4
+    # Core-anchored Kabsch brings Pt2 back onto reactant while preserving H's hop.
+    np.testing.assert_allclose(out[-1].get_positions()[:2], pos1[:2], atol=1e-6)
+    h_hop = float(np.linalg.norm(out[-1].get_positions()[2] - pos1[2]))
+    assert h_hop == pytest.approx(2.5, abs=1e-5)
+    # Interior images progress linearly between the aligned endpoints.
+    mid_h_x = [float(img.get_positions()[2, 0]) for img in out]
+    assert mid_h_x == pytest.approx([0.0, 2.5 / 3.0, 5.0 / 3.0, 2.5], abs=1e-5)
 
 
 def test_interpolate_path_blockwise_mic_on_periodic_surface() -> None:
@@ -1367,3 +1377,37 @@ def test_validate_initial_neb_path_rejects_nan(pt2_atoms: Atoms) -> None:
     p = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]])
     with pytest.raises(SCGOValidationError, match="non-finite"):
         validate_initial_neb_path([pt2_atoms, p])
+
+
+def test_align_and_polish_frozen_core_pair_clears_stale_forces() -> None:
+    """Snapping ``prod_ep`` onto ``react_ep`` clears stale ``arrays['forces']`` and ``calc``."""
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from scgo.ts_search.neb_alignment import align_and_polish_frozen_core_pair
+    from tests.ts_search.neb_fixtures import _gas_neb_cfg
+
+    react = Atoms(
+        "Pt2H",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 1.5, 0.0]],
+        cell=[15, 15, 15],
+        pbc=False,
+    )
+    prod = Atoms(
+        "Pt2H",
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [2.5, 1.5, 0.0]],
+        cell=[15, 15, 15],
+        pbc=False,
+    )
+    prod.arrays["forces"] = np.ones((3, 3), dtype=float)
+    prod.calc = SinglePointCalculator(prod, energy=-1.0, forces=np.ones((3, 3)))
+
+    cfg = _gas_neb_cfg(
+        system_type="gas_cluster_adsorbate",
+        n_slab=0,
+        n_core_mobile=2,
+        n_adsorbate_mobile=1,
+        freeze_core_geometry=True,
+    )
+    _r, p_out = align_and_polish_frozen_core_pair(react, prod, cfg)
+    assert p_out.calc is None
+    assert "forces" not in p_out.arrays

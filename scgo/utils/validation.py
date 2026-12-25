@@ -156,16 +156,20 @@ def validate_integer(name: str, value: Any, strict: bool = True) -> None:
     Raises:
         SCGOValidationError: If value is not an integer.
     """
-    if isinstance(value, bool):
+    if strict:
+        try:
+            validate_int_bounds(name, value)
+        except SCGOValidationError as exc:
+            raise SCGOValidationError(
+                f"Input '{name}' must be an integer, got {type(value).__name__}"
+            ) from exc
+        return
+    if isinstance(value, (bool, np.bool_)):
         raise SCGOValidationError(
             f"Input '{name}' must be an integer, got {type(value).__name__}"
         )
     if isinstance(value, numbers.Integral):
         return
-    if strict:
-        raise SCGOValidationError(
-            f"Input '{name}' must be an integer, got {type(value).__name__}"
-        )
     if not (
         isinstance(value, numbers.Real)
         and math.isfinite(float(value))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
 from pathlib import Path
@@ -1104,15 +1105,18 @@ def write_final_unique_ts(
         candidates.append((ts_energy, ts_atoms.copy(), pair_id, minima_indices, result))
 
     final_dir = os.path.join(output_dir, "final_unique_ts")
+    summary_path = os.path.join(final_dir, "final_unique_ts_summary.json")
     if not candidates:
         if os.path.isdir(final_dir):
             _prune_stale_final_ts_xyz(final_dir, formula, keep=set())
+            if os.path.isfile(summary_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(summary_path)
         logger.info("No successful TSs to deduplicate for %s", formula)
         return []
 
     os.makedirs(output_dir, exist_ok=True)
     os.makedirs(final_dir, exist_ok=True)
-    summary_path = os.path.join(final_dir, "final_unique_ts_summary.json")
 
     slab_prefix = max(0, int(n_slab)) if n_slab is not None else 0
     cand_syms = candidates[0][1].get_chemical_symbols()

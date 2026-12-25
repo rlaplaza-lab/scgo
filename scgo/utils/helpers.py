@@ -35,6 +35,7 @@ from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_IMAG_FREQ_THRESHOLD,
     MIN_ATOMIC_DISTANCE_WARNING,
+    MIN_FMAX_FLOOR_EV_A,
     PENALTY_ENERGY,
     get_composition_counts,
     is_auto_sentinel,
@@ -417,8 +418,8 @@ def _extxyz_info_value_serializable(value: object) -> bool:
     return True
 
 
-def prepare_atoms_for_xyz_export(atoms: Atoms) -> Atoms:
-    """Return a copy safe for ASE extended-XYZ write.
+def prepare_atoms_for_xyz_export(atoms: Atoms, *, copy: bool = True) -> Atoms:
+    """Return a copy (or mutate in place when ``copy=False``) safe for ASE extended-XYZ write.
 
     ASE ``extxyz`` builds ``move_mask`` from ``constraints``; if the first
     entry is not ``FixAtoms`` / ``FixCartesian`` (e.g. adsorbate
@@ -431,7 +432,7 @@ def prepare_atoms_for_xyz_export(atoms: Atoms) -> Atoms:
     builder ``adsorbate_info`` with ndarray site metadata), which otherwise
     emit ``Skipping unhashable information`` warnings on write.
     """
-    out = atoms.copy()
+    out = atoms.copy() if copy else atoms
     out.calc = None
     if "tags" in out.arrays:
         del out.arrays["tags"]
@@ -672,7 +673,7 @@ def resolve_energy_tolerance(
         validate_positive("energy_tolerance", energy_tolerance, strict=True)  # type: ignore[arg-type]
         return float(energy_tolerance)  # type: ignore[arg-type]
     n_eff = max(1, int(n_mobile))
-    f_eff = max(1e-4, float(fmax))
+    f_eff = max(MIN_FMAX_FLOOR_EV_A, float(fmax))
     # Near a stationary point, residual energy scales quadratically with force
     # residual: Delta E ~ 0.5 * ||F||^2 / k_eff ~ O(N_mobile * fmax^2).
     return float(
@@ -1067,19 +1068,19 @@ def energy_bin_index(
     *,
     round_nearest: bool = False,
 ) -> int:
-    """Map *energy* to a bin index (truncate, or round when ``round_nearest``)."""
+    """Map *energy* to a bin index (floor, or round when ``round_nearest``)."""
     if bin_width <= 0:
         return 0
     if round_nearest:
         return round(energy / bin_width)
-    return int(energy / bin_width)
+    return math.floor(energy / bin_width)
 
 
 def _create_energy_bins(
     energy_tolerance: float, first_minimum: tuple[float, Atoms]
 ) -> tuple[Callable[[float], int], dict[int, list[tuple[float, Atoms]]]]:
     """Set up energy binning for duplicate detection."""
-    bin_width: float = energy_tolerance * 1.5
+    bin_width: float = max(energy_tolerance * 1.5, 1e-9)
 
     def get_bin_index(energy: float) -> int:
         return energy_bin_index(energy, bin_width)

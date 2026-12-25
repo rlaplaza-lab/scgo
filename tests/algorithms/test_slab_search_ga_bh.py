@@ -19,27 +19,11 @@ from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition, get_system_policy
 from scgo.utils import geometric_prefilter as prefilter_mod
 from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
-
-
-def _layered_slab(n_per_layer: int = 2, n_layers: int = 3) -> Atoms:
-    pos = np.zeros((n_per_layer * n_layers, 3))
-    symbols: list[str] = []
-    for layer in range(n_layers):
-        for j in range(n_per_layer):
-            idx = layer * n_per_layer + j
-            pos[idx, 0] = j * 1.5
-            pos[idx, 2] = float(layer)
-            symbols.append("C" if layer < n_layers - 1 or j == 0 else "N")
-    return Atoms(
-        symbols=symbols,
-        positions=pos,
-        cell=[8, 8, 12],
-        pbc=[True, True, False],
-    )
+from tests.helpers import build_layered_slab, make_pt111_surface_config
 
 
 def test_slab_search_operators_exclude_cluster_shape_ops() -> None:
-    slab = _layered_slab()
+    slab = build_layered_slab()
     cfg = SurfaceSystemConfig(
         slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
@@ -62,7 +46,7 @@ def test_slab_search_operators_exclude_cluster_shape_ops() -> None:
 
 
 def test_surface_adsorbate_registers_fragment_reposition() -> None:
-    slab = _layered_slab()
+    slab = build_layered_slab()
     cfg = SurfaceSystemConfig(
         slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
@@ -87,7 +71,7 @@ def test_surface_adsorbate_registers_fragment_reposition() -> None:
 
 
 def test_create_ga_pairing_uses_fixed_prefix_only() -> None:
-    slab = _layered_slab()
+    slab = build_layered_slab()
     cfg = SurfaceSystemConfig(
         slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
@@ -108,7 +92,7 @@ def test_create_ga_pairing_uses_fixed_prefix_only() -> None:
 
 
 def test_surface_slab_start_generator_rattles_only_mobile() -> None:
-    slab = _layered_slab()
+    slab = build_layered_slab()
     cfg = SurfaceSystemConfig(
         slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )
@@ -127,15 +111,13 @@ def test_surface_slab_start_generator_rattles_only_mobile() -> None:
 
 def test_bh_movable_indices_for_slab_search(tmp_path, monkeypatch) -> None:
     """bh_go resolves movable_indices to the top mobile slab layers for surface search."""
-    from ase.build import fcc111
     from ase.calculators.emt import EMT
 
     from scgo.algorithms import basinhopping_go
 
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
+        size=(2, 2, 3),
+        vacuum=8.0,
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=1,
         name="toy_pt",
@@ -179,15 +161,13 @@ def test_bh_surface_adsorbate_resolves_default_n_slab_before_tagging(
     tmp_path, monkeypatch
 ) -> None:
     """bh_go with n_slab=0 on surface_adsorbate resolves n_slab before tagging mobile ads."""
-    from ase.build import fcc111
     from ase.calculators.emt import EMT
 
     from scgo.algorithms import basinhopping_go
 
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
+        size=(2, 2, 3),
+        vacuum=8.0,
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=1,
         adsorption_height_min=1.0,

@@ -48,6 +48,7 @@ from scgo.utils.geometry_math import (
     find_mic_fast,
     pbc_neighbour_ranges as _pbc_neighbour_ranges,
     prepare_reduced_pbc_cell as _prepare_reduced_pbc_cell,
+    triu_indices_cached,
     unwrap_connected_pbc,
     wrap_periodic_positions as _wrap_periodic_positions,
 )
@@ -246,7 +247,7 @@ def mobile_self_clash_arrays(
     )
     cell_arr, pbc_arr = _normalize_cell_pbc(cell, pbc)
     mic_cell = _get_reduced_mic_cell(cell_arr, pbc_arr)
-    iu, ju = np.triu_indices(n, k=1)
+    iu, ju = triu_indices_cached(n)
     same_u = skip_mask[iu, ju] if skip_mask is not None else None
 
     if not mic_cell.has_pbc:
@@ -297,6 +298,8 @@ def mobile_self_clash_arrays(
     diag_idx = np.diag_indices(n)
 
     for nx, ny, nz in itertools.product(*neighbours):
+        if (nx, ny, nz) < (0, 0, 0):
+            continue
         dists = cdist(pos, pos + work_cell.T @ np.array([nx, ny, nz], dtype=float))
         if nx == 0 and ny == 0 and nz == 0:
             dists[skip_mask if skip_mask is not None else diag_idx] = np.inf

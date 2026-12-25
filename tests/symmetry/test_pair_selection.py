@@ -664,3 +664,42 @@ def test_mutate_core_operators_scores_without_repeated_molsymm_analyze(
     assert child is not None
     # Initial analysis + at most 1 fallback analysis (never 1 + 8 subgroup probes).
     assert analyze_calls <= 2
+
+
+def test_alloy_paired_rmsd_symmetric_across_different_atom_orders() -> None:
+    """Alloy parents with different atom orders use each parent's own atomic_numbers."""
+    # D2h bimetallic Pt2Au2 rectangle (Pt on ±x, Au on ±y)
+    parent_a = Atoms(
+        ["Pt", "Pt", "Au", "Au"],
+        positions=[
+            [1.4, 0.0, 0.0],
+            [-1.4, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [0.0, -1.5, 0.0],
+        ],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    # Same geometry with interleaved atom order ["Au", "Pt", "Au", "Pt"]
+    perm = [2, 0, 3, 1]
+    parent_b_same = parent_a[perm]
+    parent_b_scaled = parent_b_same.copy()
+    parent_b_scaled.set_positions(parent_b_same.get_positions() * 1.2)
+
+    rec_a = au_record(parent_a, point_group="D2h", tol=SYMMETRY_TEST_TOL)
+    rec_b_same = au_record(parent_b_same, point_group="D2h", tol=SYMMETRY_TEST_TOL)
+    rec_b_scaled = au_record(parent_b_scaled, point_group="D2h", tol=SYMMETRY_TEST_TOL)
+    assert rec_a is not None and rec_b_same is not None and rec_b_scaled is not None
+    assert rec_a.atomic_numbers != rec_b_same.atomic_numbers
+
+    assert paired_rmsd(
+        rec_a, rec_b_same, point_group="D2h", tol=SYMMETRY_TEST_TOL
+    ) == pytest.approx(0.0, abs=1e-8)
+    assert paired_rmsd(
+        rec_b_same, rec_a, point_group="D2h", tol=SYMMETRY_TEST_TOL
+    ) == pytest.approx(0.0, abs=1e-8)
+
+    d_ab = paired_rmsd(rec_a, rec_b_scaled, point_group="D2h", tol=SYMMETRY_TEST_TOL)
+    d_ba = paired_rmsd(rec_b_scaled, rec_a, point_group="D2h", tol=SYMMETRY_TEST_TOL)
+    assert np.isfinite(d_ab) and d_ab > 0.2
+    assert d_ab == pytest.approx(d_ba, abs=1e-8)

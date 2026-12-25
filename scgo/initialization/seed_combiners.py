@@ -31,6 +31,7 @@ from .geometry_helpers import (
     _check_composition_feasibility,
     _clean_seed_atoms,
     _set_cubic_cell_and_center,
+    find_connected_components,
     get_largest_facets,
     is_cluster_connected,
     ray_sphere_contact_max,
@@ -155,10 +156,28 @@ def _ray_cast_dock_seed(
     else:
         t_star = min(t_eq, t_ceil - 1e-4)
 
+    dist_sq = perp_sq + (u - t_star) ** 2
+    if bool(np.any(dist_sq < d_min * d_min)) or not bool(
+        np.any(dist_sq <= d_bond * d_bond)
+    ):
+        return None
     cand.translate(t_star * n_hat)
-    if _is_valid_placement(cand, combined_atoms, cf, min_distance_factor):
-        return cand
-    return None
+    if len(pos_a) > 1 or len(pos_b0) > 1:
+        temp_combined = combined_atoms.copy()
+        temp_combined.extend(cand)
+        if (
+            len(
+                find_connected_components(
+                    temp_combined,
+                    cf,
+                    use_mic=False,
+                    radii=np.concatenate([radii_a, radii_b]),
+                )
+            )
+            > 1
+        ):
+            return None
+    return cand
 
 
 def combine_seeds(

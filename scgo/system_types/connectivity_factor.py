@@ -25,7 +25,7 @@ from scgo.initialization.initialization_config import (
     CLASH_HARD_CAP_FACTOR,
     CONNECTIVITY_FACTOR,
 )
-from scgo.utils.validation import validate_element_symbol
+from scgo.utils.validation import validate_element_symbol, validate_positive
 
 # User-facing input: real scalar or element/pair mapping.
 ConnectivityFactorInput: TypeAlias = int | float | Mapping[Any, float]  # noqa: UP040
@@ -166,17 +166,14 @@ def _parse_pair_key(key: object) -> PairKey | None:
     return None
 
 
-def _validate_positive_factor(name: str, value: object) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+def _validate_positive_factor(name: str, value: Any) -> float:
+    try:
+        validate_positive(f"connectivity_factor {name}", value, strict=True)
+    except SCGOValidationError as exc:
         raise SCGOValidationError(
-            f"connectivity_factor {name} must be a positive number, got {value!r}"
-        )
-    f = float(value)
-    if not np.isfinite(f) or f <= 0.0:
-        raise SCGOValidationError(
-            f"connectivity_factor {name} must be a positive finite number, got {f}"
-        )
-    return f
+            f"connectivity_factor {name} must be a positive finite number, got {value!r}"
+        ) from exc
+    return float(value)
 
 
 def _record_element_entry(

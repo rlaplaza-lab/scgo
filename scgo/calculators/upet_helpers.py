@@ -200,7 +200,10 @@ def _patch_metatomic_torchsim_pbc_locked() -> None:
     @functools.wraps(orig_forward)
     def _compat_forward(self: Any, state: Any, *args: Any, **kwargs: Any) -> Any:
         n_systems = int(state.row_vector_cell.shape[0])
-        pbc_2d = normalize_pbc_tensor(state.pbc, n_systems, state.cell.device)
+        pbc_dev = (
+            state.cell.device if state.cell is not None else state.positions.device
+        )
+        pbc_2d = normalize_pbc_tensor(state.pbc, n_systems, pbc_dev)
         prev_state = getattr(tls, "pbc_state", None)
         tls.pbc_state = (pbc_2d, itertools.count())
         try:

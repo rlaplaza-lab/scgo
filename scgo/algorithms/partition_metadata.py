@@ -243,28 +243,6 @@ def validate_structure_for_ga_storage(
     return None
 
 
-def core_adsorbate_partition_counts(
-    system_type: SystemType,
-    composition: list[str],
-    adsorbate_definition: AdsorbateDefinition | None,
-    *,
-    allow_empty_core: bool = False,
-) -> tuple[int, int] | None:
-    """(n_core, n_ads) for the mobile region, or None if not a two-block adsorbate run."""
-    resolved = _resolve_validated_core_ads(
-        system_type,
-        composition,
-        adsorbate_definition,
-        context="core_adsorbate_partition_counts",
-        allow_empty_core=allow_empty_core,
-        allow_empty_ads=False,
-    )
-    if resolved is None:
-        return None
-    core_list, ads_list, _lengths = resolved
-    return (len(core_list), len(ads_list))
-
-
 def core_adsorbate_partition_details(
     system_type: SystemType,
     composition: list[str],

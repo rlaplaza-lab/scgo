@@ -12,12 +12,12 @@ from scgo.minima_search.core import (
     _create_gas_cluster_adsorbate_initial_atoms,
     _create_surface_initialized_atoms,
 )
-from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import (
     AdsorbateDefinition,
     resolve_mobile_composition,
     validate_minimum_structure,
 )
+from tests.helpers import make_pt111_surface_config
 
 N_CANDIDATES = 4
 MAX_GENERATION_ATTEMPTS = 60
@@ -36,10 +36,9 @@ OH_TEMPLATE = Atoms("OH", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.96]])
 
 
 @pytest.fixture
-def slab_search_cfg(pt_slab_small):
+def slab_search_cfg():
     """Slab-as-target config that relaxes the top layer (not fully fixed)."""
-    return SurfaceSystemConfig(
-        slab=pt_slab_small,
+    return make_pt111_surface_config(
         adsorption_height_min=1.6,
         adsorption_height_max=2.2,
         fix_all_slab_atoms=False,

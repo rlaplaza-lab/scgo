@@ -176,49 +176,32 @@ def _count_mutation_draws(monkeypatch) -> dict[str, int]:
 
 
 @pytest.mark.slow
-def test_ga_no_mutations(tmp_path, rng, monkeypatch):
-    """Test Genetic Algorithm with mutation_probability = 0 (no mutations)."""
+@pytest.mark.parametrize(
+    ("mutation_probability", "expect_draws"),
+    [(0.0, False), (1.0, True)],
+    ids=["no_mutations", "always_mutate"],
+)
+def test_ga_mutation_probability_extremes(
+    tmp_path, rng, monkeypatch, mutation_probability: float, expect_draws: bool
+) -> None:
+    """Test GA mutation_probability extremes: 0 (never) and 1 (always)."""
     comp = ["Pt", "Pt", "Pt"]
-    calc = EMT()
     draws = _count_mutation_draws(monkeypatch)
 
     minima = ga_go(
         composition=comp,
-        output_dir=str(tmp_path / "ga_no_mut"),
-        calculator=calc,
+        output_dir=str(tmp_path / f"ga_mut_{int(mutation_probability)}"),
+        calculator=EMT(),
         niter=2,
         population_size=4,
-        mutation_probability=0.0,
+        mutation_probability=mutation_probability,
         use_adaptive_mutations=False,
         niter_local_relaxation=2,
         rng=rng,
     )
 
     assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
-    assert draws["n"] == 0
-
-
-@pytest.mark.slow
-def test_ga_always_mutate(tmp_path, rng, monkeypatch):
-    """Test Genetic Algorithm with mutation_probability = 1 (always mutate)."""
-    comp = ["Pt", "Pt", "Pt"]
-    calc = EMT()
-    draws = _count_mutation_draws(monkeypatch)
-
-    minima = ga_go(
-        composition=comp,
-        output_dir=str(tmp_path / "ga_always_mut"),
-        calculator=calc,
-        niter=2,
-        population_size=4,
-        mutation_probability=1.0,
-        use_adaptive_mutations=False,
-        niter_local_relaxation=2,
-        rng=rng,
-    )
-
-    assert_minima_structurally_valid(minima, expected_n_atoms=len(comp))
-    assert draws["n"] >= 1
+    assert (draws["n"] >= 1) is expect_draws
 
 
 @pytest.mark.slow

@@ -368,6 +368,48 @@ def _distance_list_mismatch(
     return float(np.sum(abs_d)) / min(sum1, sum2), max_abs
 
 
+def _intra_species_distances(
+    positions: np.ndarray,
+    numbers: np.ndarray,
+    *,
+    full_mic_d: np.ndarray | None = None,
+    offset: int = 0,
+) -> tuple[list[int], dict[int, np.ndarray], dict[tuple[int, int], np.ndarray]]:
+    """Compute per-species-pair sorted intra-block distances (Euclidean or sliced MIC)."""
+    unique_zs = sorted(int(z) for z in set(numbers))
+    idx_by_z = {z: np.flatnonzero(numbers == z) for z in unique_zs}
+    pairs: dict[tuple[int, int], np.ndarray] = {}
+    for pos_i, z1 in enumerate(unique_zs):
+        idx_i = idx_by_z[z1]
+        if idx_i.size == 0:
+            continue
+        if idx_i.size >= 2:
+            if full_mic_d is not None:
+                u_i = idx_i + offset
+                sub = full_mic_d[np.ix_(u_i, u_i)]
+                pairs[(z1, z1)] = np.sort(sub[triu_indices_cached(u_i.size)])
+            else:
+                pairs[(z1, z1)] = np.sort(
+                    np.asarray(_pdist(positions[idx_i]), dtype=np.float64)
+                )
+        for z2 in unique_zs[pos_i + 1 :]:
+            idx_j = idx_by_z[z2]
+            if idx_j.size == 0:
+                continue
+            if full_mic_d is not None:
+                pairs[(z1, z2)] = np.sort(
+                    full_mic_d[np.ix_(idx_i + offset, idx_j + offset)].ravel()
+                )
+            else:
+                pairs[(z1, z2)] = np.sort(
+                    np.asarray(
+                        _cdist(positions[idx_i], positions[idx_j]).ravel(),
+                        dtype=np.float64,
+                    )
+                )
+    return unique_zs, idx_by_z, pairs
+
+
 def _compute_sorted_dist_list(
     atoms: Atoms,
     mic: bool,
@@ -399,54 +441,16 @@ def _compute_sorted_dist_list(
         positions_arr = all_pos[start:stop]
         numbers = all_numbers[start:stop]
 
-    unique_types = sorted(int(z) for z in set(numbers))
-    pair_cor: dict[tuple[int, int], np.ndarray] = {}
     # Honor ``mic`` literally so GA uniqueness and Pure stay coherent when
     # callers pass mic=False on periodic cells (e.g. comparator_use_mic=False).
-    use_mic_path = bool(mic)
-
-    all_d: np.ndarray | None = None
-    if use_mic_path:
-        # Compute MIC distances only for the relevant subset while preserving
-        # the original cell/PBC (using cached Minkowski reduction in geometry_math).
-        all_d = pairwise_distances(
-            positions_arr,
-            cell=atoms.cell.array,
-            pbc=atoms.pbc,
-            use_mic=True,
+    all_d = (
+        pairwise_distances(
+            positions_arr, cell=atoms.cell.array, pbc=atoms.pbc, use_mic=True
         )
-
-    idx_by_z = {z: np.flatnonzero(numbers == z) for z in unique_types}
-    for pos_i, z1 in enumerate(unique_types):
-        i_un = idx_by_z[z1]
-        if i_un.size == 0:
-            continue
-
-        if i_un.size >= 2:
-            if not use_mic_path:
-                pair_cor[(z1, z1)] = np.sort(_pdist(positions_arr[i_un]))
-            else:
-                if all_d is None:
-                    raise SCGOValidationError(
-                        "all_d distance matrix is required when use_mic_path=True"
-                    )
-                sub = all_d[np.ix_(i_un, i_un)]
-                pair_cor[(z1, z1)] = np.sort(sub[triu_indices_cached(len(i_un))])
-
-        for z2 in unique_types[pos_i + 1 :]:
-            j_un = idx_by_z[z2]
-            if j_un.size == 0:
-                continue
-            if not use_mic_path:
-                pair_cor[(z1, z2)] = np.sort(
-                    _cdist(positions_arr[i_un], positions_arr[j_un]).ravel()
-                )
-            else:
-                if all_d is None:
-                    raise SCGOValidationError(
-                        "all_d distance matrix is required when use_mic_path=True"
-                    )
-                pair_cor[(z1, z2)] = np.sort(all_d[np.ix_(i_un, j_un)].ravel())
+        if bool(mic)
+        else None
+    )
+    _, _, pair_cor = _intra_species_distances(positions_arr, numbers, full_mic_d=all_d)
     return pair_cor
 
 
@@ -551,41 +555,14 @@ def _compute_block_distance_units(
     unique_zs_per_block: list[list[int]] = []
     idx_by_z_per_block: list[dict[int, np.ndarray]] = []
     for bi in range(len(blocks.blocks)):
-        unique_zs = sorted(int(z) for z in set(sub_numbers[bi]))
-        idx_by_z = {z: np.flatnonzero(sub_numbers[bi] == z) for z in unique_zs}
+        off_i = block_offsets[bi] if full_mic_d is not None else 0
+        unique_zs, idx_by_z, intra_pairs = _intra_species_distances(
+            sub_positions[bi], sub_numbers[bi], full_mic_d=full_mic_d, offset=off_i
+        )
         unique_zs_per_block.append(unique_zs)
         idx_by_z_per_block.append(idx_by_z)
-        off_i = block_offsets[bi] if full_mic_d is not None else 0
-        for pos_i, z1 in enumerate(unique_zs):
-            idx_i = idx_by_z[z1]
-            if idx_i.size >= 2:
-                if full_mic_d is not None:
-                    u_i = idx_i + off_i
-                    sub_d = full_mic_d[np.ix_(u_i, u_i)]
-                    units[("intra", bi, z1, z1)] = np.sort(
-                        sub_d[triu_indices_cached(u_i.size)]
-                    )
-                else:
-                    units[("intra", bi, z1, z1)] = np.sort(
-                        np.asarray(_pdist(sub_positions[bi][idx_i]), dtype=np.float64)
-                    )
-            for z2 in unique_zs[pos_i + 1 :]:
-                idx_j = idx_by_z[z2]
-                if idx_j.size == 0:
-                    continue
-                if full_mic_d is not None:
-                    units[("intra", bi, z1, z2)] = np.sort(
-                        full_mic_d[np.ix_(idx_i + off_i, idx_j + off_i)].ravel()
-                    )
-                else:
-                    units[("intra", bi, z1, z2)] = np.sort(
-                        np.asarray(
-                            _cdist(
-                                sub_positions[bi][idx_i], sub_positions[bi][idx_j]
-                            ).ravel(),
-                            dtype=np.float64,
-                        )
-                    )
+        for (z1, z2), arr in intra_pairs.items():
+            units[("intra", bi, z1, z2)] = arr
     for bi in range(len(blocks.blocks)):
         idx_by_zi = idx_by_z_per_block[bi]
         off_i = block_offsets[bi] if full_mic_d is not None else 0

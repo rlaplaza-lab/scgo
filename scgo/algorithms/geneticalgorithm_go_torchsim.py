@@ -11,8 +11,9 @@ import copy
 import math
 import multiprocessing
 import os
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Any, overload
@@ -62,7 +63,9 @@ from scgo.algorithms.search_context import (
     emit_search_timing,
     is_failed_relaxation,
     log_early_stopping_info,
+    open_search_db,
     resolve_auto_relax_budget,
+    resolve_exact_point_group,
     resolve_run_uniqueness_comparator,
     select_population_class,
     setup_diversity_scorer,
@@ -120,7 +123,6 @@ from scgo.constants import (
     is_penalty_energy,
 )
 from scgo.database import (
-    close_data_connection,
     database_retry,
     setup_database,
 )
@@ -149,7 +151,6 @@ from scgo.symmetry.operators import (
     SymmetricCorePairing,
     preserve_mutant_symmetry,
 )
-from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
 from scgo.system_types import (
     AdsorbateDefinition,
     AdsorbateFragmentInput,
@@ -204,6 +205,7 @@ from scgo.utils.phase_logging import (
 )
 from scgo.utils.rng_helpers import (
     create_child_rng,
+    derive_child_seed,
     ensure_rng_or_create,
     offspring_rng_triple,
 )
@@ -961,7 +963,7 @@ def _write_relaxed_candidate(
     """
     original.set_cell(relaxed.get_cell(), scale_atoms=False)
     original.set_pbc(relaxed.get_pbc())
-    original.set_positions(relaxed.get_positions())
+    original.set_positions(relaxed.get_positions(), apply_constraint=False)
 
     forces = _extract_cached_forces(relaxed)
     relaxed_pos = relaxed.get_positions()
@@ -1507,10 +1509,8 @@ def _build_offspring_jobs_for_wave(
 ) -> list[dict[str, Any]]:
     """Select parents and assemble up to ``jobs_target`` offspring job payloads."""
     jobs: list[dict[str, Any]] = []
-    exact_target = (
-        normalize_point_group(offspring_ctx.validation.target_point_group)
-        if enforce_exact_symmetry(offspring_ctx.system_type)
-        else None
+    exact_target = resolve_exact_point_group(
+        offspring_ctx.system_type, offspring_ctx.validation.target_point_group
     )
     for _ in range(jobs_target):
         t0 = perf_counter()
@@ -1560,7 +1560,7 @@ def _build_offspring_jobs_for_wave(
         state.parent_selection_misses = 0
         state.attempts += 1
         a1, a2 = candidates
-        task_seed = int(rng.integers(0, 2**31 - 1))
+        task_seed = derive_child_seed(rng)
         nfp = offspring_ctx.n_frozen_prefix
         if nfp > 0:
             a1_job = _mobile_only_copy(a1, nfp)
@@ -1907,6 +1907,59 @@ class _PipelineGenerationHooks:
         _merge_counts(self.ineligible_reasons, reasons)
 
 
+@contextmanager
+def _configured_relaxer(
+    active_relaxer: Any,
+    *,
+    caller_supplied: bool,
+    max_steps: int,
+    force_tol: float,
+    preserve_frame: bool,
+    exact_pg: str | None,
+    symmetry_tol: float,
+    n_slab: int,
+    adsorbate_definition: AdsorbateDefinition | None,
+    surface_mode: bool,
+) -> Iterator[None]:
+    """Apply run-scoped relaxer overrides and restore caller-supplied attributes on exit."""
+    updates: dict[str, Any] = {}
+    if caller_supplied:
+        updates["max_steps"] = max_steps
+        if hasattr(active_relaxer, "force_tol"):
+            updates["force_tol"] = force_tol
+        if hasattr(active_relaxer, "preserve_frame"):
+            updates["preserve_frame"] = preserve_frame
+    if exact_pg is not None or hasattr(active_relaxer, "target_point_group"):
+        updates["target_point_group"] = exact_pg
+    if exact_pg is not None:
+        updates["symmetry_tol"] = symmetry_tol
+    if (caller_supplied or exact_pg is not None) and isinstance(
+        active_relaxer, (AseBatchRelaxer, TorchSimBatchRelaxer)
+    ):
+        updates.update(
+            n_slab=n_slab,
+            adsorbate_definition=adsorbate_definition,
+            surface_mode=surface_mode,
+        )
+    missing = object()
+    saved = (
+        {name: getattr(active_relaxer, name, missing) for name in updates}
+        if caller_supplied
+        else {}
+    )
+    try:
+        for name, val in updates.items():
+            setattr(active_relaxer, name, val)
+        yield
+    finally:
+        for name, val in saved.items():
+            if val is missing:
+                if hasattr(active_relaxer, name):
+                    delattr(active_relaxer, name)
+            else:
+                setattr(active_relaxer, name, val)
+
+
 def ga_go(
     composition: list[str],
     output_dir: str,
@@ -2039,6 +2092,7 @@ def ga_go(
         connectivity_factor=connectivity_factor,
         cluster_adsorbate_config=cluster_adsorbate_config,
         fitness_strategy=fitness_strategy,
+        diversity_update_interval=diversity_update_interval,
     )
     connectivity_factor = run_ctx.connectivity_factor
     policy = run_ctx.policy
@@ -2110,11 +2164,6 @@ def ga_go(
     if batch_size is not None:
         validate_integer("batch_size", batch_size)
         validate_positive("batch_size", batch_size, strict=True)
-    if fitness_strategy == FitnessStrategy.DIVERSITY:
-        validate_integer("diversity_update_interval", diversity_update_interval)
-        validate_positive(
-            "diversity_update_interval", diversity_update_interval, strict=True
-        )
 
     # Resolve TorchSim dtype for the auto-built relaxer (None -> float32 default).
     if torchsim_dtype is not None and torchsim_dtype not in ("float32", "float64"):
@@ -2233,11 +2282,7 @@ def ga_go(
     if policy.slab_is_search_target:
         validation = replace(validation, n_slab_deposit=n_fixed)
 
-    exact_pg = (
-        normalize_point_group(target_point_group)
-        if enforce_exact_symmetry(system_type)
-        else None
-    )
+    exact_pg = resolve_exact_point_group(system_type, target_point_group)
     caller_supplied_relaxer = relaxer is not None
     active_relaxer: TorchSimBatchRelaxer | AseBatchRelaxer
     if relaxer is None:
@@ -2393,45 +2438,31 @@ def ga_go(
     )
     comp = EnergyAndStructureComparator(resolved_ga_energy_tol, structure_comparator)
 
-    # Save and apply caller-supplied relaxer overrides BEFORE initial frozen-core
-    # template relaxation so reference-less freeze_core_geometry relaxes under fmax
-    # and niter_local_relaxation, and restore cleanly in finally even on early errors.
-    da: DataConnection | None = None
     offspring_executor: ProcessPoolExecutor | None = None
     gpu_relax_worker: GpuRelaxWorker | None = None
-    _attr_missing = object()
-    relaxer_saved_attrs: dict[str, Any] = {}
-    if caller_supplied_relaxer:
-        saved_names = ["max_steps", "target_point_group", "symmetry_tol"]
-        if hasattr(active_relaxer, "force_tol"):
-            saved_names.append("force_tol")
-        if hasattr(active_relaxer, "preserve_frame"):
-            saved_names.append("preserve_frame")
-        if isinstance(active_relaxer, (AseBatchRelaxer, TorchSimBatchRelaxer)):
-            saved_names.extend(["n_slab", "adsorbate_definition", "surface_mode"])
-        for attr_name in saved_names:
-            relaxer_saved_attrs[attr_name] = getattr(
-                active_relaxer, attr_name, _attr_missing
-            )
 
-    exc_occurred = False
-    try:
-        if caller_supplied_relaxer:
-            active_relaxer.max_steps = niter_local_relaxation
-            if hasattr(active_relaxer, "force_tol"):
-                active_relaxer.force_tol = fmax
-            if hasattr(active_relaxer, "preserve_frame"):
-                active_relaxer.preserve_frame = freeze_core_geometry
-        if exact_pg is not None or hasattr(active_relaxer, "target_point_group"):
-            active_relaxer.target_point_group = exact_pg
-        if exact_pg is not None:
-            active_relaxer.symmetry_tol = symmetry_tol
-        if (caller_supplied_relaxer or exact_pg is not None) and isinstance(
-            active_relaxer, (AseBatchRelaxer, TorchSimBatchRelaxer)
-        ):
-            active_relaxer.n_slab = n_fixed
-            active_relaxer.adsorbate_definition = adsorbate_definition
-            active_relaxer.surface_mode = surface_mode
+    def _shutdown_workers() -> None:
+        if gpu_relax_worker is not None:
+            gpu_relax_worker.shutdown()
+        if offspring_executor is not None:
+            offspring_executor.shutdown(wait=True)
+        _OFFSPRING_WORKER_STATE.clear()
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            _configured_relaxer(
+                active_relaxer,
+                caller_supplied=caller_supplied_relaxer,
+                max_steps=niter_local_relaxation,
+                force_tol=fmax,
+                preserve_frame=freeze_core_geometry,
+                exact_pg=exact_pg,
+                symmetry_tol=symmetry_tol,
+                n_slab=n_fixed,
+                adsorbate_definition=adsorbate_definition,
+                surface_mode=surface_mode,
+            )
+        )
 
         fixed_core_for_init: Atoms | None = None
         reference_core_positions: np.ndarray | None = None
@@ -2545,6 +2576,8 @@ def ga_go(
             enable_expression_indexes=db_enable_expression_indexes,
             run_id=run_id,
         )
+        stack.enter_context(open_search_db(da))
+        stack.callback(_shutdown_workers)
 
         def _emit_ga_timing() -> None:
             extra_payload: dict[str, Any] = {
@@ -3227,24 +3260,3 @@ def ga_go(
         _emit_ga_timing()
 
         return all_minima
-
-    except BaseException:
-        exc_occurred = True
-        raise
-
-    finally:
-        # Shut down the GPU relax worker and offspring pool before close_data_connection.
-        if gpu_relax_worker is not None:
-            gpu_relax_worker.shutdown()
-        if offspring_executor is not None:
-            offspring_executor.shutdown(wait=True)
-        _OFFSPRING_WORKER_STATE.clear()
-        if caller_supplied_relaxer:
-            for attr_name, saved_val in relaxer_saved_attrs.items():
-                if saved_val is _attr_missing:
-                    if hasattr(active_relaxer, attr_name):
-                        delattr(active_relaxer, attr_name)
-                else:
-                    setattr(active_relaxer, attr_name, saved_val)
-        if da is not None:
-            close_data_connection(da, rollback=exc_occurred)

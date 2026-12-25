@@ -8,16 +8,11 @@ from typing import Any
 
 import pytest
 from ase import Atoms
-from ase.build import fcc111
-from ase.data import atomic_numbers
-from ase.db import connect
 from numpy.random import Generator, default_rng
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.initialization import create_initial_cluster
-from scgo.initialization.atomic_radii import build_blmin_from_zs
-from scgo.metadata.atoms import get_tag, set_tags
-from scgo.metadata.db_stamp import stamp_db
+from scgo.metadata.atoms import get_tag
 from scgo.surface.config import SurfaceSystemConfig, describe_surface_config
 from scgo.surface.deposition import (
     _build_adsorbate_fragments_on_slab,
@@ -33,8 +28,10 @@ from scgo.surface.presets import (
 from scgo.system_types import AdsorbateDefinition
 from tests.helpers import (
     assert_supported_cluster_binding,
-    build_pt111_slab,
+    blmin_for_atoms,
+    make_pt111_surface_config,
     oh_template,
+    write_minima_db,
 )
 
 _SITE_COUNTER_KEYS = ("vertex", "edge", "facet", "directional_fallback")
@@ -42,21 +39,11 @@ _HULL_SITE_KEYS = {"vertex", "edge", "facet"}
 
 
 def _small_slab() -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, True]
-    return SurfaceSystemConfig(
-        slab=slab,
+    return make_pt111_surface_config(
         adsorption_height_min=1.5,
         adsorption_height_max=3.0,
         fix_all_slab_atoms=True,
         max_placement_attempts=400,
-    )
-
-
-def _blmin_with_zs(slab: Atoms, extra_zs: set[int]) -> dict[tuple[int, int], float]:
-    return build_blmin_from_zs(
-        list({int(z) for z in slab.numbers} | extra_zs),
-        ratio=0.7,
     )
 
 
@@ -78,7 +65,7 @@ def test_hierarchical_deposition_ordering_and_slab_prefix(rng: Generator) -> Non
         core_symbols=["Pt", "Pt", "Pt"],
         adsorbate_fragment_lengths=[2, 2],
     )
-    blmin = _blmin_with_zs(slab, {78, 8, 1})
+    blmin = blmin_for_atoms(slab + Atoms(mobile))
     oh = oh_template()
     out = create_deposited_cluster(
         mobile,
@@ -110,7 +97,7 @@ def test_surface_deposition_accepts_empty_core_symbols(rng: Generator) -> None:
         core_symbols=[],
         adsorbate_fragment_lengths=[2, 2],
     )
-    blmin = _blmin_with_zs(slab, {8, 1})
+    blmin = blmin_for_atoms(slab + Atoms(mobile))
     oh = oh_template()
     out = create_deposited_cluster(
         mobile,
@@ -134,8 +121,8 @@ def test_empty_core_forwards_surface_heights_unless_ca_overrides(
     slab = build_graphite_slab(layers=2, repeat_xy=2)
     z_top = slab_surface_extreme(slab, 2, upper=True)
     ads_def = AdsorbateDefinition(adsorbate_symbols=["O", "H"], core_symbols=[])
-    blmin = _blmin_with_zs(slab, {8, 1})
     oh = oh_template()
+    blmin = blmin_for_atoms(slab + oh)
 
     cfg = SurfaceSystemConfig(
         slab=slab,
@@ -192,8 +179,8 @@ def test_surface_deposition_empty_core_on_graphite(rng: Generator) -> None:
         core_symbols=[],
         adsorbate_fragment_lengths=[2],
     )
-    blmin = _blmin_with_zs(cfg.slab, {8, 1})
     oh = oh_template()
+    blmin = blmin_for_atoms(cfg.slab + oh)
     out = create_deposited_cluster(
         ["O", "H"],
         cfg.slab,
@@ -214,8 +201,7 @@ def test_create_deposited_cluster_core_bearing_one_build_per_outer_attempt(
     """Deposit-core-first builds the bare metal core once and retries slab poses."""
     from scgo.initialization import create_initial_cluster as real_create_cluster
 
-    cfg = SurfaceSystemConfig(
-        slab=_small_slab().slab,
+    cfg = make_pt111_surface_config(
         fix_all_slab_atoms=True,
         max_placement_attempts=5,
     )
@@ -225,7 +211,7 @@ def test_create_deposited_cluster_core_bearing_one_build_per_outer_attempt(
         adsorbate_fragment_lengths=[2],
     )
     tmpl = oh_template()
-    blmin = _blmin_with_zs(cfg.slab, {78, 8, 1})
+    blmin = blmin_for_atoms(cfg.slab + tmpl)
     core_builds: list[int] = []
     frag_calls: list[int] = []
 
@@ -265,34 +251,23 @@ def test_surface_deposition_reuses_exact_prior_minimum(
     The reused seed must not leak the source ``final_unique_minimum`` tag into
     the new combined slab structure.
     """
-    cfg = _small_slab()
-    slab = cfg.slab
-    n_slab = len(slab)
-    mobile = ["Pt"] * 5
-
-    pt5 = create_initial_cluster(mobile, mode="random_spherical", rng=rng)
-    db_path = tmp_path / "Pt5_searches" / "run_001" / "cluster.db"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    set_tags(pt5, final_unique_minimum=True, raw_score=-15.0)
-    with connect(db_path) as dbobj:
-        dbobj.write(
-            pt5,
-            relaxed=True,
-            gaid=1,
-            key_value_pairs={"raw_score": -15.0, "final_unique_minimum": True},
-        )
-    stamp_db(db_path)
-    glob = str(tmp_path / "**" / "*.db")
-
-    blmin = build_blmin_from_zs(slab.numbers, ratio=0.7)
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
         adsorption_height_min=1.5,
         adsorption_height_max=3.0,
         fix_all_slab_atoms=True,
         max_placement_attempts=200,
         init_mode="smart",
     )
+    slab = cfg.slab
+    n_slab = len(slab)
+    mobile = ["Pt"] * 5
+
+    pt5 = create_initial_cluster(mobile, mode="random_spherical", rng=rng)
+    db_path = tmp_path / "Pt5_searches" / "run_001" / "cluster.db"
+    write_minima_db(db_path, [(pt5, 15.0, {"gaid": 1})])
+    glob = str(tmp_path / "**" / "*.db")
+
+    blmin = blmin_for_atoms(slab)
     out = create_deposited_cluster(
         mobile,
         slab,
@@ -357,11 +332,6 @@ def test_build_adsorbate_fragments_on_slab_explicit_none_bond_axis_preserves_anc
     assert all(ax is None for ax in seen_axes)
 
 
-def _blmin_for(slab: Atoms, composition: list[str]) -> dict[tuple[int, int], float]:
-    zs = list(slab.get_atomic_numbers()) + [atomic_numbers[s] for s in composition]
-    return build_blmin_from_zs(zs, ratio=0.7)
-
-
 def _deposit_batch_with_counters(
     composition: list[str],
     adsorbate_definition: AdsorbateDefinition,
@@ -369,18 +339,17 @@ def _deposit_batch_with_counters(
     n_structures: int,
     seed: int,
 ) -> tuple[list[Atoms], dict[str, int]]:
-    slab = build_pt111_slab()
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
         adsorption_height_min=1.0,
         adsorption_height_max=2.5,
         max_placement_attempts=200,
     )
+    slab = cfg.slab
     counts = dict.fromkeys(_SITE_COUNTER_KEYS, 0)
     batch = create_deposited_cluster_batch(
         composition,
         slab,
-        _blmin_for(slab, composition),
+        blmin_for_atoms(slab + Atoms(composition)),
         n_structures,
         default_rng(seed),
         cfg,
@@ -425,8 +394,8 @@ def test_deposited_batch_stamps_site_type(
 
 def test_single_rigid_triple_bonded_n2_succeeds_at_high_blmin_ratio() -> None:
     """Single rigid N2 (1.10 A < 0.90 * 1.42 A) must not self-clash at blmin_ratio=0.90."""
-    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
-    cfg = SurfaceSystemConfig(slab=slab, max_placement_attempts=80)
+    cfg = make_pt111_surface_config(size=(3, 4, 2), max_placement_attempts=80)
+    slab = cfg.slab
     n2 = Atoms("N2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.10]], pbc=False)
     ads_def = AdsorbateDefinition(
         core_symbols=[],
@@ -435,7 +404,7 @@ def test_single_rigid_triple_bonded_n2_succeeds_at_high_blmin_ratio() -> None:
         fragment_anchor_index=0,
         fragment_bond_axis=[0, 1],
     )
-    blmin = build_blmin_from_zs([78, 7], ratio=0.90)
+    blmin = blmin_for_atoms(slab + n2, ratio=0.90)
     out = create_deposited_cluster(
         ["N", "N"],
         slab,

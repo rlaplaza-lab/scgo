@@ -8,7 +8,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from scgo.constants import DEFAULT_REFERENCE_BOND_DIAMETER_A
+from scgo.constants import (
+    DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+    DEFAULT_GA_MAX_MUTATION_PROBABILITY,
+    DEFAULT_GA_MUTATION_PROBABILITY,
+    DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+    DEFAULT_GA_STAGNATION_TRIGGER,
+    DEFAULT_REFERENCE_BOND_DIAMETER_A,
+)
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.utils.helpers import get_composition_counts
 
@@ -32,7 +39,7 @@ _EXPLORATORY_OPERATORS = frozenset(
 )
 _LOCAL_OPERATORS = frozenset({"rattle", "breathing", "permutation"})
 _STATIC_DEFAULT_MUTATION_PROB: float = 0.2
-_ADAPTIVE_MUTATION_PROB_ANCHOR: float = 0.4
+_ADAPTIVE_MUTATION_PROB_ANCHOR: float = DEFAULT_GA_MUTATION_PROBABILITY
 
 _STAGNATION_BOOST_MULTIPLIERS: dict[str, float] = {
     "anisotropic_rattle": 1.25,
@@ -489,10 +496,10 @@ def get_adaptive_mutation_config(
     total_generations: int = 10,
     use_adaptive: bool = True,
     generations_without_improvement: int = 0,
-    stagnation_trigger: int = 4,
-    stagnation_full_trigger: int = 8,
-    aggressive_burst_multiplier: float = 1.8,
-    max_mutation_probability: float = 0.65,
+    stagnation_trigger: int = DEFAULT_GA_STAGNATION_TRIGGER,
+    stagnation_full_trigger: int = DEFAULT_GA_STAGNATION_FULL_TRIGGER,
+    aggressive_burst_multiplier: float = DEFAULT_GA_AGGRESSIVE_BURST_MULTIPLIER,
+    max_mutation_probability: float = DEFAULT_GA_MAX_MUTATION_PROBABILITY,
     system_type: SystemType = "gas_cluster",
     adsorbate_definition: AdsorbateDefinition | None = None,
     allow_adsorbate_surface_detachment: bool = False,
@@ -503,7 +510,10 @@ def get_adaptive_mutation_config(
     base_mutation_probability: float | None = None,
 ) -> dict[str, Any]:
     """Get complete adaptive mutation configuration."""
-    from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
+    from scgo.symmetry.policy import (
+        enforce_exact_symmetry,
+        resolve_active_point_group,
+    )
 
     comp_list = [str(s) for s in composition] if composition is not None else []
     bond_scale = (
@@ -511,7 +521,7 @@ def get_adaptive_mutation_config(
         if comp_list
         else 1.0
     )
-    exact_gas = normalize_point_group(
+    exact_gas = resolve_active_point_group(
         target_point_group
     ) is not None and enforce_exact_symmetry(system_type)
     progress = float(

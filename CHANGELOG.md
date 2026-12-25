@@ -297,6 +297,69 @@
     and prevented distinct ``unique_ids`` pairs sharing ``pair_id`` from
     colliding or demoting each other in ``tag_unique_ts_in_databases``.
 - **Pre-v1.0.0 deep codebase audit & hardening**:
+  - **Calculators, TorchSim & TS search (`calculators/`, `ts_search/`)**:
+    Forwarded local pair/fixed-atom metadata in
+    ``TorchSimFixBondLengths.select_sub_constraint`` (fixing split/concat/permute
+    autobatcher crashes when ``FixAtoms`` and ``FixBondLengths`` coexist) and
+    fast-pathed uniform-cell ``_complete_cell``; guarded
+    ``wrap_model_with_r2scan_d3`` against double-wrapping ``SumModel`` and
+    shared ``add_r2scan_d3_hessian``; clamped ``steps_between_swaps`` in
+    ``TorchSimBatchRelaxer._relax_batch_once`` so non-multiple-of-5 step budgets
+    are not silently truncated; relaxed ``_single_point_batch`` constraint
+    handling; guarded ``state.cell is None`` in ``upet_helpers``; deferred
+    ``mace_mp`` import out of module import time; wired ``find_transition_state``
+    with ``use_torchsim=True`` through ``build_torchsim_relaxer(calculator, ...)``;
+    preserved 3D periodic z-axis MIC in ``neb_interpolation``; pruned stale
+    ``final_unique_ts_summary.json`` on zero candidates; cleared stale forces in
+    ``align_and_polish_frozen_core_pair``; narrowed analytical-Hessian FD
+    fallback to ``NotImplementedError``/CUDA OOM; cached ``ads_fp_j``, hoisted
+    NEB clash pair plans, and unified band-param/prescreening helpers.
+  - **Surface, cluster-adsorbate, initialization & symmetry (`surface/`, `cluster_adsorbate/`, `initialization/`, `symmetry/`)**:
+    Subtracted the ``1.0`` baseline via excess weights in
+    ``_pick_defect_focal_point`` (fixing N-doped graphite ``defect_bias_probability``),
+    threaded caller ``blmin`` into ``_ray_cast_drop_interval``, eliminated
+    ephemeral-core ``_SLAB_CLASH_CHECKER_CACHE`` pollution, precomputed
+    defect-biased site pools, validated ``SurfaceSystemConfig.init_mode``,
+    unwrapped PBC coordinates in ``_is_collinear_in_plane``, and capped
+    ``_exposed_surface_atom_indices`` depth for layered/honeycomb slabs;
+    propagated ``connectivity_factor`` through
+    ``_FragmentMutation._placement_config``, aligned linear central-anchor
+    fragments (``CO2``/``CS2``/``N2O``) side-on in
+    ``infer_fragment_outward_vector``, fixed fixed-prefix slab constraints in
+    ``prepare_atoms_for_local_relax``, lazily evaluated spin poses, and
+    encapsulated ``_PlanarPeriodicSetup`` dispatch; unblocked sampled Wyckoff
+    symmetry templates (``Pt12Au12`` ``D2h``, monatomic ``Kh``) with consistent
+    symmetry tagging, fixed ``zs_b`` copy-paste in ``pair_selection``, forwarded
+    ``connectivity_factor`` in ``SymmetryOperatorMutation``, walked nested
+    pairing operators via BFS in ``stamp_pairing_symmetry``, allowed 1-atom
+    ``Kh`` cores in ``PointGroupProjection``, shuffled ``_growth_order_random``,
+    widened narrow-window guards in ``_pack_spherical_soft_spheres``, retried
+    linear shrink attempts and exact seed candidates, and consolidated
+    ``templates.py`` into a single ``_TemplateSpec`` table.
+  - **Algorithms, GA patches, database, runners & utils (`algorithms/`, `ase_ga_patches/`, `database/`, `metadata/`, `system_types/`, `minima_search/`, `runner_*.py`, `utils/`)**:
+    Fixed ``_analytical_axis_clearance_shift`` interval sweep for non-clashing
+    ``axial < 0`` pairs, validated ``split_slab_and_mobile`` bounds, avoided
+    duplicate unshifted mirror evaluations, fixed 3-atom trimer splits and
+    linear-moiety ``moved_past_identity`` guards in ``RotationalMutation``,
+    stretched short steps in ``RattleMutation.mutate_few_atom_kick``, used
+    ``resolve_active_point_group`` consistently across GA/BH/simple/mutation
+    weights (fixing ``"C1"``), propagated ``surface_normal_axis`` in BH and slab
+    start generators, passed ``apply_constraint=False`` in
+    ``_write_relaxed_candidate``, cleared unstarted batches on
+    ``GpuRelaxWorker.shutdown()``, and skipped half of symmetric periodic shifts
+    in ``_slab_clash``; preserved ``go_params`` MACE ``dispersion_xc`` across
+    partial ``ts_params`` and ``calculator_kwargs=None``, inherited
+    ``freeze_core_geometry=None`` in coherence validation, rejected dummy ``'X'``
+    atoms and identical-element/colliding campaign keys, included
+    ``neb_tangent_method`` in ``NebRunConfig.from_resolved_knobs``, preserved
+    explicit ``None`` targeted pair gates, delegated ``resolve_physical_mic`` to
+    ``atoms_has_periodic_cell``, fixed ``energy_tolerance=0.0`` binning, gated
+    ``SCGODatabaseManager`` fingerprinting behind ``enable_caching``, avoided
+    unnecessary constraint deepcopies in ``compute_final_id`` and write locks in
+    ``mark_final_minima_in_db``, removed dead ``persist`` write-back and
+    zero-caller helpers (``symmetry_product_rejected``,
+    ``core_adsorbate_partition_counts``, ``adsorption_height_max`` on
+    ``resolve_slab_stacking_cutoff``), and consolidated/tightened the test suite.
   - **Calculators & TorchSim (`calculators/`, `utils/fitness_strategies.py`)**:
     Fixed mixed-batch ``FixAtoms`` + ``FixBondLengths`` slicing crash in
     ``TorchSimFixBondLengths.select_constraint``; prevented ``relax_batch(..., steps=0)``

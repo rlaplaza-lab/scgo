@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111, graphene
+from ase.build import graphene
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.geometry_helpers import (
@@ -17,7 +17,6 @@ from scgo.initialization.geometry_helpers import (
     pairwise_distances,
 )
 from scgo.metadata.atoms import set_tags
-from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
 from scgo.surface.presets import make_graphite_surface_config
@@ -36,12 +35,7 @@ from scgo.system_types import (
     validate_mobile_symbols_match_adsorbate_definition,
     validate_structure_for_system_type,
 )
-from tests.helpers import build_pt111_slab
-
-
-@pytest.fixture
-def pt_slab() -> Atoms:
-    return build_pt111_slab()
+from tests.helpers import build_pt111_slab, make_pt111_surface_config
 
 
 def _z(pt_slab: Atoms) -> float:
@@ -221,12 +215,12 @@ FLAG_MATRIX = [
 
 @pytest.mark.parametrize("case", FLAG_MATRIX, ids=[c[0] for c in FLAG_MATRIX])
 def test_validate_supported_cluster_deposit_flag_matrix(
-    pt_slab: Atoms, case: Any
+    pt_slab_small: Atoms, case: Any
 ) -> None:
     """Parametrized matrix over mobile layouts and contact/connectivity flags."""
     _name, build, flags, expect_ok, expect_msg = case
-    n_slab = len(pt_slab)
-    combined = build(pt_slab)
+    n_slab = len(pt_slab_small)
+    combined = build(pt_slab_small)
     call_flags = dict(flags)
     policy_keys = (
         "allow_cluster_fragmentation",
@@ -252,12 +246,10 @@ def test_validate_supported_cluster_deposit_flag_matrix(
 
 
 def test_validate_structure_for_system_type_respects_connectivity_flags() -> None:
-    from ase.build import fcc111
-
-    from scgo.surface import make_surface_config
-
-    wide_slab = fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
-    wide_slab.pbc = [True, True, False]
+    surface_config = make_pt111_surface_config(
+        size=(4, 4, 2), vacuum=6.0, comparator_use_mic=False
+    )
+    wide_slab = surface_config.slab
     n_slab = len(wide_slab)
     z_top = slab_surface_extreme(wide_slab, 2, upper=True)
     cell_arr = wide_slab.cell.array
@@ -272,7 +264,6 @@ def test_validate_structure_for_system_type_respects_connectivity_flags() -> Non
             [float(xy_b[0]), float(xy_b[1]), z_top + 4.6],
         ],
     )
-    surface_config = make_surface_config(wide_slab, comparator_use_mic=False)
 
     with pytest.raises(SCGOValidationError, match="Mobile-region validation failed"):
         validate_structure_for_system_type(
@@ -378,13 +369,13 @@ def test_two_and_three_atom_disconnected_mobile_share_one_message() -> None:
 
 
 def test_validate_supported_cluster_deposit_rejects_dissociated_adsorbate_fragment(
-    pt_slab: Atoms,
+    pt_slab_small: Atoms,
 ) -> None:
-    n_slab = len(pt_slab)
-    z_top = slab_surface_extreme(pt_slab, 2, upper=True)
-    xy = _top_xy(pt_slab)
+    n_slab = len(pt_slab_small)
+    z_top = slab_surface_extreme(pt_slab_small, 2, upper=True)
+    xy = _top_xy(pt_slab_small)
     combined = _combined_core_ads_mobile(
-        pt_slab,
+        pt_slab_small,
         [
             [float(xy[1, 0]), float(xy[1, 1]), z_top + 2.3],
             [float(xy[1, 0]), float(xy[1, 1]), z_top + 4.6],
@@ -419,13 +410,13 @@ def test_validate_supported_cluster_deposit_rejects_dissociated_adsorbate_fragme
 
 
 def test_validate_supported_cluster_deposit_allows_dissociation_when_integrity_disabled(
-    pt_slab: Atoms,
+    pt_slab_small: Atoms,
 ) -> None:
-    n_slab = len(pt_slab)
-    z_top = slab_surface_extreme(pt_slab, 2, upper=True)
-    xy = _top_xy(pt_slab)
+    n_slab = len(pt_slab_small)
+    z_top = slab_surface_extreme(pt_slab_small, 2, upper=True)
+    xy = _top_xy(pt_slab_small)
     combined = _combined_core_ads_mobile(
-        pt_slab,
+        pt_slab_small,
         [
             [float(xy[1, 0]), float(xy[1, 1]), z_top + 2.3],
             [float(xy[1, 0]), float(xy[1, 1]), z_top + 4.6],
@@ -456,12 +447,12 @@ def test_validate_supported_cluster_deposit_allows_dissociation_when_integrity_d
 
 
 def test_validate_supported_cluster_deposit_rejects_cross_fragment_adsorbate_bonding(
-    pt_slab: Atoms,
+    pt_slab_small: Atoms,
 ) -> None:
-    n_slab = len(pt_slab)
-    z_top = slab_surface_extreme(pt_slab, 2, upper=True)
+    n_slab = len(pt_slab_small)
+    z_top = slab_surface_extreme(pt_slab_small, 2, upper=True)
     combined = _combined_core_ads_mobile(
-        pt_slab,
+        pt_slab_small,
         [[0.0, 0.0, z_top + 2.0], [0.0, 0.0, z_top + 4.0]],
         [
             [2.2, 0.4, z_top + 1.5],  # O (fragment 0)
@@ -538,7 +529,9 @@ def test_mobile_touch_slab_kdtree_matches_bruteforce() -> None:
     "slab_builder",
     [
         lambda: graphene(size=(3, 3, 1), vacuum=10.0),
-        lambda: fcc111("Pt", size=(3, 3, 2), vacuum=10.0, orthogonal=False),
+        lambda: build_pt111_slab(
+            size=(3, 3, 2), vacuum=10.0, pbc=(True, True, False), orthogonal=False
+        ),
     ],
     ids=["graphene_120deg", "fcc111_60deg"],
 )
@@ -649,16 +642,16 @@ def test_validation_edge_cases_n_slab_and_stored_mobile_metadata() -> None:
 
 
 def test_validate_surface_config_slab_prefix_accepts_matching_combine() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    cfg = SurfaceSystemConfig(slab=slab)
+    cfg = make_pt111_surface_config(size=(2, 2, 1), vacuum=6.0)
+    slab = cfg.slab
     ads = Atoms("Pt", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
     combined = combine_slab_adsorbate(slab, ads)
     validate_surface_config_slab_prefix(combined, cfg)
 
 
 def test_validate_surface_config_slab_prefix_rejects_swapped_adsorbate_first() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    cfg = SurfaceSystemConfig(slab=slab)
+    cfg = make_pt111_surface_config(size=(2, 2, 1), vacuum=6.0)
+    slab = cfg.slab
     ads = Atoms("Au", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
     bad = ads + slab.copy()
     with pytest.raises(SCGOValidationError, match="Slab-first ordering contract"):
@@ -666,16 +659,16 @@ def test_validate_surface_config_slab_prefix_rejects_swapped_adsorbate_first() -
 
 
 def test_validate_surface_config_slab_prefix_rejects_too_short() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    cfg = SurfaceSystemConfig(slab=slab)
+    cfg = make_pt111_surface_config(size=(2, 2, 1), vacuum=6.0)
+    slab = cfg.slab
     short = Atoms("Pt", positions=[[0.0, 0.0, 0.0]], cell=slab.cell, pbc=slab.pbc)
     with pytest.raises(SCGOValidationError, match="at least"):
         validate_surface_config_slab_prefix(short, cfg)
 
 
 def test_attach_slab_constraints_from_surface_config_validates_first() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    cfg = SurfaceSystemConfig(slab=slab)
+    cfg = make_pt111_surface_config(size=(2, 2, 1), vacuum=6.0)
+    slab = cfg.slab
     ads = Atoms("Au", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
     bad = ads + slab.copy()
     with pytest.raises(SCGOValidationError, match="Slab-first ordering contract"):
@@ -683,7 +676,7 @@ def test_attach_slab_constraints_from_surface_config_validates_first() -> None:
 
 
 def test_validate_stored_slab_adsorbate_metadata_with_json() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=(True, True, False))
     ads = Atoms("Cu", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
     combined = combine_slab_adsorbate(slab, ads)
     syms = slab.get_chemical_symbols()
@@ -704,7 +697,7 @@ def test_validate_stored_slab_adsorbate_metadata_with_json() -> None:
 
 
 def test_validate_stored_slab_adsorbate_metadata_skips_without_json() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=(True, True, False))
     ads = Atoms("Cu", positions=[[1.0, 1.0, 8.0]], cell=slab.cell, pbc=slab.pbc)
     combined = combine_slab_adsorbate(slab, ads)
     set_tags(
@@ -716,7 +709,7 @@ def test_validate_stored_slab_adsorbate_metadata_skips_without_json() -> None:
 
 
 def test_metadata_validation_keeps_adsorbate_order_for_pt5_two_oh() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=(True, True, False))
     ads = Atoms(
         "Pt5OHOH",
         positions=[
@@ -737,21 +730,24 @@ def test_metadata_validation_keeps_adsorbate_order_for_pt5_two_oh() -> None:
     set_tags(
         combined,
         n_slab_atoms=len(slab),
+        n_core_atoms=5,
+        n_adsorbate_fragment_atoms=4,
         system_type="surface_cluster_adsorbate",
         slab_chemical_symbols_json=json.dumps(slab.get_chemical_symbols()),
+        core_chemical_symbols_json=json.dumps(["Pt"] * 5),
+        adsorbate_fragment_chemical_symbols_json=json.dumps(["O", "H", "O", "H"]),
     )
     validate_stored_slab_adsorbate_metadata(combined)
-    assert combined.get_chemical_symbols()[len(slab) :] == [
-        "Pt",
-        "Pt",
-        "Pt",
-        "Pt",
-        "Pt",
-        "O",
-        "H",
-        "O",
-        "H",
-    ]
+    validate_stored_mobile_partition_metadata(combined)
+
+    swapped = combined.copy()
+    syms = swapped.get_chemical_symbols()
+    syms[-2], syms[-1] = syms[-1], syms[-2]
+    swapped.set_chemical_symbols(syms)
+    with pytest.raises(
+        SCGOValidationError, match="adsorbate_fragment_chemical_symbols_json"
+    ):
+        validate_stored_mobile_partition_metadata(swapped)
 
 
 def _def_pt5_oh() -> AdsorbateDefinition:
@@ -801,8 +797,6 @@ def test_validate_mobile_symbols_gas_reject_wrong_order() -> None:
 
 def test_validate_structure_gas_adsorbate_accepts() -> None:
     positions = _well_spaced_pt5_oh_positions()
-    oh_bond = float(np.linalg.norm(positions[6] - positions[5]))
-    assert 0.9 <= oh_bond <= 1.2
     atoms = Atoms(
         "Pt5OH",
         positions=positions,
@@ -815,9 +809,26 @@ def test_validate_structure_gas_adsorbate_accepts() -> None:
         adsorbate_definition=_def_pt5_oh(),
     )
 
+    broken_oh = atoms.copy()
+    broken_oh.positions[6] += np.array([0.0, 0.0, 5.0])
+    with pytest.raises(SCGOValidationError):
+        validate_structure_for_system_type(
+            broken_oh,
+            system_type="gas_cluster_adsorbate",
+            adsorbate_definition=_def_pt5_oh(),
+        )
+
+    wrong_order = atoms[[5, 6, 0, 1, 2, 3, 4]]
+    with pytest.raises(SCGOValidationError, match="Mobile symbols mismatch"):
+        validate_structure_for_system_type(
+            wrong_order,
+            system_type="gas_cluster_adsorbate",
+            adsorbate_definition=_def_pt5_oh(),
+        )
+
 
 def test_validate_mobile_symbols_after_slab_prefix_accepts() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=(True, True, False))
     n_s = len(slab)
     ads = Atoms(
         "Pt5OHOH",
@@ -834,7 +845,7 @@ def test_validate_mobile_symbols_after_slab_prefix_accepts() -> None:
 
 
 def test_validate_mobile_symbols_after_slab_prefix_rejects_wrong_block_order() -> None:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
+    slab = build_pt111_slab(size=(2, 2, 1), vacuum=6.0, pbc=(True, True, False))
     n_s = len(slab)
     bad_mobile = Atoms(
         "OHOHPt5",
@@ -886,29 +897,27 @@ def test_graphite_physisorbed_deposit_validation_and_narrow_cell_mic() -> None:
 
 
 def test_resolve_slab_stacking_cutoff_metallic_requires_physisorbed_height_min(
-    pt_slab: Atoms,
+    pt_slab_small: Atoms,
 ) -> None:
-    """Metallic Pt(111) keeps None even with large adsorption_height_max; height_min > cov triggers vdW."""
+    """Metallic Pt(111) keeps None for covalent height_min; height_min > cov triggers vdW."""
     assert (
         resolve_slab_stacking_cutoff(
-            pt_slab,
+            pt_slab_small,
             surface_normal_axis=2,
             connectivity_factor=1.2,
             use_mic=True,
             mobile_symbols=["Pt"],
             adsorption_height_min=1.5,
-            adsorption_height_max=4.0,
         )
         is None
     )
     cutoff = resolve_slab_stacking_cutoff(
-        pt_slab,
+        pt_slab_small,
         surface_normal_axis=2,
         connectivity_factor=1.2,
         use_mic=True,
         mobile_symbols=["Pt"],
         adsorption_height_min=4.0,
-        adsorption_height_max=5.0,
     )
     assert cutoff is not None and cutoff > 4.0
 

@@ -147,81 +147,30 @@ class TestProgressBarControl:
 class TestLoggingOutput:
     """Test actual logging output behavior."""
 
-    def test_quiet_mode_output(self, capfd: pytest.CaptureFixture[str]) -> None:
-        """Test that quiet mode (0) only shows warnings and errors."""
-        configure_logging(0)
-        logger = get_logger("test")
-
-        logger.debug("Debug message")
-        logger.info("Info message")
-        logger.warning("Warning message")
-        logger.error("Error message")
-
-        captured = capfd.readouterr()
-        output = captured.out
-
-        assert "Debug message" not in output
-        assert "Info message" not in output
-        assert "Warning message" in output
-        assert "Error message" in output
-
-    def test_normal_mode_output(self, capfd: pytest.CaptureFixture[str]) -> None:
-        """Test that normal mode (1) shows info, warnings, and errors."""
-        configure_logging(1)
-        logger = get_logger("test")
-
-        logger.debug("Debug message")
-        logger.info("Info message")
-        logger.warning("Warning message")
-        logger.error("Error message")
-
-        captured = capfd.readouterr()
-        output = captured.out
-
-        assert "Debug message" not in output
-        assert "Info message" in output
-        assert "Warning message" in output
-        assert "Error message" in output
-
-    def test_verbose_mode_output(self, capfd: pytest.CaptureFixture[str]) -> None:
-        """Test that verbose mode (2) shows all messages except trace."""
-        configure_logging(2)
+    @pytest.mark.parametrize(
+        ("verbosity", "first_shown"), [(0, 3), (1, 2), (2, 1), (3, 0)]
+    )
+    def test_verbosity_level_output(
+        self, capfd: pytest.CaptureFixture[str], verbosity: int, first_shown: int
+    ) -> None:
+        """Each verbosity level emits its threshold and above, suppressing lower."""
+        messages = (
+            "Trace message",
+            "Debug message",
+            "Info message",
+            "Warning message",
+            "Error message",
+        )
+        configure_logging(verbosity)
         logger: Any = get_logger("test")
+        for method, msg in zip(
+            ("trace", "debug", "info", "warning", "error"), messages, strict=True
+        ):
+            getattr(logger, method)(msg)
 
-        logger.trace("Trace message")
-        logger.debug("Debug message")
-        logger.info("Info message")
-        logger.warning("Warning message")
-        logger.error("Error message")
-
-        captured = capfd.readouterr()
-        output = captured.out
-
-        assert "Trace message" not in output
-        assert "Debug message" in output
-        assert "Info message" in output
-        assert "Warning message" in output
-        assert "Error message" in output
-
-    def test_trace_mode_output(self, capfd: pytest.CaptureFixture[str]) -> None:
-        """Test that trace mode (3) shows all messages including trace."""
-        configure_logging(3)
-        logger: Any = get_logger("test")
-
-        logger.trace("Trace message")
-        logger.debug("Debug message")
-        logger.info("Info message")
-        logger.warning("Warning message")
-        logger.error("Error message")
-
-        captured = capfd.readouterr()
-        output = captured.out
-
-        assert "Trace message" in output
-        assert "Debug message" in output
-        assert "Info message" in output
-        assert "Warning message" in output
-        assert "Error message" in output
+        output = capfd.readouterr().out
+        for idx, msg in enumerate(messages):
+            assert (msg in output) is (idx >= first_shown)
 
     def test_clean_output_format(self, capfd: pytest.CaptureFixture[str]) -> None:
         """Test that output format is clean (no timestamps/module names by default)."""
@@ -241,49 +190,31 @@ class TestLoggingOutput:
 class TestVerbosityGatedHelpers:
     """Test verbosity-gated logging helper functions."""
 
-    def test_log_info_v_default(self, capfd: pytest.CaptureFixture[str]) -> None:
-        """Test log_info_v with default verbosity (1) and min_verbosity (1)."""
-        configure_logging(1)
-        logger = get_logger("test")
-        log_info_v(logger, "Test info message", verbosity=1, min_verbosity=1)
-        captured = capfd.readouterr()
-        assert "Test info message" in captured.out
-
-    def test_log_info_v_suppressed(self, capfd: pytest.CaptureFixture[str]) -> None:
-        """Test log_info_v suppressed when verbosity < min_verbosity."""
-        configure_logging(0)
-        logger = get_logger("test")
-        log_info_v(logger, "Should not appear", verbosity=0, min_verbosity=1)
-        captured = capfd.readouterr()
-        assert "Should not appear" not in captured.out
-
-    def test_log_debug_v_default(self, capfd: pytest.CaptureFixture[str]) -> None:
-        """Test log_debug_v with verbosity=2, min_verbosity=2."""
-        configure_logging(2)
-        logger = get_logger("test")
-        log_debug_v(logger, "Test debug message", verbosity=2, min_verbosity=2)
-        captured = capfd.readouterr()
-        assert "Test debug message" in captured.out
-
-    def test_log_debug_v_suppressed_at_verbosity_1(
-        self, capfd: pytest.CaptureFixture[str]
+    @pytest.mark.parametrize(
+        ("helper", "verbosity", "min_verbosity", "expected_present"),
+        [
+            (log_info_v, 1, 1, True),
+            (log_info_v, 0, 1, False),
+            (log_debug_v, 2, 2, True),
+            (log_debug_v, 1, 2, False),
+            (log_warning_v, 0, 0, True),
+        ],
+    )
+    def test_verbosity_gated_helper(
+        self,
+        capfd: pytest.CaptureFixture[str],
+        helper: Any,
+        verbosity: int,
+        min_verbosity: int,
+        expected_present: bool,
     ) -> None:
-        """Test log_debug_v suppressed when verbosity=1 < min_verbosity=2."""
-        configure_logging(1)
+        """Verbosity-gated helpers emit iff verbosity >= min_verbosity."""
+        configure_logging(verbosity)
         logger = get_logger("test")
-        log_debug_v(logger, "Should not appear", verbosity=1, min_verbosity=2)
-        captured = capfd.readouterr()
-        assert "Should not appear" not in captured.out
-
-    def test_log_warning_v_always_shown_at_0(
-        self, capfd: pytest.CaptureFixture[str]
-    ) -> None:
-        """Test log_warning_v shown even at verbosity=0 with min_verbosity=0."""
-        configure_logging(0)
-        logger = get_logger("test")
-        log_warning_v(logger, "Warning message", verbosity=0, min_verbosity=0)
-        captured = capfd.readouterr()
-        assert "Warning message" in captured.out
+        helper(
+            logger, "Gated message", verbosity=verbosity, min_verbosity=min_verbosity
+        )
+        assert ("Gated message" in capfd.readouterr().out) is expected_present
 
     def test_format_string_with_args(self, capfd: pytest.CaptureFixture[str]) -> None:
         """Test that format strings with args work correctly."""

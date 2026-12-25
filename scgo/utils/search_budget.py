@@ -17,7 +17,11 @@ from typing import Any, cast
 
 import numpy as np
 
-from scgo.constants import DEFAULT_FMAX_THRESHOLD, SURFACE_GA_MIN_LOCAL_RELAX_STEPS
+from scgo.constants import (
+    DEFAULT_FMAX_THRESHOLD,
+    MIN_FMAX_FLOOR_EV_A,
+    SURFACE_GA_MIN_LOCAL_RELAX_STEPS,
+)
 from scgo.exceptions import SCGOValidationError
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types.composition import (
@@ -79,7 +83,7 @@ def auto_niter_local_relaxation(
         + 1.5 * float(n_ads_atoms)
         + (3.5 * float(n_mob) if uses_surf else 0.0)
     )
-    f_eff = max(1e-4, float(fmax))
+    f_eff = max(MIN_FMAX_FLOOR_EV_A, float(fmax))
     tol_factor = 1.0 + 0.35 * max(0.0, float(np.log(DEFAULT_FMAX_THRESHOLD / f_eff)))
     base_raw = float(base) + float(scaling) * float(np.log1p(n_mob))
     extra_dof_steps = (

@@ -267,6 +267,26 @@ def _get_reduced_2d_cell(
     return _REDUCED_2D_CACHE.put(key, entry)
 
 
+def _refine_mic_sq(
+    base: np.ndarray,
+    best_sq: np.ndarray,
+    shifts: np.ndarray,
+    safe_radius_sq: float,
+) -> np.ndarray:
+    """Refine squared Euclidean lengths over Voronoi shifts for vectors outside the safe ball."""
+    need = best_sq > safe_radius_sq
+    all_need = bool(np.all(need))
+    sub_base = base if all_need else base[need]
+    sub_sq = best_sq if all_need else best_sq[need].copy()
+    ein = "ijk,ijk->ij" if sub_base.ndim == 3 else "ij,ij->i"
+    for shift in shifts:
+        cand = sub_base + shift
+        np.minimum(sub_sq, np.einsum(ein, cand, cand), out=sub_sq)
+    if not all_need:
+        best_sq[need] = sub_sq
+    return best_sq
+
+
 def _eval_mic_base(
     vectors: np.ndarray,
     mic_cell: _ReducedMicCell,
@@ -280,31 +300,28 @@ def _eval_mic_base(
     if mic_cell.is_orthogonal or float(best_sq.max()) <= mic_cell.safe_radius_sq:
         return (base if return_vectors else None), np.sqrt(best_sq)
 
+    if not return_vectors:
+        return None, np.sqrt(
+            _refine_mic_sq(base, best_sq, mic_cell.shifts_cart, mic_cell.safe_radius_sq)
+        )
+
     need = best_sq > mic_cell.safe_radius_sq
     all_need = bool(np.all(need))
     sub_base = base if all_need else base[need]
     sub_sq = best_sq if all_need else best_sq[need].copy()
-    if return_vectors:
-        best_vec = base.copy()
-        sub_vec = best_vec if all_need else sub_base.copy()
-        for shift in mic_cell.shifts_cart:
-            cand = sub_base + shift
-            cand_sq = np.einsum("ij,ij->i", cand, cand)
-            better = cand_sq < sub_sq
-            if np.any(better):
-                sub_sq[better] = cand_sq[better]
-                sub_vec[better] = cand[better]
-        if not all_need:
-            best_sq[need] = sub_sq
-            best_vec[need] = sub_vec
-        return best_vec, np.sqrt(best_sq)
-
+    best_vec = base.copy()
+    sub_vec = best_vec if all_need else sub_base.copy()
     for shift in mic_cell.shifts_cart:
         cand = sub_base + shift
-        np.minimum(sub_sq, np.einsum("ij,ij->i", cand, cand), out=sub_sq)
+        cand_sq = np.einsum("ij,ij->i", cand, cand)
+        better = cand_sq < sub_sq
+        if np.any(better):
+            sub_sq[better] = cand_sq[better]
+            sub_vec[better] = cand[better]
     if not all_need:
         best_sq[need] = sub_sq
-    return None, np.sqrt(best_sq)
+        best_vec[need] = sub_vec
+    return best_vec, np.sqrt(best_sq)
 
 
 def find_mic_fast(
@@ -362,7 +379,7 @@ def _mic_lengths_fast(
 def normalize_or(
     v: np.ndarray,
     *,
-    tol: float = 1e-12,
+    tol: float = _ZERO_VEC_TOL,
     fallback: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return ``v / ||v||``, or ``fallback`` (default ``[0, 0, 1]``) when ``||v|| < tol``."""
@@ -388,7 +405,7 @@ def append_unique_unit_vector(
     """Normalize ``vector`` and append to ``candidates`` unless nearly parallel to an existing entry."""
     unit = np.array(vector, dtype=float, copy=True)
     norm = float(np.linalg.norm(unit))
-    if norm <= 1e-12:
+    if norm <= _ZERO_VEC_TOL:
         return
     unit /= norm
     for existing in candidates:
@@ -636,7 +653,7 @@ def gauss_reduce_2d_vectors(vectors: np.ndarray) -> tuple[np.ndarray, np.ndarray
             b[1] = b[1] - mu * b[0]
             u_mat[1] = u_mat[1] - mu * u_mat[0]
         if (
-            float(np.dot(b[1], b[1])) >= n0 * (1.0 - 1e-12)
+            float(np.dot(b[1], b[1])) >= n0 * (1.0 - _ZERO_VEC_TOL)
             and int(np.round(float(np.dot(b[0], b[1])) / n0)) == 0
         ):
             break
@@ -710,17 +727,7 @@ def in_plane_mic_distance_sq(
                 best_sq = np.einsum("ijk,ijk->ij", base_cart, base_cart)
                 if is_ortho or float(best_sq.max()) <= safe_r_sq:
                     return best_sq
-                need = best_sq > safe_r_sq
-                all_need = bool(np.all(need))
-                sub_base = base_cart if all_need else base_cart[need]
-                sub_sq = best_sq if all_need else best_sq[need].copy()
-                ein_sub = "ijk,ijk->ij" if all_need else "ij,ij->i"
-                for shift_cart in shifts_2d:
-                    cand = sub_base + shift_cart
-                    np.minimum(sub_sq, np.einsum(ein_sub, cand, cand), out=sub_sq)
-                if not all_need:
-                    best_sq[need] = sub_sq
-                return best_sq
+                return _refine_mic_sq(base_cart, best_sq, shifts_2d, safe_r_sq)
 
     diff_xy = a_2d[:, None, :] - b_2d[None, :, :]
     return np.sum(diff_xy * diff_xy, axis=2)

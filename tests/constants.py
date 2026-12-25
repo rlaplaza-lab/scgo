@@ -38,7 +38,6 @@ UNIQUENESS_THRESHOLD = 0.8  # Minimum uniqueness ratio (80%)
 # Diversity testing thresholds
 DIVERSITY_THRESHOLD_MIN = 0.6  # Minimum diversity threshold
 DIVERSITY_THRESHOLD_DEFAULT = 0.7  # Default diversity threshold
-DIVERSITY_TEST_SAMPLES_SMALL = 10
 DIVERSITY_TEST_SAMPLES_MEDIUM = 15
 DIVERSITY_TEST_SAMPLES_LARGE = 20
 
@@ -53,7 +52,6 @@ BLMIN_RATIO_DEFAULT = 0.7
 
 # EMT reference physics (shared across physics assertion helpers)
 EMT_PT2_BOND_ANG = 2.26
-EMT_PT2_BOND_TOL_ANG = 0.02
 EMT_H2_BARRIER_EV = (2.0, 5.0)
 # Nearest-neighbour distance band as a fraction of the sum of covalent radii.
 # Pre-flight (tests/physics/test_reference_emt.py, fixture seed 42) yields a Pt3

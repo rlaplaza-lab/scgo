@@ -60,7 +60,7 @@ from scgo.symmetry.representatives import (
 )
 from scgo.utils.mutation_weights import get_adaptive_mutation_config
 from scgo.utils.rng_helpers import ensure_rng
-from tests.helpers import water_c2v_atoms
+from tests.helpers import blmin_for_atoms, pt4_td_atoms, water_c2v_atoms
 from tests.symmetry_fixtures import (
     SYMMETRY_BREATHING_PARENT_RMSD_MIN,
     SYMMETRY_CLUSTER_CASES,
@@ -118,11 +118,6 @@ def _prepare_parent(atoms: Atoms, confid: int = 1) -> Atoms:
     parent = atoms.copy()
     parent.info["confid"] = confid
     return parent
-
-
-def _permissive_blmin(symbols: list[str]) -> dict[tuple[int, int], float]:
-    zs = sorted({int(Atoms(s).numbers[0]) for s in set(symbols)})
-    return {(z1, z2): 0.4 for z1 in zs for z2 in zs}
 
 
 def _stamp(op: Any, point_group: str, *, rmsd_max: float = 1.0) -> None:
@@ -213,29 +208,6 @@ def test_exact_gas_broken_tag_does_not_accept_cartesian_kick(rng: Generator) -> 
     assert preserved is None
 
 
-def test_move_core_representatives_preserves_c2v(rng: Generator) -> None:
-    atoms = water_c2v_atoms()
-
-    moved = displace_core_representatives_along_free_axes(
-        atoms,
-        rng,
-        strength=0.05,
-        move_frac=1.0,
-        tol=1e-2,
-        point_group="C2v",
-    )
-    assert moved is not None
-    preserved = preserve_mutant_symmetry(
-        moved,
-        system_type="gas_cluster",
-        target_point_group="C2v",
-        symmetry_tol=1e-2,
-        symmetry_rmsd_max=1.0,
-    )
-    assert preserved is not None
-    _assert_pg_contains(preserved, "C2v")
-
-
 def test_free_axis_move_rejects_cartesian_off_axis_kick(rng: Generator) -> None:
     """A free-axis move must change geometry and keep O on the C2 axis."""
     atoms = water_c2v_atoms()
@@ -297,6 +269,7 @@ def test_move_core_representatives_preserves_matrix_pg(
         point_group=case.point_group,
     )
     assert moved is not None
+    assert kabsch_rmsd(moved.get_positions(), atoms.get_positions()) > 0.0
     preserved = preserve_mutant_symmetry(
         moved,
         system_type="gas_cluster",
@@ -317,10 +290,9 @@ def test_breathing_preserves_pg_high_success(
     case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """Isotropic breathing should keep the target PG on most trials."""
-    composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
     n_top = len(parent)
-    blmin = _permissive_blmin(composition)
+    blmin = blmin_for_atoms(parent, ratio=0.15)
 
     def _factory(op_rng: Generator) -> BreathingMutation:
         return BreathingMutation(
@@ -348,10 +320,9 @@ def test_rattle_preserves_pg_on_low_order_groups(
     case: SymmetryClusterCase, rng: Generator
 ) -> None:
     """Full-atom rattle re-symmetrizes for Cs/C2v often enough to require success."""
-    composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
     n_top = len(parent)
-    blmin = _permissive_blmin(composition)
+    blmin = blmin_for_atoms(parent, ratio=0.15)
 
     def _factory(op_rng: Generator) -> RattleMutation:
         return RattleMutation(
@@ -383,10 +354,9 @@ def test_rattle_on_high_order_pg_never_reduces_symmetry(
 
     A separate SymmetricCoreMutation trial proves the stamp path can accept.
     """
-    composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
     n_top = len(parent)
-    blmin = _permissive_blmin(composition)
+    blmin = blmin_for_atoms(parent, ratio=0.15)
     for attempt in range(_MUTATION_TRIALS):
         op = RattleMutation(
             blmin,
@@ -520,7 +490,7 @@ def test_large_cluster_breathing_and_representatives(
     _assert_pg_contains(preserved, case.point_group)
 
     parent = _prepare_parent(atoms)
-    blmin = _permissive_blmin(composition_list(case))
+    blmin = blmin_for_atoms(parent, ratio=0.15)
 
     def _factory(op_rng: Generator) -> BreathingMutation:
         # Wider than default min_scale_delta so candidates are not identity-declined.
@@ -1265,7 +1235,7 @@ def test_breathing_diverse_and_preserves_pg(
     """Breathing must change scale (non-zero RMSD) on accepted children."""
     composition = composition_list(case)
     parent = _prepare_parent(build_case_cluster(case, rng))
-    blmin = _permissive_blmin(composition)
+    blmin = blmin_for_atoms(parent, ratio=0.15)
     children: list[Atoms] = []
     parent_rmsds: list[float] = []
     for attempt in range(_MUTATION_TRIALS):
@@ -1860,21 +1830,6 @@ def test_fragment_then_structural_uses_fragment_for_high_symmetry() -> None:
     assert wrap.fragment.target_point_group is None
 
 
-def _pt4_td_atoms() -> Atoms:
-    a = 2.7 / (2.0 * np.sqrt(2.0))
-    return Atoms(
-        "Pt4",
-        positions=[
-            [a, a, a],
-            [a, -a, -a],
-            [-a, a, -a],
-            [-a, -a, a],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-
-
 def test_orbit_multiplicity_matching_and_swap_safety(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1921,7 +1876,7 @@ def test_point_group_projection_empty_core_force_failure_and_todict() -> None:
     empty_proj.adjust_forces(slab, forces_copy)
     assert np.allclose(forces_copy, 1.0)
 
-    td = _pt4_td_atoms()
+    td = pt4_td_atoms()
     assert attach_point_group_constraint(td, point_group="Td", tol=1e-2)
     assert attach_point_group_constraint(td, point_group="Td", tol=1e-2)
     pg_constraints = [c for c in td.constraints if isinstance(c, PointGroupProjection)]
@@ -1979,7 +1934,7 @@ def test_stamp_pairing_symmetry_and_operator_bookkeeping() -> None:
         rng=np.random.default_rng(3),
     )
     assert mut.last_attempt_count == 0
-    child = mut.mutate_few_atom_kick(_pt4_td_atoms())
+    child = mut.mutate_few_atom_kick(pt4_td_atoms())
     assert mut.last_attempt_count == 1
     assert child is not None
     assert analyze_cluster_symmetry(child, tol=1e-2).point_group == "Td"
@@ -2318,3 +2273,71 @@ def test_build_point_group_representation_strict_tol_and_linear_fallback() -> No
     rep, proj = res
     assert rep.point_group == "Dinfh"
     assert abs(float(proj[1, 1] - proj[0, 1])) < 1e-8
+
+
+def test_c1_target_point_group_and_single_atom_oh_projection() -> None:
+    from scgo.algorithms.search_context import resolve_exact_point_group
+
+    assert resolve_exact_point_group("gas_cluster", "C1") is None
+    assert resolve_exact_point_group("gas_cluster", None) is None
+    assert resolve_exact_point_group("gas_cluster", "Td") == "Td"
+
+    atom = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
+    proj = PointGroupProjection(atom, "Oh")
+    pos = np.array([[0.1, -0.2, 0.3]], dtype=np.float64)
+    forces = np.array([[1.0, -2.0, 0.5]], dtype=np.float64)
+    proj.adjust_positions(atom, pos)
+    proj.adjust_forces(atom, forces)
+    assert np.all(np.isfinite(pos)) and np.all(np.isfinite(forces))
+
+
+def test_symmetry_operator_mutation_forwards_connectivity_factor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scgo.symmetry import fragment_moves
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        fragment_moves,
+        "mutate_core_operators",
+        lambda atoms, _rng, **kw: seen.update(kw) or atoms.copy(),
+    )
+    mut = SymmetryOperatorMutation(
+        system_type="gas_cluster",
+        rng=np.random.default_rng(0),
+        connectivity_factor=1.65,
+    )
+    assert mut.mutate(pt4_td_atoms()) is not None
+    assert seen["connectivity_factor"] == 1.65
+
+
+def test_stamp_pairing_symmetry_reaches_deeply_nested_dual_pairing() -> None:
+    from scgo.ase_ga_patches.cutandsplicepairing import DualCutAndSplicePairing
+
+    class _Leaf:
+        target_point_group: str | None = None
+        symmetry_system_type: str | None = None
+        connectivity_factor: Any = None
+
+    frag: Any = _Leaf()
+    primary: Any = _Leaf()
+    exploratory: Any = _Leaf()
+    dual = DualCutAndSplicePairing(
+        primary, exploratory, 0.5, rng=np.random.default_rng(0)
+    )
+    combo = FragmentThenStructuralPairing(frag, dual)
+    stamp_pairing_symmetry(
+        combo,
+        system_type="gas_cluster",
+        target_point_group="Td",
+        symmetry_tol=1e-3,
+        symmetry_rmsd_max=0.05,
+        n_slab=0,
+        n_core=None,
+        adsorbate_definition=None,
+        connectivity_factor=1.45,
+    )
+    for op in (combo, frag, dual, primary, exploratory):
+        assert getattr(op, "target_point_group", None) == "Td"
+        assert getattr(op, "symmetry_system_type", None) == "gas_cluster"
+        assert getattr(op, "connectivity_factor", None) == 1.45

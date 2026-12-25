@@ -448,9 +448,8 @@ def _apply_template_rotation_and_validate(
     """
     pg = resolve_active_point_group(target_point_group)
     already_validated = bool(selected.info.get("scgo_validation_complete"))
-    selected = copy_atoms(selected)
-    _set_cubic_cell_and_center(selected, cell_side)
     selected = _get_or_create_rotated_variant(selected, rng)
+    _set_cubic_cell_and_center(selected, cell_side)
 
     if not already_validated:
         steric_floor = resolve_steric_floor(min_distance_factor, blmin_ratio)
@@ -698,10 +697,12 @@ def _find_valid_seed_combinations(
         for formula in sorted(seed_compositions)
         if is_composition_subset(seed_compositions[formula], target_counts)
     ]
-    if not eligible_formulas:
+    if max_combinations <= 0 or not eligible_formulas:
         return []
 
-    valid_combinations: list[tuple[str, ...]] = [(f,) for f in eligible_formulas]
+    valid_combinations: list[tuple[str, ...]] = [
+        (f,) for f in eligible_formulas[:max_combinations]
+    ]
     target_total = sum(target_counts.values())
     formula_sizes = {f: sum(seed_compositions[f].values()) for f in eligible_formulas}
 
@@ -1311,61 +1312,65 @@ def _try_exact_match(
     pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
 
-    # Diverse selection across calls: cycle through the (energy-sorted,
-    # geometry-deduplicated) list using rng, so a batch of "exact" allocations
-    # does not all reuse the very same global minimum.
-    idx = int(rng.integers(0, len(candidates))) if len(candidates) > 1 else 0
-    _energy, raw_atoms = candidates[idx]
-
-    if restrict_pg and pg is not None:
-        raw_tgt_tag = get_tag(raw_atoms, "target_point_group")
-        if (
-            raw_atoms.info.get("scgo_validation_complete")
-            and isinstance(raw_tgt_tag, str)
-            and resolve_active_point_group(raw_tgt_tag) == pg
-            and list(raw_atoms.get_chemical_symbols()) == list(composition)
-        ):
-            cloned = copy_atoms(raw_atoms)
-            if not np.allclose(
-                cloned.cell.lengths(), [cell_side, cell_side, cell_side]
-            ):
-                _set_cubic_cell_and_center(cloned, cell_side)
-            return cloned
-        from scgo.symmetry.seed_symmetry import rescue_exact_seed_for_point_group
-
-        return rescue_exact_seed_for_point_group(
-            raw_atoms,
-            pg,
-            composition=composition,
-            cell_side=cell_side,
-            tol=symmetry_tol,
-            rmsd_max=symmetry_rmsd_max,
-            min_distance_factor=min_distance_factor,
-            connectivity_factor=connectivity_factor,
-        )
-
-    clean_atoms = _clean_seed_atoms(raw_atoms, preserve_provenance=True)
-    _set_cubic_cell_and_center(clean_atoms, cell_side)
-    set_tags(clean_atoms, scgo_reused_from_previous_search=True)
-
-    steric_floor = resolve_steric_floor(min_distance_factor, BLMIN_RATIO_DEFAULT)
-    validated_atoms, is_valid, _ = validate_cluster(
-        clean_atoms,
-        composition=composition,
-        min_distance_factor=steric_floor,
-        connectivity_factor=connectivity_factor,
-        sort_atoms=True,
-        raise_on_failure=False,
-        source="exact",
+    # Diverse selection across calls: try up to 8 permuted candidates so a single
+    # invalid or incompatible entry does not immediately fall back to random.
+    order = (
+        rng.permutation(len(candidates))[:8] if len(candidates) > 1 else np.array([0])
     )
-    if not is_valid:
+    steric_floor = resolve_steric_floor(min_distance_factor, BLMIN_RATIO_DEFAULT)
+    for idx in order:
+        _energy, raw_atoms = candidates[int(idx)]
+        if restrict_pg and pg is not None:
+            raw_tgt_tag = get_tag(raw_atoms, "target_point_group")
+            if (
+                raw_atoms.info.get("scgo_validation_complete")
+                and isinstance(raw_tgt_tag, str)
+                and resolve_active_point_group(raw_tgt_tag) == pg
+                and list(raw_atoms.get_chemical_symbols()) == list(composition)
+            ):
+                cloned = copy_atoms(raw_atoms)
+                if not np.allclose(
+                    cloned.cell.lengths(), [cell_side, cell_side, cell_side]
+                ):
+                    _set_cubic_cell_and_center(cloned, cell_side)
+                return cloned
+            from scgo.symmetry.seed_symmetry import rescue_exact_seed_for_point_group
+
+            rescued = rescue_exact_seed_for_point_group(
+                raw_atoms,
+                pg,
+                composition=composition,
+                cell_side=cell_side,
+                tol=symmetry_tol,
+                rmsd_max=symmetry_rmsd_max,
+                min_distance_factor=min_distance_factor,
+                connectivity_factor=connectivity_factor,
+            )
+            if rescued is not None:
+                return rescued
+            continue
+
+        clean_atoms = _clean_seed_atoms(raw_atoms, preserve_provenance=True)
+        _set_cubic_cell_and_center(clean_atoms, cell_side)
+        set_tags(clean_atoms, scgo_reused_from_previous_search=True)
+
+        validated_atoms, is_valid, _ = validate_cluster(
+            clean_atoms,
+            composition=composition,
+            min_distance_factor=steric_floor,
+            connectivity_factor=connectivity_factor,
+            sort_atoms=True,
+            raise_on_failure=False,
+            source="exact",
+        )
+        if is_valid:
+            validated_atoms.info["scgo_validation_complete"] = True
+            return validated_atoms
         logger.debug(
             "Exact-match reuse candidate for %s failed validation; skipping",
             formula,
         )
-        return None
-    validated_atoms.info["scgo_validation_complete"] = True
-    return validated_atoms
+    return None
 
 
 def _generate_single_structure_internal(
@@ -1378,22 +1383,34 @@ def _generate_single_structure_internal(
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
     template_index: int | None = None,
-    discovery_templates: list[Atoms] | None = None,
-    precomputed_candidates_by_formula: dict[str, list[tuple[float, Atoms]]]
-    | None = None,
-    valid_seed_combinations: list[tuple[str, ...]] | None = None,
-    exact_candidates: dict[str, list[tuple[float, Atoms]]] | None = None,
+    plan: BatchInitPlan | None = None,
     target_point_group: str | None = None,
     symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
     symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
-    symmetric_seed_buckets: dict[tuple[str, Any], list[Any]] | None = None,
-    symmetric_seed_plans: list[tuple[tuple[str, Any], ...]] | None = None,
+    *,
+    precomputed_candidates_by_formula: dict[str, list[tuple[float, Atoms]]]
+    | None = None,
+    valid_seed_combinations: list[tuple[str, ...]] | None = None,
 ) -> tuple[Atoms, str, str | None]:
     """Internal helper to generate a single structure using a specific strategy."""
     cell_side = compute_cell_side(composition, vacuum=vacuum)
     n_atoms = len(composition)
     pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
+    discovery_templates = plan.discovery_templates if plan is not None else None
+    candidates_by_formula = (
+        precomputed_candidates_by_formula
+        if precomputed_candidates_by_formula is not None
+        else (plan.precomputed_candidates_by_formula if plan is not None else {})
+    )
+    seed_combinations = (
+        valid_seed_combinations
+        if valid_seed_combinations is not None
+        else (plan.valid_seed_combinations if plan is not None else [])
+    )
+    exact_candidates = plan.exact_candidates if plan is not None else {}
+    symmetric_seed_buckets = plan.symmetric_seed_buckets if plan is not None else {}
+    symmetric_seed_plans = plan.symmetric_seed_plans if plan is not None else []
 
     def _run_template_strategy() -> Atoms | None:
         if n_atoms == 2:
@@ -1422,8 +1439,8 @@ def _generate_single_structure_internal(
                 rng=structure_rng,
                 min_distance_factor=min_distance_factor,
                 connectivity_factor=connectivity_factor,
-                symmetric_seed_buckets=symmetric_seed_buckets or {},
-                symmetric_seed_plans=symmetric_seed_plans or [],
+                symmetric_seed_buckets=symmetric_seed_buckets,
+                symmetric_seed_plans=symmetric_seed_plans,
                 target_point_group=pg,
                 symmetry_tol=symmetry_tol,
                 symmetry_rmsd_max=symmetry_rmsd_max,
@@ -1435,8 +1452,8 @@ def _generate_single_structure_internal(
             placement_radius_scaling=placement_radius_scaling,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
-            candidates_by_formula=precomputed_candidates_by_formula or {},
-            valid_combinations=valid_seed_combinations or [],
+            candidates_by_formula=candidates_by_formula,
+            valid_combinations=seed_combinations,
         )
 
     def _run_exact_strategy() -> Atoms | None:
@@ -1444,7 +1461,7 @@ def _generate_single_structure_internal(
             return None
         return _try_exact_match(
             composition=composition,
-            exact_candidates=exact_candidates or {},
+            exact_candidates=exact_candidates,
             rng=structure_rng,
             cell_side=cell_side,
             min_distance_factor=min_distance_factor,
@@ -1497,49 +1514,6 @@ def _generate_single_structure_internal(
             f"Expected (Atoms, strategy) tuple from _try_strategies_in_order, got {type(out).__name__}"
         )
     return out
-
-
-def _generate_structure_batch_item(
-    assignment: tuple[int, str, int | None, np.random.Generator],
-    composition: list[str],
-    vacuum: float = VACUUM_DEFAULT,
-    placement_radius_scaling: float = PLACEMENT_RADIUS_SCALING_DEFAULT,
-    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    discovery_templates: list[Atoms] | None = None,
-    precomputed_candidates_by_formula: dict[str, list[tuple[float, Atoms]]]
-    | None = None,
-    valid_seed_combinations: list[tuple[str, ...]] | None = None,
-    exact_candidates: dict[str, list[tuple[float, Atoms]]] | None = None,
-    target_point_group: str | None = None,
-    symmetry_tol: float = DEFAULT_SYMMETRY_TOL,
-    symmetry_rmsd_max: float = DEFAULT_SYMMETRY_RMSD_MAX,
-    symmetric_seed_buckets: dict[tuple[str, Any], list[Any]] | None = None,
-    symmetric_seed_plans: list[tuple[tuple[str, Any], ...]] | None = None,
-) -> tuple[int, Atoms, str, str | None]:
-    """Helper for batch processing an individual structure assignment."""
-    idx, strategy, template_index, structure_rng = assignment
-    atoms, used_strategy, fallback_from = _generate_single_structure_internal(
-        composition=composition,
-        strategy=strategy,
-        structure_rng=structure_rng,
-        vacuum=vacuum,
-        placement_radius_scaling=placement_radius_scaling,
-        min_distance_factor=min_distance_factor,
-        connectivity_factor=connectivity_factor,
-        template_index=template_index,
-        discovery_templates=discovery_templates,
-        precomputed_candidates_by_formula=precomputed_candidates_by_formula,
-        valid_seed_combinations=valid_seed_combinations,
-        exact_candidates=exact_candidates,
-        target_point_group=target_point_group,
-        symmetry_tol=symmetry_tol,
-        symmetry_rmsd_max=symmetry_rmsd_max,
-        symmetric_seed_buckets=symmetric_seed_buckets,
-        symmetric_seed_plans=symmetric_seed_plans,
-    )
-    return idx, atoms, used_strategy, fallback_from
 
 
 def reset_init_diagnostics() -> None:
@@ -1893,13 +1867,6 @@ def create_initial_cluster_batch(
     else:
         allocations = [plan.allocation_for(i) for i in range(n_structures)]
 
-    discovery_templates = plan.discovery_templates
-    precomputed_candidates_by_formula = plan.precomputed_candidates_by_formula
-    valid_seed_combinations = plan.valid_seed_combinations
-    exact_candidates = plan.exact_candidates
-    symmetric_seed_buckets = plan.symmetric_seed_buckets
-    symmetric_seed_plans = plan.symmetric_seed_plans
-
     spawned = rng.spawn(n_structures)
     structure_assignments = [
         (i, strategy, template_index, child_rng)
@@ -1914,23 +1881,22 @@ def create_initial_cluster_batch(
     def _worker_wrapper(
         _slot: int, assignment: tuple[int, str, int | None, np.random.Generator]
     ) -> tuple[int, Atoms, str, str | None]:
-        return _generate_structure_batch_item(
-            assignment=assignment,
+        idx, strategy, template_index, structure_rng = assignment
+        atoms, used_strategy, fallback_from = _generate_single_structure_internal(
             composition=composition,
+            strategy=strategy,
+            structure_rng=structure_rng,
             vacuum=vacuum,
             placement_radius_scaling=placement_radius_scaling,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
-            discovery_templates=discovery_templates,
-            precomputed_candidates_by_formula=precomputed_candidates_by_formula,
-            valid_seed_combinations=valid_seed_combinations,
-            exact_candidates=exact_candidates,
+            template_index=template_index,
+            plan=plan,
             target_point_group=target_point_group,
             symmetry_tol=symmetry_tol,
             symmetry_rmsd_max=symmetry_rmsd_max,
-            symmetric_seed_buckets=symmetric_seed_buckets,
-            symmetric_seed_plans=symmetric_seed_plans,
         )
+        return idx, atoms, used_strategy, fallback_from
 
     try:
         items = run_indexed_tasks(

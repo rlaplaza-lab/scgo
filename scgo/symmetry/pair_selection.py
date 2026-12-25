@@ -17,10 +17,9 @@ from scgo.symmetry.analyze import (
 )
 from scgo.symmetry.policy import INFINITE_POINT_GROUPS, normalize_point_group
 from scgo.symmetry.representatives import (
-    _align_matched_reps,
     _kabsch_align_about_origin,
+    _match_and_align_finite_au,
     _match_infinite_group_cores,
-    _match_reps_by_element_and_shell,
     _representative_multiplicities,
 )
 from scgo.system_types.composition import AdsorbateDefinition
@@ -168,63 +167,28 @@ def _matched_coords(
             point_group=pg,
             tol=tol,
         )
-    reps_a = record_a.representatives
-    reps_b = record_b.representatives
-    if reps_a is None or reps_b is None or len(reps_a) != len(reps_b):
+    if record_a.representatives is None or record_b.representatives is None:
         return None
-    mults_a = (
-        record_a.multiplicities
-        if record_a.multiplicities is not None
-        and len(record_a.multiplicities) == len(reps_a)
-        else None
-    )
-    mults_b = (
-        record_b.multiplicities
-        if record_b.multiplicities is not None
-        and len(record_b.multiplicities) == len(reps_b)
-        else None
-    )
-    radii_a = (
-        record_a.shell_radii
-        if record_a.shell_radii is not None and len(record_a.shell_radii) == len(reps_a)
-        else None
-    )
-    radii_b = (
-        record_b.shell_radii
-        if record_b.shell_radii is not None and len(record_b.shell_radii) == len(reps_b)
-        else None
-    )
-    matched_b = _match_reps_by_element_and_shell(
+    aligned = _match_and_align_finite_au(
         record_a.positions,
         record_a.atomic_numbers,
-        reps_a,
+        record_a.representatives,
         record_b.positions,
         record_b.atomic_numbers,
-        reps_b,
-        mults_a=mults_a,
-        mults_b=mults_b,
-        radii_a=radii_a,
-        radii_b=radii_b,
+        record_b.representatives,
+        mults_a=record_a.multiplicities,
+        mults_b=record_b.multiplicities,
+        radii_a=record_a.shell_radii,
+        radii_b=record_b.shell_radii,
+        ops_a=record_a.ops_world,
+        ops_b=record_b.ops_world,
+        center_a=record_a.symmetry_center,
+        center_b=record_b.symmetry_center,
     )
-    if matched_b is None:
+    if aligned is None:
         return None
-    reps_a_idx = list(reps_a)
-    if record_a.ops_world is not None and record_b.ops_world is not None:
-        aligned_b = _align_matched_reps(
-            record_b.positions,
-            matched_b,
-            record_a.positions,
-            reps_a_idx,
-            ops_a=record_a.ops_world,
-            ops_b=record_b.ops_world,
-            center_a=record_a.symmetry_center,
-            center_b=record_b.symmetry_center,
-            zs_a=record_a.atomic_numbers,
-            mults_a=mults_a,
-            zs_b=record_b.atomic_numbers,
-        )
-        return record_a.positions[reps_a_idx], aligned_b
-    return record_a.positions[reps_a_idx], record_b.positions[matched_b]
+    reps_a_idx, aligned_b = aligned
+    return record_a.positions[reps_a_idx], aligned_b
 
 
 def paired_rmsd(

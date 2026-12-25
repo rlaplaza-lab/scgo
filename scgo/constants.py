@@ -117,6 +117,9 @@ SUPPORTED_CLUSTER_PAIR_COR_BOND_FRACTION: float = (
 DEFAULT_FMAX_THRESHOLD: float = 0.05
 """Default local-relaxation / Hessian-validation force threshold (eV/Å)."""
 
+MIN_FMAX_FLOOR_EV_A: float = 1e-4
+"""Lower clamp (eV/Å) on ``fmax`` when scaling auto tolerances and step budgets."""
+
 DEFAULT_IMAG_FREQ_THRESHOLD: float = 50.0
 """Default imaginary-frequency magnitude cutoff for Hessian validation (cm^-1)."""
 

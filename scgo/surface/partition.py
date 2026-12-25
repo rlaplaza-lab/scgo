@@ -146,20 +146,12 @@ def prepare_slab_search_surface_config(
     new_config = replace(
         config, slab=reordered, layer_cluster_threshold_ang=eff_threshold
     )
-    new_partition = resolve_slab_search_partition(
-        new_config, layer_cluster_threshold_ang=eff_threshold
+    new_partition = SlabSearchPartition(
+        n_slab=partition.n_slab,
+        n_fixed=partition.n_fixed,
+        n_mobile_slab=partition.n_mobile_slab,
+        fixed_indices=tuple(range(partition.n_fixed)),
+        mobile_slab_indices=tuple(range(partition.n_fixed, partition.n_slab)),
+        mobile_slab_symbols=partition.mobile_slab_symbols,
     )
-    # After reorder, fixed indices must be 0..n_fixed-1.
-    if list(new_partition.fixed_indices) != list(range(new_partition.n_fixed)):
-        raise SCGOValidationError(
-            "prepare_slab_search_surface_config failed to produce a contiguous "
-            "fixed prefix after slab reorder."
-        )
-    if list(new_partition.mobile_slab_indices) != list(
-        range(new_partition.n_fixed, new_partition.n_slab)
-    ):
-        raise SCGOValidationError(
-            "prepare_slab_search_surface_config failed to produce a contiguous "
-            "mobile suffix after slab reorder."
-        )
     return new_config, new_partition

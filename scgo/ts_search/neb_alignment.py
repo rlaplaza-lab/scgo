@@ -714,17 +714,6 @@ def _mobile_alignment_mask(
     return mobile
 
 
-def _lattice_translation_candidates(
-    cell: np.ndarray,
-    axis_a: int,
-    axis_b: int,
-    *,
-    max_shift: int = 1,
-) -> list[np.ndarray]:
-    """Integer in-plane lattice translations (Cartesian vectors)."""
-    return _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=max_shift)
-
-
 def _unique_translation_vectors(
     shifts: list[np.ndarray], *, tol: float = 1e-6
 ) -> list[np.ndarray]:
@@ -794,7 +783,7 @@ def _shared_image_candidates(
     its stored image. With a wider grid, each atom's MIC wrap is also a shared
     shift, so a uniform translation of many cells is still found.
     """
-    shifts = _lattice_translation_candidates(cell, axis_a, axis_b, max_shift=max_shift)
+    shifts = _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=max_shift)
     if max_shift >= 1 and idx:
         index = np.asarray(idx, dtype=int)
         disp = prod_pos[index] - ref_pos[index]
@@ -1485,20 +1474,30 @@ def _pair_overlay_metrics(
             pbc=atoms_i.pbc,
         )
         ads_fp_i: np.ndarray | None = None
+        ads_fp_j: np.ndarray | None = None
         if fp_cache is not None:
-            ak = (id(atoms_i), a0, a1)
-            ads_fp_i = fp_cache.get(ak)
-            if ads_fp_i is None:
-                ads_fp_i = _local_distance_fingerprints(
-                    ads_i, cell=mic_cell, pbc=mic_pbc
-                )
-                fp_cache[ak] = ads_fp_i
+            for src_atoms, block_atoms, is_i in (
+                (atoms_i, ads_i, True),
+                (atoms_j, ads_j, False),
+            ):
+                ak = (id(src_atoms), a0, a1)
+                fp = fp_cache.get(ak)
+                if fp is None:
+                    fp = _local_distance_fingerprints(
+                        block_atoms, cell=mic_cell, pbc=mic_pbc
+                    )
+                    fp_cache[ak] = fp
+                if is_i:
+                    ads_fp_i = fp
+                else:
+                    ads_fp_j = fp
         matched_ads, _matched_ads_nums = _permute_atoms_block_to_match(
             ads_i,
             ads_j,
             mic_cell=mic_cell,
             mic_pbc=mic_pbc,
             fp1=ads_fp_i,
+            fp2=ads_fp_j,
         )
         hop = _mic_norms(matched_ads - pos_i[a0:a1])
         ads_hop = float(np.max(hop))
@@ -1568,14 +1567,16 @@ def align_and_polish_frozen_core_pair(
 
     _pin_frozen(prod_ep, pos_j)
     prod_ep.numbers = nums_j
+    prod_ep.calc = None
+    prod_ep.arrays.pop("forces", None)
     attach_core_fixatoms(react_ep, n_slab=n_slab_i, n_core=n_core_i)
     attach_core_fixatoms(prod_ep, n_slab=n_slab_i, n_core=n_core_i)
 
     if core_rms <= FROZEN_CORE_SNAP_TOL_A:
         return react_ep, prod_ep
 
+    _clear_cached_energy_tags(prod_ep)
     if relaxer is not None:
-        _clear_cached_energy_tags(prod_ep)
         [(ep_energy, ep_relaxed)] = relaxer.relax_batch(
             [prod_ep], steps=_FROZEN_CORE_POLISH_STEPS
         )
@@ -1589,7 +1590,6 @@ def align_and_polish_frozen_core_pair(
         )
         prod_ep.info["scgo_frozen_core_product_energy"] = float(ep_energy)
     elif calculator is not None:
-        _clear_cached_energy_tags(prod_ep)
         ep_energy = float(
             perform_local_relaxation(
                 prod_ep,
@@ -1608,6 +1608,14 @@ def align_and_polish_frozen_core_pair(
         _pin_frozen(prod_ep, prod_ep.get_positions())
         prod_ep.info["scgo_frozen_core_product_energy"] = ep_energy
         prod_ep.calc = calculator
+    else:
+        logger.warning(
+            "Frozen-core product core_rms=%.4f Å exceeds snap tolerance %.4f Å "
+            "with neither relaxer nor calculator supplied; cleared stale energy "
+            "tags without polishing product.",
+            core_rms,
+            FROZEN_CORE_SNAP_TOL_A,
+        )
 
     return react_ep, prod_ep
 

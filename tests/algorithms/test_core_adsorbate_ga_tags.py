@@ -13,7 +13,6 @@ from scgo.algorithms.ga_operators import (
 )
 from scgo.algorithms.partition_metadata import (
     apply_mobile_core_ads_tags,
-    core_adsorbate_partition_counts,
     core_adsorbate_partition_details,
     maybe_apply_mobile_core_ads_tags,
 )
@@ -39,7 +38,7 @@ def test_apply_mobile_core_ads_tags() -> None:
                 core_symbols=["Pt", "Pt"], adsorbate_symbols=["O", "H"]
             ),
             ["Pt", "Pt", "O", "H"],
-            (2, 2),
+            (2, [2]),
         ),
         (
             AdsorbateDefinition(
@@ -48,31 +47,26 @@ def test_apply_mobile_core_ads_tags() -> None:
             ["Pt", "Pt", "O", "H"],
             None,
         ),
+        (
+            AdsorbateDefinition(
+                core_symbols=["Pt", "Pt"],
+                adsorbate_symbols=["O", "H", "O", "H"],
+                adsorbate_fragment_lengths=[2, 2],
+            ),
+            ["Pt", "Pt", "O", "H", "O", "H"],
+            (2, [2, 2]),
+        ),
     ],
 )
-def test_core_adsorbate_partition_counts(
+def test_core_adsorbate_partition_details(
     ads: AdsorbateDefinition,
     composition: list[str],
-    expected: tuple[int, int] | None,
+    expected: tuple[int, list[int]] | None,
 ) -> None:
     assert (
-        core_adsorbate_partition_counts("gas_cluster_adsorbate", composition, ads)
+        core_adsorbate_partition_details("gas_cluster_adsorbate", composition, ads)
         == expected
     )
-
-
-def test_core_adsorbate_partition_details_fragment_lengths() -> None:
-    ads: AdsorbateDefinition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H", "O", "H"],
-        adsorbate_fragment_lengths=[2, 2],
-    )
-    details = core_adsorbate_partition_details(
-        "gas_cluster_adsorbate",
-        ["Pt", "Pt", "O", "H", "O", "H"],
-        ads,
-    )
-    assert details == (2, [2, 2])
 
 
 def test_core_adsorbate_partition_details_rejects_length_mismatch() -> None:

@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
 from scgo.cluster_adsorbate.hierarchical import build_hierarchical_core_fragment_cluster
 from scgo.initialization.atomic_radii import build_blmin, build_blmin_from_zs
-from scgo.surface.config import SurfaceSystemConfig
 from scgo.surface.deposition import create_deposited_cluster
 from scgo.system_types import AdsorbateDefinition
+from tests.helpers import make_pt111_surface_config
 from tests.helpers import oh_template as _oh_template
 
 
@@ -53,16 +52,17 @@ def _gas_pt3_oh_parent(
 def _surface_pt3_oh_parent(
     *, seed: int = 3, n_oh: int = 1
 ) -> tuple[Atoms, list[str], dict, AdsorbateDefinition, int]:
-    slab = fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
-    ads = _oh_adsorbate_definition(n_oh)
-    comp = list(ads.core_symbols) + list(ads.adsorbate_symbols)
-    templates = [_oh_template() for _ in range(n_oh)]
-    cfg = SurfaceSystemConfig(
-        slab=slab,
+    cfg = make_pt111_surface_config(
+        size=(4, 4, 2),
+        vacuum=6.0,
         adsorption_height_min=1.0,
         adsorption_height_max=3.0,
         max_placement_attempts=400 if n_oh == 1 else 600,
     )
+    slab = cfg.slab
+    ads = _oh_adsorbate_definition(n_oh)
+    comp = list(ads.core_symbols) + list(ads.adsorbate_symbols)
+    templates = [_oh_template() for _ in range(n_oh)]
     blmin = build_blmin(list(slab.get_chemical_symbols()) + comp, ratio=0.7)
     deposited = create_deposited_cluster(
         comp,

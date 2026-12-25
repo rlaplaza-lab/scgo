@@ -13,6 +13,10 @@ from ase.geometry import find_mic
 from scgo.exceptions import SCGOValidationError
 from scgo.surface import make_surface_config, normalize_slab_pbc
 from scgo.surface.config import SurfaceSystemConfig, full_adsorbate_slab_composition
+from scgo.surface.layers import (
+    _exposed_surface_atom_indices,
+    _is_collinear_in_plane,
+)
 from scgo.surface.presets import (
     GRAPHITE_INTERLAYER_DISTANCE,
     build_defected_graphite_slab,
@@ -357,3 +361,34 @@ def test_surface_system_config_tilted_cell_vacuum_gap_warning(
         "vacuum gap" in rec.message and "cell=4.00" in rec.message
         for rec in caplog.records
     )
+
+
+def test_is_collinear_in_plane_detects_pbc_wrapped_stepped_row() -> None:
+    """A stepped row wrapped across an in-plane periodic boundary is collinear with PBC."""
+    cell = np.diag([10.0, 10.0, 15.0])
+    # Tilted line y = 0.5*x + 0.25 with third atom wrapped across both x and y boundaries:
+    # unwrapped (-1.5, -0.5) wraps to (8.5, 9.5) in [0, 10)^2.
+    pos = np.array(
+        [
+            [0.5, 0.5, 5.0],
+            [2.5, 1.5, 5.0],
+            [8.5, 9.5, 5.0],
+        ],
+        dtype=float,
+    )
+    assert _is_collinear_in_plane(pos, axis=2) is False
+    assert (
+        _is_collinear_in_plane(pos, axis=2, cell=cell, pbc=[True, True, False]) is True
+    )
+
+
+def test_exposed_surface_atom_indices_excludes_buried_bernal_graphite_layer() -> None:
+    """Bernal AB graphite layer-2 atoms (3.35 A below top) are excluded as buried."""
+    slab = build_graphite_slab(layers=3, repeat_xy=2)
+    z_top = float(slab.positions[:, 2].max())
+    expected_top = [
+        i for i, z in enumerate(slab.positions[:, 2]) if abs(z - z_top) < 1e-4
+    ]
+    exposed = _exposed_surface_atom_indices(slab, axis=2)
+    assert sorted(exposed) == expected_top
+    assert len(exposed) == 2 * 2 * 2

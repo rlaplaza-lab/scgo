@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
@@ -22,6 +23,7 @@ from scgo.initialization import templates as templates_module
 from scgo.initialization.geometry_helpers import (
     _cycle_composition_to_length,
     resolve_cluster_extent,
+    validate_cluster_structure,
 )
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
@@ -61,20 +63,33 @@ TEMPLATE_GENERATION_FACTOR = 2.5
 
 
 def _assert_template_ok(
-    atoms: Atoms | None, n_atoms: int, composition: Sequence[str] | None = None
+    atoms: Atoms | None,
+    n_atoms: int,
+    composition: Sequence[str] | None = None,
+    *,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
 ) -> None:
     """Universal structural sanity for a generated template.
 
-    Guards against "easy pass" bars that only check ``is not None`` / length:
-    the structure must be a finite, correctly sized Atoms object whose symbols
-    are a subset of the requested composition.
+    Verifies finite coordinates, exact atom count, exact composition Counter
+    (when ``composition`` is supplied), and clash-free interatomic distances.
     """
     assert atoms is not None
     assert isinstance(atoms, Atoms)
     assert len(atoms) == n_atoms
     assert np.all(np.isfinite(atoms.get_positions()))
     if composition is not None:
-        assert set(atoms.get_chemical_symbols()) <= set(composition)
+        expected = _cycle_composition_to_length(composition, n_atoms)
+        assert Counter(atoms.get_chemical_symbols()) == Counter(expected)
+    if n_atoms > 1:
+        is_valid, msg = validate_cluster_structure(
+            atoms,
+            min_distance_factor=min_distance_factor,
+            connectivity_factor=CONNECTIVITY_FACTOR,
+            check_clashes=True,
+            check_connectivity=False,
+        )
+        assert is_valid is True, f"Template clash check failed: {msg}"
 
 
 class TestMagicNumberDetection:
@@ -120,42 +135,53 @@ class TestMagicNumberDetection:
         )  # 100 is distance 5 from 105, outside tolerance of 2
 
 
-class TestIcosahedronGeneration:
-    """Tests for icosahedral structure generation."""
+class TestPolyhedronGeneration:
+    """Parametrized tests for polyhedral and auto template generation."""
 
-    @pytest.mark.parametrize("n_atoms", [13, 55, 147])
-    def test_generate_icosahedron_magic_numbers(
-        self, n_atoms: int, rng: Generator
+    @pytest.mark.parametrize(
+        ("template_type", "n_atoms"),
+        [
+            ("icosahedron", 13),
+            ("icosahedron", 55),
+            ("icosahedron", 147),
+            ("icosahedron", 20),
+            ("icosahedron", 50),
+            ("decahedron", 7),
+            ("decahedron", 13),
+            ("decahedron", 23),
+            ("decahedron", 39),
+            ("decahedron", 55),
+            ("decahedron", 25),
+            ("octahedron", 6),
+            ("octahedron", 19),
+            ("octahedron", 44),
+            ("octahedron", 18),
+            ("octahedron", 21),
+            ("auto", 13),
+            ("auto", 23),
+        ],
+    )
+    def test_generate_polyhedron_sizes(
+        self, template_type: str, n_atoms: int, rng: Generator
     ) -> None:
-        """Test generation of magic number icosahedra."""
+        """Polyhedral and auto templates succeed at magic and near-magic sizes."""
         atoms = generate_template_structure(
-            ["Pt"], n_atoms, template_type="icosahedron", rng=rng
+            ["Pt"], n_atoms, template_type=template_type, rng=rng
         )
-        _assert_template_ok(atoms, n_atoms)
+        _assert_template_ok(atoms, n_atoms, composition=["Pt"])
 
-    def test_generate_icosahedron_near_magic(self, rng: Generator) -> None:
-        """Test generation near magic numbers."""
-        # Test adding atoms
+    @pytest.mark.parametrize(
+        ("template_type", "n_atoms"),
+        [("icosahedron", 13), ("decahedron", 23)],
+    )
+    def test_generate_polyhedron_multi_element(
+        self, template_type: str, n_atoms: int, rng: Generator
+    ) -> None:
+        """Multi-element polyhedral templates preserve cycled exact composition."""
         atoms = generate_template_structure(
-            ["Pt"], 20, template_type="icosahedron", rng=rng
+            ["Pt", "Au"], n_atoms, template_type=template_type, rng=rng
         )
-        _assert_template_ok(atoms, 20)
-
-        # Test removing atoms
-        atoms = generate_template_structure(
-            ["Pt"], 50, template_type="icosahedron", rng=rng
-        )
-        _assert_template_ok(atoms, 50)
-
-    def test_generate_icosahedron_multi_element(self, rng: Generator) -> None:
-        """Test generation with multiple elements."""
-        atoms = generate_template_structure(
-            ["Pt", "Au"], 13, template_type="icosahedron", rng=rng
-        )
-        _assert_template_ok(atoms, 13, composition=["Pt", "Au"])
-        assert atoms is not None
-        symbols = atoms.get_chemical_symbols()
-        assert get_composition_counts(symbols) == {"Pt": 7, "Au": 6}
+        _assert_template_ok(atoms, n_atoms, composition=["Pt", "Au"])
 
     def test_generate_icosahedron_tuple_composition(self, rng: Generator) -> None:
         """Tuple compositions cycle to list[str] without crashing rng.shuffle."""
@@ -170,38 +196,32 @@ class TestIcosahedronGeneration:
             rng=rng,
         )
         _assert_template_ok(atoms, 13, composition=["Pt", "Au"])
-        assert atoms is not None
-        assert get_composition_counts(atoms.get_chemical_symbols()) == {
-            "Pt": 7,
-            "Au": 6,
-        }
 
-    def test_generate_icosahedron_empty_composition(self, rng: Generator) -> None:
-        """Test that empty composition raises SCGOValidationError."""
+    def test_generate_template_invalid_inputs(self, rng: Generator) -> None:
+        """Empty composition raises; zero atoms and unknown template type return None."""
         with pytest.raises(SCGOValidationError, match="empty composition"):
             generate_template_structure([], 13, template_type="icosahedron", rng=rng)
-
-    def test_generate_icosahedron_zero_atoms(self, rng: Generator) -> None:
-        """Test generation with zero atoms."""
-        atoms = generate_template_structure(
-            ["Pt"], 0, template_type="icosahedron", rng=rng
+        assert (
+            generate_template_structure(["Pt"], 0, template_type="icosahedron", rng=rng)
+            is None
         )
-        assert atoms is None
+        assert (
+            generate_template_structure(["Pt"], 13, template_type="unknown", rng=rng)
+            is None
+        )
 
     def test_generate_icosahedron_reproducible(self) -> None:
-        """Test that generation is reproducible with same seed."""
+        """Generation is reproducible with paired RNG seeds."""
         rng1, rng2 = create_paired_rngs(42)
-
         atoms1 = generate_template_structure(
             ["Pt"], 20, template_type="icosahedron", rng=rng1
         )
         atoms2 = generate_template_structure(
             ["Pt"], 20, template_type="icosahedron", rng=rng2
         )
-
-        assert atoms1 is not None
-        assert atoms2 is not None
-        # Positions should be the same (within numerical precision)
+        _assert_template_ok(atoms1, 20, composition=["Pt"])
+        _assert_template_ok(atoms2, 20, composition=["Pt"])
+        assert atoms1 is not None and atoms2 is not None
         assert np.allclose(atoms1.get_positions(), atoms2.get_positions())
 
 
@@ -219,90 +239,6 @@ class TestHcpElementTemplates:
             ["Mg"], 13, template_type=template_type, rng=rng
         )
         _assert_template_ok(atoms, 13, composition=["Mg"])
-        assert atoms is not None
-        assert all(sym == "Mg" for sym in atoms.get_chemical_symbols())
-
-
-class TestDecahedronGeneration:
-    """Tests for decahedral structure generation."""
-
-    @pytest.mark.parametrize("n_atoms", [7, 13, 23, 39, 55])
-    def test_generate_decahedron_common_sizes(
-        self, n_atoms: int, rng: Generator
-    ) -> None:
-        """Test generation of common decahedral sizes."""
-        atoms = generate_template_structure(
-            ["Pt"], n_atoms, template_type="decahedron", rng=rng
-        )
-        _assert_template_ok(atoms, n_atoms)
-
-    def test_generate_decahedron_near_sizes(self, rng: Generator) -> None:
-        """Test generation near common sizes."""
-        atoms = generate_template_structure(
-            ["Pt"], 25, template_type="decahedron", rng=rng
-        )
-        _assert_template_ok(atoms, 25)
-
-    def test_generate_decahedron_multi_element(self, rng: Generator) -> None:
-        """Test generation with multiple elements."""
-        atoms = generate_template_structure(
-            ["Pt", "Au"], 23, template_type="decahedron", rng=rng
-        )
-        _assert_template_ok(atoms, 23, composition=["Pt", "Au"])
-
-
-class TestOctahedronGeneration:
-    """Tests for octahedral structure generation."""
-
-    @pytest.mark.parametrize("n_atoms", [6, 19, 44])
-    def test_generate_octahedron_common_sizes(
-        self, n_atoms: int, rng: Generator
-    ) -> None:
-        """Test generation of common octahedral sizes."""
-        atoms = generate_template_structure(
-            ["Pt"], n_atoms, template_type="octahedron", rng=rng
-        )
-        _assert_template_ok(atoms, n_atoms)
-
-    @pytest.mark.parametrize("n_atoms", [18, 21])
-    def test_generate_octahedron_near_sizes(self, n_atoms: int, rng: Generator) -> None:
-        """Test generation near common octahedral sizes (non-magic)."""
-        atoms = generate_template_structure(
-            ["Pt"], n_atoms, template_type="octahedron", rng=rng
-        )
-        _assert_template_ok(atoms, n_atoms)
-
-
-class TestTemplateStructureGeneration:
-    """Tests for generic template structure generation."""
-
-    @pytest.mark.parametrize("n_atoms", [13, 23])
-    def test_generate_template_auto(self, n_atoms: int, rng: Generator) -> None:
-        """Test auto-selection of icosahedral/decahedral templates."""
-        atoms = generate_template_structure(
-            ["Pt"], n_atoms, template_type="auto", rng=rng
-        )
-        _assert_template_ok(atoms, n_atoms)
-
-    @pytest.mark.parametrize(
-        ("template_type", "n_atoms"),
-        [("icosahedron", 13), ("decahedron", 23), ("octahedron", 19)],
-    )
-    def test_generate_template_explicit(
-        self, template_type: str, n_atoms: int, rng: Generator
-    ) -> None:
-        """Test explicit polyhedral template selection."""
-        atoms = generate_template_structure(
-            ["Pt"], n_atoms, template_type=template_type, rng=rng
-        )
-        _assert_template_ok(atoms, n_atoms)
-
-    def test_generate_template_unknown_type(self, rng: Generator) -> None:
-        """Test unknown template type."""
-        atoms = generate_template_structure(
-            ["Pt"], 13, template_type="unknown", rng=rng
-        )
-        assert atoms is None
 
 
 class TestTemplateStructureProperties:
@@ -406,8 +342,7 @@ class TestTemplateEdgeCases:
         atoms = generate_template_structure(
             ["Pt"], 33, template_type="icosahedron", rng=rng
         )
-        assert atoms is not None
-        assert len(atoms) == 33
+        _assert_template_ok(atoms, 33, composition=["Pt"])
 
     def test_many_atoms_to_remove(self, rng: Generator) -> None:
         """Test removing many atoms from base structure."""
@@ -415,8 +350,7 @@ class TestTemplateEdgeCases:
         atoms = generate_template_structure(
             ["Pt"], 35, template_type="icosahedron", rng=rng
         )
-        assert atoms is not None
-        assert len(atoms) == 35
+        _assert_template_ok(atoms, 35, composition=["Pt"])
 
 
 class TestFindValidTemplateTypes:
@@ -683,41 +617,18 @@ class TestGenerateNearMatchTemplates:
             for atoms in matches:
                 _assert_template_ok(atoms, n_atoms, composition=["Pt"])
 
-    def test_generate_near_matches_outside_tolerance_returns_empty(
-        self, rng: Generator
+    @pytest.mark.parametrize(
+        ("n_atoms", "expect_near"),
+        [(16, False), (100, False), (12, True), (13, True)],
+    )
+    def test_generate_near_matches_empty_cases(
+        self, n_atoms: int, expect_near: bool, rng: Generator
     ) -> None:
-        """Sizes far from any magic number must not produce near-match templates."""
-        # Nearest magic to 100 is outside MAGIC_NUMBER_TOLERANCE (=2).
-        assert is_near_magic_number(100) is False
+        """Non-near sizes (16, 100) and exact magic sizes (12, 13) emit no near matches."""
+        assert is_near_magic_number(n_atoms) is expect_near
         matches = generate_template_matches(
-            ["Pt"] * 100,
-            100,
-            rng=rng,
-            connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-            include_exact=False,
-            include_near=True,
-        )
-        assert matches == []
-
-    def test_generate_near_matches_exact_magic(self, rng: Generator) -> None:
-        """Exact magic numbers return empty when include_exact=False, include_near=True."""
-        for n_atoms in (12, 13):
-            matches = generate_template_matches(
-                ["Pt"] * n_atoms,
-                n_atoms,
-                rng=rng,
-                connectivity_factor=TEMPLATE_GENERATION_FACTOR,
-                include_exact=False,
-                include_near=True,
-            )
-            assert matches == []
-
-    def test_generate_near_matches_no_nearby_magic(self, rng: Generator) -> None:
-        """Sizes outside MAGIC_NUMBER_TOLERANCE (e.g. 16) return empty near matches."""
-        assert is_near_magic_number(16) is False
-        matches = generate_template_matches(
-            ["Pt"] * 16,
-            16,
+            ["Pt"] * n_atoms,
+            n_atoms,
             rng=rng,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
             include_exact=False,
@@ -759,20 +670,32 @@ class TestGenerateNearMatchTemplates:
             assert type(atoms) is Atoms
 
     def test_generate_near_matches_connectivity_failure(self, rng: Generator) -> None:
-        """Test that connectivity failures are handled gracefully."""
-        STRICT_FACTOR = 1.0
+        """Tight feasible factor yields connected matches; impossible factor returns []."""
+        strict_feasible = 1.0
         matches = generate_template_matches(
             ["Pt"] * 14,
             14,
             rng=rng,
-            connectivity_factor=STRICT_FACTOR,
+            connectivity_factor=strict_feasible,
             include_exact=False,
             include_near=True,
         )
-        assert isinstance(matches, list)
+        assert matches, "Expected connected near-match templates at cf=1.0"
         for atoms in matches:
             _assert_template_ok(atoms, 14, composition=["Pt"])
-            assert is_cluster_connected(atoms, connectivity_factor=STRICT_FACTOR)
+            assert is_cluster_connected(atoms, connectivity_factor=strict_feasible)
+
+        assert (
+            generate_template_matches(
+                ["Pt"] * 14,
+                14,
+                rng=rng,
+                connectivity_factor=0.3,
+                include_exact=False,
+                include_near=True,
+            )
+            == []
+        )
 
     def test_generate_near_matches_cell_side(self, rng: Generator) -> None:
         """Test generating near matches with custom cell side."""
@@ -803,8 +726,8 @@ class TestGenerateTemplateWithAtomAdjustment:
             composition=["Pt"] * 13,
             rng=rng,
         )
+        _assert_template_ok(result, 13, composition=["Pt"] * 13)
         assert result is not None
-        assert len(result) == 13
         assert result.info.get("template_type") == "icosahedron"
 
     def test_adjustment_add_atoms(self, rng: Generator) -> None:
@@ -817,8 +740,7 @@ class TestGenerateTemplateWithAtomAdjustment:
             rng=rng,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
         )
-        assert result is not None, "add-atoms 13->15 Pt should succeed with fixed RNG"
-        assert len(result) == 15
+        _assert_template_ok(result, 15, composition=["Pt"] * 15)
 
     def test_adjustment_remove_atoms(self, rng: Generator) -> None:
         """Test adjustment when removing atoms."""
@@ -829,8 +751,7 @@ class TestGenerateTemplateWithAtomAdjustment:
             composition=["Pt"] * 50,
             rng=rng,
         )
-        assert result is not None
-        assert len(result) == 50
+        _assert_template_ok(result, 50, composition=["Pt"] * 50)
 
     def test_adjustment_invalid_template_type(self, rng: Generator) -> None:
         """Test adjustment with invalid template type."""
@@ -864,18 +785,7 @@ class TestGenerateTemplateWithAtomAdjustment:
             rng=rng,
             connectivity_factor=TEMPLATE_GENERATION_FACTOR,
         )
-        _assert_template_ok(result, 30, composition=["Pt"])
-
-    def test_adjustment_many_atoms_to_remove(self, rng: Generator) -> None:
-        """Test adjustment when removing many atoms."""
-        result = _generate_template_with_atom_adjustment(
-            base_template_type="icosahedron",
-            base_n_atoms=55,
-            target_n_atoms=50,
-            composition=["Pt"] * 50,
-            rng=rng,
-        )
-        _assert_template_ok(result, 50, composition=["Pt"])
+        _assert_template_ok(result, 30, composition=["Pt"] * 30)
 
     def test_adjustment_multi_element(self, rng: Generator) -> None:
         """Grow icosahedron 13->15 with Pt/Au via grow_template_via_facets."""
@@ -1167,14 +1077,21 @@ def test_validate_and_add_template_logs_validation_drop(
 class TestRemoveAtomsFromVertices:
     """Tests for vertex-based bulk removal."""
 
-    def test_remove_exact_match(self, rng: Generator) -> None:
-        """Remove few atoms with target composition (single round)."""
-        base = Icosahedron("Pt", 2)  # 13 atoms
+    @pytest.mark.parametrize(
+        ("shells", "n_remove"),
+        [(2, 3), (3, 5), (3, 20)],
+        ids=["13_to_10", "55_to_50", "55_to_35_multi_round"],
+    )
+    def test_remove_with_target_composition(
+        self, shells: int, n_remove: int, rng: Generator
+    ) -> None:
+        """Single- and multi-round vertex removal preserves composition and validity."""
+        base = Icosahedron("Pt", shells)
         base.center()
-        comp = ["Pt"] * 10
+        comp = ["Pt"] * (len(base) - n_remove)
         result = remove_atoms_from_vertices(
             base,
-            3,
+            n_remove,
             target_composition=comp,
             connectivity_factor=CONNECTIVITY_FACTOR,
             min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
@@ -1182,38 +1099,6 @@ class TestRemoveAtomsFromVertices:
         )
         assert result is not None
         assert_cluster_valid(result, comp)
-
-    def test_remove_with_composition(self, rng: Generator) -> None:
-        """Vertex removal preserves exact composition."""
-        base = Icosahedron("Pt", 3)  # 55 atoms
-        base.center()
-        comp = ["Pt"] * 50
-        result = remove_atoms_from_vertices(
-            base,
-            5,
-            target_composition=comp,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-            rng=rng,
-        )
-        assert result is not None
-        assert_cluster_valid(result, comp)
-
-    def test_remove_multi_round(self, rng: Generator) -> None:
-        """Multi-round removal when n_remove exceeds vertices (55 -> 35)."""
-        base = Icosahedron("Pt", 3)
-        base.center()
-        comp = ["Pt"] * 35
-        result = remove_atoms_from_vertices(
-            base,
-            20,
-            target_composition=comp,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-            rng=rng,
-        )
-        assert result is not None
-        assert len(result) == 35
 
     def test_remove_no_composition(self, rng: Generator) -> None:
         """Vertex removal without target_composition."""
@@ -1227,8 +1112,7 @@ class TestRemoveAtomsFromVertices:
             min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
             rng=rng,
         )
-        assert result is not None
-        assert len(result) == 10
+        _assert_template_ok(result, 10, composition=["Pt"])
 
     def test_remove_zero_returns_copy(self, rng: Generator) -> None:
         """Removing zero atoms returns copy of cluster."""
@@ -1297,30 +1181,15 @@ class TestRemoveAtomsFromVertices:
 class TestGrowTemplateViaFacets:
     """Tests for facet-based bulk template growth."""
 
-    def test_grow_single_round(self, rng: Generator) -> None:
-        """Add atoms in single round when facets suffice (13 -> 20)."""
+    @pytest.mark.parametrize(
+        "target_n", [20, 30], ids=["single_round_20", "multi_round_30"]
+    )
+    def test_grow_via_facets(self, target_n: int, rng: Generator) -> None:
+        """Single- and multi-round facet growth builds valid clusters."""
         base = Icosahedron("Pt", 2)
         base.center()
         base.set_cell([30.0, 30.0, 30.0])
-        comp = ["Pt"] * 20
-        result = grow_template_via_facets(
-            base,
-            comp,
-            placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
-            cell_side=30.0,
-            rng=rng,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-        assert result is not None
-        assert_cluster_valid(result, comp)
-
-    def test_grow_multi_round(self, rng: Generator) -> None:
-        """Multi-round growth when more atoms than facets (13 -> 30)."""
-        base = Icosahedron("Pt", 2)
-        base.center()
-        base.set_cell([30.0, 30.0, 30.0])
-        comp = ["Pt"] * 30
+        comp = ["Pt"] * target_n
         result = grow_template_via_facets(
             base,
             comp,

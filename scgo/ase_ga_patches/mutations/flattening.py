@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 from ase import Atoms
+from scipy.spatial.distance import pdist, squareform
 
 from scgo.ase_ga_patches.mutations._context import _MutationContext
 from scgo.ase_ga_patches.mutations._geometry import (
@@ -107,9 +108,9 @@ class FlatteningMutation(MutationOperator):
         target_offsets: np.ndarray,
         atomic_numbers: np.ndarray,
         clearance_margin: float,
+        *,
+        req_base: np.ndarray | None = None,
     ) -> np.ndarray:
-        from scipy.spatial.distance import pdist, squareform
-
         n_atoms = len(projected_positions)
         if n_atoms <= 1:
             return np.zeros(n_atoms)
@@ -117,22 +118,25 @@ class FlatteningMutation(MutationOperator):
         order = np.argsort(target_offsets)
         ordered_targets = np.asarray(target_offsets, dtype=float)[order].copy()
         ordered_positions = projected_positions[order]
-        ordered_numbers = atomic_numbers[order]
 
         # Vectorize lateral distance calculations
         lateral_distances = squareform(pdist(ordered_positions))
 
         # Vectorize blmin lookup (only upper triangle [:i, i] is read below).
-        required_distances = (
-            blmin_matrix(ordered_numbers, self.blmin) + clearance_margin
-        )
+        if req_base is None:
+            required_distances = (
+                blmin_matrix(atomic_numbers[order], self.blmin) + clearance_margin
+            )
+        else:
+            required_distances = req_base[np.ix_(order, order)] + clearance_margin
 
         # Only laterally overlapping pairs constrain vertical separation;
         # non-overlapping pairs use -inf so they never induce an artificial staircase.
         required_offsets = np.full((n_atoms, n_atoms), -np.inf, dtype=float)
         mask = np.triu(lateral_distances + _NORM_EPS < required_distances, k=1)
-        sq_diff = required_distances**2 - lateral_distances**2
-        required_offsets[mask] = np.sqrt(np.maximum(sq_diff[mask], 0.0))
+        req_m = required_distances[mask]
+        lat_m = lateral_distances[mask]
+        required_offsets[mask] = np.sqrt(np.maximum(req_m * req_m - lat_m * lat_m, 0.0))
 
         # Sequential solve optimized with vectorized lookback
         solved_offsets = ordered_targets
@@ -154,6 +158,8 @@ class FlatteningMutation(MutationOperator):
         atomic_numbers: np.ndarray,
         desired_thickness: float,
         avg_blmin: float,
+        *,
+        req_base: np.ndarray | None = None,
     ) -> tuple[float, np.ndarray]:
         centered = positions - center_of_mass
         original_offsets = np.dot(centered, normal)
@@ -175,6 +181,7 @@ class FlatteningMutation(MutationOperator):
             target_offsets,
             atomic_numbers,
             clearance_margin,
+            req_base=req_base,
         )
         candidate_positions = (
             projected_positions + resolved_offsets[:, np.newaxis] * normal
@@ -213,6 +220,7 @@ class FlatteningMutation(MutationOperator):
 
         avg_blmin = np.mean(list(self.blmin.values()))
         desired_thickness = max(0.05 * avg_blmin, avg_blmin * self.thickness_factor)
+        req_base = blmin_matrix(target_numbers, self.blmin)
 
         def _apply_normal(normal: np.ndarray) -> tuple[float, np.ndarray]:
             score, flattened = self._build_flatten_candidate(
@@ -222,6 +230,7 @@ class FlatteningMutation(MutationOperator):
                 target_numbers,
                 desired_thickness,
                 avg_blmin,
+                req_base=req_base,
             )
             new_positions = pos.copy()
             if rigid_moiety_groups is not None:

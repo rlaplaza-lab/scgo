@@ -10,12 +10,15 @@ This consolidation replaces duplicate basic smoke tests that were scattered
 across test_init_*.py files.
 """
 
+from collections import Counter
+
 import numpy as np
 import pytest
 from ase import Atoms
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import create_initial_cluster, is_cluster_connected
+from scgo.initialization.random_spherical import _growth_order_random
 from tests.constants import INITIALIZATION_MODES
 from tests.helpers import (
     LARGE_SIZES,
@@ -121,20 +124,23 @@ class TestInitializationModesParameterSensitivity:
     def test_mode_connectivity_factor_parameter(self, mode, rng):
         """Test that connectivity_factor parameter works for all modes."""
         comp = ["Pt"] * 6
-        for cf in [0.8, 1.0, 1.2]:
-            try:
-                atoms = create_initial_cluster(
-                    comp,
-                    connectivity_factor=cf,
-                    mode=mode,
-                    rng=rng,
-                )
-            except (ValueError, SCGOValidationError) as e:
-                if cf < 1.0 and "Validation failed" in str(e):
-                    continue
-                raise
+        for cf in (0.8, 1.0, 1.2):
+            atoms = create_initial_cluster(
+                comp,
+                connectivity_factor=cf,
+                mode=mode,
+                rng=rng,
+            )
             assert len(atoms) == 6
             assert_cluster_valid(atoms, comp, connectivity_factor=cf)
+
+        with pytest.raises(SCGOValidationError):
+            create_initial_cluster(
+                comp,
+                connectivity_factor=0.5,
+                mode=mode,
+                rng=rng,
+            )
 
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     def test_mode_placement_radius_scaling_parameter(self, mode, rng):
@@ -231,3 +237,18 @@ class TestInitializationModesReliability:
         test_rng, _ = create_paired_rngs(seed)
         atoms = create_initial_cluster(comp, mode=mode, rng=test_rng)
         assert_cluster_valid(atoms, comp, check_connectivity=len(atoms) > 2)
+
+
+def test_growth_order_random_shuffles_atoms_to_add():
+    """_growth_order_random shuffles atoms_to_add without mutating input."""
+    atoms_to_add = ["Pt"] * 6 + ["Au"] * 6
+    snapshot = list(atoms_to_add)
+    orders = [
+        tuple(_growth_order_random(atoms_to_add, np.random.default_rng(seed)))
+        for seed in range(10)
+    ]
+    assert atoms_to_add == snapshot
+    for order in orders:
+        assert Counter(order) == Counter(snapshot)
+    assert len(set(orders)) >= 5
+    assert any(order != tuple(snapshot) for order in orders)

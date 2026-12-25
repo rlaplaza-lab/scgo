@@ -136,6 +136,16 @@ def get_tags(atoms: Atoms) -> dict[str, Any]:
     return {}
 
 
+def pop_tags(atoms: Atoms, *keys: str) -> None:
+    """Remove ``keys`` from both ``atoms.info`` and ``atoms.info['key_value_pairs']``."""
+    kvp = atoms.info.get(_TAGS_KEY)
+    kvp_dict = kvp if isinstance(kvp, dict) else None
+    for key in keys:
+        atoms.info.pop(key, None)
+        if kvp_dict is not None:
+            kvp_dict.pop(key, None)
+
+
 def filter_by_tags(
     structures: list[Atoms],
     **filters: Any,
@@ -160,7 +170,12 @@ def compute_final_id(atoms: Atoms, energy: float | None) -> str:
     SHA256 over the centered copy's chemical symbols, positions rounded to 8
     decimals, and the energy when one is given.
     """
-    a = atoms.copy()
+    a = Atoms(
+        numbers=atoms.numbers,
+        positions=atoms.positions.copy(),
+        cell=atoms.cell,
+        pbc=atoms.pbc,
+    )
     with contextlib.suppress(AttributeError, TypeError):
         a.center()
 

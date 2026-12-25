@@ -487,7 +487,7 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
     shell.task_name = "oc25"
     shell.device = "cpu"
     shell._inner = cast(Any, SimpleNamespace(task_name="oc25"))
-    shell._hessian_calcs = {}
+    shell._hessian_calc = None
     with pytest.raises(SCGOConfigurationError, match="Atoms object must be provided"):
         shell.get_hessian()
     assert shell.get_hessian(Atoms()).shape == (0, 0)
@@ -507,12 +507,12 @@ def test_uma_hessian_helpers_dtype_task_and_cleanup(
     # Switching dtype evicts prior cached Hessian calculator (capped to 1 dtype).
     shell.get_hessian(h2, dtype="float32")
     assert built_dtypes == ["float64", "float32"]
-    assert list(shell._hessian_calcs) == ["float32"]
+    assert shell._hessian_calc == ("float32", fake_hc)
 
-    # reset() clears cached Hessian calculators.
+    # reset() clears cached Hessian calculator.
     shell._inner = None
     shell.reset()
-    assert shell._hessian_calcs == {}
+    assert shell._hessian_calc is None
 
     # Verify real build_uma_hessian_calculator InferenceSettings & missing-dep error.
     import sys

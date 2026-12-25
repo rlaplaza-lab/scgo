@@ -25,7 +25,7 @@ from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
 )
-from scgo.metadata.atoms import get_tag, set_tags
+from scgo.metadata.atoms import get_tag, pop_tags, set_tags
 from scgo.metadata.provenance import output_json_provenance
 from scgo.system_types import (
     CLUSTER_ADSORBATE_SYSTEM_TYPES,
@@ -56,6 +56,7 @@ from scgo.utils.ts_runner_kwargs import (
 logger = get_logger(__name__)
 
 MIN_NEB_ENDPOINT_DISPLACEMENT_A: float = 0.30
+_RESUME_ENDPOINT_ENERGY_TOL_EV: float = 1e-3
 
 
 _UNEXPECTED_PAIR_ERRORS: tuple[type[Exception], ...] = (
@@ -210,12 +211,7 @@ def _validate_safe_id(value: str, label: str) -> str:
 
 def _clear_cached_energy_tags(atoms: Atoms) -> None:
     """Clear stale energy and force metadata after transforming atomic coordinates."""
-    tags = atoms.info.get("key_value_pairs")
-    if isinstance(tags, dict):
-        tags.pop("raw_score", None)
-        tags.pop("potential_energy", None)
-    atoms.info.pop("raw_score", None)
-    atoms.info.pop("potential_energy", None)
+    pop_tags(atoms, "raw_score", "potential_energy")
     atoms.arrays.pop("forces", None)
     atoms.calc = None
 
@@ -734,7 +730,11 @@ def resume_completed_pair(
                         return None
                 se = _finite_float_or_none(saved_p.get("energy"))
                 ce = _finite_float_or_none(cur_p.get("energy"))
-                if se is not None and ce is not None and abs(se - ce) > 1e-3:
+                if (
+                    se is not None
+                    and ce is not None
+                    and abs(se - ce) > _RESUME_ENDPOINT_ENERGY_TOL_EV
+                ):
                     return None
     resumed["system_type"] = system_type
     if "minima_indices" not in resumed:

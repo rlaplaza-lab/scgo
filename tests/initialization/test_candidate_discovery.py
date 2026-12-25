@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 from ase import Atoms
-from ase.db import connect
 from ase_ga.data import DataConnection
 from numpy.random import Generator
 
@@ -25,8 +24,8 @@ from scgo.initialization.candidate_discovery import (
     _symbols_from_formula_segment,
     deduplicate_seed_candidates,
 )
-from scgo.metadata.db_stamp import stamp_db
 from scgo.utils.helpers import get_composition_counts
+from tests.helpers import write_minima_db
 
 pytestmark = pytest.mark.requires_cache_isolation
 
@@ -42,21 +41,13 @@ def _pt2_geometry(index: int) -> Atoms:
 def _write_discovery_db(tmp_path: Path) -> str:
     """Write a discovery database with several distinct Pt2 minima."""
     db_path = tmp_path / "Pt2_searches" / "run_001" / "cluster.db"
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with connect(str(db_path)) as db:
-        for i, raw_score in enumerate(PT2_RAW_SCORES):
-            db.write(
-                _pt2_geometry(i),
-                relaxed=True,
-                key_value_pairs={
-                    "raw_score": raw_score,
-                    "final_unique_minimum": True,
-                },
-                gaid=i + 1,
-            )
-
-    stamp_db(db_path)
+    write_minima_db(
+        db_path,
+        [
+            (_pt2_geometry(i), -raw_score, {"gaid": i + 1})
+            for i, raw_score in enumerate(PT2_RAW_SCORES)
+        ],
+    )
     return str(db_path)
 
 

@@ -209,6 +209,27 @@ class TestFilterUniqueMinima:
         assert energies == sorted(energies)
         assert energies == [-1.0, 0.5, 2.0]
 
+    def test_filter_unique_minima_zero_energy_tolerance(self) -> None:
+        """Comparator energy_tolerance=0.0 bins distinct energies separately and keeps them."""
+        from scgo.utils.comparators import (
+            EnergyAndStructureComparator,
+            PureInteratomicDistanceComparator,
+        )
+        from scgo.utils.helpers import _create_energy_bins
+
+        a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        get_bin, _ = _create_energy_bins(0.0, (1.0, a))
+        assert get_bin(1.0) != get_bin(1.0001)
+
+        comparer = EnergyAndStructureComparator(
+            0.0, PureInteratomicDistanceComparator(n_top=2)
+        )
+        out = filter_unique_minima(
+            [(1.0, a.copy()), (1.0, a.copy()), (1.0001, a.copy())],
+            comparer=comparer,
+        )
+        assert [e for e, _ in out] == [1.0, 1.0001]
+
 
 class TestEnsureFinalId:
     def test_ensure_final_id_is_idempotent(self) -> None:
@@ -271,9 +292,9 @@ class TestAutoNiterLocalRelaxation:
             prev = val
 
     def test_auto_niter_local_relaxation_clipped(self) -> None:
-        """Result stays within [min, max] for extreme compositions."""
-        assert auto_niter_local_relaxation(["Pt"]) >= 50
-        assert auto_niter_local_relaxation(["Pt"] * 5000) <= 2000
+        """Explicit min_steps and max_steps clamp the computed step budget."""
+        assert auto_niter_local_relaxation(["Pt"], min_steps=120) == 120
+        assert auto_niter_local_relaxation(["Pt"] * 10, max_steps=100) == 100
 
 
 class TestAutoNiterTS:
@@ -300,9 +321,9 @@ class TestAutoNiterTS:
         )
 
     def test_auto_niter_ts_clipped(self) -> None:
-        """Result stays within [min, max] for extreme compositions."""
-        assert auto_niter_ts(["Pt"]) >= 150
-        assert auto_niter_ts(["Pt"] * 5000) <= 5000
+        """Explicit min_steps and max_steps clamp the computed TS step budget."""
+        assert auto_niter_ts(["Pt"], min_steps=200) == 200
+        assert auto_niter_ts(["Pt"] * 10, max_steps=300) == 300
 
     def test_auto_niter_ts_different_elements(self) -> None:
         compositions = [
@@ -320,7 +341,7 @@ class TestAutoNiterTS:
     def test_auto_niter_ts_increases_with_size(self) -> None:
         sizes = [1, 6, 10, 20]
         results = [auto_niter_ts(["Pt"] * n) for n in sizes]
-        assert results[-1] >= results[0]
+        assert all(a < b for a, b in zip(results[:-1], results[1:], strict=True))
 
 
 class TestGetClusterFormula:
@@ -329,28 +350,18 @@ class TestGetClusterFormula:
     @pytest.mark.parametrize(
         "composition,expected",
         [
+            ([], ""),
             (["Pt"], "Pt"),
             (["Pt", "Pt"], "Pt2"),
             (["Pt", "Au"], "AuPt"),
             (["Pt", "Pt", "Au"], "AuPt2"),
             (["Pt", "Au", "Pd"], "AuPdPt"),
+            (["Pt"] * 50, "Pt50"),
         ],
     )
     def test_get_cluster_formula(self, composition: list[str], expected: str) -> None:
         """Test get_cluster_formula with various compositions."""
-        result = get_cluster_formula(composition)
-        assert result == expected
-
-    def test_get_cluster_formula_empty(self) -> None:
-        """Test get_cluster_formula with empty composition."""
-        result = get_cluster_formula([])
-        assert result == ""
-
-    def test_get_cluster_formula_performance(self) -> None:
-        """Test get_cluster_formula performance with large clusters."""
-        composition = ["Pt"] * 50
-        result = get_cluster_formula(composition)
-        assert result == "Pt50"
+        assert get_cluster_formula(composition) == expected
 
 
 class TestGetSystemPathKey:

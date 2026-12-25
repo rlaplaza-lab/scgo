@@ -242,7 +242,7 @@ def test_score_with_ragged_references_is_defined():
 
     assert isinstance(score, float)
     assert np.isfinite(score)
-    assert score >= 0.0
+    assert score > 0.0
 
 
 def test_add_reference_recovers_from_ragged_references(monkeypatch):

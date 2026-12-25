@@ -12,7 +12,6 @@ import pytest
 from ase import Atoms
 from ase.build import fcc111
 from ase.constraints import FixAtoms, FixBondLengths
-from ase_ga.data import DataConnection
 
 if TYPE_CHECKING:
     import torch
@@ -30,7 +29,6 @@ from scgo import (  # noqa: E402
     run_go_ts,
 )
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer  # noqa: E402
-from scgo.metadata.atoms import set_tags  # noqa: E402
 from scgo.surface import normalize_slab_pbc  # noqa: E402
 from scgo.surface.partition import prepare_slab_search_surface_config  # noqa: E402
 from scgo.system_types import AdsorbateDefinition, SystemType  # noqa: E402
@@ -45,8 +43,9 @@ from scgo.utils.output_paths import resolve_run_path_key  # noqa: E402
 from tests.constants import MLIP_BARRIER_EV  # noqa: E402
 from tests.helpers import (  # noqa: E402
     assert_ts_result_valid,
-    create_preparedb,
-    mark_test_minima_as_final,
+    build_pt111_slab,
+    make_pt111_surface_config,
+    write_minima_db,
 )
 
 
@@ -380,32 +379,14 @@ def test_constrained_vibrational_spectrum_eckart_and_riemannian_fixbondlengths()
     assert d2e_riemannian == pytest.approx(d2e_geodesic, abs=1e-3)
 
 
-def _write_minima_db(
-    root: Path,
-    path_key: str,
-    structures: list[tuple[float, Atoms]],
+def _write_searches_minima_db(
+    root: Path, path_key: str, structures: list[tuple[float, Atoms]]
 ) -> Path:
     searches_dir = root / f"{path_key}_searches"
-    run_dir = searches_dir / "run_20260101_000000"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    db_path = run_dir / "ga_go.db"
-    db = create_preparedb(structures[0][1], db_path, population_size=10)
-    for confid, (_e, atoms) in enumerate(structures, start=1):
-        cand = atoms.copy()
-        set_tags(cand, raw_score=0.0)
-        cand.info["confid"] = confid
-        db.add_unrelaxed_candidate(cand, description=f"min_{confid}")
-    da = DataConnection(str(db_path))
-    idx = 0
-    while da.get_number_of_unrelaxed_candidates() > 0:
-        cand = da.get_an_unrelaxed_candidate()
-        energy, src = structures[idx]
-        idx += 1
-        cand.set_positions(src.get_positions(), apply_constraint=False)
-        cand.set_constraint(list(src.constraints))
-        set_tags(cand, potential_energy=float(energy), raw_score=-float(energy))
-        da.add_relaxed_step(cand)
-    mark_test_minima_as_final(db_path)
+    write_minima_db(
+        searches_dir / "run_20260101_000000" / "ga_go.db",
+        [(atoms, energy) for energy, atoms in structures],
+    )
     return searches_dir
 
 
@@ -649,7 +630,7 @@ def test_neb_finds_first_order_ts_across_all_six_system_types_cpu(
         surface_config=spec["surface_config"],
         adsorbate_definition=spec["adsorbate_definition"],
     )
-    searches_dir = _write_minima_db(tmp_path, path_key, spec["minima"])
+    searches_dir = _write_searches_minima_db(tmp_path, path_key, spec["minima"])
     model = spec["model"]
 
     results = run_transition_state_search(
@@ -694,25 +675,12 @@ def test_neb_finds_first_order_ts_across_all_six_system_types_cpu(
     assert float(ts_res["ts_mode_tangent_overlap"]) > 0.85
 
 
-def _pt111_surface_config(
-    size: tuple[int, int, int],
-    name: str,
-    *,
-    orthogonal: bool = False,
-    n_vacancies: int = 0,
-) -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=size, vacuum=7.0, orthogonal=orthogonal)
-    normalize_slab_pbc(slab)
-    if n_vacancies > 0:
-        del slab[-n_vacancies:]
-    return SurfaceSystemConfig(
-        slab=slab,
-        name=name,
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
-        comparator_use_mic=True,
-        structure_connectivity_factor=1.35,
-    )
+_GPU_PT111_KWARGS: dict[str, Any] = {
+    "fix_all_slab_atoms": False,
+    "n_relax_top_slab_layers": 1,
+    "comparator_use_mic": True,
+    "structure_connectivity_factor": 1.35,
+}
 
 
 def _gpu_mace_case_spec(system_type: SystemType) -> dict[str, Any]:
@@ -734,23 +702,37 @@ def _gpu_mace_case_spec(system_type: SystemType) -> dict[str, Any]:
     elif system_type == "surface_cluster":
         spec.update(
             composition=["Pt"] * 4,
-            surface_config=_pt111_surface_config(
-                (3, 4, 2), "pt111_3x4x2", orthogonal=True
+            surface_config=make_pt111_surface_config(
+                (3, 4, 2),
+                vacuum=7.0,
+                orthogonal=True,
+                name="pt111_3x4x2",
+                **_GPU_PT111_KWARGS,
             ),
         )
     elif system_type == "surface_cluster_adsorbate":
         spec.update(
             composition=["Pt"] * 3,
-            surface_config=_pt111_surface_config((3, 3, 2), "pt111_3x3x2"),
+            surface_config=make_pt111_surface_config(
+                (3, 3, 2),
+                vacuum=7.0,
+                orthogonal=False,
+                name="pt111_3x3x2",
+                **_GPU_PT111_KWARGS,
+            ),
             adsorbates=[_oh_fragment()],
             freeze_ads=True,
             ga_pop=24,
             ga_niter=4,
         )
     elif system_type == "surface":
+        vac_slab = build_pt111_slab(
+            (3, 3, 2), vacuum=7.0, pbc=(True, True, False), orthogonal=False
+        )
+        del vac_slab[-2:]
         spec.update(
-            surface_config=_pt111_surface_config(
-                (3, 3, 2), "pt111_3x3x2_divac", n_vacancies=2
+            surface_config=SurfaceSystemConfig(
+                slab=vac_slab, name="pt111_3x3x2_divac", **_GPU_PT111_KWARGS
             ),
             ga_pop=20,
             ga_niter=4,
@@ -925,7 +907,7 @@ def test_targeted_and_rigid_core_cluster_adsorbate_ts_and_go_cpu(
     pb_pert[n_s, 1] += 0.03
     pert_b.set_positions(pb_pert, apply_constraint=False)
     rigid_dir = tmp_path / "rigid_cpu"
-    rigid_searches = _write_minima_db(
+    rigid_searches = _write_searches_minima_db(
         rigid_dir,
         path_key,
         [(spec["minima"][0][0], min_a), (spec["minima"][1][0], pert_b)],
@@ -968,7 +950,7 @@ def test_targeted_and_rigid_core_cluster_adsorbate_ts_and_go_cpu(
     p_hop[n_s + 2 :, 0] += 0.95
     same_core_hop.set_positions(p_hop, apply_constraint=False)
     mix_dir = tmp_path / "restruct_cpu"
-    mix_searches = _write_minima_db(
+    mix_searches = _write_searches_minima_db(
         mix_dir,
         path_key,
         [(ec_a, rel_ca), (ec_a + 0.08, same_core_hop), (ec_c, rel_cc)],
@@ -1064,19 +1046,6 @@ def test_targeted_and_rigid_core_cluster_adsorbate_ts_and_go_cpu(
     _ = run_ts_search
 
 
-def _pt4_oh_pt111_surface_config() -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=(3, 3, 2), vacuum=7.0, orthogonal=False)
-    normalize_slab_pbc(slab)
-    return SurfaceSystemConfig(
-        slab=slab,
-        name="pt111_3x3x2",
-        fix_all_slab_atoms=False,
-        n_relax_top_slab_layers=1,
-        comparator_use_mic=True,
-        structure_connectivity_factor=1.35,
-    )
-
-
 @pytest.mark.requires_cuda
 @pytest.mark.requires_mace
 @pytest.mark.slow
@@ -1088,7 +1057,9 @@ def test_supported_nanoparticle_adsorbate_ts_targeting_selectivity_gpu(
     from scgo.calculators.torchsim_params import build_torchsim_params
     from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
 
-    surf_cfg = _pt4_oh_pt111_surface_config()
+    surf_cfg = make_pt111_surface_config(
+        (3, 3, 2), vacuum=7.0, orthogonal=False, name="pt111_3x3x2", **_GPU_PT111_KWARGS
+    )
     slab = surf_cfg.slab.copy()
     n_s = len(slab)
     top_z = float(slab.positions[:, 2].max())
@@ -1148,7 +1119,7 @@ def test_supported_nanoparticle_adsorbate_ts_targeting_selectivity_gpu(
         surface_config=surf_cfg,
         adsorbate_definition=ads_def,
     )
-    searches_dir = _write_minima_db(tmp_path, path_key, relaxed)
+    searches_dir = _write_searches_minima_db(tmp_path, path_key, relaxed)
 
     def _run_mode(target_mode: str) -> list[dict[str, Any]]:
         mode_out = tmp_path / f"out_{target_mode}"
@@ -1218,7 +1189,9 @@ def test_run_go_ts_supported_nanoparticle_rigid_core_adsorbate_hop_gpu(
     from scgo.calculators.torchsim_params import build_torchsim_params
     from scgo.cluster_adsorbate.constraints import prepare_atoms_for_local_relax
 
-    surf_cfg = _pt4_oh_pt111_surface_config()
+    surf_cfg = make_pt111_surface_config(
+        (3, 3, 2), vacuum=7.0, orthogonal=False, name="pt111_3x3x2", **_GPU_PT111_KWARGS
+    )
     slab = surf_cfg.slab.copy()
     n_s = len(slab)
     top_z = float(slab.positions[:, 2].max())

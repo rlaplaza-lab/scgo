@@ -5,14 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
-from ase.data import atomic_numbers
 from ase.geometry import find_mic
 from numpy.random import Generator, default_rng
 
 from scgo.cluster_adsorbate.helpers import resolve_fragment_local_anchor_and_bond_axis
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin_from_zs
 from scgo.surface import (
     build_defected_graphite_slab,
     build_graphene_slab,
@@ -37,13 +34,9 @@ from scgo.surface.presets import (
     build_hopg_5x5_graphite_slab,
     make_n_doped_graphite_surface_config,
 )
+from tests.helpers import blmin_for_atoms, build_pt111_slab
 
 _NO_DB_GLOB = "tests/__no_such_db__.db"
-
-
-def _pt_blmin(slab: Atoms, composition: list[str]) -> dict[tuple[int, int], float]:
-    zs = list(slab.get_atomic_numbers()) + [atomic_numbers[s] for s in composition]
-    return build_blmin_from_zs(zs, ratio=0.7)
 
 
 def _deposit(
@@ -200,7 +193,7 @@ def test_placement_bias_lands_on_defect() -> None:
         nx=4, ny=4, monovacancy=True, defect_bias_probability=1.0
     )
     slab = cfg.slab
-    blmin = _pt_blmin(slab, ["Pt", "Pt", "Pt", "Pt", "Pt"])
+    blmin = blmin_for_atoms(slab + Atoms(["Pt"]))
     vac = np.array(slab.info["vacancy_cartesian_angstrom"])
     in_plane = [0, 1]
     tol = 1.5
@@ -245,7 +238,7 @@ def test_multi_vacancy_graphite_placement_samples_all_vacancies() -> None:
     slab = cfg.slab
     vacs = np.asarray(slab.info["vacancies_cartesian_angstrom"], dtype=float)
     assert len(vacs) == 2
-    blmin = _pt_blmin(slab, ["Pt"])
+    blmin = blmin_for_atoms(slab + Atoms(["Pt"]))
     rng = default_rng(123)
     hit_counts = [0, 0]
     for _ in range(24):
@@ -264,7 +257,7 @@ def test_placement_backward_compat() -> None:
     cfg = make_graphene_surface_config(nx=4, ny=4, monovacancy=False)
     slab = cfg.slab
     assert "vacancy_cartesian_angstrom" not in slab.info
-    blmin = _pt_blmin(slab, ["Pt", "Pt", "Pt", "Pt", "Pt"])
+    blmin = blmin_for_atoms(slab + Atoms(["Pt"]))
 
     rng = default_rng(7)
     x_centers: list[float] = []
@@ -299,7 +292,7 @@ def test_surface_presets_top_layer_and_anchor_clamping() -> None:
     assert nd_cfg.defect_bias_probability == pytest.approx(0.5)
 
     # 3-layer Pt(111): top_slab_layer_indices must select ONLY the 4 top-layer atoms.
-    pt_slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
+    pt_slab = build_pt111_slab(size=(2, 2, 3))
     top_idx = top_slab_layer_indices(pt_slab.get_positions(), axis=2)
     assert len(top_idx) == 4
     z_top = float(pt_slab.positions[:, 2].max())

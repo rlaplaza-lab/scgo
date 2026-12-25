@@ -17,7 +17,10 @@ from scipy.spatial.distance import pdist
 
 from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import get_covalent_radius_by_z
+from scgo.initialization.atomic_radii import (
+    get_covalent_radius_by_z,
+    mean_covalent_bond_length_from_zs,
+)
 from scgo.initialization.geometry_helpers import feasible_isotropic_scale
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
@@ -190,12 +193,6 @@ def _build_linear_axial_cluster(
     raise SCGOValidationError(
         f"Failed to assemble a valid {pg!r} linear cluster for {symbols}"
     )
-
-
-def _typical_bond(zs: list[int]) -> float:
-    """Nearest-neighbor length (``BOND_REPAIR_INSET`` × Cordero sum) for metal seeds."""
-    mean_r = float(np.mean([get_covalent_radius_by_z(z) for z in zs]))
-    return BOND_REPAIR_INSET * 2.0 * mean_r
 
 
 _CHAMBER_INFO_CACHE_MAX = 256
@@ -847,11 +844,13 @@ def _finalize_symmetric_atoms(
     *,
     cell_side: float,
     tol: float,
-    validate_fn: Callable[[Atoms], bool] | None,
+    validate_fn: Callable[[Atoms], bool] | None = None,
     apply_tags: bool = True,
     clash_factor: float = BLMIN_RATIO_DEFAULT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    use_known_higher_groups: bool = False,
+    verified_sym: ClusterSymmetry | None = None,
 ) -> Atoms:
     """Fast raw-xyz geometry gate, NumPy centering, PG check, optional validate, and tags."""
     xyz_arr = np.asarray(xyz, dtype=np.float64)
@@ -873,7 +872,18 @@ def _finalize_symmetric_atoms(
         positions=centered_xyz,
         cell=[cell_side, cell_side, cell_side],
     )
-    sym = _ensure_assembled_point_group(zs, atoms, point_group, tol=tol)
+    sym = (
+        verified_sym
+        if verified_sym is not None
+        else _ensure_assembled_point_group(
+            zs,
+            atoms,
+            point_group,
+            tol=tol,
+            use_known_higher_groups=use_known_higher_groups,
+            compute_representatives=apply_tags,
+        )
+    )
     if validate_fn is not None and not validate_fn(atoms):
         raise SCGOValidationError("validate_fn rejected assembled cluster")
     if apply_tags:
@@ -941,38 +951,17 @@ def _estimate_wyckoff_plan_count(
             if u0 == 0 and u1 == 0:
                 return 0
         return min(cap + 1, u0 + u1)
-    # General multi-fixed-site fallback (unused by 3D point groups where only the origin is 0-dof).
-    state: dict[int, int] = {0: 1}
-    for c_z in counts.values():
-        next_state: dict[int, int] = {}
-        for used_mask, ways_prev in state.items():
-            avail = ((1 << n_fix) - 1) ^ used_mask
-            sub = avail
-            while True:
-                need = sum(fixed_mults[b] for b in range(n_fix) if sub & (1 << b))
-                if need <= c_z and (w_sub := dp_free[c_z - need]) > 0:
-                    nm = used_mask | sub
-                    next_state[nm] = min(
-                        cap + 1, next_state.get(nm, 0) + ways_prev * w_sub
-                    )
-                if sub == 0:
-                    break
-                sub = (sub - 1) & avail
-        state = next_state
-        if not state:
-            return 0
-    return min(cap + 1, sum(state.values()))
+    raise SCGOValidationError(
+        f"3D point groups have at most one 0-dof fixed Wyckoff site, got {n_fix}."
+    )
 
 
 def has_enumerable_wyckoff_plans(
     sites: Sequence[Any],
     zs: Sequence[int],
-    *,
-    max_plans: int = _MAX_WYCKOFF_PLANS,
 ) -> bool:
-    """True when ``sites`` admit between 1 and ``max_plans`` Wyckoff plans for ``zs``."""
-    est = _estimate_wyckoff_plan_count(sites, zs, cap=max_plans)
-    return 0 < est <= max_plans
+    """True when ``sites`` admit at least one Wyckoff plan for ``zs``."""
+    return _estimate_wyckoff_plan_count(sites, zs, cap=1) > 0
 
 
 def _sample_wyckoff_plans(
@@ -1396,14 +1385,21 @@ def _ensure_assembled_point_group(
     point_group: str,
     *,
     tol: float,
+    use_known_higher_groups: bool = False,
+    compute_representatives: bool = True,
 ) -> ClusterSymmetry:
     """Return ``ClusterSymmetry`` if ``atoms`` satisfies ``point_group``."""
-    sym = analyze_positions(zs, atoms.get_positions(), tol=tol)
+    sym = analyze_positions(
+        zs,
+        atoms.get_positions(),
+        tol=tol,
+        compute_representatives=compute_representatives,
+    )
     if contains_required_point_group(
         sym.point_group,
         point_group,
         detected_subgroups=sym.subgroups,
-        use_known_higher_groups=False,
+        use_known_higher_groups=use_known_higher_groups,
     ):
         return sym
     raise SCGOValidationError(f"assembled {sym.point_group!r} missing {point_group!r}")
@@ -1483,7 +1479,7 @@ def _dispatch_special_or_wyckoff(
         pg,
         cell_side=cell_side,
         tol=tol,
-        target_nn=_typical_bond(zs),
+        target_nn=BOND_REPAIR_INSET * mean_covalent_bond_length_from_zs(zs),
         max_attempts=max_attempts,
         validate_fn=validate_fn,
         plan_budget_cap=plan_budget_cap,

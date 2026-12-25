@@ -7,8 +7,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.calculators.singlepoint import SinglePointCalculator
-from ase.db import connect
 from numpy.random import Generator
 from scipy.spatial.distance import pdist
 
@@ -20,7 +18,6 @@ from scgo.initialization.initializers import (
 from scgo.initialization.random_spherical import grow_from_seed
 from scgo.initialization.seed_combiners import combine_and_grow, combine_seeds
 from scgo.metadata.atoms import get_tag
-from scgo.metadata.db_stamp import stamp_db
 from scgo.symmetry.analyze import analyze_cluster_symmetry
 from scgo.symmetry.assembly import build_symmetric_cluster
 from scgo.symmetry.policy import contains_required_point_group
@@ -34,7 +31,7 @@ from scgo.symmetry.seed_symmetry import (
     rescue_exact_seed_for_point_group,
 )
 from scgo.utils.geometry_math import random_rotation_matrix
-from tests.helpers import assert_cluster_valid, create_paired_rngs
+from tests.helpers import assert_cluster_valid, create_paired_rngs, write_minima_db
 
 pytestmark = pytest.mark.requires_molsymm
 
@@ -152,24 +149,21 @@ def _asymmetric_c1_pt(n: int, seed: int = 17) -> Atoms:
     return atoms
 
 
-def _write_minima_db(db_path: Path, entries: list[tuple[float, Atoms]]) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with connect(str(db_path)) as db:
-        for idx, (energy, atoms) in enumerate(entries):
-            cp = atoms.copy()
-            cp.set_cell([20.0, 20.0, 20.0])
-            cp.center()
-            cp.calc = SinglePointCalculator(cp, energy=float(energy))
-            db.write(
-                cp,
-                relaxed=True,
-                key_value_pairs={
-                    "raw_score": -float(energy),
-                    "final_unique_minimum": True,
-                },
-                gaid=idx + 1,
-            )
-    stamp_db(db_path)
+def _centered_in_cell(atoms: Atoms) -> Atoms:
+    cp = atoms.copy()
+    cp.set_cell([20.0, 20.0, 20.0])
+    cp.center()
+    return cp
+
+
+def _write_seed_db(db_path: Path, entries: list[tuple[float, Atoms]]) -> None:
+    write_minima_db(
+        db_path,
+        [
+            (_centered_in_cell(atoms), energy, {"gaid": idx + 1})
+            for idx, (energy, atoms) in enumerate(entries)
+        ],
+    )
 
 
 class TestCottonFrameAlignment:
@@ -535,15 +529,15 @@ class TestEndToEndSymmetricBatchInitWithDB:
         # - Pt4: Cs seed (eligible for C2v coset k=2) + C2v butterfly (centered)
         # - Pt7: genuinely wrong C1 seed (must be discarded!)
         # - Pt8: 1 C1 wrong-symmetry (discarded) + 1 near-C2v (rescued!)
-        _write_minima_db(
+        _write_seed_db(
             tmp_path / "Pt2_searches" / "minima.db",
             [(-3.0, Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.50, 0.0, 0.0]]))],
         )
-        _write_minima_db(
+        _write_seed_db(
             tmp_path / "Pt4_searches" / "minima.db",
             [(-8.0, _cs_pt4()), (-7.5, _c2v_pt4_butterfly())],
         )
-        _write_minima_db(
+        _write_seed_db(
             tmp_path / "Pt7_searches" / "minima.db",
             [(-15.0, _asymmetric_c1_pt(7))],
         )
@@ -569,7 +563,7 @@ class TestEndToEndSymmetricBatchInitWithDB:
             )
         )
         assert analyze_cluster_symmetry(near_c2v_pt8, tol=1e-3).point_group == "C1"
-        _write_minima_db(
+        _write_seed_db(
             tmp_path / "Pt8_searches" / "minima.db",
             [
                 (-19.0, _asymmetric_c1_pt(8, seed=31)),

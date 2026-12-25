@@ -11,6 +11,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
 from scgo.exceptions import SCGOConfigurationError, SCGORuntimeError
+from scgo.metadata.atoms import pop_tags
 from scgo.utils.cuda import release_gpu_memory
 
 
@@ -34,10 +35,7 @@ def prepare_hessian_atoms(calc: Calculator, atoms: Atoms | None) -> Atoms | None
 
 def clear_non_finite_energy_tags(atoms: Atoms) -> None:
     """Remove any stale ``non_finite_energy`` tag from ``atoms.info`` and ``key_value_pairs``."""
-    atoms.info.pop("non_finite_energy", None)
-    kvp = atoms.info.get("key_value_pairs")
-    if isinstance(kvp, dict):
-        kvp.pop("non_finite_energy", None)
+    pop_tags(atoms, "non_finite_energy")
 
 
 def cleanup_analytical_hessian(

@@ -18,7 +18,6 @@ from scgo.exceptions import (
 )
 from scgo.initialization.atomic_radii import (
     covalent_radii_array,
-    get_covalent_radius,
     pair_vdw_threshold,
 )
 from scgo.initialization.geometry_helpers import (
@@ -46,7 +45,7 @@ from scgo.system_types.connectivity_factor import (
 )
 from scgo.system_types.policy import SYSTEM_TYPE_POLICIES, SystemPolicy, SystemType
 from scgo.system_types.structure_validation import StructureValidationPolicy
-from scgo.utils.cache import BoundedLRUCache
+from scgo.utils.cache import BoundedLRUCache, atoms_geometry_cache_key
 from scgo.utils.combine_atoms import slab_surface_extreme
 from scgo.utils.geometry_math import (
     expand_periodic_images,
@@ -118,6 +117,29 @@ def _policy_from_tag(atoms: Atoms) -> SystemPolicy | None:
     )
 
 
+def _require_stored_n_slab(atoms: Atoms, policy: SystemPolicy) -> int:
+    """Validate and return stored ``n_slab_atoms`` (0 for non-surface policies)."""
+    n_slab_raw = get_tag(atoms, "n_slab_atoms", None)
+    if n_slab_raw is not None and int(n_slab_raw) < 0:
+        raise SCGOValidationError(
+            f"n_slab_atoms must be non-negative in metadata (got {int(n_slab_raw)})"
+        )
+    if not policy.uses_surface:
+        return 0
+    n_slab = int(n_slab_raw or 0)
+    if n_slab <= 0:
+        raise SCGOValidationError(
+            f"{policy.system_type} structures require n_slab_atoms > 0 in metadata "
+            f"(got {n_slab})"
+        )
+    if len(atoms) < n_slab:
+        raise SCGOValidationError(
+            "Slab metadata expects at least "
+            f"{n_slab} atoms (n_slab_atoms), got len(atoms)={len(atoms)}"
+        )
+    return n_slab
+
+
 def validate_stored_slab_adsorbate_metadata(atoms: Atoms) -> None:
     """If GA slab metadata is present, verify the atom list still matches it.
 
@@ -127,16 +149,7 @@ def validate_stored_slab_adsorbate_metadata(atoms: Atoms) -> None:
     policy = _policy_from_tag(atoms)
     if policy is None or not policy.uses_surface:
         return
-    n_meta = int(get_tag(atoms, "n_slab_atoms", 0) or 0)
-    if n_meta <= 0:
-        raise SCGOValidationError(
-            "surface_* structures require n_slab_atoms > 0 in metadata"
-        )
-    if len(atoms) < n_meta:
-        raise SCGOValidationError(
-            "Slab metadata expects at least "
-            f"{n_meta} atoms (n_slab_atoms), got len(atoms)={len(atoms)}"
-        )
+    n_meta = _require_stored_n_slab(atoms, policy)
     js = get_tag(atoms, "slab_chemical_symbols_json", None)
     if js is None:
         return
@@ -158,7 +171,6 @@ def validate_stored_mobile_partition_metadata(atoms: Atoms) -> None:
     policy = _policy_from_tag(atoms)
     if policy is None or not policy.has_adsorbate:
         return
-    st = policy.system_type
     n_core = int(get_tag(atoms, "n_core_atoms", 0) or 0)
     n_ads = int(get_tag(atoms, "n_adsorbate_fragment_atoms", 0) or 0)
     if n_core < 0 or n_ads < 0:
@@ -166,25 +178,7 @@ def validate_stored_mobile_partition_metadata(atoms: Atoms) -> None:
             "Mobile partition metadata counts must be non-negative: "
             f"n_core_atoms={n_core}, n_adsorbate_fragment_atoms={n_ads}"
         )
-    is_surface = policy.uses_surface
-    n_slab_raw = get_tag(atoms, "n_slab_atoms", None)
-    if n_slab_raw is not None and int(n_slab_raw) < 0:
-        raise SCGOValidationError(
-            f"n_slab_atoms must be non-negative in metadata (got {int(n_slab_raw)})"
-        )
-    if is_surface:
-        n_slab = int(n_slab_raw or 0)
-        if n_slab <= 0:
-            raise SCGOValidationError(
-                f"{st} structures require n_slab_atoms > 0 in metadata (got {n_slab})"
-            )
-        if len(atoms) < n_slab:
-            raise SCGOValidationError(
-                "Slab metadata expects at least "
-                f"{n_slab} atoms (n_slab_atoms), got len(atoms)={len(atoms)}"
-            )
-    else:
-        n_slab = 0
+    n_slab = _require_stored_n_slab(atoms, policy)
     if n_core == 0 and n_ads == 0:
         return
     mobile = atoms.get_chemical_symbols()[n_slab:]
@@ -277,14 +271,10 @@ def _mobile_indices_touch_slab(
     positions = combined.get_positions()
     mob_pos = positions[mobile_indices]
     slab_pos = positions[slab_indices]
-    r_mobile = np.array(
-        [get_covalent_radius(symbols[i]) for i in mobile_indices], dtype=float
-    )
-    r_slab = np.array(
-        [get_covalent_radius(symbols[j]) for j in slab_indices], dtype=float
-    )
     sym_mobile = [symbols[i] for i in mobile_indices]
     sym_slab = [symbols[j] for j in slab_indices]
+    r_mobile = covalent_radii_array(sym_mobile)
+    r_slab = covalent_radii_array(sym_slab)
     cf = normalize_connectivity_factor(connectivity_factor)
     stack_cut = (
         float(stacking_cutoff_a)
@@ -417,10 +407,7 @@ def _detect_vdw_layered_slab(
     cf = normalize_connectivity_factor(connectivity_factor)
     resolved_thresh = resolve_layer_cluster_threshold(layer_cluster_threshold_ang)
     cache_key = (
-        slab.get_positions().tobytes(),
-        slab.get_atomic_numbers().tobytes(),
-        np.asarray(slab.cell, dtype=float).tobytes(),
-        tuple(bool(p) for p in slab.pbc),
+        atoms_geometry_cache_key(slab),
         int(surface_normal_axis),
         cf,
         bool(use_mic),
@@ -490,7 +477,6 @@ def resolve_slab_stacking_cutoff(
     use_mic: bool,
     mobile_symbols: Iterable[str] | None = None,
     adsorption_height_min: float | None = None,
-    adsorption_height_max: float | None = None,
     is_vdw_layered: bool | None = None,
     vdw_interlayer_min_d: float | None = None,
     top_symbols: Iterable[str] | None = None,
@@ -507,7 +493,6 @@ def resolve_slab_stacking_cutoff(
     2. Explicit ``adsorption_height_min`` exceeds the covalent bond ceiling
        between the top slab layer and ``mobile_symbols``.
     """
-    _ = adsorption_height_max
     n_slab = len(slab)
     if n_slab == 0:
         return None
@@ -779,6 +764,8 @@ def validate_supported_cluster_deposit(
     validation: StructureValidationPolicy | None = None,
     slab_stacking_cutoff_a: float | None = None,
     layer_cluster_threshold_ang: float | str | None = "auto",
+    precomputed_top_slab_idx: Sequence[int] | None = None,
+    skip_mobile_self_clash: bool = False,
 ) -> tuple[bool, str]:
     """Validate a combined slab + supported mobile cluster (full cluster, not the fragment only).
 
@@ -850,16 +837,17 @@ def validate_supported_cluster_deposit(
     if n_core_eff < 0 or n_core_eff > n_ads:
         return False, f"Invalid n_core_mobile={n_core_mobile} for mobile len={n_ads}"
 
-    ok, err = validate_cluster_structure(
-        mobile,
-        min_distance_factor,
-        connectivity_factor,
-        check_clashes=True,
-        check_connectivity=False,
-        use_mic=use_mic,
-    )
-    if not ok:
-        return False, f"Mobile-region validation failed: {err}"
+    if not skip_mobile_self_clash:
+        ok, err = validate_cluster_structure(
+            mobile,
+            min_distance_factor,
+            connectivity_factor,
+            check_clashes=True,
+            check_connectivity=False,
+            use_mic=use_mic,
+        )
+        if not ok:
+            return False, f"Mobile-region validation failed: {err}"
 
     slab = combined[:n_slab]
     slab_top = slab_surface_extreme(slab, surface_normal_axis)
@@ -868,11 +856,15 @@ def validate_supported_cluster_deposit(
     axis_coord = ads_coords[:, surface_normal_axis]
 
     # Local nearest-neighbor slab surface height z_local(x_i, y_i) + mobile-vs-slab steric clash check
-    top_slab_idx = _slab_surface_layer_indices(
-        combined,
-        n_slab,
-        surface_normal_axis=surface_normal_axis,
-        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+    top_slab_idx = (
+        list(precomputed_top_slab_idx)
+        if precomputed_top_slab_idx is not None
+        else _slab_surface_layer_indices(
+            combined,
+            n_slab,
+            surface_normal_axis=surface_normal_axis,
+            layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        )
     )
     cell_arr = np.asarray(combined.cell, dtype=float)
     pbc_arr = np.asarray(combined.pbc, dtype=bool)
@@ -910,9 +902,9 @@ def validate_supported_cluster_deposit(
     clash_factor = min(
         effective_clash_factor(min_distance_factor), _STERIC_FUSION_FLOOR
     )
-    all_syms = combined.get_chemical_symbols()
-    r_mob = np.array([get_covalent_radius(s) for s in all_syms[n_slab:]], dtype=float)
-    r_slb = np.array([get_covalent_radius(s) for s in all_syms[:n_slab]], dtype=float)
+    all_radii = covalent_radii_array(combined.get_chemical_symbols())
+    r_mob = all_radii[n_slab:]
+    r_slb = all_radii[:n_slab]
     d_3d = pairwise_distances(
         ads_coords,
         slab_pos,

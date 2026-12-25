@@ -10,7 +10,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.algorithms.ga_operators import (
     create_mutation_operators,
@@ -22,18 +21,18 @@ from scgo.utils.mutation_weights import (
     calculate_system_type_weights,
     get_adaptive_mutation_config,
 )
+from tests.helpers import build_pt111_slab
 
 _OH = {
     "core_symbols": ["Pt", "Pt", "Pt"],
     "adsorbate_symbols": ["O", "H"],
     "adsorbate_fragment_lengths": [2],
 }
+_SLAB_SIZE = (2, 2, 3)
 
 
 def _slab():
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0)
-    slab.center(vacuum=4.0, axis=2)
-    return slab
+    return build_pt111_slab(size=_SLAB_SIZE, vacuum=8.0, orthogonal=False)
 
 
 def _template(comp, slab=None):

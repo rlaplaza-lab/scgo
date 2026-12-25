@@ -27,7 +27,6 @@ Explicit user knobs always win: ``comparator_component_weights`` /
 
 from __future__ import annotations
 
-import numbers
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -54,6 +53,7 @@ from scgo.utils.comparators import (
     resolve_pair_cor_max,
 )
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import validate_int_bounds
 
 __all__ = [
     "ResolvedUniquenessGeometry",
@@ -146,20 +146,13 @@ def _validate_counts(
             f"counts must be a 2-tuple (n_deposit, n_adsorbate), got {counts!r}."
         )
     raw_dep, raw_ads = counts
-    if (
-        isinstance(raw_dep, bool)
-        or isinstance(raw_ads, bool)
-        or not isinstance(raw_dep, numbers.Integral)
-        or not isinstance(raw_ads, numbers.Integral)
-    ):
+    try:
+        dep_int = validate_int_bounds("counts[0]", raw_dep, min_val=0)
+        ads_int = validate_int_bounds("counts[1]", raw_ads, min_val=0)
+    except SCGOValidationError as exc:
         raise SCGOValidationError(
             f"counts must contain non-negative ints, got {counts!r}."
-        )
-    dep_int, ads_int = int(raw_dep), int(raw_ads)
-    if dep_int < 0 or ads_int < 0:
-        raise SCGOValidationError(
-            f"counts entries must be non-negative, got {counts!r}."
-        )
+        ) from exc
     if not get_system_policy(system_type).has_adsorbate and ads_int != 0:
         raise SCGOValidationError(
             f"system_type={system_type!r} does not have adsorbates; "

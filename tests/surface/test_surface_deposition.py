@@ -8,13 +8,13 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111
-from ase.data import atomic_numbers
+from ase.geometry import find_mic
 from numpy.random import default_rng
 
 from scgo.algorithms.ga_operators import create_ga_pairing
 from scgo.ase_ga_patches.cutandsplicepairing import DualCutAndSplicePairing
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin_from_zs, get_covalent_radius
+from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CONNECTIVITY_FACTOR,
@@ -32,15 +32,13 @@ from scgo.surface.deposition import (
     slab_surface_extreme,
     unwrap_core_for_hull_sites,
 )
-from scgo.surface.presets import make_graphene_surface_config
+from scgo.surface.presets import (
+    make_graphene_surface_config,
+    make_n_doped_graphite_surface_config,
+)
 from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition
-from tests.helpers import build_pt111_slab
-
-
-@pytest.fixture
-def pt_slab() -> Atoms:
-    return build_pt111_slab()
+from tests.helpers import blmin_for_atoms, make_pt111_surface_config
 
 
 def _build_surface_template(slab: Atoms, composition: list[str]) -> Atoms:
@@ -54,50 +52,39 @@ def _build_surface_template(slab: Atoms, composition: list[str]) -> Atoms:
     )
 
 
-def _build_surface_blmin(slab: Atoms, composition: list[str]) -> dict:
-    zs = list(slab.get_atomic_numbers()) + [atomic_numbers[s] for s in composition]
-    return build_blmin_from_zs(zs, ratio=0.7)
+def test_slab_surface_extreme(pt_slab_small: Atoms) -> None:
+    zmax = slab_surface_extreme(pt_slab_small, 2, upper=True)
+    assert zmax == pytest.approx(np.max(pt_slab_small.get_positions()[:, 2]))
 
 
-def _surface_config(slab: Atoms, *, max_placement_attempts: int) -> SurfaceSystemConfig:
-    return SurfaceSystemConfig(
-        slab=slab,
+def test_create_deposited_cluster_len_and_order() -> None:
+    composition = ["Pt", "Pt"]
+    cfg = make_pt111_surface_config(
         adsorption_height_min=1.0,
         adsorption_height_max=2.5,
-        max_placement_attempts=max_placement_attempts,
+        max_placement_attempts=500,
     )
-
-
-def test_slab_surface_extreme(pt_slab: Atoms) -> None:
-    zmax = slab_surface_extreme(pt_slab, 2, upper=True)
-    assert zmax == pytest.approx(np.max(pt_slab.get_positions()[:, 2]))
-
-
-def test_create_deposited_cluster_len_and_order(pt_slab: Atoms) -> None:
-    composition = ["Pt", "Pt"]
-    n_slab = len(pt_slab)
-    blmin = _build_surface_blmin(pt_slab, composition)
-    cfg = _surface_config(pt_slab, max_placement_attempts=500)
+    slab = cfg.slab
+    n_slab = len(slab)
+    blmin = blmin_for_atoms(slab)
     rng = default_rng(12345)
-    ads_sys = create_deposited_cluster(composition, pt_slab, blmin, rng, cfg)
+    ads_sys = create_deposited_cluster(composition, slab, blmin, rng, cfg)
     assert ads_sys is not None
     assert len(ads_sys) == n_slab + len(composition)
     # Adsorbate atoms should lie above the slab top along z
-    z_top_slab = slab_surface_extreme(pt_slab, 2, upper=True)
+    z_top_slab = slab_surface_extreme(slab, 2, upper=True)
     ads_pos = ads_sys.get_positions()[n_slab:]
     assert np.min(ads_pos[:, 2]) > z_top_slab - 0.1
 
 
-def test_place_cluster_above_slab_samples_the_configured_height_range(
-    pt_slab: Atoms,
-) -> None:
+def test_place_cluster_above_slab_samples_the_configured_height_range() -> None:
     """Height is uniform on the covalent window intersected with the user band."""
-    cfg = SurfaceSystemConfig(
-        slab=pt_slab,
+    cfg = make_pt111_surface_config(
         adsorption_height_min=1.0,
         adsorption_height_max=3.0,
         max_placement_attempts=50,
     )
+    pt_slab = cfg.slab
     r_pt = get_covalent_radius("Pt")
     covalent_sum = 2.0 * r_pt
     assert cfg.adsorption_height_min is not None
@@ -136,25 +123,32 @@ def test_place_cluster_above_slab_samples_the_configured_height_range(
     assert max(gaps) - min(gaps) > 0.4
 
 
-def test_create_ga_pairing_surface_requires_matching_template(pt_slab: Atoms) -> None:
+def test_create_ga_pairing_surface_requires_matching_template(
+    pt_slab_small: Atoms,
+) -> None:
     composition = ["Pt"]
-    n_slab = len(pt_slab)
-    wrong = Atoms("Pt", positions=[[0, 0, 0]], cell=pt_slab.cell, pbc=pt_slab.pbc)
+    n_slab = len(pt_slab_small)
+    wrong = Atoms(
+        "Pt",
+        positions=[[0, 0, 0]],
+        cell=pt_slab_small.cell,
+        pbc=pt_slab_small.pbc,
+    )
     with pytest.raises(SCGOValidationError, match="surface GA"):
         create_ga_pairing(
             wrong,
             len(composition),
             default_rng(0),
-            slab_atoms=pt_slab,
+            slab_atoms=pt_slab_small,
             system_type="surface_cluster",
         )
 
-    tmpl = _build_surface_template(pt_slab, composition)
+    tmpl = _build_surface_template(pt_slab_small, composition)
     pairing = create_ga_pairing(
         tmpl,
         len(composition),
         default_rng(0),
-        slab_atoms=pt_slab,
+        slab_atoms=pt_slab_small,
         system_type="surface_cluster",
     )
     assert isinstance(pairing, FragmentThenStructuralPairing)
@@ -170,11 +164,15 @@ def test_adsorption_energy_sign() -> None:
 
 def test_create_deposited_cluster_batch_threaded_is_seed_deterministic(
     monkeypatch: pytest.MonkeyPatch,
-    pt_slab: Atoms,
 ) -> None:
     composition = ["Pt", "Pt"]
-    blmin = _build_surface_blmin(pt_slab, composition)
-    cfg = _surface_config(pt_slab, max_placement_attempts=50)
+    cfg = make_pt111_surface_config(
+        adsorption_height_min=1.0,
+        adsorption_height_max=2.5,
+        max_placement_attempts=50,
+    )
+    pt_slab = cfg.slab
+    blmin = blmin_for_atoms(pt_slab)
 
     def _fake_create_deposited_cluster(
         composition: list[str],
@@ -222,12 +220,17 @@ def test_create_deposited_cluster_batch_threaded_is_seed_deterministic(
     assert marks1 == marks2
 
 
-def _two_oh_setup(
-    pt_slab: Atoms,
-) -> tuple[list[str], dict, SurfaceSystemConfig, AdsorbateDefinition, list[Atoms]]:
+def _two_oh_setup() -> tuple[
+    list[str], Atoms, dict, SurfaceSystemConfig, AdsorbateDefinition, list[Atoms]
+]:
     composition = ["Pt", "Pt", "Pt", "Pt", "Pt", "O", "H", "O", "H"]
-    blmin = _build_surface_blmin(pt_slab, composition)
-    cfg = _surface_config(pt_slab, max_placement_attempts=500)
+    cfg = make_pt111_surface_config(
+        adsorption_height_min=1.0,
+        adsorption_height_max=2.5,
+        max_placement_attempts=500,
+    )
+    slab = cfg.slab
+    blmin = blmin_for_atoms(slab + Atoms(composition))
     adsorbate_definition = AdsorbateDefinition(
         core_symbols=["Pt", "Pt", "Pt", "Pt", "Pt"],
         adsorbate_symbols=["O", "H", "O", "H"],
@@ -245,14 +248,14 @@ def _two_oh_setup(
         cell=[10, 10, 10],
         pbc=False,
     )
-    return composition, blmin, cfg, adsorbate_definition, [oh1, oh2]
+    return composition, slab, blmin, cfg, adsorbate_definition, [oh1, oh2]
 
 
-def test_create_deposited_cluster_preserves_adsorbate_symbol_order_with_two_oh(
-    pt_slab: Atoms,
-) -> None:
+def test_create_deposited_cluster_preserves_adsorbate_symbol_order_with_two_oh() -> (
+    None
+):
+    composition, pt_slab, blmin, cfg, ads_def, templates = _two_oh_setup()
     n_slab = len(pt_slab)
-    composition, blmin, cfg, ads_def, templates = _two_oh_setup(pt_slab)
     ads_sys = create_deposited_cluster(
         composition,
         pt_slab,
@@ -266,11 +269,11 @@ def test_create_deposited_cluster_preserves_adsorbate_symbol_order_with_two_oh(
     assert ads_sys.get_chemical_symbols()[n_slab:] == composition
 
 
-def test_create_deposited_cluster_batch_preserves_adsorbate_symbol_order_with_two_oh(
-    pt_slab: Atoms,
-) -> None:
+def test_create_deposited_cluster_batch_preserves_adsorbate_symbol_order_with_two_oh() -> (
+    None
+):
+    composition, pt_slab, blmin, cfg, ads_def, templates = _two_oh_setup()
     n_slab = len(pt_slab)
-    composition, blmin, cfg, ads_def, templates = _two_oh_setup(pt_slab)
     batch = create_deposited_cluster_batch(
         composition,
         pt_slab,
@@ -288,12 +291,17 @@ def test_create_deposited_cluster_batch_preserves_adsorbate_symbol_order_with_tw
 
 
 def test_parallel_batch_updates_shared_site_counts(
-    monkeypatch: pytest.MonkeyPatch, pt_slab: Atoms
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Parallel workers receive a read-only snapshot; main thread updates counts."""
     composition = ["Pt"]
-    blmin = _build_surface_blmin(pt_slab, composition)
-    cfg = _surface_config(pt_slab, max_placement_attempts=20)
+    cfg = make_pt111_surface_config(
+        adsorption_height_min=1.0,
+        adsorption_height_max=2.5,
+        max_placement_attempts=20,
+    )
+    pt_slab = cfg.slab
+    blmin = blmin_for_atoms(pt_slab)
     site_counts = {"vertex": 0, "edge": 0, "facet": 0}
     call_count = {"n": 0}
 
@@ -328,12 +336,17 @@ def test_parallel_batch_updates_shared_site_counts(
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
 def test_create_deposited_cluster_batch_bounds_outer_retries(
-    monkeypatch: pytest.MonkeyPatch, pt_slab: Atoms, n_jobs: int
+    monkeypatch: pytest.MonkeyPatch, n_jobs: int
 ) -> None:
     """Outer retries must stay bounded (no max_placement_attempts**2 blowup)."""
     composition = ["Pt"]
-    blmin = _build_surface_blmin(pt_slab, composition)
-    cfg = _surface_config(pt_slab, max_placement_attempts=500)
+    cfg = make_pt111_surface_config(
+        adsorption_height_min=1.0,
+        adsorption_height_max=2.5,
+        max_placement_attempts=500,
+    )
+    pt_slab = cfg.slab
+    blmin = blmin_for_atoms(pt_slab)
     calls = {"n": 0}
 
     def _always_fail(*_args: Any, **_kwargs: Any) -> None:
@@ -358,15 +371,15 @@ def test_create_deposited_cluster_batch_bounds_outer_retries(
 
 
 def test_connectivity_factor_propagates_to_ca_when_ca_omitted(
-    monkeypatch: pytest.MonkeyPatch, pt_slab: Atoms
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When cluster_adsorbate_config is omitted, surface connectivity_factor propagates."""
     custom_cf = 1.45
-    cfg = SurfaceSystemConfig(
-        slab=pt_slab,
+    cfg = make_pt111_surface_config(
         max_placement_attempts=1,
         structure_connectivity_factor=custom_cf,
     )
+    pt_slab = cfg.slab
     ads_def = AdsorbateDefinition(
         core_symbols=["Pt", "Pt"],
         adsorbate_symbols=["O", "H"],
@@ -386,7 +399,7 @@ def test_connectivity_factor_propagates_to_ca_when_ca_omitted(
         return None
 
     monkeypatch.setattr(deposition_module, "place_fragments_on_core", _spy_place)
-    blmin = _build_surface_blmin(pt_slab, ["Pt", "Pt", "O", "H"])
+    blmin = blmin_for_atoms(pt_slab + Atoms(["Pt", "Pt", "O", "H"]))
     assert (
         create_deposited_cluster(
             ["Pt", "Pt", "O", "H"],
@@ -481,7 +494,7 @@ def test_adsorbate_only_physisorption_height_and_site_counts() -> None:
     placed = create_deposited_cluster(
         ["C", "O"],
         slab,
-        _build_surface_blmin(slab, ["C", "O"]),
+        blmin_for_atoms(slab + co),
         default_rng(7),
         cfg,
         adsorbate_definition=ads_def,
@@ -500,9 +513,10 @@ def test_adsorbate_only_physisorption_height_and_site_counts() -> None:
     assert sum(counts.values()) == 1
 
 
-def test_multi_fragment_co_n2_skips_intra_fragment_self_clash(pt_slab: Atoms) -> None:
+def test_multi_fragment_co_n2_skips_intra_fragment_self_clash() -> None:
     """Short intra-fragment triple bonds (CO/N2) are exempted from mobile self-clash."""
-    cfg = SurfaceSystemConfig(slab=pt_slab, max_placement_attempts=60)
+    cfg = make_pt111_surface_config(max_placement_attempts=60)
+    pt_slab = cfg.slab
     n2 = Atoms("N2", positions=[[0, 0, 0], [0, 0, 1.10]])
     ads_def = AdsorbateDefinition(
         core_symbols=[],
@@ -510,9 +524,7 @@ def test_multi_fragment_co_n2_skips_intra_fragment_self_clash(pt_slab: Atoms) ->
         adsorbate_fragment_lengths=[2, 2],
         fragment_anchor_index=0,
     )
-    blmin = build_blmin_from_zs(
-        list(pt_slab.get_atomic_numbers()) + [7] * 4, ratio=0.90
-    )
+    blmin = blmin_for_atoms(pt_slab + n2, ratio=0.90)
     placed = create_deposited_cluster(
         ["N"] * 4,
         pt_slab,
@@ -525,3 +537,75 @@ def test_multi_fragment_co_n2_skips_intra_fragment_self_clash(pt_slab: Atoms) ->
         verbosity=0,
     )
     assert placed is not None and len(placed) == len(pt_slab) + 4
+
+
+def test_n_doped_graphite_defect_bias_hits_dopant_near_100_percent() -> None:
+    """N-doped graphite with defect_bias_probability=1.0 targets N dopant via excess weights."""
+    cfg = make_n_doped_graphite_surface_config(
+        slab_layers=2,
+        slab_repeat_xy=3,
+        n_dopants=1,
+        seed=0,
+        defect_bias_probability=1.0,
+    )
+    slab = cfg.slab
+    n_idx = [i for i, s in enumerate(slab.get_chemical_symbols()) if s == "N"]
+    assert len(n_idx) == 1
+    n_pos = slab.get_positions()[n_idx[0]]
+    slab_top = slab_surface_extreme(slab, 2, upper=True)
+    slab_ctx = _build_slab_deposition_context(slab, axis=2, config=cfg)
+    rng = default_rng(42)
+
+    hits = 0
+    trials = 25
+    for _ in range(trials):
+        placed = _try_place_cluster_above_slab(
+            cluster_positions=np.zeros((1, 3), dtype=float),
+            slab=slab,
+            slab_top=slab_top,
+            axis=2,
+            rng=rng,
+            config=cfg,
+            cluster_atomic_numbers=np.array([78], dtype=int),
+            slab_context=slab_ctx,
+        )
+        assert placed is not None
+        delta, _ = find_mic(placed[0] - n_pos, slab.cell, slab.pbc)
+        if float(np.linalg.norm(delta[:2])) < 0.5:
+            hits += 1
+    assert hits == trials
+
+
+def test_ray_cast_drop_interval_respects_custom_stricter_blmin() -> None:
+    """Custom stricter blmin raises dz_floor above the default 0.7 steric clearance."""
+    cfg = make_pt111_surface_config()
+    slab = cfg.slab
+    slab_ctx = _build_slab_deposition_context(slab, axis=2, config=cfg)
+    top_pos = slab.get_positions()[list(slab_ctx.top_idx)]
+    slab_top = float(top_pos[:, 2].max())
+    pt_xy = top_pos[0, :2]
+    base_pos = np.array([[pt_xy[0], pt_xy[1], slab_top]])
+    pt_radii = np.array([get_covalent_radius("Pt")], dtype=float)
+
+    floor_default, _ = _ray_cast_drop_interval(
+        base_pos, ["Pt"], pt_radii, slab, slab_top, axis=2, slab_context=slab_ctx
+    )
+    strict_blmin = {(78, 78): 2.55}
+    floor_strict, _ = _ray_cast_drop_interval(
+        base_pos,
+        ["Pt"],
+        pt_radii,
+        slab,
+        slab_top,
+        axis=2,
+        slab_context=slab_ctx,
+        blmin=strict_blmin,
+    )
+    assert floor_strict >= 2.55 - 1e-9
+    assert floor_strict > floor_default + 0.4
+
+
+def test_surface_system_config_rejects_invalid_init_mode() -> None:
+    """SurfaceSystemConfig validates init_mode against supported initialization modes."""
+    with pytest.raises(SCGOValidationError, match="init_mode"):
+        make_pt111_surface_config(init_mode="not_a_mode")

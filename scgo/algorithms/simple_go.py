@@ -24,6 +24,7 @@ from scgo.algorithms.search_context import (
     kill_candidate_if_present,
     open_search_db,
     resolve_auto_relax_budget,
+    resolve_exact_point_group,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
@@ -42,13 +43,13 @@ from scgo.symmetry.constraints import (
     attach_point_group_constraint,
     strip_point_group_constraints,
 )
-from scgo.symmetry.policy import enforce_exact_symmetry, normalize_point_group
 from scgo.system_types import (
     AdsorbateDefinition,
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
     SystemType,
+    uses_surface,
     validate_minimum_structure,
 )
 from scgo.utils.geometry_math import random_unit_vector
@@ -211,11 +212,7 @@ def simple_go(
                 "Coincident atoms in starting geometry: applied a random "
                 "symmetry-breaking displacement before relaxation"
             )
-        exact_pg = (
-            normalize_point_group(target_point_group)
-            if enforce_exact_symmetry(system_type)
-            else None
-        )
+        exact_pg = resolve_exact_point_group(system_type, target_point_group)
         if exact_pg is not None:
             try:
                 attach_point_group_constraint(
@@ -237,6 +234,7 @@ def simple_go(
                     run_id=run_id,
                     ga_eligible_default=True,
                 )
+        surface_mode = uses_surface(system_type)
         try:
             energy = perform_local_relaxation(
                 a_optimized,
@@ -244,6 +242,9 @@ def simple_go(
                 optimizer,
                 fmax,
                 niter_local_relaxation,
+                center_after_relax=not surface_mode,
+                surface_mode=surface_mode,
+                n_slab=n_slab or 0,
                 assign_penalty_on_non_finite=False,
                 **relaxation_kwargs,
             )

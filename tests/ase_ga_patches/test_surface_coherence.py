@@ -15,12 +15,7 @@ from typing import Any
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
-from ase_ga.utilities import (
-    atoms_too_close_two_sets,
-    closest_distances_generator,
-    get_all_atom_types,
-)
+from ase_ga.utilities import atoms_too_close_two_sets
 
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
 from scgo.ase_ga_patches.mutations import (
@@ -32,6 +27,7 @@ from scgo.ase_ga_patches.mutations import (
     RattleMutation,
     RotationalMutation,
 )
+from tests.helpers import blmin_for_atoms, build_pt111_slab
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -46,8 +42,7 @@ def _make_surface_system(
     Returns (combined, slab, n_slab, n_top, blmin).
     """
     rng = np.random.default_rng(seed)
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0, orthogonal=True)
-    slab.pbc = True
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=8.0)
     n_slab = len(slab)
 
     # Place Cu adsorbate atoms well above the slab
@@ -66,11 +61,7 @@ def _make_surface_system(
         pbc=slab.pbc,
     )
     combined = slab + adsorbate
-    n_top = n_adsorbate
-
-    all_types = get_all_atom_types(combined, range(n_slab, len(combined)))
-    blmin = closest_distances_generator(all_types, ratio_of_covalent_radii=0.5)
-    return combined, slab, n_slab, n_top, blmin
+    return combined, slab, n_slab, n_adsorbate, blmin_for_atoms(combined, ratio=0.5)
 
 
 def _make_gas_phase_cluster(seed: int = 0) -> tuple[Atoms, dict[Any, float]]:
@@ -96,9 +87,7 @@ def _make_gas_phase_cluster(seed: int = 0) -> tuple[Atoms, dict[Any, float]]:
     atoms = Atoms("Pt4", positions=base_positions + perturbation)
     atoms.set_cell([10, 10, 10])
     atoms.set_pbc(False)
-    all_types = get_all_atom_types(atoms, range(len(atoms)))
-    blmin = closest_distances_generator(all_types, ratio_of_covalent_radii=0.7)
-    return atoms, blmin
+    return atoms, blmin_for_atoms(atoms, ratio=0.7)
 
 
 # ---------------------------------------------------------------------------
@@ -113,127 +102,81 @@ class TestSlabPositionsPreserved:
         return _make_surface_system(n_adsorbate=3, seed=42)
 
     @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_rattle_preserves_slab(
+    @pytest.mark.parametrize(
+        ("op_cls", "kwargs", "max_attempts", "tagged_rot"),
+        [
+            pytest.param(
+                RattleMutation,
+                {"rattle_strength": 0.8, "rattle_prop": 0.6, "test_dist_to_slab": True},
+                None,
+                False,
+                id="rattle",
+            ),
+            pytest.param(
+                AnisotropicRattleMutation,
+                {"test_dist_to_slab": True},
+                None,
+                False,
+                id="anisotropic",
+            ),
+            pytest.param(MirrorMutation, {}, None, False, id="mirror"),
+            pytest.param(
+                RotationalMutation,
+                {"fraction": 1.0, "min_angle": 0.5, "test_dist_to_slab": True},
+                None,
+                True,
+                id="rotational",
+            ),
+            pytest.param(
+                FlatteningMutation,
+                {"thickness_factor": 1.0, "test_dist_to_slab": True},
+                2,
+                False,
+                id="flattening",
+            ),
+            pytest.param(
+                BreathingMutation,
+                {"scale_min": 0.85, "scale_max": 1.15, "test_dist_to_slab": True},
+                5,
+                False,
+                id="breathing",
+            ),
+            pytest.param(
+                InPlaneSlideMutation,
+                {"surface_normal_axis": 2, "max_displacement": 1.0},
+                12,
+                False,
+                id="in_plane_slide",
+            ),
+        ],
+    )
+    def test_mutation_preserves_slab(
         self,
         surface_system: tuple[Atoms, Atoms, int, int, dict[Any, float]],
         seed: int,
+        op_cls: type,
+        kwargs: dict[str, Any],
+        max_attempts: int | None,
+        tagged_rot: bool,
     ) -> None:
-        combined, slab, n_slab, n_top, blmin = surface_system
-        mut = RattleMutation(
+        if tagged_rot:
+            combined, slab, n_slab, n_top, blmin = _make_surface_system(4, seed + 100)
+            combined.set_tags([0] * n_slab + [1, 1, 2, 2])
+        else:
+            combined, slab, n_slab, n_top, blmin = surface_system
+        mut = op_cls(
             blmin,
-            n_top,
-            rattle_strength=0.8,
-            rattle_prop=0.6,
-            test_dist_to_slab=True,
+            n_top=n_top,
             system_type="surface_cluster",
             rng=np.random.default_rng(seed),
+            **kwargs,
         )
         result = mut.mutate(combined)
         assert result is not None
         assert len(result) == len(combined)
         assert np.allclose(result.positions[:n_slab], slab.positions)
-
-    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_anisotropic_preserves_slab(
-        self,
-        surface_system: tuple[Atoms, Atoms, int, int, dict[Any, float]],
-        seed: int,
-    ) -> None:
-        combined, slab, n_slab, n_top, blmin = surface_system
-        mut = AnisotropicRattleMutation(
-            blmin,
-            n_top,
-            test_dist_to_slab=True,
-            system_type="surface_cluster",
-            rng=np.random.default_rng(seed),
-        )
-        result = mut.mutate(combined)
-        assert result is not None
-        assert len(result) == len(combined)
-        assert np.allclose(result.positions[:n_slab], slab.positions)
-
-    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_mirror_preserves_slab(
-        self,
-        surface_system: tuple[Atoms, Atoms, int, int, dict[Any, float]],
-        seed: int,
-    ) -> None:
-        combined, slab, n_slab, n_top, blmin = surface_system
-        mut = MirrorMutation(
-            blmin,
-            n_top,
-            system_type="surface_cluster",
-            rng=np.random.default_rng(seed),
-        )
-        result = mut.mutate(combined)
-        assert result is not None
-        assert len(result) == len(combined)
-        assert np.allclose(result.positions[:n_slab], slab.positions)
-
-    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_rotational_preserves_slab(self, seed: int) -> None:
-        # Use 2 adsorbate pairs sharing tags to trigger moiety rotation.
-        combined2, slab2, n_slab2, n_top2, blmin2 = _make_surface_system(
-            n_adsorbate=4, seed=seed + 100
-        )
-        tags2 = [0] * n_slab2 + [1, 1, 2, 2]
-        combined2.set_tags(tags2)
-        mut = RotationalMutation(
-            blmin2,
-            system_type="surface_cluster",
-            n_top=n_top2,
-            fraction=1.0,
-            min_angle=0.5,
-            test_dist_to_slab=True,
-            rng=np.random.default_rng(seed),
-        )
-        result = mut.mutate(combined2)
-        assert result is not None
-        assert len(result) == len(combined2)
-        assert np.allclose(result.positions[:n_slab2], slab2.positions)
-
-    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_flattening_preserves_slab(
-        self,
-        surface_system: tuple[Atoms, Atoms, int, int, dict[Any, float]],
-        seed: int,
-    ) -> None:
-        combined, slab, n_slab, n_top, blmin = surface_system
-        mut = FlatteningMutation(
-            blmin,
-            n_top,
-            thickness_factor=1.0,
-            test_dist_to_slab=True,
-            system_type="surface_cluster",
-            rng=np.random.default_rng(seed),
-        )
-        result = mut.mutate(combined)
-        assert result is not None
-        assert len(result) == len(combined)
-        assert np.allclose(result.positions[:n_slab], slab.positions)
-        assert mut.last_attempt_count <= 2
-
-    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_breathing_preserves_slab(
-        self,
-        surface_system: tuple[Atoms, Atoms, int, int, dict[Any, float]],
-        seed: int,
-    ) -> None:
-        combined, slab, n_slab, n_top, blmin = surface_system
-        mut = BreathingMutation(
-            blmin,
-            n_top,
-            scale_min=0.85,
-            scale_max=1.15,
-            test_dist_to_slab=True,
-            system_type="surface_cluster",
-            rng=np.random.default_rng(seed),
-        )
-        result = mut.mutate(combined)
-        assert result is not None
-        assert len(result) == len(combined)
-        assert np.allclose(result.positions[:n_slab], slab.positions)
-        assert mut.last_attempt_count <= 5
+        if max_attempts is not None:
+            assert mut.last_attempt_count <= max_attempts
 
     def test_breathing_rejects_lateral_mic_slab_clash(self) -> None:
         """Keep in-plane PBC for slab–mobile checks (single-atom scale is a no-op)."""
@@ -256,27 +199,6 @@ class TestSlabPositionsPreserved:
             max_inner_attempts=20,
         )
         assert mut.mutate(slab + ads) is None
-
-    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
-    def test_in_plane_slide_preserves_slab(
-        self,
-        surface_system: tuple[Atoms, Atoms, int, int, dict[Any, float]],
-        seed: int,
-    ) -> None:
-        combined, slab, n_slab, n_top, blmin = surface_system
-        mut = InPlaneSlideMutation(
-            blmin,
-            n_top,
-            surface_normal_axis=2,
-            max_displacement=1.0,
-            system_type="surface_cluster",
-            rng=np.random.default_rng(seed),
-        )
-        result = mut.mutate(combined)
-        assert result is not None
-        assert len(result) == len(combined)
-        assert np.allclose(result.positions[:n_slab], slab.positions)
-        assert mut.last_attempt_count <= 12
 
 
 # ---------------------------------------------------------------------------

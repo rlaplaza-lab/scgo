@@ -16,9 +16,9 @@ from scgo.metadata.run_dir import get_run_directories, get_run_id_from_dir
 from scgo.runner_composition import CompositionInput
 from scgo.runner_go import _run_go_trials
 from scgo.runner_params import (
+    _build_campaign_items,
     _default_go_ts_output_path,
     _log_completion,
-    _merge_adsorbate_context_into_params,
     _optimizer_write_timing_json_enabled,
     _prepare_go_ts_preamble,
     _prepare_run_go_ts_context,
@@ -41,6 +41,7 @@ from scgo.system_types import (
     get_system_policy,
     resolve_connectivity_factor,
 )
+from scgo.system_types.policy import validate_system_composition
 from scgo.ts_search import transition_state_run as _ts_run_mod
 from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import configure_logging, get_logger
@@ -64,7 +65,6 @@ from scgo.utils.timing_report import (
     sum_neb_seconds_from_ts_results,
     write_timing_file,
 )
-from scgo.utils.validation import validate_composition
 
 logger = get_logger(__name__)
 
@@ -101,6 +101,9 @@ def _run_go_ts_pipeline(
     timing_filename: str = GO_TS_TIMING_JSON_FILENAME,
     _user_go_params: Mapping[str, Any] | None = None,
     _has_user_go_params: bool = False,
+    _ts_params: Mapping[str, Any] | None = None,
+    _user_ts_params: Mapping[str, Any] | None = None,
+    _ts_base: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run global optimization then transition-state search; return a compact run summary.
 
@@ -115,8 +118,7 @@ def _run_go_ts_pipeline(
     configure_logging(verbosity)
 
     policy = get_system_policy(system_type)
-    allow_empty_comp = policy.slab_is_search_target and not policy.has_adsorbate
-    validate_composition(composition, allow_empty=allow_empty_comp, allow_tuple=False)
+    validate_system_composition(composition, policy)
 
     surface_cfg = (
         go_params.get("surface_config")
@@ -187,12 +189,10 @@ def _run_go_ts_pipeline(
     minima_by_formula = {formula: minima_list}
 
     ts_cluster_cfg_raw = ts_kwargs.get("cluster_adsorbate_config")
-    ts_kwargs_local, write_ts_json = strip_ts_runner_overrides(ts_kwargs)
-
-    connectivity_factor_raw = ts_kwargs_local.pop("connectivity_factor", None)
+    connectivity_factor_raw = ts_kwargs.get("connectivity_factor")
     if connectivity_factor_raw is None:
         connectivity_factor_raw = go_params.get("connectivity_factor")
-    surface_config_ts = ts_kwargs_local.get("surface_config")
+    surface_config_ts = ts_kwargs.get("surface_config")
     if isinstance(surface_config_ts, SurfaceSystemConfig):
         surface_cfg = surface_config_ts
     cluster_cfg = _validate_and_merge_cluster_adsorbate_config(
@@ -206,10 +206,19 @@ def _run_go_ts_pipeline(
     )
 
     log_ts_configuration(
-        ts_kwargs,
-        {**ts_kwargs_local, "connectivity_factor": connectivity_factor},
+        _ts_params if _ts_params is not None else ts_kwargs,
+        {
+            **ts_kwargs,
+            "connectivity_factor": connectivity_factor,
+            "cluster_adsorbate_config": cluster_cfg,
+        },
         verbosity=verbosity,
+        user_params=_user_ts_params,
+        base=_ts_base,
     )
+
+    ts_kwargs_local, write_ts_json = strip_ts_runner_overrides(ts_kwargs)
+    ts_kwargs_local.pop("connectivity_factor", None)
 
     ts_results = _ts_search(
         composition,
@@ -324,6 +333,9 @@ def run_go_ts(
             output_dir=context.output_dir,
             _user_go_params=context.user_go_params,
             _has_user_go_params=True,
+            _ts_params=context.ts_params,
+            _user_ts_params=context.user_ts_params,
+            _ts_base=context.ts_base,
         )
         if log_summary:
             log_go_ts_summary(logger, summary, wall_time_s=perf_counter() - t0)
@@ -358,6 +370,7 @@ def run_go_ts_campaign(
             go_params=go_params,
             ts_params=ts_params,
             seed=seed,
+            verbosity=verbosity,
         )
         st = prepared.system_type
         resolved_surface = prepared.resolved_surface
@@ -373,17 +386,18 @@ def run_go_ts_campaign(
             adsorbates=adsorbates,
             context="run_go_ts_campaign",
         )
+        campaign_items = _build_campaign_items(
+            full_compositions,
+            composition_adsorbate,
+            system_type=st,
+            surface_config=resolved_surface,
+            base_params=go_mat,
+        )
         campaign_root = resolve_campaign_root_from_args(
             output_dir,
             output_root=output_root,
             output_stem=output_stem or "go_ts_campaign",
-            path_key=resolve_run_path_key(
-                full_compositions[0],
-                system_type=st,
-                adsorbate_definition=composition_adsorbate[0][0],
-                surface_config=resolved_surface,
-                params=go_mat,
-            ),
+            path_key=campaign_items[0][3],
             calc_slug=calculator_slug_from_go_params(go_mat),
         )
         if output_dir is None and output_root is None:
@@ -392,39 +406,18 @@ def run_go_ts_campaign(
                 campaign_root,
             )
         user_go_params_copy = dict(go_params) if go_params is not None else None
-        pairs = list(zip(full_compositions, composition_adsorbate, strict=True))
-
-        def _go_ts_local(
-            ads_def: AdsorbateDefinition | None, ads_temp: Any
-        ) -> dict[str, Any]:
-            return _merge_adsorbate_context_into_params(
-                go_mat,
-                adsorbate_definition=ads_def,
-                adsorbate_fragment_template=ads_temp,
-            )
-
-        def _key_fn(
-            _i: int, pair: tuple[list[str], tuple[AdsorbateDefinition | None, Any]]
-        ) -> str:
-            comp, (ads_def, ads_temp) = pair
-            return resolve_run_path_key(
-                comp,
-                system_type=st,
-                adsorbate_definition=ads_def,
-                surface_config=resolved_surface,
-                params=_go_ts_local(ads_def, ads_temp),
-            )
+        user_ts_params_copy = dict(ts_params) if ts_params is not None else None
 
         def _step_fn(
             _i: int,
-            pair: tuple[list[str], tuple[AdsorbateDefinition | None, Any]],
+            item: tuple[list[str], AdsorbateDefinition | None, dict[str, Any], str],
             path_key: str,
         ) -> dict[str, Any]:
-            comp, (ads_def, ads_temp) = pair
+            comp, ads_def, go_local, _ = item
             return _run_go_ts_pipeline(
                 comp,
                 st,
-                go_params=_go_ts_local(ads_def, ads_temp),
+                go_params=go_local,
                 ts_kwargs=ts_kwargs,
                 adsorbate_definition=ads_def,
                 seed=derive_child_seed(rng),
@@ -433,12 +426,15 @@ def run_go_ts_campaign(
                 timing_filename=f"{path_key}_{GO_TS_TIMING_JSON_FILENAME}",
                 _user_go_params=user_go_params_copy,
                 _has_user_go_params=True,
+                _ts_params=prepared.ts_mat,
+                _user_ts_params=user_ts_params_copy,
+                _ts_base=prepared.ts_base,
             )
 
         t0 = perf_counter()
         out: dict[str, dict[str, Any]] = _run_campaign_loop(
-            pairs,
-            key_fn=_key_fn,
+            campaign_items,
+            key_fn=lambda _i, item: item[3],
             step_fn=_step_fn,
             empty_factory=dict,
             campaign_name="run_go_ts_campaign",
@@ -602,46 +598,34 @@ def run_ts_campaign(
         # error isolation instead of re-entering ``_ts_campaign([comp])``.
         out_path = _resolved_path(output_dir)
         rng = ensure_rng(prepared.seed)
-        pairs = list(zip(full_compositions, composition_adsorbate, strict=True))
-
-        def _comp_ts_kwargs(comp_ads_def: AdsorbateDefinition | None) -> dict[str, Any]:
-            return (
-                {**ts_kwargs, "adsorbate_definition": comp_ads_def}
-                if comp_ads_def is not None
-                else ts_kwargs
-            )
-
-        def _key_fn(
-            _i: int, pair: tuple[list[str], tuple[AdsorbateDefinition | None, Any]]
-        ) -> str:
-            comp, (comp_ads_def, _) = pair
-            return resolve_run_path_key(
-                comp,
-                system_type=st,
-                adsorbate_definition=comp_ads_def,
-                surface_config=resolved_surface,
-                params=_comp_ts_kwargs(comp_ads_def),
-            )
+        campaign_items = _build_campaign_items(
+            full_compositions,
+            composition_adsorbate,
+            system_type=st,
+            surface_config=resolved_surface,
+            base_params=ts_kwargs,
+            merge_adsorbate_params=False,
+        )
 
         def _step_fn(
             _i: int,
-            pair: tuple[list[str], tuple[AdsorbateDefinition | None, Any]],
+            item: tuple[list[str], AdsorbateDefinition | None, dict[str, Any], str],
             _key: str,
         ) -> list[dict[str, Any]]:
-            comp, (comp_ads_def, _) = pair
+            comp, _ads_def, comp_kwargs, _ = item
             return _ts_search(
                 comp,
                 output_dir=out_path,
                 seed=derive_child_seed(rng),
                 verbosity=verbosity,
                 system_type=st,
-                **_comp_ts_kwargs(comp_ads_def),
+                **comp_kwargs,
             )
 
         t0 = perf_counter()
         campaign: dict[str, list[dict[str, Any]]] = _run_campaign_loop(
-            pairs,
-            key_fn=_key_fn,
+            campaign_items,
+            key_fn=lambda _i, item: item[3],
             step_fn=_step_fn,
             empty_factory=list,
             campaign_name="run_ts_campaign",

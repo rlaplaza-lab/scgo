@@ -8,7 +8,6 @@ from types import MappingProxyType
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
@@ -21,23 +20,7 @@ from scgo.surface.partition import prepare_slab_search_surface_config
 from scgo.system_types import AdsorbateDefinition
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
 from scgo.utils.comparators import UniquenessSettings, create_geometry_comparator
-
-
-def _layered_slab(n_per_layer: int = 2, n_layers: int = 3) -> Atoms:
-    pos = np.zeros((n_per_layer * n_layers, 3))
-    symbols: list[str] = []
-    for layer in range(n_layers):
-        for j in range(n_per_layer):
-            idx = layer * n_per_layer + j
-            pos[idx, 0] = j * 1.5
-            pos[idx, 2] = float(layer)
-            symbols.append("C")
-    return Atoms(
-        symbols=symbols,
-        positions=pos,
-        cell=[8, 8, 12],
-        pbc=[True, True, False],
-    )
+from tests.helpers import build_layered_slab, build_pt111_slab
 
 
 def _ads(n_ads: int = 2) -> AdsorbateDefinition:
@@ -54,7 +37,9 @@ def _ads(n_ads: int = 2) -> AdsorbateDefinition:
 def test_surface_adsorbate_full_slab_weight_and_generic_gates() -> None:
     cfg, part = prepare_slab_search_surface_config(
         SurfaceSystemConfig(
-            slab=_layered_slab(), fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+            slab=build_layered_slab(),
+            fix_all_slab_atoms=False,
+            n_relax_top_slab_layers=1,
         )
     )
     geo = resolve_uniqueness_geometry(
@@ -67,19 +52,21 @@ def test_surface_adsorbate_full_slab_weight_and_generic_gates() -> None:
     roles = [b.role for b in geo.blocks.blocks]
     assert roles == ["mobile_slab", "adsorbate"]
     assert len(geo.blocks.blocks[0].indices) == part.n_mobile_slab
-    # Top layers are the region of interest: full weight, C/O radii-scaled generic gate.
+    # Top layers are the region of interest: full weight, C/N/O radii-scaled generic gate.
     assert geo.component_weights["mobile_slab"] == 1.0
     assert geo.settings.comparator_tol == DEFAULT_COMPARATOR_TOL
     assert geo.settings.comparator_pair_cor_max is not None
     assert float(geo.settings.comparator_pair_cor_max) == pytest.approx(
-        (0.7 / 2.72) * 1.42
+        (0.7 / 2.72) * 1.395
     )
 
 
 def test_bare_surface_type_has_single_role_no_blocks() -> None:
     cfg, _part = prepare_slab_search_surface_config(
         SurfaceSystemConfig(
-            slab=_layered_slab(), fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+            slab=build_layered_slab(),
+            fix_all_slab_atoms=False,
+            n_relax_top_slab_layers=1,
         )
     )
     geo = resolve_uniqueness_geometry(
@@ -151,7 +138,7 @@ def test_slab_target_ranges_uses_reordered_suffix_when_config_slab_unreordered()
 
 def test_supported_deposit_includes_relaxed_support_at_low_weight() -> None:
     cfg = SurfaceSystemConfig(
-        slab=_layered_slab(),
+        slab=build_layered_slab(),
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=1,
     )
@@ -193,7 +180,7 @@ def test_supported_deposit_includes_relaxed_support_at_low_weight() -> None:
 
 
 def test_frozen_support_included_for_registry_and_pair_cor_tightens() -> None:
-    cfg = SurfaceSystemConfig(slab=_layered_slab())  # fix_all_slab_atoms=True
+    cfg = SurfaceSystemConfig(slab=build_layered_slab())  # fix_all_slab_atoms=True
     n_total = len(cfg.slab) + 4 + 2
     geo = resolve_uniqueness_geometry(
         system_type="surface_cluster_adsorbate",
@@ -220,8 +207,7 @@ def test_frozen_support_included_for_registry_and_pair_cor_tightens() -> None:
 
 def test_frozen_slab_matches_lattice_shift_and_rejects_other_sites() -> None:
     """Registry lives in slab–deposit distances, not in the deposit alone."""
-    slab = fcc111("Pt", size=(4, 4, 2), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(4, 4, 2), vacuum=8.0, pbc=(True, True, False))
     n_slab = len(slab)
     z = float(slab.positions[:, 2].max()) + 2.2
     # Pt–O, not Pt–Pt: sorted Pt–slab distances on a symmetric slab barely
@@ -259,8 +245,7 @@ def test_frozen_slab_matches_lattice_shift_and_rejects_other_sites() -> None:
 
 def test_layer_frozen_slab_keeps_distinct_sites() -> None:
     """Freezing bottom layers keeps the registry support block for site distinction."""
-    slab = fcc111("Pt", size=(4, 4, 3), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(4, 4, 3), vacuum=8.0, pbc=(True, True, False))
     n_slab = len(slab)
     config = SurfaceSystemConfig(
         slab=slab,
@@ -293,7 +278,7 @@ def test_layer_frozen_slab_keeps_distinct_sites() -> None:
 
 
 def test_explicit_tolerance_disables_tightening() -> None:
-    cfg = SurfaceSystemConfig(slab=_layered_slab())
+    cfg = SurfaceSystemConfig(slab=build_layered_slab())
     geo = resolve_uniqueness_geometry(
         system_type="surface_cluster",
         n_atoms=len(cfg.slab) + 4,
@@ -305,7 +290,7 @@ def test_explicit_tolerance_disables_tightening() -> None:
 
 
 def test_counts_override_adsorbate_definition() -> None:
-    cfg = SurfaceSystemConfig(slab=_layered_slab())
+    cfg = SurfaceSystemConfig(slab=build_layered_slab())
     geo = resolve_uniqueness_geometry(
         system_type="surface_cluster_adsorbate",
         n_atoms=len(cfg.slab) + 3 + 2,
@@ -355,7 +340,7 @@ def test_gas_core_adsorbate_splits_blocks() -> None:
 
 def test_settings_component_weights_propagated_and_safe_for_single_role() -> None:
     """Multi-role settings carry resolved weights; single-role settings keep None."""
-    cfg = SurfaceSystemConfig(slab=_layered_slab())
+    cfg = SurfaceSystemConfig(slab=build_layered_slab())
     multi = resolve_uniqueness_geometry(
         system_type="surface_cluster",
         n_atoms=len(cfg.slab) + 4,
@@ -384,8 +369,7 @@ def test_settings_component_weights_propagated_and_safe_for_single_role() -> Non
 
 def test_layer_frozen_slab_keeps_mobile_slab_block_for_empty_core_adsorbate() -> None:
     """Empty-core surface_cluster_adsorbate on layer-frozen slab keeps support block."""
-    slab = fcc111("Pt", size=(2, 2, 3), vacuum=8.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 3), vacuum=8.0, pbc=(True, True, False))
     cfg = SurfaceSystemConfig(
         slab=slab,
         fix_all_slab_atoms=False,
@@ -406,7 +390,9 @@ def test_layer_frozen_slab_keeps_mobile_slab_block_for_empty_core_adsorbate() ->
 def test_bare_surface_rejects_atom_count_mismatch() -> None:
     cfg, _part = prepare_slab_search_surface_config(
         SurfaceSystemConfig(
-            slab=_layered_slab(), fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+            slab=build_layered_slab(),
+            fix_all_slab_atoms=False,
+            n_relax_top_slab_layers=1,
         )
     )
     with pytest.raises(
@@ -420,7 +406,7 @@ def test_bare_surface_rejects_atom_count_mismatch() -> None:
 
 
 def test_counts_and_cross_weight_validation() -> None:
-    cfg = SurfaceSystemConfig(slab=_layered_slab())
+    cfg = SurfaceSystemConfig(slab=build_layered_slab())
     n_slab = len(cfg.slab)
 
     with pytest.raises(SCGOValidationError, match="non-negative"):
@@ -475,8 +461,9 @@ def test_single_layer_relaxation_preserves_fcc_hcp_and_bernal_registry() -> None
     from scgo.surface.presets import build_graphite_slab
 
     # 1) 3-layer Pt(111): fcc vs hcp hollow site differs only via layer 2.
-    pt = fcc111("Pt", size=(3, 3, 3), vacuum=8.0)
-    pt.pbc = [True, True, False]
+    pt = build_pt111_slab(
+        size=(3, 3, 3), vacuum=8.0, pbc=(True, True, False), orthogonal=False
+    )
     pt_cfg = SurfaceSystemConfig(
         slab=pt, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )

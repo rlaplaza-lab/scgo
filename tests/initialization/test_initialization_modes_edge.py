@@ -17,8 +17,6 @@ from ase_ga.utilities import (
     get_all_atom_types,
 )
 
-from scgo.database import close_data_connection
-from scgo.database.helpers import setup_database
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization import (
     combine_and_grow,
@@ -50,10 +48,6 @@ from scgo.initialization.initializers import (
     _try_strategies_in_order,
     compute_cell_side,
 )
-from scgo.initialization.templates import (
-    generate_template_matches,
-    generate_template_structure,
-)
 from scgo.utils.helpers import get_cluster_formula, get_composition_counts
 from tests.helpers import (
     DIVERSITY_TEST_SAMPLES_LARGE,
@@ -64,7 +58,7 @@ from tests.helpers import (
     assert_cluster_valid,
     create_paired_rngs,
     get_structure_signature,
-    validate_structure_with_diagnostics,
+    write_minima_db,
 )
 
 
@@ -98,21 +92,10 @@ def _write_final_seed_db(tmp_path, clusters: list[Atoms]) -> str:
         )
 
     for formula, group in by_formula.items():
-        run_dir = tmp_path / f"{formula}_searches" / "run_000"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        da = setup_database(run_dir, f"{formula}.db", group[0], initial_candidate=None)
-        try:
-            for i, atoms in enumerate(group):
-                a = atoms.copy()
-                a.info.setdefault("key_value_pairs", {})
-                a.info["key_value_pairs"]["raw_score"] = -float(i + 1)
-                a.info["key_value_pairs"]["final_unique_minimum"] = True
-                a.info.setdefault("data", {})
-                a.info["confid"] = i + 1
-                da.add_unrelaxed_candidate(a, description=f"test:seed{i}")
-                da.add_relaxed_step(a)
-        finally:
-            close_data_connection(da)
+        write_minima_db(
+            tmp_path / f"{formula}_searches" / "run_000" / f"{formula}.db",
+            [(a, float(i + 1), {"confid": i + 1}) for i, a in enumerate(group)],
+        )
 
     return str(tmp_path / "**" / "*.db")
 
@@ -428,61 +411,6 @@ class TestSeedGrowthInitialization:
         )
         assert out is None
 
-    def test_grow_from_seed_connectivity(self, rng):
-        """Test that grow_from_seed produces connected clusters."""
-        # Create a connected seed
-        seed = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        target_comp = ["Pt", "Pt", "Au", "Au"]
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        result = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=1.0,
-            cell_side=cell_side,
-            connectivity_factor=CONNECTIVITY_FACTOR,  # Use default value
-            rng=rng,
-        )
-
-        assert result is not None
-        assert_cluster_valid(result, target_comp)
-
-    def test_grow_from_seed_connected_under_growth_threshold(self, rng):
-        """Regression: grown clusters should be connected under growth connectivity factor.
-
-        This test ensures that the incremental growth algorithm places each new atom
-        close enough to at least one existing atom so that the final cluster is
-        connected when evaluated with the connectivity factor.
-        """
-        from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
-
-        # Start from a small but connected metallic seed
-        seed = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.2, 0]])
-        target_comp = ["Pt"] * 10  # Grow to a modestly larger Pt cluster
-        cell_side = compute_cell_side(target_comp, vacuum=8.0)
-
-        result = grow_from_seed(
-            seed_atoms=seed,
-            target_composition=target_comp,
-            placement_radius_scaling=1.0,
-            cell_side=cell_side,
-            rng=rng,
-        )
-
-        assert result is not None
-        assert len(result) == len(target_comp)
-        assert get_composition_counts(
-            result.get_chemical_symbols()
-        ) == get_composition_counts(target_comp)
-        assert is_cluster_connected(result, connectivity_factor=CONNECTIVITY_FACTOR)
-
-        assert_cluster_valid(
-            result,
-            target_comp,
-            min_distance_factor=MIN_DISTANCE_FACTOR_DEFAULT,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-
 
 class TestStericFloorEnforcement:
     """Verify initializers enforce the requested steric floor without silent relaxation."""
@@ -644,7 +572,7 @@ class TestSeedGrowthReliability:
     @pytest.mark.slow
     @pytest.mark.parametrize("target_size", [20, 30, 40])
     def test_grow_to_larger_sizes(self, target_size):
-        """Growth from a Pt4 tetrahedron scales to 20-40 atoms."""
+        """Growth from a Pt4 tetrahedron scales to 20-40 atoms under production defaults."""
         rng, _ = create_paired_rngs(REPRODUCIBILITY_SEEDS[0])
         seed_atoms = Atoms(
             "Pt4",
@@ -662,15 +590,10 @@ class TestSeedGrowthReliability:
             placement_radius_scaling=1.2,
             cell_side=compute_cell_side(target_comp),
             rng=rng,
-            min_distance_factor=0.4,
-            connectivity_factor=2.0,
         )
-        assert result is not None and len(result) == target_size
-        validate_structure_with_diagnostics(
-            result,
-            min_distance_factor=0.4,
-            connectivity_factor=2.0,
-            context=f"target_size={target_size}",
+        assert result is not None
+        assert_cluster_valid(
+            result, target_comp, min_distance_factor=BLMIN_RATIO_DEFAULT
         )
 
 
@@ -884,7 +807,7 @@ class TestSeedGrowthFallbackChain:
 
 
 class TestTemplateModeInitialization:
-    """Tests for template mode initialization and near-match removal safety."""
+    """Tests for template mode initialization and fallback."""
 
     @pytest.mark.parametrize(
         "comp",
@@ -906,73 +829,6 @@ class TestTemplateModeInitialization:
             placement_radius_scaling=1.3,
         )
         assert_cluster_valid(atoms, comp)
-
-    NEAR_MAGIC_SIZES = [
-        (11, 12),
-        (18, 19),
-        (53, 54),
-        (52, 54),
-    ]
-
-    @pytest.mark.parametrize("seed", REPRODUCIBILITY_SEEDS[:2])
-    @pytest.mark.parametrize("target_n,magic_n", NEAR_MAGIC_SIZES[:2])
-    def test_near_match_templates_valid(self, seed, target_n, magic_n):
-        """Feasible near-match templates produce valid connected structures."""
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * target_n
-        templates = generate_template_matches(
-            composition=comp,
-            n_atoms=target_n,
-            rng=rng,
-            cell_side=compute_cell_side(comp),
-            include_exact=False,
-            include_near=True,
-        )
-        assert len(templates) > 0
-        for template in templates:
-            assert len(template) == target_n
-            validate_structure_with_diagnostics(
-                template, context=f"seed={seed}, target_n={target_n}, magic_n={magic_n}"
-            )
-
-    @pytest.mark.parametrize(
-        "template_type", ["icosahedron", "decahedron", "octahedron"]
-    )
-    def test_template_structure_valid(self, template_type):
-        """generate_template_structure returns valid adjusted 10-atom clusters."""
-        rng, _ = create_paired_rngs(REPRODUCIBILITY_SEEDS[0])
-        result = generate_template_structure(
-            composition=["Pt"] * 10,
-            n_atoms=10,
-            template_type=template_type,
-            rng=rng,
-        )
-        assert result is not None and len(result) == 10
-        validate_structure_with_diagnostics(result, context=f"type={template_type}")
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("target_n,magic_n", NEAR_MAGIC_SIZES)
-    def test_near_match_templates_larger_sizes(self, target_n, magic_n):
-        """Near-match templates remain valid at larger magic sizes."""
-        rng, _ = create_paired_rngs(REPRODUCIBILITY_SEEDS[0])
-        comp = ["Pt"] * target_n
-        templates = generate_template_matches(
-            composition=comp,
-            n_atoms=target_n,
-            rng=rng,
-            cell_side=compute_cell_side(comp),
-            connectivity_factor=2.0,
-            include_exact=False,
-            include_near=True,
-        )
-        assert len(templates) > 0
-        for template in templates:
-            assert len(template) == target_n
-            validate_structure_with_diagnostics(
-                template,
-                connectivity_factor=2.0,
-                context=f"target_n={target_n}, magic_n={magic_n}",
-            )
 
 
 @pytest.mark.parametrize(

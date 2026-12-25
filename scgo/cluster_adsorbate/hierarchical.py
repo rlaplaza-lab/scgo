@@ -29,8 +29,9 @@ from scgo.initialization import (
     reset_init_diagnostics,
 )
 from scgo.initialization._batch_runner import (
+    default_max_extra_cores,
     emit_site_init_diagnostics,
-    run_indexed_tasks,
+    run_parallel_site_counted_tasks,
     validate_fixed_core_symbols,
 )
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
@@ -44,10 +45,8 @@ from scgo.utils.combine_atoms import (
 )
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
-from scgo.utils.parallel_workers import resolve_n_jobs
 from scgo.utils.rng_helpers import create_child_rng
 from scgo.utils.site_counts import (
-    record_atoms_site_types,
     record_site_types,
     stamp_site_metadata,
 )
@@ -91,27 +90,14 @@ def run_core_seeded_fragment_batch(
             :n_structures
         ]
 
-    eff_jobs = resolve_n_jobs(n_jobs)
-    worker_sc = (
-        dict(batch_site_counts)
-        if (eff_jobs > 1 and batch_site_counts is not None)
-        else batch_site_counts
-    )
-
-    def _place_slot(_idx: int, item: tuple[Atoms, Generator]) -> Atoms | None:
-        return place_on_core(item[0], item[1], worker_sc, eff_jobs == 1)
-
-    results = run_indexed_tasks(
+    results = run_parallel_site_counted_tasks(
         [(core, create_child_rng(rng)) for core in seeded_cores],
-        _place_slot,
-        n_jobs=eff_jobs,
+        lambda _idx, item, sc, rec: place_on_core(item[0], item[1], sc, rec),
+        n_jobs=n_jobs,
+        batch_site_counts=batch_site_counts,
         thread_name_prefix=thread_name_prefix,
         failure_context=failure_context,
     )
-    if eff_jobs > 1 and batch_site_counts is not None:
-        for item in results:
-            if item is not None:
-                record_atoms_site_types(batch_site_counts, item)
 
     if fixed_core is None and max_extra_cores > 0:
         extra_used = 0
@@ -492,7 +478,7 @@ def build_hierarchical_core_fragment_cluster_batch(
     max_extra_cores = (
         0
         if fixed_core is not None
-        else max(0, min(attempts - 1, max(4, min(32, n_structures * 2))))
+        else max(0, min(attempts - 1, default_max_extra_cores(n_structures)))
     )
 
     def _place_on_core(

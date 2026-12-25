@@ -84,17 +84,15 @@ def build_graphite_slab(
     base_positions = single_layer.get_positions()
     base_symbols = single_layer.get_chemical_symbols()
 
-    all_positions = base_positions.copy()
-    all_symbols = list(base_symbols)
-
+    layer_blocks = [base_positions.copy()]
     for layer_idx in range(1, layers):
         layer_positions = base_positions.copy()
         layer_positions[:, 2] += layer_idx * GRAPHITE_INTERLAYER_DISTANCE
         if layer_idx % 2 == 1:
-            layer_positions[:, 0] += ab_shift[0]
-            layer_positions[:, 1] += ab_shift[1]
-        all_positions = np.vstack([all_positions, layer_positions])
-        all_symbols.extend(base_symbols)
+            layer_positions[:, :2] += ab_shift[:2]
+        layer_blocks.append(layer_positions)
+    all_positions = np.vstack(layer_blocks)
+    all_symbols = list(base_symbols) * layers
 
     cell = single_layer.get_cell().copy()
     cell[2, 2] = (layers - 1) * GRAPHITE_INTERLAYER_DISTANCE + vacuum

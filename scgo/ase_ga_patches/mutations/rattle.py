@@ -43,14 +43,18 @@ _HALF_STEP_FLOOR_FRACTION = 0.5
 __all__ = ["AnisotropicRattleMutation", "RattleMutation"]
 
 
-def _ensure_step_length(step: np.ndarray, floor: float) -> np.ndarray:
+def _ensure_step_length(
+    step: np.ndarray, floor: float, *, rng: Any = None
+) -> np.ndarray:
     """Stretch a near-zero draw so a half-strength try is a real move."""
     length = float(np.linalg.norm(step))
     minimum = float(floor)
     if length >= minimum:
         return step
     if length < _NORM_EPS:
-        step = np.array([1.0, 0.0, 0.0])
+        step = (
+            _random_unit_vector(rng) if rng is not None else np.array([1.0, 0.0, 0.0])
+        )
         length = 1.0
     return step * (minimum / length)
 
@@ -299,6 +303,7 @@ class RattleMutation(MutationOperator):
         verbose: bool = False,
         rng: Any = None,
         surface_normal_axis: int = 2,
+        move_scale: float = 1.0,
     ) -> None:
         self._init_operator(
             verbose,
@@ -314,6 +319,7 @@ class RattleMutation(MutationOperator):
         )
         self.rattle_strength = rattle_strength
         self.rattle_prop = rattle_prop
+        self.move_scale = float(move_scale)
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         """Applies the rattle mutation to the given Atoms object."""
@@ -328,11 +334,13 @@ class RattleMutation(MutationOperator):
                     self.rattle_strength, num, 0.30
                 )
                 if is_auto_sentinel(self.rattle_strength, include_none=True):
-                    base_strength *= float(getattr(self, "_move_scale", 1.0))
+                    base_strength *= self.move_scale
             strength = base_strength * scale
             st, floor = 2.0 * strength, _HALF_STEP_FLOOR_FRACTION * strength
             return lambda: (
-                _ensure_step_length(st * (self.rng.random(3) - 0.5), floor)
+                _ensure_step_length(
+                    st * (self.rng.random(3) - 0.5), floor, rng=self.rng
+                )
                 if single_group
                 else st * (self.rng.random(3) - 0.5)
             )
@@ -377,9 +385,11 @@ class RattleMutation(MutationOperator):
             chosen = self.rng.choice(len(unique_tags), size=kick_count, replace=False)
             pos = pos_ref.copy()
             for index in np.atleast_1d(chosen):
-                step = self.rng.normal(0.0, eff_strength, size=3)
-                if float(np.linalg.norm(step)) < floor:
-                    return None
+                step = _ensure_step_length(
+                    self.rng.normal(0.0, eff_strength, size=3),
+                    floor,
+                    rng=self.rng,
+                )
                 tag_int = int(unique_tags[int(index)])
                 _apply_group_step(
                     self.rng,
@@ -428,6 +438,7 @@ class AnisotropicRattleMutation(MutationOperator):
         rng: Any = None,
         verbose: bool = False,
         surface_normal_axis: int = 2,
+        move_scale: float = 1.0,
     ) -> None:
         self._init_operator(
             verbose,
@@ -444,6 +455,7 @@ class AnisotropicRattleMutation(MutationOperator):
         self.in_plane_strength = in_plane_strength
         self.normal_strength = normal_strength
         self.rattle_prop = rattle_prop
+        self.move_scale = float(move_scale)
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
         surface_normal: np.ndarray | None = None
@@ -459,11 +471,10 @@ class AnisotropicRattleMutation(MutationOperator):
             if bases is None:
                 b_ip = _resolve_rattle_amplitude(self.in_plane_strength, num, 0.38)
                 b_n = _resolve_rattle_amplitude(self.normal_strength, num, 0.08)
-                ms = float(getattr(self, "_move_scale", 1.0))
                 if is_auto_sentinel(self.in_plane_strength, include_none=True):
-                    b_ip *= ms
+                    b_ip *= self.move_scale
                 if is_auto_sentinel(self.normal_strength, include_none=True):
-                    b_n *= ms
+                    b_n *= self.move_scale
                 bases = (b_ip, b_n)
             in_plane, normal_s = bases[0] * scale, bases[1] * scale
             normal = (
@@ -481,7 +492,11 @@ class AnisotropicRattleMutation(MutationOperator):
                     + self.rng.uniform(-in_plane, in_plane) * v
                     + self.rng.uniform(-normal_s, normal_s) * normal
                 )
-                return _ensure_step_length(delta, floor) if single_group else delta
+                return (
+                    _ensure_step_length(delta, floor, rng=self.rng)
+                    if single_group
+                    else delta
+                )
 
             return _sample
 

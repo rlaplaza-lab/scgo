@@ -7,7 +7,6 @@ from typing import Any
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.algorithms.partition_metadata import validate_structure_for_ga_storage
 from scgo.cluster_adsorbate import ClusterAdsorbateConfig
@@ -28,26 +27,17 @@ from scgo.system_types import (
     validate_structure_for_system_type,
 )
 from scgo.ts_search.transition_state_run import _apply_surface_ts_geometry_gate
+from tests.helpers import build_pt111_slab, disconnected_gas_cluster
 
 
 def _pt_slab() -> Atoms:
-    return fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
+    return build_pt111_slab(size=(2, 2, 2), pbc=(True, True, False))
 
 
 def _pt_slab_large() -> Atoms:
     # Larger cell so the minimum-image convention (slab pbc) does not merge two
     # well-separated mobile atoms into one connected component.
-    return fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
-
-
-def _disconnected_gas_cluster() -> Atoms:
-    """Two isolated Pt atoms far apart — not a single connected component."""
-    return Atoms(
-        "Pt2",
-        positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
+    return build_pt111_slab(size=(4, 4, 2), pbc=(True, True, False))
 
 
 def _connected_gas_cluster() -> Atoms:
@@ -84,7 +74,7 @@ def test_resolve_connectivity_factor_precedence() -> None:
 
 def test_validate_connectivity_policy_gas_single_component() -> None:
     connected = _connected_gas_cluster()
-    fragmented = _disconnected_gas_cluster()
+    fragmented = disconnected_gas_cluster()
     assert validate_connectivity_policy(
         connected,
         uses_surface=False,
@@ -227,7 +217,7 @@ def test_gas_adsorbate_rejects_clashing_minimum() -> None:
 
 def test_ga_storage_rejects_fragmented_bare_cluster() -> None:
     err = validate_structure_for_ga_storage(
-        _disconnected_gas_cluster(),
+        disconnected_gas_cluster(),
         surface_mode=False,
         n_slab=0,
         system_type="gas_cluster",
@@ -502,8 +492,7 @@ def test_bare_surface_validation_enforces_steric_clash_without_n_slab_deposit() 
 
 
 def test_surface_adsorbate_mobile_top_slab_rejects_detached_top_layer() -> None:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=10.0, orthogonal=True)
-    slab.pbc = [True, True, False]
+    slab = build_pt111_slab(size=(2, 2, 2), vacuum=10.0, pbc=(True, True, False))
     cfg = SurfaceSystemConfig(
         slab=slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
     )

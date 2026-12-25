@@ -18,7 +18,7 @@ from scgo.constants import (
     DEFAULT_SYMMETRY_TOL,
 )
 from scgo.exceptions import SCGOValidationError
-from scgo.metadata.atoms import get_tag, set_tags
+from scgo.metadata.atoms import get_tag, pop_tags, set_tags
 from scgo.symmetry.constraints import (
     PointGroupProjection,
     attach_point_group_constraint,
@@ -54,11 +54,7 @@ def mark_non_finite_energy_tags(
     extra_tags: dict[str, Any] | None = None,
 ) -> None:
     """Clear stale finite energy tags and record ``non_finite_energy=True``."""
-    kvp = atoms.info.get("key_value_pairs")
-    for key in ("potential_energy", "raw_score"):
-        atoms.info.pop(key, None)
-        if isinstance(kvp, dict):
-            kvp.pop(key, None)
+    pop_tags(atoms, "potential_energy", "raw_score")
     tags: dict[str, Any] = dict(extra_tags) if extra_tags else {}
     tags["non_finite_energy"] = True
     set_tags(atoms, **tags)

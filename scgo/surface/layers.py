@@ -12,13 +12,23 @@ from scipy.sparse.csgraph import connected_components
 
 from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGOValidationError
-from scgo.utils.cache import BoundedLRUCache
-from scgo.utils.geometry_math import in_plane_mic_distance_sq
+from scgo.utils.cache import BoundedLRUCache, atoms_geometry_cache_key
+from scgo.utils.geometry_math import in_plane_mic_distance_sq, unwrap_connected_pbc
 from scgo.utils.validation import validate_surface_normal_axis
 
 _LAYER_CLUSTER_THRESHOLD_ANG = 0.4
+_ADAPTIVE_MIN_SIGNIFICANT_GAP_A = 0.05
+_ADAPTIVE_SINGLE_GAP_TRIGGER_A = 0.60
+_ADAPTIVE_GAP_FLOOR_A = 0.25
+_ADAPTIVE_BIMODAL_RATIO_MIN = 2.2
+_ADAPTIVE_INTER_MIN_GAP_A = 0.55
+_ADAPTIVE_INTER_MAX_FRACTION = 0.85
+_ADAPTIVE_FALLBACK_GAP_TRIGGER_A = 0.75
+_ADAPTIVE_FALLBACK_GAP_SCALE = 0.45
+_ADAPTIVE_FALLBACK_CLIP_A = (0.30, 1.50)
 _EXPOSED_OCCLUSION_NN_FRACTION = 0.72
 _EXPOSED_OCCLUSION_DZ_A = -0.30
+_EXPOSED_MAX_DEPTH_NN_FACTOR = 1.25
 _EXPOSED_DEFAULT_NN_A = 2.5
 _COLLINEAR_IN_PLANE_TOL_A = 0.25
 _EXPOSED_TOP_LAYER_CACHE: BoundedLRUCache[tuple[Any, ...], tuple[int, ...]] = (
@@ -61,31 +71,38 @@ def _adaptive_interlayer_threshold(sorted_coord: np.ndarray) -> float:
     if len(sorted_coord) <= 1:
         return _LAYER_CLUSTER_THRESHOLD_ANG
     diffs = np.diff(sorted_coord)
-    significant = diffs[diffs > 0.05]
+    significant = diffs[diffs > _ADAPTIVE_MIN_SIGNIFICANT_GAP_A]
     if significant.size == 0:
         return _LAYER_CLUSTER_THRESHOLD_ANG
     if significant.size == 1:
         val = float(significant[0])
-        return max(0.25, 0.5 * val) if val >= 0.6 else _LAYER_CLUSTER_THRESHOLD_ANG
+        if val >= _ADAPTIVE_SINGLE_GAP_TRIGGER_A:
+            return max(_ADAPTIVE_GAP_FLOOR_A, 0.5 * val)
+        return _LAYER_CLUSTER_THRESHOLD_ANG
 
     ordered_gaps = np.sort(significant)
-    # Use a 0.25 Å denominator floor so small intra-layer coordinate noise
-    # (e.g. 0.06 Å) cannot manufacture an artificially large ratio against
-    # genuine intra-layer rumpling (~0.60 Å) and outscore the true interlayer
-    # jump (~2.2 Å). When multiple bimodal jumps qualify, prefer the highest
-    # separator so interlayer spacing wins over intra-layer sub-buckling.
-    ratios = ordered_gaps[1:] / np.maximum(ordered_gaps[:-1], 0.25)
-    valid_mask = (ratios >= 2.2) & (ordered_gaps[1:] >= 0.55)
+    # Denominator floor prevents small noise from outscoring true interlayer jumps;
+    # prefer the highest qualifying split so interlayer spacing wins over sub-buckling.
+    ratios = ordered_gaps[1:] / np.maximum(ordered_gaps[:-1], _ADAPTIVE_GAP_FLOOR_A)
+    valid_mask = (ratios >= _ADAPTIVE_BIMODAL_RATIO_MIN) & (
+        ordered_gaps[1:] >= _ADAPTIVE_INTER_MIN_GAP_A
+    )
     if bool(np.any(valid_mask)):
-        valid_indices = np.flatnonzero(valid_mask)
-        best_split = int(valid_indices[-1])
-        intra_max = float(ordered_gaps[best_split])
-        inter_min = float(ordered_gaps[best_split + 1])
-        return float(np.clip(np.sqrt(intra_max * inter_min), 0.25, 0.85 * inter_min))
+        best = int(np.flatnonzero(valid_mask)[-1])
+        intra, inter = float(ordered_gaps[best]), float(ordered_gaps[best + 1])
+        return float(
+            np.clip(
+                np.sqrt(intra * inter),
+                _ADAPTIVE_GAP_FLOOR_A,
+                _ADAPTIVE_INTER_MAX_FRACTION * inter,
+            )
+        )
 
     max_gap = float(ordered_gaps[-1])
-    if max_gap >= 0.75:
-        return float(np.clip(0.45 * max_gap, 0.30, 1.50))
+    if max_gap >= _ADAPTIVE_FALLBACK_GAP_TRIGGER_A:
+        return float(
+            np.clip(_ADAPTIVE_FALLBACK_GAP_SCALE * max_gap, *_ADAPTIVE_FALLBACK_CLIP_A)
+        )
     return _LAYER_CLUSTER_THRESHOLD_ANG
 
 
@@ -284,16 +301,23 @@ _EXPOSED_STEP_IN_PLANE_NN_FACTOR = 1.5
 
 
 def _slab_in_plane_geometry(
-    slab: Atoms, axis: int
+    slab: Atoms,
+    axis: int,
+    *,
+    row_indices: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    """Return ``(d_xy_sq, dz, median_3d_nn)`` for ``slab`` along ``axis``."""
+    """Return ``(d_xy_sq, dz, median_3d_nn)`` for ``slab`` (or ``row_indices`` vs ``slab``)."""
     pos = slab.get_positions()
+    src_pos = pos if row_indices is None else pos[list(row_indices)]
     d_xy_sq = in_plane_mic_distance_sq(
-        pos, pos, cell=slab.cell.array, pbc=slab.get_pbc(), surface_normal_axis=axis
+        src_pos, pos, cell=slab.cell.array, pbc=slab.get_pbc(), surface_normal_axis=axis
     )
-    dz = pos[:, None, axis] - pos[None, :, axis]
+    dz = src_pos[:, None, axis] - pos[None, :, axis]
     d_3d_sq = d_xy_sq + dz * dz
-    np.fill_diagonal(d_3d_sq, np.inf)
+    if row_indices is None:
+        np.fill_diagonal(d_3d_sq, np.inf)
+    else:
+        d_3d_sq[np.arange(len(row_indices)), list(row_indices)] = np.inf
     nn_d = np.sqrt(np.min(d_3d_sq, axis=1))
     d_nn = (
         float(np.median(nn_d[np.isfinite(nn_d)]))
@@ -316,7 +340,11 @@ def _exposed_surface_atom_indices(
     d_xy_sq, dz, d_nn = _slab_in_plane_geometry(slab, axis) if geom is None else geom
     occ_r_sq = (_EXPOSED_OCCLUSION_NN_FRACTION * d_nn) ** 2
     occluded = np.any((dz < _EXPOSED_OCCLUSION_DZ_A) & (d_xy_sq < occ_r_sq), axis=1)
-    exposed = np.flatnonzero(~occluded).tolist()
+    coords = slab.get_positions()[:, axis]
+    within_depth = (float(np.max(coords)) - coords) <= (
+        _EXPOSED_MAX_DEPTH_NN_FACTOR * d_nn
+    )
+    exposed = np.flatnonzero((~occluded) & within_depth).tolist()
     return exposed if exposed else list(range(n))
 
 
@@ -353,15 +381,27 @@ def validate_slab_layer_policy(
 
 
 def _is_collinear_in_plane(
-    pos: np.ndarray, axis: int, tol: float = _COLLINEAR_IN_PLANE_TOL_A
+    pos: np.ndarray,
+    axis: int,
+    tol: float = _COLLINEAR_IN_PLANE_TOL_A,
+    *,
+    cell: Any = None,
+    pbc: Any = None,
 ) -> bool:
     """True when points collapse onto a 1D line in the surface plane (RMS deviation < tol)."""
     if len(pos) < 3:
         return True
     in_plane = [ax for ax in (0, 1, 2) if ax != axis]
-    pts = pos[:, in_plane]
-    if not np.all(np.isfinite(pts)):
+    if not np.all(np.isfinite(pos[:, in_plane])):
         return False
+    work_pos = pos
+    if cell is not None and pbc is not None:
+        pbc_in_plane = np.asarray(pbc, dtype=bool).copy()
+        if pbc_in_plane.size == 3:
+            pbc_in_plane[axis] = False
+            if bool(np.any(pbc_in_plane)):
+                work_pos = unwrap_connected_pbc(work_pos, cell, pbc_in_plane)
+    pts = work_pos[:, in_plane]
     centered = pts - np.mean(pts, axis=0)
     svals = np.linalg.svd(centered, compute_uv=False)
     rms_perp = float(svals[-1]) / float(np.sqrt(len(pts)))
@@ -380,15 +420,7 @@ def slab_exposed_top_layer_indices(
     pos = np.ascontiguousarray(slab.get_positions(), dtype=np.float64)
     if len(pos) == 0:
         return []
-    cache_key = (
-        pos.shape,
-        pos.tobytes(),
-        slab.get_atomic_numbers().tobytes(),
-        np.ascontiguousarray(slab.cell.array, dtype=np.float64).tobytes(),
-        tuple(bool(p) for p in slab.get_pbc()),
-        int(axis),
-        resolved_thresh,
-    )
+    cache_key = (atoms_geometry_cache_key(slab), int(axis), resolved_thresh)
     cached = _EXPOSED_TOP_LAYER_CACHE.get(cache_key)
     if cached is not None:
         return list(cached)
@@ -407,7 +439,12 @@ def slab_exposed_top_layer_indices(
             <= (_EXPOSED_STEP_IN_PLANE_NN_FACTOR * d_nn) ** 2,
             directed=False,
         )
-        if _is_collinear_in_plane(pos[indices], axis) or int(n_comp) > 1:
+        if (
+            _is_collinear_in_plane(
+                pos[indices], axis, cell=slab.cell, pbc=slab.get_pbc()
+            )
+            or int(n_comp) > 1
+        ):
             exposed = _exposed_surface_atom_indices(slab, axis, geom=geom)
             if len(exposed) > len(indices):
                 indices = exposed

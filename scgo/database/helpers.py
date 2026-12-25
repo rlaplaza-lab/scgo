@@ -39,14 +39,13 @@ from scgo.database.streaming import (
     relaxed_rows_where_clause,
 )
 from scgo.database.sync import PRESET_HPC, database_retry, is_retryable_error
-from scgo.database.transactions import database_transaction
 from scgo.exceptions import (
     DatabaseSetupError,
     SCGODatabaseError,
     SCGORuntimeError,
     SCGOValidationError,
 )
-from scgo.metadata.atoms import _encode_tag_value, ensure_final_id, get_tag, set_tags
+from scgo.metadata.atoms import ensure_final_id, get_tag, set_tags
 from scgo.metadata.db_stamp import (
     CURRENT_DB_SCHEMA_VERSION,
     _upsert_scgo_metadata_keys,
@@ -383,7 +382,6 @@ def _extract_structures_from_db(
     run_id: str,
     *,
     iter_relaxed_kwargs: dict,
-    persist: bool = False,
     source_db_relpath: str | None = None,
     empty_log: Callable[[], None] | None = None,
 ) -> list[tuple[float, Atoms]]:
@@ -397,7 +395,7 @@ def _extract_structures_from_db(
         logger.debug("Skipping extract: not an SCGO database %s", db_path)
         return []
 
-    def _extract() -> tuple[list[tuple[float, Atoms]], list[int]]:
+    def _extract() -> list[tuple[float, Atoms]]:
         with get_connection(db_path) as da:
             out: list[tuple[float, Atoms]] = []
             for energy, atoms in iter_relaxed_structures(
@@ -411,15 +409,6 @@ def _extract_structures_from_db(
             if empty_log is not None and not out:
                 empty_log()
 
-            rows_to_persist: list[int] = []
-            if persist:
-                for _, atoms in out:
-                    if get_tag(atoms, "run_id", None) == run_id:
-                        continue
-                    row_id = get_tag(atoms, "systems_row_id", None)
-                    if row_id is not None:
-                        rows_to_persist.append(int(row_id))
-
             tag_kwargs: dict[str, str] = {
                 "run_id": run_id,
                 "source_db": os.path.basename(db_path),
@@ -429,10 +418,10 @@ def _extract_structures_from_db(
             for _, atoms in out:
                 set_tags(atoms, **tag_kwargs)
 
-            return out, rows_to_persist
+            return out
 
     try:
-        extracted, rows_to_persist = database_retry(
+        return database_retry(
             _extract,
             operation_name=f"extract structures from {db_path}",
         )
@@ -441,43 +430,12 @@ def _extract_structures_from_db(
             f"Failed to extract structures from {db_path}: {e}"
         ) from e
 
-    # Cosmetic run_id back-fill runs outside the read retry closure so a
-    # transient write lock never re-streams or discards already-loaded rows.
-    if rows_to_persist:
-
-        def _persist_run_ids() -> None:
-            with get_connection(db_path) as da, database_transaction(da):
-                encoded_run_id = _encode_tag_value("run_id", run_id)
-                for row_id in rows_to_persist:
-                    # Go through ASE so ``run_id`` also lands in the
-                    # key-index tables (``keys`` / ``text_key_values``);
-                    # a raw JSON UPDATE leaves ``db.select(run_id=...)``
-                    # unable to find the row.
-                    da.c.update(row_id, run_id=encoded_run_id)
-
-        try:
-            database_retry(
-                _persist_run_ids,
-                operation_name=f"persist run_id tags to {db_path}",
-            )
-        except (
-            sqlite3.DatabaseError,
-            OSError,
-            KeyError,
-            ValueError,
-            TypeError,
-        ) as e:
-            logger.debug("Failed to persist run_id to DB %s: %s", db_path, e)
-
-    return extracted
-
 
 def extract_minima_from_database_file(
     db_path: str | Path,
     run_id: str,
     *,
     require_final: bool = True,
-    persist: bool = False,
     source_db_relpath: str | None = None,
 ) -> list[tuple[float, Atoms]]:
     """Return minima from ``db_path`` annotated with ``run_id``."""
@@ -488,7 +446,6 @@ def extract_minima_from_database_file(
             "require_final_minimum": require_final,
             "exclude_transition_states": True,
         },
-        persist=persist,
         source_db_relpath=source_db_relpath,
         empty_log=(
             lambda: logger.debug(
@@ -664,24 +621,28 @@ def load_reference_structures(
                         if probed is not None and probed != target_counts:
                             return []
 
-                    # Check whether any matching rows lack raw_score (which
-                    # sort AFTER scored rows in SQLite DESC order). Only
-                    # early-break on scored rows when no NULL raw_score rows
-                    # follow; otherwise continue so lower-energy NULL rows are
-                    # still examined.
-                    where_sql = relaxed_rows_where_clause(
-                        require_final_minimum=True,
-                        exclude_transition_states=True,
-                    )
-                    with da.c.managed_connection() as conn:
-                        has_null_raw_score = (
-                            conn.execute(
-                                f"SELECT 1 FROM systems WHERE {where_sql} "
-                                f"AND json_extract({SYSTEMS_JSON_COLUMN}, '$.raw_score') IS NULL "
-                                "LIMIT 1"
-                            ).fetchone()
-                            is not None
-                        )
+                    # Lazily check whether any matching rows lack raw_score
+                    # (which sort AFTER scored rows in SQLite DESC order) only
+                    # when an early-break condition is actually encountered.
+                    has_null_raw_score: bool | None = None
+
+                    def _db_has_null_raw_score() -> bool:
+                        nonlocal has_null_raw_score
+                        if has_null_raw_score is None:
+                            where_sql = relaxed_rows_where_clause(
+                                require_final_minimum=True,
+                                exclude_transition_states=True,
+                            )
+                            with da.c.managed_connection() as conn:
+                                has_null_raw_score = (
+                                    conn.execute(
+                                        f"SELECT 1 FROM systems WHERE {where_sql} "
+                                        f"AND json_extract({SYSTEMS_JSON_COLUMN}, '$.raw_score') IS NULL "
+                                        "LIMIT 1"
+                                    ).fetchone()
+                                    is not None
+                                )
+                        return has_null_raw_score
 
                     local_heap: list[tuple[float, int, Atoms]] = []
                     local_counter = 0
@@ -705,7 +666,7 @@ def load_reference_structures(
                             and _worst_energy is not None
                             and energy >= _worst_energy
                         ):
-                            if not has_null_raw_score:
+                            if not _db_has_null_raw_score():
                                 break
                             continue
                         if (
@@ -713,7 +674,7 @@ def load_reference_structures(
                             and len(local_heap) >= max_structures
                             and energy >= -local_heap[0][0]
                         ):
-                            if not has_null_raw_score:
+                            if not _db_has_null_raw_score():
                                 break
                             continue
 

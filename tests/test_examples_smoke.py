@@ -17,6 +17,7 @@ from scgo.runner_params import (
 )
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import get_system_policy
+from tests.helpers import make_pt111_surface_config
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 EXAMPLE_SCRIPTS = sorted(EXAMPLES_DIR.glob("example_*.py"))
@@ -82,10 +83,8 @@ def _fake_ts_params(**kwargs: Any) -> dict[str, Any]:
 
 
 def _fake_surface_config(**_kwargs):
-    from ase.build import graphene
-
-    return SurfaceSystemConfig(
-        slab=graphene(size=(2, 2, 1), vacuum=8.0),
+    return make_pt111_surface_config(
+        size=(2, 2, 1),
         fix_all_slab_atoms=False,
         n_relax_top_slab_layers=None,
         name="fake_surface",

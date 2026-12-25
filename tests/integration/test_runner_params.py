@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.exceptions import SCGOValidationError
@@ -18,7 +18,11 @@ from scgo.runner_api import (
     run_ts_campaign,
     run_ts_search,
 )
-from scgo.runner_composition import _as_composition, parse_composition_arg
+from scgo.runner_composition import (
+    _as_composition,
+    build_two_element_compositions,
+    parse_composition_arg,
+)
 from scgo.runner_params import (
     _copy_params,
     _open_go_system,
@@ -27,6 +31,8 @@ from scgo.runner_params import (
     _prepare_run_go_ts_context,
     _prepare_run_ts_search_context,
     _resolve_go_params,
+    _run_campaign_loop,
+    _validate_go_ts_param_coherence,
     format_completion_details,
     resolve_workflow_seed,
 )
@@ -40,15 +46,13 @@ from scgo.system_types import (
 from scgo.system_types.policy import resolve_and_validate_surface_config
 from scgo.ts_search.transition_state_run import run_transition_state_campaign
 from scgo.utils.validation import as_int_like
-from tests.helpers import capture_logger_records
+from tests.helpers import capture_logger_records, make_pt111_surface_config
 
 SEARCH_TARGET = "scgo.ts_search.transition_state_run.run_transition_state_search"
 
 
 def _pt111() -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
-    slab.pbc = True
-    return SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
+    return make_pt111_surface_config(size=(2, 2, 1), pbc=True, fix_all_slab_atoms=True)
 
 
 def _emt_ts_params(
@@ -723,3 +727,49 @@ def test_run_ts_search_and_campaign_reject_invalid_verbosity(
             system_type="gas_cluster",
         )
     assert any("Invalid verbosity level" in r.getMessage() for r in campaign_records)
+
+
+def test_validate_go_ts_param_coherence_slot_none_inherits_top_freeze() -> None:
+    """Slot-level freeze_core_geometry=None inherits top-level freeze_core_geometry=True."""
+    go_prepared = {
+        "freeze_core_geometry": True,
+        "go_target_mode": "adsorbate_repositioning",
+        "optimizer_params": {
+            "ga": {
+                "freeze_core_geometry": None,
+                "go_target_mode": "nanoparticle_restructuring",
+            }
+        },
+    }
+    with pytest.raises(SCGOValidationError, match="freeze_core_geometry"):
+        _validate_go_ts_param_coherence(
+            go_prepared=go_prepared,
+            ts_params={},
+            system_type="gas_cluster_adsorbate",
+            surface_config=None,
+        )
+
+
+@pytest.mark.parametrize("bad_comp", ["X1", "x1", "X,Pt"])
+def test_parse_composition_arg_rejects_dummy_atom_x(bad_comp: str) -> None:
+    """Dummy atom 'X' (Z=0) must be rejected across compact and CSV formats."""
+    with pytest.raises(SCGOValidationError, match="Unknown element symbol"):
+        parse_composition_arg(bad_comp)
+
+
+def test_build_two_element_compositions_rejects_identical_elements() -> None:
+    with pytest.raises(SCGOValidationError, match="must be distinct"):
+        build_two_element_compositions("Pt", "Pt", 2, 4)
+
+
+def test_run_campaign_loop_raises_on_colliding_path_keys() -> None:
+    with pytest.raises(SCGOValidationError, match="Duplicate campaign path_key"):
+        _run_campaign_loop(
+            ["a", "b"],
+            key_fn=lambda _i, _item: "Pt2",
+            step_fn=lambda _i, _item, _key: [],
+            empty_factory=list,
+            campaign_name="test_campaign",
+            verbosity=0,
+            campaign_logger=logging.getLogger("test_campaign"),
+        )

@@ -88,7 +88,7 @@ def atomic_write_json(
             os.close(fd)
             raise
         with handle:
-            json.dump(payload, handle, indent=2, cls=cls)
+            json.dump(payload, handle, indent=2, cls=cls, allow_nan=False)
             handle.flush()
             os.fsync(handle.fileno())
 

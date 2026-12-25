@@ -17,14 +17,17 @@ from scgo.cluster_adsorbate.placement import (
     _pythagorean_site_height_bounds,
     _select_site_type,
     infer_fragment_bond_axis,
+    infer_fragment_outward_vector,
     place_fragment_on_cluster,
     place_fragments_on_core,
     radii_derived_height_bounds,
 )
+from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.cluster_adsorbate.sites import SurfaceSiteCandidate
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
+from scgo.system_types import AdsorbateDefinition
 from tests.helpers import oh_template
 
 
@@ -454,3 +457,38 @@ def test_place_fragment_inherits_pbc_from_clash_atoms_when_core_non_periodic() -
     assert placed is not None
     assert list(placed.get_pbc()) == [True, True, False]
     np.testing.assert_allclose(placed.cell.array, clash_periodic.cell.array)
+
+
+def test_linear_central_anchor_co2_outward_vector_is_side_on() -> None:
+    """Linear central-anchor CO2 returns a unit vector perpendicular to the O-C-O axis."""
+    co2 = Atoms(
+        "CO2",
+        positions=[[0.0, 0.0, 0.0], [1.16, 0.0, 0.0], [-1.16, 0.0, 0.0]],
+        pbc=False,
+    )
+    vec = infer_fragment_outward_vector(co2, anchor_index=0)
+    assert vec is not None
+    assert float(np.linalg.norm(vec)) == pytest.approx(1.0, abs=1e-9)
+    assert abs(float(np.dot(vec, np.array([1.0, 0.0, 0.0])))) < 1e-6
+
+
+def test_fragment_reposition_placement_config_propagates_connectivity_factor() -> None:
+    """FragmentRepositionMutation._placement_config propagates op.connectivity_factor."""
+    ads_def = AdsorbateDefinition(
+        core_symbols=["Pt", "Pt", "Pt"],
+        adsorbate_symbols=["O", "H"],
+        adsorbate_fragment_lengths=[2],
+    )
+    op = FragmentRepositionMutation(
+        blmin={},
+        n_top=5,
+        system_type="gas_cluster_adsorbate",
+        adsorbate_definition=ads_def,
+        rng=default_rng(0),
+    )
+    from scgo.system_types.connectivity_factor import normalize_connectivity_factor
+
+    op.connectivity_factor = 1.55
+    cfg = op._placement_config()
+    cf = normalize_connectivity_factor(cfg.structure_connectivity_factor)
+    assert cf.global_factor == pytest.approx(1.55)

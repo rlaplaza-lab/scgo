@@ -5,20 +5,9 @@ from __future__ import annotations
 import numpy as np
 from ase import Atoms
 
-from scgo.ase_ga_patches.mutations._geometry import (
-    preserves_mobile_connectivity,
-    split_slab_and_mobile,
-)
-from scgo.ase_ga_patches.mutations._operator_base import (
-    _CONNECTIVITY_CHECKED_KEY,
-    resolve_op_connectivity_factor,
-)
+from scgo.ase_ga_patches.mutations._geometry import preserves_mobile_connectivity
+from scgo.ase_ga_patches.mutations._operator_base import _CONNECTIVITY_CHECKED_KEY
 from scgo.cluster_adsorbate._fragment_mutation import _FragmentMutation
-from scgo.cluster_adsorbate.helpers import (
-    parse_positive_fragment_lengths,
-    resolve_fragment_anchor_and_bond_axis,
-    resolve_fragment_local_anchor_and_bond_axis,
-)
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
 from scgo.cluster_adsorbate.sites import (
     SiteType,
@@ -51,32 +40,18 @@ class FragmentRepositionMutation(_FragmentMutation):
     descriptor = "FragmentRepositionMutation"
 
     def mutate(self, atoms: Atoms) -> Atoms | None:
-        n_top = int(self.n_top)
-        if n_top <= 0 or n_top > len(atoms):
+        sel = self._select_target_fragment(atoms)
+        if sel is None:
             return None
-        slab, mobile_slice, _ = split_slab_and_mobile(atoms, n_top)
-        mobile = mobile_slice.copy()
-        tags = mobile.get_tags()
-        ads_tags = sorted({int(t) for t in tags if int(t) > 0})
-        if not ads_tags:
-            return None
-
-        lengths = parse_positive_fragment_lengths(
-            self.adsorbate_definition.effective_fragment_lengths
-        )
-        target_tag = int(self.rng.choice(ads_tags))
-        frag_index = target_tag - 1
-        if not (0 <= frag_index < len(lengths)):
-            return None
-
-        core_mask = tags == 0
-        ads_mask = tags == target_tag
-        if not np.any(ads_mask):
-            return None
+        slab, mobile = sel.slab, sel.mobile
+        core_mask, ads_mask = sel.core_mask, sel.ads_mask
         has_core = bool(np.any(core_mask))
         if not has_core and len(slab) == 0:
             return None
         n_core_mobile = int(np.sum(core_mask))
+        lengths = sel.lengths
+        connectivity_factor = sel.connectivity_factor
+        use_mic = sel.use_mic
 
         clash_mobile = mobile[~ads_mask]
         other_ads_mask = (~core_mask) & (~ads_mask)
@@ -94,18 +69,8 @@ class FragmentRepositionMutation(_FragmentMutation):
             else clash_mobile
         )
 
-        anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(
-            self.adsorbate_definition
-        )
-        fragment_tmpl = self._fragment_template_for_tag(mobile, target_tag, frag_index)
-        eff_anchor, frag_bond_axis = resolve_fragment_local_anchor_and_bond_axis(
-            fragment_tmpl, anchor, bond_axis
-        )
         is_surface = bool(self._policy.uses_surface)
-        use_mic = self._resolve_physical_mic(atoms)
-        connectivity_factor = resolve_op_connectivity_factor(self)
         is_slab_target = bool(self._policy.slab_is_search_target)
-        layer_thresh = getattr(self, "layer_cluster_threshold_ang", "auto")
 
         precomputed_sites: dict[SiteType, list[SurfaceSiteCandidate]] | None
         if not has_core or is_slab_target:
@@ -113,7 +78,7 @@ class FragmentRepositionMutation(_FragmentMutation):
             site_core_for_sites = slab_surface_layer(
                 layer_src,
                 self.surface_normal_axis,
-                layer_cluster_threshold_ang=layer_thresh,
+                layer_cluster_threshold_ang=self.layer_cluster_threshold_ang,
             )
             if len(site_core_for_sites) == 0:
                 return None
@@ -171,14 +136,14 @@ class FragmentRepositionMutation(_FragmentMutation):
         placement_max_contact = (
             stacking_cutoff if (is_slab_target or not has_core) else None
         )
-        current_anchor_pos = mobile.get_positions()[ads_mask][eff_anchor].copy()
+        current_anchor_pos = mobile.get_positions()[ads_mask][sel.eff_anchor].copy()
         placed = place_fragment_on_cluster(
             metal_core,
-            fragment_tmpl,
+            sel.fragment_tmpl,
             self.rng,
-            self._placement_config(),
-            anchor_index=eff_anchor,
-            bond_axis=frag_bond_axis,
+            self._placement_config(connectivity_factor=connectivity_factor),
+            anchor_index=sel.eff_anchor,
+            bond_axis=sel.frag_bond_axis,
             site_core=site_core_for_sites,
             clash_atoms=clash_target,
             site_candidates=precomputed_sites,

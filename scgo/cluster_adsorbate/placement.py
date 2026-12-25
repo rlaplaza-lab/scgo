@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,6 +45,7 @@ from scgo.utils.combine_atoms import (
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
     normalize_or,
+    perpendicular_unit,
     random_rotation_matrix,
     random_unit_vector,
     rotation_matrix_a_to_b,
@@ -59,6 +60,12 @@ logger = get_logger(__name__)
 
 _RANKED_CANDIDATES_PER_ATTEMPT = 12
 _SITE_TYPES: tuple[SiteType, ...] = ("vertex", "edge", "facet")
+_COORD_ATOM_REL_TOL = 1.10
+_COORD_ATOM_ABS_TOL_A = 0.15
+_PYTHAGOREAN_CEIL_SCALE = 0.95
+_PYTHAGOREAN_FLOOR_SCALE = 0.35
+_OCCUPIED_ANCHOR_MIN_DIST_A = 0.05
+_FORBID_BOND_MARGIN = 1.03
 
 
 @dataclass(frozen=True)
@@ -198,7 +205,9 @@ def _coordinating_atom_indices(dists: np.ndarray) -> np.ndarray:
     min_d = float(np.min(dists))
     if min_d <= 1e-6:
         return np.flatnonzero(dists <= 1e-6)
-    return np.flatnonzero(dists <= max(min_d * 1.10, min_d + 0.15))
+    return np.flatnonzero(
+        dists <= max(min_d * _COORD_ATOM_REL_TOL, min_d + _COORD_ATOM_ABS_TOL_A)
+    )
 
 
 def _pythagorean_site_height_bounds(
@@ -244,9 +253,14 @@ def _pythagorean_site_height_bounds(
         j = int(j_raw)
         r_j = float(dists[j])
         d_min_j, d_max_j = raw_pair_bounds[j]
-        d_ceil_3d_j = max(d_min_j, 0.95 * d_max_j)
+        d_ceil_3d_j = max(d_min_j, _PYTHAGOREAN_CEIL_SCALE * d_max_j)
         floor_j = float(
-            np.sqrt(max((0.35 * d_min_j) ** 2, d_min_j * d_min_j - r_j * r_j))
+            np.sqrt(
+                max(
+                    (_PYTHAGOREAN_FLOOR_SCALE * d_min_j) ** 2,
+                    d_min_j * d_min_j - r_j * r_j,
+                )
+            )
         )
         floors.append(floor_j)
         if r_j < d_ceil_3d_j:
@@ -376,7 +390,9 @@ def _precompute_site_sampling_probs(
             d_occ = _geom_pairwise_distances(
                 anchors, occ_arr, cell=cell, pbc=pbc, use_mic=use_mic
             )
-            w *= np.square(np.maximum(np.min(d_occ, axis=1), 0.05))
+            w *= np.square(
+                np.maximum(np.min(d_occ, axis=1), _OCCUPIED_ANCHOR_MIN_DIST_A)
+            )
 
         w_sum = float(np.sum(w))
         probs_by_type[st] = (w / w_sum) if w_sum > 0.0 else None
@@ -514,11 +530,14 @@ def infer_fragment_outward_vector(
     mean_norm = float(np.linalg.norm(mean_sub))
     if mean_norm > 1e-3:
         return mean_sub / mean_norm
-    # Planar symmetric coordination around anchor (e.g. sp2 CH3): use plane normal
+    # Planar symmetric coordination (e.g. sp2 CH3): use plane normal;
+    # collinear opposing substituents (e.g. CO2, CS2, N2O): place side-on.
     if len(unit_vecs) >= 2:
-        cross = np.cross(unit_vecs[0], unit_vecs[1])
-        if float(np.linalg.norm(cross)) > 1e-6:
-            return normalize_or(cross)
+        for vec in unit_vecs[1:]:
+            cross = np.cross(unit_vecs[0], vec)
+            if float(np.linalg.norm(cross)) > 1e-6:
+                return normalize_or(cross)
+        return perpendicular_unit(unit_vecs[0])
     return unit_vecs[0]
 
 
@@ -558,7 +577,7 @@ def _prepare_site_candidates_for_fragment(
     ]
     site_cell = site_atoms.get_cell()
     site_pbc = site_atoms.get_pbc()
-    site_use_mic = bool(np.any(site_pbc))
+    site_use_mic = atoms_has_periodic_cell(site_atoms)
     prepared_candidates: dict[
         SiteType, list[tuple[SurfaceSiteCandidate, tuple[float, float]]]
     ] = {}
@@ -632,26 +651,27 @@ def _score_trial_spins(
     target = trial.anchor_surf + trial.height * trial.n_dir
     n_frag = len(base_frag_pos)
 
+    poses: Iterable[np.ndarray]
     if n_frag == 1:
-        poses = [base_frag_pos + target]
+        poses = (base_frag_pos + target,)
     elif align_vec is not None:
         r_align = rotation_matrix_a_to_b(align_vec, trial.n_dir)
         aligned = (r_align @ base_frag_pos.T).T
         if is_axial or not random_spin or float(np.linalg.norm(trial.n_dir)) < 1e-14:
-            poses = [aligned + target]
+            poses = (aligned + target,)
         else:
             base_spin = float(rng.uniform(0.0, 2.0 * np.pi))
-            poses = [
+            poses = (
                 (
                     rotation_matrix_axis_angle(trial.n_dir, base_spin + d_phi)
                     @ aligned.T
                 ).T
                 + target
                 for d_phi in _SPIN_OFFSETS
-            ]
+            )
     else:
         r_rand = random_rotation_matrix(rng)
-        poses = [(r_rand @ base_frag_pos.T).T + target]
+        poses = ((r_rand @ base_frag_pos.T).T + target,)
 
     best_entry: tuple[float, np.ndarray] | None = None
     for pos in poses:
@@ -666,8 +686,7 @@ def _score_trial_spins(
             clash_positions,
             cell=cell,
             pbc=pbc,
-            use_mic=True,
-            require_any_pbc=True,
+            use_mic=use_mic,
         )
         if bool(np.any(distances < req_hard)):
             continue
@@ -837,12 +856,11 @@ def place_fragment_on_cluster(
         forbid_syms = must_not_bond_atoms.get_chemical_symbols()
         forbid_radii = covalent_radii_array(forbid_syms)
         frag_radii = covalent_radii_array(symbols)
-        # 1.03x margin keeps distinct fragments strictly outside covalent bonding
         forbid_thresholds = (
             bond_threshold_cross_matrix(
                 frag_radii, symbols, forbid_radii, forbid_syms, cf
             )
-            * 1.03
+            * _FORBID_BOND_MARGIN
         )
 
     site_probs_by_type = _precompute_site_sampling_probs(

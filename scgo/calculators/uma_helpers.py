@@ -88,7 +88,7 @@ class UMA(InnerDelegatingCalculator):
         # Store the resolved device so downstream helpers (e.g. TorchSim model
         # extraction) can honour an explicit device="cpu" instead of guessing.
         self.device = dev
-        self._hessian_calcs: dict[str, Any] = {}
+        self._hessian_calc: tuple[str, Any] | None = None
         self._install_inner(
             FAIRChemCalculator.from_model_checkpoint(
                 model_name,
@@ -100,10 +100,11 @@ class UMA(InnerDelegatingCalculator):
 
     def reset(self) -> None:
         super().reset()
-        for calc in self._hessian_calcs.values():
+        if self._hessian_calc is not None:
+            _, calc = self._hessian_calc
             if hasattr(calc, "reset"):
                 calc.reset()
-        self._hessian_calcs.clear()
+            self._hessian_calc = None
 
     def get_hessian(
         self,
@@ -122,12 +123,12 @@ class UMA(InnerDelegatingCalculator):
         if clean is None:
             return np.zeros((0, 0), dtype=np.float64)
         dtype_key = normalize_torch_dtype_name(dtype, label="UMA Hessian")
-        hess_calc = self._hessian_calcs.get(dtype_key)
-        if hess_calc is None:
-            for old_calc in self._hessian_calcs.values():
-                if hasattr(old_calc, "reset"):
-                    old_calc.reset()
-            self._hessian_calcs.clear()
+        cached = self._hessian_calc
+        if cached is not None and cached[0] == dtype_key:
+            hess_calc = cached[1]
+        else:
+            if cached is not None and hasattr(cached[1], "reset"):
+                cached[1].reset()
             raw_task = self.task_name or getattr(self._inner, "task_name", None)
             hess_calc = build_uma_hessian_calculator(
                 self.model_name,
@@ -135,7 +136,7 @@ class UMA(InnerDelegatingCalculator):
                 device=self.device,
                 dtype=dtype_key,
             )
-            self._hessian_calcs[dtype_key] = hess_calc
+            self._hessian_calc = (dtype_key, hess_calc)
         return compute_uma_analytical_hessian(
             hess_calc, clean, device=self.device, _prepared=True
         )
@@ -394,25 +395,10 @@ def _borrowed_fairchem_model_cls(fairchem_cls: Any) -> type[Any]:
     return type("_BorrowedFairChemModel", (_BorrowedBase, fairchem_cls), {})
 
 
-def _build_borrowed_fairchem_model(
-    *,
-    fairchem_cls: Any,
-    predictor: Any,
-    task_name: Any,
-    device: Any,
-    model_name: str | None = None,
-) -> Any:
-    """Instantiate a minimal ``ModelInterface`` wrapper around a live FairChem predictor."""
-    return _borrowed_fairchem_model_cls(fairchem_cls)(
-        predictor=predictor,
-        task_name=task_name,
-        device=device,
-        model_name=model_name,
-    )
-
-
 def try_extract_torchsim_model_from_uma_calculator(
     calculator: Calculator,
+    *,
+    model_name: str | None = None,
 ) -> object | None:
     """Reuse the FairChem predictor already loaded on an ASE UMA calculator.
 
@@ -447,23 +433,24 @@ def try_extract_torchsim_model_from_uma_calculator(
     if task_name is None:
         task_name = getattr(inner, "task_name", None)
 
-    raw_model_name = getattr(calculator, "model_name", None)
-    model_name = (
-        raw_model_name.strip()
-        if isinstance(raw_model_name, str) and raw_model_name.strip()
+    raw_name = (
+        model_name
+        if model_name is not None
         else infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
+    )
+    resolved_model_name = (
+        raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else None
     )
 
     try:
         device = resolve_calculator_torch_device(
             calculator, predictor, allow_mps=False, backend_name="UMA"
         )
-        return _build_borrowed_fairchem_model(
-            fairchem_cls=FairChemModel,
+        return _borrowed_fairchem_model_cls(FairChemModel)(
             predictor=predictor,
             task_name=task_name,
             device=device,
-            model_name=model_name,
+            model_name=resolved_model_name,
         )
     except (AttributeError, TypeError, RuntimeError, SCGOValidationError) as exc:
         logger.debug(

@@ -188,6 +188,7 @@ class MirrorMutation(MutationOperator):
                     accepted_offspring = _try_pose(new_pos)
                     if accepted_offspring is not None:
                         return accepted_offspring
+                    break
 
         if deferred_shifted and self.last_attempt_count < max_main:
             deferred_shifted.sort(key=lambda item: item[0])

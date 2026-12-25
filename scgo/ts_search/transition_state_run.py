@@ -108,8 +108,9 @@ from .neb_checkpoint import (
     save_neb_result,
 )
 from .neb_endpoints import prepare_neb_endpoints
-from .neb_execution import PairExecutionSession
+from .neb_execution import PairExecutionSession, validate_prescreened_band_energy
 from .neb_interpolation import (
+    band_uses_mic,
     build_ts_torchsim_relaxer,
     build_validated_neb_band_from_cfg,
     evaluate_bands_single_point,
@@ -120,7 +121,7 @@ from .neb_interpolation import (
     validate_initial_neb_energy_profile,
     validate_initial_neb_path,
 )
-from .neb_surface import _effective_mic_pbc, ensure_symmetry_copy_energy
+from .neb_surface import _effective_mic_pbc
 from .parallel_neb import run_parallel_neb_search
 from .transition_state import find_transition_state
 from .transition_state_io import (
@@ -279,11 +280,9 @@ def _prioritize_adsorbate_pairs_by_idpp(
         ads_1 = np.asarray(
             band_imgs[-1].get_positions()[n_s + n_c : n_s + n_c + n_a], dtype=float
         )
-        use_band_mic = (
-            bool(neb_cfg.neb_interpolation_mic)
-            and any(bool(x) for x in band_imgs[0].pbc)
-            and not bool(band_imgs[-1].info.get("scgo_moiety_breaks_mic"))
-        )
+        use_band_mic = band_uses_mic(
+            neb_cfg.neb_interpolation_mic, band_imgs[-1]
+        ) and any(bool(x) for x in band_imgs[0].pbc)
         if use_band_mic:
             disp, _ = find_mic_fast(
                 ads_1 - ads_0,
@@ -315,19 +314,18 @@ def _prioritize_adsorbate_pairs_by_idpp(
             else minima[j][0]
         )
         try:
-            ensure_symmetry_copy_energy(
-                float(energies[-1]) if energies else None,
-                ref_prod_e,
+            validate_prescreened_band_energy(
+                energies,
+                product_energy=float(energies[-1]) if energies else None,
+                reference_reactant_energy=float(minima[i][0]),
+                reference_product_energy=ref_prod_e,
                 used_symmetry_copy=bool(
                     images and images[-1].info.get("scgo_symmetry_copy")
                 ),
-            )
-            validate_initial_neb_energy_profile(
-                energies,
-                reference_reactant_energy=float(minima[i][0]),
-                reference_product_energy=ref_prod_e,
                 min_saddle_prominence=neb_cfg.min_saddle_prominence,
                 max_spurious_barrier=neb_cfg.neb_max_spurious_barrier,
+                energy_already_verified=False,
+                validate_profile_fn=validate_initial_neb_energy_profile,
             )
         except SCGOValidationError as exc:
             logger.debug(
@@ -392,31 +390,6 @@ def _prioritize_adsorbate_pairs_by_idpp(
         verbosity=verbosity,
     )
     return kept
-
-
-def _backfill_pairs_by_geometry(
-    pairs: list[tuple[int, int]],
-    minima: list[tuple[float, Any]],
-    *,
-    max_pairs: int,
-    neb_cfg: NebRunConfig,
-    rng: Any,
-    logger: Any,
-    verbosity: int = 1,
-    calculator: Any | None = None,
-) -> list[tuple[int, int, list[Any]]]:
-    """CPU-only geometry backfill collecting up to ``max_pairs`` valid IDPP bands."""
-    return _screen_pairs_by_geometry(
-        pairs,
-        minima,
-        neb_cfg=neb_cfg,
-        rng=rng,
-        logger=logger,
-        verbosity=verbosity,
-        calculator=calculator,
-        stop_at=int(max_pairs),
-        stage_label="CPU geometry backfill",
-    )
 
 
 def _run_serial_neb_search(
@@ -937,6 +910,7 @@ def run_transition_state_search(
             "parallel_neb_max_batch_atoms": parallel_neb_max_batch_atoms,
             "neb_climb": neb_climb,
             "neb_interpolation_method": neb_interpolation_method,
+            "neb_tangent_method": neb_tangent_method,
             "neb_align_endpoints": neb_align_endpoints,
             "neb_perturb_sigma": neb_perturb_sigma,
             "neb_interpolation_mic": neb_interpolation_mic,
@@ -1360,7 +1334,6 @@ def run_transition_state_search(
         ),
         require_first_order_saddle=bool(require_first_order_saddle),
         hessian_max_mobile=hessian_max_mobile,
-        neb_tangent_method=neb_tangent_method,
         neb_spring_constant=neb_spring_constant,
         neb_interpolation_mic=neb_interpolation_mic,
         neb_surface_cell_remap=neb_surface_cell_remap,
@@ -1487,15 +1460,16 @@ def run_transition_state_search(
         ):
             if freeze_core_geometry:
                 shared_ase_calc = calculator_class(**calculator_kwargs)
-            geo_screened = _backfill_pairs_by_geometry(
+            geo_screened = _screen_pairs_by_geometry(
                 pairs_to_screen,
                 minima,
-                max_pairs=remaining_budget,
                 neb_cfg=neb_cfg,
                 rng=rng,
                 logger=logger,
                 verbosity=verbosity,
                 calculator=shared_ase_calc,
+                stop_at=int(remaining_budget),
+                stage_label="CPU geometry backfill",
             )
             if not geo_screened and not resumed_prefix_pairs:
                 logger.error(

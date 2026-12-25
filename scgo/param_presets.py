@@ -128,6 +128,18 @@ __all__ = [
 # spurious perpendicular negative modes into true first-order saddles.
 TS_NEB_FMAX: float = DEFAULT_FMAX_THRESHOLD
 
+# Production benchmark GA budget reference and high-energy BH Metropolis scale.
+_BENCHMARK_GA_NITER: int = 10
+_BENCHMARK_GA_POPULATION_SIZE: int = 50
+_BENCHMARK_GA_NITER_LOCAL_RELAXATION: int = 200
+_HIGH_ENERGY_BH_TEMPERATURE_EV: float = 2.0
+
+_RELAXER_KIND_BY_CALCULATOR: dict[str, str] = {
+    "MACE": "mace",
+    "UMA": "fairchem",
+    "UPET": "upet",
+}
+
 # --- Low-effort ("~25% of production") preset knobs -------------------------
 # Consumed by `get_low_effort_torchsim_ga_params` / `get_low_effort_ts_search_params`.
 # These are the single tuning surface for the examples and the Kaggle GPU CI
@@ -465,9 +477,9 @@ def _get_base_ga_benchmark_params(seed: int | None = None) -> GLOptimizerParams:
     params["optimizer_params"]["ga"].update(
         {
             "fmax": DEFAULT_FMAX_THRESHOLD,
-            "niter_local_relaxation": 200,
-            "niter": 10,
-            "population_size": 50,
+            "niter_local_relaxation": _BENCHMARK_GA_NITER_LOCAL_RELAXATION,
+            "niter": _BENCHMARK_GA_NITER,
+            "population_size": _BENCHMARK_GA_POPULATION_SIZE,
         },
     )
 
@@ -518,7 +530,6 @@ def _build_ga_calculator_params(
     seed: int | None = None,
     model_name: str | None = None,
     calculator_kwargs: dict[str, Any] | None = None,
-    relaxer_kind: str,
 ) -> GLOptimizerParams:
     """Build GA GO params for a calculator variant with a TorchSim relaxer.
 
@@ -530,6 +541,11 @@ def _build_ga_calculator_params(
     with ``max_steps=None``; the GA assigns ``relaxer.max_steps`` from
     ``niter_local_relaxation`` at run time.
     """
+    relaxer_kind = _RELAXER_KIND_BY_CALCULATOR.get(
+        normalize_calculator_name(calculator)
+    )
+    if relaxer_kind is None:
+        raise SCGOValidationError(f"Unsupported TorchSim calculator={calculator!r}")
     if effort == "benchmark":
         params = _get_base_ga_benchmark_params(seed)
     elif effort == "default":
@@ -539,7 +555,10 @@ def _build_ga_calculator_params(
 
     params["calculator"] = calculator
     if calculator_kwargs is not None:
-        params["calculator_kwargs"] = cast(CalculatorKwargs, dict(calculator_kwargs))
+        params["calculator_kwargs"] = cast(
+            CalculatorKwargs,
+            {**default_calculator_kwargs(calculator), **calculator_kwargs},
+        )
     if model_name is not None:
         params["calculator_kwargs"]["model_name"] = model_name
         if relaxer_kind == "mace":
@@ -590,8 +609,7 @@ def get_uma_ga_benchmark_params(
         effort="benchmark",
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={"model_name": model_name, "task_name": uma_task},
-        relaxer_kind="fairchem",
+        calculator_kwargs={**default_calculator_kwargs("UMA"), "task_name": uma_task},
     )
 
 
@@ -610,9 +628,7 @@ def get_default_uma_params() -> GLOptimizerParams:
     return _build_ga_calculator_params(
         "UMA",
         effort="default",
-        model_name=DEFAULT_UMA_MODEL,
         calculator_kwargs=default_calculator_kwargs("UMA"),
-        relaxer_kind="fairchem",
     )
 
 
@@ -636,8 +652,7 @@ def get_upet_ga_benchmark_params(
         effort="benchmark",
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={"model_name": model_name, "version": version},
-        relaxer_kind="upet",
+        calculator_kwargs={**default_calculator_kwargs("UPET"), "version": version},
     )
 
 
@@ -651,9 +666,7 @@ def get_default_upet_params() -> GLOptimizerParams:
     return _build_ga_calculator_params(
         "UPET",
         effort="default",
-        model_name=DEFAULT_UPET_MODEL,
         calculator_kwargs=default_calculator_kwargs("UPET"),
-        relaxer_kind="upet",
     )
 
 
@@ -665,7 +678,6 @@ def _build_system_mlip_ga_params(
     seed: int | None,
     model_name: str | None,
     calculator_kwargs: dict[str, Any] | None,
-    relaxer_kind: str,
     low_effort: bool = False,
 ) -> GLOptimizerParams:
     """Validate system settings, build benchmark MLIP GA params, and apply optional budget."""
@@ -679,7 +691,6 @@ def _build_system_mlip_ga_params(
         seed=seed,
         model_name=model_name,
         calculator_kwargs=calculator_kwargs,
-        relaxer_kind=relaxer_kind,
     )
     if surface_config is not None:
         params["surface_config"] = surface_config
@@ -720,7 +731,6 @@ def get_torchsim_ga_params(
         seed=seed,
         model_name=model_name,
         calculator_kwargs=None,
-        relaxer_kind="mace",
         low_effort=False,
     )
 
@@ -758,7 +768,7 @@ def get_high_energy_params() -> GLOptimizerParams:
     params["fitness_strategy"] = "high_energy"
 
     # Elevated fixed Metropolis scale (vs default "auto") for broader uphill acceptance.
-    params["optimizer_params"]["bh"]["temperature"] = 2.0
+    params["optimizer_params"]["bh"]["temperature"] = _HIGH_ENERGY_BH_TEMPERATURE_EV
 
     return params
 
@@ -907,7 +917,6 @@ def get_low_effort_torchsim_ga_params(
         seed=seed,
         model_name=model_name,
         calculator_kwargs=None,
-        relaxer_kind="mace",
         low_effort=True,
     )
 
@@ -933,8 +942,7 @@ def get_low_effort_upet_ga_params(
         surface_config=surface_config,
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={"model_name": model_name, "version": version},
-        relaxer_kind="upet",
+        calculator_kwargs={**default_calculator_kwargs("UPET"), "version": version},
         low_effort=True,
     )
 
@@ -959,8 +967,7 @@ def get_low_effort_uma_ga_params(
         surface_config=surface_config,
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={"model_name": model_name, "task_name": uma_task},
-        relaxer_kind="fairchem",
+        calculator_kwargs={**default_calculator_kwargs("UMA"), "task_name": uma_task},
         low_effort=True,
     )
 

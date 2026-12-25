@@ -10,6 +10,7 @@ from ase import Atoms
 from ase.data import chemical_symbols
 
 from scgo.ase_ga_patches._slab_clash import SlabClashChecker, build_mobile_units
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
     get_covalent_radius,
     get_covalent_radius_by_z,
@@ -224,7 +225,11 @@ def split_slab_and_mobile(
     n_top: int | None,
 ) -> tuple[Atoms, Atoms, int]:
     """Split combined slab+mobile ``Atoms`` into fixed slab and mobile region."""
-    n_mobile = len(atoms) if n_top is None else n_top
+    n_mobile = len(atoms) if n_top is None else int(n_top)
+    if n_mobile < 0 or n_mobile > len(atoms):
+        raise SCGOValidationError(
+            f"n_top={n_top} is out of bounds for atoms of length {len(atoms)}"
+        )
     split = len(atoms) - n_mobile
     return atoms[:split], atoms[split:], n_mobile
 
@@ -575,16 +580,29 @@ def _analytical_axis_clearance_shift(
     axial = np.einsum("ijk,k->ij", diff, axis)
     perp_vec = diff - axial[:, :, None] * axis[None, None, :]
     perp_sq = np.einsum("ijk,ijk->ij", perp_vec, perp_vec)
+    if not np.any(perp_sq + axial * axial < req * req):
+        return 0.0
     target = req + float(margin)
     target_sq = target * target
     overlap = perp_sq < target_sq
     if not np.any(overlap):
         return 0.0
-    needed = (
-        np.sqrt(np.maximum(0.0, target_sq[overlap] - perp_sq[overlap])) - axial[overlap]
-    )
-    shift = float(np.max(needed))
-    return shift if shift > 0.0 else 0.0
+    ax_ov = axial[overlap]
+    h = np.sqrt(np.maximum(0.0, target_sq[overlap] - perp_sq[overlap]))
+    hi = h - ax_ov
+    pos_mask = hi > 0.0
+    if not np.any(pos_mask):
+        return 0.0
+    lo = -ax_ov[pos_mask] - h[pos_mask]
+    hi = hi[pos_mask]
+    order = np.argsort(lo)
+    t = 0.0
+    for lo_val, hi_val in zip(lo[order], hi[order], strict=True):
+        if float(lo_val) >= t:
+            break
+        if float(hi_val) > t:
+            t = float(hi_val)
+    return t
 
 
 def _rigid_moiety_unit_groups(

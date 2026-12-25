@@ -22,12 +22,12 @@ number of tasks so small batches never spawn idle workers.
 
 from __future__ import annotations
 
-import numbers
 import os
 
 from scgo.exceptions import (
     SCGOValidationError,
 )
+from scgo.utils.validation import validate_int_bounds
 
 DEFAULT_N_JOBS = 1
 """Project-wide parallelism default.
@@ -65,11 +65,12 @@ def validate_n_jobs(n_jobs: int, name: str = "n_jobs") -> None:
     Raises:
         SCGOValidationError: If ``n_jobs`` is not a supported value.
     """
-    if isinstance(n_jobs, bool) or not isinstance(n_jobs, numbers.Integral):
+    try:
+        value = validate_int_bounds(name, n_jobs)
+    except SCGOValidationError as exc:
         raise SCGOValidationError(
             f"{name} must be an integer (-1, -2, or >= 1), got {n_jobs!r}"
-        )
-    value = int(n_jobs)
+        ) from exc
     if value not in (-1, -2) and value < 1:
         raise SCGOValidationError(f"{name} must be -1, -2, or >= 1, got {n_jobs}")
 

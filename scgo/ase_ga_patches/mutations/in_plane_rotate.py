@@ -8,7 +8,10 @@ import numpy as np
 from ase import Atoms
 
 from scgo.ase_ga_patches.mutations._context import _MutationContext
-from scgo.ase_ga_patches.mutations._geometry import iter_budgeted_candidates
+from scgo.ase_ga_patches.mutations._geometry import (
+    iter_budgeted_candidates,
+    moved_past_identity,
+)
 from scgo.ase_ga_patches.mutations._operator_base import (
     MutationOperator,
     _prepare_mobile_target,
@@ -72,7 +75,7 @@ class InPlaneRotateMutation(MutationOperator):
         prepared = _prepare_mobile_target(self, atoms, unwrap=True)
         if prepared is None:
             return None
-        slab, mutant, pos, _num, _cell, _pbc, tags, mask = prepared
+        slab, mutant, pos, _num, cell, pbc, tags, mask = prepared
         if (
             self._policy.slab_is_search_target
             and self.target_tags is None
@@ -96,14 +99,16 @@ class InPlaneRotateMutation(MutationOperator):
             rotation = rotation_matrix_axis_angle(axis, angle)
             newpos = pos.copy()
             newpos[mask] = (pos[mask] - center) @ rotation.T + center
+            if not moved_past_identity(pos, newpos, cell=cell, pbc=pbc):
+                return None
 
-            accepted = ctx.accept_pos(newpos, already_gathered=True)
-            if accepted is not None:
-                return ctx.assemble_offspring(accepted)
-
-            if can_lift:
+            status = ctx.classify_pos(newpos, already_gathered=True)
+            if status == "accepted":
+                mutant.set_positions(newpos, apply_constraint=False)
+                return ctx.assemble_offspring(mutant)
+            if status == "slab_clash" and can_lift:
                 return ctx.try_with_slab_lift(
-                    newpos, movable_mask=mask, already_gathered=True, atol=0.0
+                    newpos, movable_mask=mask, already_gathered=True
                 )
             return None
 

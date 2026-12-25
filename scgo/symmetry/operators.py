@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -73,12 +74,20 @@ def stamp_pairing_symmetry(
     | NormalizedConnectivityFactor
     | None = None,
 ) -> None:
-    """Stamp a pairing operator (and dual inner operators) with symmetry context."""
-    ops = [pairing]
-    for attr in ("primary", "secondary", "exploratory", "fragment", "structural"):
-        inner = getattr(pairing, attr, None)
-        if inner is not None and not any(inner is existing for existing in ops):
-            ops.append(inner)
+    """Stamp a pairing operator (and any nested inner operators) with symmetry context."""
+    ops: list[object] = []
+    seen_ids: set[int] = set()
+    queue: deque[object] = deque([pairing])
+    while queue:
+        cur = queue.popleft()
+        if id(cur) in seen_ids:
+            continue
+        seen_ids.add(id(cur))
+        ops.append(cur)
+        for attr in ("primary", "secondary", "exploratory", "fragment", "structural"):
+            inner = getattr(cur, attr, None)
+            if inner is not None and id(inner) not in seen_ids:
+                queue.append(inner)
     stamp_operator_symmetry(
         ops,
         system_type=system_type,
@@ -733,7 +742,7 @@ class SymmetryOperatorMutation(_UnarySymmetryMutation):
             atoms,
             self.rng,
             displace_strength=self.displace_strength,
-            **self._core_symmetry_kwargs(),
+            **self._core_symmetry_kwargs(include_cf=True),
         )
 
     def _mutation_desc(self) -> str:

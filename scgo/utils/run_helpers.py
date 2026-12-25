@@ -234,7 +234,7 @@ def _normalize_mace_dispersion(
     ck = params_dict.get("calculator_kwargs")
     if not isinstance(ck, dict):
         return
-    explicit = isinstance(user_calculator_kwargs, dict) and (
+    explicit = isinstance(user_calculator_kwargs, Mapping) and (
         "dispersion_xc" in user_calculator_kwargs
     )
     drop_mace_dispersion_unless_matpes(
@@ -246,7 +246,7 @@ def _normalize_mace_dispersion(
 
 def _calculator_kwargs_for_change(
     calculator: str,
-    user_kwargs: dict[str, Any] | None,
+    user_kwargs: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Defaults for ``calculator``, overlaid with explicit user kwargs."""
     merged = default_calculator_kwargs(calculator)
@@ -274,7 +274,7 @@ def initialize_params(params: Mapping[str, Any] | None) -> dict[str, Any]:
         if user_calc != default_calc:
             merged["calculator_kwargs"] = _calculator_kwargs_for_change(
                 str(params["calculator"]),
-                user_ck if isinstance(user_ck, dict) else None,
+                user_ck if isinstance(user_ck, Mapping) else None,
             )
     if merged.get("calculator_kwargs") is None:
         merged["calculator_kwargs"] = default_calculator_kwargs(
@@ -369,7 +369,16 @@ def initialize_ts_params(
         merged["calculator_kwargs"] = dict(base["calculator_kwargs"])
     else:
         merged = deep_merge_dicts(base, ts_params, copy_base=False)
-    _normalize_mace_dispersion(merged, user_calculator_kwargs=user_ck)
+    if merged.get("calculator_kwargs") is None:
+        merged["calculator_kwargs"] = default_calculator_kwargs(
+            str(merged["calculator"])
+        )
+    disp_ck = (
+        go_params.get("calculator_kwargs")
+        if (not calc_changed and user_ck is None and go_params is not None)
+        else user_ck
+    )
+    _normalize_mace_dispersion(merged, user_calculator_kwargs=disp_ck)
     return merged
 
 

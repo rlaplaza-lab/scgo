@@ -8,7 +8,6 @@ from typing import Literal
 
 import pytest
 from ase import Atoms
-from ase.build import fcc111
 
 from scgo.param_presets import get_testing_params, get_ts_search_params
 from scgo.runner_api import run_go, run_go_ts
@@ -27,6 +26,7 @@ from tests.helpers import (
     assert_e2e_minima_list,
     assert_supported_cluster_binding,
     expected_case_formula,
+    make_pt111_surface_config,
     ts_result_degraded_reason,
 )
 
@@ -34,10 +34,9 @@ SEED = 42
 
 
 def _pt111_surface_config() -> SurfaceSystemConfig:
-    slab = fcc111("Pt", size=(2, 2, 2), vacuum=6.0, orthogonal=True)
-    slab.pbc = True
-    return SurfaceSystemConfig(
-        slab=slab,
+    return make_pt111_surface_config(
+        size=(2, 2, 2),
+        pbc=True,
         adsorption_height_min=1.0,
         adsorption_height_max=2.8,
         fix_all_slab_atoms=True,

@@ -108,23 +108,9 @@ class CutAndSplicePairing(OffspringCreator):
     Creates offspring from two parent structures using
     a randomly generated cutting plane.
 
-    The parents may have different unit cells, in which
-    case the offspring unit cell will be a random combination
-    of the parent cells.
-
-    The basic implementation (for fixed unit cells) is
-    described in:
-
+    Both parents must share the same fixed unit cell (as in
     :doi:`L.B. Vilhelmsen and B. Hammer, PRL, 108, 126101 (2012)
-    <10.1103/PhysRevLett.108.126101>`
-
-    The extension to variable unit cells is similar to:
-
-    * :doi:`Glass, Oganov, Hansen, Comp. Phys. Comm. 175 (2006) 713-720
-      <10.1016/j.cpc.2006.07.020>`
-
-    * :doi:`Lonie, Zurek, Comp. Phys. Comm. 182 (2011) 372-387
-      <10.1016/j.cpc.2010.07.048>`
+    <10.1103/PhysRevLett.108.126101>`).
 
     The operator can furthermore preserve molecular identity
     if desired (see the *use_tags* kwarg). Atoms with the same
@@ -234,6 +220,13 @@ class CutAndSplicePairing(OffspringCreator):
             )
         else:
             self._slab_clash_checker = None
+        self._pair_tables_cache: (
+            tuple[
+                tuple[bytes, bytes, bool, bool],
+                tuple[np.ndarray | None, np.ndarray | None],
+            ]
+            | None
+        ) = None
 
     def _cut_unit_index_groups(
         self, tags: np.ndarray, tag_value: int
@@ -499,6 +492,9 @@ class CutAndSplicePairing(OffspringCreator):
             cell_inv_T = np.linalg.inv(cell_array.T)
         except np.linalg.LinAlgError:
             return []
+        total_weight = int(np.sum(weights))
+        nmin = self._effective_nmin(total_weight)
+        target = 0.5 * total_weight
         jittered = []
         for score, cut_point, cut_normal in configs:
             cut_normal_cart = np.asarray(cut_normal, dtype=float) @ cell_array
@@ -507,26 +503,21 @@ class CutAndSplicePairing(OffspringCreator):
                 jittered.append((score, cut_point, cut_normal))
                 continue
             unit = cut_normal_cart / norm
-            projections = np.concatenate(
-                [
-                    np.dot(centers_a1, unit),
-                    np.dot(centers_a2, unit),
-                ]
+            proj1 = centers_a1 @ unit
+            proj2 = centers_a2 @ unit
+            span = max(float(np.max(proj1)), float(np.max(proj2))) - min(
+                float(np.min(proj1)), float(np.min(proj2))
             )
-            span = float(np.max(projections) - np.min(projections))
             offset = self.rng.uniform(-0.25 * span, 0.25 * span)
             cut_point_cart = (
                 np.dot(np.asarray(cut_point, dtype=float), cell_array)[0]
                 + offset * unit
             )
             new_cut_point = (cell_inv_T @ cut_point_cart)[np.newaxis, :]
-            new_score = self._estimate_cut_balance(
-                centers_a1,
-                centers_a2,
-                weights,
-                cut_point_cart,
-                unit,
-            )
+            cut_proj = float(np.dot(cut_point_cart, unit))
+            count1 = int(np.sum(weights[proj1 > cut_proj]))
+            count2 = int(np.sum(weights[proj2 < cut_proj]))
+            new_score = self._score_cut_counts(count1, count2, nmin, target)
             jittered.append((new_score, new_cut_point, cut_normal))
 
         jittered.sort(key=lambda item: item[0])
@@ -975,12 +966,25 @@ class CutAndSplicePairing(OffspringCreator):
         raw_nmin = self._effective_nmin(n_mix)
         nmin = min(raw_nmin, _max_feasible_both_parent_atoms(weights.tolist()))
 
-        req_matrix = blmin_matrix(numbers, self.blmin) if self.blmin else None
-        same_moiety_mask: np.ndarray | None = (
-            build_same_moiety_mask(orig_tags, split_tag_zero=self.split_core_tag)
-            if self.use_tags
-            else None
+        table_key = (
+            np.ascontiguousarray(numbers, dtype=int).tobytes(),
+            np.ascontiguousarray(orig_tags, dtype=int).tobytes(),
+            bool(self.use_tags),
+            bool(self.split_core_tag),
         )
+        if (
+            self._pair_tables_cache is not None
+            and self._pair_tables_cache[0] == table_key
+        ):
+            req_matrix, same_moiety_mask = self._pair_tables_cache[1]
+        else:
+            req_matrix = blmin_matrix(numbers, self.blmin) if self.blmin else None
+            same_moiety_mask = (
+                build_same_moiety_mask(orig_tags, split_tag_zero=self.split_core_tag)
+                if self.use_tags
+                else None
+            )
+            self._pair_tables_cache = (table_key, (req_matrix, same_moiety_mask))
 
         return _PreparedCutParents(
             a1=a1,

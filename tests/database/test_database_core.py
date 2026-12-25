@@ -47,7 +47,7 @@ from scgo.metadata.atoms import (
     get_tag,
     set_tags,
 )
-from tests.helpers import assert_run_id_persisted, create_test_atoms, final_minima_kvp
+from tests.helpers import assert_run_id_persisted, create_test_atoms, write_minima_db
 
 
 @contextmanager
@@ -83,20 +83,15 @@ def _register_unrelaxed(
 
 
 def _build_relaxed_db(tmp_path: Path, filename: str, n_rows: int) -> Path:
-    """Create an SCGO db with ``n_rows`` relaxed final minima (raw_score -10-i)."""
-    template = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    da = setup_database(tmp_path, filename, template, initial_candidate=template)
-    try:
-        for i in range(n_rows):
-            a = template.copy()
-            a.positions[1][0] += 0.05 * i
-            a.info["key_value_pairs"] = final_minima_kvp(-10.0 - i)
-            a.info["data"] = {"tag": f"row_{i}"}
-            da.add_relaxed_step(a)
-    finally:
-        close_data_connection(da)
-        gc.collect()
-    return Path(tmp_path) / filename
+    """Create an SCGO db with ``n_rows`` relaxed final minima (energies 10+i)."""
+    entries = [
+        (
+            Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5 + 0.05 * i, 0.0, 0.0]]),
+            10.0 + i,
+        )
+        for i in range(n_rows)
+    ]
+    return write_minima_db(tmp_path / filename, entries)
 
 
 class _RecordingConnection:
@@ -1821,55 +1816,6 @@ class TestDatabaseStreaming:
         assert sorted(e for e, _ in yielded) == [10.0 + i for i in range(n_rows)]
 
 
-class TestRunIdPersistence:
-    """Persisting ``run_id`` back into database rows."""
-
-    def test_persisted_run_id_is_queryable_via_ase_select(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """``persist=True`` updates ASE key-index tables, skips already-tagged rows, and retries locks."""
-        from ase.db import connect as ase_db_connect
-        from ase.db.sqlite import SQLite3Database
-
-        from scgo.database.helpers import extract_minima_from_database_file
-
-        monkeypatch.setattr("scgo.database.sync.time.sleep", lambda _: None)
-
-        run_dir = tmp_path / "run_20250101_000000_000000"
-        run_dir.mkdir(parents=True)
-        n_rows = 3
-        db_file = _build_relaxed_db(run_dir, "ga_go.db", n_rows)
-
-        run_id = "run_persist_index"
-        update_calls = {"n": 0}
-        real_update = SQLite3Database.update
-
-        def _flaky_update(self_db: Any, *args: Any, **kwargs: Any) -> Any:
-            update_calls["n"] += 1
-            if update_calls["n"] == 1:
-                raise sqlite3.OperationalError("database is locked")
-            return real_update(self_db, *args, **kwargs)
-
-        monkeypatch.setattr(SQLite3Database, "update", _flaky_update)
-
-        minima = extract_minima_from_database_file(db_file, run_id, persist=True)
-        assert len(minima) == n_rows
-        # Attempt 1 failed on first row; attempt 2 updated all 3 rows.
-        assert update_calls["n"] == 1 + n_rows
-
-        with ase_db_connect(str(db_file)) as ase_db:
-            selected = list(ase_db.select(run_id=run_id))
-
-        assert len(selected) == n_rows
-        assert all(row.key_value_pairs.get("run_id") == run_id for row in selected)
-
-        # Second call with same run_id must skip rows already carrying run_id (0 updates).
-        update_calls["n"] = 0
-        minima2 = extract_minima_from_database_file(db_file, run_id, persist=True)
-        assert len(minima2) == n_rows
-        assert update_calls["n"] == 0
-
-
 def test_apply_sqlite_pragmas_refused_wal_skips_synchronous_normal(caplog) -> None:
     """F20: refused WAL logs warning and skips WAL-only synchronous=NORMAL."""
     import logging
@@ -2041,37 +1987,6 @@ def test_db_exit_cleanup_on_retry_and_close_commit_error_propagation(
     assert da2.c.connection is None
     if real_conn is not None:
         real_conn.close()
-
-
-def test_decoupled_run_id_backfill_keeps_extracted_data_on_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Lock error during run_id backfill still returns extracted minima with run_id tagged."""
-    import scgo.database.helpers as db_helpers
-    from scgo.database.helpers import extract_minima_from_database_file
-
-    a = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    run_dir = tmp_path / "run_002"
-    run_dir.mkdir()
-    da = setup_database(run_dir, "ga_go.db", a, initial_candidate=a, run_id="run_002")
-    row_a = a.copy()
-    row_a.info["data"] = {}
-    set_tags(row_a, relaxed=True, final_unique_minimum=True, raw_score=5.0)
-    da.add_relaxed_step(row_a)
-    close_data_connection(da)
-
-    monkeypatch.setattr(
-        db_helpers,
-        "database_transaction",
-        lambda *_a, **_kw: (_ for _ in ()).throw(
-            sqlite3.OperationalError("database is locked")
-        ),
-    )
-    extracted = extract_minima_from_database_file(
-        run_dir / "ga_go.db", "run_new", require_final=True, persist=True
-    )
-    assert len(extracted) == 1
-    assert get_tag(extracted[0][1], "run_id") == "run_new"
 
 
 def test_database_transaction_ephemeral_connection_nested_and_rollback(

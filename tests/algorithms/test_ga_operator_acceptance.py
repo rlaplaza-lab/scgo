@@ -18,13 +18,7 @@ from typing import Any
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import fcc111
-from ase_ga.utilities import (
-    atoms_too_close,
-    atoms_too_close_two_sets,
-    closest_distances_generator,
-    get_all_atom_types,
-)
+from ase_ga.utilities import atoms_too_close, atoms_too_close_two_sets
 from scipy.spatial.distance import pdist
 
 from scgo.algorithms.ga_operators import (
@@ -45,7 +39,13 @@ from tests.algorithms.ga_acceptance_helpers import (
     _gas_pt3_oh_parent,
     _surface_pt3_oh_parent,
 )
-from tests.helpers import oh_template as _oh_template
+from tests.helpers import (
+    blmin_for_atoms,
+    make_pt111_surface_config,
+)
+from tests.helpers import (
+    oh_template as _oh_template,
+)
 
 # The active mirror and bounded cut selection make crossover acceptance fast
 # enough that large legacy outer retry caps are unnecessary here.
@@ -188,11 +188,7 @@ def _gas_pt55_template_parent() -> tuple[Atoms, list[str], dict]:
         vacuum=10.0,
     )
     parent = _plain_atoms(raw)
-    blmin = closest_distances_generator(
-        get_all_atom_types(parent, list({int(z) for z in parent.get_atomic_numbers()})),
-        ratio_of_covalent_radii=0.7,
-    )
-    return parent, composition, blmin
+    return parent, composition, blmin_for_atoms(parent)
 
 
 def _gas_pt55_random_spherical_parent(seed: int) -> tuple[Atoms, list[str], dict]:
@@ -204,11 +200,7 @@ def _gas_pt55_random_spherical_parent(seed: int) -> tuple[Atoms, list[str], dict
         vacuum=10.0,
     )
     parent = _plain_atoms(raw)
-    blmin = closest_distances_generator(
-        get_all_atom_types(parent, list({int(z) for z in parent.get_atomic_numbers()})),
-        ratio_of_covalent_radii=0.7,
-    )
-    return parent, composition, blmin
+    return parent, composition, blmin_for_atoms(parent)
 
 
 def _surface_pt20_system(
@@ -216,7 +208,16 @@ def _surface_pt20_system(
     rng_b: np.random.Generator,
 ) -> tuple[Atoms, Atoms, Atoms, Atoms, list[str], dict, int]:
     # Larger in-plane cell improves odds of placing a 20-atom cluster without clashes.
-    slab = fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
+    cfg = make_pt111_surface_config(
+        size=(4, 4, 2),
+        vacuum=6.0,
+        adsorption_height_min=1.0,
+        adsorption_height_max=3.2,
+        max_placement_attempts=3500,
+        cluster_init_vacuum=10.0,
+        init_mode="random_spherical",
+    )
+    slab = cfg.slab
     composition = ["Pt"] * 20
     n_slab = len(slab)
     n_top = len(composition)
@@ -228,21 +229,7 @@ def _surface_pt20_system(
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    idx_top = range(n_slab, n_slab + n_top)
-    top_z = list({int(tmpl[i].number) for i in idx_top})
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, top_z),
-        ratio_of_covalent_radii=0.7,
-    )
-
-    cfg = SurfaceSystemConfig(
-        slab=slab,
-        adsorption_height_min=1.0,
-        adsorption_height_max=3.2,
-        max_placement_attempts=3500,
-        cluster_init_vacuum=10.0,
-        init_mode="random_spherical",
-    )
+    blmin = blmin_for_atoms(tmpl, ratio=0.7)
 
     p1_raw = create_deposited_cluster(composition, slab, blmin, rng_a, cfg)
     p2_raw = create_deposited_cluster(composition, slab, blmin, rng_b, cfg)
@@ -525,17 +512,22 @@ def _gas_au4pt9_alloy_parent() -> tuple[Atoms, list[str], dict]:
         vacuum=10.0,
     )
     parent = _plain_atoms(raw)
-    blmin = closest_distances_generator(
-        get_all_atom_types(parent, list({int(z) for z in parent.get_atomic_numbers()})),
-        ratio_of_covalent_radii=0.7,
-    )
-    return parent, list(_AU4PT9), blmin
+    return parent, list(_AU4PT9), blmin_for_atoms(parent)
 
 
 def _surface_au4pt9_parent(
     rng: np.random.Generator,
 ) -> tuple[Atoms, list[str], dict, int]:
-    slab = fcc111("Pt", size=(4, 4, 2), vacuum=6.0, orthogonal=True)
+    cfg = make_pt111_surface_config(
+        size=(4, 4, 2),
+        vacuum=6.0,
+        adsorption_height_min=1.0,
+        adsorption_height_max=3.2,
+        max_placement_attempts=3500,
+        cluster_init_vacuum=10.0,
+        init_mode="template",
+    )
+    slab = cfg.slab
     composition = list(_AU4PT9)
     n_slab = len(slab)
     dummy = np.vstack([slab.get_positions(), np.zeros((len(composition), 3))])
@@ -545,21 +537,7 @@ def _surface_au4pt9_parent(
         cell=slab.cell,
         pbc=slab.pbc,
     )
-    top_z = list(
-        {int(tmpl[i].number) for i in range(n_slab, n_slab + len(composition))}
-    )
-    blmin = closest_distances_generator(
-        get_all_atom_types(tmpl, top_z),
-        ratio_of_covalent_radii=0.7,
-    )
-    cfg = SurfaceSystemConfig(
-        slab=slab,
-        adsorption_height_min=1.0,
-        adsorption_height_max=3.2,
-        max_placement_attempts=3500,
-        cluster_init_vacuum=10.0,
-        init_mode="template",
-    )
+    blmin = blmin_for_atoms(tmpl, ratio=0.7)
     deposited = create_deposited_cluster(composition, slab, blmin, rng, cfg)
     assert deposited is not None
     return _plain_atoms(deposited), composition, blmin, n_slab
@@ -770,11 +748,7 @@ def _bare_surface_setup():
     parent0 = _plain_atoms(surface_config.slab)
     composition = list(part.mobile_slab_symbols)
     n_slab = int(part.n_fixed)
-    top_z = list({int(z) for z in parent0.numbers[n_slab:]})
-    blmin = closest_distances_generator(
-        get_all_atom_types(parent0, top_z),
-        ratio_of_covalent_radii=0.7,
-    )
+    blmin = blmin_for_atoms(parent0)
     parent = _prepare_ga_parent(parent0, confid=3)
     return (
         parent,
@@ -828,11 +802,7 @@ def _surface_adsorbate_setup():
         ads,
         "surface_adsorbate",
     )
-    top_z = list({int(z) for z in combined.numbers[n_slab:]})
-    blmin = closest_distances_generator(
-        get_all_atom_types(combined, top_z),
-        ratio_of_covalent_radii=0.7,
-    )
+    blmin = blmin_for_atoms(combined)
     parent = _prepare_ga_parent(combined, confid=4)
     return (
         parent,
@@ -1020,12 +990,7 @@ def test_multimetallic_alloy_adsorbate_and_ternary_mutation_acceptance() -> None
     parent_ads = _prepare_ga_parent(core + placed, confid=1)
     parent_ads.set_tags([0] * len(core) + [1, 1])
     comp_ads = parent_ads.get_chemical_symbols()
-    blmin_ads = closest_distances_generator(
-        get_all_atom_types(
-            parent_ads, sorted({int(z) for z in parent_ads.get_atomic_numbers()})
-        ),
-        ratio_of_covalent_radii=0.7,
-    )
+    blmin_ads = blmin_for_atoms(parent_ads)
     ops_ads, nm_ads = create_mutation_operators(
         comp_ads,
         len(comp_ads),
@@ -1063,13 +1028,7 @@ def test_multimetallic_alloy_adsorbate_and_ternary_mutation_acceptance() -> None
         vacuum=10.0,
     )
     ternary_parent = _prepare_ga_parent(_plain_atoms(ternary_raw), confid=1)
-    blmin_tern = closest_distances_generator(
-        get_all_atom_types(
-            ternary_parent,
-            sorted({int(z) for z in ternary_parent.get_atomic_numbers()}),
-        ),
-        ratio_of_covalent_radii=0.7,
-    )
+    blmin_tern = blmin_for_atoms(ternary_parent)
     _, nm_tern = create_mutation_operators(
         ternary_comp,
         len(ternary_comp),

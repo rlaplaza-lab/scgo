@@ -133,7 +133,6 @@ def is_scgo_db(db_path: str | Path) -> bool:
     ``-wal`` / ``-journal`` stats. Transient open/read failures (e.g. lock
     contention or missing files) are not cached.
     """
-    # Local import avoids scgo.database.__init__ -> helpers -> db_stamp cycle.
     from scgo.database.connection import stat_sqlite_fingerprint
 
     fp = stat_sqlite_fingerprint(db_path)
@@ -166,8 +165,6 @@ def stamp_db(db_path: str | Path, *, schema_version: int | None = None) -> None:
     tools that build SQLite files directly. Invalidates the cached
     :func:`is_scgo_db` entry for ``db_path``.
     """
-    # Local import: scgo.database.connection pulls in the scgo.database package,
-    # which imports scgo.database.helpers, which imports this module.
     from scgo.database.connection import run_sqlite
     from scgo.database.sync import PRESET_HPC, database_retry
 

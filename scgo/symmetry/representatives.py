@@ -13,7 +13,11 @@ from numpy.random import Generator
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
-from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
+from scgo.constants import (
+    DEFAULT_SYMMETRY_RMSD_MAX,
+    DEFAULT_SYMMETRY_TOL,
+    ORBIT_OFF_DIAG_MIN_A,
+)
 from scgo.exceptions import SCGOValidationError
 from scgo.symmetry._frames import (
     dinfh_inversion_pairs,
@@ -82,7 +86,8 @@ def _representative_orbits(
     if fxyz.ndim != 2 or ops.ndim != 3 or len(ops) == 0 or len(zs) != len(fxyz):
         return [[rep] for rep in reps]
     tol_cutoff = max(
-        2.0 * float(tol if tol is not None else DEFAULT_SYMMETRY_TOL), 0.25
+        2.0 * float(tol if tol is not None else DEFAULT_SYMMETRY_TOL),
+        ORBIT_OFF_DIAG_MIN_A,
     )
     orbits: list[list[int]] = []
     for rep in reps:
@@ -928,6 +933,64 @@ class AlignedAuPair:
     center_a: np.ndarray | None = None
 
 
+def _match_and_align_finite_au(
+    pos_a: np.ndarray,
+    zs_a: Sequence[int],
+    reps_a: Sequence[int],
+    pos_b: np.ndarray,
+    zs_b: Sequence[int],
+    reps_b: Sequence[int],
+    *,
+    mults_a: Sequence[int] | None = None,
+    mults_b: Sequence[int] | None = None,
+    radii_a: Sequence[float] | np.ndarray | None = None,
+    radii_b: Sequence[float] | np.ndarray | None = None,
+    ops_a: np.ndarray | None = None,
+    ops_b: np.ndarray | None = None,
+    center_a: np.ndarray | None = None,
+    center_b: np.ndarray | None = None,
+    min_reps: int = 1,
+) -> tuple[list[int], np.ndarray] | None:
+    """Match finite-group AU representatives and align B onto A when ops are given."""
+    reps_a_list = [int(i) for i in reps_a]
+    if len(reps_a_list) < min_reps or len(reps_a_list) != len(reps_b):
+        return None
+    m_a = mults_a if mults_a is not None and len(mults_a) == len(reps_a_list) else None
+    m_b = mults_b if mults_b is not None and len(mults_b) == len(reps_b) else None
+    r_a = radii_a if radii_a is not None and len(radii_a) == len(reps_a_list) else None
+    r_b = radii_b if radii_b is not None and len(radii_b) == len(reps_b) else None
+    matched_b = _match_reps_by_element_and_shell(
+        pos_a,
+        zs_a,
+        reps_a_list,
+        pos_b,
+        zs_b,
+        reps_b,
+        mults_a=m_a,
+        mults_b=m_b,
+        radii_a=r_a,
+        radii_b=r_b,
+    )
+    if matched_b is None:
+        return None
+    if ops_a is not None and ops_b is not None:
+        aligned_b = _align_matched_reps(
+            pos_b,
+            matched_b,
+            pos_a,
+            reps_a_list,
+            ops_a=ops_a,
+            ops_b=ops_b,
+            center_a=center_a,
+            center_b=center_b,
+            zs_a=zs_a,
+            mults_a=m_a,
+            zs_b=zs_b,
+        )
+        return reps_a_list, aligned_b
+    return reps_a_list, pos_b[matched_b]
+
+
 def align_finite_au_analyses(
     parent_a: Atoms,
     parent_b: Atoms,
@@ -959,7 +1022,9 @@ def align_finite_au_analyses(
     zs_b = _atomic_numbers_from_atoms(parent_b[start_b:end_b])
     mults_a = _representative_multiplicities(analysis_a, frag_a, tol=tol)
     mults_b = _representative_multiplicities(analysis_b, frag_b, tol=tol)
-    matched_b = _match_reps_by_element_and_shell(
+    ops_a, center_a = world_group_ops_and_center(analysis_a, pos_a)
+    ops_b, center_b = world_group_ops_and_center(analysis_b, pos_b)
+    aligned = _match_and_align_finite_au(
         pos_a,
         zs_a,
         reps_a,
@@ -968,28 +1033,18 @@ def align_finite_au_analyses(
         reps_b,
         mults_a=mults_a,
         mults_b=mults_b,
-    )
-    if matched_b is None:
-        return None
-
-    ops_a, center_a = world_group_ops_and_center(analysis_a, pos_a)
-    ops_b, center_b = world_group_ops_and_center(analysis_b, pos_b)
-    aligned_b_reps = _align_matched_reps(
-        pos_b,
-        matched_b,
-        pos_a,
-        reps_a,
         ops_a=ops_a,
         ops_b=ops_b,
         center_a=center_a,
         center_b=center_b,
-        zs_a=zs_a,
-        mults_a=mults_a,
-        zs_b=zs_b,
+        min_reps=min_reps,
     )
+    if aligned is None:
+        return None
+    reps_a_list, aligned_b_reps = aligned
     return AlignedAuPair(
         frag_a=frag_a,
-        reps_a=reps_a,
+        reps_a=reps_a_list,
         pos_a=pos_a,
         zs_a=zs_a,
         mults_a=mults_a,

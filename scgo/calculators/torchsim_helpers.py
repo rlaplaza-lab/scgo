@@ -87,6 +87,7 @@ from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
 )
+from scgo.metadata.atoms import pop_tags
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.helpers import (
     copy_atoms,
@@ -193,10 +194,7 @@ def _finalize_torchsim_atoms(
     if final_fmax is not None and math.isfinite(final_fmax):
         tag_kwargs["final_fmax"] = float(final_fmax)
     else:
-        out.info.pop("final_fmax", None)
-        kvp = out.info.get("key_value_pairs")
-        if isinstance(kvp, dict):
-            kvp.pop("final_fmax", None)
+        pop_tags(out, "final_fmax")
     if relax_converged is not None:
         tag_kwargs["relax_converged"] = bool(relax_converged)
     finite_tags = {**tag_kwargs, "potential_energy": energy, "raw_score": -energy}
@@ -304,93 +302,88 @@ def build_torchsim_relaxer(
     if dtype is not None:
         base["dtype"] = dtype
 
-    if is_uma_like_calculator(calculator):
+    def _extract_uma() -> dict[str, Any]:
         from scgo.calculators.uma_helpers import (
             _uses_single_system_uma_inference_settings,
             try_extract_torchsim_model_from_uma_calculator,
         )
 
-        model_name = infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
-        intentional_skip = _uses_single_system_uma_inference_settings(calculator)
-        base.update(
-            relaxer_fields_from_live_calculator(
-                "UMA",
-                model_name=model_name,
-                calc_kwargs={
-                    "model_name": model_name,
-                    "task_name": getattr(calculator, "task_name", None),
-                },
-                shared_model=try_extract_torchsim_model_from_uma_calculator(calculator),
-                missing_name_msg=(
-                    "Cannot infer UMA model_name from calculator for TorchSim relaxer."
-                ),
-                warn_reload_msg=(
-                    None
-                    if intentional_skip
-                    else (
-                        "Could not extract live FairChem predictor from UMA "
-                        "calculator; TorchSim will reload the checkpoint"
-                    )
-                ),
-            )
-        )
-    elif is_upet_like_calculator(calculator):
+        name = infer_model_name_from_calculator(calculator, prefixes=("UMA-",))
+        return {
+            "model_name": name,
+            "calc_kwargs": {
+                "model_name": name,
+                "task_name": getattr(calculator, "task_name", None),
+            },
+            "shared_model": try_extract_torchsim_model_from_uma_calculator(
+                calculator, model_name=name
+            ),
+            "warn_reload_msg": (
+                None
+                if _uses_single_system_uma_inference_settings(calculator)
+                else (
+                    "Could not extract live FairChem predictor from UMA "
+                    "calculator; TorchSim will reload the checkpoint"
+                )
+            ),
+        }
+
+    def _extract_upet() -> dict[str, Any]:
         from scgo.calculators.upet_helpers import (
             try_extract_torchsim_model_from_upet_calculator,
         )
 
-        model_name = infer_model_name_from_calculator(
+        name = infer_model_name_from_calculator(
             calculator, prefixes=("UPET-",), strip_version_suffix=True
         )
-        allow_missing = bool(getattr(calculator, "checkpoint_path", None))
-        base.update(
-            relaxer_fields_from_live_calculator(
-                "UPET",
-                model_name=model_name,
-                calc_kwargs={
-                    "model_name": model_name,
-                    "version": getattr(calculator, "version", None),
-                    "checkpoint_path": getattr(calculator, "checkpoint_path", None),
-                    "non_conservative": getattr(calculator, "non_conservative", False),
-                },
-                shared_model=try_extract_torchsim_model_from_upet_calculator(
-                    calculator
-                ),
-                missing_name_msg=(
-                    "Cannot infer UPET model_name from calculator for TorchSim relaxer."
-                ),
-                warn_reload_msg=(
-                    "Could not extract live AtomisticModel from UPET "
-                    "calculator; TorchSim will reload the checkpoint"
-                ),
-                allow_missing_name=allow_missing,
-            )
-        )
-    elif is_mace_like_calculator(calculator):
+        return {
+            "model_name": name,
+            "calc_kwargs": {
+                "model_name": name,
+                "version": getattr(calculator, "version", None),
+                "checkpoint_path": getattr(calculator, "checkpoint_path", None),
+                "non_conservative": getattr(calculator, "non_conservative", False),
+            },
+            "shared_model": try_extract_torchsim_model_from_upet_calculator(calculator),
+            "warn_reload_msg": (
+                "Could not extract live AtomisticModel from UPET "
+                "calculator; TorchSim will reload the checkpoint"
+            ),
+            "allow_missing_name": bool(getattr(calculator, "checkpoint_path", None)),
+        }
+
+    def _extract_mace() -> dict[str, Any]:
         from scgo.calculators.mace_helpers import (
             try_extract_torchsim_model_from_mace_calculator,
         )
 
-        mace_model_name = infer_model_name_from_calculator(
-            calculator, prefixes=("MACE-",)
-        )
-        mace_kwargs: dict[str, Any] = {"model_name": mace_model_name}
+        name = infer_model_name_from_calculator(calculator, prefixes=("MACE-",))
+        ck: dict[str, Any] = {"model_name": name}
         if hasattr(calculator, "dispersion_xc"):
-            mace_kwargs["dispersion_xc"] = calculator.dispersion_xc
-        base.update(
-            relaxer_fields_from_live_calculator(
-                "MACE",
-                model_name=mace_model_name,
-                calc_kwargs=mace_kwargs,
-                shared_model=try_extract_torchsim_model_from_mace_calculator(
-                    calculator
-                ),
-                missing_name_msg=(
-                    "Cannot infer MACE model_name from calculator for TorchSim relaxer."
-                ),
-                warn_reload_msg=None,
+            ck["dispersion_xc"] = calculator.dispersion_xc
+        return {
+            "model_name": name,
+            "calc_kwargs": ck,
+            "shared_model": try_extract_torchsim_model_from_mace_calculator(calculator),
+            "warn_reload_msg": None,
+        }
+
+    for kind, predicate, extract in (
+        ("UMA", is_uma_like_calculator, _extract_uma),
+        ("UPET", is_upet_like_calculator, _extract_upet),
+        ("MACE", is_mace_like_calculator, _extract_mace),
+    ):
+        if predicate(calculator):
+            base.update(
+                relaxer_fields_from_live_calculator(
+                    kind,
+                    missing_name_msg=(
+                        f"Cannot infer {kind} model_name from calculator for TorchSim relaxer."
+                    ),
+                    **extract(),
+                )
             )
-        )
+            break
     else:
         raise SCGOValidationError(
             f"Calculator {type(calculator).__name__!r} does not support TorchSim; "
@@ -417,13 +410,6 @@ def _validate_torchsim_params(
     return dict(torchsim_params)
 
 
-class _DefaultMaceModelName(str):
-    """String subclass flagging an un-overridden default ``mace_model_name``."""
-
-
-_DEFAULT_MACE_MODEL_NAME: str = _DefaultMaceModelName(MATPES_R2SCAN_MODEL)
-
-
 @dataclass(eq=False, repr=False)
 class TorchSimBatchRelaxer:
     """Batched relaxer built on :func:`torch_sim.optimize` and :func:`torch_sim.static`.
@@ -437,7 +423,7 @@ class TorchSimBatchRelaxer:
     dtype: object | None = None
     model: object | None = None
     model_kind: str = "mace"
-    mace_model_name: str = _DEFAULT_MACE_MODEL_NAME
+    mace_model_name: str | None = None
     fairchem_model_name: str | None = None
     fairchem_task_name: str | None = None
     upet_model_name: str | None = None
@@ -561,10 +547,13 @@ class TorchSimBatchRelaxer:
 
         supplied_model = self.model is not None
         self._supplied_model = supplied_model
-        self._explicit_mace_model_name = not isinstance(
-            self.mace_model_name, _DefaultMaceModelName
+        self._explicit_mace_model_name = self.mace_model_name is not None
+        resolved_mace_name = (
+            MATPES_R2SCAN_MODEL
+            if self.mace_model_name is None
+            else str(self.mace_model_name)
         )
-        self.mace_model_name = str(self.mace_model_name)
+        self.mace_model_name = resolved_mace_name
         effective_model_kind = self.model_kind
         if supplied_model:
             detected_kind = classify_torchsim_model(self.model)
@@ -582,7 +571,7 @@ class TorchSimBatchRelaxer:
         raw_dispersion_xc = self.dispersion_xc
         self.dispersion_xc = resolve_relaxer_dispersion_xc(
             model_kind=effective_model_kind,
-            mace_model_name=self.mace_model_name,
+            mace_model_name=resolved_mace_name,
             dispersion_xc=raw_dispersion_xc,
             supplied_model=supplied_model,
         )
@@ -602,7 +591,7 @@ class TorchSimBatchRelaxer:
                 self._supplied_model = False
                 self.dispersion_xc = resolve_relaxer_dispersion_xc(
                     model_kind=effective_model_kind,
-                    mace_model_name=self.mace_model_name,
+                    mace_model_name=resolved_mace_name,
                     dispersion_xc=raw_dispersion_xc,
                     supplied_model=False,
                 )
@@ -884,7 +873,7 @@ class TorchSimBatchRelaxer:
                     fixed_idx = (
                         fixed_indices_per_sys[idx]
                         if fixed_indices_per_sys is not None
-                        else collect_ase_fixatoms_indices(atoms_seq[idx])
+                        else sorted(extract_fixatoms_indices(atoms_seq[idx]))
                     )
                     if fixed_idx:
                         mobile_mask = np.ones(len(forces), dtype=bool)
@@ -919,7 +908,7 @@ class TorchSimBatchRelaxer:
         atoms_seq, system_in = self._prepare_batch_atoms(
             atoms_list, always_state=False, include_constraints=False
         )
-        fixed_indices_per_sys = [collect_ase_fixatoms_indices(a) for a in atoms_seq]
+        fixed_indices_per_sys = [sorted(extract_fixatoms_indices(a)) for a in atoms_seq]
         logger.debug("Running TorchSim single-point evaluation via static()")
 
         def _static_once(state_arg: Any = system_in):
@@ -1198,6 +1187,11 @@ class TorchSimBatchRelaxer:
         runner_kwargs["max_steps"] = max_steps_now
         if max_steps_now == 0:
             return self._single_point_batch(atoms_list)
+        sbs = int(runner_kwargs.get("steps_between_swaps", 5))
+        if sbs <= 0 or max_steps_now % sbs != 0:
+            runner_kwargs["steps_between_swaps"] = (
+                1 if max_steps_now < sbs else math.gcd(max_steps_now, max(1, sbs))
+            )
 
         atoms_seq, system_in = self._prepare_batch_atoms(atoms_list)
         optimizer_arg: Any = self.optimizer
