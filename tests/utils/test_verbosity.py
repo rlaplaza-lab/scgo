@@ -600,7 +600,7 @@ def test_parallel_neb_forwards_verbosity_to_interpolate_and_save(
         raise SCGOValidationError("reject path after interpolate")
 
     monkeypatch.setattr(
-        "scgo.ts_search.parallel_neb.prepare_neb_endpoints", _fake_prepare
+        "scgo.ts_search.neb_interpolation.prepare_neb_endpoints", _fake_prepare
     )
     monkeypatch.setattr(
         "scgo.ts_search.parallel_neb.interpolate_path", _fake_interpolate
