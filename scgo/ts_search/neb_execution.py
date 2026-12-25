@@ -163,7 +163,7 @@ def validate_prescreened_band_energy(
     min_saddle_prominence: float | None,
     max_spurious_barrier: float | None,
     energy_already_verified: bool,
-    validate_profile_fn: Callable[..., None] = validate_initial_neb_energy_profile,
+    validate_profile_fn: Callable[..., None] | None = None,
 ) -> None:
     """Run symmetry-copy drift and initial energy-profile validation when not yet verified."""
     if energy_already_verified:
@@ -174,7 +174,8 @@ def validate_prescreened_band_energy(
         used_symmetry_copy=used_symmetry_copy,
     )
     if band_energies is not None:
-        validate_profile_fn(
+        profile_fn = validate_profile_fn or validate_initial_neb_energy_profile
+        profile_fn(
             band_energies,
             reference_reactant_energy=reference_reactant_energy,
             reference_product_energy=reference_product_energy,
@@ -188,11 +189,11 @@ def prescreen_band_energies_batch(
     ensure_relaxer: Callable[[], Any],
     *,
     prescreen_energy: bool,
-    evaluate_bands_fn: Callable[
-        [Sequence[Sequence[Atoms]], Any], list[list[float]]
-    ] = evaluate_bands_single_point,
+    evaluate_bands_fn: Callable[[Sequence[Sequence[Atoms]], Any], list[list[float]]]
+    | None = None,
 ) -> tuple[list[list[float] | None], dict[int, float]]:
     """Batch-evaluate cached/missing band and symmetry-copy product energies via TorchSim."""
+    eval_fn = evaluate_bands_fn or evaluate_bands_single_point
     band_energy_lists: list[list[float] | None] = [None] * len(bands)
     if bands and prescreen_energy:
         need_eval: list[int] = []
@@ -204,7 +205,7 @@ def prescreen_band_energies_batch(
             else:
                 need_eval.append(idx)
         if need_eval:
-            evaluated = evaluate_bands_fn(
+            evaluated = eval_fn(
                 [bands[k] for k in need_eval],
                 ensure_relaxer(),
             )

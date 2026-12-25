@@ -264,7 +264,7 @@ def make_surface_config(
     Leaving ``adsorption_height_min`` / ``adsorption_height_max`` as ``None``
     derives non-clashing contact heights analytically from covalent radii;
     explicit Ångström overrides are intersected with the physical contact window.
-    Additional keyword arguments are forwarded to :class:`SurfaceSystemConfig`.
+    Additional keyword arguments are forwarded to :class:`~scgo.surface.config.SurfaceSystemConfig`.
     """
     return SurfaceSystemConfig(
         slab=slab,
