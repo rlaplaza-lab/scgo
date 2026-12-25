@@ -119,15 +119,16 @@ def test_random_spherical_uses_get_covalent_radius_by_z(
     monkeypatch: pytest.MonkeyPatch, rng: Generator
 ) -> None:
     """Placement resolves radii through gap-filled helpers rather than raw ASE tables."""
+    ar_mod = importlib.import_module("scgo.initialization.atomic_radii")
     rs_mod = importlib.import_module("scgo.initialization.random_spherical")
-    calls: list[int] = []
-    real_by_z = get_covalent_radius_by_z
+    calls: list[str] = []
+    real_by_sym = get_covalent_radius
 
-    def tracking_by_z(z: int) -> float:
-        calls.append(int(z))
-        return real_by_z(z)
+    def tracking_by_sym(sym: str) -> float:
+        calls.append(sym)
+        return real_by_sym(sym)
 
-    monkeypatch.setattr(rs_mod, "get_covalent_radius_by_z", tracking_by_z)
+    monkeypatch.setattr(ar_mod, "get_covalent_radius", tracking_by_sym)
 
     atoms = rs_mod.random_spherical(
         composition=["Pt", "Pt", "Pt", "Au"],
@@ -135,7 +136,7 @@ def test_random_spherical_uses_get_covalent_radius_by_z(
         rng=rng,
     )
     assert len(atoms) == 4
-    assert calls, "expected placement path to call get_covalent_radius_by_z"
+    assert calls, "expected placement path to call gap-filled covalent radius helper"
 
 
 def test_build_blmin_symmetric_pairs() -> None:

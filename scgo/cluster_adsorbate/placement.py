@@ -24,7 +24,11 @@ from scgo.cluster_adsorbate.sites import (
 )
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import build_blmin_from_zs, get_covalent_radius
+from scgo.initialization.atomic_radii import (
+    build_blmin_from_zs,
+    covalent_radii_array,
+    get_covalent_radius,
+)
 from scgo.initialization.geometry_helpers import should_check_connectivity
 from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
 from scgo.initialization.steric_scoring import blmin_matrix
@@ -825,10 +829,8 @@ def place_fragment_on_cluster(
     if must_not_bond_atoms is not None and len(must_not_bond_atoms) > 0:
         forbid_pos = must_not_bond_atoms.get_positions()
         forbid_syms = must_not_bond_atoms.get_chemical_symbols()
-        forbid_radii = np.array(
-            [get_covalent_radius(s) for s in forbid_syms], dtype=float
-        )
-        frag_radii = np.array([get_covalent_radius(s) for s in symbols], dtype=float)
+        forbid_radii = covalent_radii_array(forbid_syms)
+        frag_radii = covalent_radii_array(symbols)
         # 1.03x margin keeps distinct fragments strictly outside covalent bonding
         forbid_thresholds = (
             bond_threshold_cross_matrix(
@@ -983,9 +985,12 @@ def place_fragments_on_core(
     first_fragment_site_candidates: dict[SiteType, list[SurfaceSiteCandidate]]
     | None = None,
     max_contact_distance_a: float | None = None,
+    update_site_core: bool = False,
+    forbid_fragment_recombination: bool = True,
 ) -> tuple[Atoms, list[str]] | None:
     """Place each fragment with farthest-point dispersion and non-recombination."""
     mobile = initial_mobile
+    current_site_core = site_core
     counts = (
         within_structure_site_counts if within_structure_site_counts is not None else {}
     )
@@ -1005,7 +1010,7 @@ def place_fragments_on_core(
             else site_candidates
         )
         placed = place_fragment_on_cluster(
-            site_core,
+            current_site_core,
             frag_tmpl,
             rng,
             config,
@@ -1014,12 +1019,20 @@ def place_fragments_on_core(
             within_structure_site_counts=counts,
             batch_site_counts=batch_site_counts,
             placement_metadata=frag_metadata,
-            site_core=site_core,
+            site_core=current_site_core,
             clash_atoms=clash_atoms_for(mobile),
             site_candidates=frag_site_candidates,
             uses_surface=uses_surface,
-            must_not_bond_atoms=placed_ads if len(placed_ads) > 0 else None,
-            occupied_anchors=occupied_anchors if occupied_anchors else None,
+            must_not_bond_atoms=(
+                placed_ads
+                if (forbid_fragment_recombination and len(placed_ads) > 0)
+                else None
+            ),
+            occupied_anchors=(
+                occupied_anchors
+                if (forbid_fragment_recombination and occupied_anchors)
+                else None
+            ),
             max_contact_distance_a=max_contact_distance_a,
         )
         if placed is None:
@@ -1028,4 +1041,6 @@ def place_fragments_on_core(
         occupied_anchors.append(placed.get_positions()[eff_anchor].copy())
         placed_ads.extend(placed)
         mobile = combine_mobile(mobile, placed)
+        if update_site_core:
+            current_site_core = mobile
     return mobile, site_types

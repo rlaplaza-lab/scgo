@@ -11,14 +11,8 @@ from scgo.cluster_adsorbate.config import (
     ClusterAdsorbateConfig,
     resolve_cluster_adsorbate_config,
 )
-from scgo.cluster_adsorbate.helpers import (
-    resolve_fragment_anchor_and_bond_axis,
-    resolve_fragment_local_anchor_and_bond_axis,
-)
-from scgo.cluster_adsorbate.placement import (
-    place_fragment_on_cluster,
-    place_fragments_on_core,
-)
+from scgo.cluster_adsorbate.helpers import resolve_fragment_anchor_and_bond_axis
+from scgo.cluster_adsorbate.placement import place_fragments_on_core
 from scgo.cluster_adsorbate.sites import get_or_compute_surface_site_candidates
 from scgo.constants import (
     DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
@@ -30,9 +24,12 @@ from scgo.initialization import (
     BatchInitPlan,
     create_initial_cluster,
     create_initial_cluster_batch,
-    emit_init_diagnostics,
     plan_batch_initialization,
     reset_init_diagnostics,
+)
+from scgo.initialization._batch_runner import (
+    emit_site_init_diagnostics,
+    validate_fixed_core_symbols,
 )
 from scgo.initialization.geometry_helpers import reorder_cluster_to_composition
 from scgo.system_types import (
@@ -45,7 +42,6 @@ from scgo.utils.combine_atoms import (
 )
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
-from scgo.utils.phase_logging import format_count_summary
 from scgo.utils.rng_helpers import create_child_rng
 from scgo.utils.site_counts import record_site_types, stamp_site_metadata
 
@@ -136,36 +132,24 @@ def build_adsorbate_only_cluster(
         return first
 
     for _ in range(max_placement_attempts):
-        combined = copy_atoms(first)
-        site_core = combined
-        within_structure_site_counts: dict[str, int] = {}
-        site_types: list[str] = []
-        all_ok = True
-        for frag_tmpl in fragment_templates[1:]:
-            frag_metadata: dict[str, str] = {}
-            eff_anchor, eff_bond_axis = resolve_fragment_local_anchor_and_bond_axis(
-                frag_tmpl, anchor, bond_axis
-            )
-            placed = place_fragment_on_cluster(
-                site_core,
-                frag_tmpl,
-                rng,
-                ca,
-                anchor_index=eff_anchor,
-                bond_axis=eff_bond_axis,
-                site_core=site_core,
-                clash_atoms=combined,
-                within_structure_site_counts=within_structure_site_counts,
-                batch_site_counts=batch_site_counts,
-                placement_metadata=frag_metadata,
-            )
-            if placed is None:
-                all_ok = False
-                break
-            site_types.append(frag_metadata.get("site_type", "directional_fallback"))
-            combined = combine_core_adsorbate(combined, placed)
-            site_core = combined
-        if all_ok:
+        base = copy_atoms(first)
+        placed = place_fragments_on_core(
+            base,
+            fragment_templates[1:],
+            rng,
+            ca,
+            anchor_index=anchor,
+            bond_axis=bond_axis,
+            site_candidates=None,
+            clash_atoms_for=lambda mob: mob,
+            initial_mobile=base,
+            combine_mobile=combine_core_adsorbate,
+            batch_site_counts=batch_site_counts,
+            update_site_core=True,
+            forbid_fragment_recombination=False,
+        )
+        if placed is not None:
+            combined, site_types = placed
             stamp_site_metadata(
                 combined, site_types=site_types, placement_metadata=placement_metadata
             )
@@ -237,11 +221,8 @@ def build_hierarchical_core_fragment_cluster(
 
     ca = resolve_cluster_adsorbate_config(cluster_adsorbate_config)
     anchor, bond_axis = resolve_fragment_anchor_and_bond_axis(adsorbate_definition)
-    if fixed_core is not None and list(fixed_core.get_chemical_symbols()) != core_list:
-        raise SCGOValidationError(
-            f"fixed_core symbols {fixed_core.get_chemical_symbols()} do not match "
-            f"expected core composition {core_list}."
-        )
+    if fixed_core is not None:
+        validate_fixed_core_symbols(fixed_core, core_list)
     outer_attempts = (
         (1 if len(fragments) <= 1 else min(max(1, int(max_placement_attempts)), 8))
         if fixed_core is not None
@@ -367,11 +348,7 @@ def build_hierarchical_core_fragment_cluster_batch(
 
     reset_init_diagnostics()
     if fixed_core is not None:
-        if list(fixed_core.get_chemical_symbols()) != core_list:
-            raise SCGOValidationError(
-                f"fixed_core symbols {fixed_core.get_chemical_symbols()} do not match "
-                f"expected core composition {core_list}."
-            )
+        validate_fixed_core_symbols(fixed_core, core_list)
         cores = [copy_atoms(fixed_core) for _ in range(n_structures)]
     else:
         sites_k = max(1, int(sites_per_core))
@@ -478,10 +455,5 @@ def build_hierarchical_core_fragment_cluster_batch(
             "max_placement_attempts or relax ClusterAdsorbateConfig."
         )
 
-    site_summary = format_count_summary(batch_site_counts) if batch_site_counts else ""
-    emit_init_diagnostics(
-        n_structures,
-        verbosity=verbosity,
-        extra=f"site types {site_summary}" if site_summary else "",
-    )
+    emit_site_init_diagnostics(n_structures, batch_site_counts, verbosity=verbosity)
     return results

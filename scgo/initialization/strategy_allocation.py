@@ -13,6 +13,7 @@ from ase import Atoms
 
 from scgo.utils.logging import get_logger, log_info_v
 
+from ._batch_runner import apportion_largest_remainder
 from .initialization_config import (
     EXACT_BASE_PCT,
     EXACT_PREFACTOR,
@@ -95,18 +96,12 @@ def _apportion_bounded_targets(
     if budget <= 0:
         return dict.fromkeys(keys, 0)
     if floor_sum > budget:
-        # Proportional Hamilton apportionment of the floors themselves within budget.
-        raw = {k: (clamped_floors[k] / floor_sum) * budget for k in keys}
-        base = {k: math.floor(raw[k]) for k in keys}
-        rem = budget - sum(base.values())
-        order = sorted(keys, key=lambda k: (-(raw[k] - base[k]), keys.index(k)))
-        for k in order:
-            if rem <= 0:
-                break
-            if base[k] < caps[k]:
-                base[k] += 1
-                rem -= 1
-        return base
+        return apportion_largest_remainder(
+            keys,
+            {k: float(clamped_floors[k]) for k in keys},
+            budget,
+            caps=caps,
+        )
 
     clipped = {k: float(min(caps[k], max(clamped_floors[k], desired[k]))) for k in keys}
     if sum(clipped.values()) <= budget:
@@ -114,36 +109,9 @@ def _apportion_bounded_targets(
 
     avail = budget - floor_sum
     excess = {k: max(0.0, clipped[k] - clamped_floors[k]) for k in keys}
-    excess_sum = sum(excess.values())
-    out = dict(clamped_floors)
-    if avail <= 0 or excess_sum <= 0.0:
-        return out
-
-    scaled = {k: (excess[k] / excess_sum) * avail for k in keys}
-    rems: list[tuple[float, int, str]] = []
-    for idx, k in enumerate(keys):
-        whole = min(caps[k] - out[k], math.floor(scaled[k]))
-        out[k] += whole
-        rems.append((scaled[k] - whole, -idx, k))
-
-    leftover = budget - sum(out.values())
-    for _frac, _neg_idx, k in sorted(rems, reverse=True):
-        if leftover <= 0:
-            break
-        if out[k] < caps[k]:
-            out[k] += 1
-            leftover -= 1
-
-    # Distribute any remaining unallocated excess capacity in priority order.
-    if leftover > 0:
-        for k in keys:
-            if leftover <= 0:
-                break
-            room = max(0, caps[k] - out[k])
-            take = min(leftover, room)
-            out[k] += take
-            leftover -= take
-    return out
+    room_caps = {k: max(0, int(caps[k]) - clamped_floors[k]) for k in keys}
+    added = apportion_largest_remainder(keys, excess, avail, caps=room_caps)
+    return {k: clamped_floors[k] + added[k] for k in keys}
 
 
 def _apply_guarantees(

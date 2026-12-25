@@ -63,6 +63,7 @@ from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import format_count_of
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
+from ._batch_runner import apportion_largest_remainder
 from .atomic_radii import (
     cluster_passes_ga_blmin,
     covalent_radii_array,
@@ -80,6 +81,7 @@ from .geometry_helpers import (
     _set_cubic_cell_and_center,
     _validate_cluster_defaults,
     _verify_exact_composition,
+    consume_lead_symbol,
     get_covalent_radius,
     reorder_cluster_to_composition,
     resolve_cluster_extent,
@@ -260,28 +262,29 @@ def is_near_magic_number(n_atoms: int, tolerance: int = MAGIC_NUMBER_TOLERANCE) 
     return abs(n_atoms - nearest) <= tolerance
 
 
-def _find_icosahedron_shells(n_atoms: int) -> int | None:
-    """Find the noshells parameter for an icosahedron closest to n_atoms.
-
-    Args:
-        n_atoms: Target number of atoms
-
-    Returns:
-        noshells parameter, or None if no suitable match
-    """
-    for noshells, count in ICOSAHEDRON_SHELL_TO_ATOMS.items():
-        if count == n_atoms:
-            return noshells
-
-    closest_shell = None
+def _find_nearest_table_param[P](
+    table: Sequence[tuple[int, P]], n_atoms: int
+) -> P | None:
+    """Find parameters in ``(count, params)`` table whose atom count is closest to ``n_atoms``."""
+    best_params: P | None = None
     min_diff = float("inf")
-    for noshells, count in ICOSAHEDRON_SHELL_TO_ATOMS.items():
-        diff: int = abs(count - n_atoms)
+    for count, params in table:
+        if count == n_atoms:
+            return params
+        diff = abs(count - n_atoms)
         if diff < min_diff:
             min_diff = diff
-            closest_shell = noshells
+            best_params = params
+    return best_params
 
-    return closest_shell
+
+_ICOSAHEDRON_PARAM_TABLE: tuple[tuple[int, int], ...] = tuple(
+    (count, noshells) for noshells, count in ICOSAHEDRON_SHELL_TO_ATOMS.items()
+)
+
+
+def _find_icosahedron_shells(n_atoms: int) -> int | None:
+    return _find_nearest_table_param(_ICOSAHEDRON_PARAM_TABLE, n_atoms)
 
 
 # Static exact atom-count tables for ASE Decahedron (p=1..5, q=1..5, r=0..1,
@@ -341,52 +344,12 @@ _OCTAHEDRON_PARAM_TABLE: tuple[tuple[int, tuple[int, int]], ...] = tuple(
 )
 
 
-def _decahedron_param_table() -> tuple[tuple[int, tuple[int, int, int]], ...]:
-    """Static table of ``(n_atoms, (p, q, r))`` for ASE Decahedron parameters."""
-    return _DECAHEDRON_PARAM_TABLE
-
-
 def _find_decahedron_params(n_atoms: int) -> tuple[int, int, int] | None:
-    """Find decahedron parameters (p, q, r) closest to n_atoms.
-
-    Args:
-        n_atoms: Target number of atoms
-
-    Returns:
-        Tuple of (p, q, r) parameters, or None if no suitable match
-    """
-    best_params: tuple[int, int, int] | None = None
-    min_diff = float("inf")
-    for count, params in _decahedron_param_table():
-        diff = abs(count - n_atoms)
-        if diff < min_diff:
-            min_diff = diff
-            best_params = params
-    return best_params
-
-
-def _octahedron_param_table() -> tuple[tuple[int, tuple[int, int]], ...]:
-    """Static table of ``(n_atoms, (length, cutoff))`` for ASE Octahedron parameters."""
-    return _OCTAHEDRON_PARAM_TABLE
+    return _find_nearest_table_param(_DECAHEDRON_PARAM_TABLE, n_atoms)
 
 
 def _find_octahedron_params(n_atoms: int) -> tuple[int, int] | None:
-    """Find octahedron parameters (length, cutoff) closest to n_atoms.
-
-    Args:
-        n_atoms: Target number of atoms
-
-    Returns:
-        Tuple of (length, cutoff) parameters, or None if no suitable match
-    """
-    best_params: tuple[int, int] | None = None
-    min_diff = float("inf")
-    for count, params in _octahedron_param_table():
-        diff = abs(count - n_atoms)
-        if diff < min_diff:
-            min_diff = diff
-            best_params = params
-    return best_params
+    return _find_nearest_table_param(_OCTAHEDRON_PARAM_TABLE, n_atoms)
 
 
 def remove_atoms_from_vertices(
@@ -727,14 +690,7 @@ def grow_template_via_facets(
 
         placed_count = len(accepted)
         current.extend(Atoms(symbols=[lead_symbol] * placed_count, positions=accepted))
-        rem_drop = placed_count
-        remaining: list[str] = []
-        for sym in to_add:
-            if rem_drop > 0 and sym == lead_symbol:
-                rem_drop -= 1
-            else:
-                remaining.append(sym)
-        to_add = remaining
+        to_add = consume_lead_symbol(to_add, lead_symbol, placed_count)
 
         is_valid, err = _validate_cluster_defaults(
             current,
@@ -762,6 +718,13 @@ def grow_template_via_facets(
         )
 
     return current
+
+
+def _scale_positions_about_com(
+    atoms: Atoms, positions: np.ndarray, scale: float
+) -> None:
+    com = np.mean(positions, axis=0)
+    atoms.set_positions(com + (positions - com) * scale)
 
 
 def _rescale_cluster_to_feasible_window(
@@ -804,8 +767,7 @@ def _rescale_cluster_to_feasible_window(
         if s_min * 1.01 > s_max * 0.99:
             s_star = 0.5 * (s_min + s_max)
         if abs(s_star - 1.0) > 1e-6:
-            com = np.mean(positions, axis=0)
-            cluster.set_positions(com + (positions - com) * s_star)
+            _scale_positions_about_com(cluster, positions, s_star)
 
 
 def _assign_balanced_composition_if_multi(
@@ -977,6 +939,49 @@ def _finalize_base_template(
     )
 
 
+def _run_template_builder(
+    template_name: str,
+    composition: list[str],
+    n_atoms: int,
+    rng: np.random.Generator | None,
+    build_cluster: Callable[[str], Atoms | None],
+    connectivity_factor: ConnectivityFactorInput
+    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
+    min_distance_factor: float = BLMIN_RATIO_DEFAULT,
+    prefer_centered_singleton: bool = False,
+) -> Atoms | None:
+    """Shared validation, radii check, exception guard, and finalization for templates."""
+    if n_atoms <= 0:
+        return None
+    rng = ensure_rng_or_create(rng)
+    base_element: str = _get_base_element(composition)
+    for sym in set(composition):
+        get_covalent_radius(sym)
+    try:
+        cluster = build_cluster(base_element)
+        if cluster is None:
+            return None
+        return _finalize_base_template(
+            cluster,
+            composition,
+            n_atoms,
+            rng,
+            template_name,
+            connectivity_factor,
+            min_distance_factor,
+            prefer_centered_singleton=prefer_centered_singleton,
+        )
+    except ValueError as e:
+        logger.debug(
+            "Template builder failed for %s (n_atoms=%s): %s: %s",
+            template_name,
+            n_atoms,
+            type(e).__name__,
+            e,
+        )
+        return None
+
+
 def _generate_custom_template(
     template_name: str,
     composition: list[str],
@@ -993,84 +998,40 @@ def _generate_custom_template(
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     prefer_centered_singleton: bool = False,
 ) -> Atoms | None:
-    """Generate a custom template structure using a position generator function.
-
-    This wrapper handles the common boilerplate for custom template generators:
-    validation, RNG setup, error handling, composition assignment, and adjustment.
-
-    Args:
-        template_name: Name of template type (e.g., "tetrahedron")
-        composition: List of element symbols
-        n_atoms: Target number of atoms
-        position_generator: Function that takes (composition, n_atoms, bond_length)
-            and returns list of positions
-        rng: Optional random number generator
-        connectivity_factor: Factor for connectivity threshold
-        n_atoms_validator: Optional function that takes n_atoms and returns (is_valid, error_msg)
-        post_process: Optional function to modify cluster after creation (takes cluster, composition, n_atoms)
-        expected_n_atoms: Optional expected atom count for validation (uses _validate_n_atoms)
-
-    Returns:
-        Atoms object with template structure, or None if generation fails
-    """
-    if expected_n_atoms is not None:
-        if not _validate_n_atoms(n_atoms, expected_n_atoms):
-            return None
-    elif n_atoms <= 0:
+    if expected_n_atoms is not None and not _validate_n_atoms(
+        n_atoms, expected_n_atoms
+    ):
+        return None
+    if n_atoms_validator is not None and not n_atoms_validator(n_atoms)[0]:
         return None
 
-    if n_atoms_validator is not None:
-        is_valid, _ = n_atoms_validator(n_atoms)
-        if not is_valid:
-            return None
-
-    rng = ensure_rng_or_create(rng)
-
-    base_element: str = _get_base_element(composition)
-    for sym in set(composition):
-        get_covalent_radius(sym)
-    a: float = _get_typical_bond_length(composition)
-
-    try:
-        positions: list[np.ndarray] | list[list[float]] = position_generator(
-            composition, n_atoms, a
-        )
-
+    def _build(base_element: str) -> Atoms:
+        a = _get_typical_bond_length(composition)
+        positions = position_generator(composition, n_atoms, a)
         cluster = Atoms([base_element] * len(positions), positions=positions)
-
-        if post_process is not None:
-            cluster = post_process(cluster, composition, n_atoms)
-
-        return _finalize_base_template(
-            cluster,
-            composition,
-            n_atoms,
-            rng,
-            template_name,
-            connectivity_factor,
-            min_distance_factor,
-            prefer_centered_singleton=prefer_centered_singleton,
+        return (
+            post_process(cluster, composition, n_atoms)
+            if post_process is not None
+            else cluster
         )
 
-    except ValueError as e:
-        logger.debug(
-            "Template builder failed for %s (n_atoms=%s): %s: %s",
-            template_name,
-            n_atoms,
-            type(e).__name__,
-            e,
-        )
-        return None
+    return _run_template_builder(
+        template_name,
+        composition,
+        n_atoms,
+        rng,
+        _build,
+        connectivity_factor=connectivity_factor,
+        min_distance_factor=min_distance_factor,
+        prefer_centered_singleton=prefer_centered_singleton,
+    )
 
 
 def _rescale_cluster_to_bond_length(
     atoms: Atoms,
     composition: list[str],
 ) -> None:
-    """Rescale an ASE cluster so nearest neighbors match the covalent diameter.
-
-    Modifies atoms in place and keeps the geometric centroid fixed.
-    """
+    """Rescale an ASE cluster so nearest neighbors match the covalent diameter."""
     if len(atoms) < 2:
         return
     a: float = _get_typical_bond_length(composition)
@@ -1078,13 +1039,8 @@ def _rescale_cluster_to_bond_length(
     dist_matrix = cdist(positions, positions)
     np.fill_diagonal(dist_matrix, np.inf)
     current_scale = float(np.min(dist_matrix, axis=1).mean())
-    if current_scale <= 0:
-        return
-    target_scale: float = a
-    scale: float = target_scale / current_scale
-    com = np.mean(positions, axis=0)
-    new_positions = com + (positions - com) * scale
-    atoms.set_positions(new_positions)
+    if current_scale > 0:
+        _scale_positions_about_com(atoms, positions, a / current_scale)
 
 
 def _register_ase_template(
@@ -1157,67 +1113,26 @@ def _generate_ase_template_with_common_pattern(
     min_distance_factor: float = BLMIN_RATIO_DEFAULT,
     prefer_centered_singleton: bool = False,
 ) -> Atoms | None:
-    """Helper function for ASE-based template generators with common pattern.
-
-    This function handles the common pattern used by icosahedron, decahedron,
-    and octahedron generators:
-    1. Validate n_atoms
-    2. Ensure RNG exists
-    3. Find parameters (with early return if None)
-    4. Generate base cluster
-    5. Assign balanced composition if multi-element
-    6. Adjust atom count and composition
-
-    ASE scales by atomic radii. ``_rescale_cluster_to_bond_length`` then sets
-    nearest neighbors to the majority-element covalent diameter.
-
-    Args:
-        composition: List of element symbols
-        n_atoms: Target number of atoms
-        rng: Optional random number generator
-        template_name: Name of template type (for error messages)
-        find_params_func: Function to find parameters for the template (returns params or None)
-        generate_base_func: Function to generate base cluster from params (returns Atoms)
-        connectivity_factor: Factor for connectivity threshold (based on covalent radii)
-
-    Returns:
-        Atoms object with template structure, or None if generation fails
-    """
-    if n_atoms <= 0:
-        return None
-
-    rng = ensure_rng_or_create(rng)
-
+    """Generate and rescale an ASE-based polyhedral template."""
     params = find_params_func(n_atoms)
     if params is None:
         return None
 
-    base_element: str = _get_base_element(composition)
-    for sym in set(composition):
-        get_covalent_radius(sym)
-
-    try:
-        cluster: Atoms = generate_base_func(base_element, params)
+    def _build(base_element: str) -> Atoms:
+        cluster = generate_base_func(base_element, params)
         _rescale_cluster_to_bond_length(cluster, composition)
-        return _finalize_base_template(
-            cluster,
-            composition,
-            n_atoms,
-            rng,
-            template_name,
-            connectivity_factor,
-            min_distance_factor,
-            prefer_centered_singleton=prefer_centered_singleton,
-        )
+        return cluster
 
-    except ValueError as e:
-        logger.debug(
-            "Template atom adjustment failed for %s: %s: %s",
-            template_name,
-            type(e).__name__,
-            e,
-        )
-        return None
+    return _run_template_builder(
+        template_name,
+        composition,
+        n_atoms,
+        rng,
+        _build,
+        connectivity_factor=connectivity_factor,
+        min_distance_factor=min_distance_factor,
+        prefer_centered_singleton=prefer_centered_singleton,
+    )
 
 
 def _set_template_info(atoms: Atoms, template_name: str) -> None:
@@ -1672,10 +1587,10 @@ def _is_exact_template_size(template_type: str, n_atoms: int) -> bool:
     if template_type == "decahedron":
         return any(
             count == n_atoms and (count == 1 or params[0] >= 2 or params[2] >= 1)
-            for count, params in _decahedron_param_table()
+            for count, params in _DECAHEDRON_PARAM_TABLE
         )
     if template_type == "octahedron":
-        return any(count == n_atoms for count, _ in _octahedron_param_table())
+        return any(count == n_atoms for count, _ in _OCTAHEDRON_PARAM_TABLE)
     return False
 
 
@@ -1905,19 +1820,13 @@ def _select_adjustment_base_composition(
 
     # base_n_atoms < n_target: proportional Hamilton apportionment
     elements = sorted(counts.keys(), key=lambda el: (get_covalent_radius(el), el))
-    raw = {el: (counts[el] * base_n_atoms) / n_target for el in elements}
-    alloc = {el: int(raw[el]) for el in elements}
-    rem = base_n_atoms - sum(alloc.values())
-    order = sorted(
+    alloc = apportion_largest_remainder(
         elements,
-        key=lambda el: (-(raw[el] - alloc[el]), get_covalent_radius(el), el),
+        {el: float(counts[el]) for el in elements},
+        base_n_atoms,
+        caps=dict(counts),
+        tie_key=lambda el: (get_covalent_radius(el), el),
     )
-    for el in order:
-        if rem <= 0:
-            break
-        if alloc[el] < counts[el]:
-            alloc[el] += 1
-            rem -= 1
     out: list[str] = []
     for el in elements:
         out.extend([el] * alloc[el])
@@ -2152,6 +2061,40 @@ def generate_template_matches(
         pg = resolve_active_point_group(target_point_group)
     restrict_pg = pg is not None
 
+    def _add(
+        atoms: Atoms,
+        template_type: str,
+        desc: str,
+        *,
+        pg_filter: str | None = None,
+    ) -> bool:
+        return _validate_and_add_template(
+            atoms=atoms,
+            results=results,
+            template_type=template_type,
+            template_description=desc,
+            min_distance_factor=steric_floor,
+            connectivity_factor=connectivity_factor,
+            composition=target_symbols,
+            blmin_ratio=blmin_ratio,
+            target_point_group=pg_filter,
+            symmetry_tol=symmetry_tol,
+        )
+
+    non_default_steric = abs(steric_floor - BLMIN_RATIO_DEFAULT) > 1e-9
+
+    def _probe_valid_types(size: int) -> list[str]:
+        if non_default_steric:
+            return _find_valid_template_types(
+                size,
+                connectivity_factor,
+                composition=target_symbols,
+                min_distance_factor=steric_floor,
+            )
+        return _find_valid_template_types(
+            size, connectivity_factor, composition=target_symbols
+        )
+
     if include_exact:
         from .symmetry_templates import (
             generate_symmetry_template_for_group,
@@ -2169,19 +2112,11 @@ def generate_template_matches(
                 symmetry_tol=symmetry_tol,
             )
             if sym_tpl is not None:
-                _validate_and_add_template(
-                    atoms=sym_tpl,
-                    results=results,
-                    template_type=str(
-                        sym_tpl.info.get("template_type", f"symmetry:{pg}")
-                    ),
-                    template_description=f"for {n_atoms} atoms ({pg})",
-                    min_distance_factor=steric_floor,
-                    connectivity_factor=connectivity_factor,
-                    composition=target_symbols,
-                    blmin_ratio=blmin_ratio,
-                    target_point_group=pg,
-                    symmetry_tol=symmetry_tol,
+                _add(
+                    sym_tpl,
+                    str(sym_tpl.info.get("template_type", f"symmetry:{pg}")),
+                    f"for {n_atoms} atoms ({pg})",
+                    pg_filter=pg,
                 )
         else:
             results.extend(
@@ -2207,20 +2142,9 @@ def generate_template_matches(
     exact_failures = 0
     near_failures = 0
     _template_errors = (ValueError, SCGOValidationError)
-    non_default_steric = abs(steric_floor - BLMIN_RATIO_DEFAULT) > 1e-9
 
     if include_exact and is_exact_match:
-        if non_default_steric:
-            valid_types = _find_valid_template_types(
-                n_atoms,
-                connectivity_factor,
-                composition=target_symbols,
-                min_distance_factor=steric_floor,
-            )
-        else:
-            valid_types = _find_valid_template_types(
-                n_atoms, connectivity_factor, composition=target_symbols
-            )
+        valid_types = _probe_valid_types(n_atoms)
         is_multi_element = len(set(target_symbols)) > 1
         homotop_modes = ("janus", "inverted", "random")
         for t_idx, template_type in enumerate(valid_types):
@@ -2234,17 +2158,11 @@ def generate_template_matches(
                 )
                 added = False
                 if atoms is not None and len(atoms) == n_atoms:
-                    added = _validate_and_add_template(
-                        atoms=atoms,
-                        results=results,
-                        template_type=template_type,
-                        template_description=f"for {n_atoms} atoms",
-                        min_distance_factor=steric_floor,
-                        connectivity_factor=connectivity_factor,
-                        composition=target_symbols,
-                        blmin_ratio=blmin_ratio,
-                        target_point_group=pg if restrict_pg else None,
-                        symmetry_tol=symmetry_tol,
+                    added = _add(
+                        atoms,
+                        template_type,
+                        f"for {n_atoms} atoms",
+                        pg_filter=pg if restrict_pg else None,
                     )
                     # Add one validated alternative alloy homotop (Janus / inverted / random)
                     # alongside the default core-shell template so initial alloy pools span
@@ -2260,15 +2178,10 @@ def generate_template_matches(
                             ordering_mode=alt_mode,
                             rng=rng,
                         )
-                        _validate_and_add_template(
-                            atoms=alt_homotop,
-                            results=results,
-                            template_type=template_type,
-                            template_description=f"for {n_atoms} atoms ({alt_mode})",
-                            min_distance_factor=steric_floor,
-                            connectivity_factor=connectivity_factor,
-                            composition=target_symbols,
-                            blmin_ratio=blmin_ratio,
+                        _add(
+                            alt_homotop,
+                            template_type,
+                            f"for {n_atoms} atoms ({alt_mode})",
                         )
                 # For centered polyhedra with a singleton impurity (e.g. Au1Pt12),
                 # retry with center-singleton placement when target_pg rejected the
@@ -2288,17 +2201,11 @@ def generate_template_matches(
                         prefer_centered_singleton=True,
                     )
                     if alt_atoms is not None and len(alt_atoms) == n_atoms:
-                        _validate_and_add_template(
-                            atoms=alt_atoms,
-                            results=results,
-                            template_type=template_type,
-                            template_description=f"for {n_atoms} atoms (centered)",
-                            min_distance_factor=steric_floor,
-                            connectivity_factor=connectivity_factor,
-                            composition=target_symbols,
-                            blmin_ratio=blmin_ratio,
-                            target_point_group=pg,
-                            symmetry_tol=symmetry_tol,
+                        _add(
+                            alt_atoms,
+                            template_type,
+                            f"for {n_atoms} atoms (centered)",
+                            pg_filter=pg,
                         )
             except _template_errors as e:
                 exact_failures += 1
@@ -2317,18 +2224,7 @@ def generate_template_matches(
         and is_near_magic_number(n_atoms)
     ):
         for magic_base in _get_nearest_magic_numbers(n_atoms):
-            if non_default_steric:
-                valid_types = _find_valid_template_types(
-                    magic_base,
-                    connectivity_factor,
-                    composition=target_symbols,
-                    min_distance_factor=steric_floor,
-                )
-            else:
-                valid_types = _find_valid_template_types(
-                    magic_base, connectivity_factor, composition=target_symbols
-                )
-            for template_type in valid_types:
+            for template_type in _probe_valid_types(magic_base):
                 try:
                     adjusted: Atoms | None = _generate_template_with_atom_adjustment(
                         base_template_type=template_type,
@@ -2342,16 +2238,7 @@ def generate_template_matches(
                         connectivity_factor=connectivity_factor,
                     )
                     if adjusted is not None and len(adjusted) == n_atoms:
-                        _validate_and_add_template(
-                            atoms=adjusted,
-                            results=results,
-                            template_type=template_type,
-                            template_description=f"({magic_base} -> {n_atoms})",
-                            min_distance_factor=steric_floor,
-                            connectivity_factor=connectivity_factor,
-                            composition=target_symbols,
-                            blmin_ratio=blmin_ratio,
-                        )
+                        _add(adjusted, template_type, f"({magic_base} -> {n_atoms})")
                 except _template_errors as e:
                     near_failures += 1
                     logger.debug(

@@ -580,6 +580,71 @@ def _facet_cap_target_distances(
     return np.clip(targets, np.minimum(floors, ceils), ceils)
 
 
+def passes_existing_distance_gates(
+    candidate_pos: np.ndarray,
+    existing_positions: np.ndarray,
+    min_allowed_dists: np.ndarray,
+    max_connectivity_dists: np.ndarray | None,
+    *,
+    tree: KDTree | None = None,
+    query_r: float | None = None,
+) -> bool:
+    """Return True when ``candidate_pos`` avoids clashes and (if given) bonds to existing atoms."""
+    if tree is not None:
+        if query_r is None:
+            r_min = float(np.max(min_allowed_dists))
+            r_conn = (
+                float(np.max(max_connectivity_dists))
+                if max_connectivity_dists is not None
+                else 0.0
+            )
+            query_r = max(r_min, r_conn)
+        nbrs = np.asarray(tree.query_ball_point(candidate_pos, query_r), dtype=int)
+        if nbrs.size == 0:
+            return max_connectivity_dists is None
+        dists = np.linalg.norm(existing_positions[nbrs] - candidate_pos, axis=1)
+        if np.any(dists < min_allowed_dists[nbrs]):
+            return False
+        return max_connectivity_dists is None or bool(
+            np.any(dists <= max_connectivity_dists[nbrs])
+        )
+
+    dists = np.linalg.norm(existing_positions - candidate_pos, axis=1)
+    if np.any(dists < min_allowed_dists):
+        return False
+    return max_connectivity_dists is None or bool(
+        np.any(dists <= max_connectivity_dists)
+    )
+
+
+def consume_lead_symbol(symbols: list[str], lead_symbol: str, count: int) -> list[str]:
+    """Drop the first ``count`` occurrences of ``lead_symbol`` from ``symbols``."""
+    rem_drop = count
+    remaining: list[str] = []
+    for sym in symbols:
+        if rem_drop > 0 and sym == lead_symbol:
+            rem_drop -= 1
+        else:
+            remaining.append(sym)
+    return remaining
+
+
+def ray_sphere_contact_max(
+    u: np.ndarray,
+    perp_sq: np.ndarray,
+    radius_sq: np.ndarray,
+    *,
+    strict: bool = False,
+) -> float | None:
+    """Return ``max(u + sqrt(radius_sq - perp_sq))`` over pairs hitting the sphere cylinder."""
+    mask = (perp_sq < radius_sq) if strict else (perp_sq <= radius_sq)
+    if not bool(np.any(mask)):
+        return None
+    return float(
+        np.max(u[mask] + np.sqrt(np.maximum(0.0, radius_sq[mask] - perp_sq[mask])))
+    )
+
+
 def _generate_batch_positions_on_convex_hull(
     atoms: Atoms,
     n_candidates: int,
@@ -623,14 +688,15 @@ def _generate_batch_positions_on_convex_hull(
     def _validate_candidate(candidate_pos: np.ndarray) -> bool:
         if min_distance_factor is None or new_atom_radius is None or radii is None:
             return True
-        dists = np.linalg.norm(positions - candidate_pos, axis=1)
         clash_scale = effective_clash_factor(min_distance_factor)
-        if np.any(dists < radii * clash_scale):
-            return False
-        if max_connectivity_dist is None:
-            return True
-        limits = bond_thresholds if bond_thresholds is not None else radii * cf_scale
-        return bool(np.any(dists <= limits))
+        limits = (
+            None
+            if max_connectivity_dist is None
+            else (bond_thresholds if bond_thresholds is not None else radii * cf_scale)
+        )
+        return passes_existing_distance_gates(
+            candidate_pos, positions, radii * clash_scale, limits
+        )
 
     if extent.kind != "3d" or extent.hull is None:
         normal = _unit_vector(extent.normal)
@@ -807,19 +873,15 @@ def _place_hull_batch_round(
     for pos in candidates:
         if len(accepted) >= max_to_place:
             break
-        if tree is not None:
-            nbrs = np.asarray(tree.query_ball_point(pos, query_r), dtype=int)
-            if nbrs.size == 0:
-                continue
-            dists = np.linalg.norm(current_positions[nbrs] - pos, axis=1)
-            if np.any(dists < min_existing[nbrs]) or not np.any(
-                dists <= bond_limits[nbrs]
-            ):
-                continue
-        else:
-            dists = np.linalg.norm(current_positions - pos, axis=1)
-            if np.any(dists < min_existing) or not np.any(dists <= bond_limits):
-                continue
+        if not passes_existing_distance_gates(
+            pos,
+            current_positions,
+            min_existing,
+            bond_limits,
+            tree=tree,
+            query_r=query_r,
+        ):
+            continue
         if accepted:
             d_acc = np.linalg.norm(accepted_arr[: len(accepted)] - pos, axis=1)
             if np.any(d_acc < min_self):

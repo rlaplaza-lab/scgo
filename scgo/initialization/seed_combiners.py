@@ -33,6 +33,7 @@ from .geometry_helpers import (
     _set_cubic_cell_and_center,
     get_largest_facets,
     is_cluster_connected,
+    ray_sphere_contact_max,
     validate_cluster,
 )
 from .initialization_config import (
@@ -134,42 +135,19 @@ def _ray_cast_dock_seed(
     u = np.einsum("ijk,k->ij", delta, n_hat)
     perp_sq = np.maximum(0.0, np.sum(delta * delta, axis=2) - u * u)
 
-    bond_mask = perp_sq <= d_bond * d_bond
-    if not np.any(bond_mask):
+    t_ceil = ray_sphere_contact_max(u, perp_sq, d_bond * d_bond)
+    if t_ceil is None:
         return None
-
-    t_ceil = float(
-        np.max(
-            u[bond_mask]
-            + np.sqrt(np.maximum(0.0, d_bond[bond_mask] ** 2 - perp_sq[bond_mask]))
-        )
-    )
-    clash_mask = perp_sq < d_min * d_min
-    if np.any(clash_mask):
-        t_floor = float(
-            np.max(
-                u[clash_mask]
-                + np.sqrt(np.maximum(0.0, d_min[clash_mask] ** 2 - perp_sq[clash_mask]))
-            )
-        )
-    else:
-        t_floor = -float("inf")
-
+    t_floor_opt = ray_sphere_contact_max(u, perp_sq, d_min * d_min, strict=True)
+    t_floor = -float("inf") if t_floor_opt is None else t_floor_opt
     if t_floor > t_ceil + 1e-9:
         return None
-
-    target_mask = perp_sq <= d_target * d_target
-    if np.any(target_mask):
-        t_eq = float(
-            np.max(
-                u[target_mask]
-                + np.sqrt(
-                    np.maximum(0.0, d_target[target_mask] ** 2 - perp_sq[target_mask])
-                )
-            )
-        )
-    else:
-        t_eq = 0.5 * (max(t_floor, t_ceil - 0.25) + t_ceil)
+    t_eq_opt = ray_sphere_contact_max(u, perp_sq, d_target * d_target)
+    t_eq = (
+        t_eq_opt
+        if t_eq_opt is not None
+        else 0.5 * (max(t_floor, t_ceil - 0.25) + t_ceil)
+    )
 
     if np.isfinite(t_floor):
         margin = min(1e-4, 0.25 * max(0.0, t_ceil - t_floor))

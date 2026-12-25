@@ -1735,8 +1735,8 @@ class TestTemplateRobustnessRegressions:
             for length in range(1, 8)
             for cutoff in range((length - 1) // 2 + 1)
         )
-        assert templates_module._decahedron_param_table() == deca_ref
-        assert templates_module._octahedron_param_table() == octa_ref
+        assert deca_ref == templates_module._DECAHEDRON_PARAM_TABLE
+        assert octa_ref == templates_module._OCTAHEDRON_PARAM_TABLE
         for n_atoms, (length, cutoff) in _OCTA_SIZE_TO_PARAMS.items():
             assert len(Octahedron("Pt", length=length, cutoff=cutoff)) == n_atoms
         for n_atoms, shells in _ICO_SIZE_TO_SHELLS.items():
@@ -1801,7 +1801,7 @@ class TestTemplateRobustnessRegressions:
         self, rng: Generator
     ) -> None:
         """Decahedron table excludes degenerate 1D (p=1, r=0) rods and n=6 is 3D."""
-        for count, (p, _q, r) in templates_module._decahedron_param_table():
+        for count, (p, _q, r) in templates_module._DECAHEDRON_PARAM_TABLE:
             assert count == 1 or p >= 2 or r >= 1
         assert templates_module._is_exact_template_size("decahedron", 18) is True
         assert templates_module._is_exact_template_size("decahedron", 4) is False

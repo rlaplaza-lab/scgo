@@ -36,7 +36,6 @@ from scgo.utils.phase_logging import InitDiagnosticsCollector
 
 from .atomic_radii import (
     covalent_radii_array,
-    get_covalent_radius_by_z,
     resolve_steric_floor,
 )
 from .geometry_helpers import (
@@ -48,11 +47,13 @@ from .geometry_helpers import (
     _set_cubic_cell_and_center,
     _verify_exact_composition,
     compute_bond_distance_params,
+    consume_lead_symbol,
     format_composition_counts_short,
     format_placement_error_message,
     get_covalent_radius,
     get_structure_diagnostics,
     is_cluster_connected,
+    passes_existing_distance_gates,
     validate_cluster,
 )
 from .initialization_config import (
@@ -371,8 +372,7 @@ def _pack_spherical_soft_spheres(
 ) -> Atoms | None:
     """Constructive spherical packing + vectorized soft-sphere & MST projection."""
     n = len(ordered_symbols)
-    zs = [atomic_numbers[s] for s in ordered_symbols]
-    radii = np.array([get_covalent_radius_by_z(z) for z in zs], dtype=float)
+    radii = covalent_radii_array(ordered_symbols)
     clash_scale = effective_clash_factor(steric_floor)
 
     if n == 1:
@@ -1014,31 +1014,47 @@ def _add_atoms_to_cluster_iteratively(
     )
 
 
-def _passes_existing_distance_gates(
-    candidate_pos: np.ndarray,
-    current_positions: np.ndarray,
-    min_allowed_dists: np.ndarray,
-    max_connectivity_dists: np.ndarray,
-    max_conn_r: float,
-    tree: KDTree | None,
+def _check_non_global_connectivity_or_record(
+    new_atoms: Atoms,
+    remaining_atoms: list[str],
+    total_target: int,
+    *,
+    cf: NormalizedConnectivityFactor,
+    min_distance_factor: float,
+    placement_radius_scaling: float,
+    context: str,
+    prefix: str = "",
 ) -> bool:
-    """Return True when ``candidate_pos`` avoids clashes and bonds to existing atoms."""
-    if tree is not None:
-        query_r = max(float(np.max(min_allowed_dists)), max_conn_r)
-        neighbor_idx = np.asarray(
-            tree.query_ball_point(candidate_pos, query_r), dtype=int
-        )
-        if neighbor_idx.size == 0:
-            return False
-        dists = np.linalg.norm(current_positions[neighbor_idx] - candidate_pos, axis=1)
-        if np.any(dists < min_allowed_dists[neighbor_idx]):
-            return False
-        return bool(np.any(dists <= max_connectivity_dists[neighbor_idx]))
-
-    dists = np.linalg.norm(current_positions - candidate_pos, axis=1)
-    if np.any(dists < min_allowed_dists):
-        return False
-    return bool(np.any(dists <= max_connectivity_dists))
+    """Return True if connected (or global cf); else record failure diagnostics."""
+    if (
+        len(new_atoms) < 2
+        or cf.is_global()
+        or is_cluster_connected(new_atoms, cf, use_mic=False)
+    ):
+        return True
+    diagnostics = get_structure_diagnostics(
+        new_atoms, min_distance_factor, cf, use_mic=False
+    )
+    remaining_counts = (
+        get_composition_counts(remaining_atoms) if remaining_atoms else Counter()
+    )
+    additional_info = (
+        f"{prefix}remaining: {format_composition_counts_short(remaining_counts)}; "
+        f"{diagnostics.disconnection_message}; "
+        f"suggested connectivity_factor→{diagnostics.suggested_connectivity_factor:.2f}"
+    )
+    error_msg = format_placement_error_message(
+        context=context,
+        composition=None,
+        n_atoms=None,
+        placement_radius_scaling=placement_radius_scaling,
+        min_distance_factor=min_distance_factor,
+        connectivity_factor=cf,
+        diagnostics=diagnostics,
+        additional_info=additional_info,
+    )
+    _record_placement_failure(error_msg)
+    return False
 
 
 def _add_atoms_single_mode(
@@ -1168,13 +1184,13 @@ def _add_atoms_single_mode(
                         candidate_pos = candidates[0]
 
                 min_allowed_dists = (current_radii + atom_radius) * clash_scale
-                if not _passes_existing_distance_gates(
+                if not passes_existing_distance_gates(
                     candidate_pos,
                     current_positions,
                     min_allowed_dists,
                     max_connectivity_dists,
-                    max_conn_r,
-                    tree,
+                    tree=tree,
+                    query_r=max(float(np.max(min_allowed_dists)), max_conn_r),
                 ):
                     continue
             else:
@@ -1219,43 +1235,23 @@ def _add_atoms_single_mode(
 
         # Double-check whole-cluster connectivity for non-global specs (e.g., if
         # the seed itself was not previously checked under pair overrides).
-        if (
-            len(new_atoms) >= 2
-            and not cf.is_global()
-            and not is_cluster_connected(new_atoms, connectivity_factor, use_mic=False)
-        ):
-            diagnostics = get_structure_diagnostics(
-                new_atoms, min_distance_factor, connectivity_factor, use_mic=False
-            )
-            remaining_atoms = atoms_to_add[atom_idx + 1 :]
-            remaining_counts = (
-                get_composition_counts(remaining_atoms)
-                if remaining_atoms
-                else Counter()
-            )
-
-            additional_info = (
+        total_target = len(base_atoms) + len(atoms_to_add)
+        if not _check_non_global_connectivity_or_record(
+            new_atoms,
+            atoms_to_add[atom_idx + 1 :],
+            total_target,
+            cf=cf,
+            min_distance_factor=min_distance_factor,
+            placement_radius_scaling=placement_radius_scaling,
+            context=(
+                f"maintain connectivity after placing {atom_symbol} "
+                f"({len(new_atoms)}/{total_target} placed)"
+            ),
+            prefix=(
                 f"disconnected after placing {atom_symbol} "
-                f"({len(new_atoms)}/{len(base_atoms) + len(atoms_to_add)} placed); "
-                f"remaining: {format_composition_counts_short(remaining_counts)}; "
-                f"{diagnostics.disconnection_message}; "
-                f"suggested connectivity_factor→{diagnostics.suggested_connectivity_factor:.2f}"
-            )
-
-            error_msg = format_placement_error_message(
-                context=(
-                    f"maintain connectivity after placing {atom_symbol} "
-                    f"({len(new_atoms)}/{len(base_atoms) + len(atoms_to_add)} placed)"
-                ),
-                composition=None,
-                n_atoms=None,
-                placement_radius_scaling=placement_radius_scaling,
-                min_distance_factor=min_distance_factor,
-                connectivity_factor=connectivity_factor,
-                diagnostics=diagnostics,
-                additional_info=additional_info,
-            )
-            _record_placement_failure(error_msg)
+                f"({len(new_atoms)}/{total_target} placed); "
+            ),
+        ):
             return None
 
     return new_atoms
@@ -1373,49 +1369,23 @@ def _add_atoms_batch_mode(
         consecutive_empty_batches = 0
 
         placed_count = len(accepted_positions)
-        rem_drop = placed_count
-        remaining = []
-        for atom in atoms_to_add:
-            if rem_drop > 0 and atom == lead_symbol:
-                rem_drop -= 1
-            else:
-                remaining.append(atom)
-        atoms_to_add = remaining
-
+        atoms_to_add = consume_lead_symbol(atoms_to_add, lead_symbol, placed_count)
         new_atoms.extend(
             Atoms(symbols=[lead_symbol] * placed_count, positions=accepted_positions)
         )
 
-        if (
-            len(new_atoms) >= 2
-            and not cf.is_global()
-            and not is_cluster_connected(new_atoms, connectivity_factor, use_mic=False)
+        if not _check_non_global_connectivity_or_record(
+            new_atoms,
+            atoms_to_add,
+            total_target,
+            cf=cf,
+            min_distance_factor=min_distance_factor,
+            placement_radius_scaling=placement_radius_scaling,
+            context=(
+                f"maintain connectivity after batch placement "
+                f"({len(new_atoms)}/{total_target} placed)"
+            ),
         ):
-            diagnostics = get_structure_diagnostics(
-                new_atoms, min_distance_factor, connectivity_factor, use_mic=False
-            )
-            remaining_counts = get_composition_counts(atoms_to_add)
-
-            additional_info = (
-                f"remaining: {format_composition_counts_short(remaining_counts)}; "
-                f"{diagnostics.disconnection_message}; "
-                f"suggested connectivity_factor→{diagnostics.suggested_connectivity_factor:.2f}"
-            )
-
-            error_msg = format_placement_error_message(
-                context=(
-                    f"maintain connectivity after batch placement "
-                    f"({len(new_atoms)}/{total_target} placed)"
-                ),
-                composition=None,
-                n_atoms=None,
-                placement_radius_scaling=placement_radius_scaling,
-                min_distance_factor=min_distance_factor,
-                connectivity_factor=connectivity_factor,
-                diagnostics=diagnostics,
-                additional_info=additional_info,
-            )
-            _record_placement_failure(error_msg)
             return None
 
         # Reset batch attempt counter on successful placement

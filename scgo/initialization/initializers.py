@@ -11,7 +11,6 @@ import itertools
 import threading
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -36,10 +35,10 @@ from scgo.utils.helpers import (
     get_composition_counts,
 )
 from scgo.utils.logging import TRACE, get_logger, log_info_v
-from scgo.utils.parallel_workers import resolve_n_jobs_for_tasks
 from scgo.utils.phase_logging import InitDiagnosticsCollector, format_count_summary
 from scgo.utils.validation import validate_composition
 
+from ._batch_runner import run_indexed_tasks
 from .atomic_radii import (
     get_vdw_radius,
     resolve_steric_floor,
@@ -1901,7 +1900,7 @@ def create_initial_cluster_batch(
         reset_init_diagnostics()
 
     def _worker_wrapper(
-        assignment: tuple[int, str, int | None, int],
+        _slot: int, assignment: tuple[int, str, int | None, int]
     ) -> tuple[int, Atoms, str, str | None]:
         return _generate_structure_batch_item(
             assignment=assignment,
@@ -1921,31 +1920,22 @@ def create_initial_cluster_batch(
             symmetric_seed_plans=symmetric_seed_plans,
         )
 
-    max_workers = resolve_n_jobs_for_tasks(n_jobs, n_structures)
-    results: list[Atoms | None] = [None] * n_structures
-    fallback_info: dict[int, tuple[str, str | None]] = {}
-
     try:
-        if max_workers == 1:
-            for assignment in structure_assignments:
-                idx, atoms, used_strat, fallback = _worker_wrapper(assignment)
-                results[idx] = atoms
-                fallback_info[idx] = (used_strat, fallback)
-        else:
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = [
-                    executor.submit(_worker_wrapper, a) for a in structure_assignments
-                ]
-                for future in as_completed(futures):
-                    idx, atoms, used_strat, fallback = future.result()
-                    results[idx] = atoms
-                    fallback_info[idx] = (used_strat, fallback)
+        items = run_indexed_tasks(
+            structure_assignments,
+            _worker_wrapper,
+            n_jobs=n_jobs,
+            thread_name_prefix="scgo_init",
+            wrap_unexpected=False,
+        )
     except Exception:
         if emit_diagnostics:
             reset_init_diagnostics()
         raise
 
-    for used_strat, fallback in fallback_info.values():
+    results: list[Atoms] = []
+    for _idx, atoms, used_strat, fallback in items:
+        results.append(atoms)
         if fallback is not None:
             InitDiagnosticsCollector.record_fallback(used_strat, fallback)
 
@@ -1961,4 +1951,4 @@ def create_initial_cluster_batch(
         else:
             InitDiagnosticsCollector.reset()
 
-    return results  # type: ignore[return-value]
+    return results
