@@ -53,6 +53,7 @@ from scgo.ts_search.neb_finalize import (
 from scgo.ts_search.neb_interpolation import (
     _ConstrainedNEB,
     build_ts_torchsim_relaxer,
+    interpolate_kwargs_from_neb_config,
     interpolate_path,
     neb_stage1_schedule,
     neb_stage2_step_budget,
@@ -293,28 +294,11 @@ def find_transition_state(
             if not geom_already_verified:
                 apply_endpoint_constraints_to_band(images, atoms1, atoms2)
         else:
-            images = interpolate_path(
-                atoms1,
-                atoms2,
-                n_images=eff_cfg.neb_n_images,
-                method=eff_cfg.neb_interpolation_method,
-                mic=eff_cfg.neb_interpolation_mic,
-                align_endpoints=eff_cfg.neb_align_endpoints,
-                perturb_sigma=eff_cfg.neb_perturb_sigma,
-                rng=rng,
-                system_type=eff_system_type,
-                n_slab=eff_cfg.n_slab,
-                n_core_mobile=eff_cfg.n_core_mobile,
-                n_adsorbate_mobile=eff_cfg.n_adsorbate_mobile,
-                adsorbate_fragment_lengths=eff_cfg.adsorbate_fragment_lengths,
-                neb_surface_cell_remap=eff_cfg.neb_surface_cell_remap,
-                neb_surface_max_lattice_shift=eff_cfg.neb_surface_max_lattice_shift,
-                neb_interpolation_bond_tolerance_a=eff_cfg.neb_interpolation_bond_tolerance_a,
-                connectivity_factor=eff_cfg.connectivity_factor,
-                allow_symmetry_copies=not bool(eff_cfg.freeze_core_geometry),
-                freeze_core_geometry=bool(eff_cfg.freeze_core_geometry),
-                verbosity=verbosity,
+            interp_kw = interpolate_kwargs_from_neb_config(
+                eff_cfg, rng=rng, verbosity=verbosity
             )
+            interp_kw["system_type"] = eff_system_type
+            images = interpolate_path(atoms1, atoms2, **interp_kw)
         if not geom_already_verified:
             validate_initial_neb_path(
                 images,

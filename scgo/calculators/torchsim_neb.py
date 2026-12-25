@@ -25,7 +25,7 @@ _NEB_UNWRAP_MIC_TOL_A: float = 1e-8
 
 @dataclass
 class NebBandRelaxOutput:
-    """Per-band output from :meth:`TorchSimBatchRelaxer.relax_neb_bands`."""
+    """Per-band output from :meth:`~scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer.relax_neb_bands`."""
 
     images: list[Atoms]
     energies: list[float]

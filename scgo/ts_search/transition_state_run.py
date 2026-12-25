@@ -150,31 +150,6 @@ __all__ = [
 ]
 
 
-def _build_validated_neb_band_from_cfg(
-    atom_i: Any,
-    atom_j: Any,
-    neb_cfg: NebRunConfig,
-    *,
-    rng: Any,
-    verbosity: int,
-    relaxer: Any | None = None,
-    calculator: Any | None = None,
-) -> list[Any]:
-    return build_validated_neb_band_from_cfg(
-        atom_i,
-        atom_j,
-        neb_cfg,
-        rng=rng,
-        verbosity=verbosity,
-        relaxer=relaxer,
-        calculator=calculator,
-        prepare_endpoints_fn=prepare_neb_endpoints,
-        align_polish_fn=align_and_polish_frozen_core_pair,
-        interpolate_fn=interpolate_path,
-        validate_path_fn=validate_initial_neb_path,
-    )
-
-
 def _prioritize_adsorbate_pairs_by_idpp(
     pairs: list[tuple[int, int]],
     minima: list[tuple[float, Any]],
@@ -192,7 +167,7 @@ def _prioritize_adsorbate_pairs_by_idpp(
     geom_tracker = UnexpectedPairErrorTracker()
     for i, j in pairs:
         try:
-            images = _build_validated_neb_band_from_cfg(
+            images = build_validated_neb_band_from_cfg(
                 minima[i][1],
                 minima[j][1],
                 neb_cfg,
@@ -200,6 +175,10 @@ def _prioritize_adsorbate_pairs_by_idpp(
                 verbosity=verbosity,
                 relaxer=relaxer,
                 calculator=calculator,
+                prepare_endpoints_fn=prepare_neb_endpoints,
+                align_polish_fn=align_and_polish_frozen_core_pair,
+                interpolate_fn=interpolate_path,
+                validate_path_fn=validate_initial_neb_path,
             )
         except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
             raise
@@ -420,13 +399,17 @@ def _backfill_pairs_by_geometry(
     backfill_tracker = UnexpectedPairErrorTracker()
     for i, j in pairs:
         try:
-            images = _build_validated_neb_band_from_cfg(
+            images = build_validated_neb_band_from_cfg(
                 minima[i][1],
                 minima[j][1],
                 neb_cfg,
                 rng=rng,
                 verbosity=verbosity,
                 calculator=calculator,
+                prepare_endpoints_fn=prepare_neb_endpoints,
+                align_polish_fn=align_and_polish_frozen_core_pair,
+                interpolate_fn=interpolate_path,
+                validate_path_fn=validate_initial_neb_path,
             )
         except (KeyboardInterrupt, SystemExit, SCGOConfigurationError):
             raise
@@ -995,38 +978,20 @@ def run_transition_state_search(
         unset_token=_UNSET,
     )
 
-    def _opt_float(val: Any) -> float | None:
-        return None if val is None else float(val)
-
-    neb_n_images = (
-        resolved_knobs["neb_n_images"]
-        if isinstance(resolved_knobs["neb_n_images"], str)
-        else int(resolved_knobs["neb_n_images"])
-    )
-    neb_spring_constant = (
-        resolved_knobs["neb_spring_constant"]
-        if isinstance(resolved_knobs["neb_spring_constant"], str)
-        else float(resolved_knobs["neb_spring_constant"])
-    )
+    neb_n_images = resolved_knobs["neb_n_images"]
+    neb_spring_constant = resolved_knobs["neb_spring_constant"]
     neb_fmax = float(resolved_knobs["neb_fmax"])
     neb_steps = resolved_knobs["neb_steps"]
     resolved_max_endpoint_mismatch: float | str | None = resolved_knobs[
         "max_endpoint_mismatch"
     ]
-    resolved_batch_atoms: int | None = resolved_knobs["parallel_neb_max_batch_atoms"]
-    parallel_neb_max_batch_atoms = resolved_batch_atoms
-    neb_climb = bool(resolved_knobs["neb_climb"])
-    neb_interpolation_method = str(resolved_knobs["neb_interpolation_method"])
     neb_align_endpoints = bool(resolved_knobs["neb_align_endpoints"])
-    neb_perturb_sigma = float(resolved_knobs["neb_perturb_sigma"])
     neb_interpolation_mic = bool(resolved_knobs["neb_interpolation_mic"])
     neb_surface_cell_remap = bool(resolved_knobs["neb_surface_cell_remap"])
     neb_surface_max_lattice_shift = int(resolved_knobs["neb_surface_max_lattice_shift"])
     neb_prescreen_clash_distance = float(resolved_knobs["neb_prescreen_clash_distance"])
-    resolved_min_saddle_prominence = _opt_float(resolved_knobs["min_saddle_prominence"])
-    resolved_max_spurious_barrier = _opt_float(
-        resolved_knobs["neb_max_spurious_barrier"]
-    )
+    resolved_min_saddle_prominence = resolved_knobs["min_saddle_prominence"]
+    resolved_max_spurious_barrier = resolved_knobs["neb_max_spurious_barrier"]
     binding_penetration_tolerance_a = float(
         resolved_knobs["binding_penetration_tolerance_a"]
     )

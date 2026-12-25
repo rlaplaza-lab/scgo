@@ -214,7 +214,7 @@ def test_core_rms_displacement_uses_find_mic_for_skewed_cell() -> None:
     """
     from ase.geometry import find_mic
 
-    from scgo.ts_search.transition_state_io import _pair_overlay_metrics
+    from scgo.ts_search.neb_alignment import _pair_overlay_metrics
 
     cell = np.array(
         [

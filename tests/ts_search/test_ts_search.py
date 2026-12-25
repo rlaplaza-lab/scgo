@@ -24,6 +24,7 @@ from scgo.system_types import SYSTEM_TYPE_POLICIES, SystemType
 from scgo.ts_search import transition_state_run as ts_run_mod
 from scgo.ts_search.neb_alignment import (
     _overlay_product_core,
+    _pair_overlay_metrics,
     calculate_structure_similarity,
 )
 from scgo.ts_search.neb_checkpoint import (
@@ -37,7 +38,6 @@ from scgo.ts_search.neb_interpolation import (
 )
 from scgo.ts_search.transition_state import find_transition_state
 from scgo.ts_search.transition_state_io import (
-    _pair_overlay_metrics,
     resolve_ts_pair_select_cap,
     select_structure_pairs,
     ts_pair_select_cap,
@@ -1327,9 +1327,7 @@ def test_pair_overlay_two_cell_core_translation_follows_lattice_window(
         placed["core"] = np.asarray(pos[n_slab : n_slab + 2], dtype=float)
         return pos, nums
 
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_io._overlay_product_core", _spy
-    )
+    monkeypatch.setattr("scgo.ts_search.neb_alignment._overlay_product_core", _spy)
 
     def _scores(shift: int) -> tuple[float, float]:
         periodic, _hop = _pair_overlay_metrics(

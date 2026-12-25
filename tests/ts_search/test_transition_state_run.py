@@ -865,7 +865,7 @@ def test_cluster_adsorbate_any_mismatch_superset_and_unwrapped_hop_bucket(
                 return -9.8
             return -9.2
 
-    monkeypatch.setattr(ts_run_mod, "_build_validated_neb_band_from_cfg", _fake_build)
+    monkeypatch.setattr(ts_run_mod, "build_validated_neb_band_from_cfg", _fake_build)
     neb_cfg = _gas_neb_cfg(
         system_type="surface_cluster_adsorbate",
         surface_config=SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True),

@@ -377,7 +377,7 @@ def test_prioritize_adsorbate_pairs_backfills_tier1_behind_tier2_and_auto_energy
     class _DummyCalc(Calculator):
         implemented_properties = ["energy", "forces"]
 
-    monkeypatch.setattr(ts_run_mod, "_build_validated_neb_band_from_cfg", _fake_band)
+    monkeypatch.setattr(ts_run_mod, "build_validated_neb_band_from_cfg", _fake_band)
     monkeypatch.setattr(
         ts_run_mod,
         "evaluate_neb_image_energies_ase",

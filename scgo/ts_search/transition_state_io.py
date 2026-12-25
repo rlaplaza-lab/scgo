@@ -58,11 +58,8 @@ from scgo.utils.logging import get_logger
 from scgo.utils.phase_logging import format_count_of
 
 from .neb_alignment import (
-    _overlay_product_core,
+    _pair_overlay_metrics,
     calculate_structure_similarity,
-)
-from .neb_alignment import (
-    _pair_overlay_metrics as _pair_overlay_metrics_impl,
 )
 from .neb_checkpoint import (
     _UNSET,
@@ -74,21 +71,6 @@ from .neb_checkpoint import (
 )
 from .neb_finalize import compute_ts_statistics
 from .neb_interpolation import support_reference_symbols
-
-
-def _pair_overlay_metrics(
-    atoms_i: Atoms,
-    atoms_j: Atoms,
-    **kwargs: Any,
-) -> tuple[float, float]:
-    """Delegate to :func:`neb_alignment._pair_overlay_metrics` with local overlay hook."""
-    return _pair_overlay_metrics_impl(
-        atoms_i,
-        atoms_j,
-        overlay_fn=_overlay_product_core,
-        **kwargs,
-    )
-
 
 logger = get_logger(__name__)
 

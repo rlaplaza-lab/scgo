@@ -24,6 +24,10 @@ TorchSim helpers
    :members: TorchSimBatchRelaxer, build_torchsim_relaxer, build_torchsim_fixatoms_from_ase_batch, collect_ase_fixatoms_indices
    :undoc-members:
 
+.. autoclass:: scgo.calculators.torchsim_neb.NebBandRelaxOutput
+   :members:
+   :undoc-members:
+
 TorchSim constraints
 --------------------
 

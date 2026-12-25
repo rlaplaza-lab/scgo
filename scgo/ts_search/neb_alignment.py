@@ -1377,10 +1377,11 @@ def _pair_overlay_metrics(
     n_adsorbate: int | None = None,
     max_lattice_shift: int = 1,
     compute_ads_hop: bool = True,
-    overlay_fn: Callable[..., tuple[np.ndarray, np.ndarray]] = _overlay_product_core,
+    overlay_fn: Callable[..., tuple[np.ndarray, np.ndarray]] | None = None,
     fp_cache: dict[tuple[int, int, int], np.ndarray] | None = None,
 ) -> tuple[float, float]:
     """``(core_rms, ads_hop)`` from ONE shared product-core overlay."""
+    eff_overlay_fn = _overlay_product_core if overlay_fn is None else overlay_fn
     n_slab = max(0, int(n_slab))
     n_core = max(0, int(n_core))
     n_atoms = len(atoms_i)
@@ -1402,7 +1403,7 @@ def _pair_overlay_metrics(
     overlay_extra: dict[str, Any] = {}
     if (
         fp_cache is not None
-        and overlay_fn is _overlay_product_core
+        and eff_overlay_fn is _overlay_product_core
         and n_slab == 0
         and n_core > 0
         and n_core <= n_atoms
@@ -1417,7 +1418,7 @@ def _pair_overlay_metrics(
                 fp_cache[ck] = cached_fp
             overlay_extra[tag_key] = cached_fp
 
-    pos_j, nums_j = overlay_fn(
+    pos_j, nums_j = eff_overlay_fn(
         atoms_i,
         np.asarray(atoms_j.get_positions(), dtype=float),
         np.asarray(atoms_j.numbers, dtype=int),
