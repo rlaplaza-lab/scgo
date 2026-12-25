@@ -46,7 +46,7 @@ def _stub_default_mace_model(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
     from torch_sim.models.interface import ModelInterface
 
-    from scgo.calculators import torchsim_helpers as th
+    from scgo.calculators import torchsim_models as tm
 
     class _DummyMace(ModelInterface):  # type: ignore[misc]
         def __init__(self) -> None:
@@ -60,7 +60,7 @@ def _stub_default_mace_model(monkeypatch: pytest.MonkeyPatch) -> None:
             _ = kwargs
             return {"energy": torch.zeros(state.n_systems)}
 
-    monkeypatch.setattr(th, "_load_default_mace_model", lambda *_a, **_k: _DummyMace())
+    monkeypatch.setattr(tm, "load_default_mace_model", lambda *_a, **_k: _DummyMace())
 
 
 def _surface_config_for_test(*, slab_target: bool = False) -> SurfaceSystemConfig:

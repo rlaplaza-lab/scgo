@@ -2828,7 +2828,7 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(
     assert "non-finite" in str(res.get("error", "")).lower()
 
     # Non-finite final_fmax in find_transition_state must skip _finalize_neb_result.
-    from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
+    from scgo.calculators.torchsim_neb import NebBandRelaxOutput
     from scgo.ts_search import transition_state as ts_mod
 
     class _NanForceRelaxer:

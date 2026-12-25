@@ -61,6 +61,33 @@ def mark_non_finite_energy_tags(
     set_tags(atoms, **tags)
 
 
+def finalize_non_finite_atoms_tags(
+    atoms: Atoms,
+    energy: float,
+    *,
+    extra_tags: dict[str, Any] | None = None,
+    finite_tags: dict[str, Any] | None = None,
+    source_label: str = "Relaxation",
+) -> bool:
+    """Apply finite vs non-finite energy tags on ``atoms``; return whether finite."""
+    positions_finite = bool(np.all(np.isfinite(atoms.get_positions())))
+    finite_ok = math.isfinite(energy) and positions_finite
+    if finite_ok:
+        clear_non_finite_energy_tags(atoms)
+        if finite_tags:
+            set_tags(atoms, **finite_tags)
+    else:
+        logger.warning(
+            "%s produced non-finite output (energy=%r, positions_finite=%s); "
+            "omitting potential_energy/raw_score tags.",
+            source_label,
+            energy,
+            positions_finite,
+        )
+        mark_non_finite_energy_tags(atoms, extra_tags=extra_tags)
+    return finite_ok
+
+
 class AseBatchRelaxer:
     """Relax structures one-by-one with ASE optimizers.
 
@@ -163,22 +190,12 @@ class AseBatchRelaxer:
             if pg_attached:
                 strip_point_group_constraints(relaxed)
             energy_f = float(energy)
-            positions_finite = bool(np.all(np.isfinite(relaxed.get_positions())))
-            finite_ok = math.isfinite(energy_f) and positions_finite
-            if not finite_ok:
-                logger.warning(
-                    "ASE relaxation produced non-finite output "
-                    "(energy=%r, positions_finite=%s); omitting "
-                    "potential_energy/raw_score tags.",
-                    energy_f,
-                    positions_finite,
-                )
-                mark_non_finite_energy_tags(
-                    relaxed,
-                    extra_tags={"relax_converged": False} if n_steps > 0 else None,
-                )
-            else:
-                clear_non_finite_energy_tags(relaxed)
+            finite_ok = finalize_non_finite_atoms_tags(
+                relaxed,
+                energy_f,
+                extra_tags={"relax_converged": False} if n_steps > 0 else None,
+                source_label="ASE relaxation",
+            )
             step_tag = get_tag(relaxed, "relaxation_steps")
             self.last_batch_relax_steps.append(
                 int(step_tag) if step_tag is not None else 0

@@ -16,7 +16,11 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
-from scgo.calculators.torch_device import as_torch_device, resolve_torch_dtype
+from scgo.calculators.torch_device import (
+    as_torch_device,
+    canonical_cuda_device_key,
+    resolve_torch_dtype,
+)
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.cuda import (
     clear_oom_traceback,
@@ -176,18 +180,6 @@ def clear_d3_parameter_cache() -> None:
         _d3_parameter_cache.clear()
 
 
-def _device_cache_key(resolved_device: Any) -> str:
-    import torch
-
-    if (
-        resolved_device.type == "cuda"
-        and resolved_device.index is None
-        and torch.cuda.is_available()
-    ):
-        return f"cuda:{torch.cuda.current_device()}"
-    return str(resolved_device)
-
-
 def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
     """Load the Grimme DFT-D3 reference tables as ``D3Parameters``."""
     import torch
@@ -195,7 +187,7 @@ def _r2scan_d3_parameters(*, device: object, dtype: object) -> Any:
 
     resolved_device = as_torch_device(device)
     resolved_dtype = resolve_torch_dtype(dtype, label="dispersion")
-    key = (_device_cache_key(resolved_device), str(resolved_dtype))
+    key = (canonical_cuda_device_key(resolved_device), str(resolved_dtype))
     with _d3_parameter_cache_lock:
         cached = _d3_parameter_cache.get(key)
         if cached is not None:

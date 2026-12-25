@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 from ase.constraints import FixAtoms
 
-from scgo.calculators.torchsim_helpers import NebBandRelaxOutput, TorchSimBatchRelaxer
+from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
+from scgo.calculators.torchsim_neb import NebBandRelaxOutput
 from scgo.exceptions import SCGOValidationError
 from scgo.ts_search.neb_endpoints import prepare_neb_endpoints
 from scgo.ts_search.parallel_neb import run_parallel_neb_search

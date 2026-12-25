@@ -29,6 +29,7 @@ def test_get_default_uma_params(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
     from scgo.calculators import torchsim_helpers as th
+    from scgo.calculators import torchsim_models as tm
     from scgo.param_presets import get_default_uma_params
 
     loaded: dict[str, object] = {}
@@ -37,7 +38,7 @@ def test_get_default_uma_params(monkeypatch: pytest.MonkeyPatch) -> None:
         loaded.update(kwargs)
         return torch.nn.Linear(1, 1)
 
-    monkeypatch.setattr(th, "_load_default_fairchem_model", _fake_fairchem_loader)
+    monkeypatch.setattr(tm, "load_default_fairchem_model", _fake_fairchem_loader)
 
     p = get_default_uma_params()
     assert p["calculator"] == "UMA"

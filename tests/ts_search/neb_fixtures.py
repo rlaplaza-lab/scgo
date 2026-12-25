@@ -11,7 +11,7 @@ from ase import Atoms
 from ase.build import fcc111
 from ase.calculators.singlepoint import SinglePointCalculator
 
-from scgo.calculators.torchsim_helpers import NebBandRelaxOutput
+from scgo.calculators.torchsim_neb import NebBandRelaxOutput
 from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
 from scgo.initialization.initialization_config import CLASH_HARD_CAP_FACTOR
 from scgo.metadata.atoms import set_tags

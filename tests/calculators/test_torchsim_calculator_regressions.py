@@ -267,19 +267,20 @@ def test_oom_scaler_backoff_is_scoped_by_kind_and_respects_single_group_floor() 
     )
     relaxer._optimize_batcher = opt_b
     relaxer._static_batcher = stat_b
-    relaxer._neb_max_memory_scaler = 80.0
-    relaxer._neb_min_group_scaler = 20.0
+    neb_vram = relaxer._get_neb_vram_state()
+    neb_vram.max_memory_scaler = 80.0
+    neb_vram.min_group_scaler = 20.0
 
-    # NEB backoff touches ONLY _neb_max_memory_scaler.
+    # NEB backoff touches ONLY NEB VRAM state.
     assert relaxer._backoff_batcher_scalers(0.5, kind="neb") is True
-    assert relaxer._neb_max_memory_scaler == pytest.approx(40.0)
+    assert neb_vram.max_memory_scaler == pytest.approx(40.0)
     assert opt_b.max_memory_scaler == pytest.approx(100.0)
     assert stat_b.max_memory_scaler == pytest.approx(120.0)
 
     # Relax backoff touches ONLY _optimize_batcher and clamps at floor * 1.0001.
     assert relaxer._backoff_batcher_scalers(0.5, kind="relax") is True
     assert opt_b.max_memory_scaler == pytest.approx(60.0 * 1.0001)
-    assert relaxer._neb_max_memory_scaler == pytest.approx(40.0)
+    assert neb_vram.max_memory_scaler == pytest.approx(40.0)
     assert stat_b.max_memory_scaler == pytest.approx(120.0)
 
     # Second relax backoff at floor returns False instead of shrinking below 1 group.

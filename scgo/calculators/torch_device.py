@@ -128,6 +128,35 @@ def as_torch_device(device: Any) -> Any:
     return torch.device(device if isinstance(device, int) else str(device))
 
 
+def canonical_cuda_device_key(device: Any) -> str:
+    """Return a canonical device key string (normalizing bare ``cuda`` to ``cuda:<cur>``)."""
+    resolved = as_torch_device(device)
+    if (
+        resolved.type == "cuda"
+        and resolved.index is None
+        and torch is not None
+        and torch.cuda.is_available()
+    ):
+        return f"cuda:{torch.cuda.current_device()}"
+    return str(resolved)
+
+
+def resolve_calculator_torch_device(
+    calculator: Any,
+    fallback: Any,
+    *,
+    allow_mps: bool,
+    backend_name: str,
+) -> Any:
+    """Resolve a ``torch.device`` from ``calculator.device`` or ``fallback.device``."""
+    device_raw = getattr(calculator, "device", None)
+    if device_raw is None:
+        device_raw = getattr(fallback, "device", None)
+    return as_torch_device(
+        resolve_torch_device(device_raw, allow_mps=allow_mps, backend_name=backend_name)
+    )
+
+
 def devices_equivalent(dev_a: Any, dev_b: Any) -> bool:
     """True when two Torch devices refer to the same logical device (``cuda`` == ``cuda:<cur>``)."""
     a, b = as_torch_device(dev_a), as_torch_device(dev_b)

@@ -160,7 +160,6 @@ def test_torchsim_ga_params_stamps_surface_config_top_level_only(
     from ase.build import fcc111
     from torch_sim.models.interface import ModelInterface
 
-    from scgo.calculators import torchsim_helpers as th
     from scgo.param_presets import get_torchsim_ga_params
     from scgo.surface.config import SurfaceSystemConfig
 
@@ -176,7 +175,9 @@ def test_torchsim_ga_params_stamps_surface_config_top_level_only(
             _ = kwargs
             return {"energy": torch.zeros(state.n_systems)}
 
-    monkeypatch.setattr(th, "_load_default_mace_model", lambda *_a, **_k: _DummyMace())
+    from scgo.calculators import torchsim_models as tm
+
+    monkeypatch.setattr(tm, "load_default_mace_model", lambda *_a, **_k: _DummyMace())
 
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     cfg = SurfaceSystemConfig(slab=slab, fix_all_slab_atoms=True)
@@ -612,10 +613,10 @@ def test_get_uma_ga_benchmark_params_structure(
     pytest.importorskip("torch_sim")
     import torch
 
-    from scgo.calculators import torchsim_helpers as th
+    from scgo.calculators import torchsim_models as tm
 
     monkeypatch.setattr(
-        th, "_load_default_fairchem_model", lambda **_k: torch.nn.Linear(1, 1)
+        tm, "load_default_fairchem_model", lambda **_k: torch.nn.Linear(1, 1)
     )
     params = get_uma_ga_benchmark_params(seed=7)
     assert params["calculator"] == "UMA"

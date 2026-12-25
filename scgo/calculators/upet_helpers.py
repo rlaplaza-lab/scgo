@@ -19,8 +19,8 @@ from scgo.calculators.inner_calculator import (
     prepare_hessian_atoms,
 )
 from scgo.calculators.torch_device import (
-    as_torch_device,
     normalize_pbc_tensor,
+    resolve_calculator_torch_device,
     resolve_torch_device,
 )
 from scgo.constants import DEFAULT_UPET_MODEL, DEFAULT_UPET_VERSION
@@ -381,11 +381,8 @@ def try_extract_torchsim_model_from_upet_calculator(
         non_conservative = bool(getattr(inner, "non_conservative", False))
 
     try:
-        device_raw = getattr(calculator, "device", None)
-        if device_raw is None:
-            device_raw = getattr(meta_calc, "device", None)
-        device = as_torch_device(
-            resolve_torch_device(device_raw, allow_mps=False, backend_name="UPET")
+        device = resolve_calculator_torch_device(
+            calculator, meta_calc, allow_mps=False, backend_name="UPET"
         )
 
         return MetatomicModel(

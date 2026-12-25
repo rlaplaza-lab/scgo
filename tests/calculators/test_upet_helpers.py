@@ -60,11 +60,11 @@ def test_get_default_upet_params(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("torch_sim")
     import torch
 
-    from scgo.calculators import torchsim_helpers as th
+    from scgo.calculators import torchsim_models as tm
     from scgo.param_presets import get_default_upet_params
 
     monkeypatch.setattr(
-        th, "_load_default_upet_model", lambda **_k: torch.nn.Linear(1, 1)
+        tm, "load_default_upet_model", lambda **_k: torch.nn.Linear(1, 1)
     )
     p = get_default_upet_params()
     assert p["calculator"] == "UPET"
@@ -88,13 +88,13 @@ def test_get_ts_search_params_upet_default_torchsim_flags() -> None:
 
 
 def test_parse_upet_model_and_size() -> None:
-    from scgo.calculators.torchsim_helpers import _parse_upet_model_and_size
+    from scgo.calculators.torchsim_models import parse_upet_model_and_size
     from scgo.exceptions import SCGOValidationError
 
-    assert _parse_upet_model_and_size("pet-mad-s") == ("pet-mad", "s")
-    assert _parse_upet_model_and_size("pet-oam-xl") == ("pet-oam", "xl")
+    assert parse_upet_model_and_size("pet-mad-s") == ("pet-mad", "s")
+    assert parse_upet_model_and_size("pet-oam-xl") == ("pet-oam", "xl")
     with pytest.raises(SCGOValidationError, match="Invalid UPET model_name"):
-        _parse_upet_model_and_size("pet_mad_s")
+        parse_upet_model_and_size("pet_mad_s")
 
 
 def test_torchsim_batch_relaxer_upet_requires_model_identity() -> None:
@@ -277,13 +277,19 @@ def test_ensure_metatomic_torchsim_compat_routes_mixed_pbc_to_vesin(
     calc.compute([sys_2d])
     assert calls == ["vesin:full", "vesin:half"]
 
-    # Already-updated upstream AllNeighborsCalculator referencing system.pbc self-disables.
+    # Version-gated self-disable: when metatomic-ase >= 0.1.5 is reported, patch skips.
     class _UpstreamUpdatedCalc:
         def compute(self, systems: Any) -> list[Any]:
             return [system.pbc for system in systems]
 
+    orig_compute = _UpstreamUpdatedCalc.compute
     ase_neighbors.AllNeighborsCalculator = _UpstreamUpdatedCalc
+    monkeypatch.setattr(
+        "scgo.calculators.upet_helpers.package_version_at_least",
+        lambda pkg, _ver: pkg == "metatomic-ase",
+    )
     ensure_metatomic_torchsim_compat()
+    assert _UpstreamUpdatedCalc.compute is orig_compute
     assert getattr(_UpstreamUpdatedCalc, "_scgo_mixed_pbc_compat", False) is True
 
 
@@ -379,13 +385,19 @@ def test_ensure_metatomic_torchsim_compat_handles_2d_simstate_pbc(
         )
         _FakeMetatomicModel().forward(st_alt)
 
-    # Already-updated upstream MetatomicModel referencing pbc.ndim == 1 self-disables.
+    # Version-gated self-disable: when metatomic-torchsim >= 0.1.9 is reported, patch skips.
     class _UpstreamUpdatedModel:
         def forward(self, state: Any) -> bool:
             return bool(state.pbc.ndim == 1)
 
+    orig_forward = _UpstreamUpdatedModel.forward
     model_mod.MetatomicModel = _UpstreamUpdatedModel
+    monkeypatch.setattr(
+        "scgo.calculators.upet_helpers.package_version_at_least",
+        lambda pkg, _ver: pkg == "metatomic-torchsim",
+    )
     ensure_metatomic_torchsim_compat()
+    assert _UpstreamUpdatedModel.forward is orig_forward
     assert getattr(_UpstreamUpdatedModel, "_scgo_pbc_compat", False) is True
 
 

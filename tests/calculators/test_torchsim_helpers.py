@@ -182,7 +182,6 @@ def test_torchsim_basic_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
     from torch_sim.models.interface import ModelInterface, SumModel
 
-    from scgo.calculators import torchsim_helpers as th
     from scgo.calculators.dispersion import R2SCAN_D3BJ_A1
     from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 
@@ -198,7 +197,9 @@ def test_torchsim_basic_initialization(monkeypatch: pytest.MonkeyPatch) -> None:
             _ = kwargs
             return {"energy": torch.zeros(state.n_systems)}
 
-    monkeypatch.setattr(th, "_load_default_mace_model", lambda *_a, **_k: _DummyMace())
+    from scgo.calculators import torchsim_models as tm
+
+    monkeypatch.setattr(tm, "load_default_mace_model", lambda *_a, **_k: _DummyMace())
 
     relaxer = TorchSimBatchRelaxer(
         device="cpu",
@@ -645,10 +646,10 @@ def test_torchsim_vram_calibrator_scales_to_datacenter_vram_and_backs_off(
         max_memory_scaler = 10_000.0
 
     relaxer._optimize_batcher = _DummyBatcher()  # type: ignore[assignment]
-    relaxer._neb_max_memory_scaler = 5_000.0
+    relaxer._get_neb_vram_state().max_memory_scaler = 5_000.0
     assert relaxer._backoff_batcher_scalers(0.82) is True
     assert relaxer._optimize_batcher.max_memory_scaler == pytest.approx(8_200.0)
-    assert relaxer._neb_max_memory_scaler == pytest.approx(4_100.0)
+    assert relaxer._get_neb_vram_state().max_memory_scaler == pytest.approx(4_100.0)
 
 
 def test_torchsim_optimizer_set_correctly() -> None:
@@ -973,7 +974,7 @@ def test_ensure_torchsim_mace_wrapper_does_not_upcast_shared_module(
     import torch
     import torch_sim.models.mace as ts_mace
 
-    from scgo.calculators.torchsim_helpers import _ensure_torchsim_mace_wrapper
+    from scgo.calculators.torchsim_models import ensure_torchsim_mace_wrapper
 
     class _FakeMaceModel:
         """Mirrors ``MaceModel``: casts the module it is given, in place."""
@@ -998,7 +999,7 @@ def test_ensure_torchsim_mace_wrapper_does_not_upcast_shared_module(
     source = _make_fake_mace_module()
     assert next(source.parameters()).dtype == torch.float32
 
-    wrapper = _ensure_torchsim_mace_wrapper(source, torch.device("cpu"), torch.float64)
+    wrapper = ensure_torchsim_mace_wrapper(source, torch.device("cpu"), torch.float64)
 
     assert isinstance(wrapper, _FakeMaceModel)
     assert next(wrapper.model.parameters()).dtype == torch.float64
@@ -1017,7 +1018,7 @@ def test_ensure_torchsim_mace_wrapper_falls_back_when_deepcopy_fails(
     import torch
     import torch_sim.models.mace as ts_mace
 
-    from scgo.calculators.torchsim_helpers import _ensure_torchsim_mace_wrapper
+    from scgo.calculators.torchsim_models import ensure_torchsim_mace_wrapper
 
     class _FakeMaceModel:
         def __init__(
@@ -1046,8 +1047,8 @@ def test_ensure_torchsim_mace_wrapper_falls_back_when_deepcopy_fails(
     assert next(source.parameters()).dtype == torch.float32
 
     # Dtype mismatch (float64 requested vs float32 live): refuse in-place upcast -> None.
-    with caplog.at_level("WARNING", logger="scgo.calculators.torchsim_helpers"):
-        wrapper_mismatch: Any = _ensure_torchsim_mace_wrapper(
+    with caplog.at_level("WARNING", logger="scgo.calculators.torchsim_models"):
+        wrapper_mismatch: Any = ensure_torchsim_mace_wrapper(
             source, torch.device("cpu"), torch.float64
         )
     assert wrapper_mismatch is None
@@ -1056,8 +1057,8 @@ def test_ensure_torchsim_mace_wrapper_falls_back_when_deepcopy_fails(
 
     # Matching dtype (float32 requested == float32 live): share live module safely.
     caplog.clear()
-    with caplog.at_level("WARNING", logger="scgo.calculators.torchsim_helpers"):
-        wrapper_match: Any = _ensure_torchsim_mace_wrapper(
+    with caplog.at_level("WARNING", logger="scgo.calculators.torchsim_models"):
+        wrapper_match: Any = ensure_torchsim_mace_wrapper(
             source, torch.device("cpu"), torch.float32
         )
     assert isinstance(wrapper_match, _FakeMaceModel)
@@ -2140,6 +2141,7 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
 
     import scgo.calculators.mace_helpers as mace_mod
     import scgo.calculators.torchsim_helpers as ts_helpers
+    import scgo.calculators.torchsim_models as ts_models
 
     class _SumStub(_PlainCustomModel):
         def __init__(self, submodel: Any) -> None:
@@ -2147,11 +2149,9 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
             self.models = [submodel]
 
     monkeypatch.setattr(ts_helpers, "wrap_model_with_r2scan_d3", _SumStub)
+    monkeypatch.setattr(ts_models, "make_r2scan_d3_model", lambda **_k: "fake_d3_model")
     monkeypatch.setattr(
-        ts_helpers, "make_r2scan_d3_model", lambda **_k: "fake_d3_model"
-    )
-    monkeypatch.setattr(
-        ts_helpers,
+        ts_models,
         "r2scan_d3_hessian",
         lambda _a, m: 0.5 * eye6 if m == "fake_d3_model" else 0.0 * eye6,
     )
@@ -2183,13 +2183,15 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     assert h_mace is not None
     np.testing.assert_allclose(h_mace, 5.0 * eye6)
 
+    from scgo.calculators import torchsim_models as ts_models
+
     # Default FairChem & UPET loader helpers trigger compat shims before model init
     fc_mod = ModuleType("torch_sim.models.fairchem")
     fc_mod.FairChemModel = lambda **kw: ("fairchem_loaded", kw)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "torch_sim.models.fairchem", fc_mod)
     monkeypatch.setattr(uma_mod, "ensure_fairchem_torchsim_pbc_compat", lambda: None)
     assert (
-        ts_helpers._load_default_fairchem_model(
+        ts_models.load_default_fairchem_model(
             device="cpu",
             dtype=torch.float32,
             fairchem_model_name="uma-s-1p2",
@@ -2206,7 +2208,7 @@ def test_relaxer_get_hessian_dispatches_across_all_backends(
     monkeypatch.setitem(sys.modules, "upet", upet_pkg)
     monkeypatch.setattr(upet_mod, "ensure_metatomic_torchsim_compat", lambda: None)
     assert (
-        ts_helpers._load_default_upet_model(
+        ts_models.load_default_upet_model(
             device="cpu",
             upet_model_name="pet-mad-s",
             upet_version="1.0.2",
@@ -2436,7 +2438,7 @@ def test_reset_and_reprobe_evicts_extra_batcher_before_vram_release(
         _first_batch=object(),
         _pending=[object()],
     )
-    relaxer._neb_vram_clamped_groups = 3
+    relaxer._get_neb_vram_state().vram_clamped_groups = 3
 
     def _release(**_kwargs: Any) -> str:
         assert (
@@ -2460,4 +2462,4 @@ def test_reset_and_reprobe_evicts_extra_batcher_before_vram_release(
             "_scgo_min_group_scaler",
         )
     )
-    assert relaxer._neb_vram_clamped_groups is None
+    assert relaxer._get_neb_vram_state().vram_clamped_groups is None

@@ -16,9 +16,9 @@ from scgo.calculators.inner_calculator import (
     prepare_hessian_atoms,
 )
 from scgo.calculators.torch_device import (
-    as_torch_device,
     normalize_pbc_tensor,
     normalize_torch_dtype_name,
+    resolve_calculator_torch_device,
     resolve_torch_device,
     resolve_torch_dtype,
 )
@@ -450,11 +450,8 @@ def try_extract_torchsim_model_from_uma_calculator(
     )
 
     try:
-        device_raw = getattr(calculator, "device", None)
-        if device_raw is None:
-            device_raw = getattr(predictor, "device", None)
-        device = as_torch_device(
-            resolve_torch_device(device_raw, allow_mps=False, backend_name="UMA")
+        device = resolve_calculator_torch_device(
+            calculator, predictor, allow_mps=False, backend_name="UMA"
         )
         return _build_borrowed_fairchem_model(
             fairchem_cls=FairChemModel,

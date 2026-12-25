@@ -19,10 +19,8 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("torch_sim")
 from torch_sim.models.interface import ModelInterface  # noqa: E402
 
-from scgo.calculators.torchsim_helpers import (  # noqa: E402
-    NebBandRelaxOutput,
-    TorchSimBatchRelaxer,
-)
+from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer  # noqa: E402
+from scgo.calculators.torchsim_neb import NebBandRelaxOutput  # noqa: E402
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError  # noqa: E402
 from scgo.initialization.initialization_config import (  # noqa: E402
     CLASH_HARD_CAP_FACTOR,
