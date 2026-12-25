@@ -87,7 +87,7 @@ def test_find_transition_state_slab_emt_runs_with_mic(
     """Small slab + one Pt adsorbate: two lateral positions, EMT NEB runs to completion."""
     slab = fcc111("Pt", size=(2, 2, 1), vacuum=6.0, orthogonal=True)
     slab.pbc = True
-    z0 = slab.get_positions()[:, 2].max() + 1.5
+    z0 = slab.get_positions()[:, 2].max() + 2.3
 
     a = slab.copy() + Atoms("Pt", positions=[[1.0, 1.0, z0]])
     a.calc = EMT()
@@ -109,6 +109,8 @@ def test_find_transition_state_slab_emt_runs_with_mic(
         neb_steps=30,
         verbosity=0,
         neb_interpolation_mic=True,
+        n_slab=len(slab),
+        min_saddle_prominence=None,
         climb=False,
     )
 

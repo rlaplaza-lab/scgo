@@ -15,7 +15,6 @@ from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
 )
 from scgo.symmetry.child_geometry import child_geometry_ok, exact_operator_child_ok
-from scgo.symmetry.fragment_moves import _mobile_region_clashes
 
 
 def _pt_pair(distance: float) -> Atoms:
@@ -72,11 +71,19 @@ def test_exact_operator_child_ok_gates_exact_gas() -> None:
     assert exact_operator_child_ok(_Op(), mild)
 
 
-def test_mobile_region_clashes_uses_atomic_numbers() -> None:
+def test_child_geometry_ok_blmin_rejects_clash_and_disconnect() -> None:
     clashing = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]])
     separated = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]])
-    assert _mobile_region_clashes(clashing, start=0, end=2) is True
-    assert _mobile_region_clashes(separated, start=0, end=2) is False
+    disconnected = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
+    assert not child_geometry_ok(
+        clashing, start=0, end=2, clash_factor=BLMIN_RATIO_DEFAULT
+    )
+    assert child_geometry_ok(
+        separated, start=0, end=2, clash_factor=BLMIN_RATIO_DEFAULT
+    )
+    assert not child_geometry_ok(
+        disconnected, start=0, end=2, clash_factor=BLMIN_RATIO_DEFAULT
+    )
 
 
 def test_operators_module_has_no_eager_molsymm_imports() -> None:

@@ -144,12 +144,19 @@ class InPlaneSlideMutation(MutationOperator):
             _append_unique_unit_vector(ordered_directions, direction)
             _append_unique_unit_vector(ordered_directions, -direction)
 
-        # Shuffle direction order slightly after primary direction so repeated slides explore all azimuths
+        # Keep the 4 orthogonal compass directions up front (shuffling within
+        # the orthogonal trio and within the remaining lattice/PCA directions)
+        # so small-step trials always probe all four quadrants.
         if len(ordered_directions) > 2:
-            tail = list(range(1, len(ordered_directions)))
-            self.rng.shuffle(tail)
-            ordered_directions = [ordered_directions[0]] + [
-                ordered_directions[k] for k in tail
+            cardinal_end = min(4, len(ordered_directions))
+            cardinal_tail = list(range(1, cardinal_end))
+            self.rng.shuffle(cardinal_tail)
+            extra_tail = list(range(cardinal_end, len(ordered_directions)))
+            self.rng.shuffle(extra_tail)
+            ordered_directions = [
+                ordered_directions[0],
+                *(ordered_directions[k] for k in cardinal_tail),
+                *(ordered_directions[k] for k in extra_tail),
             ]
 
         mid_disp = float(
@@ -161,8 +168,8 @@ class InPlaneSlideMutation(MutationOperator):
         raw_magnitudes = (
             mid_disp,
             self.min_displacement,
-            self.max_displacement,
             0.5 * (self.min_displacement + self.max_displacement),
+            self.max_displacement,
         )
         magnitudes: list[float] = []
         for value in raw_magnitudes:
@@ -173,8 +180,8 @@ class InPlaneSlideMutation(MutationOperator):
             magnitudes.append(float(value))
 
         candidate_shifts: list[np.ndarray] = []
-        # Reserve enough attempts for every magnitude before exploring more directions.
-        batch_size = max(1, max_candidates // max(1, len(magnitudes)))
+        # Probe at least all 4 orthogonal compass directions per magnitude.
+        batch_size = max(4, max_candidates // max(1, len(magnitudes)))
         for start in range(0, max(1, len(ordered_directions)), batch_size):
             dir_batch = ordered_directions[start : start + batch_size]
             for magnitude in magnitudes:

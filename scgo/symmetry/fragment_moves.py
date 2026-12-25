@@ -11,7 +11,6 @@ from numpy.random import Generator
 
 from scgo.constants import DEFAULT_SYMMETRY_RMSD_MAX, DEFAULT_SYMMETRY_TOL
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     CLASH_HARD_CAP_FACTOR,
@@ -200,13 +199,6 @@ def _solve_reconstructed_rep_step(
     return full
 
 
-def _mobile_region_clashes(atoms: Atoms, *, start: int, end: int) -> bool:
-    """True when the edited core/mobile slice violates covalent blmin."""
-    if end - start < 2:
-        return False
-    return not cluster_passes_ga_blmin(atoms[start:end], BLMIN_RATIO_DEFAULT)
-
-
 def _accept_child(
     child: Atoms,
     *,
@@ -238,12 +230,14 @@ def _accept_child(
         return None
     if _core_rms(accepted, start, end, ref_pos) < _MIN_CORE_RMS:
         return None
-    if pg is not None:
-        if not child_geometry_ok(
-            accepted, start=start, end=end, connectivity_factor=connectivity_factor
-        ):
-            return None
-    elif _mobile_region_clashes(accepted, start=start, end=end):
+    clash_ratio = CLASH_HARD_CAP_FACTOR if pg is not None else BLMIN_RATIO_DEFAULT
+    if not child_geometry_ok(
+        accepted,
+        start=start,
+        end=end,
+        clash_factor=clash_ratio,
+        connectivity_factor=connectivity_factor,
+    ):
         return None
     return accepted
 
@@ -660,7 +654,9 @@ def mutate_core_operators(
         if full is None:
             continue
         child = _write_core_positions(atoms, start, end, full)
-        if _mobile_region_clashes(child, start=start, end=end):
+        if not child_geometry_ok(
+            child, start=start, end=end, clash_factor=BLMIN_RATIO_DEFAULT
+        ):
             continue
         try:
             sym = analyze_cluster_symmetry(

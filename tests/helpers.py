@@ -999,11 +999,12 @@ def assert_supported_cluster_binding(
         if n_core_mobile is not None and n_core_mobile > 0
         else mobile_syms
     )
+    use_mic = bool(np.any(atoms.get_pbc()))
     stacking_cutoff = resolve_slab_stacking_cutoff(
         surface_config.slab,
         surface_normal_axis=surface_config.surface_normal_axis,
         connectivity_factor=cf,
-        use_mic=surface_config.comparator_use_mic,
+        use_mic=use_mic,
         mobile_symbols=core_syms_for_vdw or None,
         adsorption_height_min=surface_config.adsorption_height_min,
         adsorption_height_max=surface_config.adsorption_height_max,
@@ -1017,7 +1018,7 @@ def assert_supported_cluster_binding(
         atoms,
         n_slab,
         surface_normal_axis=surface_config.surface_normal_axis,
-        use_mic=surface_config.comparator_use_mic,
+        use_mic=use_mic,
         n_core_mobile=n_core_mobile,
         adsorbate_fragment_lengths=adsorbate_fragment_lengths,
         validation=validation,

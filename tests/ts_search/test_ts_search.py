@@ -1950,8 +1950,9 @@ def test_find_ts_high_spring_constant(
         pair_id="high_spring",
         n_images=3,
         spring_constant=10.0,
-        fmax=0.5,
+        fmax=0.05,
         neb_steps=10,
+        perturb_sigma=0.05,
         verbosity=0,
     )
 
