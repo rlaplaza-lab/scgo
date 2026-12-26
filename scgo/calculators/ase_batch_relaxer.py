@@ -11,7 +11,6 @@ from ase import Atoms
 from ase.optimize import FIRE
 from ase.optimize.optimize import Optimizer
 
-from scgo.calculators.inner_calculator import clear_non_finite_energy_tags
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_LOCAL_RELAX_STEPS,
@@ -27,7 +26,8 @@ from scgo.system_types.composition import (
     AdsorbateDefinition,
     as_adsorbate_definition,
 )
-from scgo.utils.helpers import copy_atoms, perform_local_relaxation
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.helpers import perform_local_relaxation
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -72,7 +72,7 @@ def finalize_non_finite_atoms_tags(
     positions_finite = bool(np.all(np.isfinite(atoms.get_positions())))
     finite_ok = math.isfinite(energy) and positions_finite
     if finite_ok:
-        clear_non_finite_energy_tags(atoms)
+        pop_tags(atoms, "non_finite_energy")
         if finite_tags:
             set_tags(atoms, **finite_tags)
     else:
@@ -165,11 +165,6 @@ class AseBatchRelaxer:
                         point_group=target_pg,
                         tol=self.symmetry_tol,
                         n_slab=self.n_slab,
-                        n_core=(
-                            int(self.adsorbate_definition.n_core)
-                            if self.adsorbate_definition is not None
-                            else None
-                        ),
                         adsorbate_definition=self.adsorbate_definition,
                     ):
                         attached_pg = next(

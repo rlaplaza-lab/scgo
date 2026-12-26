@@ -394,33 +394,22 @@ def _postprocess_candidate_bucket(
     return processed
 
 
-def _copy_candidate_buckets(
-    buckets: tuple[
-        dict[str, list[tuple[float, Atoms]]],
-        dict[str, list[tuple[float, Atoms]]],
-    ],
-) -> tuple[
-    dict[str, list[tuple[float, Atoms]]],
-    dict[str, list[tuple[float, Atoms]]],
-]:
-    """Deep-copy the atoms and metadata in a cached ``(sub, exact)`` tuple for callers."""
-    sub, exact = buckets
-    return (
-        {
-            formula: [(energy, copy_atoms(atom)) for energy, atom in entries]
-            for formula, entries in sub.items()
-        },
-        {
-            formula: [(energy, copy_atoms(atom)) for energy, atom in entries]
-            for formula, entries in exact.items()
-        },
-    )
+def _copy_candidate_bucket(
+    bucket: dict[str, list[tuple[float, Atoms]]],
+) -> dict[str, list[tuple[float, Atoms]]]:
+    """Deep-copy the atoms and metadata in a cached formula bucket for callers."""
+    return {
+        formula: [(energy, copy_atoms(atom)) for energy, atom in entries]
+        for formula, entries in bucket.items()
+    }
 
 
 def _discover_all_candidates(
     target_composition: list[str],
     db_glob_pattern: str,
     verbosity: int = 1,
+    *,
+    include_exact: bool = True,
 ) -> tuple[
     dict[str, list[tuple[float, Atoms]]],
     dict[str, list[tuple[float, Atoms]]],
@@ -499,7 +488,14 @@ def _discover_all_candidates(
     )
     cached_entry = get_global_cache().get(_COMPOSITION_CACHE_NS, cache_key)
     if cached_entry is not None:
-        return _copy_candidate_buckets(cached_entry)
+        sub_cached, exact_cached = cached_entry
+        if not include_exact:
+            return _copy_candidate_bucket(sub_cached), {}
+        if exact_cached is not None:
+            return (
+                _copy_candidate_bucket(sub_cached),
+                _copy_candidate_bucket(exact_cached),
+            )
 
     for db_file in filtered_matches:
         _mtime, entries = _load_db_candidates(db_file, clone=False)
@@ -516,47 +512,21 @@ def _discover_all_candidates(
             ):
                 formula = get_cluster_formula(list(symbols))
                 sub_by_formula.setdefault(formula, []).append((energy, atoms))
-            elif n_symbols == n_target_atoms and dict(row_counts) == dict(
-                target_counts
+            elif (
+                include_exact
+                and n_symbols == n_target_atoms
+                and dict(row_counts) == dict(target_counts)
             ):
                 formula = get_cluster_formula(list(symbols))
                 exact_by_formula.setdefault(formula, []).append((energy, atoms))
             # Larger-than-target candidates are excluded (unchanged behaviour).
 
     sub = _postprocess_candidate_bucket(sub_by_formula)
-    exact = _postprocess_candidate_bucket(exact_by_formula)
+    exact = _postprocess_candidate_bucket(exact_by_formula) if include_exact else None
 
     get_global_cache().set(_COMPOSITION_CACHE_NS, cache_key, (sub, exact))
 
-    return _copy_candidate_buckets((sub, exact))
-
-
-def _find_smaller_candidates(
-    target_composition: list[str],
-    db_glob_pattern: str,
-    verbosity: int = 1,
-) -> dict[str, list[tuple[float, Atoms]]]:
-    """Find all relaxed database candidates that are sub-compositions of target.
-
-    Only entries tagged as ``final_unique_minimum`` and holding strictly fewer
-    atoms than the target are kept. Results are grouped by cluster formula,
-    sorted by energy, deduplicated by geometry, and truncated to
-    ``_MAX_CANDIDATES_PER_FORMULA`` entries per formula.
-
-    This is the historical seed tier; the exact-match tier is the second
-    return value of :func:`_discover_all_candidates`.
-
-    Args:
-        target_composition: Target composition as a list of element symbols.
-        db_glob_pattern: Glob pattern (relative to the current working
-            directory) used to locate database files.
-        verbosity: Verbosity level (0 suppresses INFO discovery logs).
-
-    Returns:
-        Mapping of cluster formula to ``(energy, atoms)`` candidates, with the
-        atoms objects copied so callers can mutate them safely.
-    """
-    sub, _exact = _discover_all_candidates(
-        target_composition, db_glob_pattern, verbosity=verbosity
+    return (
+        _copy_candidate_bucket(sub),
+        _copy_candidate_bucket(exact) if exact is not None else {},
     )
-    return sub

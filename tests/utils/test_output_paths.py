@@ -22,9 +22,7 @@ from scgo.utils.output_paths import (
     formula_searches_dir,
     formula_ts_results_dir,
     resolve_campaign_root_from_args,
-    resolve_go_campaign_searches_dir,
     resolve_go_searches_dir,
-    resolve_go_ts_pipeline_paths,
     resolve_run_path_key,
     resolve_ts_campaign_paths,
 )
@@ -36,77 +34,82 @@ def test_formula_dirs() -> None:
     assert formula_ts_results_dir(root, "Pt5") == Path("/tmp/campaign/Pt5_ts_results")
 
 
-def test_resolve_ts_campaign_paths_default(
+@pytest.mark.parametrize(
+    ("mode", "expected_campaign", "expected_minima", "expected_ts"),
+    [
+        pytest.param("default_cwd", ".", "Pt5_searches", "Pt5_ts_results", id="cwd"),
+        pytest.param(
+            "campaign_root",
+            "pt5_mace",
+            "pt5_mace/Pt5_searches",
+            "pt5_mace/Pt5_ts_results",
+            id="campaign_root",
+        ),
+        pytest.param(
+            "output_is_searches",
+            "pt5_gas_mace",
+            "pt5_gas_mace/Pt5_searches",
+            "pt5_gas_mace/Pt5_ts_results",
+            id="output_is_searches",
+        ),
+        pytest.param(
+            "explicit_searches_same_root",
+            "pt5_gas_mace",
+            "pt5_gas_mace/Pt5_searches",
+            "pt5_gas_mace/Pt5_ts_results",
+            id="explicit_searches",
+        ),
+        pytest.param(
+            "explicit_searches_distinct_target",
+            "target_campaign",
+            "source_campaign/Pt5_searches",
+            "target_campaign/Pt5_ts_results",
+            id="distinct_target_and_searches",
+        ),
+    ],
+)
+def test_resolve_ts_campaign_paths_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    expected_campaign: str,
+    expected_minima: str,
+    expected_ts: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    output_dir: Path | None = None
+    searches_dir: Path | None = None
+    if mode == "campaign_root":
+        output_dir = tmp_path / "pt5_mace"
+        output_dir.mkdir(parents=True)
+    elif mode == "output_is_searches":
+        output_dir = tmp_path / "pt5_gas_mace" / "Pt5_searches"
+        output_dir.mkdir(parents=True)
+    elif mode == "explicit_searches_same_root":
+        output_dir = tmp_path / "pt5_gas_mace"
+        searches_dir = output_dir / "Pt5_searches"
+        searches_dir.mkdir(parents=True)
+    elif mode == "explicit_searches_distinct_target":
+        output_dir = tmp_path / "target_campaign"
+        output_dir.mkdir(parents=True)
+        searches_dir = tmp_path / "source_campaign" / "Pt5_searches"
+        searches_dir.mkdir(parents=True)
+
+    campaign, minima, ts = resolve_ts_campaign_paths(
+        output_dir, "Pt5", searches_dir=searches_dir
+    )
+    assert campaign == (tmp_path / expected_campaign).resolve()
+    assert minima == (tmp_path / expected_minima).resolve()
+    assert ts == (tmp_path / expected_ts).resolve()
+
+
+def test_resolve_go_searches_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    campaign, minima, ts = resolve_ts_campaign_paths(None, "Pt5")
-    assert campaign == tmp_path.resolve()
-    assert minima == tmp_path / "Pt5_searches"
-    assert ts == tmp_path / "Pt5_ts_results"
-
-
-def test_resolve_ts_campaign_paths_explicit_searches(tmp_path: Path) -> None:
-    campaign_root = tmp_path / "pt5_gas_mace"
-    searches = campaign_root / "Pt5_searches"
-    searches.mkdir(parents=True)
-    campaign, minima, ts = resolve_ts_campaign_paths(
-        campaign_root,
-        "Pt5",
-        searches_dir=searches,
-    )
-    assert campaign == campaign_root.resolve()
-    assert minima == searches.resolve()
-    assert ts == (campaign_root / "Pt5_ts_results").resolve()
-
-
-def test_resolve_ts_campaign_paths_output_dir_is_searches(tmp_path: Path) -> None:
-    campaign_root = tmp_path / "pt5_gas_mace"
-    searches = campaign_root / "Pt5_searches"
-    searches.mkdir(parents=True)
-    campaign, minima, ts = resolve_ts_campaign_paths(searches, "Pt5")
-    assert campaign == campaign_root.resolve()
-    assert minima == searches.resolve()
-    assert ts == (campaign_root / "Pt5_ts_results").resolve()
-
-
-def test_resolve_go_searches_dir_explicit(tmp_path: Path) -> None:
     explicit = tmp_path / "custom_searches"
     assert resolve_go_searches_dir(explicit, "Pt5") == explicit.resolve()
-
-
-def test_resolve_go_searches_dir_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
     assert resolve_go_searches_dir(None, "Pt5") == (tmp_path / "Pt5_searches").resolve()
-
-
-def test_resolve_go_campaign_searches_dir(tmp_path: Path) -> None:
-    parent = tmp_path / "benchmark" / "results"
-    parent.mkdir(parents=True)
-    got = resolve_go_campaign_searches_dir(parent, "Pt5")
-    assert got == parent / "Pt5_searches"
-
-
-def test_resolve_go_campaign_searches_dir_none() -> None:
-    assert resolve_go_campaign_searches_dir(None, "Pt5") is None
-
-
-def test_resolve_go_ts_pipeline_paths(tmp_path: Path) -> None:
-    campaign = tmp_path / "Pt5_campaign"
-    searches, ts = resolve_go_ts_pipeline_paths(campaign, "Pt5")
-    assert searches == campaign / "Pt5_searches"
-    assert ts == campaign / "Pt5_ts_results"
-
-
-def test_resolve_ts_campaign_paths_from_campaign_root(tmp_path: Path) -> None:
-    campaign_root = tmp_path / "pt5_mace_mace_matpes_0"
-    campaign_root.mkdir(parents=True)
-    campaign, minima, ts = resolve_ts_campaign_paths(campaign_root, "Pt5")
-    assert campaign == campaign_root.resolve()
-    assert minima == campaign_root / "Pt5_searches"
-    assert ts == campaign_root / "Pt5_ts_results"
 
 
 # --------------------------------------------------------------------------
@@ -124,67 +127,67 @@ def test_slug_from_go_params() -> None:
     assert calculator_slug_from_go_params({}) == "mace"
 
 
-def test_root_from_searches_infers_parent(tmp_path: Path) -> None:
-    searches = tmp_path / "campaign" / "Pt5_searches"
-    searches.mkdir(parents=True)
-    got = resolve_campaign_root_from_args(searches, path_key="Pt5")
-    assert got == (tmp_path / "campaign").resolve()
-
-
-def test_root_from_ts_results_infers_parent(tmp_path: Path) -> None:
-    ts_results = tmp_path / "campaign" / "Pt5_ts_results"
-    ts_results.mkdir(parents=True)
-    got = resolve_campaign_root_from_args(ts_results, path_key="Pt5")
-    assert got == (tmp_path / "campaign").resolve()
-
-
-def test_root_from_plain_output_dir_is_itself(tmp_path: Path) -> None:
-    campaign = tmp_path / "benchmark" / "results"
-    campaign.mkdir(parents=True)
-    assert (
-        resolve_campaign_root_from_args(campaign, path_key="Pt5") == campaign.resolve()
-    )
-
-
-def test_root_from_output_root_and_stem(tmp_path: Path) -> None:
-    got = resolve_campaign_root_from_args(
-        None,
-        output_root=tmp_path / "results",
-        output_stem="pt5_gas",
-        path_key="Pt5",
-        calc_slug="mace",
-    )
-    assert got == (tmp_path / "results" / "pt5_gas_mace").resolve()
-
-
-def test_root_from_output_root_defaults_stem_to_path_key(tmp_path: Path) -> None:
-    got = resolve_campaign_root_from_args(
-        None,
-        output_root=tmp_path / "results",
-        path_key="Pt5",
-        calc_slug="uma",
-    )
-    assert got == (tmp_path / "results" / "Pt5_uma").resolve()
-
-
-def test_root_from_output_stem_only_uses_scgo_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("output_dir_rel", "output_root_rel", "output_stem", "calc_slug", "expected_rel"),
+    [
+        pytest.param(
+            "campaign/Pt5_searches", None, None, None, "campaign", id="from_searches"
+        ),
+        pytest.param(
+            "campaign/Pt5_ts_results",
+            None,
+            None,
+            None,
+            "campaign",
+            id="from_ts_results",
+        ),
+        pytest.param(
+            "benchmark/results", None, None, None, "benchmark/results", id="plain_dir"
+        ),
+        pytest.param(
+            None,
+            "results",
+            "pt5_gas",
+            "mace",
+            "results/pt5_gas_mace",
+            id="root_and_stem",
+        ),
+        pytest.param(
+            None, "results", None, "uma", "results/Pt5_uma", id="root_default_stem"
+        ),
+        pytest.param(
+            None,
+            None,
+            "pt5_gas",
+            "mace",
+            "scgo_runs/pt5_gas_mace",
+            id="stem_only_scgo_runs",
+        ),
+        pytest.param(None, None, None, None, ".", id="no_args_cwd"),
+    ],
+)
+def test_resolve_campaign_root_from_args_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output_dir_rel: str | None,
+    output_root_rel: str | None,
+    output_stem: str | None,
+    calc_slug: str | None,
+    expected_rel: str,
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    output_dir = tmp_path / output_dir_rel if output_dir_rel is not None else None
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    output_root = tmp_path / output_root_rel if output_root_rel is not None else None
     got = resolve_campaign_root_from_args(
-        None,
-        output_stem="pt5_gas",
+        output_dir,
+        output_root=output_root,
+        output_stem=output_stem,
         path_key="Pt5",
-        calc_slug="mace",
+        calc_slug=calc_slug,
     )
-    assert got == (tmp_path / "scgo_runs" / "pt5_gas_mace").resolve()
-
-
-def test_root_without_any_args_is_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    assert resolve_campaign_root_from_args(None, path_key="Pt5") == tmp_path.resolve()
+    assert got == (tmp_path / expected_rel).resolve()
 
 
 def test_campaign_root_equivalence(tmp_path: Path) -> None:
@@ -264,38 +267,6 @@ def test_path_traversal_rejected_in_output_paths(
         resolve_campaign_root_from_args(
             None, output_root=tmp_path, path_key="Pt5", calc_slug=bad_segment
         )
-
-
-def test_resolve_ts_campaign_paths_honors_output_dir_with_explicit_searches(
-    tmp_path: Path,
-) -> None:
-    """Explicit searches_dir and explicit output_dir must not discard output_dir."""
-    source_searches = tmp_path / "source_campaign" / "Pt5_searches"
-    source_searches.mkdir(parents=True)
-    target_root = tmp_path / "target_campaign"
-    target_root.mkdir(parents=True)
-
-    campaign, minima, ts = resolve_ts_campaign_paths(
-        target_root,
-        "Pt5",
-        searches_dir=source_searches,
-    )
-    assert campaign == target_root.resolve()
-    assert minima == source_searches.resolve()
-    assert ts == (target_root / "Pt5_ts_results").resolve()
-
-
-def test_resolve_go_campaign_and_pipeline_normalize_relative_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    got = resolve_go_campaign_searches_dir("rel_parent", "Pt5")
-    assert got == (tmp_path / "rel_parent" / "Pt5_searches").resolve()
-    assert got is not None and got.is_absolute()
-
-    searches, ts = resolve_go_ts_pipeline_paths("rel_campaign", "Pt5")
-    assert searches == (tmp_path / "rel_campaign" / "Pt5_searches").resolve()
-    assert ts == (tmp_path / "rel_campaign" / "Pt5_ts_results").resolve()
 
 
 def test_resolve_run_path_key_infers_system_type_from_params_and_validates() -> None:

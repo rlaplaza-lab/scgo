@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 import numpy as np
+from ase import Atoms
 
 from scgo.calculators.torch_device import as_torch_device, torch
 from scgo.utils.cuda import clear_oom_traceback, is_cuda_oom_error, release_gpu_memory
@@ -50,19 +51,15 @@ class _UnconvergedRunnersLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         msg = record.getMessage()
         return not (
-            (
-                "reached the maximum number of steps (" in msg
-                and "without converging." in msg
-            )
-            or "All systems have reached the maximum number of steps:" in msg
+            "reached the maximum number of steps (" in msg
+            and "without converging." in msg
         )
 
 
 _UNCONVERGED_RUNNERS_LOG_FILTER = _UnconvergedRunnersLogFilter()
 _UNCONVERGED_MAX_STEPS_RE = (
-    r"(?:\d+ of \d+ (?:systems|optimizer groups) reached the maximum "
+    r"\d+ of \d+ (?:systems|optimizer groups) reached the maximum "
     r"number of steps \(\d+\) without converging\."
-    r"|All systems have reached the maximum number of steps:\s*\d+)"
 )
 
 
@@ -151,18 +148,24 @@ class VramBatcherState:
         batcher: Any,
         *,
         probe_cap: int,
-        explicit_atom_cap: int | None,
     ) -> None:
         scaler = getattr(batcher, "max_memory_scaler", None)
         if scaler is None:
             return
-        if (
-            self.scaler_cap_atoms is None
-            or probe_cap >= self.scaler_cap_atoms
-            or (explicit_atom_cap is not None and probe_cap == self.scaler_cap_atoms)
-        ):
-            self.max_memory_scaler = float(scaler)
-            self.scaler_cap_atoms = probe_cap
+        scaler_f = float(scaler)
+        broader_cap = (
+            self.scaler_cap_atoms is None or probe_cap >= self.scaler_cap_atoms
+        )
+        higher_scaler = (
+            self.max_memory_scaler is None or scaler_f > self.max_memory_scaler
+        )
+        if broader_cap or higher_scaler:
+            self.max_memory_scaler = scaler_f
+            self.scaler_cap_atoms = (
+                probe_cap
+                if self.scaler_cap_atoms is None
+                else max(self.scaler_cap_atoms, probe_cap)
+            )
             self.vram_clamped_groups = getattr(
                 batcher, "_scgo_vram_clamped_groups", None
             )
@@ -222,6 +225,26 @@ def batched_state_and_group_scalers(
     return batched, scalers
 
 
+def _atoms_n_atoms_x_density_scaler(atoms: Atoms) -> float:
+    """Compute ``n_atoms * (n_atoms / volume_nm3)`` directly on ASE ``Atoms``."""
+    n_atoms = len(atoms)
+    if n_atoms == 0:
+        return 0.0
+    pbc = tuple(bool(x) for x in atoms.pbc)
+    if all(pbc):
+        volume = abs(float(np.linalg.det(atoms.cell.array))) / 1000.0
+    else:
+        pos = np.asarray(atoms.get_positions(), dtype=np.float64)
+        bbox = pos.max(axis=0) - pos.min(axis=0)
+        for axis_idx, periodic in enumerate(pbc):
+            if not periodic:
+                bbox[axis_idx] += 2.0
+        volume = float(np.prod(bbox)) / 1000.0
+    return (
+        float(n_atoms) * (float(n_atoms) / volume) if volume > 0.0 else float(n_atoms)
+    )
+
+
 def max_incoming_group_scaler(
     ts_mod: Any,
     dtype: Any,
@@ -250,6 +273,15 @@ def max_incoming_group_scaler(
         if isinstance(system_in, Sequence) and len(system_in) > 0:
             return float(max(len(a) for a in system_in))
         return None
+    if (
+        memory_scales_with == "n_atoms_x_density"
+        and isinstance(system_in, Sequence)
+        and not hasattr(system_in, "n_groups")
+    ):
+        if not system_in:
+            return None
+        if all(isinstance(a, Atoms) for a in system_in):
+            return max(_atoms_n_atoms_x_density_scaler(a) for a in system_in)
     resolved = batched_state_and_group_scalers(
         ts_mod,
         dtype,
@@ -302,7 +334,8 @@ def calibrate_vram_with_meta(
 
     max_idx = int(np.argmax(group_scalers))
     offsets = _group_system_offsets(batched)
-    max_group_state = batched[_systems_of_groups([max_idx], offsets)]
+    max_group_state: Any = batched[_systems_of_groups([max_idx], offsets)]
+    resolved = batched = None
     g_atoms = max(1, int(max_group_state.n_atoms))
     g_metric = max(float(group_scalers[max_idx]), CALIBRATION_METRIC_EPS)
     cap_groups = max(1, max(1, int(probe_cap)) // g_atoms)
@@ -407,6 +440,7 @@ def calibrate_vram_with_meta(
         )
         return calibrated_val, clamped_groups, max_scaler_val
     finally:
+        max_group_state = None
         if torch.cuda.is_available():
             release_gpu_memory(device=dev)
 

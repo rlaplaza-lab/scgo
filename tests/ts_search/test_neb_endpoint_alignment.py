@@ -1053,7 +1053,8 @@ def test_validate_initial_neb_energy_profile_rejects_one_sided_slide() -> None:
 
 def test_copy_atoms_isolates_nested_info_from_metadata_writes() -> None:
     from scgo.metadata.atoms import set_tags
-    from scgo.utils.helpers import copy_atoms, extract_energy_from_atoms
+    from scgo.utils.combine_atoms import copy_atoms
+    from scgo.utils.helpers import extract_energy_from_atoms
 
     src = Atoms("H", positions=[[0.0, 0.0, 0.0]])
     src.info["key_value_pairs"] = {"raw_score": 1.0}
@@ -1411,3 +1412,60 @@ def test_align_and_polish_frozen_core_pair_clears_stale_forces() -> None:
     _r, p_out = align_and_polish_frozen_core_pair(react, prod, cfg)
     assert p_out.calc is None
     assert "forces" not in p_out.arrays
+
+
+def test_split_reactant_pbc_alignment_preserves_order_and_bond() -> None:
+    """Split mobile reactant across PBC must neither swap atoms nor tear the bond."""
+    from scgo.ts_search.neb_alignment import _permute_atoms_block_spatially
+    from scgo.ts_search.neb_interpolation import interpolate_path
+
+    slab = fcc111("Pt", size=(4, 2, 1), vacuum=8.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    lx = float(slab.cell[0, 0])
+    z0 = float(slab.positions[:, 2].max()) + 1.8
+
+    # Reactant Pt2 dimer split across x=0/x=lx boundary (MIC bond = 2.4 A).
+    react_dimer = Atoms(
+        "Pt2",
+        positions=[[1.2, 1.5, z0], [lx - 1.2, 1.5, z0]],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    # Product dimer shifted +0.6 A in x (contiguous across boundary at x=1.8, -0.6 -> wrapped to lx-0.6).
+    prod_dimer = Atoms(
+        "Pt2",
+        positions=[[1.8, 1.5, z0], [lx - 0.6, 1.5, z0]],
+        cell=slab.cell,
+        pbc=slab.pbc,
+    )
+    matched_pos, matched_nums, _shift = _permute_atoms_block_spatially(
+        react_dimer,
+        prod_dimer,
+        mic_cell=np.asarray(slab.cell.array, dtype=float),
+        mic_pbc=np.array([True, True, False]),
+    )
+    assert matched_nums.tolist() == [78, 78]
+    # Atom 0 maps to x=1.8 (not swapped to lx-0.6); Cartesian bond stays 2.4 A.
+    assert float(matched_pos[0, 0]) == pytest.approx(1.8, abs=1e-6)
+    assert float(np.linalg.norm(matched_pos[1] - matched_pos[0])) == pytest.approx(
+        2.4, abs=1e-6
+    )
+
+    react = slab.copy() + react_dimer
+    prod = slab.copy() + prod_dimer
+    images = interpolate_path(
+        react,
+        prod,
+        n_images=3,
+        method="linear",
+        mic=True,
+        align_endpoints=True,
+        n_slab=n_slab,
+        allow_symmetry_copies=False,
+    )
+    for img in images:
+        p = img.get_positions()
+        assert float(np.linalg.norm(p[n_slab + 1] - p[n_slab])) == pytest.approx(
+            2.4, abs=1e-5
+        )

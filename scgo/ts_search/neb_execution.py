@@ -17,8 +17,8 @@ from scgo.ts_search.neb_checkpoint import (
     UnexpectedPairErrorTracker,
     _detach_result_calculators,
     attach_singlepoint_from_relax_output,
+    make_ts_result_from_config,
     record_pair_result,
-    record_skipped_pair,
     resume_completed_pair,
     save_neb_result,
 )
@@ -94,22 +94,29 @@ class PairExecutionSession:
     ) -> dict[str, Any]:
         """Persist a skipped or failed pair result with minima provenance."""
         pair_id = f"{i}_{j}"
-        return record_skipped_pair(
+        res = make_ts_result_from_config(
             self.neb_cfg,
+            pair_id=pair_id,
+            use_torchsim=self.use_torchsim,
+            use_parallel_neb=self.use_parallel_neb,
+            reactant_energy=float(react_e),
+            product_energy=float(prod_e),
+            error=error,
+        )
+        res["status"] = status
+        record_pair_result(
+            res,
             self.minima,
             i,
             j,
             pair_dir=self.run_dir / f"pair_{pair_id}",
             pair_id=pair_id,
-            reactant_energy=react_e,
-            product_energy=prod_e,
-            error=error,
-            use_torchsim=self.use_torchsim,
-            use_parallel_neb=self.use_parallel_neb,
+            system_type=self.neb_cfg.system_type,
             verbosity=self.verbosity,
+            save=True,
             save_fn=save_neb_result,
-            status=status,
         )
+        return res
 
     def record_unexpected_failure(
         self,
@@ -281,21 +288,19 @@ def prescreen_single_band_energy(
         else:
             if 0 in sym_prod:
                 result["product_energy"] = sym_prod[0]
+            need_react = result.get("reactant_energy") is None
+            need_prod = result.get("product_energy") is None
             ep_needed = [
-                ep
-                for key, ep in (
-                    ("reactant_energy", images[0]),
-                    ("product_energy", images[-1]),
-                )
-                if result.get(key) is None
+                *([] if not need_react else [images[0]]),
+                *([] if not need_prod else [images[-1]]),
             ]
             if ep_needed:
                 evaluate_neb_image_energies(ep_needed, relaxer)
-                if images[0] in ep_needed:
+                if need_react:
                     result["reactant_energy"] = float(
                         _image_potential_energy(images[0])
                     )
-                if images[-1] in ep_needed:
+                if need_prod:
                     result["product_energy"] = float(
                         _image_potential_energy(images[-1])
                     )
@@ -459,6 +464,7 @@ def apply_torchsim_band_output(
     out: Any,
     *,
     neb_cfg: NebRunConfig,
+    system_type: SystemType | None = None,
     force_fn: Callable[[list[Atoms]], list[np.ndarray]] | None,
     hessian_fn: Callable[[Atoms], np.ndarray | None] | None,
     require_first_order_saddle: bool,
@@ -466,9 +472,11 @@ def apply_torchsim_band_output(
     error_tracker: UnexpectedPairErrorTracker | None = None,
     log: Any = None,
     verbosity: int = 1,
+    label: str = "Parallel NEB",
 ) -> None:
     """Apply a ``NebBandRelaxOutput`` onto ``band_res`` and run NEB finalization."""
-    band_res["error"] = out.error
+    if out.error:
+        band_res["error"] = out.error
     band_unusable, unusable_reason, is_runtime_failure = _is_torchsim_band_unusable(out)
     finalize_neb_band_result(
         band_res,
@@ -481,6 +489,7 @@ def apply_torchsim_band_output(
         unusable_reason=unusable_reason,
         band_runtime_failure=is_runtime_failure,
         neb_cfg=neb_cfg,
+        system_type=system_type,
         force_fn=force_fn,
         hessian_fn=hessian_fn,
         require_first_order_saddle=require_first_order_saddle,
@@ -488,5 +497,5 @@ def apply_torchsim_band_output(
         error_tracker=error_tracker,
         verbosity=verbosity,
         log=log,
-        label="Parallel NEB",
+        label=label,
     )

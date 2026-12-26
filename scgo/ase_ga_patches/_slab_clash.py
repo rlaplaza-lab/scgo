@@ -20,13 +20,10 @@ Semantic equivalence with ASE-GA:
   (``[-1, 0, 1]`` per periodic axis) and widens the periodic stencil up to
   ``[-4..4]`` via ``_pbc_neighbour_ranges`` when perpendicular cell altitudes
   are smaller than ``max(blmin)``.
-- ``mobile_too_close_no_copy`` reproduces the ``use_tags=False`` branch of
-  ``atoms_too_close(child, blmin, use_tags=False)`` without calling
-  ``atoms.copy()`` on every pairing candidate.
-- ``mobile_too_close_tagged`` reproduces the ``use_tags=True`` branch of
-  ``atoms_too_close``.  It still copies the child before ``gather_atoms_by_tag``
-  (required — the original child must remain unmodified for ``slab + child``),
-  but is otherwise self-contained and does not call ASE-GA's helper.
+- ``mobile_self_clash_arrays`` reproduces both the untagged (``skip_mask=None``)
+  and tagged (``skip_mask=build_same_moiety_mask(...)``) branches of
+  ``atoms_too_close`` directly on arrays without copying ``Atoms`` on every
+  candidate.
 """
 
 from __future__ import annotations
@@ -306,66 +303,3 @@ def mobile_self_clash_arrays(
         if bool(np.any(dists < req)):
             return True
     return False
-
-
-def mobile_too_close_no_copy(
-    numbers: np.ndarray,
-    positions: np.ndarray,
-    pbc: np.ndarray,
-    cell: np.ndarray,
-    blmin: dict,
-    *,
-    req_matrix: np.ndarray | None = None,
-) -> bool:
-    """Mobile-only self-clash check without copying ``Atoms``."""
-    return mobile_self_clash_arrays(
-        numbers, positions, pbc, cell, blmin, req_matrix=req_matrix
-    )
-
-
-def mobile_too_close_tagged(
-    child_atoms: Atoms,
-    blmin: dict,
-    *,
-    system_type: SystemType,
-    split_tag_zero: bool = True,
-    already_gathered: bool = False,
-    req_matrix: np.ndarray | None = None,
-    same_moiety_mask: np.ndarray | None = None,
-) -> bool:
-    """Mobile self-clash when use_tags=True.
-
-    When ``split_tag_zero=True`` (the default for mutable core / mobile-slab
-    ``tag == 0`` atoms), only intra-moiety ``tag != 0`` pairs and self-pairs are
-    exempted from ``blmin``, so all ``(tag=0, tag=0)`` inter-atom distances are
-    checked. Pass ``split_tag_zero=False`` only when ``tag == 0`` represents a
-    frozen rigid core block. Set ``already_gathered=True`` when caller already
-    gathered same-tag atoms across PBC so ``child_atoms.copy()`` is skipped.
-    """
-    pbc = child_atoms.get_pbc()
-    if already_gathered or not bool(np.any(pbc)):
-        src = child_atoms
-    else:
-        src = child_atoms.copy()
-        src.set_constraint()
-        gather_atoms_by_tag(
-            src,
-            skip_tag=0 if slab_is_search_target(system_type) else None,
-        )
-    tags = np.asarray(src.get_tags(), dtype=int)
-    same_moiety = (
-        build_same_moiety_mask(tags, split_tag_zero=split_tag_zero)
-        if same_moiety_mask is None
-        else same_moiety_mask
-    )
-    return mobile_self_clash_arrays(
-        src.get_atomic_numbers(),
-        src.get_positions(),
-        pbc,
-        src.get_cell(),
-        blmin,
-        req_matrix=req_matrix,
-        skip_mask=same_moiety,
-        tags=tags,
-        split_tag_zero=split_tag_zero,
-    )

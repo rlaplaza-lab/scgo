@@ -32,7 +32,6 @@ GO_TS_TIMING_JSON_FILENAME = "go_ts_timing.json"
 _DB_IO_SUM_KEYS: tuple[str, ...] = (
     "db_read_s",
     "db_write_s",
-    "offspring_db_io_s",
     "initial_unrelaxed_insert_s",
     "initial_relaxed_write_s",
     "offspring_unrelaxed_insert_s",

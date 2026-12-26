@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import logging
 import sys
 import traceback
 from typing import Any
@@ -61,8 +62,15 @@ def _exception_text_is_cuda_oom(exc: BaseException) -> bool:
     return "failed to allocate" in text and "device 'cuda" in text
 
 
+def _is_non_cuda_device(device: object | None) -> bool:
+    if device is None or (isinstance(device, int) and not isinstance(device, bool)):
+        return False
+    text = str(device).strip().lower()
+    return text == "cpu" or text.startswith(("cpu:", "mps"))
+
+
 def _resolve_cuda_device_index(device: object | None) -> int | None:
-    if device is None:
+    if device is None or _is_non_cuda_device(device):
         return None
     if isinstance(device, int) and not isinstance(device, bool):
         return device if device >= 0 else None
@@ -91,6 +99,8 @@ def _cuda_memory_snapshot(device: object | None = None) -> str:
 
 
 def _torch_memory_line(device: object | None = None) -> str | None:
+    if _is_non_cuda_device(device):
+        return None
     torch = sys.modules.get("torch")
     if torch is None:
         return None
@@ -112,6 +122,8 @@ def _torch_memory_line(device: object | None = None) -> str | None:
 
 
 def _warp_memory_line(device: object | None = None) -> str | None:
+    if _is_non_cuda_device(device):
+        return None
     warp = sys.modules.get("warp")
     if warp is None:
         return None
@@ -141,6 +153,8 @@ def _release_warp_mempool(device: object | None = None) -> None:
     idle. Synchronizing with a zero release threshold gives that gap back.
     The caller's threshold is restored, including when ``synchronize`` raises.
     """
+    if _is_non_cuda_device(device):
+        return
     warp = sys.modules.get("warp")
     if warp is None:
         return
@@ -175,6 +189,8 @@ _CUDA_FRAGMENTATION_WARN_BYTES = 100_000_000
 
 def _release_torch_cache(logger: Any | None, device: object | None = None) -> None:
     """Drop PyTorch's caching allocator."""
+    if _is_non_cuda_device(device):
+        return
     torch = sys.modules.get("torch")
     if torch is None:
         return
@@ -191,7 +207,7 @@ def _release_torch_cache(logger: Any | None, device: object | None = None) -> No
             torch.cuda.synchronize(dev_idx)
     with contextlib.suppress(RuntimeError):
         torch.cuda.empty_cache()
-    if logger is not None:
+    if logger is not None and logger.isEnabledFor(logging.DEBUG):
         with contextlib.suppress(RuntimeError):
             allocated = (
                 torch.cuda.memory_allocated()

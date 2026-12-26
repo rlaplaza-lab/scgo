@@ -25,7 +25,7 @@ from scgo.runner_composition import (
 )
 from scgo.runner_params import (
     _copy_params,
-    _open_go_system,
+    _open_system_preamble,
     _optimizer_write_timing_json_enabled,
     _prepare_run_go_context,
     _prepare_run_go_ts_context,
@@ -138,6 +138,12 @@ def test_as_int_like_and_workflow_seed() -> None:
         as_int_like("seed", {})
     assert resolve_workflow_seed(seed_kw="7") == 7  # type: ignore[arg-type]
     assert resolve_workflow_seed(go_params={"seed": "3"}) == 3
+    assert (
+        resolve_workflow_seed(seed_kw=1, go_params={"seed": 1}, ts_params={"seed": 1})
+        == 1
+    )
+    with pytest.raises(SCGOValidationError, match="Inconsistent random seeds"):
+        resolve_workflow_seed(seed_kw=1, go_params={"seed": 2})
 
 
 def test_format_completion_details_order_and_omission() -> None:
@@ -165,13 +171,13 @@ def test_optimizer_write_timing_json_enabled() -> None:
     )
 
 
-def test_open_go_system_surface_config_validation() -> None:
+def test_open_system_preamble_surface_config_validation() -> None:
     cfg = _pt111()
-    st, resolved = _open_go_system(
+    st, resolved = _open_system_preamble(
+        context="run_go",
         system_type="surface_cluster",
         surface_config=cfg,
-        params={"optimizer_params": {"ga": {}}},
-        context="run_go",
+        go_params={"optimizer_params": {"ga": {}}},
     )
     assert st == "surface_cluster"
     assert resolved is cfg
@@ -179,11 +185,11 @@ def test_open_go_system_surface_config_validation() -> None:
         slab=cfg.slab.copy(), fix_all_slab_atoms=True, name="other_surface"
     )
     with pytest.raises(SCGOValidationError, match="disagree"):
-        _open_go_system(
+        _open_system_preamble(
+            context="run_go",
             system_type="surface_cluster",
             surface_config=other,
-            params={"surface_config": cfg, "optimizer_params": {"ga": {}}},
-            context="run_go",
+            go_params={"surface_config": cfg, "optimizer_params": {"ga": {}}},
         )
 
 
@@ -323,8 +329,8 @@ def test_prepare_run_go_ts_and_ts_search_context(tmp_path: Path) -> None:
 
 
 def test_composition_parsing_edge_cases() -> None:
-    """Reject comma-only/multi-zero strings; enforce allow_empty across types."""
-    for bad in (",", " , , ", "Pt00Au", "Au00"):
+    """Reject comma-only/zero-count strings (including parenthesized); enforce allow_empty."""
+    for bad in (",", " , , ", "Pt00Au", "Au00", "Pt(CO)0", "Pt(CO)00"):
         with pytest.raises(
             SCGOValidationError, match="Unable to parse composition string"
         ):
@@ -388,6 +394,12 @@ def test_resolve_go_params_validates_top_level_keys_rng_and_slot_mappings(
         _resolve_go_params({"calculator": "EMT", "optimizer_params": {"ga": None}})
     with pytest.raises(SCGOValidationError, match="must be a mapping"):
         _resolve_go_params({"calculator": "EMT", "optimizer_params": "bad"})
+    with pytest.raises(SCGOValidationError, match="Unknown optimizer_params slot"):
+        _resolve_go_params({"calculator": "EMT", "optimizer_params": {"pso": {}}})
+    with pytest.raises(SCGOValidationError, match="Unexpected GA algorithm parameters"):
+        _resolve_go_params(
+            {"calculator": "EMT", "optimizer_params": {"ga": {"niter_typo": 5}}}
+        )
 
 
 def test_go_ts_pipeline_inherits_connectivity_factor_and_forwards_user_params(

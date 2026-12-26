@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import math
 import os
 import typing
 from collections.abc import Iterator, Sequence
@@ -37,6 +38,7 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.system_types.dedup_geometry import resolve_uniqueness_geometry
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.comparators import (
     ComparatorBlocks,
     PureInteratomicDistanceComparator,
@@ -49,10 +51,7 @@ from scgo.utils.fitness_strategies import (
     get_fitness_from_atoms,
     resolve_fitness_strategy,
 )
-from scgo.utils.helpers import (
-    copy_atoms,
-    extract_minima_from_database,
-)
+from scgo.utils.helpers import extract_minima_from_database
 from scgo.utils.logging import get_logger, log_info_v
 from scgo.utils.parallel_workers import validate_n_jobs
 from scgo.utils.timing_report import (
@@ -86,6 +85,24 @@ def resolve_exact_point_group(
     """Return active canonical point group when *system_type* enforces exact symmetry."""
     pg = resolve_active_point_group(target_point_group)
     return pg if (pg is not None and enforce_exact_symmetry(system_type)) else None
+
+
+def resolve_validation_n_slab_deposit(
+    system_type: SystemType,
+    *,
+    surface_config: SurfaceSystemConfig | None = None,
+    n_fixed: int | None = None,
+) -> int | None:
+    """Resolve ``n_slab_deposit`` for structural gates (frozen prefix on slab-search types)."""
+    if not get_system_policy(system_type).slab_is_search_target:
+        return None
+    if n_fixed is not None:
+        return int(n_fixed)
+    if surface_config is None:
+        return None
+    from scgo.surface.partition import resolve_slab_search_partition
+
+    return int(resolve_slab_search_partition(surface_config).n_fixed)
 
 
 def validate_and_resolve_run_context(
@@ -422,14 +439,6 @@ def resolve_run_uniqueness_comparator(
     return comparator, resolved_legacy, None
 
 
-def _as_fitness_strategy(fitness_strategy: str | FitnessStrategy) -> FitnessStrategy:
-    return (
-        FitnessStrategy(fitness_strategy)
-        if isinstance(fitness_strategy, str)
-        else fitness_strategy
-    )
-
-
 def update_early_stopping_state_unified(
     population: Population,
     fitness_strategy: str | FitnessStrategy,
@@ -443,22 +452,32 @@ def update_early_stopping_state_unified(
     if len(population.pop) == 0:
         return best_value, generations_without_improvement, False
 
-    fitness_strategy = _as_fitness_strategy(fitness_strategy)
+    fitness_strategy = FitnessStrategy(
+        resolve_fitness_strategy(fitness_strategy, allow_none=False)
+    )
     delta_req = max(0.0, float(min_delta))
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
-        current = max(
-            (
-                float(val)
-                if (val := get_fitness_from_atoms(a, default=-float("inf"))) is not None
-                else -float("inf")
-                for a in population.pop
-            ),
-            default=-float("inf"),
-        )
+        finite_vals = [
+            float(val)
+            for a in population.pop
+            if (val := get_fitness_from_atoms(a, default=None)) is not None
+            and math.isfinite(float(val))
+        ]
+        if not finite_vals:
+            return best_value, generations_without_improvement, False
+        current = max(finite_vals)
         improved = best_value is None or current > best_value + delta_req
     else:
-        current = -float(get_tag(population.pop[0], "raw_score", default=0.0))
+        finite_energies = [
+            -float(raw)
+            for a in population.pop
+            if (raw := get_tag(a, "raw_score", default=None)) is not None
+            and math.isfinite(float(raw))
+        ]
+        if not finite_energies:
+            return best_value, generations_without_improvement, False
+        current = min(finite_energies)
         improved = best_value is None or current < best_value - delta_req
 
     if improved:
@@ -489,7 +508,9 @@ def setup_diversity_scorer(
     comparator: PureInteratomicDistanceComparator | None = None,
 ) -> DiversityScorer | None:
     """Setup DiversityScorer for diversity fitness strategy."""
-    fitness_strategy = _as_fitness_strategy(fitness_strategy)
+    fitness_strategy = FitnessStrategy(
+        resolve_fitness_strategy(fitness_strategy, allow_none=False)
+    )
 
     if fitness_strategy != FitnessStrategy.DIVERSITY:
         return None
@@ -551,7 +572,9 @@ def select_population_class(
     verbosity: int = 1,
 ) -> tuple[type, dict[str, typing.Any]]:
     """Select Population class and kwargs for the fitness strategy."""
-    fitness_strategy = _as_fitness_strategy(fitness_strategy)
+    fitness_strategy = FitnessStrategy(
+        resolve_fitness_strategy(fitness_strategy, allow_none=False)
+    )
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
         population_class: type = FitnessStrategyPopulation
@@ -581,7 +604,9 @@ def log_early_stopping_info(
     logger: typing.Any,
 ) -> None:
     """Log GA start / early-stopping configuration at the given verbosity."""
-    fitness_strategy = _as_fitness_strategy(fitness_strategy)
+    fitness_strategy = FitnessStrategy(
+        resolve_fitness_strategy(fitness_strategy, allow_none=False)
+    )
 
     log_info_v(
         logger, "Starting GA evolution with %d generations", niter, verbosity=verbosity
@@ -613,7 +638,9 @@ def sort_minima_by_fitness(
     verbosity: int = 1,
 ) -> None:
     """Sort *all_minima* by fitness in place (no-op for ``low_energy``)."""
-    fitness_strategy = _as_fitness_strategy(fitness_strategy)
+    fitness_strategy = FitnessStrategy(
+        resolve_fitness_strategy(fitness_strategy, allow_none=False)
+    )
 
     if fitness_strategy != FitnessStrategy.LOW_ENERGY:
 

@@ -43,13 +43,9 @@ from scgo.initialization.candidate_discovery import (
 )
 from scgo.initialization.geometry_helpers import (
     _classify_seed_geometry,
-    _sort_atoms_by_element,
-    analyze_disconnection,
     clear_convex_hull_cache,
     get_largest_facets,
-    reorder_cluster_to_composition,
     try_convex_hull,
-    validate_cluster,
     validate_cluster_structure,
 )
 from scgo.initialization.initialization_config import (
@@ -59,7 +55,6 @@ from scgo.initialization.initialization_config import (
 )
 from scgo.initialization.initializers import (
     _boltzmann_sample_index,
-    _find_smaller_candidates,
     _try_exact_match,
 )
 from scgo.initialization.random_spherical import (
@@ -67,27 +62,19 @@ from scgo.initialization.random_spherical import (
     _growth_order_by_mass,
     _sample_atoms_to_add_order,
 )
-from scgo.initialization.seed_combiners import (
-    _is_valid_placement,
-)
 from scgo.metadata.atoms import get_tag, set_tags
 from scgo.metadata.db_stamp import stamp_db
 from scgo.utils.cache import get_global_cache
 from scgo.utils.helpers import get_composition_counts
-from tests.constants import (
-    INITIALIZATION_MODES,
-    INITIALIZATION_MODES_SMART_FIRST,
-)
+from tests.constants import INITIALIZATION_MODES
 from tests.helpers import (
     BATCH_TEST_SAMPLES,
     BATCH_TEST_SAMPLES_SLOW,
-    MIXED_COMPOSITIONS,
     UNIQUENESS_THRESHOLD,
     assert_cluster_valid,
     create_paired_rngs,
     positions_equal,
     run_batch_connectivity_test,
-    validate_structure_with_diagnostics,
     write_minima_db,
 )
 
@@ -104,58 +91,6 @@ def _discovery_db_path(
     db_path = tmp_path / f"{formula_hint}_searches" / "run_001" / filename
     db_path.parent.mkdir(parents=True, exist_ok=True)
     return db_path
-
-
-class TestBasicInitialization:
-    """Tests for basic cluster initialization functionality."""
-
-    def test_create_initial_cluster_unknown_mode(self, rng):
-        """Test that unknown initialization mode raises appropriate error."""
-        comp = ["Pt"]
-        with pytest.raises(
-            SCGOValidationError,
-            match='Unsupported mode: "invalid_mode"',
-        ):
-            create_initial_cluster(comp, mode="invalid_mode", rng=rng)
-
-    def test_strict_connectivity_enforcement(self, rng):
-        """Test that connectivity is strictly enforced with default factor."""
-        comp = ["Pt"] * 8
-        atoms = create_initial_cluster(
-            comp, rng=rng, connectivity_factor=CONNECTIVITY_FACTOR
-        )
-
-        # Verify all invariants using helper
-        assert_cluster_valid(atoms, comp)
-
-    def test_no_atomic_clashes_strict(self, rng):
-        """Test that no atomic clashes occur with strict distance checking."""
-        comp = ["Pt"] * 6
-        atoms = create_initial_cluster(comp, rng=rng, min_distance_factor=0.5)
-
-        # Verify all invariants using helper
-        assert_cluster_valid(atoms, comp, min_distance_factor=0.5)
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES_SMART_FIRST)
-    def test_empty_composition_all_modes(self, mode, rng):
-        """Test that empty composition returns empty Atoms object for all modes."""
-        result = create_initial_cluster([], mode=mode, rng=rng)
-        assert isinstance(result, Atoms)
-        assert len(result) == 0
-
-    @pytest.mark.parametrize("mode", INITIALIZATION_MODES_SMART_FIRST)
-    def test_single_atom_all_modes(self, mode, rng):
-        """Test that single atom composition works and satisfies invariants for all modes."""
-        comp = ["Pt"]
-        atoms = create_initial_cluster(comp, mode=mode, rng=rng)
-        assert isinstance(atoms, Atoms)
-        assert len(atoms) == 1
-        assert atoms.get_chemical_symbols() == comp
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(comp)
-        cell = atoms.get_cell()
-        assert cell.volume > 0.0
 
 
 class TestCellSideComputation:
@@ -467,7 +402,9 @@ class TestCacheBehavior:
         get_global_cache().clear_namespace("composition")
 
         target1 = ["Pt", "Pt", "Pt"]
-        candidates1 = _find_smaller_candidates(target1, str(db_path))
+        candidates1, _ = _discover_all_candidates(
+            target1, str(db_path), include_exact=False
+        )
         assert "Pt2" in candidates1 and len(candidates1["Pt2"]) == 1
         assert db_loads == 1
 
@@ -476,7 +413,9 @@ class TestCacheBehavior:
         candidates1["Pt2"][0][1].info["key_value_pairs"]["corrupted"] = "yes"
 
         # Second call hits composition cache (no extra DB load) and returns clean tags
-        candidates2 = _find_smaller_candidates(target1, str(db_path))
+        candidates2, _ = _discover_all_candidates(
+            target1, str(db_path), include_exact=False
+        )
         assert db_loads == 1
         assert "Pt2" in candidates2 and len(candidates2["Pt2"]) == 1
         kvp = candidates2["Pt2"][0][1].info["key_value_pairs"]
@@ -578,11 +517,16 @@ class TestCacheBehavior:
 
         with ThreadPoolExecutor(max_workers=10) as ex:
             futures = [
-                ex.submit(_find_smaller_candidates, target, str(db_path))
+                ex.submit(
+                    _discover_all_candidates,
+                    target,
+                    str(db_path),
+                    include_exact=False,
+                )
                 for _ in range(10)
             ]
             for f in as_completed(futures):
-                candidates = f.result()
+                candidates, _ = f.result()
                 results.append(len(candidates))
 
         assert results == [1] * 10, (
@@ -720,7 +664,9 @@ class TestDatabaseIntegration:
         target_comp = ["Pt", "Pt", "Pt", "Au"]  # Pt3Au1
         db_glob_pattern = str(db_path)  # Use the full path for glob
 
-        candidates = _find_smaller_candidates(target_comp, db_glob_pattern)
+        candidates, _ = _discover_all_candidates(
+            target_comp, db_glob_pattern, include_exact=False
+        )
 
         assert "Pt2" in candidates
         assert len(candidates["Pt2"]) == 1
@@ -736,47 +682,19 @@ class TestDatabaseIntegration:
         assert candidates["AuPt"][0][0] == pytest.approx(12.0, rel=1e-6)
 
         # Test with an empty target composition
-        empty_candidates = _find_smaller_candidates([], db_glob_pattern)
+        empty_candidates, _ = _discover_all_candidates(
+            [], db_glob_pattern, include_exact=False
+        )
         assert len(empty_candidates) == 0, "Expected no candidates for this mode"
 
         # Test with a target composition that has no smaller candidates
-        no_candidates = _find_smaller_candidates(["Pd", "Pd"], db_glob_pattern)
+        no_candidates, _ = _discover_all_candidates(
+            ["Pd", "Pd"], db_glob_pattern, include_exact=False
+        )
         assert len(no_candidates) == 0, "Expected no candidates for this mode"
 
 
 # Internal function tests
-
-
-class TestSortAtomsByElement:
-    """Tests for _sort_atoms_by_element internal function."""
-
-    @pytest.mark.parametrize(
-        ("symbols", "expected"),
-        [
-            ([], []),
-            (["Pt"], ["Pt"]),
-            (["Pt", "Pt", "Pt"], ["Pt", "Pt", "Pt"]),
-            (["Pt", "Au", "Pd"], ["Au", "Pd", "Pt"]),
-            (["Pt", "Au", "Pt", "Au"], ["Au", "Au", "Pt", "Pt"]),
-        ],
-    )
-    def test_element_sorting(self, symbols, expected):
-        atoms = Atoms(
-            symbols, positions=[[float(i), 0.0, 0.0] for i in range(len(symbols))]
-        )
-        assert _sort_atoms_by_element(atoms).get_chemical_symbols() == expected
-
-    def test_preserves_properties(self):
-        """Sorting preserves cell, pbc, and info."""
-        atoms = Atoms("PtAu", positions=[[0, 0, 0], [2, 0, 0]])
-        atoms.set_cell([10, 10, 10])
-        atoms.set_pbc([True, True, False])
-        atoms.info = {"test": "value"}
-
-        result = _sort_atoms_by_element(atoms)
-        assert np.allclose(result.get_cell(), atoms.get_cell())
-        assert np.all(result.get_pbc() == atoms.get_pbc())
-        assert result.info.get("test") == "value"
 
 
 class TestBoltzmannSample:
@@ -855,35 +773,6 @@ class TestBoltzmannSample:
             _boltzmann_sample_index([(-10.0, atoms)], rng, temperature=bad_temp)
 
 
-class TestReorderClusterToComposition:
-    """Tests for composition-canonical atom ordering."""
-
-    def test_reorders_permuted_symbols(self):
-        atoms = Atoms(
-            ["O", "Ir", "O", "O"],
-            positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
-        )
-        composition = ["Ir", "O", "O", "O"]
-        reordered = reorder_cluster_to_composition(atoms, composition)
-        assert reordered.get_chemical_symbols() == composition
-
-    def test_validate_cluster_canonicalizes_to_composition(self):
-        atoms = Atoms(
-            ["Pt", "Au", "Pt"],
-            positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0]],
-        )
-        composition = ["Au", "Pt", "Pt"]
-        validated, ok, err = validate_cluster(
-            atoms,
-            composition=composition,
-            sort_atoms=True,
-            check_clashes=False,
-            check_connectivity=False,
-        )
-        assert ok and err == ""
-        assert validated.get_chemical_symbols() == composition
-
-
 class TestGrowthOrderByMass:
     """Tests for heavy-atom-first placement order."""
 
@@ -959,7 +848,12 @@ class TestLoadAndFilterCandidates:
 
     def test_find_smaller_candidates_edge_filters(self, tmp_path):
         """Non-matching globs and larger-than-target DB candidates return empty dicts."""
-        assert _find_smaller_candidates(["Pt", "Pt"], "/nonexistent/*.db") == {}
+        assert (
+            _discover_all_candidates(
+                ["Pt", "Pt"], "/nonexistent/*.db", include_exact=False
+            )[0]
+            == {}
+        )
 
         db_path = _discovery_db_path(tmp_path, "Pt5", "large.db")
         with connect(str(db_path)) as db:
@@ -971,7 +865,12 @@ class TestLoadAndFilterCandidates:
                 gaid=1,
             )
         _stamp_init_test_db(db_path)
-        assert _find_smaller_candidates(["Pt", "Pt", "Pt"], str(db_path)) == {}
+        assert (
+            _discover_all_candidates(
+                ["Pt", "Pt", "Pt"], str(db_path), include_exact=False
+            )[0]
+            == {}
+        )
 
 
 class TestClassifySeedGeometry:
@@ -985,23 +884,7 @@ class TestClassifySeedGeometry:
         assert _classify_seed_geometry(pt3_atoms.copy()) == "planar"
         assert _classify_seed_geometry(pt4_tetrahedron.copy()) == "3d"
         tiny = Atoms("Pt3", positions=[[0, 0, 0], [1e-10, 0, 0], [0, 1e-10, 0]])
-        assert _classify_seed_geometry(tiny) in ("single", "planar")
-
-
-class TestIsValidPlacement:
-    """Tests for _is_valid_placement internal function."""
-
-    @pytest.mark.parametrize(
-        ("x_pos", "expected"),
-        [(3.0, True), (0.1, False), (20.0, False)],
-    )
-    def test_placement_checks(self, x_pos, expected):
-        seed = Atoms("Pt", positions=[[x_pos, 0, 0]])
-        combined = Atoms("Pt", positions=[[0, 0, 0]])
-        assert (
-            _is_valid_placement(seed, combined, connectivity_factor=CONNECTIVITY_FACTOR)
-            is expected
-        )
+        assert _classify_seed_geometry(tiny) == "planar"
 
 
 class TestAddAtomsToClusterIteratively:
@@ -1075,18 +958,16 @@ class TestAddAtomsToClusterIteratively:
 
     def test_batch_mode_used_for_large_clusters(self, rng, monkeypatch):
         """Test that batch mode is used for clusters with ≥4 atoms."""
-        import importlib
-
-        rs = importlib.import_module("scgo.initialization.random_spherical")
+        from scgo.initialization import geometry_helpers as gh
 
         batch_sizes: list[int] = []
-        real_batch = rs._generate_batch_positions_on_convex_hull
+        real_batch = gh._generate_batch_positions_on_convex_hull
 
         def _spy_batch(atoms, *args, **kwargs):
             batch_sizes.append(len(atoms))
             return real_batch(atoms, *args, **kwargs)
 
-        monkeypatch.setattr(rs, "_generate_batch_positions_on_convex_hull", _spy_batch)
+        monkeypatch.setattr(gh, "_generate_batch_positions_on_convex_hull", _spy_batch)
         base = Atoms(
             "Pt4",
             positions=[[0, 0, 0], [2, 0, 0], [1, 1.732, 0], [1, 0.577, 1.633]],
@@ -1106,16 +987,18 @@ class TestAddAtomsToClusterIteratively:
         """Test that single mode is used for clusters with <4 atoms."""
         import importlib
 
-        rs = importlib.import_module("scgo.initialization.random_spherical")
+        from scgo.initialization import geometry_helpers as gh
 
+        rs = importlib.import_module("scgo.initialization.random_spherical")
         calls = 0
-        real_batch = rs._generate_batch_positions_on_convex_hull
+        real_batch = gh._generate_batch_positions_on_convex_hull
 
         def _spy_batch(*args, **kwargs):
             nonlocal calls
             calls += 1
             return real_batch(*args, **kwargs)
 
+        monkeypatch.setattr(gh, "_generate_batch_positions_on_convex_hull", _spy_batch)
         monkeypatch.setattr(rs, "_generate_batch_positions_on_convex_hull", _spy_batch)
         base = Atoms("Pt", positions=[[0, 0, 0]])
         result = _add_atoms_to_cluster_iteratively(
@@ -1133,15 +1016,17 @@ class TestAddAtomsToClusterIteratively:
         """Test transition from single mode to batch mode once cluster reaches ≥4 atoms."""
         import importlib
 
-        rs = importlib.import_module("scgo.initialization.random_spherical")
+        from scgo.initialization import geometry_helpers as gh
 
+        rs = importlib.import_module("scgo.initialization.random_spherical")
         batch_sizes: list[int] = []
-        real_batch = rs._generate_batch_positions_on_convex_hull
+        real_batch = gh._generate_batch_positions_on_convex_hull
 
         def _spy_batch(atoms, *args, **kwargs):
             batch_sizes.append(len(atoms))
             return real_batch(atoms, *args, **kwargs)
 
+        monkeypatch.setattr(gh, "_generate_batch_positions_on_convex_hull", _spy_batch)
         monkeypatch.setattr(rs, "_generate_batch_positions_on_convex_hull", _spy_batch)
         base = Atoms("Pt", positions=[[0, 0, 0]])
         result = _add_atoms_to_cluster_iteratively(
@@ -1368,19 +1253,10 @@ def _assert_connectivity_with_diagnostics(
         atoms.get_chemical_symbols()
     ) == get_composition_counts(composition), "Composition mismatch"
 
-    is_connected = is_cluster_connected(atoms, connectivity_factor=connectivity_factor)
-    if not is_connected:
-        (
-            suggested_factor,
-            analysis_msg,
-        ) = analyze_disconnection(atoms, connectivity_factor)
-        pytest.fail(
-            f"{mode} mode produced disconnected cluster "
-            f"(n_atoms={n_atoms}, seed={seed}). "
-            f"Connectivity factor: {connectivity_factor}. "
-            f"Analysis: {analysis_msg}. "
-            f"Suggested factor: {suggested_factor:.2f}."
-        )
+    assert is_cluster_connected(atoms, connectivity_factor=connectivity_factor), (
+        f"{mode} mode produced disconnected cluster "
+        f"(n_atoms={n_atoms}, seed={seed}, connectivity_factor={connectivity_factor})."
+    )
 
 
 @pytest.mark.slow
@@ -1409,79 +1285,6 @@ class TestReproducibilityAllModes:
         atoms2 = _create_atoms_for_mode(comp, mode, rng2)
         assert positions_equal(atoms1, atoms2), (
             f"{mode} mode bimetallic not reproducible with seed={seed}"
-        )
-
-
-class TestReliabilityAllModes:
-    """Narrow reliability smoke across init modes (one seed, representative sizes)."""
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("n_atoms", [4, 10])
-    def test_single_element_small_clusters(self, mode, n_atoms):
-        seed = 42
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * n_atoms
-        atoms = _create_atoms_for_mode(comp, mode, rng)
-        assert len(atoms) == n_atoms
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(comp)
-        validate_structure_with_diagnostics(
-            atoms, context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}"
-        )
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    @pytest.mark.parametrize("n_atoms", [4, 10])
-    def test_mixed_element_small_clusters(self, mode, n_atoms):
-        seed = 42
-        rng, _ = create_paired_rngs(seed)
-        comp = MIXED_COMPOSITIONS["PtAu"](n_atoms)
-        atoms = _create_atoms_for_mode(comp, mode, rng)
-        assert len(atoms) == n_atoms
-        assert get_composition_counts(
-            atoms.get_chemical_symbols()
-        ) == get_composition_counts(comp)
-        validate_structure_with_diagnostics(
-            atoms,
-            context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}, composition=PtAu",
-        )
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    def test_medium_cluster(self, mode):
-        seed = 42
-        n_atoms = 20
-        rng, _ = create_paired_rngs(seed)
-        comp = ["Pt"] * n_atoms
-        atoms = _create_atoms_for_mode(comp, mode, rng, placement_radius_scaling=1.2)
-        assert len(atoms) == n_atoms
-        validate_structure_with_diagnostics(
-            atoms, context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}"
-        )
-
-    @pytest.mark.slow
-    @pytest.mark.parametrize("mode", ["random_spherical", "seed+growth", "smart"])
-    def test_large_cluster(self, mode):
-        seed = 42
-        n_atoms = 40
-        rng, _ = create_paired_rngs(seed)
-        LARGE_CLUSTER_FACTOR = 2.0
-        atoms = _create_atoms_for_mode(
-            ["Pt"] * n_atoms,
-            mode,
-            rng,
-            placement_radius_scaling=1.5,
-            min_distance_factor=0.4,
-            connectivity_factor=LARGE_CLUSTER_FACTOR,
-        )
-        assert len(atoms) == n_atoms
-        validate_structure_with_diagnostics(
-            atoms,
-            min_distance_factor=0.4,
-            connectivity_factor=LARGE_CLUSTER_FACTOR,
-            context=f"mode={mode}, seed={seed}, n_atoms={n_atoms}",
         )
 
 

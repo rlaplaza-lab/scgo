@@ -20,7 +20,6 @@ then applies the connectivity cutoff and the steric floor.
 
 from __future__ import annotations
 
-import hashlib
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -68,13 +67,10 @@ from .atomic_radii import (
     covalent_radii_array,
     resolve_steric_floor,
 )
-from .candidate_discovery import get_structure_signature
 from .geometry_helpers import (
-    _assign_exact_composition,
     _check_composition_feasibility,
     _compute_composition_delta,
     _cycle_composition_to_length,
-    _generate_batch_positions_on_convex_hull,
     _identify_safe_removal_candidates,
     _place_hull_batch_round,
     _set_cubic_cell_and_center,
@@ -98,13 +94,11 @@ from .initialization_config import (
     OCTA_SIZE_TO_PARAMS,
     PLACEMENT_RADIUS_SCALING_DEFAULT,
     TEMPLATE_NN_COORDINATION_FACTOR,
-    TEMPLATE_ROTATION_CANDIDATES,
 )
 from .random_spherical import grow_from_seed
 
 logger: Logger = get_logger(__name__)
 
-_TEMPLATE_ROTATIONS_CACHE_NS = "template_rotations"
 _VALID_TEMPLATE_TYPES_CACHE_NS = "valid_template_types"
 
 
@@ -112,32 +106,8 @@ def _get_or_create_rotated_variant(
     selected: Atoms,
     rng: np.random.Generator,
 ) -> Atoms:
-    """Return one deterministically cached SO(3) rotated clone of ``selected``.
-
-    Caches only read-only 3x3 SO(3) rotation matrices keyed by structure
-    signature, and clones ``selected`` once for the sampled variant so
-    ``Atoms.info`` tags never leak across isostructural templates.
-    """
-    template_signature = get_structure_signature(selected)
-
-    def _compute_rotation_matrices() -> tuple[np.ndarray, ...]:
-        digest = hashlib.sha256(repr(template_signature).encode()).digest()
-        signature_seed = int.from_bytes(digest[:8], "little") % (2**31)
-        rotation_rng = np.random.default_rng(signature_seed)
-
-        matrices: list[np.ndarray] = []
-        for _ in range(TEMPLATE_ROTATION_CANDIDATES):
-            rot = random_rotation_matrix(rotation_rng)
-            rot.setflags(write=False)
-            matrices.append(rot)
-        return tuple(matrices)
-
-    rotation_matrices: tuple[np.ndarray, ...] = get_global_cache().get_or_compute(
-        _TEMPLATE_ROTATIONS_CACHE_NS,
-        template_signature,
-        _compute_rotation_matrices,
-    )
-    rot = rotation_matrices[int(rng.integers(0, len(rotation_matrices)))]
+    """Return an SO(3)-rotated clone of ``selected``."""
+    rot = random_rotation_matrix(rng)
     rotated = copy_atoms(selected)
     rotated.set_positions(
         rotate_positions_about_point(
@@ -657,7 +627,6 @@ def grow_template_via_facets(
             min_distance_factor=min_distance_factor,
             placement_radius_scaling=placement_radius_scaling,
             use_all_facets=True,
-            candidate_generator=_generate_batch_positions_on_convex_hull,
         )
         if not accepted:
             logger.debug(
@@ -1105,9 +1074,7 @@ def _adjust_template_to_target(
                     min_distance_factor,
                 )
             else:
-                cluster = _assign_exact_composition(
-                    cluster, target_symbols, target_n_atoms, rng=rng
-                )
+                cluster.set_chemical_symbols(target_symbols)
         _set_template_info(cluster, template_name)
 
     return _drop_linear_template(cluster, template_name)
@@ -1339,12 +1306,6 @@ _TEMPLATE_GENERATORS: dict[str, Callable[..., Atoms | None]] = {
 }
 
 
-def _is_exact_template_size(template_type: str, n_atoms: int) -> bool:
-    """True when ``n_atoms`` is an exact non-linear base size of ``template_type``."""
-    spec = _TEMPLATE_SPECS.get(template_type)
-    return spec is not None and n_atoms > 0 and spec.is_exact_size(n_atoms)
-
-
 def generate_template_structure(
     composition: list[str],
     n_atoms: int,
@@ -1414,6 +1375,7 @@ def generate_template_structure(
             symmetry_pg,
             min_distance_factor=min_distance_factor,
             connectivity_factor=connectivity_factor,
+            blmin_ratio=None,
         )
 
     gen_func = _TEMPLATE_GENERATORS.get(template_type)

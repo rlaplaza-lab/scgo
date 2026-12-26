@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from copy import deepcopy
 from typing import Any
 
 import numpy as np
@@ -17,7 +16,6 @@ from ase.constraints import FixBondLengths
 from scgo.constants import MAX_SPURIOUS_NEB_BARRIER_EV
 from scgo.exceptions import (
     SCGOConfigurationError,
-    SCGONotImplementedError,
     SCGORuntimeError,
     SCGOValidationError,
 )
@@ -39,7 +37,6 @@ from scgo.ts_search.neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
     _UNSET,
     TS_MECHANISM_KEYS,
-    _detach_calc,
     _resolve_saddle_gate_opts,
     _Unset,
     is_verified_first_order_saddle,
@@ -56,6 +53,7 @@ from scgo.ts_search.neb_surface import (
     constrained_vibrational_spectrum,
     finite_difference_hessian,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.logging import (
     get_logger,
@@ -66,10 +64,7 @@ from scgo.utils.ts_runner_kwargs import (
 
 logger = get_logger(__name__)
 
-_HESSIAN_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (
-    NotImplementedError,
-    SCGONotImplementedError,
-)
+_HESSIAN_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (NotImplementedError,)
 _HESSIAN_OUTER_ERRORS: tuple[type[Exception], ...] = (
     *_HESSIAN_UNAVAILABLE_ERRORS,
     *_UNEXPECTED_PAIR_ERRORS,
@@ -310,9 +305,7 @@ def classify_cluster_adsorbate_ts_mechanism(
         freeze_core_geometry=freeze_core_geometry,
         param_name="ts_target_mode",
     )
-    surface_aware = n_slab_i > 0 or _requires_surface_pbc_alignment(
-        images[0], n_slab=n_slab_i
-    )
+    surface_aware = _requires_surface_pbc_alignment(images[0], n_slab=n_slab_i)
     max_core_excursion = max(endpoint_core_rms, ts_core_rms)
 
     all_syms = images[0].get_chemical_symbols()
@@ -522,12 +515,8 @@ def _finalize_neb_result(
 
     pair_id = result.get("pair_id")
 
-    react = images[0].copy()
-    prod = images[-1].copy()
-    _detach_calc(react)
-    _detach_calc(prod)
-    result["reactant_structure"] = react
-    result["product_structure"] = prod
+    result["reactant_structure"] = copy_atoms(images[0])
+    result["product_structure"] = copy_atoms(images[-1])
 
     band_energies: list[float] = [
         float(_image_potential_energy(atoms)) for atoms in images
@@ -561,9 +550,7 @@ def _finalize_neb_result(
     ts_atoms = images[max_energy_idx]
     barrier_height = ts_energy - min(reactant_energy, product_energy)
 
-    ts_copy = deepcopy(ts_atoms)
-    _detach_calc(ts_copy)
-    result["transition_state"] = ts_copy
+    result["transition_state"] = copy_atoms(ts_atoms)
     result["ts_energy"] = ts_energy
     result["ts_image_index"] = int(max_energy_idx)
     result["barrier_height"] = barrier_height

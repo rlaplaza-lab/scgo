@@ -33,6 +33,7 @@ from scgo.constants import (
     DEFAULT_GA_STAGNATION_TRIGGER,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     DEFAULT_NEB_INTERPOLATION_BOND_TOLERANCE_A,
+    DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
     DEFAULT_NEB_TANGENT_METHOD,
     DEFAULT_SYMMETRY_RMSD_MAX,
     DEFAULT_SYMMETRY_TOL,
@@ -63,34 +64,35 @@ from scgo.system_types import (
     validate_system_type_settings,
 )
 from scgo.utils.parallel_workers import DEFAULT_N_JOBS
+from scgo.utils.torchsim_policy import _normalized_name_supports_torchsim_batched_neb
 from scgo.utils.validation import as_int_like
 
 # Available MACE model names for use in calculator_kwargs["model_name"]
-AVAILABLE_MACE_MODELS = [
+AVAILABLE_MACE_MODELS: tuple[str, ...] = (
     MATPES_R2SCAN_MODEL,  # r2scan variant (default in MACE class)
     "mace_mp_small",  # Small MACE-MP
     "mace_mpa_medium",  # Medium MACE-MPA
     "mace_off_small",  # Small MACE-OFF
-]
+)
 
 # Common fairchem pretrained names (see fairchem.core.calculate.pretrained_mlip)
-AVAILABLE_UMA_MODELS = [
+AVAILABLE_UMA_MODELS: tuple[str, ...] = (
     DEFAULT_UMA_MODEL,
     "uma-s-1p2",
     "uma-s-1p1",
     "uma-m-1p1",
     "uma-s-1p2p1-ft-d4rev",  # omol only; dispersion is already in the labels
     "uma-s-1p2p1-ft-r2scan",  # omat only; non-magnetic, no D3 in SCGO
-]
+)
 
 # Common UPET model identifiers (see upet.list_upet)
-AVAILABLE_UPET_MODELS = [
+AVAILABLE_UPET_MODELS: tuple[str, ...] = (
     DEFAULT_UPET_MODEL,
     "pet-mad-xs",
     "pet-oam-xl",
     "pet-omat-s",
     "pet-spice-s",
-]
+)
 
 __all__ = [
     "AVAILABLE_MACE_MODELS",
@@ -174,7 +176,7 @@ _GAS_TS_NEB_DEFAULTS: dict[str, Any] = {
     "neb_align_endpoints": True,
     "neb_interpolation_mic": False,
     "neb_surface_cell_remap": False,
-    "neb_surface_max_lattice_shift": 1,
+    "neb_surface_max_lattice_shift": DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
     "neb_n_images": "auto",
     "neb_spring_constant": "auto",
     "neb_fmax": TS_NEB_FMAX,
@@ -404,17 +406,13 @@ def get_minimal_ga_params(
 ) -> GLOptimizerParams:
     """Return compact GA-focused parameters derived from defaults.
 
-    Sequential population init and offspring (explicit ``n_jobs_* = 1``) so
-    runners stay easy to reason about; the top-level ``n_jobs`` default is
-    also ``1``, so nothing parallelizes unless the caller opts in. Pass as-is to
+    Top-level ``n_jobs`` inherits ``DEFAULT_N_JOBS`` (sequential) while
+    slot-level ``n_jobs_population_init`` and ``n_jobs_offspring`` remain
+    ``None`` so any top-level override propagates cleanly. Pass as-is to
     ``run_*`` or override keys; omitted keys are filled via
     :func:`scgo.utils.run_helpers.initialize_params`.
     """
     params = get_default_params()
-
-    # Single top-level worker knob for deterministic single-process runs;
-    # slot-level n_jobs_* stay None so top-level overrides propagate cleanly.
-    params["n_jobs"] = 1
 
     if model_name is not None:
         params["calculator_kwargs"]["model_name"] = model_name
@@ -554,11 +552,12 @@ def _build_ga_calculator_params(
         raise SCGOValidationError(f"Unknown effort={effort!r}")
 
     params["calculator"] = calculator
+    merged_calc_kwargs = default_calculator_kwargs(calculator)
+    if effort == "benchmark" and relaxer_kind == "mace":
+        merged_calc_kwargs["default_dtype"] = "float32"
     if calculator_kwargs is not None:
-        params["calculator_kwargs"] = cast(
-            CalculatorKwargs,
-            {**default_calculator_kwargs(calculator), **calculator_kwargs},
-        )
+        merged_calc_kwargs.update(calculator_kwargs)
+    params["calculator_kwargs"] = cast(CalculatorKwargs, merged_calc_kwargs)
     if model_name is not None:
         params["calculator_kwargs"]["model_name"] = model_name
         if relaxer_kind == "mace":
@@ -609,7 +608,7 @@ def get_uma_ga_benchmark_params(
         effort="benchmark",
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={**default_calculator_kwargs("UMA"), "task_name": uma_task},
+        calculator_kwargs={"task_name": uma_task},
     )
 
 
@@ -628,7 +627,6 @@ def get_default_uma_params() -> GLOptimizerParams:
     return _build_ga_calculator_params(
         "UMA",
         effort="default",
-        calculator_kwargs=default_calculator_kwargs("UMA"),
     )
 
 
@@ -652,7 +650,7 @@ def get_upet_ga_benchmark_params(
         effort="benchmark",
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={**default_calculator_kwargs("UPET"), "version": version},
+        calculator_kwargs={"version": version},
     )
 
 
@@ -666,7 +664,6 @@ def get_default_upet_params() -> GLOptimizerParams:
     return _build_ga_calculator_params(
         "UPET",
         effort="default",
-        calculator_kwargs=default_calculator_kwargs("UPET"),
     )
 
 
@@ -787,8 +784,9 @@ def get_ts_search_params(
     override keys (omitted keys are filled via
     :func:`scgo.utils.run_helpers.initialize_ts_params`).
 
-    For EMT or other non-TorchSim calculators, set ``use_torchsim=False`` on the
-    returned dict before running.
+    ``use_torchsim`` and ``use_parallel_neb`` default to ``True`` for
+    TorchSim-capable calculators (MACE, UMA, UPET) and ``False`` otherwise
+    (e.g. EMT).
     `system_type` is used to shape technical defaults.
     For surface system types, `surface_config` is required and stored in the
     returned dictionary so TS loading/validation always receives explicit slab
@@ -819,7 +817,8 @@ def get_ts_search_params(
         if calculator_kwargs is None
         else {**default_calculator_kwargs(calculator), **calculator_kwargs}
     )
-    if normalize_calculator_name(calculator) == "MACE":
+    normalized_calc = normalize_calculator_name(calculator)
+    if normalized_calc == "MACE":
         drop_mace_dispersion_unless_matpes(
             eff_calc_kwargs,
             str(eff_calc_kwargs.get("model_name", "")),
@@ -827,6 +826,7 @@ def get_ts_search_params(
                 calculator_kwargs is not None and "dispersion_xc" in calculator_kwargs
             ),
         )
+    supports_ts = _normalized_name_supports_torchsim_batched_neb(normalized_calc)
 
     params: dict[str, Any] = {
         "calculator": calculator,
@@ -848,10 +848,10 @@ def get_ts_search_params(
         ),
         "similarity_tolerance": DEFAULT_COMPARATOR_TOL,
         "similarity_pair_cor_max": "auto",
-        "use_torchsim": True,
+        "use_torchsim": supports_ts,
         # Surface OOM safety: parallel NEB auto-calibrates fused atom batches
         # against live VRAM (`parallel_neb_max_batch_atoms="auto"`).
-        "use_parallel_neb": True,
+        "use_parallel_neb": supports_ts,
     }
     params.update(TS_POSTPROCESS_DEFAULTS)
     params.update(
@@ -881,7 +881,7 @@ def _apply_low_effort_ga_budget(
         niter_local = _LOW_EFFORT_ADSORBATE_GA_NITER_LOCAL_RELAXATION
     else:
         niter_local = _LOW_EFFORT_GA_NITER_LOCAL_RELAXATION
-    params["n_jobs"] = 1
+    params["n_jobs"] = DEFAULT_N_JOBS
     params["optimizer_params"]["ga"].update(
         {
             "niter": _LOW_EFFORT_GA_NITER,
@@ -942,7 +942,7 @@ def get_low_effort_upet_ga_params(
         surface_config=surface_config,
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={**default_calculator_kwargs("UPET"), "version": version},
+        calculator_kwargs={"version": version},
         low_effort=True,
     )
 
@@ -967,7 +967,7 @@ def get_low_effort_uma_ga_params(
         surface_config=surface_config,
         seed=seed,
         model_name=model_name,
-        calculator_kwargs={**default_calculator_kwargs("UMA"), "task_name": uma_task},
+        calculator_kwargs={"task_name": uma_task},
         low_effort=True,
     )
 

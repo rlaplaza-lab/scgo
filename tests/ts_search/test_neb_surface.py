@@ -1146,6 +1146,26 @@ def test_consistent_product_positions_unwraps_180_rotated_dimer_across_pbc() -> 
     assert oh_bond == pytest.approx(0.98, abs=1e-6)
 
 
+def test_consistent_product_positions_recovers_multi_cell_translation() -> None:
+    """Product moiety shifted by +2 lattice cells snaps back to reactant's image."""
+    slab = fcc111("Pt", size=(2, 2, 1), vacuum=8.0, orthogonal=True)
+    slab.pbc = [True, True, False]
+    n_slab = len(slab)
+    z0 = float(slab.positions[:, 2].max()) + 1.8
+    a_vec = np.asarray(slab.cell[0], dtype=float)
+
+    o_pos = np.array([1.2, 1.0, z0])
+    react = slab.copy() + Atoms("OH", positions=[o_pos, o_pos + [0.98, 0.0, 0.0]])
+    prod_pos = react.get_positions().copy()
+    prod_pos[n_slab:] += 2.0 * a_vec + np.array([0.2, 0.0, 0.0])
+
+    unwrapped = consistent_product_positions(
+        react, prod_pos, n_slab=n_slab, max_lattice_shift=1
+    )
+    disp = unwrapped[n_slab:] - react.get_positions()[n_slab:]
+    np.testing.assert_allclose(disp, [[0.2, 0.0, 0.0], [0.2, 0.0, 0.0]], atol=1e-6)
+
+
 def test_surface_symmetry_alignment_transforms_unfixed_top_slab_layer() -> None:
     # 2-layer AA-stacked square slab has exact C4/C2 proper rotations fixing the
     # slab even when only the bottom layer is constrained by FixAtoms.

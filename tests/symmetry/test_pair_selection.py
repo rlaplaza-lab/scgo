@@ -703,3 +703,74 @@ def test_alloy_paired_rmsd_symmetric_across_different_atom_orders() -> None:
     d_ba = paired_rmsd(rec_b_scaled, rec_a, point_group="D2h", tol=SYMMETRY_TEST_TOL)
     assert np.isfinite(d_ab) and d_ab > 0.2
     assert d_ab == pytest.approx(d_ba, abs=1e-8)
+
+
+def test_mutate_core_operators_works_at_loose_tol(rng: Generator) -> None:
+    """mutate_core_operators scales step budget so loose tol >= 0.05 succeeds."""
+    from scgo.symmetry.analyze import analyze_cluster_symmetry
+    from scgo.symmetry.fragment_moves import mutate_core_operators
+
+    atoms = build_case_cluster(_oh_case(), rng)
+    child = mutate_core_operators(atoms, rng, tol=0.1)
+    assert child is not None
+    sym = analyze_cluster_symmetry(child, tol=0.1)
+    assert sym.point_group != "Oh"
+    assert sym.point_group != "C1"
+
+
+def test_solve_reconstructed_rep_step_preserves_symmetry_on_noisy_d2h_core() -> None:
+    """Anchoring linear step at frag.reconstruct(base_reps) keeps exact symmetry for t_star < 1."""
+    from scgo.symmetry.analyze import analyze_positions, try_molsymm_analysis_for_core
+    from scgo.symmetry.fragment_moves import _solve_reconstructed_rep_step
+
+    # D2h cuboid (general-position orbit) with small asymmetric noise on all atoms.
+    rng_noise = np.random.default_rng(7)
+    base_coords = np.array(
+        [
+            [sx * 1.4, sy * 1.9, sz * 2.4]
+            for sx in (-1.0, 1.0)
+            for sy in (-1.0, 1.0)
+            for sz in (-1.0, 1.0)
+        ],
+        dtype=np.float64,
+    )
+    noisy_coords = base_coords + rng_noise.uniform(
+        -0.002, 0.002, size=base_coords.shape
+    )
+    noisy = Atoms("Pt8", positions=noisy_coords, cell=[20.0, 20.0, 20.0], pbc=False)
+    ctx = try_molsymm_analysis_for_core(noisy, tol=0.05, point_group="D2h")
+    assert ctx is not None
+    analysis, start, end = ctx
+    frag = analysis.fragmentation()
+    reps = [int(i) for i in frag.representatives]
+    pos = np.asarray(noisy.get_positions()[start:end], dtype=np.float64)
+    zs = [int(z) for z in noisy.get_atomic_numbers()]
+
+    target = pos[reps[0]] * 1.3
+    full = _solve_reconstructed_rep_step(
+        pos, reps, frag, 0, target, zs, clash_ratio=0.7, max_t=0.5
+    )
+    assert full is not None
+    sym = analyze_positions(zs, full, tol=1e-5)
+    assert sym.point_group == "D2h"
+
+
+@pytest.mark.parametrize("pg", [None, "C1"])
+def test_symmetrize_or_tag_core_non_mutating_on_c1_or_none(pg: str | None) -> None:
+    """symmetrize_or_tag_core returns a copy without mutating caller atoms/info."""
+    from scgo.symmetry.metadata import TAG_POINT_GROUP
+    from scgo.symmetry.representatives import symmetrize_or_tag_core
+
+    atoms = Atoms(
+        "Pt3",
+        positions=[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0], [1.35, 2.34, 0.0]],
+        cell=[20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    atoms.info["key_value_pairs"] = {"existing": 1}
+    out = symmetrize_or_tag_core(atoms, point_group=pg, tol=SYMMETRY_TEST_TOL)
+    assert out is not None
+    assert out is not atoms
+    assert TAG_POINT_GROUP in out.info["key_value_pairs"]
+    assert TAG_POINT_GROUP not in atoms.info["key_value_pairs"]
+    assert atoms.info["key_value_pairs"] == {"existing": 1}

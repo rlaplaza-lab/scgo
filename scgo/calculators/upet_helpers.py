@@ -460,9 +460,6 @@ def _compute_metatomic_raw_hessian(
         rows: list[Any] = []
         zero_row = torch_mod.zeros(n_dof, dtype=model_dtype, device=model_device)
         for idx in range(n_dof):
-            if not grad1[idx].requires_grad:
-                rows.append(zero_row)
-                continue
             (g_row,) = torch_mod.autograd.grad(
                 grad1[idx],
                 pos_t,

@@ -36,6 +36,7 @@ from scgo.surface.presets import (
     make_graphene_surface_config,
     make_n_doped_graphite_surface_config,
 )
+from scgo.surface.validation import validate_supported_cluster_deposit
 from scgo.symmetry.operators import FragmentThenStructuralPairing
 from scgo.system_types import AdsorbateDefinition
 from tests.helpers import blmin_for_atoms, make_pt111_surface_config
@@ -71,10 +72,17 @@ def test_create_deposited_cluster_len_and_order() -> None:
     ads_sys = create_deposited_cluster(composition, slab, blmin, rng, cfg)
     assert ads_sys is not None
     assert len(ads_sys) == n_slab + len(composition)
-    # Adsorbate atoms should lie above the slab top along z
+    syms = ads_sys.get_chemical_symbols()
+    assert syms[:n_slab] == list(slab.get_chemical_symbols())
+    assert syms[n_slab:] == composition
+    # Adsorbate atoms must lie above slab top within configured height band and bind validly.
     z_top_slab = slab_surface_extreme(slab, 2, upper=True)
-    ads_pos = ads_sys.get_positions()[n_slab:]
-    assert np.min(ads_pos[:, 2]) > z_top_slab - 0.1
+    ads_z = ads_sys.get_positions()[n_slab:, 2]
+    assert 1.0 - 1e-6 <= float(np.min(ads_z) - z_top_slab) <= 2.5 + 1e-6
+    ok, msg = validate_supported_cluster_deposit(
+        ads_sys, n_slab, surface_normal_axis=cfg.surface_normal_axis, use_mic=True
+    )
+    assert ok, msg
 
 
 def test_place_cluster_above_slab_samples_the_configured_height_range() -> None:

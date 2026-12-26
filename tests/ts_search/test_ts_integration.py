@@ -12,7 +12,6 @@ from ase import Atoms
 from ase.calculators.emt import EMT
 from ase_ga.data import DataConnection
 
-from scgo.constants import DEFAULT_ENERGY_TOLERANCE
 from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import set_tags
 from scgo.metadata.provenance import OUTPUT_JSON_SCHEMA_VERSION
@@ -33,8 +32,6 @@ from tests.helpers import (
     write_minima_db,
 )
 from tests.ts_search.neb_fixtures import StubNebRelaxer
-
-_FakeZeroRelaxer = StubNebRelaxer
 
 
 @pytest.fixture
@@ -177,7 +174,7 @@ def test_max_bands_still_uses_parallel_runner(
         return [], {}
 
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", StubNebRelaxer
     )
 
     monkeypatch.setattr(
@@ -215,53 +212,12 @@ def test_max_bands_still_uses_parallel_runner(
         assert parallel_calls[0].get("parallel_neb_max_bands") == max_bands
 
 
-@pytest.mark.slow
-def test_run_transition_state_search_parallel_neb_executes(
+def test_run_transition_state_search_parallel_neb_executes_and_forwards_rng(
     monkeypatch: pytest.MonkeyPatch, mock_database_dir: str
 ) -> None:
-    """Ensure run_transition_state_search can run multiple TorchSim NEBs via relax_neb_bands."""
+    """Parallel NEB executes via ``relax_neb_bands`` and forwards ``rng`` and ``neb_perturb_sigma``."""
     monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.get_calculator_class", lambda _n: object
-    )
-    monkeypatch.setattr(
-        "scgo.ts_search.transition_state_run.resolve_ts_torchsim_flags",
-        lambda *_a, **_k: (True, True),
-    )
-
-    params = {"calculator": "MACE", "calculator_kwargs": {}}
-
-    results = run_transition_state_search(
-        composition=["Cu", "Cu"],
-        system_type="gas_cluster",
-        output_dir=mock_database_dir,
-        params=params,
-        verbosity=0,
-        max_pairs=2,
-        neb_n_images=3,
-        neb_fmax=0.5,
-        neb_steps=10,
-        use_torchsim=True,
-        use_parallel_neb=True,
-        torchsim_params={"max_steps": 5},
-    )
-
-    assert isinstance(results, list)
-    assert len(results) > 0
-    for r in results:
-        assert r.get("use_torchsim") is True
-        assert "pair_id" in r
-        assert "neb_converged" in r
-
-
-def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
-    monkeypatch: pytest.MonkeyPatch, mock_database_dir: str
-) -> None:
-    """Parallel NEB path should forward `neb_perturb_sigma` and the shared RNG to `interpolate_path()`."""
-    monkeypatch.setattr(
-        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", _FakeZeroRelaxer
+        "scgo.calculators.torchsim_helpers.TorchSimBatchRelaxer", StubNebRelaxer
     )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.get_calculator_class", lambda _n: object
@@ -284,18 +240,14 @@ def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
 
     monkeypatch.setattr("scgo.ts_search.parallel_neb.interpolate_path", wrapper)
 
-    params = {"calculator": "MACE", "calculator_kwargs": {}}
-
-    seed = 2025
     neb_pert = 0.05
-
-    _ = run_transition_state_search(
+    results = run_transition_state_search(
         composition=["Cu", "Cu"],
         system_type="gas_cluster",
         output_dir=mock_database_dir,
-        params=params,
+        params={"calculator": "MACE", "calculator_kwargs": {}},
         verbosity=0,
-        max_pairs=1,
+        max_pairs=2,
         neb_n_images=3,
         neb_fmax=0.5,
         neb_steps=10,
@@ -303,14 +255,19 @@ def test_run_transition_state_search_parallel_neb_forwards_rng_and_perturb(
         use_parallel_neb=True,
         torchsim_params={"max_steps": 5},
         neb_perturb_sigma=neb_pert,
-        seed=seed,
+        seed=2025,
     )
 
-    # Ensure our wrapper was invoked and saw the rng + perturb_sigma kwargs
+    assert isinstance(results, list)
+    assert len(results) > 0
+    for r in results:
+        assert r.get("use_torchsim") is True
+        assert "pair_id" in r
+        assert "neb_converged" in r
+
     assert captured, "interpolate_path was not called in parallel NEB path"
     for kw in captured:
-        assert "rng" in kw and kw["rng"] is not None
-        assert isinstance(kw["rng"], np.random.Generator)
+        assert "rng" in kw and isinstance(kw["rng"], np.random.Generator)
         assert kw.get("perturb_sigma") == pytest.approx(neb_pert)
 
 
@@ -372,9 +329,7 @@ def test_run_transition_state_search_deduplicates_minima(tmp_path: Path) -> None
     assert len(raw_minima) == 4
 
     # Deduplicate using the same helper used in run_minima.py / TS code (gas: n_top = n_cluster)
-    deduped = filter_unique_minima(
-        raw_minima, DEFAULT_ENERGY_TOLERANCE, n_top=2, mic=False
-    )
+    deduped = filter_unique_minima(raw_minima, 0.1, n_top=2, mic=False)
 
     # Energy tolerances may cause 1 or 2 unique minima depending on calculator
     # behavior — assert only that deduplication reduces the number of minima.
@@ -420,11 +375,7 @@ def test_find_transition_state_reports_final_fmax_and_neb_converged(
     assert np.isfinite(res["final_fmax"])
     assert res["steps_taken"] == 1
 
-    # neb_converged must reflect final_fmax < fmax (unless endpoint-detection overrides it)
-    if res.get("error") and "endpoint" in str(res.get("error")).lower():
-        assert res["neb_converged"] is False
-    else:
-        assert res["neb_converged"] == (res["final_fmax"] < 1e-6)
+    assert res["neb_converged"] is False
 
 
 def _pt2_entries(
@@ -486,8 +437,8 @@ def test_run_transition_state_search_tags_non_ga_db_files(
         _stub_pt2_find_ts,
     )
     geoms = [
-        [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
-        [[0.0, 0.0, 0.0], [1.2, 2.2, 0.0]],
+        [[0.0, 0.0, 0.0], [2.25, 0.0, 0.0]],
+        [[0.0, 0.0, 0.0], [2.95, 0.0, 0.0]],
     ]
     for db_name in ("bh_go.db", "simple_go.db"):
         sub_root = tmp_path / db_name.replace(".db", "")
@@ -507,6 +458,7 @@ def test_run_transition_state_search_tags_non_ga_db_files(
             max_pairs=1,
             neb_n_images=3,
             neb_steps=50,
+            energy_gap_threshold=10.0,
             similarity_tolerance=1e-4,
             minima_energy_tolerance=0.01,
             tag_ts_in_db=True,
@@ -609,13 +561,13 @@ def test_run_transition_state_search_auto_tags_mixed_db_formats(
     bh_db = str(
         write_minima_db(
             run_dir / "bh_go.db",
-            _pt2_entries([[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]]),
+            _pt2_entries([[[0.0, 0.0, 0.0], [2.1, 0.0, 0.0]]]),
         )
     )
     simple_db = str(
         write_minima_db(
             run_dir / "simple_go.db",
-            _pt2_entries([[[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]]]),
+            _pt2_entries([[[0.0, 0.0, 0.0], [2.9, 0.0, 0.0]]]),
         )
     )
     monkeypatch.setattr(

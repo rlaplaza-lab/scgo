@@ -139,7 +139,7 @@ def test_random_spherical_target_point_group_enforces_blmin_ratio(
 ) -> None:
     """target_point_group path must enforce blmin_ratio / steric_floor."""
     import scgo.symmetry.assembly as sym_assembly
-    from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+    from tests.helpers import cluster_passes_ga_blmin
 
     composition = ["Pt"] * 6
     atoms = random_spherical(

@@ -112,6 +112,19 @@ def test_surface_deposition_accepts_empty_core_symbols(rng: Generator) -> None:
     sym = out.get_chemical_symbols()
     assert sym[:n_slab] == list(slab.get_chemical_symbols())
     assert sym[n_slab:] == mobile
+    assert out.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
+        oh.get_distance(0, 1), abs=1e-4
+    )
+    assert out.get_distance(n_slab + 2, n_slab + 3, mic=True) == pytest.approx(
+        oh.get_distance(0, 1), abs=1e-4
+    )
+    assert_supported_cluster_binding(
+        out,
+        cfg,
+        n_core_mobile=0,
+        adsorbate_fragment_lengths=ads_def.adsorbate_fragment_lengths,
+        allow_cluster_fragmentation=True,
+    )
 
 
 def test_empty_core_forwards_surface_heights_unless_ca_overrides(
@@ -191,8 +204,19 @@ def test_surface_deposition_empty_core_on_graphite(rng: Generator) -> None:
         adsorbate_fragment_template=[oh],
     )
     assert out is not None
-    assert len(out) == len(cfg.slab) + 2
+    n_slab = len(cfg.slab)
+    assert len(out) == n_slab + 2
     assert out.get_chemical_symbols()[-2:] == ["O", "H"]
+    assert out.get_distance(n_slab, n_slab + 1, mic=True) == pytest.approx(
+        oh.get_distance(0, 1), abs=1e-4
+    )
+    assert_supported_cluster_binding(
+        out,
+        cfg,
+        n_core_mobile=0,
+        adsorbate_fragment_lengths=ads_def.adsorbate_fragment_lengths,
+        allow_cluster_fragmentation=True,
+    )
 
 
 def test_create_deposited_cluster_core_bearing_one_build_per_outer_attempt(

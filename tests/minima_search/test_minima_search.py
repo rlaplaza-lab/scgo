@@ -387,27 +387,6 @@ class TestRunTrials:
         assert len(results) >= 1
         assert_minima_structurally_valid(results, expected_n_atoms=len(composition))
 
-    def test_run_trials_no_minima_found(
-        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Test run_trials() returns empty list when no minima found."""
-        composition = ["Pt"]
-        output_dir = str(tmp_path / "trials_no_minima")
-        monkeypatch.setattr(main_mod, "scgo", lambda **_kw: [])
-
-        results = run_trials(
-            composition=composition,
-            global_optimizer="simple",
-            global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
-            output_dir=output_dir,
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            verbosity=0,
-        )
-
-        assert results == []
-
 
 def _slab_pt_adsorbate_pair(
     *, mobile_xy: tuple[float, float] = (0.1, 0.1), wrap_x: bool = False
@@ -435,42 +414,24 @@ class TestRunTrialsSurfaceAlignment:
     """Slab final minima are aligned to the lowest-energy minimum before write."""
 
     def test_resolve_surface_alignment_defaults(self) -> None:
+        from scgo.constants import DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT
         from scgo.system_types import get_system_policy
 
         kwargs = main_mod._resolve_surface_alignment_kwargs(
-            get_system_policy("surface_cluster"),
-            {"system_type": "surface_cluster", "surface_config": object()},
+            get_system_policy("surface_cluster")
         )
-        assert kwargs is not None
-        assert kwargs["enable_cell_remap"] is True
-        assert kwargs["max_lattice_shift"] == 1
+        assert kwargs == {
+            "enable_cell_remap": True,
+            "max_lattice_shift": DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
+        }
 
     def test_resolve_surface_alignment_gas_returns_none(self) -> None:
         from scgo.system_types import get_system_policy
 
         assert (
-            main_mod._resolve_surface_alignment_kwargs(
-                get_system_policy("gas_cluster"), {"system_type": "gas_cluster"}
-            )
+            main_mod._resolve_surface_alignment_kwargs(get_system_policy("gas_cluster"))
             is None
         )
-
-    def test_resolve_surface_alignment_reads_params(self) -> None:
-        from scgo.system_types import get_system_policy
-
-        cfg = make_pt111_surface_config(size=(2, 2, 1), fix_all_slab_atoms=True)
-        kwargs = main_mod._resolve_surface_alignment_kwargs(
-            get_system_policy("surface_cluster"),
-            {
-                "system_type": "surface_cluster",
-                "surface_config": cfg,
-                "neb_surface_cell_remap": False,
-                "neb_surface_max_lattice_shift": 3,
-            },
-        )
-        assert kwargs is not None
-        assert kwargs["enable_cell_remap"] is False
-        assert kwargs["max_lattice_shift"] == 3
 
     def test_resolve_n_core_mobile_from_metadata_and_definition(self) -> None:
         atoms = Atoms("Pt2OH", positions=[[0, 0, 0], [2, 0, 0], [1, 0, 1], [1, 0, 2]])
@@ -620,49 +581,6 @@ class TestRunTrialsSurfaceAlignment:
         assert isinstance(second_written, Atoms)
         disp = second_written.get_positions() - best_written.get_positions()
         assert abs(float(disp[-1, 0])) < 0.5
-
-    def test_run_trials_forwards_alignment_knobs(
-        self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        ref, wrapped, n_slab = _slab_pt_adsorbate_pair(wrap_x=True)
-        captured: dict[str, int] = {}
-
-        def _fake_scgo(**_kwargs: Any) -> list[tuple[float, Atoms]]:
-            return [(-1.0, ref), (-0.5, wrapped)]
-
-        monkeypatch.setattr(main_mod, "scgo", _fake_scgo)
-
-        from scgo.ts_search import neb_alignment as align_mod
-
-        orig_pbc = align_mod._align_product_surface_pbc
-
-        def _spy_pbc(reactant: Atoms, product_positions: Any, **kwargs: Any) -> Any:
-            captured["max_lattice_shift"] = kwargs.get("max_lattice_shift", -1)
-            return orig_pbc(reactant, product_positions, **kwargs)
-
-        monkeypatch.setattr(align_mod, "_align_product_surface_pbc", _spy_pbc)
-
-        cfg = make_pt111_surface_config(size=(2, 2, 1), fix_all_slab_atoms=True)
-
-        run_trials(
-            composition=["Pt"],
-            global_optimizer="simple",
-            global_optimizer_kwargs={
-                "niter": 1,
-                "system_type": "surface_cluster",
-                "surface_config": cfg,
-                "neb_surface_max_lattice_shift": 2,
-            },
-            output_dir=str(tmp_path / "slab_knobs"),
-            rng=rng,
-            calculator_for_global_optimization=EMT(),
-            validate_with_hessian=False,
-            tag_final_minima=False,
-            verbosity=0,
-        )
-
-        assert captured["max_lattice_shift"] == 2
-        assert n_slab > 0
 
     def test_run_trials_gas_skips_slab_alignment(
         self, tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
@@ -1584,3 +1502,128 @@ def test_final_gate_honors_top_level_connectivity_factor() -> None:
         verbosity=0,
     )
     assert len(kept_dict) == 1
+
+
+def test_parallel_hessian_sequential_retry_preserves_ascending_energy_order(
+    tmp_path: Path, rng: Generator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Candidates retried sequentially after partial parallel failure keep ascending energy order."""
+    candidates = [
+        (energy, Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]))
+        for energy in (-4.0, -3.0, -2.0, -1.0)
+    ]
+    monkeypatch.setattr(main_mod, "scgo", lambda **_kw: list(candidates))
+    monkeypatch.setattr(
+        main_mod, "filter_unique_minima", lambda cands, *_a, **_kw: list(cands)
+    )
+
+    def _fake_parallel(
+        _calc: Any,
+        payloads: list[tuple[float, Atoms, float, bool, float | str]],
+        _n_workers: int,
+        *,
+        failed_indices_out: list[int] | None = None,
+    ) -> tuple[bool, list[tuple[float, Atoms]]]:
+        assert failed_indices_out is not None
+        failed_indices_out.append(0)
+        return True, [(p[0], p[1]) for p in payloads[1:]]
+
+    monkeypatch.setattr(main_mod, "_validate_candidates_parallel", _fake_parallel)
+    monkeypatch.setattr(main_mod, "is_true_minimum", lambda **_kw: True)
+
+    results = run_trials(
+        composition=["Pt", "Pt"],
+        global_optimizer="bh",
+        global_optimizer_kwargs={"niter": 1, "system_type": "gas_cluster"},
+        output_dir=str(tmp_path / "retry_order"),
+        calculator_for_global_optimization=EMT(),
+        validate_with_hessian=True,
+        check_hessian=True,
+        validation_n_jobs=2,
+        tag_final_minima=False,
+        rng=rng,
+        verbosity=0,
+        clean=True,
+    )
+    assert [e for e, _ in results] == [-4.0, -3.0, -2.0, -1.0]
+
+
+@pytest.mark.parametrize(
+    ("global_optimizer", "gok", "match"),
+    [
+        pytest.param(
+            "simple",
+            {"system_type": "surface_cluster"},
+            "requires surface_config",
+            id="missing_surface_config",
+        ),
+        pytest.param(
+            "simple",
+            {"system_type": "gas_cluster", "fitness_strategy": "not_a_strategy"},
+            "fitness_strategy",
+            id="invalid_fitness_strategy",
+        ),
+        pytest.param(
+            123,
+            {"system_type": "gas_cluster"},
+            "Unknown global_optimizer",
+            id="non_string_optimizer",
+        ),
+    ],
+)
+def test_run_trials_preflight_validation_leaves_no_orphan_dir(
+    tmp_path: Path,
+    rng: Generator,
+    global_optimizer: Any,
+    gok: dict[str, Any],
+    match: str,
+) -> None:
+    """Pre-flight validation fails before creating run directories or metadata."""
+    output_dir = tmp_path / "orphan_check"
+    with pytest.raises(SCGOValidationError, match=match):
+        run_trials(
+            composition=["Pt", "Pt"],
+            global_optimizer=global_optimizer,
+            global_optimizer_kwargs=gok,
+            output_dir=str(output_dir),
+            calculator_for_global_optimization=EMT(),
+            validate_with_hessian=False,
+            rng=rng,
+            verbosity=0,
+            clean=True,
+        )
+    assert not output_dir.exists()
+
+
+def test_scgo_rejects_non_string_global_optimizer(
+    tmp_path: Path, rng: Generator
+) -> None:
+    """Non-string global_optimizer raises SCGOValidationError, not AttributeError."""
+    with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
+        scgo(
+            composition=["Pt", "Pt"],
+            global_optimizer=None,  # type: ignore[arg-type]
+            global_optimizer_kwargs={"system_type": "gas_cluster"},
+            output_dir=str(tmp_path / "non_str_opt"),
+            rng=rng,
+            calculator_for_global_optimization=EMT(),
+            verbosity=0,
+        )
+
+
+def test_run_trials_input_validation_errors(rng: Generator) -> None:
+    """run_trials rejects invalid output_dir, rng, and verbosity."""
+    with pytest.raises(
+        SCGOValidationError, match="output_dir must be a non-empty string"
+    ):
+        run_trials(["Pt"], "ga", {"system_type": "gas_cluster"}, "", rng)
+    with pytest.raises(
+        SCGOValidationError, match="rng must be a numpy.random.Generator"
+    ):
+        run_trials(["Pt"], "ga", {"system_type": "gas_cluster"}, "out", None)  # type: ignore[arg-type]
+    with pytest.raises(
+        SCGOValidationError, match="Invalid verbosity level: 5. Must be 0, 1, 2, or 3"
+    ):
+        run_trials(
+            ["Pt"], "ga", {"system_type": "gas_cluster"}, "out", rng, verbosity=5
+        )

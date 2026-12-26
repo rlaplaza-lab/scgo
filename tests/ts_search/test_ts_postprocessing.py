@@ -381,10 +381,12 @@ def test_run_transition_state_search_skips_tagging_when_no_db(
     """When no DB files are present, tagging is skipped with a warning."""
     from scgo.ts_search.transition_state_run import run_transition_state_search
 
-    a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
+    a = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.0]])
     a.info.setdefault("key_value_pairs", {})["source_db"] = "missing.db"
+    b = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.6]])
+    b.info.setdefault("key_value_pairs", {})["source_db"] = "missing.db"
     _patch_single_pair_search(
-        monkeypatch, {"Pt2": [(0.0, a.copy()), (0.1, a.copy())]}, _success_pt2_result
+        monkeypatch, {"Pt2": [(0.0, a), (0.1, b)]}, _success_pt2_result
     )
     monkeypatch.setattr(
         "scgo.ts_search.ts_network.list_discovered_db_paths_with_run",
@@ -421,7 +423,7 @@ def test_run_transition_state_search_records_minima_provenance(monkeypatch, tmp_
         "confid": 11,
         "unique_id": "min_11",
     }
-    b = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2]])
+    b = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 2.6]])
     b.info["key_value_pairs"] = {
         "source_db": "candidates.db",
         "confid": 22,
@@ -544,6 +546,9 @@ def test_run_transition_state_search_rejects_buried_surface_ts(monkeypatch, tmp_
         "PtOH", positions=[[0.4, 0.4, 2.0], [0.5, 0.4, 4.0], [0.5, 0.4, 4.97]]
     )
     prod = react.copy()
+    prod_pos = prod.get_positions()
+    prod_pos[len(slab) :, 0] += 0.6
+    prod.set_positions(prod_pos)
     # Build an invalid TS with adsorbate pushed below slab top.
     buried_ts = react.copy()
     ts_pos = buried_ts.get_positions()
@@ -781,47 +786,70 @@ def test_resume_completed_pair_rejects_mismatched_minima_provenance(
     )
 
 
-def test_load_completed_neb_result_guards_empty_xyz_corrupt_scalars_and_freeze_core(
+def test_load_completed_neb_result_fails_closed_on_incomplete_or_corrupt_artifacts(
     tmp_path: Path, pt2_atoms: Atoms
 ) -> None:
-    """Empty XYZ, corrupt scalar metadata, and missing freeze_core_geometry fail closed."""
-    (tmp_path / "neb_0_1_metadata.json").write_text(
+    """Incomplete, non-converged, or corrupt resume artifacts fail closed."""
+    base_result: dict[str, object] = {
+        "pair_id": "0_1",
+        "status": "success",
+        "neb_converged": True,
+        "n_images": 3,
+        "spring_constant": 0.1,
+        "fmax": 0.05,
+        "reactant_energy": -1.0,
+        "product_energy": -0.9,
+        "ts_energy": -0.5,
+        "barrier_height": 0.5,
+        "n_imaginary_modes": 1,
+        "transition_state": pt2_atoms.copy(),
+        "reactant_structure": pt2_atoms.copy(),
+        "product_structure": pt2_atoms.copy(),
+    }
+
+    # Empty TS XYZ fails closed.
+    empty_dir = tmp_path / "empty_xyz"
+    empty_dir.mkdir()
+    (empty_dir / "neb_0_1_metadata.json").write_text(
         json.dumps({"pair_id": "0_1", "status": "success", "neb_converged": True})
     )
-    (tmp_path / "ts_0_1.xyz").write_text("")
-    assert load_completed_neb_result(tmp_path, "0_1") is None
+    (empty_dir / "ts_0_1.xyz").write_text("")
+    assert load_completed_neb_result(empty_dir, "0_1") is None
 
-    # Corrupt scalar field (e.g. n_images="auto" or fmax="bad") returns None cleanly.
-    save_neb_result(
-        {
-            "pair_id": "0_1",
-            "status": "success",
-            "neb_converged": True,
-            "n_images": 3,
-            "spring_constant": 0.1,
-            "fmax": 0.05,
-            "reactant_energy": -1.0,
-            "product_energy": -0.9,
-            "ts_energy": -0.5,
-            "barrier_height": 0.5,
-            "n_imaginary_modes": 1,
-            "transition_state": pt2_atoms.copy(),
-        },
-        str(tmp_path),
-        "0_1",
-        verbosity=0,
+    # Non-converged success metadata fails closed.
+    nonconv_dir = tmp_path / "nonconv"
+    save_neb_result({**base_result, "neb_converged": False}, str(nonconv_dir), "0_1")
+    assert load_completed_neb_result(nonconv_dir, "0_1") is None
+
+    # Missing TS XYZ fails closed.
+    missing_ts_dir = tmp_path / "missing_ts"
+    save_neb_result(base_result, str(missing_ts_dir), "0_1")
+    (missing_ts_dir / "ts_0_1.xyz").unlink()
+    assert load_completed_neb_result(missing_ts_dir, "0_1") is None
+
+    # Corrupt product endpoint XYZ fails closed.
+    corrupt_ep_dir = tmp_path / "corrupt_ep"
+    save_neb_result(base_result, str(corrupt_ep_dir), "0_1")
+    assert load_completed_neb_result(corrupt_ep_dir, "0_1") is not None
+    (corrupt_ep_dir / "product_0_1.xyz").write_text(
+        "not_an_integer\nbad xyz\n", encoding="utf-8"
     )
-    meta_path = tmp_path / "neb_0_1_metadata.json"
+    assert load_completed_neb_result(corrupt_ep_dir, "0_1") is None
+
+    # Missing freeze_core_geometry fails closed when freeze_core_geometry=True;
+    # missing neb_converged or corrupt scalar fields also fail closed.
+    meta_dir = tmp_path / "meta_checks"
+    save_neb_result(base_result, str(meta_dir), "0_1", verbosity=0)
+    meta_path = meta_dir / "neb_0_1_metadata.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta.pop("freeze_core_geometry", None)
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
-
-    # Missing freeze_core_geometry key fails closed when freeze_core_geometry=True.
+    minima = [(-1.0, pt2_atoms.copy()), (-0.9, pt2_atoms.copy())]
     assert (
         resume_completed_pair(
-            tmp_path,
+            meta_dir,
             "0_1",
-            [(-1.0, pt2_atoms.copy()), (-0.9, pt2_atoms.copy())],
+            minima,
             0,
             1,
             system_type="gas_cluster_adsorbate",
@@ -831,9 +859,9 @@ def test_load_completed_neb_result_guards_empty_xyz_corrupt_scalars_and_freeze_c
     )
     assert (
         resume_completed_pair(
-            tmp_path,
+            meta_dir,
             "0_1",
-            [(-1.0, pt2_atoms.copy()), (-0.9, pt2_atoms.copy())],
+            minima,
             0,
             1,
             system_type="gas_cluster_adsorbate",
@@ -842,23 +870,32 @@ def test_load_completed_neb_result_guards_empty_xyz_corrupt_scalars_and_freeze_c
         is not None
     )
 
+    meta_no_conv = {k: v for k, v in meta.items() if k != "neb_converged"}
+    meta_path.write_text(json.dumps(meta_no_conv), encoding="utf-8")
+    assert load_completed_neb_result(meta_dir, "0_1") is None
+
     meta["n_images"] = "auto"
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
-    assert load_completed_neb_result(tmp_path, "0_1") is None
+    assert load_completed_neb_result(meta_dir, "0_1") is None
 
 
-def test_write_final_unique_ts_prunes_stale_xyz_on_zero_candidates(
+def test_write_final_unique_ts_prunes_stale_artifacts_on_zero_candidates(
     tmp_path: Path,
 ) -> None:
-    """Zero-candidate reruns prune stale ``{formula}_ts_*.xyz`` when ``final_dir`` exists."""
+    """Zero-candidate reruns prune stale ``{formula}_ts_*.xyz`` and summary JSON."""
     final_dir = tmp_path / "final_unique_ts"
     final_dir.mkdir(parents=True)
     stale_pt2 = final_dir / "Pt2_ts_01_pair_0_1.xyz"
+    stale_summary = final_dir / "final_unique_ts_summary.json"
     other_cu2 = final_dir / "Cu2_ts_01_pair_0_1.xyz"
     stale_pt2.write_text("stale\n", encoding="utf-8")
+    stale_summary.write_text('{"unique_ts": [{"pair_id": "0_1"}]}', encoding="utf-8")
     other_cu2.write_text("keep\n", encoding="utf-8")
 
-    out = write_final_unique_ts([], str(tmp_path), ["Pt", "Pt"])
+    out = write_final_unique_ts(
+        [{"status": "failed", "pair_id": "0_1"}], str(tmp_path), ["Pt", "Pt"]
+    )
     assert out == []
     assert not stale_pt2.exists()
+    assert not stale_summary.exists()
     assert other_cu2.exists()

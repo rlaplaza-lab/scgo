@@ -565,6 +565,14 @@ def test_comparator_parameter_guards_and_dedup_cache_marker_strip() -> None:
         PureInteratomicDistanceComparator(pair_cor_max=0.0)
     with pytest.raises(SCGOValidationError, match="n_top"):
         PureInteratomicDistanceComparator(n_top=-1)
+    for bad_kw in (
+        {"index_start": True},
+        {"index_start": -1},
+        {"index_stop": False},
+        {"index_start": 3, "index_stop": 1},
+    ):
+        with pytest.raises(SCGOValidationError):
+            PureInteratomicDistanceComparator(**bad_kw)  # type: ignore[arg-type]
 
     atoms4 = Atoms(
         "Pt2OH", positions=[[0, 0, 0], [2.5, 0, 0], [0, 0, 2.0], [0, 0, 3.0]]

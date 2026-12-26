@@ -26,9 +26,6 @@ from scgo.calculators.torchsim_neb import (  # noqa: E402
     unwrap_periodic_neb_band,
 )
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError  # noqa: E402
-from scgo.initialization.initialization_config import (  # noqa: E402
-    CLASH_HARD_CAP_FACTOR,
-)
 from scgo.ts_search.neb_checkpoint import (  # noqa: E402
     attach_singlepoint_from_relax_output,
 )
@@ -116,39 +113,49 @@ def _double_well_band(*, y_offset: float = 0.25, n_images: int = 5) -> list[Atom
     ]
 
 
-def test_neb_run_config_builds_with_all_required_fields() -> None:
-    """Fixture helper supplies every required ``NebRunConfig`` field for gas defaults."""
-    cfg = _gas_neb_cfg()
-    assert cfg.neb_prescreen_clash_distance == CLASH_HARD_CAP_FACTOR
-    assert cfg.min_saddle_prominence == 0.05
-    assert cfg.neb_max_spurious_barrier == 8.0
+def test_neb_run_config_from_resolved_knobs_preserves_overrides() -> None:
+    """Explicit ``overrides`` for ``_TS_PARAM_NEB_KEYS`` take precedence over ``knobs``."""
+    from scgo.utils.ts_runner_kwargs import NebRunConfig, resolve_ts_neb_knobs
+
+    knobs = resolve_ts_neb_knobs("gas_cluster", {})
+    cfg = NebRunConfig.from_resolved_knobs(
+        knobs,
+        system_type="gas_cluster",
+        surface_config=None,
+        n_slab=0,
+        n_core_mobile=None,
+        n_adsorbate_mobile=None,
+        adsorbate_fragment_lengths=None,
+        adsorbate_definition=None,
+        connectivity_factor=None,
+        allow_cluster_fragmentation=False,
+        allow_adsorbate_surface_detachment=False,
+        enforce_adsorbate_subgraph_integrity=True,
+        torchsim_params={},
+        neb_fmax=0.01,
+        neb_n_images=9,
+        neb_steps=77,
+        neb_climb=False,
+        neb_surface_max_lattice_shift=2,
+        min_saddle_prominence=None,
+    )
+    assert cfg.neb_fmax == pytest.approx(0.01)
+    assert cfg.neb_n_images == 9
+    assert cfg.neb_steps == 77
+    assert cfg.neb_climb is False
+    assert cfg.neb_surface_max_lattice_shift == 2
+    assert cfg.min_saddle_prominence is None
 
 
-def test_neb_run_config_surface_override_uses_surface_defaults() -> None:
-    """Switching system_type picks surface-family required-field defaults."""
-    cfg = _gas_neb_cfg(system_type="surface_cluster")
-    assert cfg.neb_prescreen_clash_distance == CLASH_HARD_CAP_FACTOR
-    assert cfg.min_saddle_prominence == 0.05
-    assert cfg.neb_max_spurious_barrier == 12.0
-
-
-def test_forces_from_relaxer_handles_attributeerror_from_calc() -> None:
-    images = _make_images(3)
-    relaxed = Atoms("Pt", positions=[[0, 0, 0]])
-    relaxed.arrays.clear()
-    bad_calc: Any = _FakeCalcRaises(AttributeError("no forces"))
-    relaxed.calc = bad_calc
-
-    relaxer = _FakeRelaxer([relaxed] * len(images))
-    with pytest.raises(SCGORuntimeError, match="did not return forces"):
-        _forces_from_relaxer(relaxer, images)
-
-
-def test_forces_from_relaxer_handles_notimplementederror_from_calc() -> None:
+@pytest.mark.parametrize(
+    "exc",
+    [AttributeError("no forces"), NotImplementedError("not implemented")],
+)
+def test_forces_from_relaxer_handles_unavailable_calc_forces(exc: Exception) -> None:
     images = _make_images(2)
     relaxed = Atoms("Pt", positions=[[0, 0, 0]])
     relaxed.arrays.clear()
-    bad_calc: Any = _FakeCalcRaises(NotImplementedError("not implemented"))
+    bad_calc: Any = _FakeCalcRaises(exc)
     relaxed.calc = bad_calc
 
     relaxer = _FakeRelaxer([relaxed] * len(images))

@@ -36,17 +36,17 @@ from scgo.ts_search.neb_surface import (
     _SYMMETRY_ROT_ATOL,
     _SYMMETRY_SHIFT_DUP_TOL_A,
     _best_lattice_shift,
-    _bond_edge_set,
     _cell_array,
     _compact_bonded_positions,
     _displacement_score_improves,
     _effective_mic_pbc,
     _has_periodic_bonded_component,
-    _inplane_lattice_shifts,
     _inplane_periodic_axes,
+    _mobile_bond_edge_set,
     _mobile_intact_components,
     _pbc_for_mic_alignment,
     _requires_surface_pbc_alignment,
+    _shared_image_candidates,
     apply_inplane_symmetry,
     consistent_product_positions,
     inplane_symmetry_operations,
@@ -67,7 +67,6 @@ from scgo.utils.geometry_math import (
     kabsch_rotation as _kabsch_rotation,
 )
 from scgo.utils.helpers import (
-    extract_fixatoms_indices,
     perform_local_relaxation,
 )
 from scgo.utils.logging import (
@@ -76,6 +75,7 @@ from scgo.utils.logging import (
 from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
 )
+from scgo.utils.validation import extract_fixatoms_indices
 
 logger = get_logger(__name__)
 
@@ -501,6 +501,7 @@ def _permute_atoms_block_spatially(
         mic_win, _ = find_mic_fast(pos2[order_arr] - pos1, mic_cell, mic_pbc)
         return pos1 + np.asarray(mic_win, dtype=float), nums2[order_arr], no_shift
 
+    pos1 = _compact_bonded_positions(a1_block, pbc=mic_pbc)
     pos2 = _compact_bonded_positions(a2_block, pbc=mic_pbc)
     axis_a, axis_b = _inplane_periodic_axes(mic_pbc)
     shifts = _shared_image_candidates(
@@ -714,19 +715,6 @@ def _mobile_alignment_mask(
     return mobile
 
 
-def _unique_translation_vectors(
-    shifts: list[np.ndarray], *, tol: float = 1e-6
-) -> list[np.ndarray]:
-    """Drop duplicate Cartesian shifts (grid vectors and MIC wraps coincide)."""
-    kept: list[np.ndarray] = []
-    for shift in shifts:
-        vec = np.asarray(shift, dtype=float).reshape(3)
-        if any(float(np.linalg.norm(vec - prev)) <= tol for prev in kept):
-            continue
-        kept.append(vec)
-    return kept
-
-
 def _cartesian_displacement_score(
     ref_pos: np.ndarray,
     prod_pos: np.ndarray,
@@ -764,34 +752,6 @@ def _remove_anchor_origin_shift(
     out = out - origin
     out[anchor_mask] = ref_pos[anchor_mask]
     return out
-
-
-def _shared_image_candidates(
-    ref_pos: np.ndarray,
-    prod_pos: np.ndarray,
-    idx: list[int],
-    cell: np.ndarray,
-    pbc: np.ndarray | list[bool],
-    *,
-    axis_a: int,
-    axis_b: int,
-    max_shift: int,
-) -> list[np.ndarray]:
-    """In-plane lattice images, plus per-atom MIC wraps when ``max_shift >= 1``.
-
-    ``max_shift == 0`` is only the zero vector, so a one-cell island stays on
-    its stored image. With a wider grid, each atom's MIC wrap is also a shared
-    shift, so a uniform translation of many cells is still found.
-    """
-    shifts = _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=max_shift)
-    if max_shift >= 1 and idx:
-        index = np.asarray(idx, dtype=int)
-        disp = prod_pos[index] - ref_pos[index]
-        mic, _ = find_mic_fast(disp, cell, pbc)
-        wrap = disp - np.asarray(mic, dtype=float)
-        for vector in wrap:
-            shifts.append(-np.asarray(vector, dtype=float))
-    return _unique_translation_vectors(shifts)
 
 
 def _collective_mobile_lattice_snap(
@@ -987,18 +947,35 @@ def _align_product_surface_pbc(
 
     prod = np.asarray(product_positions, dtype=float).copy()
     prod = _remove_anchor_origin_shift(ref_pos, prod, cell, pbc_mic, anchor_mask)
+    mobile_idx = [int(i) for i in np.flatnonzero(mobile_mask)]
     if react_edges is None:
-        react_edges = _bond_edge_set(reactant, connectivity_factor, use_mic=True)
+        react_edges = _mobile_bond_edge_set(
+            reactant, mobile_idx, connectivity_factor, use_mic=True
+        )
+    base_prod_edges = (
+        prod_edges
+        if prod_edges is not None
+        else _mobile_bond_edge_set(
+            reactant, mobile_idx, connectivity_factor, use_mic=True, positions=prod
+        )
+    )
     base_components = _mobile_intact_components(
         reactant,
         prod,
         mobile_mask=comp_mask,
         connectivity_factor=connectivity_factor,
         react_edges=react_edges,
-        prod_edges=prod_edges,
+        prod_edges=base_prod_edges,
     )
 
-    def _place(pos: np.ndarray, *, recompute_prod_edges: bool = False) -> np.ndarray:
+    def _place(
+        pos: np.ndarray,
+        *,
+        recompute_prod_edges: bool = False,
+        cand_prod_edges: set[tuple[int, int]]
+        | frozenset[tuple[int, int]]
+        | None = None,
+    ) -> np.ndarray:
         comps = (
             _mobile_intact_components(
                 reactant,
@@ -1006,7 +983,7 @@ def _align_product_surface_pbc(
                 mobile_mask=comp_mask,
                 connectivity_factor=connectivity_factor,
                 react_edges=react_edges,
-                prod_edges=None,
+                prod_edges=cand_prod_edges,
             )
             if recompute_prod_edges
             else base_components
@@ -1057,7 +1034,12 @@ def _align_product_surface_pbc(
         )
         has_unfixed_slab = bool(np.any(unfixed_slab_mask))
 
-        def _sym_score(pos_cand: np.ndarray) -> tuple[float, float]:
+        def _sym_score(
+            pos_cand: np.ndarray,
+            cand_prod_edges: set[tuple[int, int]]
+            | frozenset[tuple[int, int]]
+            | None = None,
+        ) -> tuple[float, float]:
             eval_pos = (
                 consistent_product_positions(
                     reactant,
@@ -1066,13 +1048,17 @@ def _align_product_surface_pbc(
                     connectivity_factor=connectivity_factor,
                     max_lattice_shift=int(max_lattice_shift),
                     react_edges=react_edges,
+                    prod_edges=cand_prod_edges,
                 )
                 if (use_mic_cost and not wrap_periodic)
                 else pos_cand
             )
             return _cartesian_displacement_score(ref_pos, eval_pos, score_mask)
 
-        best_sym_score = _sym_score(best_pos)
+        best_sym_score = _sym_score(
+            best_pos,
+            cand_prod_edges=base_prod_edges if ads_rider_mask is None else None,
+        )
         for rot, tau in sym_ops:
             if (
                 np.allclose(rot, np.eye(3), atol=_SYMMETRY_ROT_ATOL)
@@ -1107,9 +1093,23 @@ def _align_product_surface_pbc(
                 use_mic_cost=use_mic_cost,
                 wrap_periodic_sheet=wrap_periodic,
             )
+            cand_prod_edges = _mobile_bond_edge_set(
+                reactant,
+                mobile_idx,
+                connectivity_factor,
+                use_mic=True,
+                positions=prod_sym,
+            )
             if not (wrap_periodic and ads_rider_mask is None):
-                prod_sym = _place(prod_sym, recompute_prod_edges=True)
-            score_sym = _sym_score(prod_sym)
+                prod_sym = _place(
+                    prod_sym,
+                    recompute_prod_edges=True,
+                    cand_prod_edges=cand_prod_edges,
+                )
+            score_sym = _sym_score(
+                prod_sym,
+                cand_prod_edges=cand_prod_edges if ads_rider_mask is None else None,
+            )
             if _displacement_score_improves(score_sym, best_sym_score):
                 best_sym_score = score_sym
                 best_pos = prod_sym
@@ -1642,13 +1642,8 @@ def _reorder_product_to_match_reactant(
             method="spatial",
             max_lattice_shift=max_lattice_shift,
         )
-        pos = product.get_positions().copy()
-        nums = product.numbers.copy()
-        pos[n_slab:] = p_m
-        nums[n_slab:] = n_m
-        product.set_positions(pos, apply_constraint=False)
-        product.numbers = nums
-        return pos
+        _assign_atom_block(product, n_slab, n_atom, p_m, n_m)
+        return product.get_positions()
     mapping = _match_atoms_by_fingerprint(
         reactant, product, mic_cell=mic_cell, mic_pbc=mic_pbc
     )

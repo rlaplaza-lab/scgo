@@ -10,8 +10,10 @@ from ase.optimize import LBFGS
 from numpy.random import default_rng
 
 from scgo.cluster_adsorbate import ClusterAdsorbateConfig, place_fragment_on_cluster
-from scgo.cluster_adsorbate.placement import radii_derived_height_bounds
+from scgo.cluster_adsorbate.placement import _pair_height_bounds
 from scgo.initialization import create_initial_cluster
+from scgo.initialization.atomic_radii import get_covalent_radius
+from scgo.system_types import normalize_connectivity_factor
 from scgo.ts_search.neb_interpolation import interpolate_path
 from scgo.ts_search.transition_state import find_transition_state
 from scgo.utils.helpers import perform_local_relaxation
@@ -75,7 +77,9 @@ def test_oh_placement_height_within_bounds() -> None:
     )
     assert placed is not None
     assert metadata.get("site_type") is not None
-    h_min, h_max = radii_derived_height_bounds(frag, core, anchor_index=0)
+    h_min, h_max = _pair_height_bounds(
+        "O", get_covalent_radius("O"), "Pt", normalize_connectivity_factor(1.2)
+    )
     combined = core + placed
     o_idx = len(core)
     min_pt_o = min(combined.get_distance(o_idx, i) for i in range(len(core)))

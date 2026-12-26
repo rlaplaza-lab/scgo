@@ -522,12 +522,18 @@ def run_sqlite(
         _force_close_ase_connection(conn)
 
 
+_SQLITE_JSON1_VERIFIED: bool = False
+
+
 def _ensure_sqlite_json1(conn: sqlite3.Connection) -> None:
     """Ensure the SQLite JSON1 extension is available on *conn*.
 
     Raises SCGODatabaseError with a helpful message if JSON functions (e.g. json_extract)
     are not available on the underlying SQLite build.
     """
+    global _SQLITE_JSON1_VERIFIED
+    if _SQLITE_JSON1_VERIFIED and isinstance(conn, sqlite3.Connection):
+        return
     try:
         cur = conn.execute("SELECT json_extract('{\"a\": 1}', '$.a')")
         _ = cur.fetchone()
@@ -537,3 +543,5 @@ def _ensure_sqlite_json1(conn: sqlite3.Connection) -> None:
             "Please use a Python build or system SQLite with JSON1 support "
             "(e.g., install a sqlite3 package with JSON1 enabled)."
         ) from e
+    if isinstance(conn, sqlite3.Connection):
+        _SQLITE_JSON1_VERIFIED = True

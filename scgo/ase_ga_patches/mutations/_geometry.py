@@ -731,30 +731,6 @@ def _clamp_repair_step(atoms: Atoms, step: float, use_mic: bool) -> float:
     return min(step, 0.45 * float(np.min(periodic)))
 
 
-def _disconnection_gap(
-    mobile: Atoms,
-    *,
-    use_mic: bool,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-) -> float:
-    """Shortest gap between the largest component and any other fragment."""
-    if len(mobile) < 2:
-        return 0.0
-    groups = _component_groups(mobile, connectivity_factor, use_mic)
-    if len(groups) <= 1:
-        return 0.0
-    positions = mobile.get_positions()
-    largest = groups[0]
-    gap = float("inf")
-    for smaller in groups[1:]:
-        pair_gap, _small, _large = _closest_pair_gap(
-            positions, smaller, largest, mobile, use_mic
-        )
-        gap = min(gap, pair_gap)
-    return gap
-
-
 def _reconnect_mobile_components(
     mobile: Atoms,
     *,

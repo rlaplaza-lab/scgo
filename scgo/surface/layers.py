@@ -130,6 +130,7 @@ def resolve_slab_mobile_or_fixed_indices(
     n_fix_bottom_slab_layers: int | None = None,
     threshold: float | str | None = None,
     validate_bounds: bool = False,
+    allow_all_mobile: bool = False,
     context: str = "",
 ) -> tuple[set[int], set[int]]:
     """Return ``(fixed_indices, mobile_indices)`` for a slab layer policy.
@@ -138,11 +139,13 @@ def resolve_slab_mobile_or_fixed_indices(
     ``n_fix_bottom_slab_layers`` and treat the remainder as mobile.
     """
     validate_surface_normal_axis(axis)
+    n_slab = len(positions)
     if n_relax_top_slab_layers is None and n_fix_bottom_slab_layers is None:
+        if allow_all_mobile:
+            return set(), set(range(n_slab))
         raise SCGOValidationError(
             "One of n_relax_top_slab_layers or n_fix_bottom_slab_layers must be set"
         )
-    n_slab = len(positions)
     layers = _cluster_slab_layers(positions, axis, threshold=threshold)
     if validate_bounds:
         validate_slab_layer_count_bounds(
@@ -344,8 +347,7 @@ def _exposed_surface_atom_indices(
     within_depth = (float(np.max(coords)) - coords) <= (
         _EXPOSED_MAX_DEPTH_NN_FACTOR * d_nn
     )
-    exposed = np.flatnonzero((~occluded) & within_depth).tolist()
-    return exposed if exposed else list(range(n))
+    return np.flatnonzero((~occluded) & within_depth).tolist()
 
 
 def validate_slab_layer_policy(
@@ -431,12 +433,12 @@ def slab_exposed_top_layer_indices(
         threshold=resolved_thresh,
     )
     if len(pos) >= 6 and len(indices) < len(pos):
-        geom = _slab_in_plane_geometry(slab, axis)
-        d_xy_sq, _dz, d_nn = geom
         top_arr = np.asarray(indices, dtype=int)
+        d_xy_top_sq, _dz_top, d_nn = _slab_in_plane_geometry(
+            slab, axis, row_indices=indices
+        )
         n_comp, _ = connected_components(
-            d_xy_sq[np.ix_(top_arr, top_arr)]
-            <= (_EXPOSED_STEP_IN_PLANE_NN_FACTOR * d_nn) ** 2,
+            d_xy_top_sq[:, top_arr] <= (_EXPOSED_STEP_IN_PLANE_NN_FACTOR * d_nn) ** 2,
             directed=False,
         )
         if (
@@ -445,7 +447,7 @@ def slab_exposed_top_layer_indices(
             )
             or int(n_comp) > 1
         ):
-            exposed = _exposed_surface_atom_indices(slab, axis, geom=geom)
+            exposed = _exposed_surface_atom_indices(slab, axis)
             if len(exposed) > len(indices):
                 indices = exposed
     _EXPOSED_TOP_LAYER_CACHE.put(cache_key, tuple(indices))

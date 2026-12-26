@@ -1637,34 +1637,6 @@ class TestRobustness:
 class TestDatabaseStreaming:
     """Test streaming iterators."""
 
-    def test_iter_relaxed_structures(
-        self, tmp_path: Path, rng: np.random.Generator
-    ) -> None:
-        """Test iterating over relaxed structures from database."""
-        db_file = tmp_path / "test.db"
-        atoms = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.0, 0]])
-        da = setup_database(tmp_path, "test.db", atoms, initial_candidate=atoms)
-
-        for i in range(10):
-            a = atoms.copy()
-            a.positions += rng.random((3, 3)) * 0.1
-
-            set_tags(a, raw_score=-30.0 - i)
-            a.info["data"] = {"tag": f"test_{i}"}
-            da.add_relaxed_step(a)
-
-        close_data_connection(da)
-        del da
-
-        count = 0
-        with get_connection(db_file) as conn_da:
-            for energy, atoms_obj in iter_relaxed_structures(conn_da, db_file):
-                assert isinstance(energy, float)
-                assert isinstance(atoms_obj, Atoms)
-                count += 1
-
-        assert count == 10
-
     def test_iter_relaxed_structures_chunked(
         self,
         tmp_path: Path,

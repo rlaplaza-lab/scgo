@@ -11,7 +11,6 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
 
 from scgo.exceptions import SCGOConfigurationError, SCGORuntimeError
-from scgo.metadata.atoms import pop_tags
 from scgo.utils.cuda import release_gpu_memory
 
 
@@ -31,35 +30,6 @@ def prepare_hessian_atoms(calc: Calculator, atoms: Atoms | None) -> Atoms | None
     clean = target.copy()
     clean.constraints = []
     return clean
-
-
-def clear_non_finite_energy_tags(atoms: Atoms) -> None:
-    """Remove any stale ``non_finite_energy`` tag from ``atoms.info`` and ``key_value_pairs``."""
-    pop_tags(atoms, "non_finite_energy")
-
-
-def cleanup_analytical_hessian(
-    *,
-    device: object | None = None,
-    calculator_to_reset: Any = None,
-    results_to_clear: dict[str, Any] | None = None,
-    modules_to_zero_grad: Sequence[Any] = (),
-) -> None:
-    """Reset calculator caches, clear parameter grads, and release autograd memory."""
-    if results_to_clear is None and calculator_to_reset is not None:
-        results_to_clear = getattr(calculator_to_reset, "results", None)
-    if calculator_to_reset is not None and hasattr(calculator_to_reset, "reset"):
-        calculator_to_reset.reset()
-    if isinstance(results_to_clear, dict):
-        results_to_clear.clear()
-    for mod in modules_to_zero_grad:
-        if mod is not None and hasattr(mod, "parameters"):
-            for param in mod.parameters():
-                param.grad = None
-    if device is not None and str(device).startswith("cuda"):
-        release_gpu_memory(device=device)
-    else:
-        gc.collect()
 
 
 def finalize_analytical_hessian(
@@ -104,11 +74,20 @@ def evaluate_analytical_hessian(
         return result
     finally:
         raw_h = None
-        cleanup_analytical_hessian(
-            device=device,
-            calculator_to_reset=calculator_to_reset,
-            modules_to_zero_grad=modules_to_zero_grad,
-        )
+        if calculator_to_reset is not None:
+            results = getattr(calculator_to_reset, "results", None)
+            if hasattr(calculator_to_reset, "reset"):
+                calculator_to_reset.reset()
+            if isinstance(results, dict):
+                results.clear()
+        for mod in modules_to_zero_grad:
+            if mod is not None and hasattr(mod, "parameters"):
+                for param in mod.parameters():
+                    param.grad = None
+        if device is not None and str(device).startswith("cuda"):
+            release_gpu_memory(device=device)
+        else:
+            gc.collect()
 
 
 class InnerDelegatingCalculator(Calculator):

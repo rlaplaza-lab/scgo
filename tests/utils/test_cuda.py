@@ -291,3 +291,37 @@ def test_resolve_cuda_device_index_accepts_int_and_guards_broken_torch(
     assert release_gpu_memory(device=0) == (
         "cuda memory stats unavailable -> cuda memory stats unavailable"
     )
+
+
+def test_release_gpu_memory_cpu_skips_cuda_and_debug_gates_stats(monkeypatch) -> None:
+    import logging
+
+    import torch
+
+    import scgo.utils.cuda as cuda_mod
+
+    warp = _Warp()
+    _install_warp(monkeypatch, warp)
+    calls = _patch_torch_cuda(monkeypatch)
+
+    report = release_gpu_memory(device="cpu")
+    assert report == "cuda memory stats unavailable -> cuda memory stats unavailable"
+    assert calls == {"synchronize": 0, "empty_cache": 0}
+    assert warp.synced == 0
+
+    stat_calls = {"alloc": 0, "res": 0}
+
+    def _inc_alloc(*_a: object) -> int:
+        stat_calls["alloc"] += 1
+        return 0
+
+    def _inc_res(*_a: object) -> int:
+        stat_calls["res"] += 1
+        return 0
+
+    monkeypatch.setattr(torch.cuda, "memory_allocated", _inc_alloc)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", _inc_res)
+    info_logger = logging.getLogger("test.cuda.info_only")
+    info_logger.setLevel(logging.INFO)
+    cuda_mod._release_torch_cache(info_logger, device=None)
+    assert stat_calls == {"alloc": 0, "res": 0}

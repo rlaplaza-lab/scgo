@@ -16,6 +16,7 @@ import numpy as np
 from ase import Atoms, units
 from ase.constraints import FixAtoms, FixBondLengths
 
+from scgo.constants import HESSIAN_MAX_MOBILE as HESSIAN_MAX_MOBILE
 from scgo.constants import is_auto_sentinel
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
@@ -24,22 +25,22 @@ from scgo.initialization.geometry_helpers import (
     union_find_components,
 )
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
-from scgo.param_presets import HESSIAN_MAX_MOBILE as HESSIAN_MAX_MOBILE
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
 from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.geometry_math import find_mic_fast, pairwise_distances
-from scgo.utils.helpers import extract_fixatoms_indices, mass_frequency_scale
+from scgo.utils.helpers import mass_frequency_scale
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import extract_fixatoms_indices
 
 # Symmetry-aligned product single-point may not match the GO minimum.
 SYMMETRY_DRIFT_EV: float = 0.1
 # Finite-difference / analytical Hessian cutoff for imaginary-mode count.
 # Once rigid-body Eckart and constraint nullspaces are projected out, -15 cm^-1
 # separates heavy-metal (Pt/Au ~ -28..-47 cm^-1) reaction modes from numerical drift.
-# ``HESSIAN_MAX_MOBILE`` is defined in ``scgo.param_presets`` and re-exported here.
+# ``HESSIAN_MAX_MOBILE`` is defined in ``scgo.constants`` and re-exported here.
 FD_DELTA_A: float = 0.002
 IMAGINARY_CUTOFF_CM: float = -15.0
 # Same-layer vertical band (Å) used to seed slab sublattice symmetry translations.
@@ -143,6 +144,37 @@ def _bond_edge_set(
     return {
         (int(i), int(j)) for i, j in zip(i_idx.tolist(), j_idx.tolist(), strict=True)
     }
+
+
+def _mobile_bond_edge_set(
+    atoms: Atoms,
+    mobile_idx: Sequence[int],
+    connectivity_factor: ConnectivityFactorInput | NormalizedConnectivityFactor | None,
+    *,
+    use_mic: bool = True,
+    positions: np.ndarray | None = None,
+) -> set[tuple[int, int]]:
+    """Compute covalent bond edges on ``mobile_idx`` only and map indices back."""
+    if len(mobile_idx) < 2:
+        return set()
+    idx_arr = np.asarray(mobile_idx, dtype=int)
+    pos = (
+        np.asarray(positions, dtype=float)[idx_arr]
+        if positions is not None
+        else atoms.get_positions()[idx_arr]
+    )
+    sub = Atoms(
+        numbers=atoms.numbers[idx_arr],
+        positions=pos,
+        cell=atoms.cell,
+        pbc=atoms.pbc,
+    )
+    sub_edges = _bond_edge_set(sub, connectivity_factor, use_mic=use_mic)
+    out: set[tuple[int, int]] = set()
+    for u, v in sub_edges:
+        gu, gv = int(idx_arr[u]), int(idx_arr[v])
+        out.add((gu, gv) if gu < gv else (gv, gu))
+    return out
 
 
 def _lattice_wrap_integers(
@@ -274,6 +306,47 @@ def _inplane_lattice_shifts(
     ]
 
 
+def _unique_translation_vectors(
+    shifts: list[np.ndarray], *, tol: float = 1e-6
+) -> list[np.ndarray]:
+    """Drop duplicate Cartesian shifts (grid vectors and MIC wraps coincide)."""
+    kept: list[np.ndarray] = []
+    for shift in shifts:
+        vec = np.asarray(shift, dtype=float).reshape(3)
+        if any(float(np.linalg.norm(vec - prev)) <= tol for prev in kept):
+            continue
+        kept.append(vec)
+    return kept
+
+
+def _shared_image_candidates(
+    ref_pos: np.ndarray,
+    prod_pos: np.ndarray,
+    idx: list[int],
+    cell: np.ndarray,
+    pbc: np.ndarray | list[bool],
+    *,
+    axis_a: int,
+    axis_b: int,
+    max_shift: int,
+) -> list[np.ndarray]:
+    """In-plane lattice images, plus per-atom MIC wraps when ``max_shift >= 1``.
+
+    ``max_shift == 0`` is only the zero vector, so a one-cell island stays on
+    its stored image. With a wider grid, each atom's MIC wrap is also a shared
+    shift, so a uniform translation of many cells is still found.
+    """
+    shifts = _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=max_shift)
+    if max_shift >= 1 and idx:
+        index = np.asarray(idx, dtype=int)
+        disp = prod_pos[index] - ref_pos[index]
+        mic, _ = find_mic_fast(disp, cell, pbc)
+        wrap = disp - np.asarray(mic, dtype=float)
+        for vector in wrap:
+            shifts.append(-np.asarray(vector, dtype=float))
+    return _unique_translation_vectors(shifts)
+
+
 def _intact_nonperiodic_components_and_adjacency(
     reactant: Atoms,
     product_positions: np.ndarray,
@@ -287,16 +360,18 @@ def _intact_nonperiodic_components_and_adjacency(
 ) -> tuple[list[list[int]], dict[int, list[int]]]:
     """Return multi-atom non-periodic intact mobile components and their adjacency."""
     mobile_idx = [int(i) for i in np.flatnonzero(np.asarray(mobile_mask, dtype=bool))]
-    if not mobile_idx:
+    if len(mobile_idx) < 2:
         return [], {}
     prod = np.asarray(product_positions, dtype=float)
     mobile_set = set(mobile_idx)
     if react_edges is None:
-        react_edges = _bond_edge_set(reactant, connectivity_factor, use_mic=True)
+        react_edges = _mobile_bond_edge_set(
+            reactant, mobile_idx, connectivity_factor, use_mic=True
+        )
     if prod_edges is None:
-        product = reactant.copy()
-        product.set_positions(prod, apply_constraint=False)
-        prod_edges = _bond_edge_set(product, connectivity_factor, use_mic=True)
+        prod_edges = _mobile_bond_edge_set(
+            reactant, mobile_idx, connectivity_factor, use_mic=True, positions=prod
+        )
     intact = {
         edge
         for edge in (react_edges & prod_edges)
@@ -333,6 +408,7 @@ def consistent_product_positions(
     | None = None,
     max_lattice_shift: int = 1,
     react_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
+    prod_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
 ) -> np.ndarray:
     """Unwrap intact mobile fragments so IDPP does not split them across PBC.
 
@@ -380,6 +456,7 @@ def consistent_product_positions(
         mobile_mask=mobile_mask,
         connectivity_factor=connectivity_factor,
         react_edges=react_edges,
+        prod_edges=prod_edges,
     )
     if not multi_components:
         if mobile_indices:
@@ -392,7 +469,6 @@ def consistent_product_positions(
         return out
 
     axis_a, axis_b = _inplane_periodic_axes(pbc_mic)
-    images = _inplane_lattice_shifts(cell, axis_a, axis_b, max_shift=shift_span)
 
     handled_mobile: set[int] = set()
     for mobile_members in multi_components:
@@ -416,7 +492,17 @@ def consistent_product_positions(
         handled_mobile.update(mobile_members)
         comp_pos = np.array([unwrapped_comp[m] for m in mobile_members], dtype=float)
         ref_comp = ref_pos[mobile_members]
-        best_shift = _best_lattice_shift(comp_pos, ref_comp, images)
+        shifts = _shared_image_candidates(
+            ref_comp,
+            comp_pos,
+            list(range(len(mobile_members))),
+            cell,
+            pbc_mic,
+            axis_a=axis_a,
+            axis_b=axis_b,
+            max_shift=shift_span,
+        )
+        best_shift = _best_lattice_shift(comp_pos, ref_comp, shifts)
         for m in mobile_members:
             out[m] = unwrapped_comp[m] + best_shift
 
@@ -684,11 +770,11 @@ def inplane_symmetry_operations(
     fixed = extract_fixatoms_indices(reactant)
     cache_key = (
         slab_numbers.tobytes(),
-        np.round(slab_pos, 6).tobytes(),
-        np.round(cell, 6).tobytes(),
+        (np.round(slab_pos, 6) + 0.0).tobytes(),
+        (np.round(cell, 6) + 0.0).tobytes(),
         pbc_mic.tobytes(),
         tuple(sorted(fixed)),
-        np.round(center, 6).tobytes(),
+        (np.round(center, 6) + 0.0).tobytes(),
     )
     cached_ops = _INPLANE_SYM_CACHE.get(cache_key)
     if cached_ops is not None:
@@ -702,8 +788,6 @@ def inplane_symmetry_operations(
         <= _SYMMETRY_SAME_LAYER_TOL_A
     )
     same_z_targets = slab_pos[same_layer_mask]
-    if len(same_z_targets) == 0:
-        same_z_targets = slab_pos[slab_numbers == ref_z]
     for rot in candidates:
         if not allow_sublattice_shifts:
             if not np.allclose(
@@ -868,8 +952,12 @@ def bond_set(
 ) -> frozenset[tuple[int, int]]:
     """Mobile–mobile covalent pairs (MIC), indices at or above ``n_slab``."""
     n_slab_i = max(0, int(n_slab))
-    edges = _bond_edge_set(atoms, connectivity_factor, use_mic=True)
-    return frozenset(e for e in edges if e[0] >= n_slab_i and e[1] >= n_slab_i)
+    if len(atoms) - n_slab_i < 2:
+        return frozenset()
+    if n_slab_i > 0:
+        edges = _bond_edge_set(atoms[n_slab_i:], connectivity_factor, use_mic=True)
+        return frozenset((i + n_slab_i, j + n_slab_i) for i, j in edges)
+    return frozenset(_bond_edge_set(atoms, connectivity_factor, use_mic=True))
 
 
 def classify_band(

@@ -16,7 +16,6 @@ from scgo.ase_ga_patches.mutations._geometry import (
     _closest_atom_pair,
     _filter_unique_tags,
     _geometry_candidate_directions,
-    _mutation_steric_score,
     _pca_sorted_eigenvectors,
     _reanchor_positions_to_slab,
     center_positions_in_cell,
@@ -27,6 +26,7 @@ from scgo.ase_ga_patches.mutations._operator_base import (
     MutationOperator,
     _prepare_unwrapped_mobile,
 )
+from scgo.initialization.steric_scoring import steric_deficit_two_sets
 from scgo.system_types import SystemType
 from scgo.utils.geometry_math import (
     append_unique_unit_vector as _append_unique_unit_vector,
@@ -349,6 +349,10 @@ class RotationalMutation(MutationOperator):
             unit_centers, center, slab, self.rng, n_normals
         )
         ctx = _MutationContext.from_operator(self, slab, work)
+        slab_pos = slab.get_positions() if len(slab) > 0 else None
+        slab_nums = slab.numbers if len(slab) > 0 else None
+        slab_cell = slab.get_cell() if len(slab) > 0 else None
+        slab_pbc = slab.get_pbc() if len(slab) > 0 else None
         self.last_attempt_count = 0
         best_slab: tuple[float, np.ndarray] | None = None
         all_indices = np.arange(len(positions), dtype=int)
@@ -361,7 +365,13 @@ class RotationalMutation(MutationOperator):
             core = np.setdiff1d(all_indices, cap, assume_unique=False)
             if core.size == 0 or (len(slab) == 0 and core.size <= 1):
                 continue
-            core_index, _ = _closest_atom_pair(positions[core], positions[cap])
+            core_index, _ = _closest_atom_pair(
+                positions[core],
+                positions[cap],
+                cell=work.cell,
+                pbc=work.pbc,
+                use_mic=ctx.use_mic,
+            )
             pivot = positions[int(core[core_index])]
             for angle in angles:
                 newpos = self._twist_cap(
@@ -384,9 +394,24 @@ class RotationalMutation(MutationOperator):
                     trial = work.copy()
                     trial.set_positions(trial_pos, apply_constraint=False)
                     return ctx.assemble_offspring(trial)
-                if status != "slab_clash" or not self._policy.uses_surface:
+                if (
+                    status != "slab_clash"
+                    or not self._policy.uses_surface
+                    or slab_pos is None
+                    or slab_nums is None
+                ):
                     continue
-                score = _mutation_steric_score(trial_pos, numbers, slab, self.blmin)
+                score = float(
+                    steric_deficit_two_sets(
+                        trial_pos,
+                        numbers,
+                        slab_pos,
+                        slab_nums,
+                        self.blmin,
+                        cell=slab_cell,
+                        pbc=slab_pbc,
+                    )[0]
+                )
                 if best_slab is None or score < best_slab[0]:
                     best_slab = (score, trial_pos.copy())
 
@@ -462,6 +487,9 @@ class RotationalMutation(MutationOperator):
             return None
 
         slab_pos = slab.get_positions() if len(slab) > 0 else None
+        slab_nums = slab.numbers if len(slab) > 0 else None
+        slab_cell = slab.get_cell() if len(slab) > 0 else None
+        slab_pbc = slab.get_pbc() if len(slab) > 0 else None
         use_mic_rot = bool(self._policy.uses_surface) and bool(np.any(mutant.pbc))
         cell = mutant.get_cell()
         pbc = mutant.get_pbc()
@@ -498,8 +526,23 @@ class RotationalMutation(MutationOperator):
             if status == "accepted":
                 mutant.set_positions(newpos, apply_constraint=False)
                 return ctx.assemble_offspring(mutant, center_gas=True)
-            if status == "slab_clash" and self._policy.uses_surface:
-                score = _mutation_steric_score(newpos, numbers, slab, self.blmin)
+            if (
+                status == "slab_clash"
+                and self._policy.uses_surface
+                and slab_pos is not None
+                and slab_nums is not None
+            ):
+                score = float(
+                    steric_deficit_two_sets(
+                        newpos,
+                        numbers,
+                        slab_pos,
+                        slab_nums,
+                        self.blmin,
+                        cell=slab_cell,
+                        pbc=slab_pbc,
+                    )[0]
+                )
                 if best_slab is None or score < best_slab[0]:
                     best_slab = (score, newpos.copy())
 

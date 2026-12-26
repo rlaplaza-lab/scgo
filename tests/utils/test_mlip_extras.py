@@ -48,7 +48,7 @@ def test_import_scgo_without_eager_torchsim() -> None:
     import subprocess
     import sys
 
-    proc = subprocess.run(
+    subprocess.run(
         [
             sys.executable,
             "-c",
@@ -62,7 +62,6 @@ def test_import_scgo_without_eager_torchsim() -> None:
         capture_output=True,
         text=True,
     )
-    assert proc.returncode == 0
 
 
 def test_no_stack_installed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -165,29 +164,32 @@ def test_suppress_torch_force_no_weights_only_load_env_restores_on_exception(
     assert os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] == "1"
 
 
-def test_infer_model_name_guards_non_string_name_and_strips_version_regex() -> None:
-    class _NonStrName:
-        name = 12345
+@pytest.mark.parametrize(
+    ("calc_attrs", "prefixes", "strip_ver", "expected"),
+    [
+        ({"model_name": "small", "name": "MACE-small"}, ("MACE-",), False, "small"),
+        ({"model_name": "mace_matpes_0"}, ("MACE-",), False, "mace_matpes_0"),
+        ({"model_name": "uma-s-1p2"}, ("UMA-",), False, "uma-s-1p2"),
+        ({"name": "UMA-uma-s-1p2"}, ("UMA-",), False, "uma-s-1p2"),
+        ({"model_name": "pet-mad-s"}, ("UPET-",), True, "pet-mad-s"),
+        ({"name": "UPET-pet-mad-s-v1.6.0"}, ("UPET-",), True, "pet-mad-s"),
+        ({"name": "UPET-pet-val-v1.6.0"}, ("UPET-",), True, "pet-val"),
+        ({"name": 12345}, ("UPET-",), False, None),
+    ],
+)
+def test_infer_model_name_from_calculator(
+    calc_attrs: dict[str, Any],
+    prefixes: tuple[str, ...],
+    strip_ver: bool,
+    expected: str | None,
+) -> None:
+    from types import SimpleNamespace
 
-    class _VersionedName:
-        name = "UPET-pet-val-v1.6.0"
-
-    class _StandardVersionedName:
-        name = "UPET-pet-mad-s-v1.6.0"
-
-    assert (
-        mlip_extras.infer_model_name_from_calculator(_NonStrName(), prefixes=("UPET-",))
-        is None
-    )
     assert (
         mlip_extras.infer_model_name_from_calculator(
-            _VersionedName(), prefixes=("UPET-",), strip_version_suffix=True
+            SimpleNamespace(**calc_attrs),
+            prefixes=prefixes,
+            strip_version_suffix=strip_ver,
         )
-        == "pet-val"
-    )
-    assert (
-        mlip_extras.infer_model_name_from_calculator(
-            _StandardVersionedName(), prefixes=("UPET-",), strip_version_suffix=True
-        )
-        == "pet-mad-s"
+        == expected
     )

@@ -174,12 +174,20 @@ def test_rotation_matrix_a_to_b_general_parallel_antiparallel_and_zero() -> None
     # Parallel -> identity
     assert np.allclose(rotation_matrix_a_to_b(a, 5.0 * a), np.eye(3), atol=1e-12)
 
-    # Antiparallel (180 degrees) including along x-axis
-    for vec in (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])):
-        r180 = rotation_matrix_a_to_b(vec, -vec)
-        assert np.allclose(r180.T @ r180, np.eye(3), atol=1e-12)
-        assert pytest.approx(1.0) == float(np.linalg.det(r180))
-        assert np.allclose(r180 @ vec, -vec, atol=1e-12)
+    # Antiparallel (180 degrees) including along x/z/diagonal + random pairs
+    rng = np.random.default_rng(314)
+    pairs = [
+        (np.array([1.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
+        (np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, -1.0])),
+        (np.array([0.6, 0.8, 0.0]), np.array([-0.6, -0.8, 0.0])),
+    ] + [(rng.standard_normal(3), rng.standard_normal(3)) for _ in range(10)]
+    for u, v in pairs:
+        rot = rotation_matrix_a_to_b(u, v)
+        assert np.allclose(rot.T @ rot, np.eye(3), atol=1e-12)
+        assert float(np.linalg.det(rot)) == pytest.approx(1.0, abs=1e-12)
+        assert np.allclose(
+            rot @ (u / np.linalg.norm(u)), v / np.linalg.norm(v), atol=1e-12
+        )
 
     # Zero vector -> identity
     assert np.allclose(rotation_matrix_a_to_b(np.zeros(3), b), np.eye(3))
@@ -421,29 +429,6 @@ def test_hybrid_prim_mst_matches_scipy_for_small_and_large_graphs() -> None:
         assert b_cond == pytest.approx(ref_bottleneck, rel=1e-11, abs=1e-11)
         assert sum(w for _, _, w in edges_mat) == pytest.approx(ref_total, rel=1e-11)
         assert sum(w for _, _, w in edges_cond) == pytest.approx(ref_total, rel=1e-11)
-
-
-def test_scalar_rotation_matrix_a_to_b_edge_cases() -> None:
-    """Scalar rotation_matrix_a_to_b handles general, parallel, and 180-deg vectors."""
-    rng = np.random.default_rng(314)
-    pairs = [
-        (np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])),
-        (np.array([1.0, 0.0, 0.0]), np.array([-1.0, 0.0, 0.0])),
-        (np.array([0.0, 0.0, 1.0]), np.array([0.0, 0.0, -1.0])),
-        (np.array([0.6, 0.8, 0.0]), np.array([-0.6, -0.8, 0.0])),
-    ]
-    for _ in range(15):
-        a = rng.standard_normal(3)
-        b = rng.standard_normal(3)
-        pairs.append((a, b))
-    for a, b in pairs:
-        rot = rotation_matrix_a_to_b(a, b)
-        assert rot.shape == (3, 3)
-        np.testing.assert_allclose(rot @ rot.T, np.eye(3), atol=1e-12)
-        assert float(np.linalg.det(rot)) == pytest.approx(1.0, abs=1e-12)
-        ua = a / np.linalg.norm(a)
-        ub = b / np.linalg.norm(b)
-        np.testing.assert_allclose(rot @ ua, ub, atol=1e-12)
 
 
 def test_geometry_math_scalar_pbc_and_triclinic_2d_altitude() -> None:

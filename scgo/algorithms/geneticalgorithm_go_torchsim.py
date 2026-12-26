@@ -38,7 +38,6 @@ from scgo.algorithms.ga_cpu_gpu_pipeline import (
     GpuRelaxResult,
     GpuRelaxWorker,
     relaxer_supports_cpu_gpu_pipeline,
-    resolve_pipeline_chunk,
     run_double_buffered_with_worker,
 )
 from scgo.algorithms.ga_operators import (
@@ -67,6 +66,7 @@ from scgo.algorithms.search_context import (
     resolve_auto_relax_budget,
     resolve_exact_point_group,
     resolve_run_uniqueness_comparator,
+    resolve_validation_n_slab_deposit,
     select_population_class,
     setup_diversity_scorer,
     sort_minima_by_fitness,
@@ -158,7 +158,6 @@ from scgo.system_types import (
     NormalizedConnectivityFactor,
     StructureValidationPolicy,
     SystemType,
-    get_system_policy,
     resolve_physical_mic,
     resolve_search_mobile_composition,
     resolve_structure_mic,
@@ -177,6 +176,7 @@ from scgo.utils.fitness_strategies import (
 from scgo.utils.geometric_prefilter import (
     fails_fast_geometric_prefilter,
 )
+from scgo.utils.geometry_math import unwrap_connected_pbc
 from scgo.utils.helpers import resolve_energy_tolerance
 from scgo.utils.logging import (
     drain_inductor_filelock_summary,
@@ -439,6 +439,9 @@ def _load_offspring_worker_state(ctx: OffspringBuildContext) -> None:
     _OFFSPRING_WORKER_STATE["pairing"] = pairing
     _OFFSPRING_WORKER_STATE["operators"] = copy.deepcopy(ctx.operators_list)
     _OFFSPRING_WORKER_STATE["name_map"] = dict(ctx.name_map)
+    _OFFSPRING_WORKER_STATE["index_to_name"] = {
+        idx: name for name, idx in ctx.name_map.items()
+    }
     _OFFSPRING_WORKER_STATE.pop("mutation_weights", None)
     # The full static context is retained so per-job payloads (which only carry
     # the dynamic adaptive_config / mutation probability / epoch) can resolve
@@ -554,7 +557,10 @@ def _build_offspring_worker(
     if expl_p is not None and isinstance(structural, DualCutAndSplicePairing):
         structural.exploratory_probability = float(expl_p)
     operator_setup_s = perf_counter() - setup_t0
-    index_to_name = {idx: name for name, idx in name_map.items()}
+    index_to_name = _OFFSPRING_WORKER_STATE.get("index_to_name")
+    if index_to_name is None:
+        index_to_name = {idx: name for name, idx in name_map.items()}
+        _OFFSPRING_WORKER_STATE["index_to_name"] = index_to_name
     mutation_trials: list[str] = []
     mutation_operator: str | None = None
 
@@ -921,9 +927,12 @@ def _build_ga_write_context(
         adsorbate_definition=adsorbate_definition,
         adsorbate_fragment_templates=adsorbate_fragment_templates,
     )
+    n_slab_deposit = resolve_validation_n_slab_deposit(
+        system_type, surface_config=surface_config, n_fixed=n_frozen_prefix
+    )
     eff_validation = (
-        replace(validation, n_slab_deposit=n_frozen_prefix)
-        if get_system_policy(system_type).slab_is_search_target
+        replace(validation, n_slab_deposit=n_slab_deposit)
+        if n_slab_deposit is not None
         else validation
     )
     return GAWriteContext(
@@ -944,6 +953,36 @@ def _build_ga_write_context(
         fitness_strategy=fitness_strategy,
         diversity_scorer=diversity_scorer,
     )
+
+
+def _compute_adsorbate_bond_pairs(
+    atoms: Atoms,
+    *,
+    n_slab: int,
+    adsorbate_definition: AdsorbateDefinition | None,
+) -> list[list[int]]:
+    """Compute rank-reduced adsorbate FixBondLengths index pairs without copying ``atoms``."""
+    if adsorbate_definition is None:
+        return []
+    raw_lengths = adsorbate_definition.effective_fragment_lengths
+    if not raw_lengths:
+        return []
+    fragment_lengths = parse_positive_fragment_lengths(raw_lengths)
+    cursor = int(n_slab) + len(adsorbate_definition.core_symbols)
+    if cursor + sum(fragment_lengths) != len(atoms):
+        return []
+    positions = atoms.get_positions()
+    cell = atoms.get_cell()
+    pbc = atoms.get_pbc()
+    pairs: list[list[int]] = []
+    for frag_len in fragment_lengths:
+        frag_pos = unwrap_connected_pbc(
+            positions[cursor : cursor + frag_len], cell, pbc
+        )
+        for a, b in _independent_distance_pairs_for_fragment(frag_pos, cursor):
+            pairs.append([int(min(a, b)), int(max(a, b))])
+        cursor += frag_len
+    return pairs
 
 
 def _write_relaxed_candidate(
@@ -1057,19 +1096,11 @@ def _write_relaxed_candidate(
         if ctx.static_fix_bond_lengths_pairs is not None:
             fix_bond_lengths_pairs = ctx.static_fix_bond_lengths_pairs
         elif ctx.freeze_adsorbate_internal_geometry:
-            derived = prepare_atoms_for_local_relax(
+            fix_bond_lengths_pairs = _compute_adsorbate_bond_pairs(
                 original,
-                surface_mode=ctx.surface_mode,
-                surface_config=ctx.surface_config,
-                n_slab=ctx.n_slab,
-                freeze_adsorbate_internal_geometry=ctx.freeze_adsorbate_internal_geometry,
-                freeze_core_geometry=ctx.freeze_core_geometry,
+                n_slab=(ctx.n_slab if ctx.surface_mode else 0),
                 adsorbate_definition=ctx.adsorbate_definition,
-                adsorbate_fragment_templates=ctx.adsorbate_fragment_templates,
             )
-            fix_bond_lengths_pairs = extract_constraint_index_lists(derived)[
-                "fix_bond_lengths_pairs"
-            ]
     extra: dict[str, Any] = {
         **ctx.static_metadata_extras,
         "fix_atoms_indices_json": [int(i) for i in fix_atoms_indices],
@@ -1135,32 +1166,34 @@ def _read_candidate_batch(
     """
     with da.c:
         excluded_gaids: set[int] = set()
-        for flag in ("relaxed", "queued", "extinct"):
-            for r in da.c.select(**{flag: 1, **_META_COLS}):
-                gaid = getattr(r, "gaid", None)
-                if gaid is not None:
-                    excluded_gaids.add(int(gaid))
-
         rows_by_gaid: dict[int, list] = {}
-        for r in da.c.select(relaxed=0, **_META_COLS):
-            gaid = getattr(r, "gaid", None)
+        for r in da.c.select(**_META_COLS):
+            kvp = getattr(r, "key_value_pairs", None)
+            if isinstance(kvp, dict):
+                gaid = kvp.get("gaid")
+                relaxed = kvp.get("relaxed")
+                queued = kvp.get("queued")
+                extinct = kvp.get("extinct")
+                row_rid = kvp.get("run_id")
+            else:
+                gaid = getattr(r, "gaid", None)
+                relaxed = getattr(r, "relaxed", None)
+                queued = getattr(r, "queued", None)
+                extinct = getattr(r, "extinct", None)
+                row_rid = getattr(r, "run_id", None)
             if gaid is None:
                 continue
-            if run_id is not None:
-                kvp = getattr(r, "key_value_pairs", None)
-                row_rid = (
-                    kvp.get("run_id")
-                    if isinstance(kvp, dict)
-                    else getattr(r, "run_id", None)
-                )
-                if row_rid != run_id:
-                    continue
             gaid_i = int(gaid)
-            if gaid_i in excluded_gaids:
+            if relaxed == 1 or queued == 1 or extinct == 1:
+                excluded_gaids.add(gaid_i)
+                continue
+            if relaxed != 0:
+                continue
+            if run_id is not None and row_rid != run_id:
                 continue
             rows_by_gaid.setdefault(gaid_i, []).append(r)
 
-        all_gaids = sorted(rows_by_gaid.keys())
+        all_gaids = sorted(g for g in rows_by_gaid if g not in excluded_gaids)
         gaids = all_gaids if to_take is None else all_gaids[:to_take]
         out: list[Atoms] = []
         for gaid in gaids:
@@ -2279,8 +2312,11 @@ def ga_go(
         )
 
     expected_max_atoms = (n_to_optimize + n_fixed) * population_size
-    if policy.slab_is_search_target:
-        validation = replace(validation, n_slab_deposit=n_fixed)
+    n_slab_deposit = resolve_validation_n_slab_deposit(
+        system_type, surface_config=surface_config, n_fixed=n_fixed
+    )
+    if n_slab_deposit is not None:
+        validation = replace(validation, n_slab_deposit=n_slab_deposit)
 
     exact_pg = resolve_exact_point_group(system_type, target_point_group)
     caller_supplied_relaxer = relaxer is not None
@@ -2301,7 +2337,7 @@ def ga_go(
                 force_tol=fmax,
                 max_steps=niter_local_relaxation,
                 surface_mode=surface_mode,
-                n_slab=n_fixed,
+                n_slab=n_slab,
                 target_point_group=exact_pg,
                 symmetry_tol=symmetry_tol,
                 adsorbate_definition=adsorbate_definition,
@@ -2458,7 +2494,7 @@ def ga_go(
                 preserve_frame=freeze_core_geometry,
                 exact_pg=exact_pg,
                 symmetry_tol=symmetry_tol,
-                n_slab=n_fixed,
+                n_slab=n_slab,
                 adsorbate_definition=adsorbate_definition,
                 surface_mode=surface_mode,
             )
@@ -2490,11 +2526,7 @@ def ga_go(
         )
 
         t0_batch_build = perf_counter()
-        if surface_mode:
-            if surface_config is None or slab_ref is None:
-                raise SCGOValidationError(
-                    "surface_mode requires both surface_config and slab_ref."
-                )
+        if surface_mode and surface_config is not None:
             if policy.slab_is_search_target and not policy.has_adsorbate:
                 start_generator: Any = SurfaceSlabStartGenerator(
                     slab_ref,
@@ -2812,7 +2844,6 @@ def ga_go(
         best_value = None  # Energy for low_energy, fitness for others
         last_diversity_epoch = int(getattr(population, "_diversity_epoch", 0))
         generations_without_improvement = 0
-        unrelaxed_drained = True
         recent_acceptance_ratios: list[float] = []
         operator_credit: dict[str, dict[str, float | int]] | None = (
             {} if use_adaptive_mutations else None
@@ -2951,7 +2982,7 @@ def ga_go(
             offspring_queue_s = 0.0
             gen_pipeline_overlapped_s = 0.0
 
-            if gpu_relax_worker is not None:
+            if gpu_relax_worker is not None and batch_size is not None:
                 hooks = _PipelineGenerationHooks(
                     wave_state=wave_state,
                     population=population,
@@ -2962,7 +2993,7 @@ def ga_go(
                     offspring_executor=offspring_executor,
                     generation=generation,
                     profile_counters=profile_counters,
-                    wave_target=resolve_pipeline_chunk(n_offspring, batch_size),
+                    wave_target=max(1, min(n_offspring, int(batch_size))),
                     relaxer=active_relaxer,
                     profile_timings=profile_timings,
                     commit_kwargs=relax_commit_kwargs,
@@ -2989,7 +3020,11 @@ def ga_go(
                 ineligible_count = hooks.ineligible_count
                 ineligible_reasons = hooks.ineligible_reasons
                 if eligible_count + ineligible_count != wave_state.created:
-                    unrelaxed_drained = False
+                    raise SCGORuntimeError(
+                        f"Generation {generation} pipeline accounting mismatch: "
+                        f"{eligible_count} eligible + {ineligible_count} ineligible "
+                        f"!= {wave_state.created} created offspring"
+                    )
                 accumulate_timing(
                     profile_timings, "relax_batch_s", float(pipe_timings["relax_s"])
                 )
@@ -3036,7 +3071,6 @@ def ga_go(
                     )
                 )
                 relax_call_wall_s = perf_counter() - t0_relax_call
-                unrelaxed_drained = True
 
             created = wave_state.created
             attempts = wave_state.attempts
@@ -3219,21 +3253,6 @@ def ga_go(
                         verbosity=verbosity,
                     )
                     break
-
-        if not unrelaxed_drained:
-            flush_eligible, _flush_ineligible, _flush_reasons = (
-                _relax_unrelaxed_candidates(
-                    da,
-                    active_relaxer,
-                    population=population,
-                    max_batch=batch_size,
-                    profiling=profile_timings,
-                    counters=profile_counters,
-                    **relax_commit_kwargs,
-                )
-            )
-            if flush_eligible > 0:
-                profile_counters["offspring_relaxed"] += int(flush_eligible)
 
         all_minima = collect_run_minima(
             da,

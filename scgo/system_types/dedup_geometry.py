@@ -94,26 +94,14 @@ class ResolvedUniquenessGeometry:
 
 def _mobile_support_indices(config: SurfaceSystemConfig) -> tuple[int, ...]:
     """Indices of relaxable support atoms, mirroring ``attach_slab_constraints``."""
-    slab = config.slab
-    n_slab = len(slab)
-    positions = np.asarray(slab.get_positions())
-    axis = int(config.surface_normal_axis)
-
-    if (
-        config.n_relax_top_slab_layers is None
-        and config.n_fix_bottom_slab_layers is None
-    ):
-        # fix_all_slab_atoms=False without a layer policy freezes nothing.
-        mobile = set(range(n_slab))
-    else:
-        _fixed, mobile = resolve_slab_mobile_or_fixed_indices(
-            positions,
-            axis,
-            n_relax_top_slab_layers=config.n_relax_top_slab_layers,
-            n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
-            threshold=config.layer_cluster_threshold_ang,
-        )
-
+    _fixed, mobile = resolve_slab_mobile_or_fixed_indices(
+        np.asarray(config.slab.get_positions()),
+        int(config.surface_normal_axis),
+        n_relax_top_slab_layers=config.n_relax_top_slab_layers,
+        n_fix_bottom_slab_layers=config.n_fix_bottom_slab_layers,
+        threshold=config.layer_cluster_threshold_ang,
+        allow_all_mobile=True,
+    )
     return tuple(sorted(int(i) for i in mobile))
 
 
@@ -175,8 +163,6 @@ def _frozen_registry_support_indices(config: SurfaceSystemConfig) -> tuple[int, 
         n_relax_top_slab_layers=2,
         threshold=config.layer_cluster_threshold_ang,
     )
-    if not top_two:
-        return tuple(range(n_slab))
     return tuple(sorted(int(i) for i in top_two))
 
 
@@ -374,18 +360,11 @@ def _slab_target_ranges(
             f"layout (n_slab={n_slab}, n_ads={n_ads}, n_atoms={n_atoms})."
         )
 
-    ranges: list[tuple[str, tuple[int, ...]]] = []
-    if partition.n_fixed < n_slab:
-        # Slab-as-search-target DB structures are always stored in canonical
-        # [fixed][mobile_slab][adsorbates] order via prepare_slab_search_surface_config,
-        # even when callers pass the original unreordered surface_config here.
-        ranges.append(("mobile_slab", tuple(range(partition.n_fixed, n_slab))))
+    ranges: list[tuple[str, tuple[int, ...]]] = [
+        ("mobile_slab", tuple(range(partition.n_fixed, n_slab)))
+    ]
     if n_ads > 0:
         ranges.append(("adsorbate", tuple(range(n_slab, n_atoms))))
-    if not ranges:
-        raise SCGOValidationError(
-            f"system_type={system_type!r} resolved an empty uniqueness partition."
-        )
     return ranges
 
 

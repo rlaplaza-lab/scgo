@@ -14,7 +14,6 @@ from collections.abc import Callable, Iterable, Sequence
 from functools import lru_cache
 
 import numpy as np
-from ase import Atoms
 from ase.data import (
     atomic_numbers,
     chemical_symbols,
@@ -175,24 +174,6 @@ def build_blmin(
 def covalent_radii_array(symbols: Sequence[str]) -> np.ndarray:
     """Covalent radii (Å) for every symbol, in the same order."""
     return np.array([get_covalent_radius(s) for s in symbols], dtype=float)
-
-
-def cluster_passes_ga_blmin(
-    atoms: Atoms,
-    blmin_ratio: float,
-) -> bool:
-    """Return True if ``atoms`` satisfies ASE GA steric checks at ``blmin_ratio``."""
-    from scgo.ase_ga_patches._slab_clash import mobile_too_close_no_copy
-
-    numbers = atoms.get_atomic_numbers()
-    blmin = build_blmin_from_zs(numbers, ratio=blmin_ratio)
-    return not mobile_too_close_no_copy(
-        numbers,
-        atoms.get_positions(),
-        atoms.get_pbc(),
-        atoms.get_cell(),
-        blmin,
-    )
 
 
 def resolve_steric_floor(

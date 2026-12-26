@@ -17,7 +17,7 @@ from scgo.database import close_data_connection
 from scgo.database.helpers import setup_database
 from scgo.initialization import candidate_discovery
 from scgo.initialization.candidate_discovery import (
-    _find_smaller_candidates,
+    _discover_all_candidates,
     _load_db_candidates,
     _parse_composition_from_path,
     _path_relevance_status,
@@ -74,7 +74,9 @@ class TestSeedCandidateTruncation:
         )
         monkeypatch.setattr(candidate_discovery, "_MAX_CANDIDATES_PER_FORMULA", 2)
 
-        candidates = _find_smaller_candidates(["Pt", "Pt", "Pt"], db_path)
+        candidates, _ = _discover_all_candidates(
+            ["Pt", "Pt", "Pt"], db_path, include_exact=False
+        )
 
         assert "Pt2" in candidates
         energies = [energy for energy, _ in candidates["Pt2"]]
@@ -87,7 +89,9 @@ class TestSeedCandidateTruncation:
         """Discovery results come back in ascending energy order."""
         db_path = _write_discovery_db(tmp_path)
 
-        candidates = _find_smaller_candidates(["Pt", "Pt", "Pt"], db_path)
+        candidates, _ = _discover_all_candidates(
+            ["Pt", "Pt", "Pt"], db_path, include_exact=False
+        )
 
         energies = [energy for energy, _ in candidates["Pt2"]]
         assert energies == sorted(energies)
@@ -172,7 +176,9 @@ def test_db_candidate_cache_auto_invalidates_on_update(
     finally:
         close_data_connection(da)
 
-    seeds = _find_smaller_candidates(["Pt", "Pt", "Pt"], db_glob_pattern=str(db_path))
+    seeds, _ = _discover_all_candidates(
+        ["Pt", "Pt", "Pt"], db_glob_pattern=str(db_path), include_exact=False
+    )
     assert seeds == {}
 
     da2 = DataConnection(str(db_path))
@@ -191,8 +197,8 @@ def test_db_candidate_cache_auto_invalidates_on_update(
     now = time.time() + 2.0
     os.utime(db_path, (now, now))
 
-    seeds_after = _find_smaller_candidates(
-        ["Pt", "Pt", "Pt"], db_glob_pattern=str(db_path)
+    seeds_after, _ = _discover_all_candidates(
+        ["Pt", "Pt", "Pt"], db_glob_pattern=str(db_path), include_exact=False
     )
     assert "Pt2" in seeds_after
     assert len(seeds_after["Pt2"]) >= 1

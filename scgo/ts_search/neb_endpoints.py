@@ -16,7 +16,7 @@ from scgo.system_types import (
     get_system_policy,
     validate_structure_for_system_type,
 )
-from scgo.utils.helpers import copy_atoms
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.ts_runner_kwargs import NebRunConfig
 
 
@@ -132,6 +132,8 @@ def apply_endpoint_constraints_to_band(
     ``FixBondLengths`` are taken from ``react_ep`` rather than unpermuted
     ``prod_ep`` so frozen bond pairs stay attached to the aligned atoms.
     """
+    if len(images) < 2:
+        return
     react_constraints = list(react_ep.constraints)
     prod_constraints = list(prod_ep.constraints)
     if react_constraints:

@@ -10,8 +10,10 @@ from ase import Atoms
 from scgo.ase_ga_patches.mutations._context import _MutationContext
 from scgo.ase_ga_patches.mutations._geometry import (
     _NORM_EPS,
+    _get_slab_top_layer,
     _pca_sorted_eigenvectors,
     iter_budgeted_candidates,
+    moved_past_identity,
 )
 from scgo.ase_ga_patches.mutations._operator_base import (
     MutationOperator,
@@ -92,7 +94,11 @@ class InPlaneSlideMutation(MutationOperator):
 
         if len(slab) > 0:
             center_3d = np.mean(positions, axis=0)
-            raw_delta = center_3d - slab.get_positions()
+            top_layer = _get_slab_top_layer(slab, self.surface_normal_axis)
+            slab_ref_pos = (
+                top_layer[0] if top_layer is not None else slab.get_positions()
+            )
+            raw_delta = center_3d - slab_ref_pos
             if bool(np.any(slab.get_pbc())):
                 mic_delta, _ = find_mic_fast(raw_delta, slab.get_cell(), slab.get_pbc())
                 delta = mic_delta[:, in_plane]
@@ -227,6 +233,8 @@ class InPlaneSlideMutation(MutationOperator):
             new_pos[mask] += shift
             if can_lift:
                 new_pos = ctx.lift_clear_of_slab(new_pos, movable_mask=mask)
+            if not moved_past_identity(pos, new_pos, cell=cell, pbc=pbc):
+                return None
             accepted = ctx.accept_pos(new_pos, already_gathered=already_gathered)
             if accepted is None:
                 return None

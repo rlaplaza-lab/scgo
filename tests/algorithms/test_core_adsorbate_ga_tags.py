@@ -102,35 +102,29 @@ def test_adsorbate_partition_metadata_rejects_length_mismatch() -> None:
         )
 
 
-def test_create_ga_pairing_use_tags_for_two_block() -> None:
-    comp = ["Pt", "Pt", "O", "H"]
-    ads: AdsorbateDefinition = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H"],
-    )
-    at = Atoms(symbols=comp, positions=np.zeros((4, 3)), cell=[20, 20, 20], pbc=False)
-    p = create_ga_pairing(
-        at,
-        4,
-        np.random.default_rng(0),
-        system_type="gas_cluster_adsorbate",
-        composition=comp,
-        adsorbate_definition=ads,
-        exploratory_crossover_probability=0.0,
-    )
-    from scgo.symmetry.operators import FragmentThenStructuralPairing
-
-    assert isinstance(p, FragmentThenStructuralPairing)
-    structural = p.structural
-    assert isinstance(structural, CutAndSplicePairing)
-    assert structural.use_tags is True
-    assert structural.target_tags is None
-    assert structural.split_core_tag is True
-
-
 @pytest.mark.parametrize(
-    ("system_type", "comp", "ads", "n_mobile", "expect_split", "expect_targets"),
+    (
+        "system_type",
+        "comp",
+        "ads",
+        "n_mobile",
+        "use_slab",
+        "expect_split",
+        "expect_targets",
+    ),
     [
+        (
+            "gas_cluster_adsorbate",
+            ["Pt", "Pt", "O", "H"],
+            AdsorbateDefinition(
+                core_symbols=["Pt", "Pt"],
+                adsorbate_symbols=["O", "H"],
+            ),
+            4,
+            False,
+            True,
+            None,
+        ),
         (
             "surface_cluster_adsorbate",
             ["Ag", "Ag", "Ag", "Ag", "O"],
@@ -140,6 +134,7 @@ def test_create_ga_pairing_use_tags_for_two_block() -> None:
                 adsorbate_fragment_lengths=[1],
             ),
             5,
+            True,
             True,
             None,
         ),
@@ -152,28 +147,34 @@ def test_create_ga_pairing_use_tags_for_two_block() -> None:
                 adsorbate_fragment_lengths=[2],
             ),
             2,
+            True,
             False,
             [1],
         ),
     ],
 )
 def test_create_ga_pairing_split_core_by_system_type(
-    system_type, comp, ads, n_mobile, expect_split, expect_targets
+    system_type, comp, ads, n_mobile, use_slab, expect_split, expect_targets
 ) -> None:
-    slab = Atoms(
-        "C2",
-        positions=[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]],
-        cell=[20, 20, 20],
-        pbc=True,
+    slab = (
+        Atoms(
+            "C2",
+            positions=[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]],
+            cell=[20, 20, 20],
+            pbc=True,
+        )
+        if use_slab
+        else None
     )
     mobile = Atoms(
         symbols=comp,
         positions=np.zeros((n_mobile, 3)),
         cell=[20, 20, 20],
-        pbc=True,
+        pbc=use_slab,
     )
+    template = slab + mobile if slab is not None else mobile
     p = create_ga_pairing(
-        slab + mobile,
+        template,
         n_mobile,
         np.random.default_rng(0),
         system_type=system_type,
@@ -187,6 +188,7 @@ def test_create_ga_pairing_split_core_by_system_type(
     assert isinstance(p, FragmentThenStructuralPairing)
     structural = p.structural
     assert isinstance(structural, CutAndSplicePairing)
+    assert structural.use_tags is True
     assert structural.split_core_tag is expect_split
     assert structural.target_tags == expect_targets
 

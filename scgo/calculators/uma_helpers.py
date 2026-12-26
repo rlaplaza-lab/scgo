@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import itertools
 import threading
 from typing import Any
 
@@ -163,12 +164,13 @@ def validate_uma_task(model_name: str, task_name: str | None) -> None:
 
 def _uses_single_system_uma_inference_settings(calculator: object) -> bool:
     """True when ``calculator`` uses single-system Nitro/MOLE-merged inference settings."""
-    inf_settings = getattr(calculator, "inference_settings", None)
-    if inf_settings is None:
-        inner = getattr(calculator, "_inner", None)
-        inf_settings = getattr(inner, "inference_settings", None)
-    return (
-        inf_settings == "default" or getattr(inf_settings, "merge_mole", False) is True
+    candidates = [getattr(calculator, "inference_settings", None)]
+    inner = getattr(calculator, "_inner", None)
+    if inner is not None:
+        candidates.append(getattr(inner, "inference_settings", None))
+    return any(
+        s in ("default", "turbo") or getattr(s, "merge_mole", False) is True
+        for s in candidates
     )
 
 
@@ -309,7 +311,7 @@ def _ensure_fairchem_torchsim_pbc_compat_locked(fti: Any, torch: Any) -> bool:
             batched_dict["dataset"] = [task_str] * n_systems
         atomic_data_batch = fti.AtomicData.from_dict(batched_dict)
         natoms_list = n_atoms_per_system.tolist()
-        n_atoms_cumsum = torch.cumsum(n_atoms_per_system, dim=0).tolist()
+        n_atoms_cumsum = list(itertools.accumulate(natoms_list))
         slices: dict[str, list[int]] = {}
         cumsum: dict[str, list[int]] = {}
         cat_dims: dict[str, int] = {}

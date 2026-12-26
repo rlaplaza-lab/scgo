@@ -21,34 +21,64 @@ from scgo.utils.atomic_json import atomic_write_xyz
 from scgo.utils.helpers import prepare_atoms_for_xyz_export
 
 
-def test_xyz_file_export_round_trip(tmp_path, pt2_with_calc, pt3_with_calc):
-    """SCGO XYZ export writes readable extended-XYZ preserving symbols, geometry, and tags."""
-    atoms2 = pt2_with_calc.copy()
-    set_tags(
-        atoms2,
-        raw_score=-10.0,
-        run_id="run_20250124_143022_123456",
-        optimizer="bh",
-    )
-    xyz2 = tmp_path / "test_pt2.xyz"
-    atomic_write_xyz(str(xyz2), prepare_atoms_for_xyz_export(atoms2))
-    read2 = read(str(xyz2))
-    assert len(read2) == 2
-    assert read2.get_chemical_symbols() == ["Pt", "Pt"]
-    assert np.allclose(read2.get_positions(), atoms2.get_positions())
-    assert float(get_tag(read2, "raw_score")) == pytest.approx(-10.0)
-    assert get_tag(read2, "run_id") == "run_20250124_143022_123456"
-    assert get_tag(read2, "optimizer") == "bh"
+@pytest.mark.parametrize(
+    ("symbols", "tags", "positions"),
+    [
+        pytest.param(["Pt"], {}, None, id="pt1"),
+        pytest.param(
+            ["Pt", "Pt"],
+            {
+                "raw_score": -10.0,
+                "run_id": "run_20250124_143022_123456",
+                "optimizer": "bh",
+            },
+            [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]],
+            id="pt2_tagged",
+        ),
+        pytest.param(
+            ["Pt", "Pt", "Pt"],
+            {"raw_score": -15.5},
+            [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.165, 0.0]],
+            id="pt3_scored",
+        ),
+        pytest.param(["Pt"] * 4, {}, None, id="pt4"),
+        pytest.param(["Pt"] * 5, {}, None, id="pt5"),
+        pytest.param(
+            ["Au", "Au", "Pt", "Pt"],
+            {"raw_score": -20.0},
+            None,
+            id="au2pt2_bimetallic",
+        ),
+    ],
+)
+def test_xyz_file_export_round_trip(tmp_path, rng, symbols, tags, positions):
+    """SCGO XYZ export writes UTF-8 extended-XYZ preserving symbols, coordinates, and tags."""
+    if positions is not None:
+        atoms = Atoms(symbols=symbols, positions=positions)
+    else:
+        atoms = create_initial_cluster(symbols, rng=rng)
+    atoms.calc = EMT()
+    if tags:
+        set_tags(atoms, **tags)
 
-    atoms3 = pt3_with_calc.copy()
-    set_tags(atoms3, raw_score=-15.5)
-    xyz3 = tmp_path / "test_pt3.xyz"
-    atomic_write_xyz(str(xyz3), prepare_atoms_for_xyz_export(atoms3))
-    read3 = read(str(xyz3))
-    assert len(read3) == 3
-    assert read3.get_chemical_symbols() == ["Pt", "Pt", "Pt"]
-    assert np.allclose(read3.get_positions(), atoms3.get_positions())
-    assert float(get_tag(read3, "raw_score")) == pytest.approx(-15.5)
+    xyz_path = tmp_path / "export.xyz"
+    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
+
+    content = xyz_path.read_text(encoding="utf-8")
+    assert str(len(symbols)) in content.splitlines()[0]
+
+    loaded = read(str(xyz_path))
+    assert len(loaded) == len(symbols)
+    assert loaded.get_chemical_symbols() == symbols
+    loaded_pos = loaded.get_positions()
+    assert np.all(np.isfinite(loaded_pos))
+    assert np.allclose(loaded_pos, atoms.get_positions())
+    for key, expected in tags.items():
+        got = get_tag(loaded, key)
+        if isinstance(expected, float):
+            assert float(got) == pytest.approx(expected)
+        else:
+            assert got == expected
 
 
 def test_bh_run_trials_directory_files_and_db_output(tmp_path, rng):
@@ -148,79 +178,6 @@ def test_ga_database_file_creation(tmp_path, rng):
     # Check population log file
     pop_log_path = os.path.join(run_dir, "population.log")
     assert os.path.exists(pop_log_path)
-
-
-@pytest.mark.parametrize("n_atoms", [1, 2, 3, 4, 5])
-def test_xyz_file_atom_count_validation(tmp_path, rng, n_atoms):
-    """Test that XYZ files contain correct number of atoms."""
-    comp = ["Pt"] * n_atoms
-    atoms = create_initial_cluster(comp, rng=rng)
-    atoms.calc = EMT()
-
-    xyz_path = tmp_path / f"test_{n_atoms}.xyz"
-    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    # Read back and verify atom count
-    read_atoms = read(str(xyz_path))
-    assert len(read_atoms) == n_atoms
-    assert read_atoms.get_chemical_symbols() == ["Pt"] * n_atoms
-
-
-def test_xyz_file_coordinate_validation(tmp_path, pt3_with_calc):
-    """Test that XYZ files contain reasonable coordinates."""
-    atoms = pt3_with_calc.copy()
-
-    xyz_path = tmp_path / "test_coords.xyz"
-    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    # Read back and verify coordinates
-    read_atoms = read(str(xyz_path))
-    positions = read_atoms.get_positions()
-
-    # Check that coordinates are reasonable
-    assert np.all(np.isfinite(positions))  # No NaN or Inf
-    assert np.all(positions > -100)  # Not too negative
-    assert np.all(positions < 100)  # Not too large
-
-    # Check that original positions are preserved
-    assert np.allclose(positions, atoms.get_positions())
-
-
-def test_xyz_file_with_bimetallic_clusters(tmp_path, au2pt2_atoms):
-    """Test XYZ file generation for bimetallic clusters."""
-    atoms = au2pt2_atoms.copy()
-    atoms.calc = EMT()
-    from scgo.metadata.atoms import set_tags
-
-    set_tags(atoms, raw_score=-20.0)
-
-    xyz_path = tmp_path / "test_bimetallic.xyz"
-    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    # Read back and verify
-    read_atoms = read(str(xyz_path))
-    assert len(read_atoms) == 4
-    assert set(read_atoms.get_chemical_symbols()) == {"Au", "Pt"}
-    assert read_atoms.get_chemical_symbols().count("Au") == 2
-    assert read_atoms.get_chemical_symbols().count("Pt") == 2
-
-
-def test_xyz_file_encoding(tmp_path):
-    """Test that XYZ files are written with correct encoding."""
-    atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-    atoms.calc = EMT()
-    from scgo.metadata.atoms import set_tags
-
-    set_tags(atoms, raw_score=-10.0)
-
-    xyz_path = tmp_path / "test_encoding.xyz"
-    atomic_write_xyz(str(xyz_path), prepare_atoms_for_xyz_export(atoms))
-
-    # Verify file can be read with UTF-8 encoding
-    with open(xyz_path, encoding="utf-8") as f:
-        content = f.read()
-        assert "Pt" in content
-        assert "2" in content  # Number of atoms
 
 
 def test_empty_results_handling(tmp_path, rng, monkeypatch):

@@ -851,9 +851,11 @@ def test_fragment_exchange_preserves_target_pg(
     assert len(children) >= SYMMETRY_FRAGMENT_EXCHANGE_MIN_SUCCESS, (
         f"{case.label}: only {len(children)}/12 fragment exchanges succeeded"
     )
-    if len(children) >= 2:
-        child_pairs = pairwise_kabsch_rmsd(children)
-        assert float(np.mean(child_pairs)) >= 0.02 or parent_sep < 0.5
+    child_pairs = pairwise_kabsch_rmsd(children)
+    assert float(np.mean(child_pairs)) >= 0.02, (
+        f"{case.label}: fragment exchange children collapsed "
+        f"(mean child↔child {np.mean(child_pairs):.4f} Å)"
+    )
 
 
 @pytest.mark.parametrize(
@@ -896,12 +898,11 @@ def test_fragment_mutation_preserves_target_pg(
         f"{case.label}: only {len(children)}/16 fragment mutations succeeded"
     )
     assert float(np.mean(parent_rmsds)) >= SYMMETRY_FRAGMENT_MUTATION_PARENT_RMSD_MIN
-    if len(children) >= 2:
-        child_pairs = pairwise_kabsch_rmsd(children)
-        assert float(np.mean(child_pairs)) >= 0.05, (
-            f"{case.label}: fragment mutants collapsed "
-            f"(mean child↔child {np.mean(child_pairs):.4f} Å)"
-        )
+    child_pairs = pairwise_kabsch_rmsd(children)
+    assert float(np.mean(child_pairs)) >= 0.05, (
+        f"{case.label}: fragment mutants collapsed "
+        f"(mean child↔child {np.mean(child_pairs):.4f} Å)"
+    )
 
 
 def test_operator_mutation_rejects_when_target_set(rng: Generator) -> None:
@@ -2126,7 +2127,8 @@ def test_pairing_missing_confid_linalg_error_and_symmetry_edge_cases(
         blmin={(78, 78): 1.5},
         rng=np.random.default_rng(0),
     )
-    _child, desc = pairing.get_new_individual([p1, p2])
+    child, desc = pairing.get_new_individual([p1, p2])
+    assert child is not None
     assert "pairing:" in desc
 
     # _principal_axes survives LinAlgError
@@ -2238,6 +2240,7 @@ def test_mutate_core_fragment_homotop_swap_d2h_and_c2v_pt2au2() -> None:
     )
     assert out_d2h is not None
     assert analyze_cluster_symmetry(out_d2h, tol=0.05).point_group == "D2h"
+    assert not np.allclose(out_d2h.get_positions(), d2h.get_positions())
     assert float(np.min(out_d2h.get_all_distances(mic=False) + np.eye(4) * 99.0)) > 1.5
 
     # C2v kite/trapezoid: Pt2 at z=0, Au2 at z=2.3
@@ -2256,6 +2259,7 @@ def test_mutate_core_fragment_homotop_swap_d2h_and_c2v_pt2au2() -> None:
     )
     assert out_c2v is not None
     assert analyze_cluster_symmetry(out_c2v, tol=0.05).point_group == "C2v"
+    assert not np.allclose(out_c2v.get_positions(), c2v.get_positions())
     assert float(np.min(out_c2v.get_all_distances(mic=False) + np.eye(4) * 99.0)) > 1.5
 
 

@@ -168,7 +168,7 @@ def _solve_reconstructed_rep_step(
     *,
     clash_ratio: float,
     min_rms: float = _MIN_CORE_RMS,
-    max_t: float = 1.0,
+    max_t: float | None = 1.0,
     prefer_max: bool = True,
 ) -> np.ndarray | None:
     """Solve clash-free affine step in full core coordinates toward ``target_rep_pos``."""
@@ -178,23 +178,38 @@ def _solve_reconstructed_rep_step(
     probe_reps = base_reps.copy()
     probe_reps[site_idx] = target_rep_pos
     try:
-        v_mat = np.asarray(frag.reconstruct(probe_reps), dtype=np.float64) - pos
+        pos_sym = np.asarray(frag.reconstruct(base_reps), dtype=np.float64)
+        v_mat = np.asarray(frag.reconstruct(probe_reps), dtype=np.float64) - pos_sym
     except RuntimeError:
         return None
+    if max_t is None:
+        v_rms = (
+            float(np.sqrt(np.mean(np.sum(v_mat * v_mat, axis=1))))
+            if len(v_mat) > 0
+            else 0.0
+        )
+        eff_max_t = (
+            max(1.0, (float(min_rms) / v_rms) * 1.05)
+            if np.isfinite(v_rms) and v_rms > 1e-12
+            else 1.0
+        )
+    else:
+        eff_max_t = float(max_t)
     t_star = _solve_clash_free_linear_step(
-        pos,
+        pos_sym,
         v_mat,
         zs,
         clash_ratio=clash_ratio,
         min_rms=min_rms,
-        max_t=max_t,
+        max_t=eff_max_t,
         prefer_max=prefer_max,
     )
     if t_star is None:
         return None
-    # frag.reconstruct is affine-linear in rep coordinates; avoid a second call.
-    full = pos + float(t_star) * v_mat
-    if np.allclose(full, pos, atol=1e-6):
+    # frag.reconstruct is affine-linear in rep coordinates; anchoring at pos_sym
+    # guarantees exact symmetry for any t_star (including t_star < 1).
+    full = pos_sym + float(t_star) * v_mat
+    if np.allclose(full, pos_sym, atol=1e-6) or np.allclose(full, pos, atol=1e-6):
         return None
     return full
 
@@ -288,37 +303,27 @@ def exchange_core_fragments(
         subs_b = set(_listed_subgroups(analysis_b, exclude=set())) | {pg_b}
         subs_a_proper = _listed_subgroups(analysis_a, exclude={parent_pg})
         shared = [s for s in subs_a_proper if s in subs_b]
-        selected_common = False
+        select_a: str | None = None
+        select_b: str | None = None
         if shared and rng.random() < 0.5:
-            try:
-                chosen = str(rng.choice(shared))
-                _select_point_group_on_analysis(analysis_a, chosen)
-                _select_point_group_on_analysis(analysis_b, chosen)
-                selected_common = True
-            except SCGOValidationError:
-                return None
-        if not selected_common:
-            if pg_b == parent_pg:
-                pass
-            elif parent_pg in subs_b:
-                try:
-                    _select_point_group_on_analysis(analysis_b, parent_pg)
-                except SCGOValidationError:
-                    return None
-            elif pg_b in set(subs_a_proper):
-                try:
-                    _select_point_group_on_analysis(analysis_a, pg_b)
-                except SCGOValidationError:
-                    return None
-            elif shared:
-                try:
-                    chosen = str(rng.choice(shared))
-                    _select_point_group_on_analysis(analysis_a, chosen)
-                    _select_point_group_on_analysis(analysis_b, chosen)
-                except SCGOValidationError:
-                    return None
-            else:
-                return None
+            select_a = select_b = str(rng.choice(shared))
+        elif pg_b == parent_pg:
+            pass
+        elif parent_pg in subs_b:
+            select_b = parent_pg
+        elif pg_b in set(subs_a_proper):
+            select_a = pg_b
+        elif shared:
+            select_a = select_b = str(rng.choice(shared))
+        else:
+            return None
+        try:
+            if select_a is not None:
+                _select_point_group_on_analysis(analysis_a, select_a)
+            if select_b is not None:
+                _select_point_group_on_analysis(analysis_b, select_b)
+        except SCGOValidationError:
+            return None
         label_a = _finite_group_label(analysis_a)
         label_b = _finite_group_label(analysis_b)
         if label_a is None or label_a != label_b:
@@ -641,8 +646,10 @@ def mutate_core_operators(
             movable,
             key=lambda i: len(orthonormal_free_basis(free_axes[i])),
         )
+        min_rms = max(float(tol) * 4.0, 0.02)
+        kick_strength = max(float(displace_strength), min_rms * 1.5)
         kick_target = kick_along_free_axes(
-            pos[reps[site]], free_axes[site], rng, float(displace_strength)
+            pos[reps[site]], free_axes[site], rng, kick_strength
         )
         full = _solve_reconstructed_rep_step(
             pos,
@@ -652,7 +659,8 @@ def mutate_core_operators(
             kick_target,
             zs_sub,
             clash_ratio=BLMIN_RATIO_DEFAULT,
-            min_rms=max(float(tol) * 4.0, 0.02),
+            min_rms=min_rms,
+            max_t=None,
         )
         if full is None:
             continue

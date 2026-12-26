@@ -10,7 +10,6 @@ from ase import Atoms
 from numpy.random import Generator
 from scipy.spatial.distance import pdist
 
-from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
 from scgo.initialization.initializers import (
     create_initial_cluster_batch,
     plan_batch_initialization,
@@ -31,7 +30,12 @@ from scgo.symmetry.seed_symmetry import (
     rescue_exact_seed_for_point_group,
 )
 from scgo.utils.geometry_math import random_rotation_matrix
-from tests.helpers import assert_cluster_valid, create_paired_rngs, write_minima_db
+from tests.helpers import (
+    assert_cluster_valid,
+    cluster_passes_ga_blmin,
+    create_paired_rngs,
+    write_minima_db,
+)
 
 pytestmark = pytest.mark.requires_molsymm
 

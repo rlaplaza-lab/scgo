@@ -23,11 +23,10 @@ from scgo.utils.cache import UnifiedCache
 from tests.helpers import final_minima_kvp
 
 
-def test_unified_cache_max_size_validation():
-    with pytest.raises(
-        SCGOValidationError, match="max_size must be a positive integer"
-    ):
-        UnifiedCache(max_size=0)
+@pytest.mark.parametrize("bad_size", [0, -1, True, 2.5])
+def test_unified_cache_max_size_validation(bad_size):
+    with pytest.raises(SCGOValidationError, match="max_size"):
+        UnifiedCache(max_size=bad_size)
 
 
 def test_unified_cache_eviction_and_len():

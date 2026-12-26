@@ -25,6 +25,7 @@ from scgo.algorithms.search_context import (
     open_search_db,
     resolve_auto_relax_budget,
     resolve_exact_point_group,
+    resolve_validation_n_slab_deposit,
 )
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
@@ -88,7 +89,7 @@ def _break_coincident_atoms(
     target_sep = get_covalent_radius(syms[0]) + get_covalent_radius(syms[1])
     direction = random_unit_vector(rng)
     positions[1] = positions[0] + direction * target_sep
-    atoms.set_positions(positions)
+    atoms.set_positions(positions, apply_constraint=False)
     return True
 
 
@@ -267,18 +268,9 @@ def simple_go(
             )
         else:
             try:
-                n_slab_deposit: int | None = None
-                from scgo.system_types.policy import get_system_policy
-
-                if (
-                    get_system_policy(system_type).slab_is_search_target
-                    and surface_config is not None
-                ):
-                    from scgo.surface.partition import resolve_slab_search_partition
-
-                    n_slab_deposit = int(
-                        resolve_slab_search_partition(surface_config).n_fixed
-                    )
+                n_slab_deposit = resolve_validation_n_slab_deposit(
+                    system_type, surface_config=surface_config
+                )
                 validate_minimum_structure(
                     a_optimized,
                     system_type=system_type,

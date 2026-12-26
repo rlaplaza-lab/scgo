@@ -15,6 +15,7 @@ from scgo.constants import DEFAULT_SYMMETRY_TOL
 from scgo.initialization.atomic_radii import covalent_radii_array
 from scgo.initialization.geometry_helpers import resolve_cluster_extent
 from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+from scgo.symmetry._frames import fit_world_frame
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -26,7 +27,6 @@ from scgo.utils.cache import BoundedLRUCache, atoms_geometry_cache_key
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
     gauss_reduce_2d_vectors,
-    kabsch_rotation,
     normalize_or,
     perpendicular_unit,
 )
@@ -178,19 +178,20 @@ def _core_to_analysis_frame(
         import molsymm  # orbit dedupe only; sites is on the GO import path
 
         analysis = molsymm.analyze(zs, pos, primary=float(tol))
-    except (ImportError, RuntimeError) as exc:
+    except ImportError as exc:
         logger.debug("Point-group site deduplication skipped: %s", exc)
+        return None
+    except RuntimeError as exc:
+        logger.warning("Point-group site deduplication failed: %s", exc)
         return None
     if int(analysis.order) <= 1:
         return None
     frame = np.asarray(analysis.frame_xyz, dtype=np.float64)
-    com = np.mean(pos, axis=0)
-    centered = pos - com
-    if frame.shape != centered.shape:
+    if frame.shape != pos.shape:
         return None
-    rot = kabsch_rotation(frame, centered)
+    q_mat, center = fit_world_frame(frame, pos)
     ops = [np.asarray(R, dtype=np.float64) for R in analysis.operations]
-    return ops, lambda x: (x - com) @ rot.T
+    return ops, lambda x: (x - center) @ q_mat
 
 
 def dedupe_sites_by_point_group_orbits(

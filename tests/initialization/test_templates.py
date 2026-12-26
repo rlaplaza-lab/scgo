@@ -56,7 +56,12 @@ from scgo.system_types.connectivity_factor import (
 )
 from scgo.utils.cache import get_global_cache
 from scgo.utils.helpers import get_composition_counts
-from tests.helpers import assert_cluster_valid, create_paired_rngs, positions_equal
+from tests.helpers import (
+    assert_cluster_valid,
+    cluster_passes_ga_blmin,
+    create_paired_rngs,
+    positions_equal,
+)
 
 # Template generation uses a more lenient connectivity factor
 TEMPLATE_GENERATION_FACTOR = 2.5
@@ -142,6 +147,7 @@ class TestPolyhedronGeneration:
         ("template_type", "n_atoms"),
         [
             ("icosahedron", 13),
+            ("icosahedron", 19),
             ("icosahedron", 55),
             ("icosahedron", 147),
             ("icosahedron", 20),
@@ -157,6 +163,9 @@ class TestPolyhedronGeneration:
             ("octahedron", 44),
             ("octahedron", 18),
             ("octahedron", 21),
+            ("cuboctahedron", 12),
+            ("cuboctahedron", 13),
+            ("truncated_octahedron", 24),
             ("auto", 13),
             ("auto", 23),
         ],
@@ -164,11 +173,13 @@ class TestPolyhedronGeneration:
     def test_generate_polyhedron_sizes(
         self, template_type: str, n_atoms: int, rng: Generator
     ) -> None:
-        """Polyhedral and auto templates succeed at magic and near-magic sizes."""
+        """Polyhedral and auto templates succeed, avoid clashes, and stay connected."""
         atoms = generate_template_structure(
             ["Pt"], n_atoms, template_type=template_type, rng=rng
         )
         _assert_template_ok(atoms, n_atoms, composition=["Pt"])
+        assert atoms is not None
+        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR)
 
     @pytest.mark.parametrize(
         ("template_type", "n_atoms"),
@@ -239,55 +250,6 @@ class TestHcpElementTemplates:
             ["Mg"], 13, template_type=template_type, rng=rng
         )
         _assert_template_ok(atoms, 13, composition=["Mg"])
-
-
-class TestTemplateStructureProperties:
-    """Tests for properties of generated template structures."""
-
-    def test_template_has_correct_composition(self, rng: Generator) -> None:
-        """Test that template has correct composition."""
-        composition = ["Pt", "Au", "Pt", "Au"]
-        n_atoms = 13
-        atoms = generate_template_structure(
-            composition, n_atoms, template_type="icosahedron", rng=rng
-        )
-        _assert_template_ok(atoms, n_atoms, composition=composition)
-        assert atoms is not None
-        # Should cycle through composition
-        symbols = atoms.get_chemical_symbols()
-        assert all(sym in ["Pt", "Au"] for sym in symbols)
-
-    @pytest.mark.parametrize("n_atoms", [13, 55])
-    def test_template_atoms_are_connected(self, n_atoms: int, rng: Generator) -> None:
-        """Test that template atoms form a connected structure."""
-        atoms = generate_template_structure(
-            ["Pt"], n_atoms, template_type="icosahedron", rng=rng
-        )
-        _assert_template_ok(atoms, n_atoms)
-        assert atoms is not None
-        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR)
-
-    def test_template_no_clashes(self, rng: Generator) -> None:
-        """Test that template has no atomic clashes."""
-        atoms = generate_template_structure(
-            ["Pt"], 13, template_type="icosahedron", rng=rng
-        )
-        _assert_template_ok(atoms, 13)
-        assert atoms is not None
-
-        positions = atoms.get_positions()
-        symbols = atoms.get_chemical_symbols()
-
-        # Check minimum distances
-        for i in range(len(atoms)):
-            for j in range(i + 1, len(atoms)):
-                distance = np.linalg.norm(positions[i] - positions[j])
-                r_i = covalent_radii[atomic_numbers[symbols[i]]]
-                r_j = covalent_radii[atomic_numbers[symbols[j]]]
-                min_allowed = (r_i + r_j) * BLMIN_RATIO_DEFAULT
-                assert distance >= min_allowed, (
-                    f"Atoms {i} and {j} too close: {distance:.3f} < {min_allowed:.3f}"
-                )
 
 
 class TestTemplateEdgeCases:
@@ -445,68 +407,6 @@ class TestFindValidTemplateTypes:
             assert call_count == 1
         finally:
             get_global_cache().clear_namespace(_VALID_TEMPLATE_TYPES_CACHE_NS)
-
-
-class TestTemplateConnectivity:
-    """Connectivity tests for polyhedral and ASE template structures."""
-
-    @pytest.mark.parametrize("n_atoms", [12, 13])
-    def test_cuboctahedron_connected(self, n_atoms: int, rng: Generator) -> None:
-        """Cuboctahedron for 12 or 13 atoms is connected within connectivity threshold."""
-        atoms = generate_template_structure(
-            ["Pt"] * n_atoms,
-            n_atoms,
-            template_type="cuboctahedron",
-            rng=rng,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-        _assert_template_ok(atoms, n_atoms)
-        assert atoms is not None
-        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR), (
-            f"Cuboctahedron with {n_atoms} atoms should be connected"
-        )
-
-    def test_truncated_octahedron_connected(self, rng: Generator) -> None:
-        """Truncated octahedron for 24 atoms is connected within connectivity threshold."""
-        atoms = generate_template_structure(
-            ["Pt"] * 24,
-            24,
-            template_type="truncated_octahedron",
-            rng=rng,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-        _assert_template_ok(atoms, 24)
-        assert atoms is not None
-        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR), (
-            "Truncated octahedron with 24 atoms should be connected"
-        )
-
-    @pytest.mark.parametrize(
-        "template_type,n_atoms",
-        [
-            ("icosahedron", 13),
-            ("icosahedron", 19),
-            ("decahedron", 23),
-            ("octahedron", 19),
-        ],
-    )
-    def test_ase_templates_connected(
-        self, template_type: str, n_atoms: int, rng: Generator
-    ) -> None:
-        """ASE templates (icosahedron, decahedron, octahedron) are connected after rescale."""
-        comp = ["Pt"] * n_atoms
-        atoms = generate_template_structure(
-            comp,
-            n_atoms,
-            template_type=template_type,
-            rng=rng,
-            connectivity_factor=CONNECTIVITY_FACTOR,
-        )
-        _assert_template_ok(atoms, n_atoms)
-        assert atoms is not None
-        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR), (
-            f"{template_type} with {n_atoms} atoms should be connected after rescaling"
-        )
 
 
 class TestGenerateAllExactTemplateMatches:
@@ -1002,8 +902,10 @@ def test_grow_template_logs_discovery_failure(
         _ = (args, kwargs)
         return []
 
+    from scgo.initialization import geometry_helpers as gh_mod
+
     monkeypatch.setattr(
-        templates_module,
+        gh_mod,
         "_generate_batch_positions_on_convex_hull",
         fake_generate_batch_positions_on_convex_hull,
     )
@@ -1404,8 +1306,6 @@ class TestTemplateRobustnessRegressions:
         self, rng: Generator
     ) -> None:
         """La2Ni11 exact icosahedron must keep La on outer shell (not overwritten into center)."""
-        from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
-
         comp = ["La"] * 2 + ["Ni"] * 11
         ico = generate_template_structure(
             comp, 13, template_type="icosahedron", rng=rng
@@ -1430,8 +1330,6 @@ class TestTemplateRobustnessRegressions:
         self, rng: Generator
     ) -> None:
         """Loose min_distance_factor=0.4 must still enforce GA blmin_ratio=0.7."""
-        from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
-
         comp = ["La"] * 2 + ["Ni"] * 11
         matches = generate_template_matches(
             comp,
@@ -1609,8 +1507,6 @@ class TestTemplateRobustnessRegressions:
         """Decahedron table excludes degenerate 1D (p=1, r=0) rods and n=6 is 3D."""
         for count, (p, _q, r) in templates_module._DECAHEDRON_PARAM_TABLE:
             assert count == 1 or p >= 2 or r >= 1
-        assert templates_module._is_exact_template_size("decahedron", 18) is True
-        assert templates_module._is_exact_template_size("decahedron", 4) is False
 
         deca6 = generate_template_structure(
             ["Pt"] * 6, 6, template_type="decahedron", rng=rng

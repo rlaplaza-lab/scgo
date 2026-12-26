@@ -333,23 +333,6 @@ class CutAndSplicePairing(OffspringCreator):
         deficit = max(0, nmin - count1) + max(0, nmin - count2)
         return (deficit, -balance) if self.prefer_unbalanced else (deficit, balance)
 
-    def _estimate_cut_balance(
-        self,
-        centers_a1: np.ndarray,
-        centers_a2: np.ndarray,
-        weights: np.ndarray,
-        cut_point_cart: np.ndarray,
-        cut_normal_cart: np.ndarray,
-    ) -> tuple[int, float]:
-        distances_a1 = np.dot(centers_a1 - cut_point_cart, cut_normal_cart)
-        distances_a2 = np.dot(centers_a2 - cut_point_cart, cut_normal_cart)
-        count1 = int(np.sum(weights[distances_a1 > 0.0]))
-        count2 = int(np.sum(weights[distances_a2 < 0.0]))
-        total_weight = int(np.sum(weights))
-        return self._score_cut_counts(
-            count1, count2, self._effective_nmin(total_weight), 0.5 * total_weight
-        )
-
     def _break_score_ties(self, configs: list[Any]) -> list[Any]:
         """Shuffle equal scores. A legal cut still stays ahead of an illegal one."""
         if len(configs) < 2:
@@ -471,7 +454,7 @@ class CutAndSplicePairing(OffspringCreator):
         Each cut point is displaced along its own normal by an offset drawn
         uniformly from ±25 % of the parent group-center span projected onto
         that normal. The displaced candidates are re-scored with
-        :meth:`_estimate_cut_balance` so the ranked-first-walk order is
+        :meth:`_score_cut_counts` so the ranked-first-walk order is
         preserved. Configs with degenerate normals pass through unchanged.
         """
         if prepared is not None:

@@ -12,10 +12,8 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import ceil, exp, lgamma, log
+from math import ceil, exp, floor, lgamma, log, log1p, sqrt
 from typing import Any, cast
-
-import numpy as np
 
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
@@ -52,8 +50,8 @@ def _scale_by_atom_count(
 ) -> int:
     """Scale a budget with ``log(1 + n_atoms)``."""
     count = max(int(n_atoms), 1)
-    scaled = base + scaling * np.log1p(count)
-    return int(np.clip(scaled, min_val, max_val))
+    scaled = int(base + scaling * log1p(count))
+    return max(min_val, min(max_val, scaled))
 
 
 def auto_niter_local_relaxation(
@@ -84,17 +82,17 @@ def auto_niter_local_relaxation(
         + (3.5 * float(n_mob) if uses_surf else 0.0)
     )
     f_eff = max(MIN_FMAX_FLOOR_EV_A, float(fmax))
-    tol_factor = 1.0 + 0.35 * max(0.0, float(np.log(DEFAULT_FMAX_THRESHOLD / f_eff)))
-    base_raw = float(base) + float(scaling) * float(np.log1p(n_mob))
+    tol_factor = 1.0 + 0.35 * max(0.0, log(DEFAULT_FMAX_THRESHOLD / f_eff))
+    base_raw = float(base) + float(scaling) * log1p(n_mob)
     extra_dof_steps = (
-        18.0 * float(np.sqrt(max(0.0, soft_dof))) * (3.5 if uses_surf else 1.8)
+        18.0 * sqrt(max(0.0, soft_dof)) * (3.5 if uses_surf else 1.8)
         if soft_dof > 0.0
         else 0.0
     )
     raw = (base_raw + extra_dof_steps) * tol_factor
     if uses_surf:
         raw = max(raw, float(SURFACE_GA_MIN_LOCAL_RELAX_STEPS) * tol_factor)
-    return int(np.clip(int(np.floor(raw)), min_steps, max_steps))
+    return max(min_steps, min(max_steps, int(floor(raw))))
 
 
 def auto_niter_ts(

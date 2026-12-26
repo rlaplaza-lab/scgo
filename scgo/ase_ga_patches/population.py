@@ -4,7 +4,7 @@ proposing structures to pair.
 
 from __future__ import annotations
 
-from math import sqrt, tanh
+from math import isfinite, sqrt, tanh
 from typing import Any
 
 import numpy as np
@@ -16,14 +16,14 @@ from scgo.exceptions import SCGOValidationError
 from scgo.metadata.atoms import get_tag
 from scgo.symmetry.pair_selection import select_symmetric_parent_pair
 from scgo.system_types.composition import AdsorbateDefinition
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.fitness_strategies import (
     FitnessStrategy,
     calculate_fitness,
+    resolve_fitness_strategy,
     set_fitness_in_atoms,
-    validate_fitness_strategy,
 )
 from scgo.utils.geometry_math import triu_indices_cached
-from scgo.utils.helpers import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.rng_helpers import ensure_rng_or_create
 
@@ -41,17 +41,23 @@ def _apply_pairing_history_penalty(fitness_values, pop, indices):
 
 
 def _raw_score(a):
-    """Return GA raw_score from structure tags.
+    """Return finite GA raw_score from structure tags.
 
     Raises:
-        SCGOValidationError: If the candidate carries no ``raw_score`` tag.
+        SCGOValidationError: If the candidate carries no ``raw_score`` tag or
+            if its ``raw_score`` is non-finite.
     """
     raw = get_tag(a, "raw_score", default=None)
     if raw is None:
         raise SCGOValidationError(
             "Population candidate missing raw_score in key_value_pairs",
         )
-    return float(raw)
+    val = float(raw)
+    if not isfinite(val):
+        raise SCGOValidationError(
+            f"Population candidate has non-finite raw_score: {raw!r}",
+        )
+    return val
 
 
 def _population_tie_id(a: Atoms) -> int:
@@ -159,7 +165,6 @@ class Population:
         self.run_id = run_id
         self.pop: list[Any] = []
         self.pairs: set[Any] = set()
-        self.all_cand: list[Any] = []
         self._cache_version: int = 0
         self._pair_prob_cache: dict[
             tuple[bool, int], tuple[np.ndarray, np.ndarray, np.ndarray]
@@ -247,7 +252,6 @@ class Population:
                     a.info["looks_like"] = int(a.info.get("looks_like", 0)) + 1
                     break
 
-        self.all_cand = all_cand
         self._max_generation: int | None = None
         for c in all_cand:
             self._record_generation(c)
@@ -310,7 +314,6 @@ class Population:
 
         for a in new_cand:
             self.__add_candidate__(a)
-            self.all_cand.append(a)
             self._record_generation(a)
         self.__calc_participation__()
         if _write_log:
@@ -515,11 +518,8 @@ class FitnessStrategyPopulation(Population):
         run_id: str | None = None,
     ) -> None:
         """Initialize fitness strategy population."""
-        validate_fitness_strategy(fitness_strategy)
-        resolved_strategy = (
-            FitnessStrategy(fitness_strategy)
-            if isinstance(fitness_strategy, str)
-            else fitness_strategy
+        resolved_strategy = FitnessStrategy(
+            resolve_fitness_strategy(fitness_strategy, allow_none=False)
         )
         if (
             isinstance(diversity_update_interval, bool)

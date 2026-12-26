@@ -51,6 +51,7 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
     kabsch_rotation,
     random_rotation_matrix,
@@ -61,7 +62,6 @@ from scgo.utils.geometry_math import (
 # Mid blend first, then parent-leaning extremes (no random resampling).
 _BLEND_WEIGHTS = (0.5, 0.35, 0.65)
 _LOOSENED_TOL_CAP = 0.5
-_OP_MATCH_TOL = DEFAULT_SYMMETRY_TOL
 _AXIS_DOT_TOL = 1e-2
 
 
@@ -153,8 +153,9 @@ def symmetrize_or_tag_core(
         )
     except SCGOValidationError:
         return None
-    apply_symmetry_tags(atoms, sym, target_point_group=None, broken=False)
-    return atoms
+    tagged = copy_atoms(atoms)
+    apply_symmetry_tags(tagged, sym, target_point_group=None, broken=False)
+    return tagged
 
 
 def _displace_infinite_group_core(
@@ -1247,7 +1248,7 @@ def _kabsch_align_about_origin(
 
 
 def _ops_set_equal(
-    ops_a: np.ndarray, ops_b: np.ndarray, *, tol: float = _OP_MATCH_TOL
+    ops_a: np.ndarray, ops_b: np.ndarray, *, tol: float = DEFAULT_SYMMETRY_TOL
 ) -> bool:
     """True when ``ops_a`` and ``ops_b`` contain the same 3x3 orthogonal matrices."""
     if ops_a.shape != ops_b.shape:
@@ -1277,7 +1278,7 @@ def _orthonormal_frame(a: np.ndarray, b: np.ndarray) -> np.ndarray | None:
 def _extract_operation_axes(
     ops: np.ndarray,
     *,
-    tol: float = _OP_MATCH_TOL,
+    tol: float = DEFAULT_SYMMETRY_TOL,
 ) -> list[tuple[int, float, np.ndarray]]:
     """Extract unique ``(det_sign, trace, axis)`` records from symmetry operations."""
     eye = np.eye(3, dtype=np.float64)
@@ -1310,7 +1311,7 @@ def _operation_alignment_candidates(
     source_ops: np.ndarray,
     target_ops: np.ndarray,
     *,
-    tol: float = _OP_MATCH_TOL,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     dedup_modulo_target: bool = True,
     first_only: bool = False,
 ) -> tuple[str, list[np.ndarray], np.ndarray | None]:
@@ -1444,7 +1445,7 @@ def align_operations_to_target(
     source_ops: np.ndarray,
     target_ops: np.ndarray,
     *,
-    tol: float = _OP_MATCH_TOL,
+    tol: float = DEFAULT_SYMMETRY_TOL,
     rng: Generator | None = None,
 ) -> np.ndarray | None:
     """Find ``R in SO(3)`` such that ``R @ source_ops @ R.T == target_ops``."""
@@ -1599,7 +1600,7 @@ def _align_matched_reps(
         return total_ssd, aligned
 
     mode, base_rots, axis = _operation_alignment_candidates(
-        ops_b, ops_a, tol=_OP_MATCH_TOL, dedup_modulo_target=True
+        ops_b, ops_a, tol=DEFAULT_SYMMETRY_TOL, dedup_modulo_target=True
     )
     if mode == "none" or not base_rots:
         return _kabsch_align_about_origin(b_rel, a_rel) + ctr_a

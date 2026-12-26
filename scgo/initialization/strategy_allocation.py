@@ -104,19 +104,8 @@ def _apportion_bounded_targets(
         )
 
     clipped = {k: float(min(caps[k], max(clamped_floors[k], desired[k]))) for k in keys}
-    if sum(clipped.values()) <= budget:
-        base = {k: math.floor(clipped[k]) for k in keys}
-        extra = min(budget, round(sum(clipped.values()))) - sum(base.values())
-        if extra > 0:
-            ranked = sorted(
-                (k for k in keys if base[k] < caps[k]),
-                key=lambda k: (-(clipped[k] - base[k]), keys.index(k)),
-            )
-            for k in ranked[:extra]:
-                base[k] += 1
-        return base
-
-    avail = budget - floor_sum
+    target_total = min(budget, round(sum(clipped.values())))
+    avail = max(0, target_total - floor_sum)
     excess = {k: max(0.0, clipped[k] - clamped_floors[k]) for k in keys}
     room_caps = {k: max(0, int(caps[k]) - clamped_floors[k]) for k in keys}
     added = apportion_largest_remainder(keys, excess, avail, caps=room_caps)

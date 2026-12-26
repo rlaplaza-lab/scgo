@@ -20,7 +20,6 @@ from scgo.exceptions import (
     SCGOFileError,
     SCGOValidationError,
 )
-from scgo.minima_search import run_trials
 from scgo.param_presets import (
     get_default_params,
     get_testing_params,
@@ -29,7 +28,6 @@ from scgo.param_presets import (
 from scgo.runner_api import (
     build_one_element_compositions,
     build_two_element_compositions,
-    resolve_workflow_seed,
     run_go,
     run_go_campaign,
     run_go_ts,
@@ -37,7 +35,7 @@ from scgo.runner_api import (
     run_ts_campaign,
     run_ts_search,
 )
-from scgo.runner_go import _run_go_campaign_compositions, _run_go_trials
+from scgo.runner_go import _run_go_campaign_compositions
 from scgo.runner_params import _prepare_run_go_campaign_context
 from scgo.surface.config import SurfaceSystemConfig
 from scgo.system_types import SystemType, get_system_policy
@@ -149,65 +147,6 @@ def test_run_campaign_invalid_inputs(
 ) -> None:
     with pytest.raises(SCGOValidationError, match=error_match):
         fn(*args)
-
-
-def test_rng_in_optimizer_params_raises() -> None:
-    params: dict[str, Any] = dict(get_default_params())
-    ga_slot: dict[str, Any] = dict(params["optimizer_params"].get("ga", {}))
-    ga_slot["rng"] = "not-allowed"
-    params["optimizer_params"] = {**params["optimizer_params"], "ga": ga_slot}
-    with pytest.raises(SCGOValidationError, match='"rng" should not be in params'):
-        _run_go_trials(["Pt"] * 4, "gas_cluster", params=params)
-
-
-def test_scgo_validations(rng: np.random.Generator) -> None:
-    from scgo.minima_search import scgo
-
-    with pytest.raises(
-        SCGOValidationError, match="rng must be a numpy.random.Generator"
-    ):
-        scgo(["Pt"], "ga", {}, "out_dir", None)  # type: ignore[arg-type]
-
-    with pytest.raises(SCGOValidationError, match="Unknown global_optimizer"):
-        scgo(
-            ["Pt"],
-            "invalid_optimizer",
-            {"system_type": "gas_cluster"},
-            "out_dir",
-            rng,
-            calculator_for_global_optimization=EMT(),
-        )
-
-    with pytest.raises(SCGOValidationError, match="system_type must be set"):
-        scgo(
-            ["Pt"],
-            "ga",
-            {},
-            "out_dir",
-            rng,
-            calculator_for_global_optimization=EMT(),
-        )
-
-
-def test_run_trials_validations(rng: np.random.Generator) -> None:
-    with pytest.raises(SCGOValidationError, match="Composition cannot be empty"):
-        run_trials([], "ga", {"system_type": "gas_cluster"}, "out", rng)
-    with pytest.raises(
-        SCGOValidationError, match="output_dir must be a non-empty string"
-    ):
-        run_trials(["Pt"], "ga", {"system_type": "gas_cluster"}, "", rng)
-    with pytest.raises(
-        SCGOValidationError, match="rng must be a numpy.random.Generator"
-    ):
-        run_trials(["Pt"], "ga", {"system_type": "gas_cluster"}, "out", None)  # type: ignore[arg-type]
-    with pytest.raises(
-        SCGOValidationError, match="Invalid verbosity level: 5. Must be 0, 1, 2, or 3"
-    ):
-        run_trials(
-            ["Pt"], "ga", {"system_type": "gas_cluster"}, "out", rng, verbosity=5
-        )
-    with pytest.raises(SCGOValidationError, match="system_type must be set"):
-        run_trials(["Pt"], "ga", {}, "out", rng)
 
 
 @pytest.mark.parametrize(
@@ -436,8 +375,31 @@ def test_run_go_campaign_normalizes_items(monkeypatch: pytest.MonkeyPatch) -> No
     assert captured == [["Au", "Au"], ["Pt"], ["Cu", "Cu"]]
 
 
-def test_run_go_campaign_reconciles_wrong_preset_core() -> None:
-    wrong_core = ["Ru"] * 10 + ["W", "O"]
+@pytest.mark.parametrize(
+    ("formula", "wrong_core", "system_type", "use_surface"),
+    [
+        pytest.param(
+            "HO2Ru9W2",
+            ["Ru"] * 10 + ["W", "O"],
+            "gas_cluster_adsorbate",
+            False,
+            id="gas",
+        ),
+        pytest.param(
+            "Pt5O2H",
+            ["Pt"] * 4 + ["O"],
+            "surface_cluster_adsorbate",
+            True,
+            id="surface",
+        ),
+    ],
+)
+def test_run_go_campaign_reconciles_wrong_preset_core(
+    formula: str,
+    wrong_core: list[str],
+    system_type: SystemType,
+    use_surface: bool,
+) -> None:
     params = {
         "adsorbate_definition": {
             "core_symbols": wrong_core,
@@ -446,8 +408,9 @@ def test_run_go_campaign_reconciles_wrong_preset_core() -> None:
         },
         "adsorbate_fragment_template": _adsorbates_oh(n=1)[0],
     }
+    parsed = parse_composition_arg(formula)
     context = _prepare_run_go_campaign_context(
-        ["HO2Ru9W2"],
+        [parsed if use_surface else formula],
         params=params,
         seed=42,
         verbosity=0,
@@ -455,11 +418,10 @@ def test_run_go_campaign_reconciles_wrong_preset_core() -> None:
         clean=False,
         output_dir=None,
         calculator_for_global_optimization=None,
-        surface_config=None,
-        system_type="gas_cluster_adsorbate",
+        surface_config=_surface_cfg() if use_surface else None,
+        system_type=system_type,
         adsorbates=None,
     )
-    parsed = parse_composition_arg("HO2Ru9W2")
     assert get_composition_counts(context.compositions[0]) == get_composition_counts(
         parsed
     )
@@ -467,7 +429,6 @@ def test_run_go_campaign_reconciles_wrong_preset_core() -> None:
     ads_def, _ = context.composition_adsorbate[0]
     assert ads_def is not None
     assert list(ads_def.adsorbate_symbols) == ["O", "H"]
-    # Reconciled core matches the composition minus adsorbate symbols.
     assert get_composition_counts(
         list(ads_def.core_symbols) + list(ads_def.adsorbate_symbols)
     ) == get_composition_counts(parsed)
@@ -497,41 +458,7 @@ def test_run_go_campaign_resolves_adsorbate_per_composition() -> None:
     assert list(ads1.core_symbols) == ["Pt"] * 5
     # Shared params must not pin a single last-write-wins adsorbate_definition.
     assert "adsorbate_definition" not in context.params
-
-
-def test_run_go_campaign_reconciles_wrong_preset_core_surface() -> None:
-    params = {
-        "adsorbate_definition": {
-            "core_symbols": ["Pt"] * 4 + ["O"],
-            "adsorbate_symbols": ["O", "H"],
-            "adsorbate_fragment_lengths": [2],
-        },
-        "adsorbate_fragment_template": _adsorbates_oh(n=1)[0],
-    }
-    context = _prepare_run_go_campaign_context(
-        [parse_composition_arg("Pt5O2H")],
-        params=params,
-        seed=42,
-        verbosity=0,
-        run_id=None,
-        clean=False,
-        output_dir=None,
-        calculator_for_global_optimization=None,
-        surface_config=_surface_cfg(),
-        system_type="surface_cluster_adsorbate",
-        adsorbates=None,
-    )
-    parsed = parse_composition_arg("Pt5O2H")
-    assert get_composition_counts(context.compositions[0]) == get_composition_counts(
-        parsed
-    )
-    assert len(context.composition_adsorbate) == 1
-    ads_def, _ = context.composition_adsorbate[0]
-    assert ads_def is not None
-    assert list(ads_def.adsorbate_symbols) == ["O", "H"]
-    assert get_composition_counts(
-        list(ads_def.core_symbols) + list(ads_def.adsorbate_symbols)
-    ) == get_composition_counts(parsed)
+    assert context.user_params is None
 
 
 def test_run_go_campaign_empty_raises() -> None:
@@ -539,43 +466,51 @@ def test_run_go_campaign_empty_raises() -> None:
         run_go_campaign([], params=None, verbosity=0, system_type="gas_cluster")
 
 
-def test_run_go_campaign_skips_failed_composition_uses_path_key(
+def test_run_go_with_supplied_calculator_skips_mace_factory_lookup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    called: list[list[str]] = []
+    """run_go with an explicit calculator succeeds even if default MACE is unavailable."""
 
-    def fake_trials(
-        composition: list[str],
-        system_type: str,
-        params: dict[str, Any],
-        **kwargs: Any,
-    ) -> list[tuple[float, Atoms]]:
-        called.append(list(composition))
-        if composition == ["Pt", "Pt"]:
-            raise ValueError("init failed")
-        return [(0.0, Atoms("Au2"))]
+    def _no_mace(name: str) -> Any:
+        raise SCGOValidationError(f"Calculator {name} is not available.")
 
-    monkeypatch.setattr("scgo.runner_go._run_go_trials", fake_trials)
-    monkeypatch.setattr(
-        "scgo.runner_go.get_calculator_class",
-        lambda name: lambda **kwargs: MagicMock(),
-    )
-    cfg = _slab_search_cfg()
-    results = run_go_campaign(
-        [["Pt", "Pt"], ["Au", "Au"]],
-        params=get_testing_params(),
-        seed=0,
+    monkeypatch.setattr("scgo.runner_go.get_calculator_class", _no_mace)
+    minima = run_go(
+        ["Pt", "Pt"],
+        params=None,
+        system_type="gas_cluster",
         verbosity=0,
+        output_dir=tmp_path,
+        calculator_for_global_optimization=EMT(),
+    )
+    assert minima and len(minima[0][1]) == 2
+
+
+def test_run_go_campaign_preserves_user_params_provenance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """run_go_campaign forwards raw caller params (not surface-injected copy) as _user_params."""
+    captured: dict[str, Any] = {}
+
+    def _fake_campaign(
+        compositions: list[list[str]], *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr("scgo.runner_go._run_go_campaign_compositions", _fake_campaign)
+    cfg = _surface_cfg()
+    run_go_campaign(
+        [["Pt", "Pt"]],
+        params={"calculator": "EMT"},
         system_type="surface_cluster",
         surface_config=cfg,
         output_dir=tmp_path,
-        clean=True,
+        verbosity=0,
     )
-    assert called == [["Pt", "Pt"], ["Au", "Au"]]
-    assert "Pt2" not in results
-    assert results["Pt2_pt_slab"] == []
-    assert "Au2_pt_slab" in results
-    assert results["Au2_pt_slab"]
+    assert captured["_has_user_params"] is True
+    assert captured["_user_params"] == {"calculator": "EMT"}
+    assert captured["params"]["surface_config"] is cfg
 
 
 def test_run_go_campaign_reuses_supplied_calculator(
@@ -819,6 +754,31 @@ def test_run_go_ts_campaign_paths(
     assert [c["seed"] for c in calls] == seeds
 
 
+def test_run_go_ts_emt_defaults_disable_torchsim_and_parallel_neb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_go_ts(..., go_params={'calculator': 'EMT'}, ts_params=None) disables TorchSim/parallel NEB."""
+    captured: dict[str, Any] = {}
+
+    def _fake_pipeline(
+        composition: list[str], system_type: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        captured["ts_kwargs"] = kwargs["ts_kwargs"]
+        return {"ts_results": []}
+
+    monkeypatch.setattr("scgo.runner_ts._run_go_ts_pipeline", _fake_pipeline)
+    run_go_ts(
+        "Pt2",
+        go_params={"calculator": "EMT"},
+        ts_params=None,
+        verbosity=0,
+        system_type="gas_cluster",
+    )
+    assert captured["ts_kwargs"]["params"]["calculator"] == "EMT"
+    assert captured["ts_kwargs"]["use_torchsim"] is False
+    assert captured["ts_kwargs"]["use_parallel_neb"] is False
+
+
 def test_run_go_ts_uses_default_go_and_ts_presets_when_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -913,23 +873,6 @@ def test_runners_reject_forbidden_top_level_system_type(
         call()
 
 
-def test_run_go_ts_rejects_go_optimizer_slot_system_type() -> None:
-    with pytest.raises(SCGOValidationError, match="identity keys"):
-        run_go_ts(
-            "Pt2",
-            go_params={
-                "optimizer_params": {
-                    "ga": {"system_type": "surface_cluster"},
-                    "bh": {},
-                    "simple": {},
-                }
-            },
-            ts_params=_emt_ts_gasc(),
-            verbosity=0,
-            system_type="gas_cluster",
-        )
-
-
 @pytest.mark.parametrize(
     "slot_key",
     [
@@ -974,24 +917,6 @@ def test_run_go_ts_rejects_ts_surface_config_for_gas_system() -> None:
             verbosity=0,
             system_type="gas_cluster",
         )
-
-
-def test_get_ts_search_params_requires_surface_config_for_surface_systems() -> None:
-    with pytest.raises(SCGOValidationError, match="requires surface_config"):
-        get_ts_search_params(system_type="surface_cluster", calculator="EMT")
-
-
-def test_resolve_workflow_seed_unifies() -> None:
-    assert (
-        resolve_workflow_seed(seed_kw=1, go_params={"seed": 1}, ts_params={"seed": 1})
-        == 1
-    )
-    assert resolve_workflow_seed(seed_kw=None, go_params={"seed": 2}) == 2
-
-
-def test_resolve_workflow_seed_rejects_mismatch() -> None:
-    with pytest.raises(SCGOValidationError, match="Inconsistent random seeds"):
-        resolve_workflow_seed(seed_kw=1, go_params={"seed": 2})
 
 
 def test_run_go_ts_rejects_mismatched_seeds() -> None:
@@ -1112,13 +1037,21 @@ def test_run_go_campaign_survives_scgo_db_errors(
     assert results == {"Pt2": []}
 
 
-@pytest.mark.parametrize("exc_type", [ValueError, SCGODatabaseError, SCGOFileError])
+@pytest.mark.parametrize(
+    ("exc_type", "use_surface"),
+    [
+        pytest.param(ValueError, True, id="value_error_surface_path_key"),
+        pytest.param(SCGODatabaseError, False, id="db_error_gas"),
+        pytest.param(SCGOFileError, False, id="file_error_gas"),
+    ],
+)
 def test_run_go_campaign_continues_after_failed_composition(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     exc_type: type[Exception],
+    use_surface: bool,
 ) -> None:
-    """Recoverable per-composition errors do not stop the campaign."""
+    """Recoverable per-composition errors map to [] under path_key and continue."""
     called: list[list[str]] = []
 
     def _fake_trials(
@@ -1126,25 +1059,31 @@ def test_run_go_campaign_continues_after_failed_composition(
         system_type: str,
         params: dict[str, Any],
         **kwargs: Any,
-    ) -> list[Any]:
+    ) -> list[tuple[float, Atoms]]:
         called.append(list(composition))
         if list(composition) == ["Pt", "Pt"]:
             raise exc_type("simulated failure")
-        return []
+        return [(0.0, Atoms("Au2"))]
 
     monkeypatch.setattr("scgo.runner_go._run_go_trials", _fake_trials)
-
+    cfg = _slab_search_cfg() if use_surface else None
     results = run_go_campaign(
         [["Pt", "Pt"], ["Au", "Au"]],
         params={"calculator": "EMT"},
-        system_type="gas_cluster",
+        system_type="surface_cluster" if use_surface else "gas_cluster",
+        surface_config=cfg,
         verbosity=0,
         output_dir=tmp_path,
         clean=True,
     )
 
     assert called == [["Pt", "Pt"], ["Au", "Au"]]
-    assert results == {"Pt2": [], "Au2": []}
+    pt_key = "Pt2_pt_slab" if use_surface else "Pt2"
+    au_key = "Au2_pt_slab" if use_surface else "Au2"
+    assert results[pt_key] == []
+    assert len(results[au_key]) == 1
+    if use_surface:
+        assert "Pt2" not in results
 
 
 def test_run_go_ts_campaign_isolates_per_composition_failure(

@@ -66,21 +66,6 @@ def test_get_default_upet_params(monkeypatch: pytest.MonkeyPatch) -> None:
     assert p["calculator_kwargs"]["version"] == "1.6.0"
 
 
-@pytest.mark.requires_upet
-def test_get_ts_search_params_upet_default_torchsim_flags() -> None:
-    pytest.importorskip("upet")
-    from scgo.param_presets import get_ts_search_params
-
-    ts = get_ts_search_params(
-        calculator="UPET",
-        calculator_kwargs={"model_name": "pet-mad-s", "version": "1.6.0"},
-        system_type="gas_cluster",
-    )
-    assert ts["calculator"] == "UPET"
-    assert ts["use_torchsim"] is True
-    assert ts["use_parallel_neb"] is True
-
-
 def test_parse_upet_model_and_size() -> None:
     from scgo.calculators.torchsim_models import parse_upet_model_and_size
     from scgo.exceptions import SCGOValidationError

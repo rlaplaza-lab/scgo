@@ -380,11 +380,12 @@ def _pack_spherical_soft_spheres(
     if n == 2:
         if d_min[0, 1] > d_bond[0, 1] + 1e-9:
             return None
+        hi = max(d_min[0, 1], d_bond[0, 1] * (1.0 - 1e-6))
         target = float(
             np.clip(
                 (radii[0] + radii[1]) * placement_radius_scaling,
                 d_min[0, 1],
-                d_bond[0, 1],
+                hi,
             )
         )
         pos = np.vstack([np.zeros(3), random_unit_vector(rng) * target])
@@ -1300,8 +1301,11 @@ def _add_atoms_batch_mode(
         effective_scaling = max(placement_radius_scaling, effective_min_distance)
 
         lead_symbol = atoms_to_add[0]
-        batch_slice = atoms_to_add[: min(len(atoms_to_add), 100)]
-        n_lead = sum(1 for sym in batch_slice if sym == lead_symbol)
+        n_lead = 0
+        for sym in atoms_to_add[:100]:
+            if sym != lead_symbol:
+                break
+            n_lead += 1
 
         accepted_positions, n_raw = _place_hull_batch_round(
             new_atoms,
@@ -1315,7 +1319,6 @@ def _add_atoms_batch_mode(
             effective_min_distance=effective_min_distance,
             effective_scaling=effective_scaling,
             use_all_facets=False,
-            candidate_generator=_generate_batch_positions_on_convex_hull,
         )
 
         if n_raw == 0:

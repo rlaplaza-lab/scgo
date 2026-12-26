@@ -620,6 +620,78 @@
     when all pairs resume, and failed closed on stale image calculators and
     corrupt resumed endpoints; tightened CI GPU marker intersections and test
     assertions.
+- **Pre-v1.0.0 final audit, bug fixes, hot-path speedups & complexity reduction**:
+  - **Core utils, database & metadata (`constants.py`, `exceptions.py`, `utils/`, `database/`, `metadata/`)**:
+    Propagated CUDA OOM (and avoided returning stale forces) in
+    ``ensure_float64_forces`` and ``extract_energy_from_atoms``; caught
+    ``SCGOValidationError``/``IndexError`` in ``DiversityScorer._score_pairwise``
+    and guarded out-of-bounds candidates; validated ``index_start``/``index_stop``
+    at ``PureInteratomicDistanceComparator.__init__`` and ``max_size`` in
+    ``UnifiedCache``; honored positive-weight ``blocks`` in
+    ``filter_unique_minima``; fixed ``atomic_write_xyz`` read-write ``fsync``
+    and ``get_adaptive_mutation_config`` ``prob_floor`` clamp; short-circuited
+    negative metadata matches in ``_filter_by_composition`` and memoized
+    process-wide SQLite JSON1 checks; removed unused ``DEFAULT_ENERGY_TOLERANCE``,
+    ``SCGONotImplementedError``, ``package_version``, dead fallbacks, and
+    redundant re-exports.
+  - **Surface, cluster-adsorbate & system types (`surface/`, `cluster_adsorbate/`, `system_types/`)**:
+    Allowed intra-layer mobile-slab fragmentation on open/stepped crystal slabs
+    (e.g. ``fcc(110)``) during ``surface``/``surface_adsorbate`` validation while
+    still rejecting detached top layers; forwarded
+    ``ClusterAdsorbateConfig.structure_min_distance_factor`` to surface deposit
+    validation; fixed ``validate_adsorbate_definition`` mismatched
+    ``core_symbols`` and ``surface_adsorbate`` guards and enforced strict types
+    in ``AdsorbateDefinition.__post_init__``; aligned ``_core_to_analysis_frame``
+    via ``fit_world_frame``; cached ``layer_stacking_cutoff_from_template``,
+    reduced flat-slab ``slab_exposed_top_layer_indices`` geometry work, and
+    forwarded ``n_jobs`` in ``build_hierarchical_core_fragment_cluster_batch``;
+    removed dead ``radii_derived_height_bounds`` and redundant ``SystemPolicy``
+    properties.
+  - **Initialization & symmetry (`initialization/`, `symmetry/`)**:
+    Fixed ``mutate_core_operators`` at loose ``symmetry_tol`` (e.g. ``0.1`` Å),
+    anchored ``_solve_reconstructed_rep_step`` on reconstructed symmetric
+    coordinates, made ``symmetrize_or_tag_core`` non-mutating for ``C1``/``None``,
+    forwarded ``blmin_ratio=None`` in ``symmetry:<PG>`` templates, preserved
+    contiguous species runs in ``_add_atoms_batch_mode``, and guarded
+    ``n_atoms <= 2`` in ``_run_template_strategy``; replaced O(N² log N)
+    template rotation hashing with O(1) ``random_rotation_matrix``, moved
+    ``KDTree`` into convex-hull batch placement, vectorized
+    ``dinfh_inversion_pairs``, skipped discarded exact-candidate postprocessing
+    when ``include_exact=False``, and removed dead helpers
+    (``geometry_helpers.pairwise_distances``, ``_assign_exact_composition``,
+    ``analyze_disconnection``, ``_is_valid_placement``, ``_is_exact_template_size``,
+    ``cluster_passes_ga_blmin``).
+  - **Calculators & TorchSim (`calculators/`, `utils/{cuda,mlip_extras,torchsim_policy}.py`)**:
+    Blocked single-system UMA ``"turbo"`` / ``inner.inference_settings`` reuse in
+    batched TorchSim; checked device alongside dtype in
+    ``ensure_torchsim_mace_wrapper``; released calibration GPU ``SimState``
+    tensors before ``mem_get_info`` and ``release_gpu_memory``; allowed upward
+    ``VramBatcherState`` re-calibration on smaller NEB batches; rejected ``bool``
+    in ``as_torch_device`` and skipped CUDA sync on explicit ``"cpu"``/``"mps"``;
+    hoisted loop-invariant SHAKE masks, eliminated redundant GPU→CPU syncs in
+    SHAKE/RATTLE and FairChem batching, vectorized ``select_sub_constraint``
+    with ``torch.searchsorted``, and added a NumPy fast-path for
+    ``max_incoming_group_scaler``.
+  - **Algorithms, GA patches, TS/NEB, minima search & runners (`algorithms/`, `ase_ga_patches/`, `ts_search/`, `minima_search/`, `param_presets.py`, `runner_*.py`)**:
+    Passed full ``n_slab`` to GA relaxers on slab-search systems, checked
+    ``moved_past_identity`` and top-layer repulsion in ``InPlaneSlideMutation``,
+    used ``apply_constraint=False`` in ``bh_go``/``simple_go`` position resets,
+    called ``_shrink_dr()`` on PG rejection, fixed ``rattle_mobile_slab_positions``
+    partial-``inf`` rows, guarded NaN fitness/``raw_score`` in early stopping and
+    ``Population``, removed unbounded ``Population.all_cand`` and dead clash
+    helpers, combined ``_read_candidate_batch`` into one DB pass, and reused
+    cached bond matrices in ``_rescue_best_candidate``; fixed split-reactant PBC
+    swaps, multi-cell ``consistent_product_positions`` snapping,
+    non-deepcopyable calculator crashes in ``neb_finalize``, ``surface_adsorbate``
+    TS geometry resolution without ``adsorbate_definition``, ASE final-force
+    error escalation, parallel NEB GPU cleanup, and
+    ``NebRunConfig.from_resolved_knobs`` override precedence while slicing mobile
+    atoms before ``bonded_pairs`` in surface symmetry alignment; re-sorted
+    recovered parallel Hessian minima by energy, hoisted pre-flight validation
+    and composition expansion before run-dir creation, defaulted ``EMT`` TS
+    presets to ``use_torchsim=False``, validated ``optimizer_params`` slots/keys
+    up front, avoided requiring MACE when a custom GO calculator is provided,
+    rejected ``Pt(CO)0`` formulas, and tightened/consolidated the test suite.
 - **Template initialization robustness (`templates.py`, `symmetry_templates.py`, `initializers.py`)**:
   - Preserved coordination-balanced surface/core alloy placement and
     ``[s_min, s_max]`` rescaling in ``_adjust_template_to_target`` instead of

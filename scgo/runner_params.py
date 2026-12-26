@@ -47,7 +47,11 @@ from scgo.utils.output_paths import (
     resolve_run_path_key,
 )
 from scgo.utils.phase_logging import format_count_of
-from scgo.utils.run_helpers import initialize_params, initialize_ts_params
+from scgo.utils.run_helpers import (
+    initialize_params,
+    initialize_ts_params,
+    validate_algorithm_params,
+)
 from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 from scgo.utils.validation import as_int_like
 
@@ -120,6 +124,7 @@ class RunGOCampaignContext:
     composition_adsorbate: list[
         tuple[AdsorbateDefinition | None, Atoms | list[Atoms] | None]
     ]
+    user_params: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +141,7 @@ class RunGOTSContext:
     ts_params: dict[str, Any] | None = None
     user_ts_params: dict[str, Any] | None = None
     ts_base: dict[str, Any] | None = None
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -161,6 +167,7 @@ class _GOTSPreamble:
     seed: int | None
     ts_kwargs: dict[str, Any]
     ts_base: dict[str, Any] | None = None
+    cluster_adsorbate_config: ClusterAdsorbateConfig | None = None
 
 
 @dataclass(frozen=True)
@@ -230,11 +237,17 @@ def _validate_top_level_keys(params: Mapping[str, Any]) -> None:
 
 
 def _validate_optimizer_rng(params: Mapping[str, Any]) -> None:
-    """Validate ``optimizer_params`` mapping structure and reject per-slot ``rng``."""
+    """Validate ``optimizer_params`` slot names, mappings, per-slot ``rng``, and keys."""
     opt = params.get("optimizer_params")
     if not isinstance(opt, Mapping):
         raise SCGOValidationError(
             f"params['optimizer_params'] must be a mapping, got {type(opt).__name__}."
+        )
+    unknown_slots = set(opt) - set(_ALGO_KEYS)
+    if unknown_slots:
+        raise SCGOValidationError(
+            f"Unknown optimizer_params slot(s): {sorted(unknown_slots)}. "
+            f"Expected keys: {list(_ALGO_KEYS)}"
         )
     for algo in _ALGO_KEYS:
         if algo not in opt:
@@ -250,6 +263,7 @@ def _validate_optimizer_rng(params: Mapping[str, Any]) -> None:
                 f'"rng" should not be in params["optimizer_params"]["{algo}"]. '
                 f'Use the "seed" parameter instead.'
             )
+        validate_algorithm_params(dict(algo_params), algo)
 
 
 def _reject_slot_identity_keys(params: Mapping[str, Any] | None) -> None:
@@ -298,28 +312,25 @@ def _connectivity_for_adsorbate_inputs(
     )
 
 
-def _open_go_system(
+def _open_system_preamble(
     *,
+    context: str,
     system_type: SystemType | None,
     surface_config: SurfaceSystemConfig | None,
-    params: Mapping[str, Any] | None,
-    context: str,
+    go_params: Mapping[str, Any] | None = None,
+    ts_params: Mapping[str, Any] | None = None,
 ) -> tuple[SystemType, SurfaceSystemConfig | None]:
+    """Validate system_type, reject forbidden system keys, and reconcile surface_config."""
     st = _require_system_type(system_type, context)
-    if params is not None:
-        _reject_system_keys(params, context=context, kind="go")
-        _reject_slot_identity_keys(params)
-    resolved_surface = resolve_and_validate_surface_config(
-        st,
-        [
-            ("surface_config", surface_config),
-            (
-                "go_params['surface_config']",
-                params.get("surface_config") if params is not None else None,
-            ),
-        ],
-    )
-    return st, resolved_surface
+    sources: list[tuple[str, Any]] = [("surface_config", surface_config)]
+    if go_params is not None:
+        _reject_system_keys(go_params, context=context, kind="go")
+        _reject_slot_identity_keys(go_params)
+        sources.append(("go_params['surface_config']", go_params.get("surface_config")))
+    if ts_params is not None:
+        _reject_system_keys(ts_params, context=context, kind="ts")
+        sources.append(("ts_params['surface_config']", ts_params.get("surface_config")))
+    return st, resolve_and_validate_surface_config(st, sources)
 
 
 def _resolve_adsorbate_composition_for_params(
@@ -330,7 +341,6 @@ def _resolve_adsorbate_composition_for_params(
     params: Mapping[str, Any] | None,
     adsorbates: AdsorbatesInput | None,
     context: str,
-    connectivity_params: Mapping[str, Any] | None = None,
 ) -> tuple[AdsorbateDefinition | None, list[Atoms] | None, list[str]]:
     """Resolve core/adsorbate composition against validated system and params."""
     policy = get_system_policy(system_type)
@@ -338,16 +348,13 @@ def _resolve_adsorbate_composition_for_params(
     preset_ads = (
         extract_adsorbate_definition_from_params(params) if params is not None else None
     )
-    conn_src = connectivity_params if connectivity_params is not None else params
     return resolve_adsorbate_run_composition(
         system_type=system_type,
         composition=comp,
         adsorbates=adsorbates,
         preset_adsorbate_definition=preset_ads,
         context=context,
-        connectivity_factor=_connectivity_for_adsorbate_inputs(
-            conn_src, surface_config
-        ),
+        connectivity_factor=_connectivity_for_adsorbate_inputs(params, surface_config),
     )
 
 
@@ -380,7 +387,7 @@ def _validate_go_ts_param_coherence(
     ts_params: dict[str, Any],
     system_type: SystemType,
     surface_config: SurfaceSystemConfig | None,
-) -> None:
+) -> ClusterAdsorbateConfig | None:
     """Validate GO/TS params coherence against run-level system definition."""
     resolve_and_validate_surface_config(
         system_type,
@@ -432,7 +439,7 @@ def _validate_go_ts_param_coherence(
             "GO/TS coherence error: go_params['freeze_core_geometry']=True "
             "cannot be paired with ts_params['ts_target_mode']='nanoparticle_restructuring'."
         )
-    _validate_and_merge_cluster_adsorbate_config(
+    return _validate_and_merge_cluster_adsorbate_config(
         go_prepared.get("cluster_adsorbate_config"),
         ts_params.get("cluster_adsorbate_config"),
     )
@@ -456,10 +463,9 @@ def _resolve_go_params(
     """Merge GO params with defaults, validate keys/slots, and inject ``surface_config``."""
     merged = initialize_params(go_params)
     _validate_top_level_keys(merged)
-    _validate_optimizer_rng(merged)
     _reject_slot_identity_keys(merged)
+    _validate_optimizer_rng(merged)
     if surface_config is not None and merged.get("surface_config") is None:
-        merged = _copy_params(merged)
         merged["surface_config"] = surface_config
     return merged
 
@@ -479,7 +485,6 @@ def _resolve_ts_params(
         go_params=go_params,
     )
     if surface_config is not None and merged.get("surface_config") is None:
-        merged = _copy_params(merged)
         merged["surface_config"] = surface_config
     return merged
 
@@ -669,7 +674,6 @@ def _resolve_campaign_compositions(
     params: Mapping[str, Any] | None,
     adsorbates: AdsorbatesInput | None,
     context: str,
-    connectivity_params: Mapping[str, Any] | None = None,
 ) -> tuple[
     list[list[str]],
     list[tuple[AdsorbateDefinition | None, Atoms | list[Atoms] | None]],
@@ -678,8 +682,7 @@ def _resolve_campaign_compositions(
     preset_ads = (
         extract_adsorbate_definition_from_params(params) if params is not None else None
     )
-    conn_src = connectivity_params if connectivity_params is not None else params
-    conn_factor = _connectivity_for_adsorbate_inputs(conn_src, surface_config)
+    conn_factor = _connectivity_for_adsorbate_inputs(params, surface_config)
     allow_empty = get_system_policy(system_type).slab_is_search_target
     full_compositions: list[list[str]] = []
     composition_adsorbate: list[
@@ -734,11 +737,11 @@ def _prepare_run_go_context(
     system_type: SystemType | None,
     adsorbates: AdsorbatesInput | None,
 ) -> RunGOContext:
-    st, resolved_surface = _open_go_system(
+    st, resolved_surface = _open_system_preamble(
+        context="run_go",
         system_type=system_type,
         surface_config=surface_config,
-        params=params,
-        context="run_go",
+        go_params=params,
     )
     ads_def, ads_temp, comp = _resolve_adsorbate_composition_for_params(
         composition,
@@ -793,11 +796,11 @@ def _prepare_run_go_campaign_context(
     system_type: SystemType | None,
     adsorbates: AdsorbatesInput | None,
 ) -> RunGOCampaignContext:
-    st, resolved_surface = _open_go_system(
+    st, resolved_surface = _open_system_preamble(
+        context="run_go_campaign",
         system_type=system_type,
         surface_config=surface_config,
-        params=params,
-        context="run_go_campaign",
+        go_params=params,
     )
     params_prep = _merge_adsorbate_context_into_params(
         params,
@@ -835,27 +838,8 @@ def _prepare_run_go_campaign_context(
         calculator_for_global_optimization=calculator_for_global_optimization,
         output_summary_dir=str(campaign_root_path),
         composition_adsorbate=composition_adsorbate,
+        user_params=dict(params) if params is not None else None,
     )
-
-
-def _open_ts_preamble(
-    *,
-    context: str,
-    system_type: SystemType | None,
-    surface_config: SurfaceSystemConfig | None,
-    ts_params: Mapping[str, Any] | None,
-    go_params: Mapping[str, Any] | None = None,
-) -> tuple[SystemType, SurfaceSystemConfig | None]:
-    """Validate system_type, reject forbidden system keys, and reconcile surface_config."""
-    st = _require_system_type(system_type, context)
-    sources: list[tuple[str, Any]] = [("surface_config", surface_config)]
-    if go_params is not None:
-        _reject_system_keys(go_params, context=context, kind="go")
-        sources.append(("go_params['surface_config']", go_params.get("surface_config")))
-    if ts_params is not None:
-        _reject_system_keys(ts_params, context=context, kind="ts")
-        sources.append(("ts_params['surface_config']", ts_params.get("surface_config")))
-    return st, resolve_and_validate_surface_config(st, sources)
 
 
 def _finalize_ts_preamble(
@@ -866,7 +850,13 @@ def _finalize_ts_preamble(
     go_mat: dict[str, Any] | None,
     seed: int | None,
     verbosity: int,
-) -> tuple[dict[str, Any], dict[str, Any] | None, int | None, dict[str, Any]]:
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any] | None,
+    int | None,
+    dict[str, Any],
+    ClusterAdsorbateConfig | None,
+]:
     """Resolve TS params/base/seed/kwargs (plus GO/TS coherence when ``go_mat`` is set)."""
     ts_mat = _resolve_ts_params(
         ts_params,
@@ -875,8 +865,9 @@ def _finalize_ts_preamble(
         go_params=go_mat,
     )
     eff_seed = resolve_workflow_seed(seed_kw=seed, go_params=go_mat, ts_params=ts_mat)
+    cluster_cfg: ClusterAdsorbateConfig | None = None
     if go_mat is not None:
-        _validate_go_ts_param_coherence(
+        cluster_cfg = _validate_go_ts_param_coherence(
             go_prepared=go_mat,
             ts_params=ts_mat,
             system_type=st,
@@ -895,7 +886,7 @@ def _finalize_ts_preamble(
     ts_kwargs = coerce_ts_params_to_runner_kwargs(
         ts_mat, system_type=st, surface_config=resolved_surface
     )
-    return ts_mat, ts_base, eff_seed, ts_kwargs
+    return ts_mat, ts_base, eff_seed, ts_kwargs, cluster_cfg
 
 
 def _prepare_go_ts_preamble(
@@ -909,7 +900,7 @@ def _prepare_go_ts_preamble(
     verbosity: int = 1,
 ) -> _GOTSPreamble:
     """Resolve and validate GO+TS params. Callers own adsorbate composition."""
-    st, resolved_surface = _open_ts_preamble(
+    st, resolved_surface = _open_system_preamble(
         context=context,
         system_type=system_type,
         surface_config=surface_config,
@@ -917,7 +908,7 @@ def _prepare_go_ts_preamble(
         go_params=go_params,
     )
     go_mat = _resolve_go_params(go_params, surface_config=resolved_surface)
-    ts_mat, ts_base, eff_seed, ts_kwargs = _finalize_ts_preamble(
+    ts_mat, ts_base, eff_seed, ts_kwargs, cluster_cfg = _finalize_ts_preamble(
         st=st,
         resolved_surface=resolved_surface,
         ts_params=ts_params,
@@ -926,7 +917,14 @@ def _prepare_go_ts_preamble(
         verbosity=verbosity,
     )
     return _GOTSPreamble(
-        st, resolved_surface, go_mat, ts_mat, eff_seed, ts_kwargs, ts_base
+        st,
+        resolved_surface,
+        go_mat,
+        ts_mat,
+        eff_seed,
+        ts_kwargs,
+        ts_base,
+        cluster_cfg,
     )
 
 
@@ -940,13 +938,13 @@ def _prepare_ts_preamble(
     verbosity: int = 1,
 ) -> _TSPreamble:
     """Resolve and validate TS params. Callers own adsorbate composition."""
-    st, resolved_surface = _open_ts_preamble(
+    st, resolved_surface = _open_system_preamble(
         context=context,
         system_type=system_type,
         surface_config=surface_config,
         ts_params=ts_params,
     )
-    ts_mat, ts_base, eff_seed, ts_kwargs = _finalize_ts_preamble(
+    ts_mat, ts_base, eff_seed, ts_kwargs, _cluster_cfg = _finalize_ts_preamble(
         st=st,
         resolved_surface=resolved_surface,
         ts_params=ts_params,
@@ -1019,6 +1017,7 @@ def _prepare_run_go_ts_context(
         ts_params=prepared.ts_mat,
         user_ts_params=dict(ts_params) if ts_params is not None else None,
         ts_base=prepared.ts_base,
+        cluster_adsorbate_config=prepared.cluster_adsorbate_config,
     )
 
 

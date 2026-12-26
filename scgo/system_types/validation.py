@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 import numpy as np
 from ase import Atoms
@@ -227,9 +228,16 @@ def validate_structure_for_system_type(
         cluster_adsorbate_config=cluster_adsorbate_config,
         surface_config=surface_config,
     )
+    min_dist_factor = (
+        max(
+            float(cluster_adsorbate_config.structure_min_distance_factor),
+            BLMIN_RATIO_DEFAULT,
+        )
+        if cluster_adsorbate_config is not None
+        else BLMIN_RATIO_DEFAULT
+    )
     if policy.uses_surface and surface_config is not None:
-        if policy.requires_slab_prefix_validation:
-            validate_surface_config_slab_prefix(atoms, surface_config)
+        validate_surface_config_slab_prefix(atoms, surface_config)
         if (
             policy.slab_is_search_target
             and n_slab_deposit is None
@@ -278,15 +286,19 @@ def validate_structure_for_system_type(
                 n_core: int | None,
                 frags: list[int] | None,
                 stacking: float | None,
+                allow_fragmentation_override: bool = False,
             ) -> None:
                 eff_flags = effective_deposit_validation_policy(
                     flags, n_core_mobile=n_core, adsorbate_fragment_lengths=frags
                 )
+                if allow_fragmentation_override:
+                    eff_flags = replace(eff_flags, allow_cluster_fragmentation=True)
                 ok, msg = validate_supported_cluster_deposit(
                     target,
                     prefix_len,
                     surface_normal_axis=axis,
                     use_mic=use_mic,
+                    min_distance_factor=min_dist_factor,
                     connectivity_factor=cf,
                     n_core_mobile=n_core,
                     adsorbate_fragment_lengths=frags,
@@ -316,7 +328,9 @@ def validate_structure_for_system_type(
             ):
                 # Validate slab-as-search-target + adsorbate in two physical
                 # layers: (1) mobile top slab layer(s) against the frozen slab
-                # prefix, then (2) adsorbate fragment(s) against the full slab.
+                # prefix (open/stepped crystal top rows connect via the 2nd
+                # layer, so each top subgroup must touch the frozen slab), then
+                # (2) adsorbate fragment(s) against the full slab.
                 layer_stacking = layer_stacking_cutoff_from_template(
                     surface_config.slab,
                     n_slab_eff,
@@ -331,6 +345,7 @@ def validate_structure_for_system_type(
                     n_core=None,
                     frags=None,
                     stacking=layer_stacking,
+                    allow_fragmentation_override=True,
                 )
                 ads_stacking = _slab_vdw_cutoff(
                     atoms.get_chemical_symbols()[n_slab_full:]
@@ -372,13 +387,16 @@ def validate_structure_for_system_type(
                     n_core=n_core_for_deposit,
                     frags=frag_lengths,
                     stacking=stacking_cutoff,
+                    allow_fragmentation_override=(
+                        policy.slab_is_search_target and n_mobile_slab_search > 0
+                    ),
                 )
         elif system_type == "surface" and len(atoms) >= 2:
             # Bare surface with all slab atoms fixed or non-prefix partition:
             # still enforce steric clash checks under MIC so fused slabs fail fast.
             diagnostics = get_structure_diagnostics(
                 atoms,
-                BLMIN_RATIO_DEFAULT,
+                min_dist_factor,
                 cf,
                 use_mic=use_mic,
             )
@@ -386,21 +404,13 @@ def validate_structure_for_system_type(
                 raise SCGOValidationError(
                     f"Validation failed for {atoms.get_chemical_formula()} surface slab "
                     f"({len(atoms)} atoms):\n"
-                    f"Atomic clashes detected with min_distance_factor={BLMIN_RATIO_DEFAULT}:\n"
+                    f"Atomic clashes detected with min_distance_factor={min_dist_factor}:\n"
                     f"  " + "\n  ".join(diagnostics.clash_details[:5])
                 )
     else:
         # Non-surface (gas_cluster_adsorbate or bare gas_cluster). Compute the
         # distance matrix and connected components once for both clashes and
         # whole-region connectivity.
-        min_dist_factor = (
-            max(
-                float(cluster_adsorbate_config.structure_min_distance_factor),
-                BLMIN_RATIO_DEFAULT,
-            )
-            if cluster_adsorbate_config is not None
-            else BLMIN_RATIO_DEFAULT
-        )
         diagnostics = get_structure_diagnostics(
             atoms,
             min_dist_factor,

@@ -173,8 +173,6 @@ def test_vram_autocalibration_reprobes_when_incoming_batch_grows_past_clamp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A 1-item batch clamp must trigger re-calibration when a 50-item batch arrives."""
-    import torch_sim as ts
-
     relaxer = TorchSimBatchRelaxer(
         model=_SpringTorchSimModel(),
         device="cpu",
@@ -262,7 +260,51 @@ def test_vram_autocalibration_reprobes_when_incoming_batch_grows_past_clamp(
     )
     assert calls == [1, 50, 1]
     assert batcher.max_memory_scaler == pytest.approx(4.0)
-    _ = ts
+
+
+def test_vram_batcher_state_captures_upward_recalibration_and_numpy_scaler_fastpath() -> (
+    None
+):
+    """Upward re-calibration on a smaller batch updates scaler without shrinking cap."""
+    from scgo.calculators.torchsim_autobatch import (
+        VramBatcherState,
+        max_incoming_group_scaler,
+    )
+
+    state = VramBatcherState(max_memory_scaler=50.0, scaler_cap_atoms=500)
+    state.capture_from_batcher(
+        SimpleNamespace(max_memory_scaler=120.0, _scgo_vram_clamped_groups=None),
+        probe_cap=200,
+    )
+    assert state.max_memory_scaler == pytest.approx(120.0)
+    assert state.scaler_cap_atoms == 500
+
+    # Lower scaler at smaller probe_cap does not overwrite the higher cached scaler.
+    state.capture_from_batcher(SimpleNamespace(max_memory_scaler=40.0), probe_cap=200)
+    assert state.max_memory_scaler == pytest.approx(120.0)
+    assert state.scaler_cap_atoms == 500
+
+    # Numpy fast-path avoids constructing a SimState for Sequence[Atoms].
+    class _ForbidInit:
+        def initialize_state(self, *_a: Any, **_k: Any) -> Any:
+            raise AssertionError("initialize_state must not be called on fast path")
+
+    gas = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], pbc=False)
+    bulk = Atoms(
+        "Cu4",
+        positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        cell=[4.0, 4.0, 4.0],
+        pbc=True,
+    )
+    got = max_incoming_group_scaler(
+        _ForbidInit(),
+        torch.float64,
+        [gas, bulk],
+        memory_scales_with="n_atoms_x_density",
+        cutoff=6.0,
+    )
+    # gas: 2 * 2 / (2*2*3 / 1000) = 333.33; bulk: 4 * 4 / (64 / 1000) = 250.0
+    assert got == pytest.approx(4.0 / (12.0 / 1000.0))
 
 
 def test_oom_scaler_backoff_is_scoped_by_kind_and_respects_single_group_floor() -> None:

@@ -156,23 +156,53 @@ def test_validate_connectivity_policy_surface_entry_point() -> None:
     assert "not connected" in msg
 
 
-def test_bare_surface_has_no_connectivity_gate() -> None:
-    """Bare ``surface`` skips the per-minimum connectivity gate entirely."""
+def test_bare_surface_open_fcc110_and_detached_top_layer() -> None:
+    """Open fcc(110) slabs with mobile top layer pass; detached top layers fail."""
+    from ase.build import fcc110
+
+    slab = fcc110("Pt", size=(2, 2, 4), vacuum=10.0)
+    surf = make_surface_config(
+        slab, fix_all_slab_atoms=False, n_relax_top_slab_layers=1
+    )
+    # Valid unmodified fcc(110) has disconnected intra-layer top rows that bond
+    # through the 2nd layer and must pass bare surface validation.
+    validate_structure_for_system_type(
+        slab.copy(), system_type="surface", surface_config=surf
+    )
+    # Lifting the top layer far away must fail.
+    detached = slab.copy()
+    z_top = slab_surface_extreme(slab, 2, upper=True)
+    detached.positions[detached.positions[:, 2] > z_top - 0.3, 2] += 5.0
+    with pytest.raises(SCGOValidationError):
+        validate_structure_for_system_type(
+            detached, system_type="surface", surface_config=surf
+        )
+
+
+def test_surface_validation_honors_structure_min_distance_factor() -> None:
+    """Surface validation forwards ClusterAdsorbateConfig.structure_min_distance_factor."""
     slab = _pt_slab()
     z_top = slab_surface_extreme(slab, 2, upper=True)
-    # Disconnected mobile (would fail the surface connectivity policy) — but the
-    # bare ``surface`` type never invokes it.
+    # Pt2 dimer at 2.10 Å (ratio ~0.77 > 0.70 default, < 0.85 configured floor).
     mobile = Atoms(
-        symbols=["Pt", "Pt"],
-        positions=[[0.0, 0.0, z_top + 5.0], [2.77, 2.40, z_top + 5.0]],
+        "Pt2",
+        positions=[[1.0, 1.0, z_top + 2.3], [3.10, 1.0, z_top + 2.3]],
         cell=slab.cell,
         pbc=slab.pbc,
     )
     combined = combine_slab_adsorbate(slab, mobile)
     surf = make_surface_config(slab)
     validate_structure_for_system_type(
-        combined, system_type="surface", surface_config=surf
+        combined, system_type="surface_cluster", surface_config=surf
     )
+    strict_cfg = ClusterAdsorbateConfig(structure_min_distance_factor=0.85)
+    with pytest.raises(SCGOValidationError, match="[Cc]lash|[Tt]oo close"):
+        validate_structure_for_system_type(
+            combined,
+            system_type="surface_cluster",
+            surface_config=surf,
+            validation=StructureValidationPolicy(cluster_adsorbate_config=strict_cfg),
+        )
 
 
 def test_gateway_honors_cluster_adsorbate_config() -> None:

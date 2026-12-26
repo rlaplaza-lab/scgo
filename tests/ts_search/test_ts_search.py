@@ -742,52 +742,6 @@ def test_save_neb_result_failed(tmp_path: Path) -> None:
     assert load_completed_neb_result(outdir, "3_4") is None
 
 
-def test_load_completed_neb_result_requires_converged_and_ts_xyz(
-    tmp_path: Path,
-) -> None:
-    """Resume rejects success-without-convergence or missing TS geometry."""
-    outdir = str(tmp_path)
-    ts_atoms = Atoms("H2", positions=[[0, 0, 0], [1.2, 0, 0]])
-    ts_atoms.center(vacuum=5.0)
-    base = {
-        "status": "success",
-        "pair_id": "0_1",
-        "neb_converged": False,
-        "n_images": 5,
-        "spring_constant": 0.1,
-        "reactant_energy": -1.0,
-        "product_energy": -0.8,
-        "ts_energy": -0.5,
-        "barrier_height": 0.5,
-        "transition_state": ts_atoms,
-        "ts_image_index": 3,
-        "error": None,
-        "use_torchsim": False,
-        "fmax": 0.05,
-        "neb_steps": 100,
-        "interpolation_method": "idpp",
-    }
-    save_neb_result(base, outdir, "0_1")
-    assert load_completed_neb_result(outdir, "0_1") is None
-
-    converged = dict(base)
-    converged["neb_converged"] = True
-    converged["pair_id"] = "2_3"
-    save_neb_result(converged, outdir, "2_3")
-    os.remove(os.path.join(outdir, "ts_2_3.xyz"))
-    assert load_completed_neb_result(outdir, "2_3") is None
-
-    converged["pair_id"] = "5_6"
-    save_neb_result(converged, outdir, "5_6")
-    meta_path = os.path.join(outdir, "neb_5_6_metadata.json")
-    with open(meta_path) as f:
-        meta = json.load(f)
-    meta.pop("neb_converged", None)
-    with open(meta_path, "w") as f:
-        json.dump(meta, f)
-    assert load_completed_neb_result(outdir, "5_6") is None
-
-
 def test_serial_resume_skips_completed_pair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1942,18 +1896,7 @@ def test_interpolate_path_interior_images_have_isolated_key_value_pairs(
 def test_serial_neb_shared_calculator_fallback_reaches_neb(
     cu3_triangle: Atoms, cu3_linear: Atoms, tmp_path: Path
 ) -> None:
-    """A calculator that cannot be deep-copied falls back to a shared instance.
-
-    ASE ``NEB.get_forces`` raises ``ValueError`` when images share one
-    calculator unless ``allow_shared_calculator=True``. The serial fallback must
-    set that flag so the run reaches (and steps) NEB construction instead of
-    failing with the shared-calculator error.
-
-    ``_finalize_neb_result`` deep-copies the TS image (including its calculator);
-    it is patched here so the deliberately non-deep-copyable calculator does not
-    trip that unrelated code path — the assertion is about NEB construction.
-    """
-    from unittest.mock import patch
+    """A non-deepcopyable calculator falls back to a shared instance and finalizes cleanly."""
 
     class _NoDeepcopyEMT(EMT):
         def __deepcopy__(self, _memo: Any) -> Any:
@@ -1964,26 +1907,24 @@ def test_serial_neb_shared_calculator_fallback_reaches_neb(
     reactant.calc = _NoDeepcopyEMT()
     product.calc = _NoDeepcopyEMT()
 
-    with patch("scgo.ts_search.neb_execution._finalize_neb_result") as finalize_mock:
-        result = find_transition_state(
-            reactant,
-            product,
-            calculator=_NoDeepcopyEMT(),
-            output_dir=str(tmp_path),
-            pair_id="shared_calc",
-            n_images=3,
-            fmax=0.5,
-            neb_steps=1,
-            use_torchsim=False,
-            verbosity=0,
-        )
+    result = find_transition_state(
+        reactant,
+        product,
+        calculator=_NoDeepcopyEMT(),
+        output_dir=str(tmp_path),
+        pair_id="shared_calc",
+        n_images=3,
+        fmax=0.5,
+        neb_steps=1,
+        use_torchsim=False,
+        verbosity=0,
+    )
 
-    assert "status" in result
     err = str(result.get("error") or "").lower()
-    # The specific shared-calculator ASE ValueError must not appear.
     assert "share the same calculator" not in err
-    # NEB was constructed and stepped (finalize was reached).
-    finalize_mock.assert_called_once()
+    assert "cannot be deep-copied" not in err
+    assert result["transition_state"] is not None
+    assert result["transition_state"].calc is None
     assert int(result.get("steps_taken") or 0) >= 1
 
 
@@ -2643,21 +2584,9 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
         imgs[-1].info["scgo_symmetry_copy"] = True
         return imgs
 
-    sp_calls: list[int] = []
+    from tests.ts_search.neb_fixtures import StubNebRelaxer
 
-    class _DriftedRelaxer:
-        def relax_batch(
-            self, atoms_list: list[Atoms], steps: int = 0
-        ) -> list[tuple[float, Atoms]]:
-            _ = steps
-            sp_calls.append(len(atoms_list))
-            out = []
-            for img in atoms_list:
-                c = img.copy()
-                c.arrays["forces"] = np.zeros((len(img), 3), dtype=float)
-                # Return drifted energy (-9.0 vs GO product -9.9 -> 0.9 eV > 0.1 eV)
-                out.append((-9.0, c))
-            return out
+    drifted_relaxer = StubNebRelaxer(sp_energy=-9.0)
 
     monkeypatch.setattr(ts_mod, "require_torchsim", lambda: None)
     monkeypatch.setattr(ts_mod, "interpolate_path", _spy_interp)
@@ -2680,13 +2609,15 @@ def test_serial_torchsim_symmetry_copy_drift_veto_and_stale_tag_clear(
         fmax=1.0,
         neb_steps=2,
         use_torchsim=True,
-        relaxer=_DriftedRelaxer(),
+        relaxer=drifted_relaxer,
         n_slab=n_slab,
         neb_interpolation_mic=True,
         max_endpoint_mismatch=None,
         verbosity=0,
     )
-    assert sp_calls, "Expected single-point evaluation of symmetry-copy endpoint"
+    assert drifted_relaxer.sp_calls > 0, (
+        "Expected single-point evaluation of symmetry-copy endpoint"
+    )
     assert result["status"] == "skipped"
     assert "symmetry copy" in str(result.get("error", "")).lower()
 
@@ -2718,35 +2649,20 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(
     assert "non-finite" in str(res.get("error", "")).lower()
 
     # Non-finite final_fmax in find_transition_state must skip _finalize_neb_result.
-    from scgo.calculators.torchsim_neb import NebBandRelaxOutput
     from scgo.ts_search import transition_state as ts_mod
+    from tests.ts_search.neb_fixtures import StubNebRelaxer
 
-    class _NanForceRelaxer:
-        def relax_batch(
-            self, atoms_list: list[Atoms], steps: int = 0
-        ) -> list[tuple[float, Atoms]]:
-            _ = steps
-            out = []
-            for img in atoms_list:
-                c = img.copy()
-                c.arrays["forces"] = np.zeros((len(img), 3), dtype=float)
-                out.append((-1.0, c))
-            return out
-
-        def relax_neb_bands(self, bands: list[list[Atoms]], **_kw: Any) -> list[Any]:
-            return [
-                NebBandRelaxOutput(
-                    images=[img.copy() for img in band],
-                    energies=[-1.0] * len(band),
-                    converged=False,
-                    final_fmax=float("nan"),
-                    steps_taken=1,
-                    force_calls=2,
-                    failed=True,
-                    error="NEB forces are non-finite (fmax=nan)",
-                )
-                for band in bands
-            ]
+    nan_relaxer = StubNebRelaxer(
+        sp_energy=-1.0,
+        endpoint_energy=-1.0,
+        interior_energy=-1.0,
+        converged=False,
+        final_fmax=float("nan"),
+        steps_taken=1,
+        force_calls=2,
+        failed=True,
+        error="NEB forces are non-finite (fmax=nan)",
+    )
 
     r_atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.8]])
     p_atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.8]])
@@ -2768,7 +2684,7 @@ def test_nan_barrier_and_nonfinite_fmax_rejected(
         n_images=1,
         neb_steps=1,
         use_torchsim=True,
-        relaxer=_NanForceRelaxer(),
+        relaxer=nan_relaxer,
         align_endpoints=False,
         verbosity=0,
     )
@@ -3555,7 +3471,7 @@ def test_surface_frozen_core_deposition_and_targeted_mutation_weights(
 def test_ts_resume_preserves_constraints(tmp_path: Path) -> None:
     """save_neb_result / load_completed_neb_result round-trips FixAtoms & FixBondLengths."""
     from scgo.ts_search.neb_checkpoint import resume_completed_pair
-    from scgo.utils.helpers import extract_fixatoms_indices
+    from scgo.utils.validation import extract_fixatoms_indices
 
     atoms = Atoms(
         "Pt2OH",
@@ -3859,63 +3775,6 @@ def test_run_transition_state_campaign_fails_fast_when_params_none(
             output_dir=str(tmp_path),
             params=None,
         )
-
-
-def test_resume_fails_closed_on_corrupt_endpoint_xyz(tmp_path: Path) -> None:
-    """Corrupt reactant_*.xyz / product_*.xyz returns None so resume cleanly re-runs the pair."""
-    from scgo.ts_search.neb_checkpoint import load_completed_neb_result
-
-    pair_dir = tmp_path / "pair_0_1"
-    pair_dir.mkdir()
-    ts_atoms = Atoms("Cu2", positions=[[0.0, 0.0, 0.0], [2.6, 0.0, 0.0]])
-    save_neb_result(
-        {
-            "pair_id": "0_1",
-            "status": "success",
-            "neb_converged": True,
-            "n_images": 3,
-            "spring_constant": 0.1,
-            "reactant_energy": -2.0,
-            "product_energy": -1.9,
-            "ts_energy": -1.5,
-            "ts_image_index": 2,
-            "barrier_height": 0.5,
-            "n_imaginary_modes": 1,
-            "transition_state": ts_atoms,
-            "reactant_structure": ts_atoms.copy(),
-            "product_structure": ts_atoms.copy(),
-        },
-        str(pair_dir),
-        "0_1",
-    )
-    assert load_completed_neb_result(pair_dir, "0_1") is not None
-    (pair_dir / "product_0_1.xyz").write_text(
-        "not_an_integer\nbad xyz\n", encoding="utf-8"
-    )
-    assert load_completed_neb_result(pair_dir, "0_1") is None
-
-
-def test_write_final_unique_ts_removes_stale_summary_when_zero_candidates(
-    tmp_path: Path,
-) -> None:
-    """0 qualifying candidates prunes stale ``final_unique_ts_summary.json`` and xyz files."""
-    from scgo.ts_search.transition_state_io import write_final_unique_ts
-
-    final_dir = tmp_path / "final_unique_ts"
-    final_dir.mkdir()
-    stale_summary = final_dir / "final_unique_ts_summary.json"
-    stale_xyz = final_dir / "Cu2_ts_01_pair_0_1.xyz"
-    stale_summary.write_text('{"unique_ts": [{"pair_id": "0_1"}]}', encoding="utf-8")
-    stale_xyz.write_text("2\nstale\nCu 0 0 0\nCu 2.5 0 0\n", encoding="utf-8")
-
-    out = write_final_unique_ts(
-        [{"status": "failed", "pair_id": "0_1"}],
-        str(tmp_path),
-        composition=["Cu", "Cu"],
-    )
-    assert out == []
-    assert not stale_summary.exists()
-    assert not stale_xyz.exists()
 
 
 def test_find_transition_state_torchsim_routes_through_build_torchsim_relaxer(

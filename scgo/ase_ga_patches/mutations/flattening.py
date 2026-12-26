@@ -87,21 +87,6 @@ class FlatteningMutation(MutationOperator):
         self.thickness_factor = thickness_factor
         self.max_inner_attempts = max_inner_attempts
 
-    def _candidate_normals(
-        self,
-        positions: np.ndarray,
-        center_of_mass: np.ndarray,
-        slab: Atoms,
-    ) -> list[np.ndarray]:
-        return _geometry_candidate_directions(
-            positions,
-            center_of_mass,
-            slab,
-            self.rng,
-            max(1, int(self.max_inner_attempts)),
-            fill_random=False,
-        )
-
     def _resolve_normal_offsets(
         self,
         projected_positions: np.ndarray,
@@ -242,9 +227,12 @@ class FlatteningMutation(MutationOperator):
                 new_positions[mask] = flattened
             return score, new_positions
 
+        max_attempts = max(1, int(self.max_inner_attempts))
         candidate_positions = [
             _apply_normal(normal)
-            for normal in self._candidate_normals(target_pos, cm, slab)
+            for normal in _geometry_candidate_directions(
+                target_pos, cm, slab, self.rng, max_attempts, fill_random=False
+            )
         ]
 
         candidate_positions.sort(key=lambda item: item[0])
@@ -301,7 +289,6 @@ class FlatteningMutation(MutationOperator):
                 return None
             return ctx.assemble_offspring(accepted, center_gas=True)
 
-        max_attempts = max(1, int(self.max_inner_attempts))
         for cand_pos in iter_budgeted_candidates(
             (cand_pos for _score, cand_pos in candidate_positions),
             lambda: _apply_normal(_random_unit_vector(self.rng))[1],

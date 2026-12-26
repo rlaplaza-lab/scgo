@@ -177,6 +177,20 @@ class TestInitializationModesParameterSensitivity:
 class TestInitializationModesEdgeCases:
     """Test edge cases across all modes."""
 
+    def test_unknown_mode_raises(self, rng):
+        """Unsupported initialization mode raises SCGOValidationError."""
+        with pytest.raises(
+            SCGOValidationError, match='Unsupported mode: "invalid_mode"'
+        ):
+            create_initial_cluster(["Pt"], mode="invalid_mode", rng=rng)
+
+    @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
+    def test_mode_empty_composition(self, mode, rng):
+        """Empty composition returns empty Atoms for all modes."""
+        result = create_initial_cluster([], mode=mode, rng=rng)
+        assert isinstance(result, Atoms)
+        assert len(result) == 0
+
     @pytest.mark.parametrize("mode", INITIALIZATION_MODES)
     @pytest.mark.parametrize("composition", MIXED_COMPOSITIONS)
     def test_mode_various_compositions(self, mode, composition, rng):

@@ -17,6 +17,7 @@ from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
     DEFAULT_NEB_TANGENT_METHOD,
+    HESSIAN_MAX_MOBILE,
     is_auto_sentinel,
 )
 from scgo.database.discovery import list_discovered_db_paths_with_run
@@ -27,7 +28,6 @@ from scgo.exceptions import (
 from scgo.initialization.atomic_radii import mean_covalent_bond_length
 from scgo.metadata.run_dir import ensure_run_id, save_run_dir_record
 from scgo.param_presets import (
-    HESSIAN_MAX_MOBILE,
     default_energy_gap_threshold,
 )
 from scgo.surface.config import SurfaceSystemConfig, full_adsorbate_slab_composition
@@ -54,7 +54,6 @@ from scgo.system_types.dedup_geometry import (
     resolve_uniqueness_geometry,
 )
 from scgo.utils.comparators import (
-    UniquenessSettings,
     get_shared_mobile_atom_indices,
     resolve_pair_cor_max,
 )
@@ -93,7 +92,6 @@ from scgo.utils.ts_runner_kwargs import (
 )
 from scgo.utils.validation import validate_composition
 
-from .neb_alignment import align_and_polish_frozen_core_pair
 from .neb_checkpoint import (
     _UNEXPECTED_PAIR_ERRORS,
     _UNSET,
@@ -107,7 +105,6 @@ from .neb_checkpoint import (
     resume_completed_pair,
     save_neb_result,
 )
-from .neb_endpoints import prepare_neb_endpoints
 from .neb_execution import PairExecutionSession, validate_prescreened_band_energy
 from .neb_interpolation import (
     band_uses_mic,
@@ -470,52 +467,50 @@ def _run_serial_neb_search(
             prebuilt_for_pair = (
                 None if prebuilt_bands is None else prebuilt_bands.get((i, j))
             )
-            band_geom_verified = bool(
-                prebuilt_for_pair
-                and prebuilt_for_pair[-1].info.get("scgo_band_geom_verified")
-            )
-            if band_geom_verified and prebuilt_for_pair is not None:
-                react_ep, prod_ep = prebuilt_for_pair[0], prebuilt_for_pair[-1]
-            else:
-                try:
-                    react_ep, prod_ep = prepare_neb_endpoints(atoms_i, atoms_j, neb_cfg)
-                except SCGOValidationError as exc:
-                    ts_results.append(
-                        session.record_skipped(i, j, energy_i, energy_j, str(exc))
-                    )
-                    continue
-                except _UNEXPECTED_PAIR_ERRORS as exc:
-                    ts_results.append(
-                        session.record_unexpected_failure(
-                            i,
-                            j,
-                            energy_i,
-                            energy_j,
-                            exc,
-                            "NEB endpoint prep",
-                            log=logger,
-                        )
-                    )
-                    continue
-
             calculator: Any = None
             if not use_torchsim:
                 if shared_ase_calc is None:
                     shared_ase_calc = calculator_class(**calculator_kwargs)
                 calculator = shared_ase_calc
+
+            try:
+                band_images = build_validated_neb_band_from_cfg(
+                    atoms_i,
+                    atoms_j,
+                    neb_cfg,
+                    rng=rng,
+                    verbosity=verbosity,
+                    relaxer=shared_relaxer if use_torchsim else None,
+                    calculator=calculator,
+                    prebuilt_band=prebuilt_for_pair,
+                    interpolate_fn=interpolate_path,
+                    validate_path_fn=validate_initial_neb_path,
+                )
+            except SCGOValidationError as exc:
+                ts_results.append(
+                    session.record_skipped(i, j, energy_i, energy_j, str(exc))
+                )
+                continue
+            except _UNEXPECTED_PAIR_ERRORS as exc:
+                ts_results.append(
+                    session.record_unexpected_failure(
+                        i,
+                        j,
+                        energy_i,
+                        energy_j,
+                        exc,
+                        "NEB band setup",
+                        log=logger,
+                    )
+                )
+                continue
+
+            react_ep, prod_ep = band_images[0], band_images[-1]
+            if not use_torchsim:
                 react_ep.calc = calculator
                 prod_ep.calc = calculator
 
             try:
-                if prebuilt_for_pair is None:
-                    react_ep, prod_ep = align_and_polish_frozen_core_pair(
-                        react_ep,
-                        prod_ep,
-                        neb_cfg,
-                        relaxer=shared_relaxer if use_torchsim else None,
-                        calculator=calculator,
-                    )
-
                 result = find_transition_state(
                     react_ep,
                     prod_ep,
@@ -528,7 +523,7 @@ def _run_serial_neb_search(
                     verbosity=verbosity,
                     write_timing_json=write_timing_json,
                     neb_cfg=neb_cfg,
-                    prebuilt_images=prebuilt_for_pair,
+                    prebuilt_images=band_images,
                     require_first_order_saddle=eff_require_first_order_saddle,
                     hessian_max_mobile=eff_hessian_max_mobile,
                     reference_reactant_energy=float(energy_i),
@@ -1120,10 +1115,8 @@ def run_transition_state_search(
     minima = minima_by_formula.get(formula, [])
 
     # Type-aware uniqueness geometry shared by pre-pair minima filtering and
-    # final TS clustering. Resolved twice with different gate sets (GO rule vs
-    # TS similarity knobs); blocks/weights are identical, only tolerances vary.
+    # final TS clustering (identical blocks/weights; tolerances passed directly).
     ts_minima_geo: ResolvedUniquenessGeometry | None = None
-    ts_similarity_geo: ResolvedUniquenessGeometry | None = None
     active_ts_dedup_syms = (
         minima[0][1].get_chemical_symbols()[neb_n_slab:]
         if minima and len(minima[0][1]) > neb_n_slab
@@ -1149,16 +1142,14 @@ def run_transition_state_search(
                 "n_atoms": len(minima[0][1]),
                 "surface_config": surface_config,
                 "adsorbate_definition": adsorbate_definition,
+                "symbols": minima[0][1].get_chemical_symbols(),
             }
-            ts_minima_geo = resolve_uniqueness_geometry(**common_geo_kwargs)
-            if dedupe_ts or tag_ts_in_db:
-                ts_similarity_geo = resolve_uniqueness_geometry(
-                    settings=UniquenessSettings(
-                        comparator_tol=similarity_tolerance,
-                        comparator_pair_cor_max=resolved_ts_dedup_pair_cor,
-                    ),
-                    **common_geo_kwargs,
+            if adsorbate_definition is None and neb_n_ads_m is not None:
+                common_geo_kwargs["counts"] = (
+                    int(neb_n_core_m or 0),
+                    int(neb_n_ads_m),
                 )
+            ts_minima_geo = resolve_uniqueness_geometry(**common_geo_kwargs)
 
     if dedupe_minima:
         original_count = len(minima)
@@ -1649,7 +1640,7 @@ def run_transition_state_search(
             n_slab=neb_n_slab if neb_n_slab > 0 else None,
             path_key=path_key_formula,
             require_first_order_saddle=require_first_order_saddle,
-            **_block_dedupe_kwargs(ts_similarity_geo),
+            **_block_dedupe_kwargs(ts_minima_geo),
         )
 
         if tag_ts_in_db and unique_ts:

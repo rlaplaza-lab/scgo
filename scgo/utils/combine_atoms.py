@@ -7,14 +7,11 @@ from copy import deepcopy
 import numpy as np
 from ase import Atoms
 
-from scgo.utils.geometry_math import random_rotation_matrix
-
 __all__ = [
     "concatenate_inherit_cell_pbc",
     "copy_atoms",
     "detach_atoms_info",
     "expand_cubic_cell_to_fit",
-    "random_rotation_matrix",
     "slab_surface_extreme",
 ]
 
@@ -67,8 +64,6 @@ def concatenate_inherit_cell_pbc(base: Atoms, mobile: Atoms) -> Atoms:
     if len(mobile) == 0:
         return out
     out.extend(mobile)
-    out.set_cell(base.get_cell())
-    out.set_pbc(base.get_pbc())
     return out
 
 

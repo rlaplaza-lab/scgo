@@ -199,6 +199,7 @@ def build_point_group_representation(
         )
         return rep, pos.copy()
 
+    sym_pos: np.ndarray | None = None
     try:
         out = molsymm.symmetrize(
             zs,
@@ -206,36 +207,24 @@ def build_point_group_representation(
             pg,
             primary=tol_f,
         )
+        sym_pos = np.asarray(out.positions, dtype=np.float64)
     except RuntimeError:
         # Linear cores (Dinfh / Cinfv) legitimately contain finite axial subgroups
-        # (e.g. D2h, C2v) that molsymm.symmetrize omits from its subgroup table.
-        # Fall back to the linear group's projection representation when valid.
-        try:
-            lin_analysis = molsymm.analyze(
-                zs,
-                np.asfortranarray(pos, dtype=np.float64),
-                primary=tol_f,
-            )
-            det_lin = normalize_point_group(str(lin_analysis.point_group))
-        except RuntimeError:
-            return None
-        if det_lin in ("Cinfv", "Dinfh") and contains_required_point_group(det_lin, pg):
-            lin_rep = _linear_group_representation(zs, pos, det_lin, tol_f)
-            if lin_rep is not None:
-                return lin_rep, lin_rep.project_positions(pos)
-        return None
-    sym_pos = np.asarray(out.positions, dtype=np.float64)
+        # (e.g. D2h, C2v) that molsymm.symmetrize omits from its subgroup table;
+        # fall through to molsymm.analyze on ``pos`` to check linear fallback.
+        pass
 
-    if pg in ("Cinfv", "Dinfh"):
+    if sym_pos is not None and pg in ("Cinfv", "Dinfh"):
         lin_rep = _linear_group_representation(zs, sym_pos, pg, tol_f)
         if lin_rep is None:
             return None
         return lin_rep, sym_pos
 
+    probe_pos = sym_pos if sym_pos is not None else pos
     try:
         analysis = molsymm.analyze(
             zs,
-            np.asfortranarray(sym_pos, dtype=np.float64),
+            np.asfortranarray(probe_pos, dtype=np.float64),
             primary=tol_f,
         )
     except RuntimeError:
@@ -243,9 +232,11 @@ def build_point_group_representation(
 
     detected = normalize_point_group(str(analysis.point_group))
     if detected in ("Cinfv", "Dinfh") and contains_required_point_group(detected, pg):
-        lin_rep = _linear_group_representation(zs, sym_pos, detected, tol_f)
+        lin_rep = _linear_group_representation(zs, probe_pos, detected, tol_f)
         if lin_rep is not None:
-            return lin_rep, lin_rep.project_positions(sym_pos)
+            return lin_rep, lin_rep.project_positions(probe_pos)
+        return None
+    if sym_pos is None:
         return None
 
     try:

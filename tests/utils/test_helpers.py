@@ -77,8 +77,7 @@ def _reference_auto_scale(
 ) -> int:
     """Compute the deterministic auto-scale reference from the live formula.
 
-    Mirrors ``scgo.utils.helpers._auto_scale_parameter`` exactly so the tightened
-    tests cannot silently drift if the source constants change.
+    Mirrors ``scgo.utils.search_budget._scale_by_atom_count`` so tests stay aligned.
     """
     n_atoms = max(len(composition), 1)
     return int(np.clip(base + scaling * np.log1p(n_atoms), min_val, max_val))
@@ -108,29 +107,16 @@ def test_energy_bin_index(
 class TestFilterUniqueMinima:
     """Tests for filter_unique_minima function."""
 
-    def test_filter_unique_minima_empty(self) -> None:
-        """Test filtering of empty minima list."""
-        result = filter_unique_minima([], n_top=1)
-        assert len(result) == 0
+    def test_filter_unique_minima_empty_single_and_geometry(self) -> None:
+        """Empty, single, and distinct multi-atom geometries are handled cleanly."""
+        assert filter_unique_minima([], n_top=1) == []
+        single = _make_minima_atoms(1.0, "run_test_1")
+        assert len(filter_unique_minima([(1.0, single)], n_top=1)) == 1
 
-    def test_filter_unique_minima_single(self) -> None:
-        """Test filtering of single minimum."""
-        atoms = _make_minima_atoms(1.0, "run_test_1")
-
-        result = filter_unique_minima([(1.0, atoms)], n_top=1)
-        assert len(result) == 1
-
-    def test_filter_unique_minima_basic(self) -> None:
-        """Test basic filtering functionality."""
-        atoms1 = _make_minima_atoms(1.0, "run_test_1")
-
-        atoms2 = Atoms("Pt", positions=[[1, 1, 1]])  # Different position
-        atoms2.info = {
-            "key_value_pairs": {"raw_score": 2.0, "run_id": "run_test_1"},
-        }
-
-        result = filter_unique_minima([(1.0, atoms1), (2.0, atoms2)], n_top=1)
-        assert len(result) == 2
+        # Distinct geometries at the same energy stay distinct via distance fingerprint.
+        a1 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.16, 0]])
+        a2 = Atoms("Pt3", positions=[[0, 0, 0], [2.5, 0, 0], [5.0, 0, 0]])
+        assert len(filter_unique_minima([(1.0, a1), (1.0, a2)], n_top=3)) == 2
 
     def test_filter_unique_minima_tags_only_returned_uniques(self) -> None:
         kept = Atoms("Pt", positions=[[0.0, 0.0, 0.0]])
@@ -269,30 +255,10 @@ class TestAutoNiterLocalRelaxation:
             composition, base=50, scaling=50, min_val=50, max_val=2000
         )
 
-    def test_auto_niter_local_relaxation_different_elements(self) -> None:
-        """Test auto_niter_local_relaxation with different element types."""
-        compositions = [
-            ["H", "H"],
-            ["Pt", "Au"],
-            ["Pt", "Au", "Pd"],
-            ["H", "He", "Li", "Be"],
-        ]
-
-        for comp in compositions:
-            result = auto_niter_local_relaxation(comp)
-            assert isinstance(result, int)
-            assert result >= 50  # Minimum is 50
-
-    def test_auto_niter_local_relaxation_monotonic(self) -> None:
-        """Scaling must be non-decreasing with cluster size."""
-        prev = -1
-        for k in [1, 2, 5, 10, 20, 50]:
-            val = auto_niter_local_relaxation(["Pt"] * k)
-            assert val >= prev
-            prev = val
-
-    def test_auto_niter_local_relaxation_clipped(self) -> None:
-        """Explicit min_steps and max_steps clamp the computed step budget."""
+    def test_auto_niter_local_relaxation_monotonic_and_clipped(self) -> None:
+        """Scaling is non-decreasing with cluster size and obeys min/max clamps."""
+        vals = [auto_niter_local_relaxation(["Pt"] * k) for k in (1, 2, 5, 10, 20, 50)]
+        assert vals == sorted(vals)
         assert auto_niter_local_relaxation(["Pt"], min_steps=120) == 120
         assert auto_niter_local_relaxation(["Pt"] * 10, max_steps=100) == 100
 
@@ -320,28 +286,12 @@ class TestAutoNiterTS:
             composition, base=50, scaling=180, min_val=150, max_val=5000
         )
 
-    def test_auto_niter_ts_clipped(self) -> None:
-        """Explicit min_steps and max_steps clamp the computed TS step budget."""
+    def test_auto_niter_ts_monotonic_and_clipped(self) -> None:
+        """Explicit min_steps/max_steps clamp the budget and size scaling increases."""
+        results = [auto_niter_ts(["Pt"] * n) for n in (1, 6, 10, 20)]
+        assert all(a < b for a, b in zip(results[:-1], results[1:], strict=True))
         assert auto_niter_ts(["Pt"], min_steps=200) == 200
         assert auto_niter_ts(["Pt"] * 10, max_steps=300) == 300
-
-    def test_auto_niter_ts_different_elements(self) -> None:
-        compositions = [
-            ["H", "H"],
-            ["Pt", "Au"],
-            ["Pt", "Au", "Pd"],
-            ["H", "He", "Li", "Be"],
-        ]
-
-        for comp in compositions:
-            result = auto_niter_ts(comp)
-            assert isinstance(result, int)
-            assert result >= 150  # minimum is 150
-
-    def test_auto_niter_ts_increases_with_size(self) -> None:
-        sizes = [1, 6, 10, 20]
-        results = [auto_niter_ts(["Pt"] * n) for n in sizes]
-        assert all(a < b for a, b in zip(results[:-1], results[1:], strict=True))
 
 
 class TestGetClusterFormula:
@@ -602,18 +552,27 @@ class TestCanonicalizeSlabAdsorbateFrame:
         canonicalize_storage_frame(b, pbc_aware=True, center=False, n_slab=1)
         np.testing.assert_allclose(a.get_positions(), b.get_positions(), atol=1e-10)
 
-    def test_n_slab_zero_still_wraps_and_centers_pbc_cluster(self) -> None:
-        """Gas-style PBC dimer path remains unchanged when n_slab is 0."""
-        atoms = Atoms(
-            "Pt2",
-            positions=[[-0.2, 0.1, 0.1], [9.8, 0.1, 0.1]],
-            cell=[10.0, 10.0, 10.0],
-            pbc=True,
-        )
-        canonicalize_storage_frame(atoms, n_slab=0)
-        positions = atoms.get_positions()
-        assert np.all(positions >= -1e-8)
-        assert np.all(positions <= 10.0 + 1e-8)
+
+def test_ensure_float64_forces_and_extract_energy_propagate_cuda_oom() -> None:
+    """CUDA OOM from calculator must propagate instead of returning stale forces or None."""
+    from scgo.utils.helpers import ensure_float64_forces, extract_energy_from_atoms
+
+    class _OomCalc:
+        def get_forces(self, atoms: Atoms | None = None) -> np.ndarray:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.00 GiB")
+
+        def get_potential_energy(
+            self, atoms: Atoms | None = None, force_consistent: bool = False
+        ) -> float:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.00 GiB")
+
+    atoms = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    atoms.arrays["forces"] = np.ones((2, 3), dtype=np.float64)
+    atoms.calc = _OomCalc()
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        ensure_float64_forces(atoms)
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        extract_energy_from_atoms(atoms)
 
 
 def test_perform_local_relaxation_surface_mode_skips_com_center() -> None:

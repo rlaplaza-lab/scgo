@@ -98,7 +98,7 @@ def parse_composition_arg(comp_str: str) -> list[str]:
             )
         return normalized
 
-    if re.search(r"([A-Za-z]{1,2})0+(?![0-9])", comp_str):
+    if re.search(r"(?:[A-Za-z]{1,2}|\))0+(?![0-9])", comp_str):
         raise _compact_formula_error(comp_str, "Zero atom count is not allowed.")
 
     if comp_str == comp_str.lower():

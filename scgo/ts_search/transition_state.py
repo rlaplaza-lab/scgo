@@ -20,6 +20,7 @@ from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     DEFAULT_NEB_SPRING_CONSTANT,
+    DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
     DEFAULT_NEB_TANGENT_METHOD,
     MAX_SPURIOUS_NEB_BARRIER_EV,
 )
@@ -43,11 +44,11 @@ from scgo.ts_search.neb_checkpoint import (
 )
 from scgo.ts_search.neb_endpoints import apply_endpoint_constraints_to_band
 from scgo.ts_search.neb_execution import (
+    apply_torchsim_band_output,
     finalize_neb_band_result,
     prescreen_single_band_energy,
 )
 from scgo.ts_search.neb_finalize import (
-    _is_torchsim_band_unusable,
     _make_neb_hessian_evaluators,
     neb_max_atom_force,
 )
@@ -117,7 +118,7 @@ def find_transition_state(
     neb_max_spurious_barrier: float | None = MAX_SPURIOUS_NEB_BARRIER_EV,
     neb_interpolation_bond_tolerance_a: float | None = None,
     neb_surface_cell_remap: bool = True,
-    neb_surface_max_lattice_shift: int = 1,
+    neb_surface_max_lattice_shift: int = DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
     | None = None,
@@ -328,14 +329,6 @@ def find_transition_state(
 
         hessian_budget = eff_cfg.parallel_neb_max_batch_atoms
         final_images: list[Atoms]
-        final_fmax: float | None
-        steps_taken: int
-        force_calls: int | None = None
-        band_unusable = False
-        unusable_reason: str | None = None
-        band_runtime_failure = False
-        neb_converged = False
-        ts_relaxer: Any = None
 
         if use_torchsim:
             if relaxer is not None:
@@ -380,27 +373,34 @@ def find_transition_state(
                 verbosity=verbosity,
             )
             t_neb0 = perf_counter()
-            [neb_out] = ts_relaxer.relax_neb_bands(
-                [images],
-                fmax=float(eff_cfg.neb_fmax),
-                max_steps=int(resolved_steps),
-                spring_constant=float(resolved_k),
-                climb=bool(eff_cfg.neb_climb),
-                two_stage=use_two_stage,
-                max_batch_atoms=hessian_budget,
-            )
-            release_gpu_memory(logger=logger)
+            try:
+                [neb_out] = ts_relaxer.relax_neb_bands(
+                    [images],
+                    fmax=float(eff_cfg.neb_fmax),
+                    max_steps=int(resolved_steps),
+                    spring_constant=float(resolved_k),
+                    climb=bool(eff_cfg.neb_climb),
+                    two_stage=use_two_stage,
+                    max_batch_atoms=hessian_budget,
+                )
+            finally:
+                release_gpu_memory(logger=logger)
             neb_opt = perf_counter() - t_neb0
             final_images = neb_out.images
-            final_fmax = neb_out.final_fmax
-            steps_taken = int(neb_out.steps_taken)
-            force_calls = int(neb_out.force_calls)
-            if neb_out.error:
-                result["error"] = neb_out.error
-            band_unusable, unusable_reason, band_runtime_failure = (
-                _is_torchsim_band_unusable(neb_out)
+            _force_fn, _hessian_fn = _make_neb_hessian_evaluators(relaxer=ts_relaxer)
+            apply_torchsim_band_output(
+                result,
+                neb_out,
+                neb_cfg=eff_cfg,
+                system_type=eff_system_type,
+                force_fn=_force_fn,
+                hessian_fn=_hessian_fn,
+                require_first_order_saddle=eff_require_first_order_saddle,
+                hessian_max_mobile=eff_hessian_max_mobile,
+                log=logger,
+                verbosity=verbosity,
+                label="TorchSim NEB",
             )
-            neb_converged = False if band_unusable else bool(neb_out.converged)
         else:
             if calculator is None:
                 raise SCGOValidationError("Calculator required when use_torchsim=False")
@@ -475,40 +475,42 @@ def find_transition_state(
                     steps_taken += int(dyn2.nsteps)
             neb_opt = perf_counter() - t_neb0
             final_images = list(neb.images)
+            band_runtime_failure = False
             try:
-                final_fmax = neb_max_atom_force(neb.get_forces())
-            except (AttributeError, RuntimeError, ValueError) as exc:
+                final_fmax: float | None = neb_max_atom_force(neb.get_forces())
+            except AttributeError as exc:
                 final_fmax = None
                 result["error"] = f"Failed to evaluate final NEB forces: {exc}"
+                band_runtime_failure = True
             fmax_is_finite = final_fmax is not None and bool(np.isfinite(final_fmax))
             band_unusable = not fmax_is_finite
-            unusable_reason = "non-finite forces" if band_unusable else None
+            unusable_reason = (
+                "final force evaluation failed"
+                if band_runtime_failure
+                else ("non-finite forces" if band_unusable else None)
+            )
             neb_converged = fmax_is_finite and float(final_fmax) < eff_cfg.neb_fmax  # type: ignore[arg-type]
-
-        _force_fn, _hessian_fn = _make_neb_hessian_evaluators(
-            relaxer=ts_relaxer if use_torchsim else None,
-            calculator=None if use_torchsim else calculator,
-        )
-        finalize_neb_band_result(
-            result,
-            final_images,
-            final_fmax=final_fmax,
-            neb_converged=neb_converged,
-            steps_taken=steps_taken,
-            force_calls=force_calls,
-            band_unusable=band_unusable,
-            unusable_reason=unusable_reason,
-            band_runtime_failure=band_runtime_failure,
-            neb_cfg=eff_cfg,
-            system_type=eff_system_type,
-            force_fn=_force_fn,
-            hessian_fn=_hessian_fn,
-            require_first_order_saddle=eff_require_first_order_saddle,
-            hessian_max_mobile=eff_hessian_max_mobile,
-            verbosity=verbosity,
-            log=logger,
-            label="TorchSim NEB" if use_torchsim else "NEB",
-        )
+            _force_fn, _hessian_fn = _make_neb_hessian_evaluators(calculator=calculator)
+            finalize_neb_band_result(
+                result,
+                final_images,
+                final_fmax=final_fmax,
+                neb_converged=neb_converged,
+                steps_taken=steps_taken,
+                force_calls=None,
+                band_unusable=band_unusable,
+                unusable_reason=unusable_reason,
+                band_runtime_failure=band_runtime_failure,
+                neb_cfg=eff_cfg,
+                system_type=eff_system_type,
+                force_fn=_force_fn,
+                hessian_fn=_hessian_fn,
+                require_first_order_saddle=eff_require_first_order_saddle,
+                hessian_max_mobile=eff_hessian_max_mobile,
+                verbosity=verbosity,
+                log=logger,
+                label="NEB",
+            )
 
         if result["status"] == "success":
             log_debug_v(

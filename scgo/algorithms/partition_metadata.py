@@ -23,12 +23,9 @@ from scgo.system_types import (
     validate_composition_against_adsorbate,
     validate_minimum_structure,
 )
-from scgo.utils.helpers import (
-    canonicalize_relaxed_for_storage,
-    copy_atoms,
-    normalize_atom_index,
-)
-from scgo.utils.validation import extract_fixatoms_indices
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.helpers import canonicalize_relaxed_for_storage
+from scgo.utils.validation import extract_fixatoms_indices, normalize_atom_index
 
 
 def _copy_adsorbate_fragment_template(

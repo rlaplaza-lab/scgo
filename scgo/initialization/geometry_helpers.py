@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -24,6 +24,7 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.metadata.atoms import get_tag, set_tags
+from scgo.symmetry.metadata import TAG_REPRESENTATIVES
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -503,7 +504,7 @@ def _compute_facet_properties(
     """
     positions = atoms.get_positions()
     center_of_mass = atoms.get_center_of_mass()
-    equations = getattr(hull, "equations", None)
+    equations = hull.equations
     facet_properties = []
 
     for simplex_idx, simplex_indices in enumerate(hull.simplices):
@@ -524,7 +525,7 @@ def _compute_facet_properties(
         cross_norm = float(np.linalg.norm(cross))
         if cross_norm <= 1e-12:
             area = 0.0
-            if equations is not None and simplex_idx < len(equations):
+            if simplex_idx < len(equations):
                 normal = normalize_or(equations[simplex_idx, :3])
             else:
                 normal = normalize_or(centroid - center_of_mass)
@@ -665,6 +666,9 @@ def _generate_batch_positions_on_convex_hull(
     extent = resolve_cluster_extent(positions)
 
     bond_thresholds = None
+    clash_min_dists = None
+    pos_tree: KDTree | None = None
+    query_r: float | None = None
     if new_atom_symbol is not None:
         symbols_list = atoms.get_chemical_symbols()
         new_atom_radius = get_covalent_radius(new_atom_symbol)
@@ -673,17 +677,32 @@ def _generate_batch_positions_on_convex_hull(
         bond_thresholds = bond_thresholds_to_atom(
             existing_radii, symbols_list, new_atom_radius, new_atom_symbol, cf
         )
+        if min_distance_factor is not None:
+            clash_scale = effective_clash_factor(min_distance_factor)
+            clash_min_dists = radii * clash_scale
+            if len(positions) >= KDTREE_THRESHOLD:
+                pos_tree = KDTree(positions)
+                r_min = float(np.max(clash_min_dists))
+                r_conn = (
+                    float(np.max(bond_thresholds))
+                    if max_connectivity_dist is not None
+                    else 0.0
+                )
+                query_r = max(r_min, r_conn)
     else:
-        new_atom_radius = None
         radii = None
 
     def _validate_candidate(candidate_pos: np.ndarray) -> bool:
-        if min_distance_factor is None or new_atom_radius is None or radii is None:
+        if clash_min_dists is None:
             return True
-        clash_scale = effective_clash_factor(min_distance_factor)
         limits = None if max_connectivity_dist is None else bond_thresholds
         return passes_existing_distance_gates(
-            candidate_pos, positions, radii * clash_scale, limits
+            candidate_pos,
+            positions,
+            clash_min_dists,
+            limits,
+            tree=pos_tree,
+            query_r=query_r,
         )
 
     if extent.kind != "3d" or extent.hull is None:
@@ -800,9 +819,6 @@ def _place_hull_batch_round(
     effective_min_distance: float | None = None,
     effective_scaling: float | None = None,
     use_all_facets: bool = False,
-    candidate_generator: Callable[
-        ..., list[np.ndarray]
-    ] = _generate_batch_positions_on_convex_hull,
 ) -> tuple[list[np.ndarray], int]:
     """Generate and greedily accept hull-facet positions for ``lead_symbol`` atoms.
 
@@ -810,9 +826,7 @@ def _place_hull_batch_round(
     """
     if max_to_place <= 0 or len(atoms) < 4:
         return [], 0
-    current_positions = atoms.get_positions()
-    current_symbols = atoms.get_chemical_symbols()
-    current_radii = covalent_radii_array(current_symbols)
+    current_radii = covalent_radii_array(atoms.get_chemical_symbols())
     mean_existing_radius = float(np.mean(current_radii))
     eff_min = (
         effective_min_distance
@@ -828,7 +842,7 @@ def _place_hull_batch_round(
         effective_min_distance=eff_min,
         effective_scaling=effective_scaling,
     )
-    candidates = candidate_generator(
+    candidates = _generate_batch_positions_on_convex_hull(
         atoms,
         n_candidates=0 if use_all_facets else max_to_place,
         bond_distance=bond_distance,
@@ -845,34 +859,12 @@ def _place_hull_batch_round(
 
     clash_scale = effective_clash_factor(eff_min)
     min_self = 2.0 * lead_radius * clash_scale
-    gate_ctx: tuple[np.ndarray, np.ndarray, float, KDTree | None] | None = None
-    if candidate_generator is not _generate_batch_positions_on_convex_hull:
-        min_existing = (current_radii + lead_radius) * clash_scale
-        bond_limits = bond_thresholds_to_atom(
-            current_radii, current_symbols, lead_radius, lead_symbol, cf
-        )
-        query_r = max(float(np.max(min_existing)), float(np.max(bond_limits)))
-        tree = (
-            KDTree(current_positions)
-            if len(current_positions) >= KDTREE_THRESHOLD
-            else None
-        )
-        gate_ctx = (min_existing, bond_limits, query_r, tree)
 
     accepted: list[np.ndarray] = []
     accepted_arr = np.empty((min(max_to_place, len(candidates)), 3), dtype=float)
     for pos in candidates:
         if len(accepted) >= max_to_place:
             break
-        if gate_ctx is not None and not passes_existing_distance_gates(
-            pos,
-            current_positions,
-            gate_ctx[0],
-            gate_ctx[1],
-            tree=gate_ctx[3],
-            query_r=gate_ctx[2],
-        ):
-            continue
         if accepted:
             d_acc = np.linalg.norm(accepted_arr[: len(accepted)] - pos, axis=1)
             if np.any(d_acc < min_self):
@@ -960,24 +952,6 @@ def _classify_seed_geometry(atoms: Atoms) -> str:
         return "single"
     kind = resolve_cluster_extent(atoms.get_positions()).kind
     return "single" if kind == "insufficient" else kind
-
-
-def pairwise_distances(
-    p1: np.ndarray, p2: np.ndarray, atoms: Atoms, *, use_mic: bool
-) -> np.ndarray:
-    """Vectorised ``(len(p1), len(p2))`` distance matrix between two position sets.
-
-    ``use_mic`` applies the minimum image convention using ``atoms``' cell and
-    periodic boundary conditions. One ASE call replaces an ``O(n*m)`` loop over
-    :meth:`ase.Atoms.get_distance`.
-    """
-    return _pairwise_distances(
-        p1,
-        p2,
-        cell=atoms.cell,
-        pbc=atoms.pbc,
-        use_mic=use_mic,
-    )
 
 
 def _distance_matrix(atoms: Atoms, *, use_mic: bool) -> np.ndarray:
@@ -1196,44 +1170,6 @@ def _format_disconnection_message(
         f"at distance {min_dist:.3f}Å. "
         f"Suggested connectivity_factor: {suggested_factor:.2f}"
     )
-
-
-def analyze_disconnection(
-    atoms: Atoms,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor = CONNECTIVITY_FACTOR,
-    use_mic: bool = False,
-) -> tuple[float, str]:
-    """Analyze disconnection in a cluster and suggest an appropriate global factor.
-
-    Args:
-        atoms: The Atoms object to analyze
-        connectivity_factor: Current connectivity factor used
-        use_mic: If True, use minimum image convention for distance calculations.
-
-    Returns:
-        Tuple of (suggested_connectivity_factor, analysis_message). The suggestion
-        is always a global float that would reconnect the closest inter-component
-        pair under ``(r_i + r_j) * factor``.
-    """
-    cf = normalize_connectivity_factor(connectivity_factor)
-    if len(atoms) <= 1:
-        return max_connectivity_scale(cf), "Single atom or empty cluster"
-
-    symbols = atoms.get_chemical_symbols()
-    radii = covalent_radii_array(symbols)
-    dist = _distance_matrix(atoms, use_mic=use_mic)
-    components = find_connected_components(atoms, cf, use_mic, dist=dist, radii=radii)
-
-    gap = _closest_inter_component_gap(components, dist, radii)
-    if gap is None:
-        return max_connectivity_scale(cf), "Cluster is connected"
-
-    min_dist, suggested_factor, closest_pair = gap
-    analysis_msg = _format_disconnection_message(
-        len(components), min_dist, suggested_factor, closest_pair, symbols
-    )
-    return suggested_factor, analysis_msg
 
 
 def _build_connectivity_adjacency(
@@ -1602,6 +1538,30 @@ def _validate_cluster_defaults(
     )
 
 
+def composition_reorder_indices[T](
+    source: Sequence[T],
+    target: Sequence[T],
+    *,
+    mismatch_msg: str = "Generated cluster symbols do not match requested composition.",
+) -> np.ndarray:
+    """Compute index permutation mapping ``source`` onto ``target``."""
+    if len(source) != len(target):
+        raise SCGOValidationError(mismatch_msg)
+    buckets: dict[T, list[int]] = {}
+    for j, item in enumerate(source):
+        buckets.setdefault(item, []).append(j)
+    offsets: dict[T, int] = {}
+    perm = np.empty(len(target), dtype=np.intp)
+    for i, item in enumerate(target):
+        indices = buckets.get(item)
+        pos_in_bucket = offsets.get(item, 0)
+        if indices is None or pos_in_bucket >= len(indices):
+            raise SCGOValidationError(mismatch_msg)
+        perm[i] = indices[pos_in_bucket]
+        offsets[item] = pos_in_bucket + 1
+    return perm
+
+
 def reorder_cluster_to_composition(cluster: Atoms, composition: Sequence[str]) -> Atoms:
     """Reorder cluster atoms to match the campaign composition symbol sequence.
 
@@ -1622,28 +1582,15 @@ def reorder_cluster_to_composition(cluster: Atoms, composition: Sequence[str]) -
     if current == desired:
         return cluster if type(cluster) is Atoms else Atoms(cluster)
 
-    by_symbol: dict[str, list[int]] = {}
-    for idx, sym in enumerate(current):
-        by_symbol.setdefault(sym, []).append(idx)
-
-    selection: list[int] = []
-    for sym in desired:
-        matching = by_symbol.get(sym)
-        if not matching:
-            raise SCGOValidationError(
-                "Generated cluster symbols do not match requested composition."
-            )
-        selection.append(matching.pop(0))
+    selection = composition_reorder_indices(current, desired)
     sub = cluster[selection]
     out = sub if type(sub) is Atoms else Atoms(sub)
     kvp = out.info.get("key_value_pairs")
-    if isinstance(kvp, dict) and isinstance(
-        reps := kvp.get("point_group_representatives_json"), list
-    ):
-        inv = {old_idx: new_idx for new_idx, old_idx in enumerate(selection)}
+    if isinstance(kvp, dict) and isinstance(reps := kvp.get(TAG_REPRESENTATIVES), list):
+        inv = {int(old_idx): new_idx for new_idx, old_idx in enumerate(selection)}
         out.info["key_value_pairs"] = {
             **kvp,
-            "point_group_representatives_json": [inv[r] for r in reps if r in inv],
+            TAG_REPRESENTATIVES: [inv[r] for r in reps if r in inv],
         }
     return out
 
@@ -1834,61 +1781,6 @@ def _cycle_composition_to_length(
         1 if target_length % len(comp) > 0 else 0
     )
     return (comp * n_cycles)[:target_length]
-
-
-def _assign_exact_composition(
-    cluster: Atoms,
-    composition: list[str],
-    n_atoms: int | None = None,
-    rng: np.random.Generator | None = None,
-) -> Atoms:
-    """Assign exact composition to cluster, ensuring atom count matches.
-
-    This function ensures the final composition matches the target composition
-    exactly by cycling through the composition list to match n_atoms, producing
-    exact element counts.
-
-    Args:
-        cluster: The cluster to assign composition to
-        composition: Target composition list (will be cycled to match n_atoms)
-        n_atoms: Expected number of atoms. If None, uses len(cluster)
-        rng: Optional RNG to shuffle the assigned composition (prevents patterns)
-
-    Returns:
-        Atoms object with exact composition assigned
-
-    Raises:
-        SCGOValidationError: If cluster atom count doesn't match n_atoms (when
-                   provided), if ``composition`` is empty, or if composition
-                   assignment fails
-    """
-    if n_atoms is None:
-        n_atoms = len(cluster)
-
-    if len(cluster) != n_atoms:
-        raise SCGOValidationError(
-            f"Cannot assign composition: cluster has {len(cluster)} atoms "
-            f"but target is {n_atoms} atoms"
-        )
-
-    # Assign exact composition
-    if not composition:
-        raise SCGOValidationError(
-            f"Cannot assign empty composition to cluster with {n_atoms} atoms"
-        )
-    if len(composition) == n_atoms:
-        # Exact match - use composition directly
-        cluster.set_chemical_symbols(composition)
-    else:
-        # Create extended composition list by cycling
-        extended_composition = _cycle_composition_to_length(composition, n_atoms)
-
-        if rng is not None:
-            rng.shuffle(extended_composition)
-
-        cluster.set_chemical_symbols(extended_composition)
-
-    return cluster
 
 
 def _compute_composition_delta(

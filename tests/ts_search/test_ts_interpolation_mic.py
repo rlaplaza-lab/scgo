@@ -114,7 +114,6 @@ def test_find_transition_state_slab_emt_runs_with_mic(
         climb=False,
     )
 
-    assert result["status"] in {"success", "failed"}
     assert result["neb_interpolation_mic"] is True
     assert result["n_images"] == 3
     assert result["steps_taken"] is not None and result["steps_taken"] > 0
@@ -125,6 +124,13 @@ def test_find_transition_state_slab_emt_runs_with_mic(
     assert result["product_energy"] is not None and np.isfinite(
         result["product_energy"]
     )
+    assert result["ts_energy"] is not None and np.isfinite(result["ts_energy"])
+    assert result["barrier_height"] is not None and result["barrier_height"] >= -1e-8
+    assert result["transition_state"] is not None
+    assert len(result["transition_state"]) == len(a)
+    assert result["reactant_structure"] is not None
+    assert result["product_structure"] is not None
+    assert (result["status"] == "success") == bool(result["neb_converged"])
 
 
 @pytest.mark.parametrize(

@@ -154,36 +154,6 @@ def resolve_go_searches_dir(
     return formula_searches_dir(Path.cwd().resolve(), formula)
 
 
-def resolve_go_campaign_searches_dir(
-    campaign_parent: str | Path | None,
-    formula: str,
-) -> Path | None:
-    """Return ``{parent}/{path_key}_searches`` for ``run_go_campaign``.
-
-    When ``campaign_parent`` is ``None``, return ``None`` so ``run_go`` applies
-    its own default searches path.
-    """
-    if campaign_parent is None:
-        return None
-    return formula_searches_dir(Path(campaign_parent).expanduser().resolve(), formula)
-
-
-def resolve_go_ts_pipeline_paths(
-    campaign_root: str | Path,
-    formula: str,
-) -> tuple[Path, Path]:
-    """Return ``(searches_dir, ts_results_dir)`` under a GO+TS campaign root.
-
-    ``formula`` is the component-aware path key
-    (e.g. ``Pt5`` or ``Pt5_OH_OH_graphite``).
-    """
-    root = Path(campaign_root).expanduser().resolve()
-    return (
-        formula_searches_dir(root, formula),
-        formula_ts_results_dir(root, formula),
-    )
-
-
 def resolve_run_path_key(
     composition: list[str],
     *,

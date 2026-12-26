@@ -616,12 +616,8 @@ def get_block_distance_units(
     )
 
 
-def get_mobile_atom_indices(atoms: Atoms) -> np.ndarray:
-    """Return indices for atoms not constrained by ``FixAtoms``.
-
-    If no fixed atoms are present (or all atoms are fixed), this falls back to
-    all atom indices to preserve historical comparison behavior.
-    """
+def _get_mobile_atom_indices(atoms: Atoms) -> np.ndarray:
+    """Return indices for atoms not constrained by ``FixAtoms`` (fallback: all)."""
     n_atoms = len(atoms)
     fixed = extract_fixatoms_indices(atoms)
     if not fixed or len(fixed) >= n_atoms:
@@ -629,6 +625,13 @@ def get_mobile_atom_indices(atoms: Atoms) -> np.ndarray:
     fixed_mask = np.zeros(n_atoms, dtype=bool)
     fixed_mask[sorted(fixed)] = True
     return np.flatnonzero(~fixed_mask).astype(int, copy=False)
+
+
+def _nan_max(a: float, b: float) -> float:
+    """NaN-propagating maximum of two floats."""
+    if math.isnan(a) or math.isnan(b):
+        return float("nan")
+    return a if a >= b else b
 
 
 def _resolve_n_slab_metadata(a1: Atoms, a2: Atoms) -> int | None:
@@ -689,8 +692,8 @@ def get_shared_mobile_atom_indices(
             )
         return np.arange(n_slab_i, len(a1), dtype=int)
 
-    idx1 = get_mobile_atom_indices(a1)
-    idx2 = get_mobile_atom_indices(a2)
+    idx1 = _get_mobile_atom_indices(a1)
+    idx2 = _get_mobile_atom_indices(a2)
     shared = np.intersect1d(idx1, idx2, assume_unique=False)
     if shared.size == 0:
         raise SCGOValidationError("No shared mobile atoms across endpoints.")
@@ -749,8 +752,24 @@ class PureInteratomicDistanceComparator:
         self.pair_cor_max = float(pair_cor_max)
         self.n_top = _validate_n_top(n_top)
         self.mic = mic
-        self.index_start = index_start
-        self.index_stop = index_stop
+        self.index_start = (
+            validate_int_bounds("index_start", index_start, min_val=0)
+            if index_start is not None
+            else None
+        )
+        self.index_stop = (
+            validate_int_bounds("index_stop", index_stop, min_val=0)
+            if index_stop is not None
+            else None
+        )
+        if (
+            self.index_start is not None
+            and self.index_stop is not None
+            and self.index_start > self.index_stop
+        ):
+            raise SCGOValidationError(
+                f"index_start ({self.index_start}) must be <= index_stop ({self.index_stop})."
+            )
         self.blocks = blocks
         self.cross_weight = _validate_non_negative_weight("cross_weight", cross_weight)
         self.component_weights: dict[str, float] = {}
@@ -889,10 +908,7 @@ class PureInteratomicDistanceComparator:
                 continue
             normalized, max_abs = mismatch
             total_cum_diff += weight * normalized * frac
-            if math.isnan(max_abs) or math.isnan(max_diff):
-                max_diff = float("nan")
-            elif max_abs > max_diff:
-                max_diff = max_abs
+            max_diff = _nan_max(max_diff, max_abs)
 
         return (total_cum_diff, max_diff)
 
@@ -958,10 +974,7 @@ class PureInteratomicDistanceComparator:
             if mismatch is None:
                 continue
             normalized, max_abs = mismatch
-            if math.isnan(max_abs) or math.isnan(max_diff):
-                max_diff = float("nan")
-            elif max_abs > max_diff:
-                max_diff = max_abs
+            max_diff = _nan_max(max_diff, max_abs)
 
             total_cum_diff += normalized * float(len(c1)) / float(total_pairs)
 

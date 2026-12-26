@@ -227,22 +227,15 @@ def test_ga_minimum_population_size(tmp_path, rng):
 
 def test_very_close_atoms():
     """Test optimization with atoms initially very close together."""
-    # Create atoms that are too close (should cause high forces)
     atoms = Atoms("Pt2", positions=[[0, 0, 0], [0, 0, 0.1]])  # Very close
     atoms.calc = EMT()
 
-    # Should handle this gracefully
     energy = perform_local_relaxation(atoms, EMT(), LBFGS, fmax=0.1, steps=20)
 
-    # Should either converge or assign penalty energy
     assert np.isfinite(energy)
-    if energy > 1e5:  # Penalty energy
-        assert "key_value_pairs" in atoms.info
-        assert atoms.info["key_value_pairs"]["raw_score"] < -1e5
-    else:
-        # If it converged, positions should have changed significantly
-        final_positions = atoms.get_positions()
-        assert not np.allclose(final_positions, [[0, 0, 0], [0, 0, 0.1]])
+    assert energy < 1e5
+    final_dist = float(np.linalg.norm(atoms.positions[1] - atoms.positions[0]))
+    assert final_dist > 1.5
 
 
 def test_large_cluster_initialization(rng):

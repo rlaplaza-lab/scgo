@@ -135,11 +135,6 @@ _COMPOSITION_CACHE_NS = "composition"
 EXACT_BASE_PCT = 0.10
 EXACT_PREFACTOR = 1.5
 
-# Template diversity enhancement
-TEMPLATE_ROTATION_CANDIDATES = (
-    3  # Number of rotation variants to generate per template for diversity
-)
-
 # Template weight configuration (base weights per template type)
 TEMPLATE_BASE_WEIGHTS: dict[str, float] = {
     "icosahedron": 1.5,

@@ -14,29 +14,17 @@ from scgo.utils.mutation_weights import (
 )
 
 
-def test_calculate_size_adjustment_small():
-    """Smooth power-law size adjustments are largest for small clusters."""
-    params = calculate_size_adjustment(3)
-
-    assert 0.85 <= params["rattle_strength"] <= 1.05
-    assert 0.25 <= params["mutation_probability"] <= 0.35
-    assert "rattle_prop" in params
-
-
-def test_calculate_size_adjustment_medium():
-    """Smooth power-law size adjustments decrease continuously for medium clusters."""
+def test_calculate_size_and_generation_adjustments():
+    """Size adjustments decrease smoothly without cliffs; generation multipliers decay."""
     small = calculate_size_adjustment(3)
-    params = calculate_size_adjustment(7)
-
-    assert 0.65 <= params["rattle_strength"] < small["rattle_strength"]
-    assert 0.20 <= params["mutation_probability"] < small["mutation_probability"]
-
-
-def test_calculate_size_adjustment_large():
-    """Smooth power-law size adjustments decrease continuously without step cliffs."""
     med = calculate_size_adjustment(7)
-    params = calculate_size_adjustment(15)
-    # Continuous across old n=4 and n=10 cliff boundaries
+    large = calculate_size_adjustment(15)
+    assert 0.85 <= small["rattle_strength"] <= 1.05 and "rattle_prop" in small
+    assert 0.25 <= small["mutation_probability"] <= 0.35
+    assert 0.65 <= med["rattle_strength"] < small["rattle_strength"]
+    assert 0.20 <= med["mutation_probability"] < small["mutation_probability"]
+    assert 0.45 <= large["rattle_strength"] < med["rattle_strength"]
+    assert 0.14 <= large["mutation_probability"] < med["mutation_probability"]
     assert (
         calculate_size_adjustment(4)["rattle_strength"]
         > calculate_size_adjustment(5)["rattle_strength"]
@@ -45,32 +33,22 @@ def test_calculate_size_adjustment_large():
         calculate_size_adjustment(10)["rattle_strength"]
         > calculate_size_adjustment(11)["rattle_strength"]
     )
-    assert 0.45 <= params["rattle_strength"] < med["rattle_strength"]
-    assert 0.14 <= params["mutation_probability"] < med["mutation_probability"]
 
+    early = calculate_generation_adjustment(0, 10)
+    mid = calculate_generation_adjustment(5, 10)
+    late = calculate_generation_adjustment(9, 10)
+    assert early["mutation_probability_multiplier"] > 1.0
+    assert early["rattle_strength_multiplier"] > 1.0
+    assert mid["mutation_probability_multiplier"] == pytest.approx(1.0)
+    assert mid["rattle_strength_multiplier"] == pytest.approx(1.0)
+    assert late["mutation_probability_multiplier"] < 1.0
+    assert late["rattle_strength_multiplier"] < 1.0
 
-def test_calculate_generation_adjustment_early():
-    """Test generation adjustments for early stage."""
-    params = calculate_generation_adjustment(0, 10)
-
-    assert params["mutation_probability_multiplier"] > 1.0
-    assert params["rattle_strength_multiplier"] > 1.0
-
-
-def test_calculate_generation_adjustment_mid():
-    """Test generation adjustments for mid stage."""
-    params = calculate_generation_adjustment(5, 10)
-
-    assert params["mutation_probability_multiplier"] == pytest.approx(1.0)
-    assert params["rattle_strength_multiplier"] == pytest.approx(1.0)
-
-
-def test_calculate_generation_adjustment_late():
-    """Test generation adjustments for late stage."""
-    params = calculate_generation_adjustment(9, 10)
-
-    assert params["mutation_probability_multiplier"] < 1.0
-    assert params["rattle_strength_multiplier"] < 1.0
+    # prob_floor must respect max_mutation_probability < 0.1 without np.clip inversion.
+    cfg = get_adaptive_mutation_config(
+        ["Pt", "Pt", "Pt"], system_type="gas_cluster", max_mutation_probability=0.05
+    )
+    assert 0.0 <= cfg["mutation_probability"] <= 0.05
 
 
 def test_get_adaptive_mutation_config_adaptive():

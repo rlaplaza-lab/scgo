@@ -12,10 +12,7 @@ from ase import Atoms
 from ase.build import graphene
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.geometry_helpers import (
-    get_covalent_radius,
-    pairwise_distances,
-)
+from scgo.initialization.geometry_helpers import get_covalent_radius
 from scgo.metadata.atoms import set_tags
 from scgo.surface.constraints import attach_slab_constraints_from_surface_config
 from scgo.surface.deposition import combine_slab_adsorbate, slab_surface_extreme
@@ -35,6 +32,7 @@ from scgo.system_types import (
     validate_mobile_symbols_match_adsorbate_definition,
     validate_structure_for_system_type,
 )
+from scgo.utils.geometry_math import pairwise_distances
 from tests.helpers import build_pt111_slab, make_pt111_surface_config
 
 
@@ -514,7 +512,9 @@ def test_mobile_touch_slab_kdtree_matches_bruteforce() -> None:
 
     mob_pos = combined.get_positions()[mobile_global]
     slab_pos = combined.get_positions()[slab_indices]
-    dist = pairwise_distances(mob_pos, slab_pos, combined, use_mic=True)
+    dist = pairwise_distances(
+        mob_pos, slab_pos, cell=combined.cell, pbc=combined.pbc, use_mic=True
+    )
     r_mobile = np.array([get_covalent_radius(symbols[i]) for i in mobile_global])
     r_slab = np.array([get_covalent_radius(symbols[j]) for j in slab_indices])
     thresholds = (r_mobile[:, None] + r_slab[None, :]) * cf
@@ -572,7 +572,9 @@ def test_mobile_touch_slab_mic_non_orthogonal_and_unwrapped(
     top_idx = _slab_surface_layer_indices(combined, n_slab, surface_normal_axis=2)
     mob_pos = combined.get_positions()[mobile_global]
     slab_pos = combined.get_positions()[top_idx]
-    dist = pairwise_distances(mob_pos, slab_pos, combined, use_mic=True)
+    dist = pairwise_distances(
+        mob_pos, slab_pos, cell=combined.cell, pbc=combined.pbc, use_mic=True
+    )
     symbols = combined.get_chemical_symbols()
     r_mobile = np.array([get_covalent_radius(symbols[i]) for i in mobile_global])
     r_slab = np.array([get_covalent_radius(symbols[j]) for j in top_idx])

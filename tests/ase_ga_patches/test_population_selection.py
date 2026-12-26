@@ -212,17 +212,17 @@ def test_update_with_new_cand_does_not_call_get_all_relaxed_candidates(
     assert not call_log, (
         "get_all_relaxed_candidates must not be called when new_cand is provided"
     )
-    assert any(a.info["confid"] == 2 for a in pop.all_cand)
+    assert any(a.info["confid"] == 2 for a in pop.pop)
 
 
 def test_update_with_empty_new_cand_skips_db_and_adds_nothing(
     rng: Generator,
 ) -> None:
-    """update(new_cand=[]) is valid: no DB call and all_cand unchanged."""
+    """update(new_cand=[]) is valid: no DB call and population unchanged."""
     c1 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=1, relax_id=1)
     dc = FakeDC([c1])
     pop = Population(dc, population_size=3, rng=rng)
-    initial_len = len(pop.all_cand)
+    initial_len = len(pop.pop)
 
     call_log: list[str] = []
 
@@ -234,7 +234,7 @@ def test_update_with_empty_new_cand_skips_db_and_adds_nothing(
     pop.update(new_cand=[])
 
     assert not call_log
-    assert len(pop.all_cand) == initial_len
+    assert len(pop.pop) == initial_len
 
 
 def test_update_with_new_cand_syncs_already_returned(rng: Generator) -> None:
@@ -281,9 +281,16 @@ def test_update_with_new_cand_syncs_already_returned_prevents_db_refetch(
 
     pop.update(new_cand=[rel])
 
-    len_before_fallback = len(pop.all_cand)
+    added: list[int] = []
+    orig_add = pop.__add_candidate__
+
+    def _spy_add(a: Atoms) -> None:
+        added.append(int(a.info.get("confid", -1)))
+        orig_add(a)
+
+    pop.__add_candidate__ = _spy_add  # type: ignore[method-assign]
     pop.update(new_cand=None)
-    assert len(pop.all_cand) == len_before_fallback
+    assert added == []
 
 
 def test_update_with_new_cand_ineligible_excluded(rng: Generator) -> None:
@@ -296,8 +303,8 @@ def test_update_with_new_cand_ineligible_excluded(rng: Generator) -> None:
 
     pop.update(new_cand=[c_good, c_bad])
 
-    confids = [a.info["confid"] for a in pop.all_cand]
-    assert 2 not in confids, "ga_eligible=False candidate must not enter all_cand"
+    confids = [a.info["confid"] for a in pop.pop]
+    assert 2 not in confids, "ga_eligible=False candidate must not enter pop"
 
 
 def test_fitness_strategy_population_update_accepts_new_cand(
@@ -314,7 +321,7 @@ def test_fitness_strategy_population_update_accepts_new_cand(
     )
     c2 = _make_candidate(["Pt", "Pt"], raw_score=-3.0, confid=2, relax_id=2)
     pop.update(new_cand=[c2])
-    assert any(a.info["confid"] == 2 for a in pop.all_cand)
+    assert any(a.info["confid"] == 2 for a in pop.pop)
 
 
 def test_fitness_strategy_population_diversity_update_with_new_cand(
@@ -446,30 +453,24 @@ def test_looks_like_counter_rules_for_unique_reject_replace(rng: Generator) -> N
     assert pop.pop[0].info["looks_like"] == 4
 
 
-def test_count_looks_like_not_called_on_all_cand(rng: Generator) -> None:
-    """__add_candidate__ must not compare against all_cand (O(pop) only)."""
+def test_count_looks_like_stays_o_pop(rng: Generator) -> None:
+    """__add_candidate__ compares only against current pop members (no unbounded history list)."""
     comp = CountingComparator()
-    # Build a population of size 2
     c1 = _make_candidate(["Au", "Pt"], raw_score=-3.0, confid=1, relax_id=1)
     c2 = _make_candidate(["Pt", "Pt"], raw_score=-5.0, confid=2, relax_id=2)
     pop = Population(FakeDC([c1, c2]), population_size=2, comparator=comp, rng=rng)
+    assert not hasattr(pop, "all_cand")
     pop_size = len(pop.pop)
 
-    # Pad all_cand with many extra entries (simulating history)
-    for i in range(3, 50):
-        extra = _make_candidate(["Au", "Pt"], raw_score=-10.0, confid=i, relax_id=i)
-        pop.all_cand.append(extra)
+    for i in range(3, 20):
+        pop.__add_candidate__(
+            _make_candidate(["Au", "Pt"], raw_score=-10.0, confid=i, relax_id=i)
+        )
 
-    comp.call_count = 0  # reset after init
-
+    comp.call_count = 0
     new = _make_candidate(["Au", "Pt"], raw_score=-2.0, confid=99, relax_id=99)
     pop.__add_candidate__(new)
-
-    # At most pop_size comparisons (vs each pop member) for the duplicate check
-    assert comp.call_count <= pop_size, (
-        f"Expected <= {pop_size} comparisons, got {comp.call_count}. "
-        "Population must not scan all_cand for looks_like."
-    )
+    assert comp.call_count <= pop_size
 
 
 def test_init_pop_looks_like_counts_duplicates_in_remaining(rng: Generator) -> None:
@@ -793,3 +794,16 @@ def test_fitness_population_selection_does_not_increment_generation_count(
         assert pop._generation_count == gen_before
     finally:
         close_data_connection(da)
+
+
+@pytest.mark.parametrize("bad_score", [float("nan"), float("inf"), float("-inf")])
+def test_population_rejects_non_finite_raw_score(
+    bad_score: float, rng: Generator
+) -> None:
+    """Population._raw_score must reject NaN / infinite raw_score values."""
+    from scgo.exceptions import SCGOValidationError
+
+    bad = _make_candidate(["Pt", "Pt"], raw_score=-1.0, confid=1, relax_id=1)
+    bad.info["key_value_pairs"]["raw_score"] = bad_score
+    with pytest.raises(SCGOValidationError, match="non-finite raw_score"):
+        Population(FakeDC([bad]), population_size=2, rng=rng)

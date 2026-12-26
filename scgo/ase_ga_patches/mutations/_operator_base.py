@@ -25,7 +25,8 @@ from scgo.system_types.connectivity_factor import (
     NormalizedConnectivityFactor,
 )
 from scgo.system_types.policy import SystemPolicy, SystemType, get_system_policy
-from scgo.utils.helpers import copy_atoms, get_composition_counts
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.helpers import get_composition_counts
 from scgo.utils.rng_helpers import ensure_rng_or_create as _ensure_rng
 
 _CONNECTIVITY_CHECKED_KEY = "_scgo_connectivity_checked"

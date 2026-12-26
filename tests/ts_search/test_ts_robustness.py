@@ -20,6 +20,10 @@ def test_run_transition_state_search_handles_cuda_oom(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.build_validated_neb_band_from_cfg",
+        lambda a, b, *_a, **_k: [a.copy(), b.copy()],
+    )
+    monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.find_transition_state",
         fake_find_transition_state,
     )
@@ -71,6 +75,10 @@ def test_pairwise_cleanup_even_without_errors(tmp_path, monkeypatch):
             "error": "stub",
         }
 
+    monkeypatch.setattr(
+        "scgo.ts_search.transition_state_run.build_validated_neb_band_from_cfg",
+        lambda a, b, *_a, **_k: [a.copy(), b.copy()],
+    )
     monkeypatch.setattr(
         "scgo.ts_search.transition_state_run.find_transition_state", _fake_find
     )

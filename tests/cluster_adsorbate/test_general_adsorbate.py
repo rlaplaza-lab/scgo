@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import molecule
-from ase.calculators.emt import EMT
 from ase.constraints import FixBondLengths
 from numpy.random import default_rng
 
@@ -17,7 +16,6 @@ from scgo.cluster_adsorbate import (
     ClusterAdsorbateConfig,
     attach_adsorbate_internal_geometry_constraints,
     place_fragment_on_cluster,
-    relax_metal_cluster_with_adsorbate,
     validate_combined_cluster_structure,
 )
 from scgo.exceptions import SCGOValidationError
@@ -80,47 +78,6 @@ def test_place_water_pt3() -> None:
         )
     ok, err = validate_combined_cluster_structure(core + frag)
     assert ok, err
-
-
-def test_relax_water_connected_structure_emt() -> None:
-    core = _pt_triangle()
-    h2o = molecule("H2O")
-
-    # O above the triangle, hydrogens pointing away so every pair stays
-    # outside the 0.7 steric floor and O stays inside the Pt–O cutoff.
-    o_pos = np.array([1.15, 0.67, 1.80])
-    rel = h2o.get_positions() - h2o.get_positions()[0]
-    rel[:, 2] *= -1.0
-    pre = Atoms(
-        symbols=h2o.get_chemical_symbols(),
-        positions=rel + o_pos,
-        cell=core.get_cell(),
-        pbc=False,
-    )
-
-    relaxed, info = relax_metal_cluster_with_adsorbate(
-        core,
-        EMT(),
-        h2o,
-        preplaced=pre,
-        config=ClusterAdsorbateConfig(cell_margin=10.0),
-        anchor_index=0,
-        bond_axis=None,
-        bond_pairs=(),
-        fix_core=True,
-        fmax=0.25,
-        # EMT can desorb unconstrained H2O in a few steps; zero steps still exercises
-        # post-relax validation on the minimized-energy bookkeeping path.
-        steps=0,
-    )
-    assert np.isfinite(info["final_energy"])
-    assert len(relaxed) == 6
-    assert info["structure_ok_initial"] is True
-    assert info["structure_ok_final"] is True
-    assert info["bond_lengths"] == {}
-    assert info["n_frag"] == 3
-    assert "output_provenance" not in info
-    assert info["formula"] == "H2OPt3"
 
 
 def test_attach_fix_bond_lengths_rejects_duplicate() -> None:

@@ -15,22 +15,13 @@ from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
-# SCGO MLIP extras and the importable module that *uniquely* identifies each
-# extra's stack. ``torch_sim`` is shared by all three extras, so it must not be
-# used for discrimination — only these names are unique to a single extra.
-_MLIP_EXTRA_MODULES: dict[str, str] = {
-    "mace": "mace",
-    "uma": "fairchem.core",
-    "upet": "upet",
-}
-
-# Distributions that uniquely identify each MLIP stack. Probing these directly
-# is what tells us whether a stack is *really* installed in this environment.
-_MLIP_EXTRA_DISTRIBUTIONS: dict[str, tuple[str, ...]] = {
-    "mace": ("mace-torch",),
-    "uma": ("fairchem-core",),
-    "upet": ("upet",),
-}
+# SCGO MLIP extras: (extra_key, unique_module, distributions, display_label).
+# ``torch_sim`` is shared by all three extras, so only these names discriminate.
+_MLIP_STACKS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
+    ("mace", "mace", ("mace-torch",), "MACE (scgo[mace])"),
+    ("uma", "fairchem.core", ("fairchem-core",), "UMA/fairchem (scgo[uma])"),
+    ("upet", "upet", ("upet",), "UPET (scgo[upet])"),
+)
 
 
 _TORCH_WEIGHTS_ONLY_ENV_KEYS: tuple[str, ...] = (
@@ -115,35 +106,16 @@ def _distribution_available(name: str) -> bool:
     return True
 
 
-def _installed_scgo_extras() -> set[str]:
-    """Return the set of MLIP extras whose real stack is installed.
-
-    Detection probes the *actual* MLIP distributions (``mace-torch``,
-    ``fairchem-core``, ``upet``) instead of parsing SCGO's own
-    ``Requires-Dist`` metadata. The metadata route lists every declared extra
-    regardless of what is installed (making detection a no-op) and can be
-    missing or unreadable for editable installs.
-    """
-    found: set[str] = set()
-    for extra, distributions in _MLIP_EXTRA_DISTRIBUTIONS.items():
-        if any(_distribution_available(dist) for dist in distributions):
-            found.add(extra)
-    return found
-
-
 def installed_mlip_stacks() -> tuple[bool, bool, bool]:
     """Return (mace_stack_present, uma_stack_present, upet_stack_present).
 
     A stack counts as present only when its identifying distribution is
     installed *and* its unique identifying module is importable.
     """
-    installed_extras = _installed_scgo_extras()
-    mace = "mace" in installed_extras and is_module_available(
-        _MLIP_EXTRA_MODULES["mace"]
-    )
-    uma = "uma" in installed_extras and is_module_available(_MLIP_EXTRA_MODULES["uma"])
-    upet = "upet" in installed_extras and is_module_available(
-        _MLIP_EXTRA_MODULES["upet"]
+    mace, uma, upet = (
+        any(_distribution_available(dist) for dist in distributions)
+        and is_module_available(module)
+        for _, module, distributions, _ in _MLIP_STACKS
     )
     return mace, uma, upet
 
@@ -172,14 +144,13 @@ def infer_model_name_from_calculator(
 
 def ensure_mace_uma_not_both_installed() -> None:
     """Fail if more than one MLIP stack is importable (unsupported mixed env)."""
-    mace, uma, upet = installed_mlip_stacks()
-    installed: list[str] = []
-    if mace:
-        installed.append("MACE (scgo[mace])")
-    if uma:
-        installed.append("UMA/fairchem (scgo[uma])")
-    if upet:
-        installed.append("UPET (scgo[upet])")
+    installed = [
+        label
+        for present, (*_, label) in zip(
+            installed_mlip_stacks(), _MLIP_STACKS, strict=True
+        )
+        if present
+    ]
     if len(installed) <= 1:
         return
     msg = (

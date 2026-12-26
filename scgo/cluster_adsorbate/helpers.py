@@ -113,7 +113,6 @@ def parse_positive_fragment_lengths(
     *,
     label: str = "adsorbate_fragment_lengths",
     allow_empty: bool = False,
-    strict_types: bool = True,
 ) -> list[int]:
     """Return positive fragment lengths from an adsorbate_definition field.
 
@@ -129,8 +128,6 @@ def parse_positive_fragment_lengths(
     lengths: list[int] = []
     for idx, item in enumerate(raw):
         if not is_int_not_bool(item):
-            if not strict_types:
-                continue
             raise SCGOValidationError(
                 f"{label}[{idx}] must be a positive int, got {type(item).__name__}"
             )

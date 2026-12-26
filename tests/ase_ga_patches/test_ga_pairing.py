@@ -185,27 +185,24 @@ def test_cut_and_splice_constructor_rejects_legacy_randomstate() -> None:
         )
 
 
-def test_cut_and_splice_gas_cluster_uses_bounded_pairing_attempt_cap(
-    rng: Generator,
+@pytest.mark.parametrize(
+    ("slab", "system_type"),
+    [
+        (Atoms(), "gas_cluster"),
+        (
+            Atoms("C", positions=[[0, 0, 0]], cell=[10, 10, 10], pbc=True),
+            "surface_cluster",
+        ),
+    ],
+)
+def test_cut_and_splice_uses_bounded_default_pairing_attempt_cap(
+    slab: Atoms, system_type: Any, rng: Generator
 ) -> None:
     pairing = CutAndSplicePairing(
-        slab=Atoms(),
+        slab=slab,
         n_top=5,
-        blmin={},
-        system_type="gas_cluster",
-        rng=rng,
-    )
-    assert pairing.max_pairing_attempts == 3
-
-
-def test_cut_and_splice_surface_uses_bounded_pairing_attempt_cap(
-    rng: Generator,
-) -> None:
-    pairing = CutAndSplicePairing(
-        slab=Atoms("C", positions=[[0, 0, 0]], cell=[10, 10, 10], pbc=True),
-        n_top=5,
-        blmin={},
-        system_type="surface_cluster",
+        blmin={(78, 78): 2.0},
+        system_type=system_type,
         rng=rng,
     )
     assert pairing.max_pairing_attempts == 3
@@ -354,35 +351,6 @@ def test_cut_and_splice_all_moieties_can_mix_adsorbate_from_second_parent() -> N
             saw_parent2_ads = True
             break
     assert saw_parent2_ads
-
-
-def test_create_ga_pairing_cluster_adsorbate_mixes_all_moieties() -> None:
-    from scgo.algorithms.ga_operators import create_ga_pairing
-    from scgo.system_types import AdsorbateDefinition
-
-    p1, _p2 = _tagged_parents_with_distinct_adsorbates()
-    comp = p1.get_chemical_symbols()
-    ads = AdsorbateDefinition(
-        core_symbols=["Co", "Co", "Co"],
-        adsorbate_symbols=["O", "H"],
-        adsorbate_fragment_lengths=[2],
-    )
-    pairing = create_ga_pairing(
-        p1,
-        len(p1),
-        rng=np.random.default_rng(0),
-        system_type="gas_cluster_adsorbate",
-        composition=comp,
-        adsorbate_definition=ads,
-        exploratory_crossover_probability=0.0,
-    )
-    from scgo.symmetry.operators import FragmentThenStructuralPairing
-
-    assert isinstance(pairing, FragmentThenStructuralPairing)
-    structural = pairing.structural
-    assert structural.use_tags is True
-    assert structural.target_tags is None
-    assert structural.split_core_tag is True
 
 
 def test_max_feasible_both_parent_atoms_for_rigid_groups() -> None:
@@ -614,16 +582,11 @@ def _score_cut(
         prefer_unbalanced=prefer_unbalanced,
         minfrac=minfrac,
     )
-
-    def centers(zs: list[float]) -> np.ndarray:
-        return np.array([[0.0, 0.0, z] for z in zs])
-
-    return op._estimate_cut_balance(
-        centers(z1),
-        centers(z2),
-        np.ones(len(z1)),
-        np.zeros(3),
-        np.array([0.0, 0.0, 1.0]),
+    total_weight = len(z1)
+    count1 = sum(1 for z in z1 if z > 0.0)
+    count2 = sum(1 for z in z2 if z < 0.0)
+    return op._score_cut_counts(
+        count1, count2, op._effective_nmin(total_weight), 0.5 * total_weight
     )
 
 
@@ -934,15 +897,6 @@ class TestCutAndSpliceFixedCellBound:
         # 3 passes x at most 12 ranked cuts per pass.
         assert pairing.last_attempt_count <= 3 * 12
         assert pairing.last_attempt_count > 0
-
-    def test_default_passes_are_small(self) -> None:
-        pairing = CutAndSplicePairing(
-            slab=Atoms(),
-            n_top=4,
-            blmin={(78, 78): 2.0},
-            rng=np.random.default_rng(0),
-        )
-        assert pairing.max_pairing_attempts == 3
 
     def test_jittered_configs_keep_normals_and_re_rank(
         self, au2pt2_atoms: Atoms

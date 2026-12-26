@@ -36,6 +36,8 @@ class StubNebRelaxer:
         steps_taken: int = 1,
         force_calls: int = 2,
         force_value: float = 0.0,
+        failed: bool = False,
+        error: str | None = None,
         assert_steps_zero: bool = False,
         **_ignored: Any,
     ) -> None:
@@ -47,6 +49,8 @@ class StubNebRelaxer:
         self._steps_taken = int(steps_taken)
         self._force_calls = int(force_calls)
         self._force_value = float(force_value)
+        self._failed = bool(failed)
+        self._error = error
         self._assert_steps_zero = bool(assert_steps_zero)
         self.sp_calls = 0
         self.sp_batch_sizes: list[int] = []
@@ -98,6 +102,8 @@ class StubNebRelaxer:
                     final_fmax=self._final_fmax,
                     steps_taken=self._steps_taken,
                     force_calls=self._force_calls,
+                    failed=self._failed,
+                    error=self._error,
                 )
             )
         return outs

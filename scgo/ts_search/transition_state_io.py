@@ -363,10 +363,7 @@ def select_structure_pairs(
         return defaults.get(name) if isinstance(val, _Unset) else val
 
     def _resolve_float_weight(name: str, value: float | None) -> float:
-        resolved = defaults[name] if value is None else value
-        if resolved is None:
-            raise SCGOValidationError(f"Missing default value for {name}")
-        return float(resolved)
+        return float(defaults[name] if value is None else value)
 
     core_rms_min_limit, core_rms_limit, ads_hop_min_limit, ads_hop_max_limit = (
         resolve_pair_selection_gates(
@@ -441,11 +438,15 @@ def select_structure_pairs(
         ts_mode=True,
     )
     n_atoms0 = len(minima[0][1])
-    comp_window = (
-        (slab_len, slab_len + n_core)
-        if fingerprint_core
-        else ((slab_len, n_atoms0) if adsorbate_aware and slab_len > 0 else None)
-    )
+    all_same_len = all(len(m[1]) == n_atoms0 for m in minima)
+    if fingerprint_core:
+        comp_window: tuple[int, int] | None = (slab_len, slab_len + n_core)
+    elif (all_same_len and n_slab is not None and 0 <= slab_len < n_atoms0) or (
+        adsorbate_aware and slab_len > 0
+    ):
+        comp_window = (slab_len, n_atoms0)
+    else:
+        comp_window = None
     shared_comparator = _build_distance_comparator(
         n_atoms=n_atoms0,
         tol=similarity_tolerance,
@@ -456,7 +457,7 @@ def select_structure_pairs(
     )
 
     def _fingerprint_pair(atoms_i: Atoms, atoms_j: Atoms) -> tuple[float, float, bool]:
-        if fingerprint_core:
+        if comp_window is not None and (fingerprint_core or len(atoms_i) == n_atoms0):
             return calculate_structure_similarity(
                 atoms_i,
                 atoms_j,
@@ -466,7 +467,7 @@ def select_structure_pairs(
                 n_slab=None,
                 ignore_fixed_atoms=False,
                 comparator=shared_comparator,
-                index_window=(slab_len, slab_len + n_core),
+                index_window=comp_window,
             )
         if adsorbate_aware and slab_len > 0:
             return calculate_structure_similarity(
@@ -763,43 +764,37 @@ def select_structure_pairs(
                     )
                     base_score += w_core * core_bell * math.exp(-damp_num / damp_den)
             elif adsorbate_aware:
-                if ads_hop is not None:
-                    hop_pos = max(0.0, ads_hop)
-                    if eff_target_mode == "adsorbate_repositioning":
-                        distinct_score = _gauss(
-                            hop_pos,
-                            _psd.PAIR_SCORE_REPOS_HOP_CENTER_MULT * d_cov_core,
-                            max(
-                                _psd.PAIR_SCORE_REPOS_HOP_WIDTH_MIN,
-                                _psd.PAIR_SCORE_REPOS_HOP_WIDTH_MULT * d_cov_core,
-                            ),
-                        )
-                    elif eff_sys_type == "surface_adsorbate":
-                        d_surf_ref = max(PAIR_SCORE_SURF_ADS_D_COV_FLOOR, d_cov_core)
-                        distinct_score = _gauss(
-                            hop_pos,
-                            _psd.PAIR_SCORE_SURF_ADS_HOP_CENTER_MULT * d_surf_ref,
-                            max(
-                                _psd.PAIR_SCORE_SURF_ADS_HOP_WIDTH_MIN,
-                                _psd.PAIR_SCORE_SURF_ADS_HOP_WIDTH_MULT * d_surf_ref,
-                            ),
-                        )
-                    else:
-                        rise = 1.0 - math.exp(-hop_pos / max(1e-8, cum_scale))
-                        over = max(
-                            0.0,
-                            float(ads_hop)
-                            - _psd.PAIR_SCORE_ANY_HOP_OVER_MULT * d_cov_core,
-                        )
-                        over_w = max(
-                            _psd.PAIR_SCORE_ANY_HOP_WIDTH_MIN,
-                            _psd.PAIR_SCORE_ANY_HOP_WIDTH_MULT * d_cov_core,
-                        )
-                        distinct_score = rise * _gauss(over, 0.0, over_w)
-                else:
-                    distinct_score = math.exp(
-                        -max(0.0, cum_diff) / max(1e-8, cum_scale)
+                hop_pos = max(0.0, float(ads_hop or 0.0))
+                if eff_target_mode == "adsorbate_repositioning":
+                    distinct_score = _gauss(
+                        hop_pos,
+                        _psd.PAIR_SCORE_REPOS_HOP_CENTER_MULT * d_cov_core,
+                        max(
+                            _psd.PAIR_SCORE_REPOS_HOP_WIDTH_MIN,
+                            _psd.PAIR_SCORE_REPOS_HOP_WIDTH_MULT * d_cov_core,
+                        ),
                     )
+                elif eff_sys_type == "surface_adsorbate":
+                    d_surf_ref = max(PAIR_SCORE_SURF_ADS_D_COV_FLOOR, d_cov_core)
+                    distinct_score = _gauss(
+                        hop_pos,
+                        _psd.PAIR_SCORE_SURF_ADS_HOP_CENTER_MULT * d_surf_ref,
+                        max(
+                            _psd.PAIR_SCORE_SURF_ADS_HOP_WIDTH_MIN,
+                            _psd.PAIR_SCORE_SURF_ADS_HOP_WIDTH_MULT * d_surf_ref,
+                        ),
+                    )
+                else:
+                    rise = 1.0 - math.exp(-hop_pos / max(1e-8, cum_scale))
+                    over = max(
+                        0.0,
+                        hop_pos - _psd.PAIR_SCORE_ANY_HOP_OVER_MULT * d_cov_core,
+                    )
+                    over_w = max(
+                        _psd.PAIR_SCORE_ANY_HOP_WIDTH_MIN,
+                        _psd.PAIR_SCORE_ANY_HOP_WIDTH_MULT * d_cov_core,
+                    )
+                    distinct_score = rise * _gauss(over, 0.0, over_w)
                 mismatch_score = math.exp(
                     -max(0.0, max_diff) / max(1e-8, mismatch_scale)
                 )
@@ -982,26 +977,36 @@ def _cluster_ts_candidates_globally(
 
     sample_atoms0 = sorted_candidates[0][1]
     n_atoms0 = len(sample_atoms0)
-    all_syms0 = sample_atoms0.get_chemical_symbols()
-    slab_prefix0 = max(0, int(n_slab)) if n_slab is not None else 0
-    active_syms0 = (
-        all_syms0[slab_prefix0:] if len(all_syms0) > slab_prefix0 else all_syms0
-    )
-    resolved_pair_cor_max = resolve_pair_cor_max(
-        similarity_pair_cor_max,
-        symbols=active_syms0,
-        ts_mode=True,
+    if isinstance(similarity_pair_cor_max, (int, float)) and not isinstance(
+        similarity_pair_cor_max, bool
+    ):
+        resolved_pair_cor_max = float(similarity_pair_cor_max)
+    else:
+        all_syms0 = sample_atoms0.get_chemical_symbols()
+        slab_prefix0 = max(0, int(n_slab)) if n_slab is not None else 0
+        active_syms0 = (
+            all_syms0[slab_prefix0:] if len(all_syms0) > slab_prefix0 else all_syms0
+        )
+        resolved_pair_cor_max = resolve_pair_cor_max(
+            similarity_pair_cor_max,
+            symbols=active_syms0,
+            ts_mode=True,
+        )
+    all_same_len = all(len(c[1]) == n_atoms0 for c in sorted_candidates)
+    fixed_window = (
+        (int(n_slab), n_atoms0)
+        if blocks is None
+        and all_same_len
+        and n_slab is not None
+        and 0 <= int(n_slab) < n_atoms0
+        else None
     )
     shared_comparator = _build_distance_comparator(
         n_atoms=n_atoms0,
         tol=similarity_tolerance,
         pair_cor_max=resolved_pair_cor_max,
         mic=use_mic,
-        index_window=(
-            (int(n_slab), n_atoms0)
-            if blocks is None and n_slab is not None and 0 <= int(n_slab) < n_atoms0
-            else None
-        ),
+        index_window=fixed_window,
         blocks=blocks,
         component_weights=component_weights,
         cross_weight=cross_weight,
@@ -1029,6 +1034,7 @@ def _cluster_ts_candidates_globally(
                 blocks=blocks,
                 component_weights=component_weights,
                 cross_weight=cross_weight,
+                index_window=fixed_window,
             )
             if are_similar:
                 matched_idx = idx

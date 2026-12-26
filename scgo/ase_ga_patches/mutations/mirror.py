@@ -67,21 +67,6 @@ class MirrorMutation(MutationOperator):
         self.max_tries = max_tries
         self.reflect = reflect
 
-    def _candidate_planes(
-        self,
-        positions: np.ndarray,
-        center_of_mass: np.ndarray,
-        slab: Atoms,
-    ) -> list[np.ndarray]:
-        return _geometry_candidate_directions(
-            positions,
-            center_of_mass,
-            slab,
-            self.rng,
-            max(1, int(self.max_tries)),
-            fill_random=False,
-        )
-
     def _build_mirror_positions(
         self,
         pos: np.ndarray,
@@ -118,8 +103,10 @@ class MirrorMutation(MutationOperator):
         )
 
         reflect_options = [self.reflect, not self.reflect]
-        planes = self._candidate_planes(target_pos, center_of_mass, slab)
         max_main = max(1, int(self.max_tries))
+        planes = _geometry_candidate_directions(
+            target_pos, center_of_mass, slab, self.rng, max_main, fill_random=False
+        )
         ctx = _MutationContext.from_operator(self, slab, top)
         already_gathered = bool(np.any(pbc))
 

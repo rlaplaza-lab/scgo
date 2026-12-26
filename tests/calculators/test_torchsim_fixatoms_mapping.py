@@ -80,7 +80,6 @@ def test_fixbondlengths_no_longer_dropped(
 
     with caplog.at_level(logging.WARNING, logger="scgo.calculators.torchsim_helpers"):
         assert collect_ase_fixatoms_indices(a) == []
-        assert collect_ase_fixatoms_indices(a) == []
 
     warnings_seen = [
         rec for rec in caplog.records if "FixBondLengths" in rec.getMessage()
@@ -687,7 +686,7 @@ def test_fixbondlengths_survives_permuted_simstate_slice_and_split() -> None:
 
 def test_fixatoms_and_fixbondlengths_reject_out_of_range_indices() -> None:
     """Out-of-range indices must raise SCGOValidationError instead of wrapping modulo."""
-    from scgo.utils.helpers import extract_fixatoms_indices
+    from scgo.utils.validation import extract_fixatoms_indices
 
     atoms = Atoms("H4", positions=[[0, 0, i] for i in range(4)])
     atoms.set_constraint(ASEFixAtoms(indices=[5]))

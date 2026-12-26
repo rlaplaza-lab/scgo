@@ -58,14 +58,6 @@ DEFAULT_SLAB_ADSORBATE_RATTLE_STRENGTH_A: float = 0.25
 DEFAULT_VDW_STACKING_SCALE: float = 1.25
 """Default Alvarez vdW sum scale for layered-substrate physisorption stacking cutoffs."""
 
-DEFAULT_ENERGY_TOLERANCE: float = 0.1
-"""Fallback scalar energy tolerance (eV); production deduplication uses ``'auto'``.
-
-See :func:`scgo.utils.helpers.resolve_energy_tolerance`, which couples the
-auto window to ``(fmax, n_mobile)`` using :data:`AUTO_ENERGY_TOL_MIN_EV`..
-:data:`AUTO_ENERGY_TOL_MAX_EV`.
-"""
-
 AUTO_ENERGY_TOL_MIN_EV: float = 0.015
 """Lower clamp (eV) for ``energy_tolerance='auto'``."""
 
@@ -134,6 +126,9 @@ an ASE ``NEB`` so newer ASE versions do not warn about the old default.
 
 DEFAULT_NEB_SPRING_CONSTANT: float = 0.1
 """Default NEB elastic spring constant (eV/Å²) when not auto-scaled."""
+
+DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT: int = 1
+"""Default periodic in-plane lattice shift radius (±cells) for surface NEB alignment."""
 
 NEB_RIGID_FRAGMENT_TOLERANCE_A: float = 0.05
 """Endpoint distance agreement (Å) for treating an adsorbate fragment as rigid.

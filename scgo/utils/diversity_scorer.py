@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 from ase import Atoms
 
+from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import mean_covalent_bond_length_from_zs
 from scgo.utils.cache import BoundedLRUCache
 from scgo.utils.combine_atoms import copy_atoms
@@ -168,10 +169,13 @@ class DiversityScorer:
         blocks = self.comparator.blocks
         all_nums = np.asarray(atoms.arrays["numbers"], dtype=int)
         if blocks is not None:
-            selected: list[np.ndarray] = []
-            for block in blocks.blocks:
-                if self.comparator.role_weight(block.role) > 0.0:
-                    selected.append(all_nums[np.asarray(block.indices, dtype=int)])
+            selected = [
+                all_nums[idx_arr]
+                for block, idx_arr in zip(
+                    blocks.blocks, blocks._idx_arrays, strict=True
+                )
+                if self.comparator.role_weight(block.role) > 0.0
+            ]
             if selected:
                 return np.concatenate(selected)
         start, stop = _resolve_fingerprint_window(
@@ -248,7 +252,13 @@ class DiversityScorer:
                 return self._score_pairwise(atoms)
             return 0.0
 
-        candidate_desc, candidate_layout = self._atoms_to_descriptor_with_layout(atoms)
+        try:
+            candidate_desc, candidate_layout = self._atoms_to_descriptor_with_layout(
+                atoms
+            )
+        except (SCGOValidationError, IndexError, ValueError, RuntimeError) as exc:
+            logger.debug("Skipping candidate in diversity score: %s", exc)
+            return 0.0
 
         if (
             candidate_layout != self._ref_layout
@@ -347,9 +357,13 @@ class DiversityScorer:
         if not self.reference_structures:
             return 0.0
 
-        bond_scale = self._mean_bond_diameter(atoms)
-        cand_desc, cand_layout = self._atoms_to_descriptor_with_layout(atoms)
-        cand_meta = self._unit_slices_metadata(atoms, cand_layout)
+        try:
+            bond_scale = self._mean_bond_diameter(atoms)
+            cand_desc, cand_layout = self._atoms_to_descriptor_with_layout(atoms)
+            cand_meta = self._unit_slices_metadata(atoms, cand_layout)
+        except (SCGOValidationError, IndexError, ValueError, RuntimeError) as exc:
+            logger.debug("Skipping candidate in diversity fallback: %s", exc)
+            return 0.0
         dissimilarities = []
         for ref in self.reference_structures:
             if len(atoms) != len(ref):
@@ -363,7 +377,7 @@ class DiversityScorer:
                 dissimilarity = self._pair_reference_dissimilarity(
                     atoms, cand_desc, cand_layout, cand_meta, bond_scale, ref
                 )
-            except (ValueError, RuntimeError) as exc:
+            except (SCGOValidationError, IndexError, ValueError, RuntimeError) as exc:
                 logger.debug("Skipping comparator pair in diversity fallback: %s", exc)
                 continue
             if not np.isfinite(dissimilarity):

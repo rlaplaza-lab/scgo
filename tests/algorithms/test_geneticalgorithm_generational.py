@@ -241,70 +241,24 @@ def test_relax_unrelaxed_candidates_sorted_by_confid(
 
 
 def test_offspring_build_context_picklable(rng: Generator) -> None:
-    from ase.calculators.emt import EMT
-    from ase_ga.utilities import closest_distances_generator, get_all_atom_types
+    from tests.algorithms.ga_acceptance_helpers import make_gas_offspring_context
 
-    from scgo.algorithms.ga_operators import create_mutation_operators
-    from scgo.algorithms.geneticalgorithm_go_torchsim import (
-        OffspringBuildContext,
-        _picklable_atoms_copy,
-    )
-    from scgo.system_types import StructureValidationPolicy
-    from scgo.utils.mutation_weights import get_adaptive_mutation_config
-
-    composition = ["Pt", "Pt", "Pt"]
-    atoms_template = Atoms(
-        symbols=composition,
-        positions=[[0, 0, 0]] * 3,
-        cell=[10, 10, 10],
-        pbc=False,
-    )
-    atoms_template.calc = EMT()
-    all_atom_types = get_all_atom_types(atoms_template, [78])
-    blmin = closest_distances_generator(all_atom_types, ratio_of_covalent_radii=0.7)
-    operators_list, name_map = create_mutation_operators(
-        composition=composition,
-        n_to_optimize=3,
-        blmin=blmin,
+    ctx, _atoms_template, _adaptive_config = make_gas_offspring_context(
+        positions=[[0.0, 0.0, 0.0]] * 3,
+        cell=[10.0, 10.0, 10.0],
         rng=rng,
-    )
-    adaptive_config = get_adaptive_mutation_config(
-        composition=composition,
-        current_generation=0,
-        total_generations=1,
         use_adaptive=True,
-        generations_without_improvement=0,
-    )
-    ctx = OffspringBuildContext(
-        atoms_template=_picklable_atoms_copy(atoms_template),
-        n_to_optimize=3,
-        composition=composition,
-        blmin=blmin,
-        system_type="gas_cluster",
-        n_slab=0,
-        n_frozen_prefix=0,
-        use_mic=False,
-        slab_for_pairing=None,
-        surface_normal_axis=2,
-        adsorbate_definition=None,
-        validation=StructureValidationPolicy(),
-        freeze_adsorbate_internal_geometry=False,
-        adsorbate_fragment_templates=None,
-        surface_config=None,
-        adaptive_config=adaptive_config,
         current_mutation_probability=0.3,
-        operators_list=operators_list,
-        name_map=name_map,
-        operators_epoch=0,
+        attach_emt=True,
     )
     unpickled = pickle.loads(pickle.dumps(ctx))
     assert unpickled.n_to_optimize == 3
-    assert unpickled.composition == composition
-    assert unpickled.blmin == blmin
+    assert unpickled.composition == ctx.composition
+    assert unpickled.blmin == ctx.blmin
     assert unpickled.system_type == "gas_cluster"
     assert unpickled.current_mutation_probability == pytest.approx(0.3)
-    assert unpickled.name_map == name_map
-    assert len(unpickled.operators_list) == len(operators_list)
+    assert unpickled.name_map == ctx.name_map
+    assert len(unpickled.operators_list) == len(ctx.operators_list)
     assert unpickled.atoms_template.calc is None
 
 
@@ -762,22 +716,15 @@ def test_offspring_worker_reuses_pairing_across_epochs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Advancing operators_epoch refreshes weights without rebuilding pairing/operators."""
-    from ase_ga.utilities import closest_distances_generator, get_all_atom_types
+    from tests.algorithms.ga_acceptance_helpers import make_gas_offspring_context
 
-    from scgo.algorithms.ga_operators import create_mutation_operators
-    from scgo.utils.mutation_weights import get_adaptive_mutation_config
-
-    comp = ["Pt", "Pt", "Pt"]
-    tmpl = Atoms(
-        comp, positions=[[0, 0, 0], [2.5, 0, 0], [1.25, 2.165, 0]], cell=[15] * 3
+    ctx, tmpl, adaptive0 = make_gas_offspring_context(
+        positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.165, 0.0]],
+        cell=[15.0, 15.0, 15.0],
+        use_adaptive=True,
+        fast_prefilter_enabled=True,
     )
-    blmin = closest_distances_generator(get_all_atom_types(tmpl, [78]), 0.7)
-    ops, name_map = create_mutation_operators(
-        comp, 3, blmin, rng=np.random.default_rng(0)
-    )
-    adaptive0 = get_adaptive_mutation_config(
-        composition=comp, current_generation=0, total_generations=10, use_adaptive=True
-    )
+    name_map = ctx.name_map
     adaptive1 = dict(adaptive0)
     adaptive1["rattle_strength"] = 0.91
     adaptive1["operator_weights"] = {
@@ -792,29 +739,6 @@ def test_offspring_worker_reuses_pairing_across_epochs(
         "rattle": 0.05,
         "rotational": 2.5,
     }
-    ctx = ga_mod.OffspringBuildContext(
-        atoms_template=tmpl.copy(),
-        n_to_optimize=3,
-        composition=comp,
-        blmin=blmin,
-        system_type="gas_cluster",
-        n_slab=0,
-        n_frozen_prefix=0,
-        use_mic=False,
-        slab_for_pairing=None,
-        surface_normal_axis=2,
-        adsorbate_definition=None,
-        validation=StructureValidationPolicy(),
-        freeze_adsorbate_internal_geometry=False,
-        adsorbate_fragment_templates=None,
-        surface_config=None,
-        adaptive_config=adaptive0,
-        current_mutation_probability=0.0,
-        operators_list=ops,
-        name_map=name_map,
-        operators_epoch=0,
-        fast_prefilter_enabled=True,
-    )
     ga_mod._OFFSPRING_WORKER_STATE.clear()
     try:
         ga_mod._load_offspring_worker_state(ctx)
@@ -1058,33 +982,38 @@ def test_ga_go_offspring_logging_levels(
     assert "Offspring rejected by system_type validation" not in captured_v2
 
 
+def _make_unrelaxed_db(
+    tmp_path: Path, name: str, n_cands: int, *, reverse_scores: bool = False
+) -> tuple[DataConnection, Atoms]:
+    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
+    pt2.center(vacuum=5.0)
+    db_path = tmp_path / name
+    prep = create_preparedb(pt2, db_path, population_size=max(4, n_cands * 2))
+    for i in range(n_cands):
+        cand = pt2.copy()
+        set_tags(cand, raw_score=-float(n_cands - i if reverse_scores else i + 1))
+        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
+    return DataConnection(str(db_path)), pt2
+
+
+def _add_relaxed_step(da: DataConnection, template: Atoms, gaid: int) -> None:
+    rel = template.copy()
+    rel.info["confid"] = gaid
+    rel.info["key_value_pairs"] = {"raw_score": -1.0}
+    rel.info["data"] = {}
+    rel.calc = SinglePointCalculator(rel, energy=-1.0)
+    da.add_relaxed_step(rel)
+
+
 def test_read_candidate_batch_excludes_relaxed_gaid_and_respects_to_take(
     tmp_path: Path,
 ) -> None:
-    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    pt2.center(vacuum=5.0)
-    db_path = tmp_path / "candidates.db"
-    prep = create_preparedb(pt2, db_path, population_size=4)
-    for i in range(2):
-        cand = pt2.copy()
-        set_tags(cand, raw_score=-float(i + 1))
-        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
-
-    da = DataConnection(str(db_path))
+    da, pt2 = _make_unrelaxed_db(tmp_path, "candidates.db", 2)
     assert len(_read_candidate_batch(da, to_take=1)) == 1
     batch = _read_candidate_batch(da, to_take=10)
     assert len(batch) == 2
     gaid = int(batch[0].info["confid"])
-
-    relaxed = pt2.copy()
-    relaxed.info["confid"] = gaid
-    relaxed.info.setdefault("key_value_pairs", {})
-    relaxed.info.setdefault("data", {})
-    relaxed.calc = EMT()
-    energy = float(relaxed.get_potential_energy())
-    relaxed.calc = SinglePointCalculator(relaxed, energy=energy)
-    set_tags(relaxed, raw_score=-energy)
-    da.add_relaxed_step(relaxed)
+    _add_relaxed_step(da, pt2, gaid)
 
     assert list(da.c.select(relaxed=0, gaid=gaid))
     remaining = _read_candidate_batch(da, to_take=10)
@@ -1092,95 +1021,40 @@ def test_read_candidate_batch_excludes_relaxed_gaid_and_respects_to_take(
     assert int(remaining[0].info["confid"]) != gaid
 
 
-def test_read_candidate_batch_none_returns_all_pending(tmp_path: Path) -> None:
-    """to_take=None returns every unrelaxed gaid without capping."""
-    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    pt2.center(vacuum=5.0)
-    db_path = tmp_path / "all_pending.db"
-    prep = create_preparedb(pt2, db_path, population_size=10)
-    for i in range(5):
-        cand = pt2.copy()
-        set_tags(cand, raw_score=-float(i + 1))
-        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
-
-    da = DataConnection(str(db_path))
+def test_read_candidate_batch_none_and_sorted_by_gaid(tmp_path: Path) -> None:
+    """to_take=None returns every unrelaxed gaid sorted by gaid."""
+    da, _pt2 = _make_unrelaxed_db(tmp_path, "all_pending.db", 5, reverse_scores=True)
     batch = _read_candidate_batch(da, to_take=None)
     assert len(batch) == 5
+    confids = [int(a.info["confid"]) for a in batch]
+    assert confids == sorted(confids)
 
 
-def test_read_candidate_batch_uses_metadata_only_selects(tmp_path: Path) -> None:
-    """The exclusion selects for relaxed/queued/pending use include_data=False."""
-    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    pt2.center(vacuum=5.0)
-    db_path = tmp_path / "meta.db"
-    prep = create_preparedb(pt2, db_path, population_size=4)
-    for i in range(2):
-        cand = pt2.copy()
-        set_tags(cand, raw_score=-float(i + 1))
-        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
-
-    da = DataConnection(str(db_path))
-
+def test_read_candidate_batch_uses_single_metadata_only_select(tmp_path: Path) -> None:
+    """_read_candidate_batch scans the DB once with include_data=False."""
+    da, _pt2 = _make_unrelaxed_db(tmp_path, "meta.db", 2)
     original_select = da.c.select
-    exclusion_select_kwargs: list[dict[str, Any]] = []
+    meta_select_kwargs: list[dict[str, Any]] = []
 
     def _spy_select(*args: Any, **kwargs: Any) -> Any:
-        if ("relaxed" in kwargs or "queued" in kwargs) and "gaid" not in kwargs:
-            exclusion_select_kwargs.append(kwargs)
+        if "gaid" not in kwargs and not args:
+            meta_select_kwargs.append(kwargs)
         return original_select(*args, **kwargs)
 
     with patch.object(da.c, "select", side_effect=_spy_select):
         _read_candidate_batch(da, to_take=10)
 
-    assert len(exclusion_select_kwargs) == 3, (
-        f"Expected 3 exclusion selects, got {len(exclusion_select_kwargs)}"
-    )
-    for kw in exclusion_select_kwargs:
-        assert kw.get("include_data") is False, (
-            f"Exclusion select called with include_data={kw.get('include_data')} — "
-            "expected False for metadata-only reads"
-        )
-
-
-def test_read_candidate_batch_order_sorted_by_gaid(tmp_path: Path) -> None:
-    """Returned candidates are sorted by gaid regardless of insertion order."""
-    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    pt2.center(vacuum=5.0)
-    db_path = tmp_path / "order.db"
-    prep = create_preparedb(pt2, db_path, population_size=10)
-    for i in range(4):
-        cand = pt2.copy()
-        set_tags(cand, raw_score=-float(4 - i))
-        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
-
-    da = DataConnection(str(db_path))
-    batch = _read_candidate_batch(da, to_take=None)
-    confids = [int(a.info["confid"]) for a in batch]
-    assert confids == sorted(confids), "batch must be sorted by gaid"
+    assert len(meta_select_kwargs) == 1
+    assert meta_select_kwargs[0].get("include_data") is False
 
 
 def test_read_candidate_batch_excludes_many_relaxed_gaids(tmp_path: Path) -> None:
     """With many already-relaxed gaids, only genuinely pending ones are returned."""
-    pt2 = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]])
-    pt2.center(vacuum=5.0)
-    db_path = tmp_path / "many_relaxed.db"
-    prep = create_preparedb(pt2, db_path, population_size=20)
-    for i in range(8):
-        cand = pt2.copy()
-        set_tags(cand, raw_score=-float(i + 1))
-        prep.add_unrelaxed_candidate(cand, description=f"cand:{i}")
-
-    da = DataConnection(str(db_path))
+    da, pt2 = _make_unrelaxed_db(tmp_path, "many_relaxed.db", 8)
     all_unrelaxed = _read_candidate_batch(da, to_take=None)
     assert len(all_unrelaxed) == 8
     for cand in all_unrelaxed[:6]:
-        gaid = int(cand.info["confid"])
-        rel = pt2.copy()
-        rel.info["confid"] = gaid
-        rel.info["key_value_pairs"] = {"raw_score": -1.0}
-        rel.info["data"] = {}
-        rel.calc = SinglePointCalculator(rel, energy=-1.0)
-        da.add_relaxed_step(rel)
+        _add_relaxed_step(da, pt2, int(cand.info["confid"]))
 
     remaining = _read_candidate_batch(da, to_take=None)
     assert len(remaining) == 2
@@ -1513,3 +1387,118 @@ def test_read_candidate_batch_strict_run_id_isolation(
         assert len(batch_b) == 1 and get_tag(batch_b[0], "run_id") == "run_b"
     finally:
         close_data_connection(da)
+
+
+def test_ga_passes_full_n_slab_to_relaxer_on_slab_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Slab-search GA must pass full n_slab (not n_fixed) to AseBatchRelaxer/_configured_relaxer."""
+    from scgo.algorithms.search_context import resolve_validation_n_slab_deposit
+    from tests.helpers import make_pt111_surface_config
+
+    cfg = make_pt111_surface_config(
+        size=(2, 2, 2), fix_all_slab_atoms=False, n_fix_bottom_slab_layers=1
+    )
+    assert resolve_validation_n_slab_deposit("surface", surface_config=cfg) == 4
+    assert (
+        resolve_validation_n_slab_deposit("surface_cluster", surface_config=cfg) is None
+    )
+
+    seen_n_slab: list[int] = []
+    seen_ase_n_slab: list[int] = []
+    real_ase = ga_mod.AseBatchRelaxer
+
+    def _spy_ase_relaxer(*args: Any, **kwargs: Any) -> Any:
+        seen_ase_n_slab.append(int(kwargs["n_slab"]))
+        return real_ase(*args, **kwargs)
+
+    class _StopAfterConfig(RuntimeError):
+        pass
+
+    def _spy_cfg(*args: Any, **kwargs: Any) -> Any:
+        seen_n_slab.append(int(kwargs["n_slab"]))
+        raise _StopAfterConfig()
+
+    monkeypatch.setattr(ga_mod, "AseBatchRelaxer", _spy_ase_relaxer)
+    monkeypatch.setattr(ga_mod, "_configured_relaxer", _spy_cfg)
+    with pytest.raises(_StopAfterConfig):
+        ga_go(
+            composition=[],
+            output_dir=str(tmp_path / "ga_slab_nslab"),
+            calculator=EMT(),
+            niter=1,
+            population_size=2,
+            niter_local_relaxation=1,
+            system_type="surface",
+            surface_config=cfg,
+            verbosity=0,
+            clean=True,
+            rng=np.random.default_rng(0),
+        )
+    assert seen_ase_n_slab == [len(cfg.slab)]
+    assert seen_n_slab == [len(cfg.slab)]
+
+
+def test_rattle_mobile_slab_positions_handles_partial_inf_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial all-inf rows in nearest-neighbor distances must not produce NaN/inf positions."""
+    from scgo.algorithms import start_generators as sg_mod
+
+    slab = Atoms(
+        "Pt4",
+        positions=[[0, 0, 0], [2.5, 0, 0], [0, 2.5, 2.5], [2.5, 2.5, 2.5]],
+        cell=[8, 8, 12],
+        pbc=[True, True, False],
+    )
+    # Row 0 has no neighbors > 1e-6 (all masked to inf); row 1 has finite neighbor 2.5.
+    monkeypatch.setattr(
+        sg_mod,
+        "_pw_dist",
+        lambda *_a, **_k: np.array([[0.0, 0.0, 0.0, 0.0], [2.5, 2.5, 2.5, 0.0]]),
+    )
+    out = sg_mod.rattle_mobile_slab_positions(
+        slab, n_fixed=2, rattle_strength=0.2, rng=np.random.default_rng(0)
+    )
+    assert np.all(np.isfinite(out.get_positions()))
+
+
+def test_update_early_stopping_ignores_non_finite_values() -> None:
+    """NaN/inf fitness or raw_score must be ignored and leave state unchanged when none are finite."""
+    from types import SimpleNamespace
+
+    from scgo.algorithms.search_context import update_early_stopping_state_unified
+
+    bad_e = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    bad_e.info["key_value_pairs"] = {
+        "raw_score": float("nan"),
+        "fitness": float("nan"),
+    }
+    good_e = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
+    set_tags(good_e, raw_score=5.0, fitness=2.5)
+
+    # All non-finite -> unchanged state, no stop
+    pop_nan: Any = SimpleNamespace(pop=[bad_e])
+    assert update_early_stopping_state_unified(pop_nan, "low_energy", -1.0, 2, 3) == (
+        -1.0,
+        2,
+        False,
+    )
+    assert update_early_stopping_state_unified(pop_nan, "high_energy", 1.0, 2, 3) == (
+        1.0,
+        2,
+        False,
+    )
+
+    # Mixed non-finite + finite -> uses finite entry
+    pop_mix: Any = SimpleNamespace(pop=[bad_e, good_e])
+    assert update_early_stopping_state_unified(pop_mix, "low_energy", -1.0, 2, 3) == (
+        -5.0,
+        0,
+        False,
+    )
+    assert update_early_stopping_state_unified(pop_mix, "high_energy", 1.0, 2, 3) == (
+        2.5,
+        0,
+        False,
+    )

@@ -38,6 +38,7 @@ from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
     bond_threshold_cross_matrix,
+    connectivity_factor_cache_key,
     effective_clash_factor,
     format_connectivity_factor,
     max_pair_bond_threshold,
@@ -58,6 +59,9 @@ _VDW_TEMPLATE_STRAIN_FACTOR: float = 1.15
 _STERIC_FUSION_FLOOR: float = 0.50
 _VDW_2D_SHEET_ELEMENTS: frozenset[str] = frozenset({"B", "C", "N"})
 _VDW_SLAB_CACHE: BoundedLRUCache[tuple, tuple[bool, float | None]] = BoundedLRUCache(
+    maxsize=64
+)
+_LAYER_STACKING_CACHE: BoundedLRUCache[tuple, float | None] = BoundedLRUCache(
     maxsize=64
 )
 
@@ -372,23 +376,38 @@ def layer_stacking_cutoff_from_template(
     """
     if n_fixed <= 0 or n_fixed >= len(slab):
         return None
+    cf = normalize_connectivity_factor(connectivity_factor)
+    resolved_thresh = resolve_layer_cluster_threshold(layer_cluster_threshold_ang)
+    cache_key = (
+        atoms_geometry_cache_key(slab),
+        int(n_fixed),
+        int(surface_normal_axis),
+        connectivity_factor_cache_key(cf),
+        bool(use_mic),
+        resolved_thresh,
+    )
+    _sentinel = object()
+    cached = _LAYER_STACKING_CACHE.get(cache_key, _sentinel)
+    if cached is not _sentinel:
+        return cached  # type: ignore[return-value]
     touches, min_d = _mobile_indices_touch_slab(
         slab,
         n_fixed,
         range(n_fixed, len(slab)),
-        connectivity_factor=connectivity_factor,
+        connectivity_factor=cf,
         use_mic=use_mic,
         surface_normal_axis=surface_normal_axis,
-        layer_cluster_threshold_ang=layer_cluster_threshold_ang,
+        layer_cluster_threshold_ang=resolved_thresh,
     )
     if touches or not np.isfinite(min_d) or min_d <= 0.0:
-        return None
+        return _LAYER_STACKING_CACHE.put(cache_key, None)
     symbols = slab.get_chemical_symbols()
-    return _vdw_stacking_ceiling(
+    result = _vdw_stacking_ceiling(
         set(symbols[:n_fixed]),
         set(symbols[n_fixed:]),
         interlayer_d=float(min_d),
     )
+    return _LAYER_STACKING_CACHE.put(cache_key, result)
 
 
 def _detect_vdw_layered_slab(
@@ -871,19 +890,16 @@ def validate_supported_cluster_deposit(
     eff_pbc = pbc_arr & (np.linalg.norm(cell_arr, axis=1) > 1e-12)
 
     slab_pos = positions[:n_slab]
-    if top_slab_idx:
-        top_pos = slab_pos[np.asarray(top_slab_idx, dtype=int)]
-        d_xy_top = in_plane_mic_distance_sq(
-            ads_coords,
-            top_pos,
-            cell=cell_arr if use_mic else None,
-            pbc=eff_pbc if use_mic else None,
-            surface_normal_axis=surface_normal_axis,
-        )
-        nearest_k = np.argmin(d_xy_top, axis=1)
-        local_z = top_pos[nearest_k, surface_normal_axis]
-    else:
-        local_z = np.full(len(axis_coord), slab_top, dtype=float)
+    top_pos = slab_pos[np.asarray(top_slab_idx, dtype=int)]
+    d_xy_top = in_plane_mic_distance_sq(
+        ads_coords,
+        top_pos,
+        cell=cell_arr if use_mic else None,
+        pbc=eff_pbc if use_mic else None,
+        surface_normal_axis=surface_normal_axis,
+    )
+    nearest_k = np.argmin(d_xy_top, axis=1)
+    local_z = top_pos[nearest_k, surface_normal_axis]
 
     penetration_margins = local_z - axis_coord
     if np.any(penetration_margins > binding_penetration_tolerance_a):

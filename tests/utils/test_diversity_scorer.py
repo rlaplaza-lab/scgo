@@ -8,89 +8,44 @@ from scgo.utils.comparators import PureInteratomicDistanceComparator
 from scgo.utils.diversity_scorer import DiversityScorer
 
 
-def test_diversity_scorer_init():
-    """Test initialization with references."""
+def test_diversity_scorer_lifecycle_and_scoring():
+    """Init, add_reference, len(), descriptor shape, and relative scoring."""
     ref1 = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0]])
     ref2 = Atoms("Pt3", positions=[[0, 0, 0], [3, 0, 0], [0, 3, 0]])
-
-    comparator = PureInteratomicDistanceComparator()
-    scorer = DiversityScorer([ref1, ref2], comparator)
-
+    scorer = DiversityScorer([ref1], PureInteratomicDistanceComparator())
+    assert len(scorer) == 1
+    scorer.add_reference(ref2)
     assert len(scorer) == 2
     assert scorer._ref_descriptors is not None
-    assert scorer._ref_descriptors.shape[0] == 2  # 2 references
+    assert scorer._ref_descriptors.shape[0] == 2
+    assert scorer._ref_descriptors.shape[1] > 0
+
+    score_same = scorer.score(ref1.copy())
+    score_diff = scorer.score(Atoms("Pt3", positions=[[0, 0, 0], [5, 0, 0], [0, 5, 0]]))
+    assert np.isfinite(score_same) and np.isfinite(score_diff)
+    assert score_diff > score_same >= 0.0
 
 
 def test_diversity_scorer_empty_references():
     """Test scorer with no references returns 0."""
-    comparator = PureInteratomicDistanceComparator()
-    scorer = DiversityScorer([], comparator)
-
+    scorer = DiversityScorer([], PureInteratomicDistanceComparator())
     assert len(scorer) == 0
     assert scorer._ref_descriptors is None
-
-    atoms = Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
-    score = scorer.score(atoms)
-
-    assert score == pytest.approx(0.0, abs=1e-8)
+    assert scorer.score(
+        Atoms("Pt3", positions=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+    ) == pytest.approx(0.0, abs=1e-8)
 
 
-def test_diversity_scorer_score():
-    """Test scoring returns average dissimilarity."""
-    # Create reference structures
-    ref1 = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0]])
-    ref2 = Atoms("Pt3", positions=[[0, 0, 0], [3, 0, 0], [0, 3, 0]])
-
-    comparator = PureInteratomicDistanceComparator()
-    scorer = DiversityScorer([ref1, ref2], comparator)
-
-    # Test with identical structure (should have low dissimilarity)
-    candidate_identical = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0]])
-    score1 = scorer.score(candidate_identical)
-
-    # Test with different structure (should have higher dissimilarity)
-    candidate_different = Atoms("Pt3", positions=[[0, 0, 0], [5, 0, 0], [0, 5, 0]])
-    score2 = scorer.score(candidate_different)
-
-    # Different structure should have higher diversity score
-    assert score2 > score1
-    assert score1 >= 0.0
-    assert score2 >= 0.0
-
-
-def test_diversity_scorer_add_reference():
-    """Test adding references updates descriptors."""
-    ref1 = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0]])
-
-    comparator = PureInteratomicDistanceComparator()
-    scorer = DiversityScorer([ref1], comparator)
-
-    assert len(scorer) == 1
-
-    # Add new reference
-    ref2 = Atoms("Pt3", positions=[[0, 0, 0], [3, 0, 0], [0, 3, 0]])
-    scorer.add_reference(ref2)
-
-    assert len(scorer) == 2
-    assert scorer._ref_descriptors.shape[0] == 2
-
-
-def test_diversity_scorer_descriptor_consistency():
-    """Test that descriptors have consistent length for same composition."""
-    ref1 = Atoms("Pt3", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0]])
-    ref2 = Atoms("Pt3", positions=[[0, 0, 0], [3, 0, 0], [0, 3, 0]])
-
-    comparator = PureInteratomicDistanceComparator()
-    scorer = DiversityScorer([ref1, ref2], comparator)
-
-    # All descriptors should have same length
-    assert scorer._ref_descriptors.shape[0] == 2
-    assert scorer._ref_descriptors.shape[1] > 0  # Non-empty descriptor
-
-    # Candidate with same composition should work
-    candidate = Atoms("Pt3", positions=[[0, 0, 0], [4, 0, 0], [0, 4, 0]])
-    score = scorer.score(candidate)
-    assert np.isfinite(score)
+def test_diversity_scorer_pairwise_handles_out_of_bounds_window():
+    """Mixed-size candidate smaller than comparator window returns 0.0 cleanly."""
+    ref1 = Atoms("Pt4", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0], [1, 1, 2]])
+    ref2 = Atoms(
+        "Pt5", positions=[[0, 0, 0], [2, 0, 0], [1, 2, 0], [1, 1, 2], [2, 2, 2]]
+    )
+    cmp = PureInteratomicDistanceComparator(index_start=1, index_stop=4)
+    scorer = DiversityScorer([ref1, ref2], cmp)
+    tiny = Atoms("Pt2", positions=[[0, 0, 0], [2, 0, 0]])
+    assert scorer.score(tiny) == 0.0
 
 
 def test_diversity_scorer_different_compositions():

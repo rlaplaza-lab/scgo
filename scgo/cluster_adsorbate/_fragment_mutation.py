@@ -310,11 +310,20 @@ class _FragmentMutation(MutationOperator):
             n_core_mobile=n_core_mobile,
             adsorbate_fragment_lengths=adsorbate_fragment_lengths,
         )
+        min_dist_factor = max(
+            float(
+                resolve_cluster_adsorbate_config(
+                    self.cluster_adsorbate_config
+                ).structure_min_distance_factor
+            ),
+            BLMIN_RATIO_DEFAULT,
+        )
         ok, _msg = validate_supported_cluster_deposit(
             combined,
             n_slab,
             surface_normal_axis=self.surface_normal_axis,
             use_mic=use_mic,
+            min_distance_factor=min_dist_factor,
             connectivity_factor=connectivity_factor,
             n_core_mobile=n_core_mobile,
             adsorbate_fragment_lengths=adsorbate_fragment_lengths,

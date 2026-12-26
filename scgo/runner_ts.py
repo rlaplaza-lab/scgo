@@ -12,6 +12,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.metadata.run_dir import get_run_directories, get_run_id_from_dir
 from scgo.runner_composition import CompositionInput
 from scgo.runner_go import _run_go_trials
@@ -47,8 +48,9 @@ from scgo.utils.cuda import release_gpu_memory
 from scgo.utils.logging import configure_logging, get_logger
 from scgo.utils.output_paths import (
     calculator_slug_from_go_params,
+    formula_searches_dir,
+    formula_ts_results_dir,
     resolve_campaign_root_from_args,
-    resolve_go_ts_pipeline_paths,
 )
 from scgo.utils.phase_logging import format_count_of
 from scgo.utils.rng_helpers import derive_child_seed, ensure_rng
@@ -104,6 +106,8 @@ def _run_go_ts_pipeline(
     _ts_params: Mapping[str, Any] | None = None,
     _user_ts_params: Mapping[str, Any] | None = None,
     _ts_base: Mapping[str, Any] | None = None,
+    _cluster_adsorbate_config: ClusterAdsorbateConfig | None = None,
+    _has_cluster_adsorbate_config: bool = False,
 ) -> dict[str, Any]:
     """Run global optimization then transition-state search; return a compact run summary.
 
@@ -150,7 +154,8 @@ def _run_go_ts_pipeline(
         )
     )
     output_path.mkdir(parents=True, exist_ok=True)
-    searches_dir, ts_results_dir = resolve_go_ts_pipeline_paths(output_path, path_key)
+    searches_dir = formula_searches_dir(output_path, path_key)
+    ts_results_dir = formula_ts_results_dir(output_path, path_key)
 
     if seed is not None:
         stage_rng = ensure_rng(seed)
@@ -188,16 +193,19 @@ def _run_go_ts_pipeline(
 
     minima_by_formula = {formula: minima_list}
 
-    ts_cluster_cfg_raw = ts_kwargs.get("cluster_adsorbate_config")
     connectivity_factor_raw = ts_kwargs.get("connectivity_factor")
     if connectivity_factor_raw is None:
         connectivity_factor_raw = go_params.get("connectivity_factor")
     surface_config_ts = ts_kwargs.get("surface_config")
     if isinstance(surface_config_ts, SurfaceSystemConfig):
         surface_cfg = surface_config_ts
-    cluster_cfg = _validate_and_merge_cluster_adsorbate_config(
-        go_params.get("cluster_adsorbate_config"),
-        ts_cluster_cfg_raw,
+    cluster_cfg = (
+        _cluster_adsorbate_config
+        if _has_cluster_adsorbate_config
+        else _validate_and_merge_cluster_adsorbate_config(
+            go_params.get("cluster_adsorbate_config"),
+            ts_kwargs.get("cluster_adsorbate_config"),
+        )
     )
     connectivity_factor = resolve_connectivity_factor(
         connectivity_factor_raw,
@@ -336,6 +344,8 @@ def run_go_ts(
             _ts_params=context.ts_params,
             _user_ts_params=context.user_ts_params,
             _ts_base=context.ts_base,
+            _cluster_adsorbate_config=context.cluster_adsorbate_config,
+            _has_cluster_adsorbate_config=True,
         )
         if log_summary:
             log_go_ts_summary(logger, summary, wall_time_s=perf_counter() - t0)
@@ -429,6 +439,8 @@ def run_go_ts_campaign(
                 _ts_params=prepared.ts_mat,
                 _user_ts_params=user_ts_params_copy,
                 _ts_base=prepared.ts_base,
+                _cluster_adsorbate_config=prepared.cluster_adsorbate_config,
+                _has_cluster_adsorbate_config=True,
             )
 
         t0 = perf_counter()

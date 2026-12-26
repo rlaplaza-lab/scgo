@@ -160,7 +160,7 @@ def test_symmetry_template_cache_returns_deep_copied_info() -> None:
 
 def test_symmetry_template_enforces_blmin_ratio() -> None:
     """Even with loose min_distance_factor, GA blmin_ratio is enforced."""
-    from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+    from tests.helpers import cluster_passes_ga_blmin
 
     comp = ["La"] * 2 + ["Ni"] * 6
     atoms = generate_symmetry_template_for_group(
@@ -171,6 +171,33 @@ def test_symmetry_template_enforces_blmin_ratio() -> None:
     )
     assert atoms is not None
     assert cluster_passes_ga_blmin(atoms, 0.7)
+
+
+def test_generate_template_structure_symmetry_honors_loose_min_distance_factor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """generate_template_structure('symmetry:<PG>') forwards blmin_ratio=None so mdf<0.7 works."""
+    from scgo.initialization import symmetry_templates as st_mod
+    from scgo.initialization.templates import generate_template_structure
+
+    captured: dict[str, object] = {}
+    real_gen = st_mod.generate_symmetry_template_for_group
+
+    def _spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_gen(*args, **kwargs)
+
+    monkeypatch.setattr(st_mod, "generate_symmetry_template_for_group", _spy)
+    atoms = generate_template_structure(
+        ["Pt"] * 6,
+        6,
+        template_type="symmetry:Oh",
+        min_distance_factor=0.5,
+    )
+    assert atoms is not None
+    assert len(atoms) == 6
+    assert captured["min_distance_factor"] == pytest.approx(0.5)
+    assert captured["blmin_ratio"] is None
 
 
 def test_target_point_group_template_matches_only_compatible_templates(rng) -> None:

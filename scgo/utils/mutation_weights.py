@@ -118,7 +118,7 @@ def dof_partition_fractions(
     return (c_frac, 1.0 - c_frac)
 
 
-def _core_composition_for_weights(
+def core_composition_for_operators(
     composition: list[str],
     has_adsorbate: bool,
     adsorbate_definition: AdsorbateDefinition | None,
@@ -152,18 +152,14 @@ def calculate_system_type_weights(
     is_slab_target = bool(policy.slab_is_search_target)
     has_ads = bool(policy.has_adsorbate and adsorbate_definition is not None)
 
-    core_comp = _core_composition_for_weights(
+    core_comp = core_composition_for_operators(
         composition,
         policy.has_adsorbate,
         adsorbate_definition,
         slab_is_search_target=is_slab_target,
     )
     n_core = len(core_comp)
-    h_comp = (
-        _compositional_entropy(core_comp)
-        if policy.allow_composition_permutations
-        else 0.0
-    )
+    h_comp = _compositional_entropy(core_comp)
     use_permutation = h_comp > 1e-9
 
     n_frags = (
@@ -624,7 +620,7 @@ def get_adaptive_mutation_config(
     prob_floor = (
         0.0
         if (base_mutation_probability is not None and base_mutation_probability <= 0.0)
-        else 0.1
+        else min(0.1, max_mutation_probability)
     )
     final_mutation_prob = float(
         np.clip(final_mutation_prob, prob_floor, max_mutation_probability)

@@ -104,7 +104,6 @@ from scgo.utils.geometry_math import (
 )
 from scgo.utils.helpers import get_composition_counts
 
-_OP_MATCH_TOL = DEFAULT_SYMMETRY_TOL
 _SITE_WALL_MARGIN_RAD = 0.05
 _MAX_SEED_ASSEMBLY_LBFGS_SOLVES = 16
 _MAX_SEED_PRODUCT_VISITS = 2000
@@ -164,7 +163,7 @@ def _origin_occupied(positions: np.ndarray, zs: Sequence[int]) -> bool:
     return bool(np.min(np.linalg.norm(positions, axis=1)) < 0.30 * min_r)
 
 
-def _has_inversion(ops: np.ndarray, *, tol: float = _OP_MATCH_TOL) -> bool:
+def _has_inversion(ops: np.ndarray, *, tol: float = DEFAULT_SYMMETRY_TOL) -> bool:
     neg_eye = -np.eye(3, dtype=np.float64)
     return bool(any(np.allclose(op, neg_eye, atol=tol) for op in ops))
 
@@ -315,7 +314,7 @@ def _align_analysis_to_ops(
     rot = align_operations_to_target(
         np.asarray(analysis.operations, dtype=np.float64),
         target_ops,
-        tol=_OP_MATCH_TOL,
+        tol=DEFAULT_SYMMETRY_TOL,
         rng=rng,
     )
     return (
@@ -377,7 +376,7 @@ def _orient_linear_seed_for_stabilizer(
         return None
     com, axis = linear
     rel = pos - com
-    axes_records = _extract_operation_axes(stabilizer_ops, tol=_OP_MATCH_TOL)
+    axes_records = _extract_operation_axes(stabilizer_ops, tol=DEFAULT_SYMMETRY_TOL)
     mirrors = [v for d, _, v in axes_records if d < 0]
     propers = [v for d, _, v in axes_records if d > 0]
 

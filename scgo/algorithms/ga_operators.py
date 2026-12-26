@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import typing
-from collections.abc import Sequence
 
 import numpy as np
 from ase import Atoms
@@ -68,9 +67,12 @@ from scgo.system_types import (
     get_system_policy,
     uses_surface,
 )
-from scgo.utils.helpers import copy_atoms
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
-from scgo.utils.mutation_weights import scale_weights_by_operator_credit
+from scgo.utils.mutation_weights import (
+    core_composition_for_operators,
+    scale_weights_by_operator_credit,
+)
 from scgo.utils.rng_helpers import create_child_rng, get_child_rng_or_none
 
 logger = get_logger(__name__)
@@ -424,24 +426,6 @@ def _append_partitioned_mutation(
         name_map[f"{base_name}_ads"] = len(operators) - 1
 
 
-def _core_symbols_for_operator_registration(
-    composition: Sequence[str],
-    *,
-    has_adsorbate: bool,
-    slab_is_search_target: bool,
-    adsorbate_definition: AdsorbateDefinition | None,
-) -> list[str]:
-    """Resolve core / mobile-slab species list for alloy mutation registration."""
-    if has_adsorbate and adsorbate_definition is not None:
-        if adsorbate_definition.core_symbols:
-            return [str(s) for s in adsorbate_definition.core_symbols]
-        if slab_is_search_target:
-            n_ads = len(adsorbate_definition.adsorbate_symbols)
-            return [str(s) for s in composition[: max(0, len(composition) - n_ads)]]
-        return []
-    return [str(s) for s in composition]
-
-
 def create_mutation_operators(
     composition: list[str],
     n_to_optimize: int,
@@ -570,17 +554,13 @@ def create_mutation_operators(
         operators.append(op)
         name_map[name] = len(operators) - 1
 
-    core_comp = _core_symbols_for_operator_registration(
+    core_comp = core_composition_for_operators(
         composition,
-        has_adsorbate=policy.has_adsorbate,
+        policy.has_adsorbate,
+        adsorbate_definition,
         slab_is_search_target=policy.slab_is_search_target,
-        adsorbate_definition=adsorbate_definition,
     )
-    if (
-        len(set(core_comp)) > 1
-        and policy.allow_composition_permutations
-        and not freeze_core_geometry
-    ):
+    if len(set(core_comp)) > 1 and not freeze_core_geometry:
         alloy_kw: dict[str, typing.Any] = {
             "blmin": blmin,
             "test_dist_to_slab": uses_surface(system_type),
@@ -953,16 +933,14 @@ def _selector_weights(selector: OperationSelector) -> np.ndarray:
 def _mutation_draw_probabilities(weights: np.ndarray) -> np.ndarray:
     """``0.8 * weight + 0.2 / n_active`` on positive-weight ops; zero-weight ops stay 0."""
     values = np.asarray(weights, dtype=float)
-    n_ops = len(values)
-    if n_ops == 0:
-        return values
+    probs = np.zeros_like(values, dtype=float)
     active = values > 0.0
     n_active = int(np.sum(active))
-    if n_active == 0:
-        return np.full(n_ops, 1.0 / n_ops)
-    probs = np.zeros(n_ops, dtype=float)
-    active_vals = values[active]
-    probs[active] = 0.8 * (active_vals / float(np.sum(active_vals))) + 0.2 / n_active
+    if n_active > 0:
+        active_vals = values[active]
+        probs[active] = (
+            0.8 * (active_vals / float(np.sum(active_vals))) + 0.2 / n_active
+        )
     return probs
 
 

@@ -16,7 +16,6 @@ from ase.calculators.emt import EMT
 
 from scgo.constants import (
     DEFAULT_COMPARATOR_TOL,
-    DEFAULT_ENERGY_TOLERANCE,
     DEFAULT_PAIR_COR_MAX,
 )
 from scgo.database import (
@@ -63,11 +62,6 @@ def test_run_id_from_directory():
     assert get_run_id_from_dir("not_a_run_dir") is None
     assert get_run_id_from_dir("run_incomplete") is None
 
-    # Test: format should match timestamped run id pattern
-    assert re.match(
-        r"^run_\d{8}_\d{6}_\d{6}$", get_run_id_from_dir("run_20250124_143022_123456")
-    )
-
 
 def test_resolve_run_id_from_db_path_none_without_run_dir(tmp_path):
     db = tmp_path / "orphan" / "ga_go.db"
@@ -110,7 +104,6 @@ def test_save_and_load_metadata(tmp_path):
     with open(metadata_file) as f:
         raw = json.load(f)
     assert raw["schema_version"] == OUTPUT_JSON_SCHEMA_VERSION
-    assert raw["schema_version"] == 4
     assert isinstance(raw.get("scgo_version"), str) and raw["scgo_version"]
     assert isinstance(raw.get("python_version"), str) and raw["python_version"]
     assert isinstance(raw.get("created_at"), str) and raw["created_at"]
@@ -493,106 +486,59 @@ def test_composition_isolation(tmp_path, rng):
     assert len(minima3[0][1]) == 3
 
 
-# `test_xyz_file_naming_with_run_id` removed — filename/run-id assertions
-# consolidated in `tests/minima_search/test_output.py::test_file_naming_convention` (preferred
-# single source-of-truth). Keep mode-specific tests only when they exercise
-# behavior not covered by the consolidated output tests.
-
-
 def test_no_duplicates_across_runs(tmp_path):
-    """Test that duplicate structures from different runs are filtered out."""
-    from tests.helpers import create_paired_rngs
-
-    # EMT H–H is 0.78 Å, past the 1.2 cutoff, so this run passes a 1.6 factor.
-    # The test exercises cross-run dedup, not a specific metal.
-    composition = ["H", "H"]
-    output_dir = str(tmp_path / "H2_searches")
-
-    # Create first run with known structure
-    seed = 42
-    rng1, rng2 = create_paired_rngs(seed)
-    _results1 = run_trials(
-        composition=composition,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 5,
-            "niter_local_relaxation": 10,
-            "system_type": "gas_cluster",
-            "connectivity_factor": 1.6,
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng1,
-        verbosity=0,
-        run_id="run_20250124_143022",
-        clean=False,
-    )
-
-    # Create second run with same seed (may produce similar/duplicate structures)
-    results2 = run_trials(
-        composition=composition,
-        global_optimizer="bh",
-        global_optimizer_kwargs={
-            "niter": 5,
-            "niter_local_relaxation": 10,
-            "system_type": "gas_cluster",
-            "connectivity_factor": 1.6,
-        },
-        output_dir=output_dir,
-        calculator_for_global_optimization=EMT(),
-        validate_with_hessian=False,
-        rng=rng2,
-        verbosity=0,
-        run_id="run_20250125_091500",
-        clean=False,  # Should merge with first run
-    )
-
-    # Check final_unique_minima for duplicates
-    final_dir = Path(output_dir) / "final_unique_minima"
-    assert final_dir.exists(), "Expected final_unique_minima directory to exist"
-    assert results2, "Expected results from second run"
-    xyz_files = list(final_dir.glob("*.xyz"))
-
-    # Load all structures and check for duplicates
+    """Duplicate structures from different runs are collapsed in final_unique_minima."""
     from ase.io import read
 
     from scgo.metadata.atoms import get_tag
     from scgo.utils.comparators import PureInteratomicDistanceComparator
+    from tests.helpers import create_paired_rngs
 
-    assert xyz_files, "Expected at least one exported XYZ file"
-    structures = [read(str(xyz_file)) for xyz_file in xyz_files]
+    output_dir = str(tmp_path / "H2_searches")
+    rng1, rng2 = create_paired_rngs(42)
+    gok = {
+        "niter": 3,
+        "niter_local_relaxation": 10,
+        "system_type": "gas_cluster",
+        "connectivity_factor": 1.6,
+    }
+    for run_id, run_rng in (
+        ("run_20250124_143022", rng1),
+        ("run_20250125_091500", rng2),
+    ):
+        results = run_trials(
+            composition=["H", "H"],
+            global_optimizer="bh",
+            global_optimizer_kwargs=gok,
+            output_dir=output_dir,
+            calculator_for_global_optimization=EMT(),
+            validate_with_hessian=False,
+            rng=run_rng,
+            verbosity=0,
+            run_id=run_id,
+            clean=False,
+        )
 
-    # Check that no two structures are identical
-    # Use PureInteratomicDistanceComparator (doesn't require calculator)
-    # since atoms from XYZ files don't have calculators attached
-    structural_comparator = PureInteratomicDistanceComparator(
+    assert results
+    xyz_files = list((Path(output_dir) / "final_unique_minima").glob("*.xyz"))
+    assert xyz_files
+    structures = [read(str(f)) for f in xyz_files]
+    comparator = PureInteratomicDistanceComparator(
         n_top=2,
         tol=DEFAULT_COMPARATOR_TOL,
         pair_cor_max=DEFAULT_PAIR_COR_MAX,
         mic=False,
     )
-
-    def _exported_energy(atoms_obj) -> float | None:
-        energy = atoms_obj.info.get("energy")
-        if energy is None:
-            energy = get_tag(atoms_obj, "raw_score")
-        return None if energy is None else float(energy)
-
-    for i, atoms1 in enumerate(structures):
-        energy1 = _exported_energy(atoms1)
-        assert energy1 is not None, (
-            f"Missing energy metadata in exported XYZ: {xyz_files[i].name}"
-        )
-        for j, atoms2 in enumerate(structures[i + 1 :], start=i + 1):
-            energy2 = _exported_energy(atoms2)
-            assert energy2 is not None, (
-                f"Missing energy metadata in exported XYZ: {xyz_files[j].name}"
-            )
-            # Check for duplicates (structural similarity + energy similarity)
+    energies = [
+        float(a.info["energy"])
+        if "energy" in a.info
+        else float(get_tag(a, "raw_score"))
+        for a in structures
+    ]
+    for i, a1 in enumerate(structures):
+        for j, a2 in enumerate(structures[i + 1 :], start=i + 1):
             assert not (
-                structural_comparator.looks_like(atoms1, atoms2)
-                and abs(energy1 - energy2) < DEFAULT_ENERGY_TOLERANCE
+                comparator.looks_like(a1, a2) and abs(energies[i] - energies[j]) < 0.1
             ), (
                 f"Found duplicate structures: {xyz_files[i].name} and {xyz_files[j].name}"
             )

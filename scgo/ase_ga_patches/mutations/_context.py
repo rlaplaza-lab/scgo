@@ -16,7 +16,6 @@ from scgo.ase_ga_patches._slab_clash import (
     mobile_self_clash_arrays,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
-    _disconnection_gap,
     _get_cached_slab_clash_checker,
     _get_slab_top_layer,
     _mutation_steric_score,
@@ -363,6 +362,44 @@ class _MutationContext:
         return res
 
 
+def _disconnection_gap_arrays(
+    positions: np.ndarray,
+    bond_thresh: np.ndarray,
+    *,
+    cell: Any = None,
+    pbc: Any = None,
+    use_mic: bool = False,
+) -> float:
+    """Array-first shortest gap between the largest component and any other fragment."""
+    n = len(positions)
+    if n < 2:
+        return 0.0
+    d_mat = _geom_pairwise_distances(positions, cell=cell, pbc=pbc, use_mic=use_mic)
+    adj = d_mat <= bond_thresh
+    visited = [False] * n
+    groups: list[list[int]] = []
+    for start in range(n):
+        if visited[start]:
+            continue
+        visited[start] = True
+        comp = [start]
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            for v in np.flatnonzero(adj[u]).tolist():
+                if not visited[v]:
+                    visited[v] = True
+                    comp.append(v)
+                    stack.append(v)
+        groups.append(comp)
+    if len(groups) <= 1:
+        return 0.0
+    groups.sort(key=len, reverse=True)
+    largest = groups[0]
+    other = [idx for grp in groups[1:] for idx in grp]
+    return float(np.min(d_mat[np.ix_(other, largest)]))
+
+
 def _rescue_best_candidate(
     ctx: _MutationContext,
     failed_candidates: Sequence[tuple[bool, np.ndarray]],
@@ -392,6 +429,7 @@ def _rescue_best_candidate(
     best_rank: tuple[int, float] | None = None
     best_pos: np.ndarray | None = None
     best_has_clash = True
+    bond_thresh = ctx.bond_thresh_matrix() if ctx.check_connectivity else None
     for has_clash, trial_pos in failed_candidates:
         if has_clash and not best_has_clash:
             continue
@@ -408,12 +446,14 @@ def _rescue_best_candidate(
             else 0.0
         )
         gap = (
-            _disconnection_gap(
-                Atoms(num, positions=trial_pos, cell=cell, pbc=pbc, tags=tags),
+            _disconnection_gap_arrays(
+                trial_pos,
+                bond_thresh,
+                cell=cell,
+                pbc=pbc,
                 use_mic=ctx.use_mic,
-                connectivity_factor=ctx.cf,
             )
-            if ctx.check_connectivity
+            if bond_thresh is not None
             else 0.0
         )
         rank = (1 if has_clash else 0, float(steric + gap))

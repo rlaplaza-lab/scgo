@@ -120,7 +120,6 @@ def test_bh_run_completes_when_one_trial_is_invalid(
     assert calls["n"] == 7
     assert len(minima) >= 1
     assert_minima_structurally_valid(minima, expected_n_atoms=3)
-    assert_minima_structurally_valid(minima, expected_n_atoms=3)
     messages = [record.getMessage() for record in caplog.records]
     assert any("rejecting invalid trial structure" in msg for msg in messages)
 
@@ -764,3 +763,76 @@ def test_bh_shrinks_auto_dr_on_post_relax_structural_rejection(
     )
     assert len(seen_drs) == 2
     assert seen_drs[1] == pytest.approx(seen_drs[0] * 0.90, rel=1e-6)
+
+
+def test_bh_and_simple_go_set_positions_bypass_existing_constraints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """bh_go reference_core placement and simple_go coincident separation ignore pre-existing FixAtoms."""
+    from ase.constraints import FixAtoms
+
+    from scgo.algorithms.simple_go import _break_coincident_atoms
+    from scgo.surface.config import SurfaceSystemConfig
+    from scgo.system_types import AdsorbateDefinition
+
+    # 1) simple_go._break_coincident_atoms with FixAtoms attached
+    coinc = Atoms("Pt2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    coinc.set_constraint(FixAtoms(indices=[0, 1]))
+    assert _break_coincident_atoms(coinc, np.random.default_rng(0)) is True
+    assert float(np.linalg.norm(coinc.positions[1] - coinc.positions[0])) > 1.0
+
+    # 2) bh_go freeze_core_geometry + reference_core with pre-existing FixAtoms on all atoms
+    slab = fcc111("Pt", size=(3, 4, 2), vacuum=8.0, orthogonal=True)
+    n_slab = len(slab)
+    z_top = float(np.max(slab.positions[:, 2]))
+    core = Atoms(
+        "Pt3",
+        positions=[
+            [1.0, 1.0, z_top + 2.2],
+            [3.6, 1.0, z_top + 2.2],
+            [2.3, 3.25, z_top + 2.2],
+        ],
+    )
+    oh = Atoms("OH", positions=[[2.3, 1.8, z_top + 4.2], [2.3, 1.8, z_top + 5.17]])
+    combined = slab + core + oh
+    combined.set_constraint(FixAtoms(indices=list(range(len(combined)))))
+    combined.calc = EMT()
+    shift = np.array([1.0, 0.6, 0.0])
+    ref_core = core.copy()
+    ref_core.translate(shift)
+
+    captured: list[np.ndarray] = []
+    real_relax = basinhopping_go.perform_local_relaxation
+
+    def _spy_relax(a: Atoms, *args: Any, **kwargs: Any) -> float:
+        if not captured:
+            captured.append(a.get_positions().copy())
+        return real_relax(a, *args, **kwargs)
+
+    monkeypatch.setattr(basinhopping_go, "perform_local_relaxation", _spy_relax)
+    bh_go(
+        combined,
+        output_dir=str(tmp_path / "bh_fixatoms_bypass"),
+        niter=1,
+        niter_local_relaxation=1,
+        system_type="surface_cluster_adsorbate",
+        surface_config=SurfaceSystemConfig(slab=slab),
+        n_slab=n_slab,
+        adsorbate_definition=AdsorbateDefinition(
+            core_symbols=["Pt", "Pt", "Pt"],
+            adsorbate_symbols=["O", "H"],
+            adsorbate_fragment_lengths=[2],
+        ),
+        freeze_core_geometry=True,
+        reference_core=ref_core,
+        verbosity=0,
+        clean=True,
+        rng=np.random.default_rng(7),
+    )
+    assert captured
+    np.testing.assert_allclose(
+        captured[0][n_slab : n_slab + 3], ref_core.get_positions(), atol=1e-6
+    )
+    np.testing.assert_allclose(
+        captured[0][n_slab + 3 :], oh.get_positions() + shift, atol=1e-6
+    )

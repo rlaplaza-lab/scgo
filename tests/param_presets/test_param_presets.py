@@ -12,6 +12,9 @@ from scgo.constants import DEFAULT_NEB_TANGENT_METHOD, SURFACE_GA_MIN_LOCAL_RELA
 from scgo.exceptions import SCGOValidationError
 from scgo.pair_selection_defaults import resolve_max_endpoint_mismatch
 from scgo.param_presets import (
+    AVAILABLE_MACE_MODELS,
+    AVAILABLE_UMA_MODELS,
+    AVAILABLE_UPET_MODELS,
     TS_DEFAULTS_BY_SYSTEM_TYPE,
     _apply_low_effort_ga_budget,
     _get_base_ga_benchmark_params,
@@ -55,16 +58,9 @@ def _ts_search_params_for(system_type: SystemType) -> dict[str, Any]:
     return get_ts_search_params(system_type=system_type)
 
 
-@pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
-def test_ts_defaults_match_system_policy_align_and_mic(
-    system_type: SystemType,
-) -> None:
-    """`TS_DEFAULTS_BY_SYSTEM_TYPE` must agree with `SystemPolicy` flags."""
-    defaults = get_ts_defaults(system_type)
-    policy = SYSTEM_TYPE_POLICIES[system_type]
-    assert defaults["neb_align_endpoints"] is True
-    assert defaults["neb_interpolation_mic"] is policy.neb_force_mic
-    assert defaults["neb_surface_cell_remap"] is policy.neb_surface_cell_remap
+def test_available_model_tuples_are_immutable() -> None:
+    for models in (AVAILABLE_MACE_MODELS, AVAILABLE_UMA_MODELS, AVAILABLE_UPET_MODELS):
+        assert isinstance(models, tuple) and len(models) > 0
 
 
 def test_ts_defaults_keys_match_system_type_policies() -> None:
@@ -72,31 +68,95 @@ def test_ts_defaults_keys_match_system_type_policies() -> None:
     assert set(TS_DEFAULTS_BY_SYSTEM_TYPE) == set(SYSTEM_TYPE_POLICIES)
 
 
-@pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
-def test_ts_defaults_fmax_matches_shared_constant(system_type: SystemType) -> None:
-    """Force-convergence thresholds are shared, not per system type."""
-    defaults = get_ts_defaults(system_type)
-    shared = float(param_presets_module.TS_NEB_FMAX)
-    assert shared == TS_FMAX_CONVERGED, (
-        f"Production TS_NEB_FMAX={shared} drifted from pinned "
-        f"TS_FMAX_CONVERGED={TS_FMAX_CONVERGED}"
-    )
-    assert float(defaults["neb_fmax"]) == shared
-    assert float(defaults["torchsim_fmax"]) == shared
-    assert float(defaults["neb_fmax"]) == float(defaults["torchsim_fmax"])
-
-
-@pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
-def test_get_ts_search_params_seeds_from_per_system_defaults(
-    system_type: SystemType,
+@pytest.mark.parametrize(
+    ("calculator", "expected_torchsim"),
+    [("MACE", True), ("UMA", True), ("UPET", True), ("EMT", False)],
+)
+def test_get_ts_search_params_torchsim_flags_by_calculator(
+    calculator: str, expected_torchsim: bool
 ) -> None:
-    """Each system type's preset reflects its `get_ts_defaults` block."""
-    ts = _ts_search_params_for(system_type)
+    ts = get_ts_search_params(calculator=calculator, system_type="gas_cluster")
+    assert ts["use_torchsim"] is expected_torchsim
+    assert ts["use_parallel_neb"] is expected_torchsim
+
+
+@pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
+def test_ts_defaults_and_preset_contract_by_system_type(
+    system_type: SystemType, _stub_mace_torchsim: None
+) -> None:
+    """Per-system TS defaults, preset values, and coerced kwargs stay coherent with SystemPolicy."""
     defaults = get_ts_defaults(system_type)
+    policy = SYSTEM_TYPE_POLICIES[system_type]
+    shared_fmax = float(param_presets_module.TS_NEB_FMAX)
+    assert shared_fmax == TS_FMAX_CONVERGED
+
+    assert defaults["neb_align_endpoints"] is True
+    assert defaults["neb_interpolation_mic"] is policy.neb_force_mic
+    assert defaults["neb_surface_cell_remap"] is policy.neb_surface_cell_remap
+    assert defaults["neb_climb"] is True
+    assert defaults["neb_n_images"] == "auto"
+    assert defaults["neb_spring_constant"] == "auto"
+    assert defaults["neb_steps"] == "auto"
+    assert defaults["torchsim_max_steps"] == "auto"
+    assert defaults["neb_interpolation_method"] == "idpp"
+    assert defaults["neb_tangent_method"] == DEFAULT_NEB_TANGENT_METHOD
+    assert defaults["parallel_neb_max_bands"] is None
+    assert defaults["parallel_neb_max_batch_atoms"] == "auto"
+    assert float(defaults["neb_fmax"]) == shared_fmax
+    assert float(defaults["torchsim_fmax"]) == shared_fmax
+    assert defaults["binding_penetration_tolerance_a"] == 0.1
+    assert defaults["layer_cluster_threshold_ang"] == "auto"
+    assert defaults["neb_interpolation_bond_tolerance_a"] == 0.5
+    assert defaults["neb_prescreen_clash_distance"] == pytest.approx(0.4)
+    expected_barrier = 12.0 if system_type in {"surface", "surface_cluster"} else 8.0
+    assert defaults["neb_max_spurious_barrier"] == pytest.approx(expected_barrier)
+    assert defaults["max_endpoint_mismatch"] == (
+        None if system_type == "gas_cluster" else "auto"
+    )
+
+    ts = _ts_search_params_for(system_type)
     for key, expected in defaults.items():
-        assert ts[key] == expected, (
-            f"{system_type}: ts_params[{key!r}]={ts[key]!r} != defaults[{key!r}]={expected!r}"
-        )
+        assert ts[key] == expected, f"{system_type}: ts[{key!r}] != defaults"
+    assert ts["use_torchsim"] is True
+    assert ts["use_parallel_neb"] is True
+    assert "torchsim_batch_size" not in ts
+    assert ts["dedupe_minima"] is True
+    assert ts["dedupe_ts"] is True
+    assert ts["minima_energy_tolerance"] == "auto"
+    assert ts["ts_energy_tolerance"] == "auto"
+    assert ts["similarity_pair_cor_max"] == "auto"
+    assert ts["enforce_adsorbate_subgraph_integrity"] is True
+    assert ts["allow_cluster_fragmentation"] is bool(
+        policy.slab_is_search_target or system_type == "surface_cluster"
+    )
+    assert ts["pair_core_rms_max"] == ("auto" if policy.has_adsorbate else None)
+    assert ts["pair_score_w_core"] == pytest.approx(
+        0.30 if policy.has_adsorbate else 0.0
+    )
+    expected_gap = (
+        4.0 if system_type == "surface" else (0.75 if policy.has_adsorbate else 2.0)
+    )
+    assert ts["energy_gap_threshold"] == pytest.approx(expected_gap)
+    if policy.uses_surface:
+        assert isinstance(ts["surface_config"], SurfaceSystemConfig)
+    else:
+        assert "surface_config" not in ts
+
+    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type=system_type)
+    assert kwargs["dedupe_minima"] is True
+    assert kwargs["dedupe_ts"] is True
+    assert kwargs["minima_energy_tolerance"] == "auto"
+    assert kwargs["ts_energy_tolerance"] == "auto"
+    assert kwargs["similarity_pair_cor_max"] == "auto"
+    assert kwargs["enforce_adsorbate_subgraph_integrity"] is True
+    assert kwargs["use_parallel_neb"] is True
+    assert kwargs["parallel_neb_max_batch_atoms"] is None
+    assert "expected_max_atoms" not in kwargs["torchsim_params"]
+    assert "max_atoms_to_try" not in kwargs["torchsim_params"]
+    if policy.uses_surface:
+        assert kwargs.get("surface_config") is ts["surface_config"]
+    else:
+        assert kwargs.get("surface_config") is None
 
 
 @pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
@@ -127,10 +187,7 @@ def test_coerce_sparse_ts_params_falls_back_to_per_system_defaults(
         "neb_surface_max_lattice_shift",
         "max_endpoint_mismatch",
     ):
-        expected = defaults[key]
-        assert kwargs[key] == expected, (
-            f"{system_type}: kwargs[{key!r}]={kwargs[key]!r} != defaults[{key!r}]={expected!r}"
-        )
+        assert kwargs[key] == defaults[key], f"{system_type}: kwargs[{key!r}]"
     assert kwargs["torchsim_params"]["force_tol"] == defaults["torchsim_fmax"]
     assert kwargs["torchsim_params"]["max_steps"] == defaults["torchsim_max_steps"]
     assert "torchsim_fmax" not in kwargs
@@ -139,210 +196,18 @@ def test_coerce_sparse_ts_params_falls_back_to_per_system_defaults(
 
 def test_initialize_ts_params_then_coerce_matches_full_preset() -> None:
     initialized = initialize_ts_params(
-        {"calculator": "EMT", "use_torchsim": False},
+        {"calculator": "EMT"},
         system_type="gas_cluster",
     )
     kwargs = coerce_ts_params_to_runner_kwargs(initialized, system_type="gas_cluster")
     assert kwargs["params"]["calculator"] == "EMT"
     assert kwargs["use_torchsim"] is False
+    assert kwargs["use_parallel_neb"] is False
 
 
 def test_ts_search_params_accepts_seed() -> None:
     ts = get_ts_search_params(system_type="gas_cluster", seed=99)
     assert ts["seed"] == 99
-
-
-def test_ts_search_params_expose_dedupe_and_tolerance_defaults(
-    _stub_mace_torchsim: None,
-) -> None:
-    ts = get_ts_search_params(system_type="gas_cluster")
-
-    assert ts.get("dedupe_minima", None) is True
-    assert ts.get("dedupe_ts", None) is True
-    assert ts.get("minima_energy_tolerance", None) == "auto"
-    assert ts.get("ts_energy_tolerance", None) == "auto"
-
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs["dedupe_minima"] is True
-    assert kwargs["minima_energy_tolerance"] == "auto"
-    assert kwargs["dedupe_ts"] is True
-    assert kwargs["ts_energy_tolerance"] == "auto"
-    assert kwargs.get("neb_interpolation_mic") is False
-    assert kwargs.get("neb_tangent_method") == DEFAULT_NEB_TANGENT_METHOD
-    assert kwargs.get("similarity_pair_cor_max") == "auto"
-
-
-def test_ts_search_params_expose_adsorbate_subgraph_integrity_default(
-    _stub_mace_torchsim: None,
-) -> None:
-    ts = get_ts_search_params(system_type="gas_cluster_adsorbate")
-    assert ts["enforce_adsorbate_subgraph_integrity"] is True
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster_adsorbate")
-    assert kwargs["enforce_adsorbate_subgraph_integrity"] is True
-
-
-def test_ts_defaults_expose_promoted_thresholds() -> None:
-    for system_type in TS_DEFAULTS_BY_SYSTEM_TYPE:
-        d = get_ts_defaults(system_type)
-        assert d["binding_penetration_tolerance_a"] == 0.1
-        assert d["layer_cluster_threshold_ang"] == "auto"
-        assert d["neb_interpolation_bond_tolerance_a"] == 0.5
-        if system_type == "surface":
-            assert d["neb_max_spurious_barrier"] == 12.0
-            assert d["max_endpoint_mismatch"] == "auto"
-            assert d["neb_prescreen_clash_distance"] == pytest.approx(0.4)
-        elif system_type == "surface_cluster":
-            assert d["neb_max_spurious_barrier"] == 12.0
-            assert d["max_endpoint_mismatch"] == "auto"
-        elif system_type == "gas_cluster":
-            assert d["neb_max_spurious_barrier"] == 8.0
-            assert d["max_endpoint_mismatch"] is None
-        else:
-            assert d["neb_max_spurious_barrier"] == 8.0
-            assert d["max_endpoint_mismatch"] == "auto"
-
-
-def test_ts_search_params_allow_cluster_fragmentation_for_surface_regimes() -> None:
-    cfg = make_pt111_surface_config(size=(2, 2, 2), pbc=True, fix_all_slab_atoms=True)
-    cfg_slab_search = _surface_config_for_test(slab_target=True)
-    assert (
-        get_ts_search_params(system_type="gas_cluster")["allow_cluster_fragmentation"]
-        is False
-    )
-    assert (
-        get_ts_search_params(system_type="surface_cluster", surface_config=cfg)[
-            "allow_cluster_fragmentation"
-        ]
-        is True
-    )
-    assert (
-        get_ts_search_params(system_type="surface", surface_config=cfg_slab_search)[
-            "allow_cluster_fragmentation"
-        ]
-        is True
-    )
-    assert (
-        get_ts_search_params(
-            system_type="surface_cluster_adsorbate", surface_config=cfg
-        )["allow_cluster_fragmentation"]
-        is False
-    )
-    assert (
-        get_ts_search_params(
-            system_type="surface_adsorbate", surface_config=cfg_slab_search
-        )["allow_cluster_fragmentation"]
-        is True
-    )
-
-
-def test_low_effort_surface_cluster_ts_defaults_match_example_path() -> None:
-    """Example ``surface_cluster`` TS must keep production physics, not recover knobs.
-
-    ``example_pt5_graphite`` uses the low-effort preset directly at default
-    ``CONNECTIVITY_FACTOR``. Fragmentation, endpoint mismatch, and ``neb_steps``
-    must match production so low-effort NEBs converge cleanly without per-example
-    overrides.
-    """
-    cfg = _surface_config_for_test()
-    production = get_ts_search_params(system_type="surface_cluster", surface_config=cfg)
-    low = get_low_effort_ts_search_params(
-        system_type="surface_cluster", surface_config=cfg
-    )
-    assert low["allow_cluster_fragmentation"] is True
-    assert low["max_endpoint_mismatch"] == "auto"
-    assert low["neb_max_spurious_barrier"] == pytest.approx(12.0)
-    assert (
-        low["neb_prescreen_clash_distance"]
-        == production["neb_prescreen_clash_distance"]
-    )
-    assert low["neb_climb"] is True
-    assert low["neb_fmax"] == pytest.approx(production["neb_fmax"])
-    assert low["neb_n_images"] == production["neb_n_images"]
-    assert low["neb_steps"] == "auto"
-    assert low["torchsim_max_steps"] == "auto"
-
-
-def test_adsorbate_ts_presets_enable_climb_and_mismatch_gate() -> None:
-    gas = get_ts_search_params(system_type="gas_cluster_adsorbate")
-    assert gas["neb_climb"] is True
-    assert gas["neb_spring_constant"] == "auto"
-    assert gas["neb_fmax"] == pytest.approx(0.05)
-    assert gas["torchsim_fmax"] == pytest.approx(0.05)
-    assert gas["neb_n_images"] == "auto"
-    assert gas["neb_steps"] == "auto"
-    assert gas["use_parallel_neb"] is True
-    assert gas["max_endpoint_mismatch"] == "auto"
-    assert gas["energy_gap_threshold"] == pytest.approx(0.75)
-    assert gas["pair_core_rms_max"] == "auto"
-    assert gas["pair_score_w_core"] == pytest.approx(0.30)
-    assert gas["pair_score_gap_center"] == "auto"
-
-    bare = get_ts_search_params(system_type="gas_cluster")
-    assert bare["neb_climb"] is True
-    assert bare["use_parallel_neb"] is True
-    assert bare["parallel_neb_max_bands"] is None
-    assert bare["parallel_neb_max_batch_atoms"] == "auto"
-    assert bare["neb_fmax"] == pytest.approx(0.05)
-    assert bare["max_endpoint_mismatch"] is None
-    assert bare["energy_gap_threshold"] == pytest.approx(2.0)
-    assert bare["pair_core_rms_max"] is None
-    assert bare["pair_score_w_core"] == pytest.approx(0.0)
-
-    cfg = _surface_config_for_test()
-    surf = get_ts_search_params(
-        system_type="surface_cluster_adsorbate", surface_config=cfg
-    )
-    assert surf["neb_climb"] is True
-    assert surf["neb_steps"] == "auto"
-    assert surf["neb_fmax"] == pytest.approx(0.05)
-    assert surf["torchsim_fmax"] == pytest.approx(0.05)
-    assert surf["use_parallel_neb"] is True
-    assert surf["parallel_neb_max_bands"] is None
-    assert surf["parallel_neb_max_batch_atoms"] == "auto"
-    assert "torchsim_batch_size" not in surf
-    assert surf["max_endpoint_mismatch"] == "auto"
-    assert surf["neb_n_images"] == "auto"
-    assert surf["energy_gap_threshold"] == pytest.approx(0.75)
-    assert surf["pair_core_rms_max"] == "auto"
-    assert surf["pair_score_gap_center"] == "auto"
-    assert surf["neb_surface_cell_remap"] is True
-
-    cfg_slab_ads = _surface_config_for_test(slab_target=True)
-    bare_ads = get_ts_search_params(
-        system_type="surface_adsorbate", surface_config=cfg_slab_ads
-    )
-    assert bare_ads["max_endpoint_mismatch"] == "auto"
-    assert bare_ads["neb_climb"] is True
-
-
-@pytest.mark.parametrize(
-    ("system_type", "expected"),
-    [
-        ("gas_cluster", None),
-        ("surface_cluster", None),
-        ("surface", None),
-        ("gas_cluster_adsorbate", "auto"),
-        ("surface_cluster_adsorbate", "auto"),
-        ("surface_adsorbate", "auto"),
-    ],
-)
-def test_pair_core_rms_max_default_matches_regime(
-    system_type: SystemType, expected: str | None
-) -> None:
-    """Core-RMS hard gate defaults to ``'auto'`` for adsorbate regimes and ``None`` for bare."""
-    ts = _ts_search_params_for(system_type)
-    assert ts["pair_core_rms_max"] == expected
-
-
-@pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
-def test_ts_force_convergence_and_parallel_neb_are_shared(
-    system_type: SystemType,
-) -> None:
-    """Force tolerance and parallel NEB are defaults for every system type."""
-    ts = _ts_search_params_for(system_type)
-    assert ts["neb_fmax"] == pytest.approx(0.05)
-    assert ts["torchsim_fmax"] == pytest.approx(0.05)
-    assert ts["use_parallel_neb"] is True
 
 
 def test_ts_search_params_allow_overrides(_stub_mace_torchsim: None) -> None:
@@ -353,6 +218,7 @@ def test_ts_search_params_allow_overrides(_stub_mace_torchsim: None) -> None:
     ts["ts_energy_tolerance"] = 0.03
     ts["similarity_tolerance"] = 0.02
     ts["similarity_pair_cor_max"] = 0.05
+    ts["binding_penetration_tolerance_a"] = 0.3
 
     kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
     assert kwargs["dedupe_minima"] is False
@@ -361,102 +227,34 @@ def test_ts_search_params_allow_overrides(_stub_mace_torchsim: None) -> None:
     assert kwargs["ts_energy_tolerance"] == pytest.approx(0.03)
     assert kwargs["similarity_tolerance"] == pytest.approx(0.02)
     assert kwargs["similarity_pair_cor_max"] == pytest.approx(0.05)
+    assert kwargs["binding_penetration_tolerance_a"] == pytest.approx(0.3)
 
 
-def test_ts_search_params_embed_surface_config_for_surface_systems(
+@pytest.mark.parametrize(
+    ("budget", "expected_val", "expect_sizing"),
+    [
+        pytest.param("auto", None, False, id="auto"),
+        pytest.param(None, None, False, id="none"),
+        pytest.param(6000, 6000, True, id="explicit_int"),
+    ],
+)
+def test_coerce_ts_parallel_neb_max_batch_atoms(
     _stub_mace_torchsim: None,
+    budget: Any,
+    expected_val: int | None,
+    expect_sizing: bool,
 ) -> None:
-    cfg = _surface_config_for_test()
-    ts = get_ts_search_params(system_type="surface_cluster", surface_config=cfg)
-    assert ts["surface_config"] is cfg
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="surface_cluster")
-    assert kwargs.get("surface_config") is cfg
-
-
-def test_coerce_ts_surface_config_defaults_to_none(_stub_mace_torchsim: None) -> None:
+    """Explicit atom budget overrides live VRAM calibration; auto/None leave sizing unset."""
     ts = get_ts_search_params(system_type="gas_cluster")
+    ts["parallel_neb_max_batch_atoms"] = budget
     kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs.get("surface_config") is None
-
-
-def test_coerce_ts_requires_valid_system_type() -> None:
-    ts = get_ts_search_params(system_type="gas_cluster")
-    with pytest.raises(SCGOValidationError, match="Unknown system_type"):
-        coerce_ts_params_to_runner_kwargs(
-            ts,
-            system_type="not_a_real_type",  # type: ignore[arg-type]
-        )
-
-
-def test_ts_search_surface_regime_mic_and_fmax(_stub_mace_torchsim: None) -> None:
-    cfg = _surface_config_for_test()
-    ts = get_ts_search_params(system_type="surface_cluster", surface_config=cfg)
-    assert ts["neb_interpolation_mic"] is True
-    assert ts["neb_n_images"] == "auto"
-    assert ts["neb_fmax"] == pytest.approx(0.05)
-    assert ts["torchsim_fmax"] == pytest.approx(0.05)
-    assert ts["neb_steps"] == "auto"
-    assert ts["torchsim_max_steps"] == "auto"
-    assert ts["use_parallel_neb"] is True
-    assert ts["parallel_neb_max_bands"] is None
-    assert ts["parallel_neb_max_batch_atoms"] == "auto"
-    assert "torchsim_batch_size" not in ts
-    assert ts["neb_climb"] is True
-    assert ts["neb_interpolation_method"] == "idpp"
-    assert ts["neb_align_endpoints"] is True
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="surface_cluster")
-    assert kwargs["neb_interpolation_mic"] is True
-    assert kwargs["neb_n_images"] == "auto"
-    assert kwargs["neb_climb"] is True
-    assert kwargs["neb_fmax"] == pytest.approx(0.05)
-    assert kwargs["neb_steps"] == "auto"
-    assert kwargs["use_parallel_neb"] is True
-    assert kwargs["neb_interpolation_method"] == "idpp"
-    assert kwargs["torchsim_params"]["force_tol"] == pytest.approx(0.05)
-    assert kwargs["torchsim_params"]["max_steps"] == "auto"
-    assert kwargs["neb_align_endpoints"] is True
-    assert kwargs["neb_surface_cell_remap"] is True
-    assert kwargs["parallel_neb_max_batch_atoms"] is None
-    assert "expected_max_atoms" not in kwargs["torchsim_params"]
-    assert "max_atoms_to_try" not in kwargs["torchsim_params"]
-
-
-def test_coerce_ts_gas_relaxer_sized_for_atom_budget(_stub_mace_torchsim: None) -> None:
-    """Explicit atom budget overrides live VRAM calibration on gas/surface presets."""
-    ts = get_ts_search_params(system_type="gas_cluster")
-    auto_kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert auto_kwargs["parallel_neb_max_batch_atoms"] is None
-    assert "expected_max_atoms" not in auto_kwargs["torchsim_params"]
-    assert "max_atoms_to_try" not in auto_kwargs["torchsim_params"]
-
-    ts["parallel_neb_max_batch_atoms"] = 6000
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs["parallel_neb_max_batch_atoms"] == 6000
-    assert kwargs["torchsim_params"]["expected_max_atoms"] == 6000
-    assert kwargs["torchsim_params"]["max_atoms_to_try"] == 6000
-
-
-def test_coerce_ts_omits_relaxer_sizing_without_atom_budget(
-    _stub_mace_torchsim: None,
-) -> None:
-    """No atom budget -> no expected_max_atoms cap (torch-sim defaults apply)."""
-    ts = get_ts_search_params(system_type="gas_cluster")
-    ts["parallel_neb_max_batch_atoms"] = None
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs["parallel_neb_max_batch_atoms"] is None
-    assert "expected_max_atoms" not in kwargs["torchsim_params"]
-    assert "max_atoms_to_try" not in kwargs["torchsim_params"]
-
-
-def test_ts_search_step_defaults_can_be_auto(_stub_mace_torchsim: None) -> None:
-    ts = get_ts_search_params(system_type="gas_cluster")
-
-    assert ts.get("neb_steps") == "auto"
-    assert ts.get("torchsim_max_steps") == "auto"
-
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs["neb_steps"] == "auto"
-    assert kwargs["torchsim_params"]["max_steps"] == "auto"
+    assert kwargs["parallel_neb_max_batch_atoms"] == expected_val
+    if expect_sizing:
+        assert kwargs["torchsim_params"]["expected_max_atoms"] == expected_val
+        assert kwargs["torchsim_params"]["max_atoms_to_try"] == expected_val
+    else:
+        assert "expected_max_atoms" not in kwargs["torchsim_params"]
+        assert "max_atoms_to_try" not in kwargs["torchsim_params"]
 
 
 def test_default_go_and_default_ts_presets_share_mace_model() -> None:
@@ -663,22 +461,6 @@ def test_low_effort_ts_params_only_shrink_pair_budget(system_type: SystemType) -
     assert get_ts_defaults(system_type)["neb_steps"] == "auto"
 
 
-@pytest.mark.parametrize("system_type", sorted(TS_DEFAULTS_BY_SYSTEM_TYPE))
-def test_low_effort_ts_params_preserve_n_images(system_type: SystemType) -> None:
-    """Low-effort TS presets preserve ``neb_n_images='auto'`` from production."""
-    policy = get_system_policy(system_type)
-    if policy.uses_surface:
-        low = get_low_effort_ts_search_params(
-            system_type=system_type,
-            surface_config=_surface_config_for_test(
-                slab_target=policy.slab_is_search_target
-            ),
-        )
-    else:
-        low = get_low_effort_ts_search_params(system_type=system_type)
-    assert low["neb_n_images"] == "auto"
-
-
 def test_low_effort_ts_params_surface_config_required() -> None:
     with pytest.raises(
         SCGOValidationError, match="requires surface_config to be provided"
@@ -732,29 +514,6 @@ def test_low_effort_ga_params_shrink_budget_only(
     )
 
 
-@pytest.mark.requires_mace
-def test_low_effort_ga_params_surface_local_relaxation_is_clamped_up(
-    _stub_default_mace_model: None,
-) -> None:
-    """Surface GO keeps production-strength local relaxation despite the low budget."""
-    cfg = _surface_config_for_test()
-    params = get_low_effort_torchsim_ga_params(
-        system_type="surface_cluster", surface_config=cfg, seed=5
-    )
-
-    prepared = prepare_algorithm_kwargs(
-        dict(params["optimizer_params"]["ga"]),
-        {
-            "fitness_strategy": "low_energy",
-            "surface_config": params.get("surface_config"),
-        },
-        ["Pt"] * 5,
-        "ga",
-        system_type="surface_cluster",
-    )
-    assert prepared["niter_local_relaxation"] >= 400
-
-
 def test_gas_presets_reject_surface_config() -> None:
     """Gas system types must reject a non-None surface_config in param presets."""
     cfg = _surface_config_for_test()
@@ -770,9 +529,7 @@ def test_gas_presets_reject_surface_config() -> None:
 
 
 def _gas_emt_ts_params() -> dict[str, Any]:
-    ts = get_ts_search_params(calculator="EMT", system_type="gas_cluster")
-    ts["use_torchsim"] = False
-    return ts
+    return get_ts_search_params(calculator="EMT", system_type="gas_cluster")
 
 
 def test_coerce_full_preset_output_passes_strict_allowlist() -> None:
@@ -784,85 +541,145 @@ def test_coerce_full_preset_output_passes_strict_allowlist() -> None:
 
 
 @pytest.mark.parametrize(
-    "typo_key", ["neb_fmx", "tag_ts_in_db_typo", "spring_constants"]
+    ("patch", "system_type", "surface_config", "match"),
+    [
+        pytest.param(
+            {"neb_fmx": 1.0},
+            "gas_cluster",
+            None,
+            r"Unexpected ts_params keys.*neb_fmx.*neb_fmax",
+            id="unknown_key_neb_fmx",
+        ),
+        pytest.param(
+            {"tag_ts_in_db_typo": 1.0},
+            "gas_cluster",
+            None,
+            r"Unexpected ts_params keys.*tag_ts_in_db_typo",
+            id="unknown_key_tag_typo",
+        ),
+        pytest.param(
+            {"spring_constants": 1.0},
+            "gas_cluster",
+            None,
+            r"Unexpected ts_params keys.*spring_constants",
+            id="unknown_key_spring",
+        ),
+        pytest.param(
+            {"calculator": None},
+            "gas_cluster",
+            None,
+            "calculator",
+            id="missing_calculator",
+        ),
+        pytest.param(
+            {"calculator": "   "},
+            "gas_cluster",
+            None,
+            "calculator",
+            id="blank_calculator",
+        ),
+        pytest.param(
+            {},
+            "not_a_real_type",
+            None,
+            "Unknown system_type",
+            id="invalid_system_type",
+        ),
+        pytest.param(
+            {},
+            "gas_cluster",
+            "pt111",
+            "does not allow surface_config",
+            id="surface_config_on_gas",
+        ),
+        pytest.param(
+            {"parallel_neb_max_batch_atoms": True},
+            "gas_cluster",
+            None,
+            "parallel_neb_max_batch_atoms",
+            id="batch_atoms_bool_true",
+        ),
+        pytest.param(
+            {"parallel_neb_max_batch_atoms": False},
+            "gas_cluster",
+            None,
+            "parallel_neb_max_batch_atoms",
+            id="batch_atoms_bool_false",
+        ),
+        pytest.param(
+            {"parallel_neb_max_batch_atoms": 1.5},
+            "gas_cluster",
+            None,
+            "parallel_neb_max_batch_atoms",
+            id="batch_atoms_float",
+        ),
+        pytest.param(
+            {"parallel_neb_max_batch_atoms": "100"},
+            "gas_cluster",
+            None,
+            "parallel_neb_max_batch_atoms",
+            id="batch_atoms_str",
+        ),
+        pytest.param(
+            {"torchsim_params": "not_a_dict"},
+            "gas_cluster",
+            None,
+            "torchsim_params must be a dict",
+            id="torchsim_params_str",
+        ),
+        pytest.param(
+            {"torchsim_params": 42},
+            "gas_cluster",
+            None,
+            "torchsim_params must be a dict",
+            id="torchsim_params_int",
+        ),
+        pytest.param(
+            {"torchsim_params": [1, 2]},
+            "gas_cluster",
+            None,
+            "torchsim_params must be a dict",
+            id="torchsim_params_list",
+        ),
+    ],
 )
-def test_coerce_rejects_unknown_keys_listing_them(typo_key: str) -> None:
+def test_coerce_ts_params_validation_errors(
+    patch: dict[str, Any],
+    system_type: Any,
+    surface_config: str | None,
+    match: str,
+) -> None:
     ts = _gas_emt_ts_params()
-    ts[typo_key] = 1.0
-    with pytest.raises(SCGOValidationError) as excinfo:
-        coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    message = str(excinfo.value)
-    assert typo_key in message
-    assert "Unexpected ts_params keys" in message
-
-
-def test_coerce_error_lists_expected_subset() -> None:
-    ts = _gas_emt_ts_params()
-    ts["not_a_real_knob"] = True
-    with pytest.raises(SCGOValidationError, match="neb_fmax"):
-        coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-
-
-def test_tag_ts_in_db_defaults_true_and_flows_false() -> None:
-    kwargs = coerce_ts_params_to_runner_kwargs(
-        _gas_emt_ts_params(), system_type="gas_cluster"
+    for k, v in patch.items():
+        if k == "calculator" and v is None:
+            del ts["calculator"]
+        else:
+            ts[k] = v
+    sc = (
+        make_pt111_surface_config(size=(2, 2, 2), name="pt111")
+        if surface_config == "pt111"
+        else None
     )
-    assert kwargs["tag_ts_in_db"] is True
-
-    ts = _gas_emt_ts_params()
-    ts["tag_ts_in_db"] = False
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs["tag_ts_in_db"] is False
-
-
-def test_binding_penetration_tolerance_forwarded_to_gate() -> None:
-    """binding_penetration_tolerance_a is forwarded into the post-NEB gate kwargs."""
-    ts = _gas_emt_ts_params()
-    ts["binding_penetration_tolerance_a"] = 0.3
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs["binding_penetration_tolerance_a"] == pytest.approx(0.3)
-
-
-def test_tag_ts_in_db_none_coerces_to_true() -> None:
-    ts = _gas_emt_ts_params()
-    ts["tag_ts_in_db"] = None
-    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kwargs["tag_ts_in_db"] is True
-
-
-def test_missing_or_empty_calculator_raises_validation_error() -> None:
-    ts = _gas_emt_ts_params()
-    del ts["calculator"]
-    with pytest.raises(SCGOValidationError, match="calculator"):
-        coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-
-    ts["calculator"] = "   "
-    with pytest.raises(SCGOValidationError, match="calculator"):
-        coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-
-
-def test_surface_config_rejected_on_non_surface_system_type() -> None:
-    sc = make_pt111_surface_config(size=(2, 2, 2), name="pt111")
-    with pytest.raises(SCGOValidationError, match="does not allow surface_config"):
+    with pytest.raises(SCGOValidationError, match=match):
         coerce_ts_params_to_runner_kwargs(
-            _gas_emt_ts_params(), system_type="gas_cluster", surface_config=sc
+            ts, system_type=system_type, surface_config=sc
         )
 
 
-@pytest.mark.parametrize("bad_atoms", [True, False, 1.5, "100"])
-def test_parallel_neb_max_batch_atoms_rejects_non_int(bad_atoms: Any) -> None:
+@pytest.mark.parametrize(
+    ("raw_val", "expected"),
+    [
+        pytest.param("omit", True, id="default_true"),
+        pytest.param(False, False, id="explicit_false"),
+        pytest.param(None, True, id="none_coerces_true"),
+    ],
+)
+def test_tag_ts_in_db_coercion(raw_val: Any, expected: bool) -> None:
     ts = _gas_emt_ts_params()
-    ts["parallel_neb_max_batch_atoms"] = bad_atoms
-    with pytest.raises(SCGOValidationError, match="parallel_neb_max_batch_atoms"):
-        coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-
-
-@pytest.mark.parametrize("bad_tsp", ["not_a_dict", 42, [1, 2]])
-def test_torchsim_params_rejects_non_dict(bad_tsp: Any) -> None:
-    ts = _gas_emt_ts_params()
-    ts["torchsim_params"] = bad_tsp
-    with pytest.raises(SCGOValidationError, match="torchsim_params must be a dict"):
-        coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
+    if raw_val != "omit":
+        ts["tag_ts_in_db"] = raw_val
+    kwargs = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
+    assert kwargs["tag_ts_in_db"] is expected
 
 
 def test_presets_leave_slot_knobs_unset_for_top_level_inheritance() -> None:

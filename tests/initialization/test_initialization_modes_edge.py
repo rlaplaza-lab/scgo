@@ -28,10 +28,9 @@ from scgo.initialization import (
     random_spherical,
     validate_cluster_structure,
 )
-from scgo.initialization.atomic_radii import cluster_passes_ga_blmin
+from scgo.initialization.candidate_discovery import _discover_all_candidates
 from scgo.initialization.geometry_helpers import (
     _get_positions_hash,
-    analyze_disconnection,
     format_composition_counts_short,
     format_placement_error_message,
 )
@@ -42,7 +41,6 @@ from scgo.initialization.initialization_config import (
     PLACEMENT_RADIUS_SCALING_DEFAULT,
 )
 from scgo.initialization.initializers import (
-    _find_smaller_candidates,
     _sample_suitable_seed,
     _SeedSamplingLogCollector,
     _try_strategies_in_order,
@@ -56,6 +54,7 @@ from tests.helpers import (
     DIVERSITY_THRESHOLD_MIN,
     REPRODUCIBILITY_SEEDS,
     assert_cluster_valid,
+    cluster_passes_ga_blmin,
     create_paired_rngs,
     get_structure_signature,
     write_minima_db,
@@ -136,8 +135,7 @@ class TestDefaultAndSmartInitialization:
         """Smart/default mode satisfies exact composition, connectivity, and GA blmin."""
         atoms = create_initial_cluster(comp, mode="smart", rng=rng)
         assert_cluster_valid(atoms, comp, check_connectivity=len(comp) > 2)
-        if len(comp) >= 2:
-            assert cluster_passes_ga_blmin(atoms, BLMIN_RATIO_DEFAULT)
+        assert cluster_passes_ga_blmin(atoms, BLMIN_RATIO_DEFAULT)
 
     @pytest.mark.slow
     def test_smart_mode_diversity(self, rng):
@@ -252,13 +250,10 @@ class TestBoundaryValues:
         atoms = random_spherical(["Pt", "Pt"], cell_side=20.0, rng=rng, **kwargs)
         assert len(atoms) == 2
         assert np.all(np.isfinite(atoms.get_positions()))
-        if kwargs.get("placement_radius_scaling", 1.0) <= 1.0:
-            assert is_cluster_connected(
-                atoms,
-                connectivity_factor=kwargs.get(
-                    "connectivity_factor", CONNECTIVITY_FACTOR
-                ),
-            )
+        assert is_cluster_connected(
+            atoms,
+            connectivity_factor=kwargs.get("connectivity_factor", CONNECTIVITY_FACTOR),
+        )
 
     @pytest.mark.parametrize(
         "kwargs",
@@ -290,6 +285,69 @@ class TestGaBlminCompatibility:
             ratio_of_covalent_radii=BLMIN_RATIO_DEFAULT,
         )
         assert not atoms_too_close(atoms, blmin, use_tags=False)
+
+
+def test_add_atoms_batch_mode_preserves_contiguous_lead_run(
+    monkeypatch: pytest.MonkeyPatch, rng: np.random.Generator
+) -> None:
+    """_add_atoms_batch_mode only requests the contiguous leading run of lead_symbol."""
+    import importlib
+
+    rs_mod = importlib.import_module("scgo.initialization.random_spherical")
+    from scgo.initialization.atomic_radii import get_covalent_radius
+    from scgo.system_types.connectivity_factor import normalize_connectivity_factor
+
+    base = Atoms(
+        "Pt4",
+        positions=[
+            [0.0, 0.0, 0.0],
+            [2.7, 0.0, 0.0],
+            [1.35, 2.34, 0.0],
+            [1.35, 0.78, 2.2],
+        ],
+    )
+    cf = normalize_connectivity_factor(CONNECTIVITY_FACTOR)
+    radii = {"Pt": get_covalent_radius("Pt"), "Au": get_covalent_radius("Au")}
+    real_round = rs_mod._place_hull_batch_round
+    calls: list[tuple[str, int]] = []
+
+    def _spy_round(atoms, lead_symbol, lead_radius, max_to_place, **kwargs):
+        calls.append((lead_symbol, max_to_place))
+        return real_round(atoms, lead_symbol, lead_radius, max_to_place, **kwargs)
+
+    monkeypatch.setattr(rs_mod, "_place_hull_batch_round", _spy_round)
+
+    # Alternating order: leading run of "Pt" is 1 (not 3).
+    out = rs_mod._add_atoms_batch_mode(
+        base.copy(),
+        ["Pt", "Au", "Pt", "Au", "Pt", "Au"],
+        radii,
+        min_distance_factor=BLMIN_RATIO_DEFAULT,
+        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        rng=rng,
+        connectivity_factor=cf,
+        max_attempts_per_atom=32,
+        total_target=10,
+    )
+    assert out is not None and len(out) == 10
+    assert calls[0] == ("Pt", 1)
+    assert calls[1] == ("Au", 1)
+
+    # Grouped order: leading run of "Pt" is 3.
+    calls.clear()
+    out_grouped = rs_mod._add_atoms_batch_mode(
+        base.copy(),
+        ["Pt", "Pt", "Pt", "Au", "Au"],
+        radii,
+        min_distance_factor=BLMIN_RATIO_DEFAULT,
+        placement_radius_scaling=PLACEMENT_RADIUS_SCALING_DEFAULT,
+        rng=rng,
+        connectivity_factor=cf,
+        max_attempts_per_atom=32,
+        total_target=9,
+    )
+    assert out_grouped is not None and len(out_grouped) == 9
+    assert calls[0] == ("Pt", 3)
 
 
 class TestRetryDiversityAndErrors:
@@ -489,22 +547,11 @@ class TestLargeClusterConnectivitySeedGrowth:
         # Verify composition & geometry using centralized helper (connectivity checked separately below)
         assert_cluster_valid(atoms, comp, check_connectivity=False)
 
-        # Stringent connectivity check
-        is_connected = is_cluster_connected(
-            atoms, connectivity_factor=CONNECTIVITY_FACTOR
+        assert is_cluster_connected(atoms, connectivity_factor=CONNECTIVITY_FACTOR), (
+            f"Combine and grow produced disconnected cluster "
+            f"(n_atoms={n_atoms}, seed={seed}, seed_sizes={seed_sizes}, "
+            f"connectivity_factor={CONNECTIVITY_FACTOR})."
         )
-        if not is_connected:
-            (
-                suggested_factor,
-                analysis_msg,
-            ) = analyze_disconnection(atoms, CONNECTIVITY_FACTOR)
-            pytest.fail(
-                f"Combine and grow produced disconnected cluster "
-                f"(n_atoms={n_atoms}, seed={seed}, seed_sizes={seed_sizes}). "
-                f"Connectivity factor: {CONNECTIVITY_FACTOR}. "
-                f"Analysis: {analysis_msg}. "
-                f"Suggested factor: {suggested_factor:.2f}."
-            )
 
 
 class TestSeedGrowthReliability:
@@ -654,7 +701,7 @@ class TestSeedGrowthDiversity:
             _seed_clusters(["Pt"] * 3, 4, rng) + _seed_clusters(["Pt"] * 5, 4, rng),
         )
         comp = ["Pt"] * 8
-        assert _find_smaller_candidates(comp, db_glob)
+        assert _discover_all_candidates(comp, db_glob, include_exact=False)[0]
         _assert_init_mode_diversity(
             comp,
             rng=rng,
@@ -670,7 +717,7 @@ class TestSeedGrowthDiversity:
             tmp_path, _seed_clusters(["Pt", "Au", "Pt", "Au"], 6, rng)
         )
         comp = ["Pt", "Au"] * 4
-        assert _find_smaller_candidates(comp, db_glob)
+        assert _discover_all_candidates(comp, db_glob, include_exact=False)[0]
         _assert_init_mode_diversity(
             comp,
             rng=rng,
@@ -707,8 +754,9 @@ class TestSeedGrowthFallbackChain:
             _tried_positions: set[tuple[str, int]],
             _existing_geometries: list[Atoms],
             _rng: np.random.Generator,
-            _max_attempts: int = 10,
+            **kwargs: object,
         ) -> tuple[Atoms | None, str | None]:
+            _ = kwargs
             # First formula succeeds; second fails so the whole combo is discarded.
             if len(candidates) == 1 and len(candidates[0][1]) == 2:
                 return seed_a.copy(), None

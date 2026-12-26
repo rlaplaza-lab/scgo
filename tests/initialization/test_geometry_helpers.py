@@ -17,7 +17,6 @@ from numpy.random import Generator
 from scipy.spatial import ConvexHull
 
 from scgo.exceptions import SCGOValidationError
-from scgo.initialization.atomic_radii import get_covalent_radius
 from scgo.initialization.geometry_helpers import (
     _check_composition_feasibility,
     _classify_seed_geometry,
@@ -26,16 +25,12 @@ from scgo.initialization.geometry_helpers import (
     _compute_facet_properties,
     _generate_batch_positions_on_convex_hull,
     _sort_atoms_by_element,
-    analyze_disconnection,
     compute_bond_distance_params,
     get_largest_facets,
     reorder_cluster_to_composition,
     resolve_cluster_extent,
     try_convex_hull,
-)
-from scgo.initialization.initialization_config import (
-    CONNECTIVITY_FACTOR,
-    CONNECTIVITY_SUGGESTION_BUFFER,
+    validate_cluster,
 )
 from scgo.initialization.initializers import compute_cell_side
 from scgo.metadata.atoms import get_tag, set_tags
@@ -87,119 +82,6 @@ class TestComputeBondDistanceParams:
         # placement_radius_scaling > connectivity_factor -> target > max_conn
         bond, min_d, max_c = compute_bond_distance_params(1.0, 1.0, 1.4, 0.5, 2.0)
         assert min_d <= bond <= max_c
-
-
-class TestAnalyzeDisconnection:
-    """Tests for analyze_disconnection function."""
-
-    def test_empty_cluster(self) -> None:
-        """Test analyze_disconnection with empty cluster."""
-        atoms = Atoms()
-        factor, msg = analyze_disconnection(atoms)
-        assert factor == pytest.approx(CONNECTIVITY_FACTOR)
-        assert msg == "Single atom or empty cluster"
-
-    def test_single_atom(self) -> None:
-        """Test analyze_disconnection with single atom."""
-        atoms = Atoms("Pt", positions=[[0, 0, 0]])
-        factor, msg = analyze_disconnection(atoms)
-        assert factor == pytest.approx(CONNECTIVITY_FACTOR)
-        assert msg == "Single atom or empty cluster"
-
-    def test_connected_cluster(self) -> None:
-        """Test analyze_disconnection with connected cluster."""
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [2.5, 0, 0]])
-        factor, msg = analyze_disconnection(atoms)
-        assert factor == pytest.approx(CONNECTIVITY_FACTOR)
-        assert msg == "Cluster is connected"
-
-    def test_disconnected_cluster_two_components(self) -> None:
-        """Test analyze_disconnection with disconnected cluster (2 components)."""
-        atoms = Atoms(
-            "Pt4", positions=[[0, 0, 0], [2.5, 0, 0], [10, 0, 0], [12.5, 0, 0]]
-        )
-        factor, msg = analyze_disconnection(atoms)
-        expected = (7.5 / (2.0 * get_covalent_radius("Pt"))) * (
-            CONNECTIVITY_SUGGESTION_BUFFER
-        )
-        assert factor == pytest.approx(expected)
-        assert "2 disconnected components" in msg
-        assert "at distance 7.500Å" in msg
-
-    def test_disconnected_cluster_multiple_components(self) -> None:
-        """Test analyze_disconnection with multiple disconnected components."""
-        positions = [
-            [0, 0, 0],
-            [2.5, 0, 0],  # Cluster 1
-            [10, 0, 0],
-            [12.5, 0, 0],  # Cluster 2
-            [20, 0, 0],  # Cluster 3 (single atom)
-        ]
-        atoms = Atoms("Pt5", positions=positions)
-        factor, msg = analyze_disconnection(atoms)
-        expected = (7.5 / (2.0 * get_covalent_radius("Pt"))) * (
-            CONNECTIVITY_SUGGESTION_BUFFER
-        )
-        assert factor == pytest.approx(expected)
-        assert "3 disconnected components" in msg
-        assert "at distance 7.500Å" in msg
-
-    def test_exactly_at_threshold(self) -> None:
-        """Test analyze_disconnection at connectivity threshold."""
-        r_pt = get_covalent_radius("Pt")
-        TEST_FACTOR = 2.5
-        threshold = 2 * r_pt * TEST_FACTOR
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [threshold, 0, 0]])
-        factor, msg = analyze_disconnection(atoms, connectivity_factor=TEST_FACTOR)
-        assert factor == pytest.approx(TEST_FACTOR)
-        assert msg == "Cluster is connected"
-
-    def test_very_large_connectivity_factor(self) -> None:
-        """Test analyze_disconnection with very large connectivity factor."""
-        VERY_LARGE_FACTOR = 10.0
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [10, 0, 0]])
-        factor, msg = analyze_disconnection(
-            atoms, connectivity_factor=VERY_LARGE_FACTOR
-        )
-        assert factor == pytest.approx(VERY_LARGE_FACTOR)
-        assert msg == "Cluster is connected"
-
-    def test_mixed_elements(self) -> None:
-        """Test analyze_disconnection with mixed element types."""
-        atoms = Atoms("PtAu", positions=[[0, 0, 0], [10, 0, 0]])
-        factor, msg = analyze_disconnection(atoms)
-        expected = (
-            10.0 / (get_covalent_radius("Pt") + get_covalent_radius("Au"))
-        ) * CONNECTIVITY_SUGGESTION_BUFFER
-        assert factor == pytest.approx(expected)
-        assert "2 disconnected components" in msg
-        assert "Pt(0) and Au(1) at distance 10.000Å" in msg
-
-    def test_mic_gap_uses_closest_image(self) -> None:
-        """The closest inter-component pair follows ``use_mic``, not bare Cartesian distance."""
-        atoms = Atoms(
-            "Pt4",
-            positions=[
-                [0.0, 0.0, 0.0],
-                [2.0, 0.0, 0.0],
-                [12.0, 0.0, 0.0],
-                [14.0, 0.0, 0.0],
-            ],
-            cell=[20.0, 20.0, 20.0],
-            pbc=True,
-        )
-        _, cartesian = analyze_disconnection(atoms, use_mic=False)
-        _, mic = analyze_disconnection(atoms, use_mic=True)
-        assert "distance 10.000Å" in cartesian
-        assert "distance 6.000Å" in mic
-
-    def test_suggested_factor_includes_buffer(self) -> None:
-        """Test that suggested factor includes 5% buffer."""
-        TEST_FACTOR = 1.5
-        atoms = Atoms("Pt2", positions=[[0, 0, 0], [5.0, 0, 0]])
-        factor, msg = analyze_disconnection(atoms, connectivity_factor=TEST_FACTOR)
-        assert "disconnected" in msg
-        assert factor > TEST_FACTOR
 
 
 class TestGetLargestFacets:
@@ -704,6 +586,34 @@ class TestReorderAndSortAtoms:
         assert len(sorted_atoms.constraints) == 1
         assert list(sorted_atoms.constraints[0].get_indices()) == [1]
         assert sorted_atoms.info["marker"] == "keep"
+
+    @pytest.mark.parametrize(
+        ("symbols", "expected"),
+        [
+            ([], []),
+            (["Pt"], ["Pt"]),
+            (["Pt", "Au", "Pd"], ["Au", "Pd", "Pt"]),
+        ],
+    )
+    def test_sort_atoms_by_element_cases(
+        self, symbols: list[str], expected: list[str]
+    ) -> None:
+        atoms = Atoms(
+            symbols, positions=[[float(i), 0.0, 0.0] for i in range(len(symbols))]
+        )
+        assert _sort_atoms_by_element(atoms).get_chemical_symbols() == expected
+
+    def test_validate_cluster_canonicalizes_to_composition(self) -> None:
+        atoms = Atoms("PtAuPt", positions=[[0, 0, 0], [1, 0, 0], [2, 0, 0]])
+        validated, ok, err = validate_cluster(
+            atoms,
+            composition=["Au", "Pt", "Pt"],
+            sort_atoms=True,
+            check_clashes=False,
+            check_connectivity=False,
+        )
+        assert ok and err == ""
+        assert validated.get_chemical_symbols() == ["Au", "Pt", "Pt"]
 
 
 class TestCompositionDelta:

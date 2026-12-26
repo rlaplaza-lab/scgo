@@ -11,7 +11,7 @@ from numpy.random import Generator
 from scgo.algorithms.partition_metadata import _copy_adsorbate_fragment_template
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
-    mobile_too_close_no_copy,
+    mobile_self_clash_arrays,
 )
 from scgo.ase_ga_patches.mutations._geometry import (
     _get_cached_slab_clash_checker,
@@ -57,8 +57,8 @@ from scgo.system_types import (
     SystemType,
     get_system_policy,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import pairwise_distances as _pw_dist
-from scgo.utils.helpers import copy_atoms
 from scgo.utils.logging import get_logger
 from scgo.utils.parallel_workers import resolve_n_jobs
 from scgo.utils.phase_logging import log_phase_header
@@ -136,10 +136,18 @@ class _BaseStartGenerator(StartGenerator):
             return atoms
         return None
 
-    def _finalize_candidate(self, atoms: Atoms | None) -> Atoms:
+    def _finalize_candidate(
+        self,
+        atoms: Atoms | None,
+        *,
+        error_msg: str = "StartGenerator failed to produce a valid Atoms object",
+        record_site: bool = False,
+    ) -> Atoms:
         if atoms is None:
-            raise SCGORuntimeError(
-                "StartGenerator failed to produce a valid Atoms object"
+            raise SCGORuntimeError(error_msg)
+        if record_site:
+            record_site_type(
+                self._batch_site_type_counts, get_tag(atoms, "adsorbate_site_type")
             )
         if self.calculator is not None:
             atoms.calc = self.calculator
@@ -272,44 +280,44 @@ class ClusterStartGenerator(_BaseStartGenerator):
     def get_new_candidate(self) -> Atoms:
         """Generate a single new, random cluster candidate."""
         atoms = self._pop_batch_candidate()
-        if atoms is None:
-            if self._hierarchical and self.adsorbate_definition is not None:
-                atoms = build_hierarchical_core_fragment_cluster(
-                    self.adsorbate_definition,
-                    self.rng,
-                    self.previous_search_glob,
-                    self.adsorbate_fragment_template,
-                    self.cluster_adsorbate_config,
-                    cluster_init_vacuum=self.vacuum,
-                    init_mode=self.mode,
-                    max_placement_attempts=self.max_hierarchical_attempts,
-                    batch_site_counts=self._batch_site_type_counts,
-                    verbosity=self.verbosity,
-                    target_point_group=self.target_point_group,
-                    symmetry_tol=self.symmetry_tol,
-                    symmetry_rmsd_max=self.symmetry_rmsd_max,
-                    fixed_core=self.fixed_core,
-                )
-                if atoms is None:
-                    raise SCGORuntimeError(
-                        "ClusterStartGenerator: hierarchical gas seed could not be placed; "
-                        "increase max_hierarchical_attempts or relax ClusterAdsorbateConfig."
-                    )
-                record_site_type(
-                    self._batch_site_type_counts, get_tag(atoms, "adsorbate_site_type")
-                )
-            else:
-                atoms = create_initial_cluster(
-                    self.composition,
-                    vacuum=self.vacuum,
-                    rng=self.rng,
-                    previous_search_glob=self.previous_search_glob,
-                    mode=self.mode,
-                    verbosity=self.verbosity,
-                    target_point_group=self.target_point_group,
-                    symmetry_tol=self.symmetry_tol,
-                    symmetry_rmsd_max=self.symmetry_rmsd_max,
-                )
+        if atoms is not None:
+            return self._finalize_candidate(atoms)
+        if self._hierarchical and self.adsorbate_definition is not None:
+            atoms = build_hierarchical_core_fragment_cluster(
+                self.adsorbate_definition,
+                self.rng,
+                self.previous_search_glob,
+                self.adsorbate_fragment_template,
+                self.cluster_adsorbate_config,
+                cluster_init_vacuum=self.vacuum,
+                init_mode=self.mode,
+                max_placement_attempts=self.max_hierarchical_attempts,
+                batch_site_counts=self._batch_site_type_counts,
+                verbosity=self.verbosity,
+                target_point_group=self.target_point_group,
+                symmetry_tol=self.symmetry_tol,
+                symmetry_rmsd_max=self.symmetry_rmsd_max,
+                fixed_core=self.fixed_core,
+            )
+            return self._finalize_candidate(
+                atoms,
+                error_msg=(
+                    "ClusterStartGenerator: hierarchical gas seed could not be placed; "
+                    "increase max_hierarchical_attempts or relax ClusterAdsorbateConfig."
+                ),
+                record_site=True,
+            )
+        atoms = create_initial_cluster(
+            self.composition,
+            vacuum=self.vacuum,
+            rng=self.rng,
+            previous_search_glob=self.previous_search_glob,
+            mode=self.mode,
+            verbosity=self.verbosity,
+            target_point_group=self.target_point_group,
+            symmetry_tol=self.symmetry_tol,
+            symmetry_rmsd_max=self.symmetry_rmsd_max,
+        )
         return self._finalize_candidate(atoms)
 
 
@@ -389,33 +397,33 @@ class SurfaceClusterStartGenerator(_BaseStartGenerator):
 
     def get_new_candidate(self) -> Atoms:
         atoms = self._pop_batch_candidate()
-        if atoms is None:
-            atoms = create_deposited_cluster(
-                self.composition,
-                self.slab,
-                self.blmin,
-                self.rng,
-                self.surface_config,
-                previous_search_glob=self.previous_search_glob,
-                adsorbate_definition=self.adsorbate_definition,
-                adsorbate_fragment_template=self.adsorbate_fragment_template,
-                cluster_adsorbate_config=self.cluster_adsorbate_config,
-                batch_site_counts=self._batch_site_type_counts,
-                verbosity=self.verbosity,
-                target_point_group=self.target_point_group,
-                symmetry_tol=self.symmetry_tol,
-                symmetry_rmsd_max=self.symmetry_rmsd_max,
-                fixed_deposited_core=self.fixed_deposited_core,
-            )
-            if atoms is None:
-                raise SCGORuntimeError(
-                    "SurfaceClusterStartGenerator could not place a valid structure; "
-                    "increase max_placement_attempts or height range."
-                )
-            record_site_type(
-                self._batch_site_type_counts, get_tag(atoms, "adsorbate_site_type")
-            )
-        return self._finalize_candidate(atoms)
+        if atoms is not None:
+            return self._finalize_candidate(atoms)
+        atoms = create_deposited_cluster(
+            self.composition,
+            self.slab,
+            self.blmin,
+            self.rng,
+            self.surface_config,
+            previous_search_glob=self.previous_search_glob,
+            adsorbate_definition=self.adsorbate_definition,
+            adsorbate_fragment_template=self.adsorbate_fragment_template,
+            cluster_adsorbate_config=self.cluster_adsorbate_config,
+            batch_site_counts=self._batch_site_type_counts,
+            verbosity=self.verbosity,
+            target_point_group=self.target_point_group,
+            symmetry_tol=self.symmetry_tol,
+            symmetry_rmsd_max=self.symmetry_rmsd_max,
+            fixed_deposited_core=self.fixed_deposited_core,
+        )
+        return self._finalize_candidate(
+            atoms,
+            error_msg=(
+                "SurfaceClusterStartGenerator could not place a valid structure; "
+                "increase max_placement_attempts or height range."
+            ),
+            record_site=True,
+        )
 
 
 def rattle_mobile_slab_positions(
@@ -445,8 +453,9 @@ def rattle_mobile_slab_positions(
     mob_pos = base_pos[n_fixed:]
     d_mat = _pw_dist(mob_pos, base_pos, cell=atoms.cell, pbc=atoms.pbc, use_mic=use_mic)
     d_mat_masked = np.where(d_mat > 1e-6, d_mat, np.inf)
-    finite_nn = d_mat_masked[np.isfinite(d_mat_masked)]
-    d_nn = float(np.median(np.min(d_mat_masked, axis=1))) if finite_nn.size else 2.5
+    row_nn = np.min(d_mat_masked, axis=1)
+    finite_nn = row_nn[np.isfinite(row_nn)]
+    d_nn = float(np.median(finite_nn)) if finite_nn.size else 2.5
     mean_blmin = float(np.mean(list(eff_blmin.values()))) if eff_blmin else 1.5
     sigma = min(
         float(rattle_strength), 0.15 * d_nn, 0.35 * max(0.05, d_nn - mean_blmin)
@@ -593,7 +602,7 @@ class SurfaceSlabStartGenerator(_BaseStartGenerator):
         return cand if self._mobile_candidate_ok(cand, projected) else atoms
 
     def _mobile_self_clashes(self, mobile_pos: np.ndarray) -> bool:
-        return mobile_too_close_no_copy(
+        return mobile_self_clash_arrays(
             self._mobile_numbers, mobile_pos, self.slab.pbc, self.slab.cell, self._blmin
         )
 

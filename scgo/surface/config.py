@@ -9,6 +9,7 @@ from typing import Any, cast
 import numpy as np
 from ase import Atoms
 
+from scgo.constants import DEFAULT_MAX_HIERARCHICAL_ATTEMPTS
 from scgo.exceptions import (
     SCGOValidationError,
 )
@@ -132,7 +133,7 @@ class SurfaceSystemConfig:
     comparator_use_mic: bool = True
     cluster_init_vacuum: float = 8.0
     init_mode: str = "smart"
-    max_placement_attempts: int = 200
+    max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS
     structure_connectivity_factor: (
         ConnectivityFactorInput | NormalizedConnectivityFactor
     ) = CONNECTIVITY_FACTOR
@@ -255,7 +256,7 @@ def make_surface_config(
     adsorption_height_max: float | None = None,
     fix_all_slab_atoms: bool = True,
     comparator_use_mic: bool = True,
-    max_placement_attempts: int = 200,
+    max_placement_attempts: int = DEFAULT_MAX_HIERARCHICAL_ATTEMPTS,
     layer_cluster_threshold_ang: float | str | None = "auto",
     **kwargs: Any,
 ) -> SurfaceSystemConfig:

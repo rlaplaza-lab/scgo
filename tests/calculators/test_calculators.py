@@ -13,11 +13,6 @@ from ase import Atoms
 class TestMaceHelpers:
     """Tests for MACE calculator helpers."""
 
-    def test_mace_calculator_import(self) -> None:
-        from scgo.calculators.mace_helpers import MACE
-
-        assert MACE is not None and callable(MACE)
-
     def test_mace_urls_enum(self) -> None:
         from scgo.calculators.mace_helpers import MaceUrls
 
@@ -580,13 +575,17 @@ def test_inner_delegating_calculator_passes_all_changes_after_inner_reset() -> N
 
 
 def test_devices_equivalent_resolves_bare_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bare ``'cuda'`` matches ``cuda:<current_device>`` and rejects other CUDA ordinals."""
+    """Bare ``'cuda'`` matches ``cuda:<current_device>``; ``as_torch_device`` rejects bool."""
     torch = pytest.importorskip("torch")
     from scgo.calculators.torch_device import as_torch_device, devices_equivalent
+    from scgo.exceptions import SCGOValidationError
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     assert as_torch_device("cpu") == torch.device("cpu")
+    for flag in (True, False):
+        with pytest.raises(SCGOValidationError, match="not bool"):
+            as_torch_device(flag)
     assert devices_equivalent("cuda", "cuda:1") and devices_equivalent(
         "cuda:1", torch.device("cuda")
     )
@@ -683,8 +682,17 @@ def test_finalize_analytical_hessian_averages_mace_committee_shapes(
 def test_normalize_pbc_tensor_validates_shapes_and_torch_availability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    torch = pytest.importorskip("torch")
     from scgo.calculators import torch_device as td
     from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
+
+    pbc_0d = td.normalize_pbc_tensor(torch.tensor(True), n_systems=4, device="cpu")
+    assert tuple(pbc_0d.shape) == (4, 3) and bool(pbc_0d.all())
+
+    pbc_1x3 = td.normalize_pbc_tensor(
+        torch.tensor([[True, True, False]]), n_systems=3, device="cpu"
+    )
+    assert torch.equal(pbc_1x3, torch.tensor([[True, True, False]] * 3))
 
     for bad_pbc in (
         [True, False],

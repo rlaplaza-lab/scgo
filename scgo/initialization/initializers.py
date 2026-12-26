@@ -45,7 +45,6 @@ from .atomic_radii import (
 )
 from .candidate_discovery import (
     _discover_all_candidates,
-    _find_smaller_candidates,
     get_structure_signature,
     is_composition_subset,
 )
@@ -198,6 +197,8 @@ def _boltzmann_sample_index(
     candidates: list[tuple[float, Atoms]],
     rng: np.random.Generator,
     temperature: float | None = None,
+    *,
+    verify_composition: bool = True,
 ) -> int | None:
     """Return the index of a Boltzmann-sampled candidate, or ``None`` if none usable."""
     if not candidates:
@@ -209,7 +210,7 @@ def _boltzmann_sample_index(
         )
 
     # Verify all candidates share the same composition (counts, not atom order)
-    if len(candidates) > 1:
+    if verify_composition and len(candidates) > 1:
         first_counts = get_composition_counts(candidates[0][1].get_chemical_symbols())
         for _energy, atoms in candidates[1:]:
             if get_composition_counts(atoms.get_chemical_symbols()) != first_counts:
@@ -313,8 +314,7 @@ def _get_template_type(atoms: Atoms) -> str:
     Returns:
         Template type string, or "unknown" if not available
     """
-    info = getattr(atoms, "info", None)
-    return info.get("template_type", "unknown") if info else "unknown"
+    return atoms.info.get("template_type", "unknown")
 
 
 def _template_type_priority(template_type: str) -> tuple[int, float, str]:
@@ -660,13 +660,17 @@ def _sample_seed_index_with_strategy(
     candidates: list[tuple[float, Atoms]],
     strategy: int,
     rng: np.random.Generator,
+    *,
+    verify_composition: bool = True,
 ) -> int | None:
     """Return the selected candidate index for sampling ``strategy`` (0-4)."""
     if not candidates:
         return None
 
     if strategy == 0:
-        return _boltzmann_sample_index(candidates, rng)
+        return _boltzmann_sample_index(
+            candidates, rng, verify_composition=verify_composition
+        )
     if strategy == 1:
         return 0
     if strategy == 2:
@@ -732,6 +736,8 @@ def _sample_suitable_seed(
     tried_positions: set[str],
     existing_geometries: list[str],
     rng: np.random.Generator,
+    *,
+    pos_hashes: dict[int, str] | None = None,
 ) -> tuple[Atoms | None, str | None]:
     """Sample a suitable seed from candidates with geometry diversity preference.
 
@@ -748,6 +754,7 @@ def _sample_suitable_seed(
         tried_positions: Set of position hashes already tried
         existing_geometries: List of geometries of already-selected seeds
         rng: Random number generator
+        pos_hashes: Optional ``id(atoms) -> sha256`` cache shared across retries
 
     Returns:
         Tuple of (suitable seed Atoms object or None, failure reason if None)
@@ -755,13 +762,15 @@ def _sample_suitable_seed(
     if not candidates:
         return None, "all candidates already tried"
 
-    index_hashes: dict[int, str] = {}
+    hash_cache = pos_hashes if pos_hashes is not None else {}
 
     def _hash_for(idx: int) -> str:
-        cached = index_hashes.get(idx)
+        atoms_obj = candidates[idx][1]
+        aid = id(atoms_obj)
+        cached = hash_cache.get(aid)
         if cached is None:
-            cached = _get_positions_hash(candidates[idx][1].get_positions())
-            index_hashes[idx] = cached
+            cached = _get_positions_hash(atoms_obj.get_positions())
+            hash_cache[aid] = cached
         return cached
 
     if tried_positions:
@@ -781,6 +790,7 @@ def _sample_suitable_seed(
         pool,
         strategy=strategy % SEED_COMBINATION_STRATEGY_COUNT,
         rng=rng,
+        verify_composition=False,
     )
     if first_local is None:
         return None, "candidates exhausted after sampling"
@@ -863,6 +873,7 @@ def _try_seed_growth(
         return None
 
     tried_positions: set[str] = set()
+    pos_hashes: dict[int, str] = {}
 
     # Try multiple strategies
     for strategy_idx in range(SEED_COMBINATION_STRATEGY_COUNT):
@@ -881,6 +892,7 @@ def _try_seed_growth(
                 tried_positions,
                 existing_geometries,
                 rng,
+                pos_hashes=pos_hashes,
             )
             if seed is None and candidates:
                 seed, failure_reason = _sample_suitable_seed(
@@ -889,6 +901,7 @@ def _try_seed_growth(
                     set(),
                     existing_geometries,
                     rng,
+                    pos_hashes=pos_hashes,
                 )
 
             if seed is None:
@@ -975,7 +988,7 @@ def _try_symmetric_seed_growth(
             if not cands:
                 seed_specs = []
                 break
-            is_centered = getattr(bucket_key[1], "kind", None) == "centered"
+            is_centered = bucket_key[1].kind == "centered"
             available = [
                 c
                 for c in cands
@@ -996,6 +1009,7 @@ def _try_symmetric_seed_growth(
                 pairs,
                 strategy=strategy_idx % SEED_COMBINATION_STRATEGY_COUNT,
                 rng=rng,
+                verify_composition=False,
             )
             if sel_idx is None:
                 seed_specs = []
@@ -1413,7 +1427,7 @@ def _generate_single_structure_internal(
     symmetric_seed_plans = plan.symmetric_seed_plans if plan is not None else []
 
     def _run_template_strategy() -> Atoms | None:
-        if n_atoms == 2:
+        if n_atoms <= 2:
             return None
         return _try_template_generation(
             composition=composition,
@@ -1641,18 +1655,12 @@ def plan_batch_initialization(
     symmetric_seed_plans: list[tuple[tuple[str, Any], ...]] = []
 
     if mode in ("smart", "seed+growth"):
-        # In smart mode, the exact-match tier is discovered together with the
-        # sub-composition (seed) tier in a single DB scan. Other modes never
-        # allocate exact matches, so we keep using the cheaper sub-only scan.
-        if mode == "smart" and reuse_exact_matches:
-            sub, exact_candidates = _discover_all_candidates(
-                composition, previous_search_glob, verbosity=verbosity
-            )
-        else:
-            sub = _find_smaller_candidates(
-                composition, previous_search_glob, verbosity=verbosity
-            )
-            exact_candidates = {}
+        sub, exact_candidates = _discover_all_candidates(
+            composition,
+            previous_search_glob,
+            verbosity=verbosity,
+            include_exact=(mode == "smart" and reuse_exact_matches),
+        )
 
         if restrict_pg and pg is not None:
             from scgo.symmetry.seed_symmetry import (

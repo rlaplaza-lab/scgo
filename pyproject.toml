@@ -129,7 +129,6 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "scgo/__init__.py" = ["E402"]  # set PYTORCH_CUDA_ALLOC_CONF before torch/torch_sim and scgo imports
-"scgo/calculators/mace_helpers.py" = ["E402"]  # patch torch.load before mace/e3nn import
 "tests/**/*" = ["B011", "D", "S101"]  # test modules use pytest asserts and are not public API
 "scgo/ase_ga_patches/*" = ["B011", "E402", "D", "I001"]
 "benchmark/*" = ["E501", "T201", "SIM108", "C408", "PERF401", "D", "S101"]  # scripts: prints, dict builders, nested grid loops

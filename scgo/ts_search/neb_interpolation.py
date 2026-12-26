@@ -23,8 +23,10 @@ from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_MIN_SADDLE_PROMINENCE_EV,
     DEFAULT_NEB_SPRING_CONSTANT,
+    DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
     DEFAULT_NEB_TANGENT_METHOD,
     MAX_SPURIOUS_NEB_BARRIER_EV,
+    MIN_FMAX_FLOOR_EV_A,
     NEB_RIGID_FRAGMENT_TOLERANCE_A,
     is_auto_sentinel,
 )
@@ -69,7 +71,6 @@ from scgo.ts_search.neb_alignment import (
     align_product_for_neb,
 )
 from scgo.ts_search.neb_checkpoint import (
-    MIN_NEB_ENDPOINT_DISPLACEMENT_A,
     _clear_cached_energy_tags,
     _validate_neb_endpoint_species,
     attach_singlepoint_from_relax_output,
@@ -82,14 +83,17 @@ from scgo.ts_search.neb_endpoints import (
 from scgo.ts_search.neb_surface import (
     _bond_edge_set,
     _cell_array,
+    _compact_bonded_positions,
     _effective_mic_pbc,
     _inplane_periodic_axes,
+    _mobile_bond_edge_set,
     _mobile_intact_components,
     _pbc_for_mic_alignment,
     _requires_surface_pbc_alignment,
     consistent_product_positions,
     unwrap_breaks_mic,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
     find_mic_fast,
@@ -102,9 +106,7 @@ from scgo.utils.geometry_math import (
     kabsch_rotation as _kabsch_rotation,
 )
 from scgo.utils.helpers import (
-    copy_atoms,
     extract_energy_from_atoms,
-    extract_fixatoms_indices,
 )
 from scgo.utils.logging import (
     get_logger,
@@ -114,9 +116,11 @@ from scgo.utils.search_budget import auto_niter_ts
 from scgo.utils.ts_runner_kwargs import (
     NebRunConfig,
 )
-from scgo.utils.validation import validate_atoms
+from scgo.utils.validation import extract_fixatoms_indices, validate_atoms
 
 logger = get_logger(__name__)
+
+MIN_NEB_ENDPOINT_DISPLACEMENT_A: float = 0.30
 
 _NEB_STAGE1_ASE_MIN_FMAX: float = 0.15
 
@@ -497,7 +501,11 @@ def resolve_neb_band_params(
         base_steps = auto_niter_ts(syms)
         img_scale = max(1.0, float(resolved_imgs + 1) / 6.0)
         fmax_scale = float(
-            np.clip((DEFAULT_FMAX_THRESHOLD / max(1e-3, float(fmax))) ** 0.5, 0.6, 3.0)
+            np.clip(
+                (DEFAULT_FMAX_THRESHOLD / max(MIN_FMAX_FLOOR_EV_A, float(fmax))) ** 0.5,
+                0.6,
+                3.0,
+            )
         )
         regime_mult = 2.2 if has_ads else (1.5 if uses_surf else 1.0)
         regime_floor = 2500 if has_ads else (1400 if uses_surf else 800)
@@ -1057,7 +1065,7 @@ def interpolate_path(
     n_adsorbate_mobile: int | None = None,
     adsorbate_fragment_lengths: list[int] | None = None,
     neb_surface_cell_remap: bool = True,
-    neb_surface_max_lattice_shift: int = 1,
+    neb_surface_max_lattice_shift: int = DEFAULT_NEB_SURFACE_MAX_LATTICE_SHIFT,
     neb_interpolation_bond_tolerance_a: float | None = None,
     connectivity_factor: ConnectivityFactorInput
     | NormalizedConnectivityFactor
@@ -1128,11 +1136,26 @@ def interpolate_path(
         n_atom = len(a1_copy)
         surface_pbc = _requires_surface_pbc_alignment(a1_copy, n_slab=n_slab_i)
         mic_cell, mic_pbc = _mic_matching_context(a1_copy, n_slab=n_slab_i)
-        react_edges = (
-            _bond_edge_set(a1_copy, connectivity_factor, use_mic=True)
-            if surface_pbc
-            else None
-        )
+        if surface_pbc:
+            fixed_a1 = extract_fixatoms_indices(a1_copy)
+            anchor_a1 = set(range(n_slab_i)) | fixed_a1
+            mobile_a1 = [idx for idx in range(n_atom) if idx not in anchor_a1]
+            if len(mobile_a1) >= 2:
+                compacted_r = _compact_bonded_positions(
+                    a1_copy[mobile_a1],
+                    pbc=_pbc_for_mic_alignment(a1_copy.pbc),
+                    connectivity_factor=connectivity_factor,
+                )
+                r_pos = a1_copy.get_positions().copy()
+                if bool(np.any(np.abs(compacted_r - r_pos[mobile_a1]) > 1e-8)):
+                    r_pos[mobile_a1] = compacted_r
+                    a1_copy.set_positions(r_pos, apply_constraint=False)
+                    _clear_cached_energy_tags(a1_copy)
+            react_edges: set[tuple[int, int]] | None = _mobile_bond_edge_set(
+                a1_copy, mobile_a1, connectivity_factor, use_mic=True
+            )
+        else:
+            react_edges = None
         if (
             n_core_mobile is not None
             and n_adsorbate_mobile is not None
@@ -1282,6 +1305,7 @@ def interpolate_path(
                     pos_j,
                     np.asarray(a2_copy.numbers, dtype=int),
                     n_core=n_fit,
+                    include_fingerprint_seed=False,
                 )
                 a2_copy.numbers = nums_j
             a2_copy.set_positions(pos_j, apply_constraint=False)
@@ -1452,10 +1476,7 @@ def interpolate_path(
         all_zs = sorted({int(z) for z in a1_copy.get_atomic_numbers()})
         soft_blmin = build_blmin_from_zs(
             all_zs,
-            ratio=min(
-                BLMIN_RATIO_DEFAULT,
-                max(_IDPP_STERIC_CLASH_FACTOR, float(CLASH_HARD_CAP_FACTOR) + 0.15),
-            ),
+            ratio=min(BLMIN_RATIO_DEFAULT, _IDPP_STERIC_CLASH_FACTOR),
         )
         mob_tags = np.arange(-1, -(len(a1_copy) - n_slab_i) - 1, -1, dtype=int)
         rigid_merge_edges: list[tuple[int, int]] = list(agreed_bonds)

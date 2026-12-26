@@ -170,6 +170,14 @@ def test_overlap_relief_is_retired_from_adaptive_weights():
     )
     assert "overlap_relief" not in thawed["operator_weights"]
     assert "overlap_relief" not in frozen["operator_weights"]
+    _, name_map = create_mutation_operators(
+        ["Au", "Pt", "Pt", "Pt"],
+        4,
+        {(79, 79): 2.0, (78, 78): 2.0, (78, 79): 2.0, (79, 78): 2.0},
+        rng=np.random.default_rng(0),
+        system_type="gas_cluster",
+    )
+    assert "overlap_relief" not in name_map
 
 
 @pytest.mark.parametrize("comp", [["Pt"] * 4, ["Au", "Au", "Pt", "Pt"]])

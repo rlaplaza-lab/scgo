@@ -179,16 +179,32 @@ def run_parallel_neb_search(
             continue
         setup_pairs.append(_SetupPair(pair_ord, pair_id, i, j, react_e, prod_e, images))
 
-    band_energy_lists, product_sp_by_setup = prescreen_band_energies_batch(
-        [sp.images for sp in setup_pairs],
-        _ensure_relaxer,
-        prescreen_energy=should_prescreen_neb_energy_profile(
-            neb_cfg.max_endpoint_mismatch,
-            neb_cfg.min_saddle_prominence,
-            neb_cfg.neb_max_spurious_barrier,
-        ),
-        evaluate_bands_fn=evaluate_bands_single_point,
-    )
+    band_energy_lists: list[list[float] | None] = []
+    product_sp_by_setup: dict[int, float] = {}
+    if setup_pairs:
+        try:
+            band_energy_lists, product_sp_by_setup = prescreen_band_energies_batch(
+                [sp.images for sp in setup_pairs],
+                _ensure_relaxer,
+                prescreen_energy=should_prescreen_neb_energy_profile(
+                    neb_cfg.max_endpoint_mismatch,
+                    neb_cfg.min_saddle_prominence,
+                    neb_cfg.neb_max_spurious_barrier,
+                ),
+                evaluate_bands_fn=evaluate_bands_single_point,
+            )
+        except _UNEXPECTED_PAIR_ERRORS as exc:
+            for sp in setup_pairs:
+                pair_results[sp.pair_ord] = session.record_unexpected_failure(
+                    sp.i,
+                    sp.j,
+                    sp.reactant_energy,
+                    sp.product_energy,
+                    exc,
+                    "parallel NEB energy prescreen",
+                    log=logger,
+                )
+            setup_pairs = []
 
     for setup_i, sp in enumerate(setup_pairs):
         band_energies = band_energy_lists[setup_i] if band_energy_lists else None
@@ -294,25 +310,27 @@ def run_parallel_neb_search(
             groups_by_steps.setdefault(steps_b, []).append(band_i)
 
         neb_outputs: list[Any] = [None] * len(active_bands)
-        for group_steps, group_indices in groups_by_steps.items():
-            group_outs = active_relaxer.relax_neb_bands(
-                [active_bands[k] for k in group_indices],
-                fmax=float(neb_cfg.neb_fmax),
-                max_steps=int(group_steps),
-                spring_constant=spring_constant_f,
-                climb=bool(neb_cfg.neb_climb),
-                two_stage=[neb_two_stage[k] for k in group_indices],
-                max_concurrent_bands=band_cap,
-                max_batch_atoms=atom_budget,
-            )
-            if len(group_outs) != len(group_indices):
-                raise SCGORuntimeError(
-                    f"Parallel NEB returned {len(group_outs)} output(s) for "
-                    f"{len(group_indices)} submitted band(s)"
+        try:
+            for group_steps, group_indices in groups_by_steps.items():
+                group_outs = active_relaxer.relax_neb_bands(
+                    [active_bands[k] for k in group_indices],
+                    fmax=float(neb_cfg.neb_fmax),
+                    max_steps=int(group_steps),
+                    spring_constant=spring_constant_f,
+                    climb=bool(neb_cfg.neb_climb),
+                    two_stage=[neb_two_stage[k] for k in group_indices],
+                    max_concurrent_bands=band_cap,
+                    max_batch_atoms=atom_budget,
                 )
-            for idx_k, out_k in zip(group_indices, group_outs, strict=True):
-                neb_outputs[idx_k] = out_k
-        release_gpu_memory(logger=logger)
+                if len(group_outs) != len(group_indices):
+                    raise SCGORuntimeError(
+                        f"Parallel NEB returned {len(group_outs)} output(s) for "
+                        f"{len(group_indices)} submitted band(s)"
+                    )
+                for idx_k, out_k in zip(group_indices, group_outs, strict=True):
+                    neb_outputs[idx_k] = out_k
+        finally:
+            release_gpu_memory(logger=logger)
         neb_batch_s = perf_counter() - t_batch0
 
         _force_fn, _hessian_fn = _make_neb_hessian_evaluators(relaxer=active_relaxer)

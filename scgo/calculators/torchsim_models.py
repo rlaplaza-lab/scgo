@@ -21,10 +21,7 @@ from scgo.calculators.torch_device import (
     resolve_torch_dtype,
     torch,
 )
-from scgo.calculators.torchsim_params import (
-    build_torchsim_params,
-    canonical_model_kind,
-)
+from scgo.calculators.torchsim_params import canonical_model_kind
 from scgo.constants import DEFAULT_UMA_MODEL, DEFAULT_UPET_VERSION
 from scgo.exceptions import SCGOValidationError
 from scgo.utils.logging import get_logger
@@ -89,27 +86,14 @@ def load_default_mace_model(
     )
 
 
-def _module_floating_dtypes(module: object) -> set[Any]:
-    """Return the set of floating-point parameter/buffer dtypes on an ``nn.Module``."""
-    dtypes: set[Any] = set()
-    if torch is not None and isinstance(module, torch.nn.Module):
-        for param in module.parameters():
-            if param.is_floating_point():
-                dtypes.add(param.dtype)
-        for buf in module.buffers():
-            if buf.is_floating_point():
-                dtypes.add(buf.dtype)
-    return dtypes
-
-
 def ensure_torchsim_mace_wrapper(
     model: object, device: object, dtype: object
 ) -> object | None:
     """Wrap a raw ASE/MACE ``ScaleShiftMACE`` for :func:`torch_sim.optimize`.
 
     Deep-copies the live ASE calculator module so ``MaceModel`` does not cast
-    the caller's calculator in place; returns ``None`` if copying fails and
-    ``dtype`` differs from the live module's dtype.
+    or move the caller's calculator in place; returns ``None`` if copying fails
+    and the live module does not already match ``device`` and ``dtype``.
     """
     if hasattr(model, "device") and hasattr(model, "dtype"):
         return model
@@ -125,23 +109,27 @@ def ensure_torchsim_mace_wrapper(
         target_dtype = (
             resolve_torch_dtype(dtype, label="TorchSim") if dtype is not None else None
         )
-        live_dtypes = _module_floating_dtypes(model)
-        if target_dtype is not None and any(dt != target_dtype for dt in live_dtypes):
+        if (
+            device is None
+            or target_dtype is None
+            or not _module_is_on_device_and_dtype(model, device, target_dtype)
+        ):
             logger.warning(
                 "Could not deep-copy the live MACE module before wrapping it for "
-                "TorchSim (%s), and target dtype %s differs from live module "
-                "dtype(s) %s; reloading cleanly instead of mutating the ASE "
+                "TorchSim (%s), and live module does not match target device=%s, "
+                "dtype=%s; reloading cleanly instead of mutating the ASE "
                 "calculator in place.",
                 exc,
+                device,
                 target_dtype,
-                sorted(str(dt) for dt in live_dtypes),
             )
             return None
         logger.warning(
             "Could not deep-copy the live MACE module before wrapping it for "
-            "TorchSim (%s); sharing the live module at matching dtype %s.",
+            "TorchSim (%s); sharing the live module at matching device=%s, dtype=%s.",
             exc,
-            dtype,
+            device,
+            target_dtype,
         )
         model_for_wrapper = model
 
@@ -281,29 +269,9 @@ def resolve_default_model(relaxer: Any) -> object:
     return loader(relaxer)
 
 
-def relaxer_fields_from_live_calculator(
-    kind: str,
-    *,
-    model_name: str | None,
-    calc_kwargs: dict[str, Any],
-    shared_model: Any,
-    missing_name_msg: str,
-    warn_reload_msg: str | None,
-    allow_missing_name: bool = False,
-) -> dict[str, Any]:
-    """Shared UMA/UPET TorchSim field assembly from a live ASE calculator."""
-    if not model_name and not allow_missing_name:
-        raise SCGOValidationError(missing_name_msg)
-    if shared_model is None and warn_reload_msg:
-        logger.warning(warn_reload_msg)
-    fields = build_torchsim_params(kind, calc_kwargs)
-    fields["model"] = shared_model
-    return fields
-
-
 def _module_is_on_device_and_dtype(module: Any, device: Any, dtype: Any) -> bool:
     """True when ``module`` is an ``nn.Module`` already matching ``device`` and ``dtype``."""
-    if not isinstance(module, torch.nn.Module):
+    if torch is None or not isinstance(module, torch.nn.Module):
         return False
     params = list(module.parameters())
     if not params:

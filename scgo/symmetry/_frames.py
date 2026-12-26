@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 from numpy.random import Generator
+from scipy.spatial.distance import cdist
 
 from scgo.initialization.atomic_radii import get_covalent_radius_by_z
 from scgo.symmetry.policy import normalize_point_group
@@ -214,46 +215,40 @@ def dinfh_inversion_pairs(
     """
     pos = np.asarray(positions, dtype=np.float64)
     n = len(pos)
-    zs: list[int] | None = None
+    zs: np.ndarray | None = None
     if atomic_numbers is not None:
-        zs = [int(z) for z in atomic_numbers]
+        zs = np.asarray(atomic_numbers, dtype=np.int64)
         if len(zs) != n:
             return None
-    com = pos.mean(axis=0)
-    used: set[int] = set()
-    pairs: list[tuple[int, int]] = []
     pair_tol = float(tol)
     if not np.isfinite(pair_tol) or pair_tol <= 0.0:
         return None
-    center_tol = 0.5 * pair_tol
-    center_seen = False
+    if n == 0:
+        return []
+    rel = pos - pos.mean(axis=0)
+    is_center = np.linalg.norm(rel, axis=1) < (0.5 * pair_tol)
+    if int(np.count_nonzero(is_center)) > 1:
+        return None
+    dists = cdist(rel, -rel)
+    np.fill_diagonal(dists, np.inf)
+    if zs is not None:
+        same_z = zs[:, None] == zs[None, :]
+        dists = np.where(same_z, dists, np.inf)
+    if np.any(is_center):
+        dists[:, is_center] = np.inf
+    used = is_center.copy()
+    pairs: list[tuple[int, int]] = []
     for i in range(n):
-        if i in used:
+        if used[i]:
             continue
-        ri = pos[i] - com
-        if float(np.linalg.norm(ri)) < center_tol:
-            if center_seen:
-                return None
-            center_seen = True
-            used.add(i)
-            continue
-        target = 2.0 * com - pos[i]
-        best_j: int | None = None
-        best_d = float("inf")
-        for j in range(n):
-            if j == i or j in used:
-                continue
-            if zs is not None and zs[j] != zs[i]:
-                continue
-            d = float(np.linalg.norm(pos[j] - target))
-            if d < best_d:
-                best_d = d
-                best_j = j
-        if best_j is None or best_d > pair_tol:
+        best_j = int(np.argmin(dists[i]))
+        if float(dists[i, best_j]) > pair_tol:
             return None
         pairs.append((i, best_j))
-        used.add(i)
-        used.add(best_j)
+        used[i] = True
+        used[best_j] = True
+        dists[:, i] = np.inf
+        dists[:, best_j] = np.inf
     return pairs
 
 

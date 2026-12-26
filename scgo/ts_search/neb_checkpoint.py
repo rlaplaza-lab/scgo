@@ -20,7 +20,7 @@ from scgo.algorithms.partition_metadata import (
     extract_constraint_index_lists,
     reconstruct_constraints_from_index_lists,
 )
-from scgo.constants import DEFAULT_NEB_TANGENT_METHOD
+from scgo.constants import DEFAULT_NEB_TANGENT_METHOD, HESSIAN_MAX_MOBILE
 from scgo.exceptions import (
     SCGORuntimeError,
     SCGOValidationError,
@@ -31,9 +31,6 @@ from scgo.system_types import (
     CLUSTER_ADSORBATE_SYSTEM_TYPES,
     SystemType,
     effective_cluster_adsorbate_target_mode,
-)
-from scgo.ts_search.neb_surface import (
-    HESSIAN_MAX_MOBILE,
 )
 from scgo.utils.atomic_json import atomic_write_json, atomic_write_xyz
 from scgo.utils.cuda import is_cuda_oom_error
@@ -55,7 +52,6 @@ from scgo.utils.ts_runner_kwargs import (
 
 logger = get_logger(__name__)
 
-MIN_NEB_ENDPOINT_DISPLACEMENT_A: float = 0.30
 _RESUME_ENDPOINT_ENERGY_TOL_EV: float = 1e-3
 
 
@@ -401,26 +397,6 @@ _TS_CONSTRAINT_ROLES: tuple[tuple[str, str], ...] = (
 )
 
 
-def serialize_ts_constraints_metadata(result: dict[str, Any]) -> dict[str, Any]:
-    """Serialize FixAtoms / FixBondLengths index lists for TS result structures.
-
-    Additive: only roles with an ``Atoms`` object carrying constraints are
-    recorded. Shared by :func:`save_neb_result` and
-    :func:`~scgo.ts_search.transition_state_io.save_transition_state_results`.
-    """
-    out: dict[str, Any] = {}
-    for role, key in _TS_CONSTRAINT_ROLES:
-        struct = result.get(key)
-        if struct is None:
-            continue
-        lists = extract_constraint_index_lists(struct)
-        if lists["fix_atoms_indices"]:
-            out[f"{role}_fix_atoms_indices_json"] = lists["fix_atoms_indices"]
-        if lists["fix_bond_lengths_pairs"]:
-            out[f"{role}_fix_bond_lengths_pairs_json"] = lists["fix_bond_lengths_pairs"]
-    return out
-
-
 def load_completed_neb_result(
     output_dir: str | os.PathLike[str],
     pair_id: str,
@@ -597,7 +573,17 @@ def serialize_neb_result_fields(result: dict[str, Any]) -> dict[str, Any]:
     }
     if result["status"] == "success":
         payload["ts_image_index"] = result.get("ts_image_index")
-    payload.update(serialize_ts_constraints_metadata(result))
+    for role, key in _TS_CONSTRAINT_ROLES:
+        struct = result.get(key)
+        if struct is None:
+            continue
+        lists = extract_constraint_index_lists(struct)
+        if lists["fix_atoms_indices"]:
+            payload[f"{role}_fix_atoms_indices_json"] = lists["fix_atoms_indices"]
+        if lists["fix_bond_lengths_pairs"]:
+            payload[f"{role}_fix_bond_lengths_pairs_json"] = lists[
+                "fix_bond_lengths_pairs"
+            ]
     return payload
 
 
@@ -762,46 +748,3 @@ def record_pair_result(
         (save_fn or save_neb_result)(
             result, str(pair_dir), pair_id, verbosity=verbosity
         )
-
-
-def record_skipped_pair(
-    neb_cfg: NebRunConfig,
-    minima: list[tuple[float, Any]],
-    i: int,
-    j: int,
-    *,
-    pair_dir: str | os.PathLike[str],
-    pair_id: str,
-    reactant_energy: float,
-    product_energy: float,
-    error: str,
-    use_torchsim: bool,
-    use_parallel_neb: bool = False,
-    verbosity: int = 1,
-    save_fn: Callable[..., None] | None = None,
-    status: str = "skipped",
-) -> dict[str, Any]:
-    """Build, stamp, persist (``save=True``), and return a skipped or failed pair result."""
-    res = make_ts_result_from_config(
-        neb_cfg,
-        pair_id=pair_id,
-        use_torchsim=use_torchsim,
-        use_parallel_neb=use_parallel_neb,
-        reactant_energy=float(reactant_energy),
-        product_energy=float(product_energy),
-        error=error,
-    )
-    res["status"] = status
-    record_pair_result(
-        res,
-        minima,
-        i,
-        j,
-        pair_dir=pair_dir,
-        pair_id=pair_id,
-        system_type=neb_cfg.system_type,
-        verbosity=verbosity,
-        save=True,
-        save_fn=save_fn or save_neb_result,
-    )
-    return res

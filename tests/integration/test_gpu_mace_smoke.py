@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from scgo.calculators.dispersion import MATPES_R2SCAN_MODEL
 from tests.integration.gpu_smoke_common import (
     assert_analytical_hessian_matches_fd_and_geodesic,
     assert_cuda_autobatcher,
@@ -24,7 +25,7 @@ from tests.integration.gpu_smoke_common import (
 
 _MACE_RELAXER = {
     "model_kind": "mace",
-    "mace_model_name": "mace_matpes_0",
+    "mace_model_name": MATPES_R2SCAN_MODEL,
 }
 
 
@@ -106,8 +107,8 @@ def test_mace_latest_foundation_models_and_torchsim_parity_gpu() -> None:
     ethanol = ethanol_molecule()
 
     cases = (
-        ("mace_matpes_0", "r2scan", pt4),
-        ("mace_matpes_0", None, pt4),
+        (MATPES_R2SCAN_MODEL, "r2scan", pt4),
+        (MATPES_R2SCAN_MODEL, None, pt4),
         ("mace_mpa_medium", None, pt4),
         ("medium-omat-0", None, pt4),
         ("mace_mp_small", None, pt4),
@@ -154,9 +155,9 @@ def test_mace_latest_foundation_models_and_torchsim_parity_gpu() -> None:
         assert e_rel <= e_ase + 1e-4
         assert np.all(np.isfinite(rel_atoms.get_positions()))
 
-        if model_name == "mace_matpes_0" and dispersion_xc == "r2scan":
+        if model_name == MATPES_R2SCAN_MODEL and dispersion_xc == "r2scan":
             e_matpes_d3 = e_ase
-        elif model_name == "mace_matpes_0" and dispersion_xc is None:
+        elif model_name == MATPES_R2SCAN_MODEL and dispersion_xc is None:
             e_matpes_raw = e_ase
 
         del relaxer, calc, ase_atoms
@@ -177,10 +178,10 @@ def test_mace_graphite_stacking_and_defected_relaxation_gpu() -> None:
         assert_graphite_stacking_and_defected_relaxation_gpu,
     )
 
-    calc = MACE(model_name="mace_matpes_0", device="cuda", default_dtype="float64")
+    calc = MACE(model_name=MATPES_R2SCAN_MODEL, device="cuda", default_dtype="float64")
     relaxer = build_cuda_relaxer(
         model_kind="mace",
-        mace_model_name="mace_matpes_0",
+        mace_model_name=MATPES_R2SCAN_MODEL,
         force_tol=0.05,
         max_steps=120,
         expected_max_atoms=160,
@@ -204,7 +205,7 @@ def test_mace_parallel_nebbatch_matches_serial_ase_neb_gpu(
     relaxer = TorchSimBatchRelaxer(
         device="cuda",
         model_kind="mace",
-        mace_model_name="mace_matpes_0",
+        mace_model_name=MATPES_R2SCAN_MODEL,
         force_tol=0.05,
         max_steps=100,
     )
@@ -214,7 +215,7 @@ def test_mace_parallel_nebbatch_matches_serial_ase_neb_gpu(
         cu3_bent,
         relaxer=relaxer,
         calc_factory=lambda: MACE(
-            model_name="mace_matpes_0",
+            model_name=MATPES_R2SCAN_MODEL,
             device="cuda",
             default_dtype="float64",
         ),
@@ -233,7 +234,7 @@ def test_mace_hessian_and_pt_adatom_hop_ts_vibrations_gpu(
     from scgo.utils.cuda import release_gpu_memory
 
     calc = MACE(
-        model_name="mace_matpes_0",
+        model_name=MATPES_R2SCAN_MODEL,
         device="cuda",
         default_dtype="float64",
         dispersion_xc="r2scan",

@@ -17,19 +17,11 @@ from scgo.algorithms.ga_cpu_gpu_pipeline import (
     GpuRelaxJob,
     GpuRelaxWorker,
     relaxer_supports_cpu_gpu_pipeline,
-    resolve_pipeline_chunk,
     run_double_buffered_with_worker,
 )
 from scgo.calculators.ase_batch_relaxer import AseBatchRelaxer
 from scgo.calculators.torchsim_helpers import TorchSimBatchRelaxer
 from tests.helpers import MockRelaxer
-
-
-def test_resolve_pipeline_chunk():
-    assert resolve_pipeline_chunk(10, None) == 5
-    assert resolve_pipeline_chunk(1, None) == 1
-    assert resolve_pipeline_chunk(10, 3) == 3
-    assert resolve_pipeline_chunk(2, 10) == 2
 
 
 def test_relaxer_supports_pipeline_gate():

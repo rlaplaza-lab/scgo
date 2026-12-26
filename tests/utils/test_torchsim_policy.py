@@ -9,6 +9,7 @@ import pytest
 from scgo.exceptions import SCGOConfigurationError, SCGOValidationError
 from scgo.param_presets import get_ts_search_params
 from scgo.utils.torchsim_policy import (
+    is_mace_like_calculator,
     is_uma_like_calculator,
     is_upet_like_calculator,
     resolve_ts_torchsim_flags,
@@ -16,18 +17,18 @@ from scgo.utils.torchsim_policy import (
 from scgo.utils.ts_runner_kwargs import coerce_ts_params_to_runner_kwargs
 
 
-@pytest.mark.requires_uma
-def test_is_uma_like_calculator():
+def test_mlip_like_calculator_predicates() -> None:
+    from ase.calculators.emt import EMT
+
+    from scgo.calculators.mace_helpers import MACE
     from scgo.calculators.uma_helpers import UMA
-
-    assert is_uma_like_calculator(None) is False
-    assert is_uma_like_calculator(object.__new__(UMA)) is True
-
-
-@pytest.mark.requires_upet
-def test_is_upet_like_calculator():
     from scgo.calculators.upet_helpers import UPET
 
+    assert is_mace_like_calculator(None) is False
+    assert is_mace_like_calculator(EMT()) is False
+    assert is_mace_like_calculator(object.__new__(MACE)) is True
+    assert is_uma_like_calculator(None) is False
+    assert is_uma_like_calculator(object.__new__(UMA)) is True
     assert is_upet_like_calculator(None) is False
     assert is_upet_like_calculator(object.__new__(UPET)) is True
 
@@ -99,19 +100,58 @@ def test_resolve_ts_mace_requires_torchsim_and_mace(
             resolve_ts_torchsim_flags("MACE", True, True)
 
 
-def test_get_ts_search_params_uma_has_torchsim_when_available(monkeypatch):
+@pytest.mark.parametrize(
+    ("calculator", "present", "missing_err_mod", "expected_tsp"),
+    [
+        (
+            "UMA",
+            ("torch_sim", "fairchem.core"),
+            ("fairchem.core", "fairchem"),
+            {
+                "model_kind": "fairchem",
+                "fairchem_model_name": "uma-s-1p2p1",
+                "fairchem_task_name": "oc25",
+            },
+        ),
+        (
+            "UPET",
+            ("torch_sim", "upet", "metatomic_torchsim"),
+            ("upet", "upet"),
+            {
+                "model_kind": "upet",
+                "upet_model_name": "pet-mad-s",
+                "upet_version": "1.6.0",
+            },
+        ),
+    ],
+    ids=["uma", "upet"],
+)
+def test_ts_preset_default_torchsim_flags_and_coercion(
+    calculator: str,
+    present: tuple[str, ...],
+    missing_err_mod: tuple[str, str],
+    expected_tsp: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ts = get_ts_search_params(
-        calculator="UMA", calculator_kwargs={}, system_type="gas_cluster"
+        calculator=calculator, calculator_kwargs={}, system_type="gas_cluster"
     )
+    assert ts["calculator"] == calculator
     assert ts["use_torchsim"] is True
     assert ts["use_parallel_neb"] is True
 
-    _patch_specs(monkeypatch, present=("torch_sim", "fairchem.core"))
-    assert resolve_ts_torchsim_flags("UMA", True, True) == (True, True)
+    _patch_specs(monkeypatch, present=present)
+    assert resolve_ts_torchsim_flags(calculator, True, True) == (True, True)
+    kw = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
+    assert kw["use_torchsim"] is True
+    assert kw["use_parallel_neb"] is True
+    for key, val in expected_tsp.items():
+        assert kw["torchsim_params"][key] == val
 
-    _patch_specs(monkeypatch, present=("torch_sim",), missing=("fairchem.core",))
-    with pytest.raises(SCGOConfigurationError, match="fairchem"):
-        resolve_ts_torchsim_flags("UMA", True, True)
+    miss_mod, err_match = missing_err_mod
+    _patch_specs(monkeypatch, present=("torch_sim",), missing=(miss_mod,))
+    with pytest.raises(SCGOConfigurationError, match=err_match):
+        resolve_ts_torchsim_flags(calculator, True, True)
 
 
 def test_resolve_ts_torchsim_flags_parallel_defaults_on_when_none(monkeypatch):
@@ -141,30 +181,3 @@ def test_resolve_ts_torchsim_flags_upet_requires_stacks(
     else:
         with pytest.raises(SCGOConfigurationError, match=expected_match):
             resolve_ts_torchsim_flags("UPET", True, True)
-
-
-def test_coerce_ts_params_upet_sets_model_fields(monkeypatch):
-    _patch_specs(monkeypatch, present=("torch_sim", "upet", "metatomic_torchsim"))
-    ts = get_ts_search_params(
-        calculator="UPET", calculator_kwargs={}, system_type="gas_cluster"
-    )
-    kw = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kw["use_torchsim"] is True
-    tsp = kw["torchsim_params"]
-    assert tsp["model_kind"] == "upet"
-    assert tsp["upet_model_name"] == "pet-mad-s"
-    assert tsp["upet_version"] == "1.6.0"
-
-
-def test_coerce_ts_params_uma_sets_fairchem_model_fields(monkeypatch):
-    _patch_specs(monkeypatch, present=("torch_sim", "fairchem.core"))
-    ts = get_ts_search_params(
-        calculator="UMA", calculator_kwargs={}, system_type="gas_cluster"
-    )
-    kw = coerce_ts_params_to_runner_kwargs(ts, system_type="gas_cluster")
-    assert kw["use_torchsim"] is True
-    assert kw["use_parallel_neb"] is True
-    tsp = kw["torchsim_params"]
-    assert tsp["model_kind"] == "fairchem"
-    assert tsp["fairchem_model_name"] == "uma-s-1p2p1"
-    assert tsp["fairchem_task_name"] == "oc25"

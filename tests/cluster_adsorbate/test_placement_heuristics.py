@@ -14,20 +14,20 @@ from numpy.random import default_rng
 from scgo.cluster_adsorbate.config import ClusterAdsorbateConfig
 from scgo.cluster_adsorbate.placement import (
     _intersect_height_window,
+    _pair_height_bounds,
     _pythagorean_site_height_bounds,
     _select_site_type,
     infer_fragment_bond_axis,
     infer_fragment_outward_vector,
     place_fragment_on_cluster,
     place_fragments_on_core,
-    radii_derived_height_bounds,
 )
 from scgo.cluster_adsorbate.reposition import FragmentRepositionMutation
 from scgo.cluster_adsorbate.sites import SurfaceSiteCandidate
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import get_covalent_radius
-from scgo.system_types import AdsorbateDefinition
+from scgo.system_types import AdsorbateDefinition, normalize_connectivity_factor
 from tests.helpers import oh_template
 
 
@@ -43,12 +43,12 @@ def _pt3_triangle() -> Atoms:
     )
 
 
-def test_radii_derived_height_bounds_positive() -> None:
-    core = _pt3_triangle()
-    frag = oh_template()
-    h_min, h_max = radii_derived_height_bounds(frag, core, anchor_index=0)
+def test_pair_height_bounds_positive() -> None:
     r_o = get_covalent_radius("O")
     r_pt = get_covalent_radius("Pt")
+    h_min, h_max = _pair_height_bounds(
+        "O", r_o, "Pt", normalize_connectivity_factor(1.2)
+    )
     assert h_min == pytest.approx(0.7 * (r_o + r_pt), abs=1e-12)
     assert h_max == pytest.approx(1.2 * (r_o + r_pt), abs=1e-12)
 
@@ -203,13 +203,8 @@ def test_surface_site_cache_reuses_hull_for_identical_core() -> None:
         assert mocked.call_count == 1
 
 
-def test_radii_bounds_and_height_window_validation() -> None:
-    core = _pt3_triangle()
+def test_height_window_and_bond_axis_validation() -> None:
     oh = oh_template()
-    with pytest.raises(SCGOValidationError, match="anchor_index"):
-        radii_derived_height_bounds(oh, core, anchor_index=5)
-    with pytest.raises(SCGOValidationError, match="site_index"):
-        radii_derived_height_bounds(oh, core, anchor_index=0, site_index=5)
     with pytest.raises(SCGOValidationError, match="anchor_index"):
         infer_fragment_bond_axis(oh, anchor_index=-1)
     assert _intersect_height_window(1.5, 2.5, 3.5, None) is None

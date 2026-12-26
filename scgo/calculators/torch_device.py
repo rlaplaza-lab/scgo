@@ -120,6 +120,10 @@ def resolve_torch_dtype(dtype: object, *, label: str = "torch") -> Any:
 def as_torch_device(device: Any) -> Any:
     """Coerce ``device`` (string, int, or ``torch.device``) into a ``torch.device``."""
     _require_torch()
+    if isinstance(device, bool):
+        raise SCGOValidationError(
+            f"Invalid torch device {device!r}: expected str, int, or torch.device, not bool."
+        )
     if isinstance(device, torch.device):
         return device
     return torch.device(device if isinstance(device, int) else str(device))

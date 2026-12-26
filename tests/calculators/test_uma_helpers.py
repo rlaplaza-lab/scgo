@@ -51,21 +51,6 @@ def test_get_default_uma_params(monkeypatch: pytest.MonkeyPatch) -> None:
     assert relaxer.max_steps is None
 
 
-@pytest.mark.requires_uma
-def test_get_ts_search_params_uma_default_torchsim_flags() -> None:
-    pytest.importorskip("fairchem.core")
-    from scgo.param_presets import get_ts_search_params
-
-    ts = get_ts_search_params(
-        calculator="UMA",
-        calculator_kwargs={"model_name": "uma-s-1p2", "task_name": "oc25"},
-        system_type="gas_cluster",
-    )
-    assert ts["calculator"] == "UMA"
-    assert ts["use_torchsim"] is True
-    assert ts["use_parallel_neb"] is True
-
-
 def test_uma_task_rejects_wrong_fine_tune_task() -> None:
     from scgo.calculators.uma_helpers import validate_uma_task
     from scgo.exceptions import SCGOValidationError
@@ -176,25 +161,27 @@ def test_uma_extractor_prefers_calculator_device_and_skips_default_nitro() -> No
     with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
         assert uh.try_extract_torchsim_model_from_uma_calculator(calc_missing) is None
 
-    calc_default: Any = SimpleNamespace(
-        _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
-        task_name="oc25",
-        device="cpu",
-        inference_settings="default",
-    )
-    with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
-        assert uh.try_extract_torchsim_model_from_uma_calculator(calc_default) is None
-
-    calc_merged_mole: Any = SimpleNamespace(
-        _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),
-        task_name="oc25",
-        device="cpu",
-        inference_settings=SimpleNamespace(merge_mole=True),
-    )
-    with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
-        assert (
-            uh.try_extract_torchsim_model_from_uma_calculator(calc_merged_mole) is None
+    for bad_settings, inner_settings in (
+        ("default", None),
+        ("turbo", None),
+        (SimpleNamespace(merge_mole=True), None),
+        ("batch", SimpleNamespace(merge_mole=True)),
+        ("batch", "turbo"),
+    ):
+        calc_single: Any = SimpleNamespace(
+            _inner=SimpleNamespace(
+                predictor=predictor,
+                task_name="oc25",
+                inference_settings=inner_settings,
+            ),
+            task_name="oc25",
+            device="cpu",
+            inference_settings=bad_settings,
         )
+        with patch.dict("sys.modules", {"torch_sim.models.fairchem": fairchem_mod}):
+            assert (
+                uh.try_extract_torchsim_model_from_uma_calculator(calc_single) is None
+            )
 
     calc_unmerged_obj: Any = SimpleNamespace(
         _inner=SimpleNamespace(predictor=predictor, task_name="oc25"),

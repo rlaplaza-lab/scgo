@@ -40,7 +40,6 @@ from scgo.exceptions import (
     SCGODatabaseError,
     SCGOError,
     SCGOFileError,
-    SCGONotImplementedError,
     SCGORuntimeError,
     SCGOValidationError,
 )
@@ -135,7 +134,6 @@ __all__ = [
     "SCGOValidationError",
     "SCGORuntimeError",
     "SCGODatabaseError",
-    "SCGONotImplementedError",
     "SCGOFileError",
     # Runtime configuration
     "configure",

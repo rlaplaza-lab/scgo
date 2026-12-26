@@ -41,7 +41,7 @@ from scgo.utils.logging import (
     log_warning_v,
 )
 from scgo.utils.output_paths import (
-    resolve_go_campaign_searches_dir,
+    formula_searches_dir,
     resolve_go_searches_dir,
     resolve_run_path_key,
 )
@@ -53,7 +53,6 @@ from scgo.utils.run_helpers import (
     log_configuration,
     prepare_algorithm_kwargs,
     resolve_run_formula,
-    validate_algorithm_params,
 )
 
 logger = get_logger(__name__)
@@ -91,9 +90,12 @@ def _run_go_trials(
         else _resolve_go_params(params)
     )
 
-    # Validate calculator availability
-    calculator_name = params["calculator"]
-    calculator_cls = get_calculator_class(calculator_name)
+    # Resolve calculator class only when no pre-built calculator was supplied.
+    calculator_cls = (
+        get_calculator_class(params["calculator"])
+        if calculator_for_global_optimization is None
+        else None
+    )
 
     seed = resolve_workflow_seed(
         seed_kw=seed,
@@ -136,11 +138,9 @@ def _run_go_trials(
     else:
         logger.info("Selected Genetic Algorithm for %d search-mobile atoms", n_atoms)
 
-    # Extract algorithm-specific parameters without mutation
+    # Extract algorithm-specific parameters without mutation (already validated
+    # up front by _resolve_go_params).
     algo_params = params["optimizer_params"].get(chosen_go, {})
-
-    # Validate algorithm-specific parameters
-    validate_algorithm_params(algo_params, chosen_go)
 
     # Get calculator kwargs if provided
     calculator_kwargs = params.get("calculator_kwargs", {})
@@ -166,17 +166,19 @@ def _run_go_trials(
         params_base=None,
     )
 
+    resolved_calculator = (
+        calculator_for_global_optimization
+        if calculator_for_global_optimization is not None
+        else calculator_cls(**calculator_kwargs)  # type: ignore[misc]
+    )
+
     try:
         final_unique_minima = run_trials(
             composition=composition,
             global_optimizer=chosen_go,
             global_optimizer_kwargs=global_optimizer_kwargs,
             output_dir=main_output_dir,
-            calculator_for_global_optimization=(
-                calculator_for_global_optimization
-                if calculator_for_global_optimization is not None
-                else calculator_cls(**calculator_kwargs)
-            ),
+            calculator_for_global_optimization=resolved_calculator,
             validate_with_hessian=params["validate_with_hessian"],
             fmax_threshold=params["fmax_threshold"],
             check_hessian=params["check_hessian"],
@@ -209,6 +211,9 @@ def _run_go_campaign_compositions(
     calculator_for_global_optimization: Calculator | None = None,
     composition_adsorbate: Sequence[tuple[AdsorbateDefinition | None, Any]]
     | None = None,
+    *,
+    _user_params: Mapping[str, Any] | None = None,
+    _has_user_params: bool = False,
 ) -> dict[str, list[tuple[float, Atoms]]]:
     """Run global optimization for an iterable of compositions; map path key->minima."""
     compositions_list = list(compositions)
@@ -222,7 +227,11 @@ def _run_go_campaign_compositions(
             f"(got {len(composition_adsorbate)} vs {len(compositions_list)})."
         )
 
-    raw_user_params = dict(params) if params is not None else None
+    raw_user_params = (
+        (dict(_user_params) if _user_params is not None else None)
+        if _has_user_params
+        else (dict(params) if params is not None else None)
+    )
     params = _resolve_go_params(params)
     configure_logging(verbosity)
 
@@ -241,10 +250,9 @@ def _run_go_campaign_compositions(
 
     # Create the calculator once and reuse it for all compositions to avoid file
     # handle leaks. When the caller supplies a pre-warmed calculator (e.g. a loaded
-    # MLIP) it is reused as-is for every composition; the campaign only builds its
-    # own when none is supplied. Note ``params["calculator"]`` is still validated
-    # per composition inside ``_run_go_trials`` (``get_calculator_class(calculator_name)``),
-    # so skipping the factory lookup here loses no validation.
+    # MLIP or EMT()) it is reused as-is without resolving ``params["calculator"]``
+    # through ``get_calculator_class``; the campaign only builds its own when none
+    # is supplied.
     owns_calculator = calculator_for_global_optimization is None
     if owns_calculator:
         calculator_kwargs = params.get("calculator_kwargs", {})
@@ -264,6 +272,9 @@ def _run_go_campaign_compositions(
         surface_config=surface_cfg,
         base_params=params,
     )
+    campaign_parent = (
+        Path(output_dir).expanduser().resolve() if output_dir is not None else None
+    )
 
     def _step_fn(
         idx: int,
@@ -279,7 +290,11 @@ def _run_go_campaign_compositions(
             f"seed={comp_seed})",
             verbosity=verbosity,
         )
-        trial_output_dir = resolve_go_campaign_searches_dir(output_dir, path_key)
+        trial_output_dir = (
+            formula_searches_dir(campaign_parent, path_key)
+            if campaign_parent is not None
+            else None
+        )
         trial_output_dir_str = (
             str(trial_output_dir) if trial_output_dir is not None else None
         )
@@ -328,7 +343,11 @@ def _run_go_campaign_compositions(
             if isinstance(trial_params.get("surface_config"), SurfaceSystemConfig)
             else None,
         )
-        trial_output_dir = resolve_go_campaign_searches_dir(output_dir, path_key)
+        trial_output_dir = (
+            formula_searches_dir(campaign_parent, path_key)
+            if campaign_parent is not None
+            else None
+        )
         if trial_output_dir:
             if os.path.exists(trial_output_dir):
                 try:

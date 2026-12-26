@@ -67,7 +67,6 @@ from scgo.calculators.torchsim_models import (
     classify_torchsim_model,
     compute_relaxer_analytical_hessian,
     ensure_torchsim_mace_wrapper,
-    relaxer_fields_from_live_calculator,
     resolve_default_model,
     unwrap_torchsim_base_model,
 )
@@ -75,7 +74,10 @@ from scgo.calculators.torchsim_neb import (
     NebBandRelaxOutput,
     relax_neb_bands_for_relaxer,
 )
-from scgo.calculators.torchsim_params import canonical_model_kind
+from scgo.calculators.torchsim_params import (
+    build_torchsim_params,
+    canonical_model_kind,
+)
 from scgo.constants import (
     DEFAULT_FMAX_THRESHOLD,
     DEFAULT_NEB_SPRING_CONSTANT,
@@ -88,19 +90,18 @@ from scgo.exceptions import (
     SCGOValidationError,
 )
 from scgo.metadata.atoms import pop_tags
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
-from scgo.utils.helpers import (
-    copy_atoms,
-    ensure_float64_forces,
-    extract_fixatoms_indices,
-)
+from scgo.utils.helpers import ensure_float64_forces
 from scgo.utils.logging import get_logger
 from scgo.utils.mlip_extras import infer_model_name_from_calculator
+from scgo.utils.validation import extract_fixatoms_indices
 
 logger = get_logger(__name__)
 
 _DEFAULT_TORCHSIM_MAX_STEPS: int = 100
 _DEFAULT_TORCHSIM_CUTOFF_A: float = 6.0
+_DEFAULT_STEPS_BETWEEN_SWAPS: int = 5
 
 __all__ = [
     "TorchSimBatchRelaxer",
@@ -226,29 +227,6 @@ def _reattach_input_metadata(relaxed: Atoms, source: Atoms) -> None:
             relaxed.info[key] = value
 
 
-def _coerce_per_system_steps(val: Any, n_systems: int) -> list[int] | None:
-    """Coerce a scalar or length-``n_systems`` tensor/sequence into per-system step counts."""
-    if val is None or n_systems <= 0:
-        return None
-    try:
-        if hasattr(val, "detach"):
-            t = val.detach().cpu()
-            if t.ndim == 0 or int(t.numel()) == 1:
-                return [int(t.reshape(-1)[0].item())] * n_systems
-            flat = t.reshape(-1)
-            if int(flat.numel()) == n_systems:
-                return [int(x) for x in flat.tolist()]
-            return None
-        if isinstance(val, (list, tuple, np.ndarray)):
-            seq = [int(x) for x in val]
-            if len(seq) == 1:
-                return seq * n_systems
-            return seq if len(seq) == n_systems else None
-        return [int(val)] * n_systems
-    except (TypeError, ValueError, RuntimeError):
-        return None
-
-
 def _per_system_steps_from_optimize_state(
     state: Any, n_systems: int
 ) -> list[int] | None:
@@ -256,14 +234,24 @@ def _per_system_steps_from_optimize_state(
     if n_systems <= 0:
         return []
     extras = getattr(state, "system_extras", None)
-    if isinstance(extras, dict):
-        steps = _coerce_per_system_steps(extras.get("scgo_relax_steps"), n_systems)
-        if steps is not None:
-            return steps
-    for attr in ("n_iter", "n_steps"):
-        steps = _coerce_per_system_steps(getattr(state, attr, None), n_systems)
-        if steps is not None:
-            return steps
+    candidates = (
+        extras.get("scgo_relax_steps") if isinstance(extras, dict) else None,
+        getattr(state, "n_iter", None),
+        getattr(state, "n_steps", None),
+    )
+    for val in candidates:
+        if val is None:
+            continue
+        raw = val.detach().cpu().tolist() if hasattr(val, "detach") else val
+        seq = (
+            [int(x) for x in np.asarray(raw).reshape(-1)]
+            if isinstance(raw, (list, tuple, np.ndarray))
+            else [int(raw)]
+        )
+        if len(seq) == 1:
+            return seq * n_systems
+        if len(seq) == n_systems:
+            return seq
     return None
 
 
@@ -374,15 +362,16 @@ def build_torchsim_relaxer(
         ("MACE", is_mace_like_calculator, _extract_mace),
     ):
         if predicate(calculator):
-            base.update(
-                relaxer_fields_from_live_calculator(
-                    kind,
-                    missing_name_msg=(
-                        f"Cannot infer {kind} model_name from calculator for TorchSim relaxer."
-                    ),
-                    **extract(),
+            info = extract()
+            if not info["model_name"] and not info.get("allow_missing_name", False):
+                raise SCGOValidationError(
+                    f"Cannot infer {kind} model_name from calculator for TorchSim relaxer."
                 )
-            )
+            if info["shared_model"] is None and info["warn_reload_msg"]:
+                logger.warning(info["warn_reload_msg"])
+            fields = build_torchsim_params(kind, info["calc_kwargs"])
+            fields["model"] = info["shared_model"]
+            base.update(fields)
             break
     else:
         raise SCGOValidationError(
@@ -519,14 +508,16 @@ class TorchSimBatchRelaxer:
         self.target_vram_fraction = vram_frac
         self._explicit_device = self.device is not None
         self._explicit_dtype = self.dtype is not None
-        allow_mps = not (self._uses_fairchem_model() or self._uses_metatomic_model())
+        allow_mps = not (self._is_model_kind("fairchem") or self._is_model_kind("upet"))
         self.device = as_torch_device(
             resolve_torch_device(
                 self.device, allow_mps=allow_mps, backend_name="TorchSim"
             )
         )
         if self.dtype is None:
-            self.dtype = torch.float64 if self._uses_fairchem_model() else torch.float32
+            self.dtype = (
+                torch.float64 if self._is_model_kind("fairchem") else torch.float32
+            )
         else:
             self.dtype = resolve_torch_dtype(self.dtype, label="TorchSim")
 
@@ -1187,7 +1178,9 @@ class TorchSimBatchRelaxer:
         runner_kwargs["max_steps"] = max_steps_now
         if max_steps_now == 0:
             return self._single_point_batch(atoms_list)
-        sbs = int(runner_kwargs.get("steps_between_swaps", 5))
+        sbs = int(
+            runner_kwargs.get("steps_between_swaps", _DEFAULT_STEPS_BETWEEN_SWAPS)
+        )
         if sbs <= 0 or max_steps_now % sbs != 0:
             runner_kwargs["steps_between_swaps"] = (
                 1 if max_steps_now < sbs else math.gcd(max_steps_now, max(1, sbs))
@@ -1211,9 +1204,6 @@ class TorchSimBatchRelaxer:
                 system_in = self._ts.initialize_state(
                     atoms_seq, cast(Any, self.device), cast(Any, self.dtype)
                 )
-            system_in.system_extras["scgo_relax_steps"] = torch.zeros(
-                len(atoms_seq), dtype=torch.long, device=self.device
-            )
             prebuilt_state = system_in
             init_fn, step_fn = self._optim_registry[self.optimizer]
 
@@ -1429,22 +1419,16 @@ class TorchSimBatchRelaxer:
             finalize_atoms_fn=_finalize_torchsim_atoms,
         )
 
-    def _uses_metatomic_model(self) -> bool:
+    def _is_model_kind(self, kind: str) -> bool:
         return (
-            canonical_model_kind(self.model_kind or "mace") == "upet"
-            or classify_torchsim_model(self.model) == "upet"
-        )
-
-    def _uses_fairchem_model(self) -> bool:
-        return (
-            canonical_model_kind(self.model_kind or "mace") == "fairchem"
-            or classify_torchsim_model(self.model) == "fairchem"
+            canonical_model_kind(self.model_kind or "mace") == kind
+            or classify_torchsim_model(self.model) == kind
         )
 
     def _build_fairchem_charge_spin_extras(
         self, atoms_seq: Sequence[Atoms]
     ) -> tuple[Any, Any] | None:
-        if not atoms_seq or not self._uses_fairchem_model():
+        if not atoms_seq or not self._is_model_kind("fairchem"):
             return None
         task_raw = getattr(self.model, "task_name", None) or self.fairchem_task_name
         task_str = str(getattr(task_raw, "value", task_raw) or "").strip().lower()
@@ -1498,7 +1482,7 @@ class TorchSimBatchRelaxer:
                     model_dtype,
                 )
             self.dtype = model_dtype
-        if self._uses_metatomic_model():
+        if self._is_model_kind("upet"):
             logger.info(
                 "UPET/TorchSim model ready: device=%s dtype=%s model_kind=%s",
                 self.device,

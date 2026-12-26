@@ -20,7 +20,7 @@ from scgo.calculators.torchsim_autobatch import (
 )
 from scgo.constants import DEFAULT_NEB_SPRING_CONSTANT
 from scgo.exceptions import SCGORuntimeError, SCGOValidationError
-from scgo.utils.helpers import copy_atoms
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -428,7 +428,6 @@ def run_neb_stage(
             neb_vram.capture_from_batcher(
                 neb_batcher,
                 probe_cap=probe_cap,
-                explicit_atom_cap=explicit_atom_cap,
             )
 
     def _optimize_neb_once() -> Any:

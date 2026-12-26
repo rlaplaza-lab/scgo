@@ -40,7 +40,6 @@ class SystemPolicy:
     uses_surface: bool
     has_adsorbate: bool
     slab_is_search_target: bool
-    requires_slab_prefix_validation: bool
     needs_supported_deposit_validation: bool
 
     @property
@@ -59,13 +58,6 @@ class SystemPolicy:
     def adsorbate_move_scale(self) -> float:
         return DEFAULT_ADSORBATE_MOVE_SCALE if self.has_adsorbate else 1.0
 
-    @property
-    def allow_composition_permutations(self) -> bool:
-        # Core / mobile-slab atoms are isolated on tag == 0 when adsorbates are
-        # present, so alloy swaps remain safe across all system types (opt out
-        # via freeze_core_geometry=True).
-        return True
-
 
 SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
     "gas_cluster": SystemPolicy(
@@ -73,7 +65,6 @@ SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
         uses_surface=False,
         has_adsorbate=False,
         slab_is_search_target=False,
-        requires_slab_prefix_validation=False,
         needs_supported_deposit_validation=False,
     ),
     "surface_cluster": SystemPolicy(
@@ -81,7 +72,6 @@ SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
         uses_surface=True,
         has_adsorbate=False,
         slab_is_search_target=False,
-        requires_slab_prefix_validation=True,
         needs_supported_deposit_validation=True,
     ),
     "gas_cluster_adsorbate": SystemPolicy(
@@ -89,7 +79,6 @@ SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
         uses_surface=False,
         has_adsorbate=True,
         slab_is_search_target=False,
-        requires_slab_prefix_validation=False,
         needs_supported_deposit_validation=False,
     ),
     "surface_cluster_adsorbate": SystemPolicy(
@@ -97,7 +86,6 @@ SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
         uses_surface=True,
         has_adsorbate=True,
         slab_is_search_target=False,
-        requires_slab_prefix_validation=True,
         needs_supported_deposit_validation=True,
     ),
     "surface": SystemPolicy(
@@ -105,7 +93,6 @@ SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
         uses_surface=True,
         has_adsorbate=False,
         slab_is_search_target=True,
-        requires_slab_prefix_validation=True,
         needs_supported_deposit_validation=False,
     ),
     "surface_adsorbate": SystemPolicy(
@@ -113,7 +100,6 @@ SYSTEM_TYPE_POLICIES: dict[SystemType, SystemPolicy] = {
         uses_surface=True,
         has_adsorbate=True,
         slab_is_search_target=True,
-        requires_slab_prefix_validation=True,
         needs_supported_deposit_validation=True,
     ),
 }

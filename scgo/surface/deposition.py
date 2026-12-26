@@ -89,13 +89,13 @@ from scgo.system_types.connectivity_factor import (
 from scgo.utils.combine_atoms import (
     concatenate_inherit_cell_pbc,
     copy_atoms,
-    random_rotation_matrix,
     slab_surface_extreme,
 )
 from scgo.utils.geometry_math import (
     atoms_has_periodic_cell,
     in_plane_mic_distance_sq,
     pairwise_distances,
+    random_rotation_matrix,
     unwrap_connected_pbc,
 )
 from scgo.utils.logging import get_logger
@@ -1041,14 +1041,13 @@ def _resolve_deposition_ca_and_cf(
     cluster_adsorbate_config: ClusterAdsorbateConfig | None,
 ) -> tuple[ClusterAdsorbateConfig, NormalizedConnectivityFactor]:
     """Resolve effective CA config and connectivity factor for surface deposition."""
-    ca_supplied = cluster_adsorbate_config is not None
     resolved_ca = resolve_cluster_adsorbate_config(cluster_adsorbate_config)
     connectivity_factor = resolve_connectivity_factor(
-        None if ca_supplied else config.structure_connectivity_factor,
-        cluster_adsorbate_config=resolved_ca if ca_supplied else None,
+        None,
+        cluster_adsorbate_config=cluster_adsorbate_config,
         surface_config=config,
     )
-    if not ca_supplied:
+    if cluster_adsorbate_config is None:
         resolved_ca = replace(
             resolved_ca, structure_connectivity_factor=connectivity_factor
         )
@@ -1684,11 +1683,7 @@ def create_deposited_cluster_batch(
         core_syms: list[str] = []
         core_plan: BatchInitPlan | None = None
         if fixed_deposited_core is None:
-            if adsorbate_definition is None:
-                raise SCGOValidationError(
-                    "multi-site deposited batch requires an adsorbate_definition."
-                )
-            core_syms = [str(s) for s in adsorbate_definition.core_symbols]
+            core_syms = [str(s) for s in adsorbate_definition.core_symbols]  # type: ignore[union-attr]
 
         def _build_initial_cores(n_unique: int) -> list[Atoms]:
             nonlocal core_plan

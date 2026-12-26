@@ -22,7 +22,8 @@ from scgo.ts_search.neb_interpolation import validate_initial_neb_energy_profile
 from scgo.ts_search.transition_state import find_transition_state
 from scgo.ts_search.transition_state_io import select_structure_pairs
 from scgo.ts_search.transition_state_run import _prioritize_adsorbate_pairs_by_idpp
-from scgo.utils.helpers import copy_atoms, get_cluster_formula
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.helpers import get_cluster_formula
 from tests.helpers import capture_logger_records
 from tests.ts_search.neb_fixtures import (
     StubNebRelaxer,
@@ -85,18 +86,24 @@ def test_find_transition_state_ase_runs_energy_prescreen(
     monkeypatch.setattr(ts_run_mod, "select_structure_pairs", lambda *a, **k: [(0, 1)])
 
     def _load(_dir: Any, _comp: Any, **_k: Any) -> dict[str, list[tuple[float, Atoms]]]:
-        a = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        a = Atoms(
+            "Cu3",
+            positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.16, 0.0]],
+        )
         a.center(vacuum=5.0)
         a.calc = EMT()
-        b = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.73, 0.0, 0.0]])
+        b = Atoms(
+            "Cu3",
+            positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [4.5, 1.5, 0.0]],
+        )
         b.center(vacuum=5.0)
         b.calc = EMT()
-        return {"H2": [(0.0, a), (0.5, b)]}
+        return {"Cu3": [(0.0, a), (0.5, b)]}
 
     monkeypatch.setattr(ts_run_mod, "load_minima_by_composition", _load)
 
     ts_run_mod.run_transition_state_search(
-        ["H", "H"],
+        ["Cu", "Cu", "Cu"],
         system_type="gas_cluster",
         output_dir=str(tmp_path / "gas_prescreen"),
         params={"calculator": "EMT"},
@@ -114,7 +121,7 @@ def test_find_transition_state_ase_runs_energy_prescreen(
     # Explicit None disables prominence and spurious-barrier gates.
     calls.clear()
     ts_run_mod.run_transition_state_search(
-        ["H", "H"],
+        ["Cu", "Cu", "Cu"],
         system_type="gas_cluster",
         output_dir=str(tmp_path / "gas_prescreen_disabled"),
         params={"calculator": "EMT"},
@@ -196,10 +203,16 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
     monkeypatch.setattr(ts_run_mod, "get_cluster_formula", lambda comp: "H2")
 
     def _load(_dir: Any, _comp: Any, **_k: Any) -> dict[str, list[tuple[float, Atoms]]]:
-        a = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]])
+        a = Atoms(
+            "Cu3",
+            positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [1.25, 2.16, 0.0]],
+        )
         a.center(vacuum=5.0)
         a.calc = EMT()
-        b = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.73, 0.0, 0.0]])
+        b = Atoms(
+            "Cu3",
+            positions=[[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [4.5, 1.5, 0.0]],
+        )
         b.center(vacuum=5.0)
         b.calc = EMT()
         return {"H2": [(0.0, a), (0.5, b)]}
@@ -224,14 +237,15 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
         ("surface_cluster", surf, None, 0.4, 0.05, 12.0),
     ]
 
+    from scgo.ts_search import neb_interpolation as neb_interp_mod
+
+    orig_prepare = neb_interp_mod.prepare_neb_endpoints
     for system_type, surface_config, ads_def, exp_clash, exp_prom, exp_bar in cases:
         captured.clear()
         monkeypatch.setattr(
-            ts_run_mod,
+            neb_interp_mod,
             "prepare_neb_endpoints",
-            _wrap_prepare
-            if surface_config is not None
-            else ts_run_mod.prepare_neb_endpoints,
+            _wrap_prepare if surface_config is not None else orig_prepare,
         )
         if surface_config is not None:
             monkeypatch.setattr(
@@ -246,7 +260,7 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
             )
 
         ts_run_mod.run_transition_state_search(
-            ["H", "H"] if surface_config is None else ["Pt"],
+            ["Cu", "Cu", "Cu"] if surface_config is None else ["Pt"],
             system_type=system_type,
             output_dir=str(tmp_path / system_type),
             params={"calculator": "EMT"},
@@ -270,40 +284,25 @@ def test_run_transition_state_search_forwards_system_type_prescreen_defaults(
 # ---------------------------------------------------------------------------
 
 
-def test_comparator_mic_false_warns_on_surface_ts_runs(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("comparator_use_mic", "expect_warning"),
+    [(False, True), (True, False)],
+)
+def test_comparator_mic_warning_on_surface_ts_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    comparator_use_mic: bool,
+    expect_warning: bool,
 ) -> None:
     """``comparator_use_mic=False`` warns that TS forces MIC for surface types."""
     cfg, _n_fixed, _n_slab = _prepared_search_config()
-    cfg_no_mic = replace(cfg, comparator_use_mic=False)
-    formula = "Pt8OH"
-    _capture_pairing_minima(monkeypatch, {formula: []})
-    with capture_logger_records(LOGGER_NAME) as records:
-        _run_ts_until_pairing(
-            composition=["O", "H"],
-            system_type="surface_adsorbate",
-            surface_config=cfg_no_mic,
-            adsorbate_definition=None,
-            tmp_path=tmp_path,
-        )
-
-    assert any(
-        "comparator_use_mic=False affects GO comparators only" in r.getMessage()
-        for r in records
-        if r.levelno >= logging.WARNING
-    )
-
-
-def test_comparator_mic_true_does_not_warn(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    cfg, _n_fixed, _n_slab = _prepared_search_config()
+    cfg_case = replace(cfg, comparator_use_mic=comparator_use_mic)
     _capture_pairing_minima(monkeypatch, {"Pt8OH": []})
     with capture_logger_records(LOGGER_NAME) as records:
         _run_ts_until_pairing(
             composition=["O", "H"],
             system_type="surface_adsorbate",
-            surface_config=cfg,
+            surface_config=cfg_case,
             adsorbate_definition=None,
             tmp_path=tmp_path,
         )
@@ -311,9 +310,35 @@ def test_comparator_mic_true_does_not_warn(
     warnings = [
         r.getMessage()
         for r in records
-        if r.levelno >= logging.WARNING and "comparator_use_mic" in r.getMessage()
+        if r.levelno >= logging.WARNING
+        and "comparator_use_mic=False affects GO comparators only" in r.getMessage()
     ]
-    assert warnings == []
+    assert bool(warnings) is expect_warning
+
+
+def test_run_ts_surface_adsorbate_without_adsorbate_definition_resolves_geometry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``surface_adsorbate`` without ``adsorbate_definition`` falls back to ``counts``."""
+    cfg, _n_fixed, _n_slab = _prepared_search_config()
+    z_top = float(cfg.slab.positions[:, 2].max())
+    m1 = cfg.slab.copy() + Atoms(
+        "OH", positions=[[0.5, 0.5, z_top + 1.9], [0.5, 0.5, z_top + 2.88]]
+    )
+    m2 = cfg.slab.copy() + Atoms(
+        "OH", positions=[[2.5, 2.0, z_top + 1.9], [2.5, 2.0, z_top + 2.88]]
+    )
+    captured = _capture_pairing_minima(
+        monkeypatch, {"HOPt8": [(-10.0, m1), (-9.8, m2)]}
+    )
+    _run_ts_until_pairing(
+        composition=["O", "H"],
+        system_type="surface_adsorbate",
+        surface_config=cfg,
+        adsorbate_definition=None,
+        tmp_path=tmp_path,
+    )
+    assert len(captured["pairing_minima"]) == 2
 
 
 def test_idpp_screen_threads_prominence_barrier_and_bond_tolerance(
@@ -591,9 +616,13 @@ def test_gas_adsorbate_direct_call_resolves_adsorbate_presets(
         "Pt2OH",
         positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0], [3.7, 1.2, 0.0], [3.7, 1.2, 1.0]],
     )
+    atoms_b = Atoms(
+        "Pt2OH",
+        positions=[[0.0, 0.0, 0.0], [2.4, 0.0, 0.0], [1.2, 1.5, 0.0], [1.2, 1.5, 1.0]],
+    )
     captured = _stub_ts_pipeline(
         monkeypatch,
-        {formula: [(0.0, atoms), (0.3, atoms.copy())]},
+        {formula: [(0.0, atoms), (0.3, atoms_b)]},
     )
 
     ts_run_mod.run_transition_state_search(
@@ -630,12 +659,14 @@ def test_surface_adsorbate_direct_call_keeps_registry_safe_rotation(
             [cfg_surf.slab.positions[0, 0], cfg_surf.slab.positions[0, 1], 9.97],
         ],
     )
+    combined_b = combined.copy()
+    combined_b.positions[-2:, 0] += 1.4
     formula = get_cluster_formula(
         list(cfg_surf.slab.get_chemical_symbols()) + ["O", "H"]
     )
     captured = _stub_ts_pipeline(
         monkeypatch,
-        {formula: [(0.0, combined), (0.3, combined.copy())]},
+        {formula: [(0.0, combined), (0.3, combined_b)]},
     )
     ads_def = AdsorbateDefinition(
         core_symbols=[],

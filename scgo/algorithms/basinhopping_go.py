@@ -34,6 +34,7 @@ from scgo.algorithms.search_context import (
     resolve_auto_relax_budget,
     resolve_exact_point_group,
     resolve_run_uniqueness_comparator,
+    resolve_validation_n_slab_deposit,
     setup_diversity_scorer,
     sort_minima_by_fitness,
     validate_and_resolve_run_context,
@@ -99,6 +100,7 @@ from scgo.system_types import (
     validate_cluster_adsorbate_targeting,
     validate_minimum_structure,
 )
+from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.fitness_strategies import (
     FitnessStrategy,
     calculate_fitness,
@@ -107,7 +109,6 @@ from scgo.utils.fitness_strategies import (
 from scgo.utils.geometric_prefilter import fails_fast_geometric_prefilter
 from scgo.utils.helpers import (
     calculator_detached,
-    copy_atoms,
     filter_unique_minima,
     perform_local_relaxation,
     resolve_energy_tolerance,
@@ -491,9 +492,7 @@ def bh_go(
     surface_mode = policy.uses_surface
 
     movable_indices = list(range(len(atoms)))
-    # Match GA storage / run_trials backstop: for slab-search types the frozen
-    # bottom prefix is the deposit boundary in structural gates.
-    n_slab_deposit: int | None = None
+    n_fixed_slab: int | None = None
     if surface_mode:
         if policy.slab_is_search_target:
             if surface_config is None:
@@ -503,7 +502,7 @@ def bh_go(
             n_slab = len(surface_config.slab)
             part = resolve_slab_search_partition(surface_config)
             movable_indices = list(range(part.n_fixed, len(atoms)))
-            n_slab_deposit = int(part.n_fixed)
+            n_fixed_slab = part.n_fixed
         else:
             if n_slab <= 0:
                 if surface_config is None:
@@ -516,6 +515,9 @@ def bh_go(
             raise SCGOValidationError(
                 "Surface system has no movable atoms for basin hopping."
             )
+    n_slab_deposit = resolve_validation_n_slab_deposit(
+        system_type, surface_config=surface_config, n_fixed=n_fixed_slab
+    )
 
     all_symbols = list(atoms.get_chemical_symbols())
     mobile_composition = [all_symbols[i] for i in movable_indices]
@@ -602,7 +604,7 @@ def bh_go(
                 use_mic=use_mic_shift,
                 fragment_mask=frag_mask_bh,
             )
-            atoms.set_positions(pos_bh)
+            atoms.set_positions(pos_bh, apply_constraint=False)
         movable_indices = [i for i in movable_indices if i >= eff_slab_bh + n_core_bh]
         if not movable_indices:
             raise SCGOValidationError(
@@ -1143,6 +1145,7 @@ def bh_go(
 
             if not _attach_exact_pg(a_trial):
                 profile_counters["rejected_invalid"] += 1
+                _shrink_dr()
                 log_debug_v(
                     logger,
                     "Iteration %d: rejecting trial (cannot attach point-group "

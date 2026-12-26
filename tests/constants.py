@@ -28,7 +28,6 @@ MIXED_COMPOSITIONS = {
 
 # Initialization modes
 INITIALIZATION_MODES = ["random_spherical", "seed+growth", "template", "smart"]
-INITIALIZATION_MODES_SMART_FIRST = ["smart", *INITIALIZATION_MODES[:2], "template"]
 
 # Batch testing configurations
 BATCH_TEST_SAMPLES = int(os.environ.get("SCGO_BATCH_TEST_SAMPLES", "25"))

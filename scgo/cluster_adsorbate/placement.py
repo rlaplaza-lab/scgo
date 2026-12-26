@@ -25,13 +25,14 @@ from scgo.cluster_adsorbate.sites import (
 from scgo.cluster_adsorbate.validation import validate_combined_cluster_structure
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization.atomic_radii import (
-    build_blmin_from_zs,
     covalent_radii_array,
     get_covalent_radius,
 )
 from scgo.initialization.geometry_helpers import should_check_connectivity
-from scgo.initialization.initialization_config import BLMIN_RATIO_DEFAULT
-from scgo.initialization.steric_scoring import blmin_matrix
+from scgo.initialization.initialization_config import (
+    BLMIN_RATIO_DEFAULT,
+    BOND_REPAIR_INSET,
+)
 from scgo.system_types.connectivity_factor import (
     ConnectivityFactorInput,
     NormalizedConnectivityFactor,
@@ -62,7 +63,6 @@ _RANKED_CANDIDATES_PER_ATTEMPT = 12
 _SITE_TYPES: tuple[SiteType, ...] = ("vertex", "edge", "facet")
 _COORD_ATOM_REL_TOL = 1.10
 _COORD_ATOM_ABS_TOL_A = 0.15
-_PYTHAGOREAN_CEIL_SCALE = 0.95
 _PYTHAGOREAN_FLOOR_SCALE = 0.35
 _OCCUPIED_ANCHOR_MIN_DIST_A = 0.05
 _FORBID_BOND_MARGIN = 1.03
@@ -107,51 +107,6 @@ def _pair_height_bounds(
         covalent_ceiling = max(covalent_ceiling, float(max_contact_distance_a))
     ceiling = max(floor, covalent_ceiling)
     return float(floor), float(ceiling)
-
-
-def radii_derived_height_bounds(
-    fragment_template: Atoms,
-    core: Atoms,
-    anchor_index: int,
-    *,
-    site_index: int | None = None,
-    connectivity_factor: ConnectivityFactorInput
-    | NormalizedConnectivityFactor
-    | None = None,
-) -> tuple[float, float]:
-    """Height window from the anchor atom and one core site atom.
-
-    The floor is the steric scale times the covalent sum. The ceiling is that
-    pair's bond threshold. When ``site_index`` is omitted the core atom farthest
-    from the center of mass is used.
-    """
-    if len(fragment_template) == 0:
-        raise SCGOValidationError("fragment_template must contain at least one atom")
-    if not (0 <= anchor_index < len(fragment_template)):
-        raise SCGOValidationError(
-            f"anchor_index={anchor_index} invalid for fragment with "
-            f"{len(fragment_template)} atoms"
-        )
-    if len(core) == 0:
-        raise SCGOValidationError("core must contain at least one atom")
-    anchor_sym = fragment_template.get_chemical_symbols()[anchor_index]
-    r_anchor = get_covalent_radius(anchor_sym)
-    if site_index is None:
-        positions = core.get_positions()
-        com = np.mean(positions, axis=0)
-        resolved_site_index = int(np.argmax(np.linalg.norm(positions - com, axis=1)))
-    else:
-        resolved_site_index = int(site_index)
-        if not (0 <= resolved_site_index < len(core)):
-            raise SCGOValidationError(
-                f"site_index={site_index} invalid for core with {len(core)} atoms"
-            )
-    return _pair_height_bounds(
-        anchor_sym,
-        r_anchor,
-        core.get_chemical_symbols()[resolved_site_index],
-        normalize_connectivity_factor(connectivity_factor),
-    )
 
 
 def _site_type_probabilities(
@@ -253,7 +208,7 @@ def _pythagorean_site_height_bounds(
         j = int(j_raw)
         r_j = float(dists[j])
         d_min_j, d_max_j = raw_pair_bounds[j]
-        d_ceil_3d_j = max(d_min_j, _PYTHAGOREAN_CEIL_SCALE * d_max_j)
+        d_ceil_3d_j = max(d_min_j, BOND_REPAIR_INSET * d_max_j)
         floor_j = float(
             np.sqrt(
                 max(
@@ -532,13 +487,11 @@ def infer_fragment_outward_vector(
         return mean_sub / mean_norm
     # Planar symmetric coordination (e.g. sp2 CH3): use plane normal;
     # collinear opposing substituents (e.g. CO2, CS2, N2O): place side-on.
-    if len(unit_vecs) >= 2:
-        for vec in unit_vecs[1:]:
-            cross = np.cross(unit_vecs[0], vec)
-            if float(np.linalg.norm(cross)) > 1e-6:
-                return normalize_or(cross)
-        return perpendicular_unit(unit_vecs[0])
-    return unit_vecs[0]
+    for vec in unit_vecs[1:]:
+        cross = np.cross(unit_vecs[0], vec)
+        if float(np.linalg.norm(cross)) > 1e-6:
+            return normalize_or(cross)
+    return perpendicular_unit(unit_vecs[0])
 
 
 def _prepare_site_candidates_for_fragment(
@@ -818,17 +771,14 @@ def place_fragment_on_cluster(
         return None
 
     clash_positions = clash_target.get_positions()
-    clash_numbers = clash_target.get_atomic_numbers()
-    frag_numbers = fragment_template.get_atomic_numbers()
-    blmin_base = build_blmin_from_zs(
-        list(clash_numbers) + list(frag_numbers), ratio=1.0
-    )
+    frag_radii = covalent_radii_array(symbols)
+    clash_radii = covalent_radii_array(clash_target.get_chemical_symbols())
+    req_base = frag_radii[:, None] + clash_radii[None, :]
 
     blmin_ratio = max(float(config.blmin_ratio), BLMIN_RATIO_DEFAULT)
     min_dist_factor = max(
         float(config.structure_min_distance_factor), BLMIN_RATIO_DEFAULT
     )
-    req_base = blmin_matrix(frag_numbers, blmin_base, clash_numbers)
     req_hard = req_base if blmin_ratio == 1.0 else req_base * blmin_ratio
     req_validate = (
         req_base * min_dist_factor

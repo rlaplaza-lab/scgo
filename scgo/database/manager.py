@@ -18,7 +18,6 @@ from scgo.database.constants import DEFAULT_DB_MANAGER_CACHE_TTL_S
 from scgo.database.discovery import (
     _filter_by_composition,
     _filter_scgo_databases,
-    annotate_db_paths_with_run,
     discover_db_files,
 )
 from scgo.database.helpers import (
@@ -27,7 +26,8 @@ from scgo.database.helpers import (
 )
 from scgo.metadata.run_dir import resolve_run_id_from_db_path
 from scgo.utils.cache import get_global_cache
-from scgo.utils.helpers import copy_atoms, get_cluster_formula
+from scgo.utils.combine_atoms import copy_atoms
+from scgo.utils.helpers import get_cluster_formula
 from scgo.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -94,14 +94,12 @@ class SCGODatabaseManager:
         candidate_paths: list[Path],
         composition: list[str],
         *,
-        run_id_by_path: dict[Path, str | None] | None = None,
+        run_id_by_path: dict[Path, str | None],
     ) -> list[tuple[str, str | None]]:
         """Filter already-discovered DB paths to SCGO + matching composition with run IDs."""
         scgo_paths = _filter_scgo_databases(candidate_paths)
         matching_paths = _filter_by_composition(self.base_dir, scgo_paths, composition)
-        if run_id_by_path is not None:
-            return [(str(p), run_id_by_path[p]) for p in matching_paths]
-        return annotate_db_paths_with_run(self.base_dir, matching_paths)
+        return [(str(p), run_id_by_path[p]) for p in matching_paths]
 
     def _get_valid_cached(
         self, cache_key: str, fingerprint: _FilesFingerprint

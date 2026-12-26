@@ -482,6 +482,11 @@ def test_mutation_draw_probabilities_zero_weight_stays_zero() -> None:
     assert probs[3] == 0.0
     assert float(np.sum(probs)) == pytest.approx(1.0)
 
+    single = _mutation_draw_probabilities(np.array([1.0, 0.0, 0.0, 0.0]))
+    assert single[0] == pytest.approx(1.0)
+    assert single[1:] == pytest.approx(0.0)
+    assert _mutation_draw_probabilities(np.array([0.0, 0.0])) == pytest.approx(0.0)
+
     # Zero-weight operators must never be drawn even if all active operators fail.
     class _FailOp:
         def __init__(self) -> None:

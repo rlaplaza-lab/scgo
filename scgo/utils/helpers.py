@@ -18,7 +18,7 @@ from uuid import uuid4
 
 import numpy as np
 from ase import Atoms
-from ase.calculators.calculator import Calculator
+from ase.calculators.calculator import Calculator, PropertyNotImplementedError
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.constraints import FixBondLengths as ASEFixBondLengths
 from ase.geometry import wrap_positions
@@ -50,7 +50,6 @@ from scgo.metadata.atoms import (
     get_tags,
     set_tags,
 )
-from scgo.utils.combine_atoms import copy_atoms as copy_atoms
 from scgo.utils.comparators import (
     ComparatorBlocks,
     PureInteratomicDistanceComparator,
@@ -60,12 +59,7 @@ from scgo.utils.comparators import (
 from scgo.utils.cuda import is_cuda_oom_error, release_gpu_memory
 from scgo.utils.logging import get_logger
 from scgo.utils.validation import (
-    extract_fixatoms_indices as extract_fixatoms_indices,
-)
-from scgo.utils.validation import (
-    normalize_atom_index as normalize_atom_index,
-)
-from scgo.utils.validation import (
+    extract_fixatoms_indices,
     validate_positive,
     validate_safe_path_segment,
 )
@@ -351,8 +345,14 @@ def ensure_float64_forces(atoms: Atoms) -> np.ndarray:
     """
     forces: np.ndarray | None = None
     if atoms.calc is not None:
-        with contextlib.suppress(RuntimeError):
+        try:
             forces = atoms.get_forces()
+        except PropertyNotImplementedError:
+            forces = None
+        except RuntimeError as exc:
+            if is_cuda_oom_error(exc):
+                raise
+            raise SCGORuntimeError(f"Failed to evaluate forces: {exc}") from exc
 
     if forces is None:
         if "forces" in atoms.arrays:
@@ -474,7 +474,9 @@ def extract_energy_from_atoms(atoms: Atoms) -> float | None:
     # Fallback to calculator energy
     try:
         return atoms.get_potential_energy()
-    except (RuntimeError, AttributeError):
+    except (RuntimeError, AttributeError) as exc:
+        if is_cuda_oom_error(exc):
+            raise
         logger.debug(
             "Could not extract energy from atoms",
             exc_info=True,
@@ -1170,9 +1172,21 @@ def filter_unique_minima(
         raise SCGOValidationError("n_top is required when comparer is not provided")
 
     sample_atoms = valid_minima[0][1]
+    all_syms = sample_atoms.get_chemical_symbols()
     win_start, win_stop = 0, len(sample_atoms)
     eff_n_mob = len(sample_atoms)
-    if n_top is not None:
+    active_syms: list[str] | None = None
+    if comparer is None and blocks is not None:
+        active_idx = [
+            idx
+            for b in blocks.blocks
+            if float((component_weights or {}).get(b.role, 1.0)) > 0.0
+            for idx in b.indices
+        ]
+        if active_idx:
+            eff_n_mob = len(active_idx)
+            active_syms = [all_syms[i] for i in active_idx if 0 <= i < len(all_syms)]
+    elif n_top is not None:
         win_start, win_stop = _resolve_fingerprint_window(
             len(sample_atoms), n_top=n_top
         )
@@ -1201,7 +1215,9 @@ def filter_unique_minima(
                 eff_n_mob = win_stop - win_start
 
     if comparer is None:
-        tail_syms = sample_atoms.get_chemical_symbols()[win_start:win_stop]
+        tail_syms = (
+            active_syms if active_syms is not None else all_syms[win_start:win_stop]
+        )
         resolved_pair_cor = resolve_pair_cor_max(
             comparator_pair_cor_max,
             symbols=tail_syms,

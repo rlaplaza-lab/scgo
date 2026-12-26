@@ -31,14 +31,6 @@ logger = get_logger(__name__)
 TORCHSIM_BATCH_SIZE_MISMATCH = "TorchSim relaxer returned mismatched batch size"
 
 
-def resolve_pipeline_chunk(n_offspring: int, batch_size: int | None) -> int:
-    """Wave size for double-buffering: ``batch_size`` if set, else ``n // 2``."""
-    n = max(1, int(n_offspring))
-    if batch_size is not None:
-        return max(1, min(n, int(batch_size)))
-    return max(1, n // 2)
-
-
 def relaxer_supports_cpu_gpu_pipeline(relaxer: Any) -> bool:
     """True for CUDA :class:`TorchSimBatchRelaxer` (not ASE / CPU)."""
     if not isinstance(relaxer, TorchSimBatchRelaxer):

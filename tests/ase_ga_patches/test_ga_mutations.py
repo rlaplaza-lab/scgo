@@ -12,7 +12,6 @@ from ase_ga.utilities import atoms_too_close
 from numpy.random import Generator, default_rng
 
 from scgo.algorithms.ga_operators import (
-    _mutation_draw_probabilities,
     create_mutation_operators,
     draw_successful_mutation,
 )
@@ -150,21 +149,14 @@ def test_shell_swap_mutation_moves_minority_species_outward(rng: Generator) -> N
     assert mean_species_radius(out, "Au") > mean_species_radius(atoms, "Au")
 
 
-def test_factory_registers_shell_swap_without_retired_overlap_relief(
+def test_factory_registers_shell_swap_for_alloy(
     rng: Generator,
 ) -> None:
     composition = ["Au", "Pt", "Pt", "Pt"]
     blmin = blmin_for_atoms(Atoms("AuPt3"))
-
     operators, name_map = create_mutation_operators(
-        composition,
-        len(composition),
-        blmin,
-        rng=rng,
-        system_type="gas_cluster",
+        composition, len(composition), blmin, rng=rng, system_type="gas_cluster"
     )
-
-    assert "overlap_relief" not in name_map
     assert "shell_swap" in name_map
     assert operators[name_map["shell_swap"]].descriptor == "ShellSwapMutation"
 
@@ -896,17 +888,6 @@ def test_draw_can_select_a_low_weight_operator() -> None:
     assert tried == ["rotational"]
     assert light.calls == 1
     assert heavy.calls == 0
-
-
-def test_mutation_draw_probabilities_keep_a_uniform_floor() -> None:
-    probabilities = _mutation_draw_probabilities(np.array([1.0, 0.0, 0.0, 0.0]))
-    assert probabilities[0] == pytest.approx(1.0)
-    assert probabilities[1:] == pytest.approx(0.0)
-
-    active_probs = _mutation_draw_probabilities(np.array([0.9, 0.1, 0.0]))
-    assert active_probs[0] == pytest.approx(0.8 * 0.9 + 0.2 / 2)
-    assert active_probs[1] == pytest.approx(0.8 * 0.1 + 0.2 / 2)
-    assert active_probs[2] == pytest.approx(0.0)
 
 
 def test_validation_failure_is_not_an_operator_trial() -> None:

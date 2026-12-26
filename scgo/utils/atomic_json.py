@@ -107,7 +107,7 @@ def atomic_write_xyz(path: str, atoms: Atoms, *, tmp_prefix: str = ".tmp_") -> N
     def _write_xyz(fd: int, tmp_path: str) -> None:
         os.close(fd)
         ase_write(tmp_path, atoms)
-        with open(tmp_path, "rb") as handle:
+        with open(tmp_path, "r+b") as handle:
             os.fsync(handle.fileno())
 
     _atomic_write_file(

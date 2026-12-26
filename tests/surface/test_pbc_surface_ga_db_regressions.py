@@ -19,7 +19,11 @@ from scgo.algorithms.ga_operators import (
 )
 from scgo.algorithms.geneticalgorithm_go_torchsim import ga_go
 from scgo.algorithms.partition_metadata import maybe_apply_mobile_core_ads_tags
-from scgo.ase_ga_patches._slab_clash import SlabClashChecker, mobile_too_close_tagged
+from scgo.ase_ga_patches._slab_clash import (
+    SlabClashChecker,
+    build_same_moiety_mask,
+    mobile_self_clash_arrays,
+)
 from scgo.ase_ga_patches.mutations import BreathingMutation, FlatteningMutation
 from scgo.ase_ga_patches.mutations._projection import project_steric_and_connectivity
 from scgo.cluster_adsorbate.placement import place_fragment_on_cluster
@@ -243,15 +247,30 @@ def test_mutable_core_split_tag_zero_clash_and_multi_fragment_ads_breathing_flat
         (1, 1): 0.6,
     }
     # Notice blmin[(8,1)] = 1.2 > 0.97, yet tag==1 internal O-H is exempt while tag==0 Pt-Pt clash IS caught!
+    tags = atoms.get_tags()
     assert (
-        mobile_too_close_tagged(
-            atoms, blmin, system_type="gas_cluster_adsorbate", split_tag_zero=True
+        mobile_self_clash_arrays(
+            atoms.get_atomic_numbers(),
+            atoms.get_positions(),
+            atoms.get_pbc(),
+            atoms.get_cell(),
+            blmin,
+            tags=tags,
+            skip_mask=build_same_moiety_mask(tags, split_tag_zero=True),
+            split_tag_zero=True,
         )
         is True
     )
     assert (
-        mobile_too_close_tagged(
-            atoms, blmin, system_type="gas_cluster_adsorbate", split_tag_zero=False
+        mobile_self_clash_arrays(
+            atoms.get_atomic_numbers(),
+            atoms.get_positions(),
+            atoms.get_pbc(),
+            atoms.get_cell(),
+            blmin,
+            tags=tags,
+            skip_mask=build_same_moiety_mask(tags, split_tag_zero=False),
+            split_tag_zero=False,
         )
         is False
     )

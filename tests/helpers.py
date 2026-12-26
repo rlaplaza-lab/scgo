@@ -1585,64 +1585,6 @@ def assert_db_final_row(db_path, expected_run_id, expect_final_id=True):
         )
 
 
-def validate_structure_with_diagnostics(
-    atoms: Atoms,
-    min_distance_factor: float | None = None,
-    connectivity_factor: float | None = None,
-    context: str = "",
-) -> None:
-    """Validate structure and provide detailed diagnostics on failure.
-
-    This helper reduces duplication in tests by consolidating validation
-    with diagnostic information.
-
-    Args:
-        atoms: Atoms object to validate
-        min_distance_factor: Minimum distance factor for clash checking
-            (default: None uses BLMIN_RATIO_DEFAULT, 0.7)
-        connectivity_factor: Connectivity factor to use
-            (default: None uses CONNECTIVITY_FACTOR)
-        context: Optional context string for error messages
-
-    Raises:
-        pytest.fail: If validation fails, with detailed diagnostics
-    """
-    from scgo.initialization import get_structure_diagnostics
-    from scgo.initialization.geometry_helpers import (
-        should_check_connectivity,
-        validate_cluster_structure,
-    )
-    from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
-
-    if len(atoms) == 0:
-        return  # Empty structures are trivially valid
-
-    if min_distance_factor is None:
-        min_distance_factor = _tc.BLMIN_RATIO_DEFAULT
-    if connectivity_factor is None:
-        connectivity_factor = CONNECTIVITY_FACTOR
-
-    is_valid, error_msg = validate_cluster_structure(
-        atoms,
-        min_distance_factor,
-        connectivity_factor,
-        check_clashes=True,
-        check_connectivity=should_check_connectivity(atoms, uses_surface=False),
-    )
-
-    if not is_valid:
-        diagnostics = get_structure_diagnostics(
-            atoms, min_distance_factor, connectivity_factor
-        )
-        import pytest
-
-        pytest.fail(
-            f"Structure validation failed{' (' + context + ')' if context else ''}: "
-            f"{error_msg}\n"
-            f"Diagnostics: {diagnostics.summary}"
-        )
-
-
 def run_batch_connectivity_test(
     composition: list[str],
     mode: str,
@@ -1676,9 +1618,11 @@ def run_batch_connectivity_test(
     """
     import pytest
 
-    from scgo.initialization import is_cluster_connected
-    from scgo.initialization.geometry_helpers import analyze_disconnection
-    from scgo.initialization.initialization_config import CONNECTIVITY_FACTOR
+    from scgo.initialization import get_structure_diagnostics, is_cluster_connected
+    from scgo.initialization.initialization_config import (
+        BLMIN_RATIO_DEFAULT,
+        CONNECTIVITY_FACTOR,
+    )
     from scgo.utils.helpers import get_composition_counts
 
     if connectivity_factor is None:
@@ -1702,15 +1646,15 @@ def run_batch_connectivity_test(
             atoms, connectivity_factor=connectivity_factor
         )
         if not is_connected:
-            (
-                suggested_factor,
-                analysis_msg,
-            ) = analyze_disconnection(atoms, connectivity_factor)
+            diag = get_structure_diagnostics(
+                atoms, BLMIN_RATIO_DEFAULT, connectivity_factor
+            )
             failures.append(
                 {
                     "sample": i,
-                    "suggested_factor": suggested_factor,
-                    "analysis": analysis_msg,
+                    "suggested_factor": diag.suggested_connectivity_factor
+                    or connectivity_factor,
+                    "analysis": diag.summary,
                 }
             )
 
@@ -1816,3 +1760,19 @@ def expected_case_formula(case: Any) -> str:
     if getattr(case, "surface_config", None) is not None:
         return case.surface_config.name or "surface"
     return ""
+
+
+def cluster_passes_ga_blmin(atoms: Atoms, blmin_ratio: float) -> bool:
+    """Return True if ``atoms`` satisfies ASE GA steric checks at ``blmin_ratio``."""
+    from scgo.ase_ga_patches._slab_clash import mobile_self_clash_arrays
+    from scgo.initialization.atomic_radii import build_blmin_from_zs
+
+    numbers = atoms.get_atomic_numbers()
+    blmin = build_blmin_from_zs(numbers, ratio=blmin_ratio)
+    return not mobile_self_clash_arrays(
+        numbers,
+        atoms.get_positions(),
+        atoms.get_pbc(),
+        atoms.get_cell(),
+        blmin,
+    )

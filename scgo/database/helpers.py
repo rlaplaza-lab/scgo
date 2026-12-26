@@ -85,13 +85,7 @@ class SCGODataConnection:
         return self
 
     def __exit__(self, exc_type, *_):
-        if exc_type is not None:
-            try:
-                close_data_connection(self._da, rollback=True)
-            except (sqlite3.Error, OSError, RuntimeError, AttributeError) as e:
-                logger.warning("Best-effort rollback close failed: %s", e)
-            return
-        close_data_connection(self._da, rollback=False)
+        close_data_connection(self._da, rollback=exc_type is not None)
 
     def add_relaxed_step(self, a, *args, **kwargs):
         actual = Counter(int(x) for x in a.get_atomic_numbers())

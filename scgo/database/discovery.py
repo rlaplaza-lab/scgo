@@ -153,16 +153,12 @@ def _filter_by_composition(
                         (record.formula, record.path_key) if record else (None, None)
                     )
                 known_formula, known_path_key = run_record_cache[cache_key]
-                # Only short-circuit when both formula AND component-aware path_key
-                # match target_formula; surface/slab runs carry mobile-only formula
-                # (e.g. Pt5) alongside a distinct path_key (e.g. Pt5_on_Cu111) and
-                # must be probed directly.
-                if (
-                    known_formula is not None
-                    and known_formula == target_formula
-                    and known_path_key == target_formula
-                ):
-                    filtered.append(db_path)
+                # Short-circuit pure-cluster runs whose formula and path_key agree;
+                # surface/slab runs carry mobile-only formula alongside a distinct
+                # path_key (e.g. Pt5_on_Cu111) and must be probed directly.
+                if known_formula is not None and known_path_key == known_formula:
+                    if known_formula == target_formula:
+                        filtered.append(db_path)
                     continue
 
             def _probe_db_comp(_db_path: Path = db_path) -> Counter[str] | None:

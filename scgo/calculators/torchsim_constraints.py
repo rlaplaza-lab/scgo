@@ -37,8 +37,8 @@ from scgo.symmetry.constraints import (
     MIN_ORBIT_SEPARATION_A,
 )
 from scgo.system_types.composition import AdsorbateDefinition
-from scgo.utils.helpers import normalize_atom_index
 from scgo.utils.logging import get_logger
+from scgo.utils.validation import normalize_atom_index
 
 logger = get_logger(__name__)
 
@@ -677,6 +677,9 @@ class TorchSimFixBondLengths(SystemConstraint):
             dtype=new_positions.dtype,
             device=new_positions.device,
         )
+        base_active = ((inv_mass[i, 0] + inv_mass[j, 0]) > 0.0) & torch.isfinite(
+            targets
+        )
         eps = float(torch.finfo(new_positions.dtype).eps)
         eff_tol = max(self.tolerance, eps * _SOLVER_EPS_SCALE)
         cg_maxiter = max(self.maxiter, _PCG_MIN_MAXITER)
@@ -687,10 +690,7 @@ class TorchSimFixBondLengths(SystemConstraint):
             dist, valid, direction = self._bond_directions(
                 new_positions, state, mic_ctx=mic_ctx
             )
-            movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
-            active = valid & movable & torch.isfinite(targets)
-            if not bool(active.any()):
-                break
+            active = valid & base_active
             err = torch.where(active, dist - targets, torch.zeros_like(dist))
             if float(err.abs().max().item()) <= eff_tol:
                 break
@@ -723,19 +723,13 @@ class TorchSimFixBondLengths(SystemConstraint):
         direction = direction.to(dtype=forces.dtype, device=forces.device)
         valid = valid.to(device=forces.device)
         movable = (inv_mass[i, 0] + inv_mass[j, 0]) > 0.0
-        active = valid & movable
+        rel = forces[j] * inv_mass[j] - forces[i] * inv_mass[i]
+        rhs = (rel * direction).sum(dim=1)
+        active = valid & movable & torch.isfinite(rhs)
         if not bool(active.any()):
             return
         active_dir = torch.where(
             active.unsqueeze(1), direction, torch.zeros_like(direction)
-        )
-        rel = forces[j] * inv_mass[j] - forces[i] * inv_mass[i]
-        rhs = (rel * active_dir).sum(dim=1)
-        active = active & torch.isfinite(rhs)
-        if not bool(active.any()):
-            return
-        active_dir = torch.where(
-            active.unsqueeze(1), active_dir, torch.zeros_like(active_dir)
         )
         eps = float(torch.finfo(forces.dtype).eps)
         eff_tol = max(self.tolerance, eps * _SOLVER_EPS_SCALE)
@@ -909,25 +903,20 @@ class TorchSimFixBondLengths(SystemConstraint):
             )
 
         pairs = self.pairs[sys_mask]
-        present = torch.isin(pairs, atom_idx).all(dim=1)
+        atom_idx_long = atom_idx.to(device=dev, dtype=torch.long).reshape(-1)
+        present = torch.isin(pairs, atom_idx_long).all(dim=1)
         pairs = pairs[present]
         if pairs.shape[0] == 0:
             return None
-        local_index = {int(a): k for k, a in enumerate(atom_idx.tolist())}
-        local_pairs = torch.tensor(
-            [[local_index[int(a)], local_index[int(b)]] for a, b in pairs.tolist()],
-            dtype=torch.long,
-            device=dev,
-        )
+        sorted_atoms, order = torch.sort(atom_idx_long)
+        local_pairs = order[torch.searchsorted(sorted_atoms, pairs)]
         if self.fixed_atom_indices.numel() > 0:
-            fixed_present = torch.isin(self.fixed_atom_indices, atom_idx)
-            local_fixed = torch.tensor(
-                [
-                    local_index[int(a)]
-                    for a in self.fixed_atom_indices[fixed_present].tolist()
-                ],
-                dtype=torch.long,
-                device=dev,
+            fixed_present = torch.isin(self.fixed_atom_indices, atom_idx_long)
+            kept_fixed = self.fixed_atom_indices[fixed_present]
+            local_fixed = (
+                order[torch.searchsorted(sorted_atoms, kept_fixed)]
+                if kept_fixed.numel() > 0
+                else _empty_long(dev)
             )
         else:
             local_fixed = _empty_long(dev)

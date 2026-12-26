@@ -21,7 +21,10 @@ from scgo.initialization.atomic_radii import (
     get_covalent_radius_by_z,
     mean_covalent_bond_length_from_zs,
 )
-from scgo.initialization.geometry_helpers import feasible_isotropic_scale
+from scgo.initialization.geometry_helpers import (
+    composition_reorder_indices,
+    feasible_isotropic_scale,
+)
 from scgo.initialization.initialization_config import (
     BLMIN_RATIO_DEFAULT,
     BOND_REPAIR_INSET,
@@ -205,7 +208,7 @@ def _cached_site_chamber_info(
     site: Any,
 ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray | None, float]:
     """Return ``(dof, projector, chamber, deterministic_c0, mu0)`` cached per site geometry."""
-    dof = int(getattr(site, "degrees_of_freedom", 0))
+    dof = int(site.degrees_of_freedom)
     if dof == 0:
         empty = np.empty(0, dtype=np.float64)
         return 0, empty, empty, None, 0.0
@@ -247,9 +250,7 @@ def _chamber_interior_axis(site: Any, rng: Generator) -> tuple[np.ndarray, float
         nrm = float(np.linalg.norm(cand))
         if nrm > 1e-8:
             return cand / nrm, 1.0
-    raise RuntimeError(
-        f"Wyckoff site {getattr(site, 'label', '?')!r} produced a zero AU position"
-    )
+    raise RuntimeError(f"Wyckoff site {site.label!r} produced a zero AU position")
 
 
 def _sample_wyckoff_au_position(
@@ -316,26 +317,13 @@ def _z_reorder_indices(
     target_zs: Sequence[int],
 ) -> np.ndarray:
     """Compute index permutation mapping ``assembled_zs`` onto ``target_zs``."""
-    if len(assembled_zs) != len(target_zs):
-        raise SCGOValidationError(
-            "Wyckoff assemble size mismatch vs requested composition"
-        )
-    buckets: dict[int, list[int]] = {}
-    for j, zj in enumerate(assembled_zs):
-        buckets.setdefault(int(zj), []).append(j)
-    offsets: dict[int, int] = {}
-    perm = np.empty(len(target_zs), dtype=np.intp)
-    for i, z in enumerate(target_zs):
-        zi = int(z)
-        indices = buckets.get(zi)
-        pos_in_bucket = offsets.get(zi, 0)
-        if indices is None or pos_in_bucket >= len(indices):
-            raise SCGOValidationError(
-                f"Cannot map assembled Z={list(assembled_zs)} onto target {list(target_zs)}"
-            )
-        perm[i] = indices[pos_in_bucket]
-        offsets[zi] = pos_in_bucket + 1
-    return perm
+    return composition_reorder_indices(
+        [int(z) for z in assembled_zs],
+        [int(z) for z in target_zs],
+        mismatch_msg=(
+            f"Cannot map assembled Z={list(assembled_zs)} onto target {list(target_zs)}"
+        ),
+    )
 
 
 def _rescale_min_pairwise(

@@ -9,9 +9,85 @@ from scgo.algorithms.partition_metadata import apply_mobile_core_ads_tags
 from scgo.cluster_adsorbate.hierarchical import build_hierarchical_core_fragment_cluster
 from scgo.initialization.atomic_radii import build_blmin, build_blmin_from_zs
 from scgo.surface.deposition import create_deposited_cluster
-from scgo.system_types import AdsorbateDefinition
-from tests.helpers import make_pt111_surface_config
+from scgo.system_types import AdsorbateDefinition, StructureValidationPolicy
+from tests.helpers import blmin_for_atoms, make_pt111_surface_config
 from tests.helpers import oh_template as _oh_template
+
+
+def make_gas_offspring_context(
+    composition: list[str] | None = None,
+    *,
+    positions: list[list[float]] | None = None,
+    cell: list[float] | None = None,
+    rng: np.random.Generator | None = None,
+    use_adaptive: bool = False,
+    current_mutation_probability: float = 0.0,
+    operators_epoch: int = 0,
+    fast_prefilter_enabled: bool = False,
+    attach_emt: bool = False,
+):
+    """Build a standard gas-phase ``OffspringBuildContext`` for worker/pickle tests."""
+    from ase.calculators.emt import EMT
+
+    from scgo.algorithms.ga_operators import create_mutation_operators
+    from scgo.algorithms.geneticalgorithm_go_torchsim import (
+        OffspringBuildContext,
+        _picklable_atoms_copy,
+    )
+    from scgo.utils.mutation_weights import get_adaptive_mutation_config
+
+    comp = list(composition) if composition is not None else ["Pt", "Pt", "Pt"]
+    pos = (
+        positions
+        if positions is not None
+        else [[i * 2.5, 0.0, 0.0] for i in range(len(comp))]
+    )
+    atoms_template = Atoms(
+        symbols=comp,
+        positions=pos,
+        cell=cell if cell is not None else [20.0, 20.0, 20.0],
+        pbc=False,
+    )
+    if attach_emt:
+        atoms_template.calc = EMT()
+    blmin = blmin_for_atoms(atoms_template)
+    operators_list, name_map = create_mutation_operators(
+        composition=comp,
+        n_to_optimize=len(comp),
+        blmin=blmin,
+        rng=rng if rng is not None else np.random.default_rng(0),
+    )
+    adaptive_config = get_adaptive_mutation_config(
+        composition=comp,
+        current_generation=0,
+        total_generations=1,
+        use_adaptive=use_adaptive,
+        generations_without_improvement=0,
+    )
+    ctx = OffspringBuildContext(
+        atoms_template=_picklable_atoms_copy(atoms_template),
+        n_to_optimize=len(comp),
+        composition=comp,
+        blmin=blmin,
+        system_type="gas_cluster",
+        n_slab=0,
+        n_frozen_prefix=0,
+        use_mic=False,
+        slab_for_pairing=None,
+        surface_normal_axis=2,
+        adsorbate_definition=None,
+        validation=StructureValidationPolicy(),
+        freeze_adsorbate_internal_geometry=False,
+        adsorbate_fragment_templates=None,
+        surface_config=None,
+        adaptive_config=adaptive_config,
+        current_mutation_probability=current_mutation_probability,
+        operators_list=operators_list,
+        name_map=name_map,
+        operators_epoch=operators_epoch,
+        fast_prefilter_enabled=fast_prefilter_enabled,
+    )
+    return ctx, atoms_template, adaptive_config
 
 
 def _oh_adsorbate_definition(n_oh: int) -> AdsorbateDefinition:

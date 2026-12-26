@@ -15,7 +15,6 @@ Encoding (ASE requires scalars only):
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import math
@@ -100,7 +99,7 @@ def _decode_tag_value(value: Any) -> Any:
     if isinstance(value, str) and value.startswith(_JSON_PREFIX):
         try:
             return json.loads(value[len(_JSON_PREFIX) :])
-        except (json.JSONDecodeError, TypeError):
+        except json.JSONDecodeError:
             return value
     return value
 
@@ -176,8 +175,7 @@ def compute_final_id(atoms: Atoms, energy: float | None) -> str:
         cell=atoms.cell,
         pbc=atoms.pbc,
     )
-    with contextlib.suppress(AttributeError, TypeError):
-        a.center()
+    a.center()
 
     symbols = a.get_chemical_symbols()
     pos = a.get_positions()

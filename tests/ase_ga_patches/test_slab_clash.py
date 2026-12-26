@@ -5,7 +5,7 @@ Coverage:
   ase_ga.utilities.atoms_too_close_two_sets on 2D-PBC graphite-like slabs.
 - A mobile atom that penetrates a *buried* graphite layer is rejected and would
   be missed by a hypothetical top-layer-only approach.
-- mobile_too_close_no_copy reproduces the non-tag branch of atoms_too_close.
+- mobile_self_clash_arrays reproduces both untagged and tagged branches of atoms_too_close.
 - CutAndSplicePairing produces valid, no-clash children with the cached helpers.
 - Mobile-only payload round-trip: strip → reconstruct preserves atoms and info.
 - Worker result includes pairing_attempt_count > 0 on a successful pairing.
@@ -19,7 +19,6 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.build import fcc111, graphene
-from ase.calculators.emt import EMT
 from ase.constraints import FixBondLengths
 from ase_ga.utilities import (
     atoms_too_close,
@@ -27,27 +26,23 @@ from ase_ga.utilities import (
     closest_distances_generator,
 )
 
-from scgo.algorithms.ga_operators import create_mutation_operators
 from scgo.algorithms.geneticalgorithm_go_torchsim import (
     _OFFSPRING_WORKER_STATE,
-    OffspringBuildContext,
     _build_offspring_worker,
     _load_offspring_worker_state,
     _mobile_only_copy,
-    _picklable_atoms_copy,
     _reconstruct_full_frame,
 )
 from scgo.ase_ga_patches._slab_clash import (
     SlabClashChecker,
     _pbc_neighbour_ranges,
+    build_same_moiety_mask,
+    gather_atoms_by_tag,
     mobile_self_clash_arrays,
-    mobile_too_close_no_copy,
-    mobile_too_close_tagged,
 )
 from scgo.ase_ga_patches.cutandsplicepairing import CutAndSplicePairing
-from scgo.system_types import StructureValidationPolicy
 from scgo.utils.geometry_math import append_unique_unit_vector
-from scgo.utils.mutation_weights import get_adaptive_mutation_config
+from tests.algorithms.ga_acceptance_helpers import make_gas_offspring_context
 from tests.helpers import blmin_for_atoms, build_pt111_slab
 
 # ---------------------------------------------------------------------------
@@ -284,19 +279,19 @@ def test_buried_layer_missed_by_top_layer_only() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. mobile_too_close_no_copy equivalence and both return values
+# 3. mobile_self_clash_arrays equivalence (untagged) and both return values
 # ---------------------------------------------------------------------------
 
 
-class TestMobileTooCloseNoCopy:
-    """mobile_too_close_no_copy must return the same bool as
+class TestMobileSelfClashArraysUntagged:
+    """mobile_self_clash_arrays must return the same bool as
     atoms_too_close(use_tags=False), and each case asserts the expected direction."""
 
     def _assert_equiv(
         self, atoms: Atoms, bl: dict[Any, float], *, expect: bool
     ) -> None:
         ase_result = atoms_too_close(atoms, bl, use_tags=False)
-        got = mobile_too_close_no_copy(
+        got = mobile_self_clash_arrays(
             atoms.get_atomic_numbers(),
             atoms.get_positions(),
             atoms.get_pbc(),
@@ -307,7 +302,7 @@ class TestMobileTooCloseNoCopy:
             f"ASE-GA returned {ase_result} but expected {expect} - test geometry wrong"
         )
         assert got == expect, (
-            f"mobile_too_close_no_copy returned {got}, ASE-GA returned {ase_result}"
+            f"mobile_self_clash_arrays returned {got}, ASE-GA returned {ase_result}"
         )
 
     def test_single_atom_clear(self) -> None:
@@ -483,49 +478,9 @@ def _make_offspring_context(
     *, operators_epoch: int = 0
 ) -> tuple[Atoms, dict[str, Any]]:
     """Initialize worker state for a 3-atom gas-phase Pt cluster pairing test."""
-    composition = ["Pt", "Pt", "Pt"]
-    atoms_template = Atoms(
-        symbols=composition,
-        positions=[[i * 2.5, 0, 0] for i in range(3)],
-        cell=[20, 20, 20],
-        pbc=False,
-    )
-    atoms_template.calc = EMT()
-    blmin = blmin_for_atoms(atoms_template)
-    operators_list, name_map = create_mutation_operators(
-        composition=composition,
-        n_to_optimize=3,
-        blmin=blmin,
-        rng=np.random.default_rng(0),
-    )
-    adaptive_config = get_adaptive_mutation_config(
-        composition=composition,
-        current_generation=0,
-        total_generations=1,
-        use_adaptive=False,
-        generations_without_improvement=0,
-    )
-    ctx = OffspringBuildContext(
-        atoms_template=_picklable_atoms_copy(atoms_template),
-        n_to_optimize=3,
-        composition=composition,
-        blmin=blmin,
-        system_type="gas_cluster",
-        n_slab=0,
-        n_frozen_prefix=0,
-        use_mic=False,
-        slab_for_pairing=None,
-        surface_normal_axis=2,
-        adsorbate_definition=None,
-        validation=StructureValidationPolicy(),
-        freeze_adsorbate_internal_geometry=False,
-        adsorbate_fragment_templates=None,
-        surface_config=None,
-        adaptive_config=adaptive_config,
-        current_mutation_probability=0.0,
-        operators_list=operators_list,
-        name_map=name_map,
+    ctx, atoms_template, adaptive_config = make_gas_offspring_context(
         operators_epoch=operators_epoch,
+        attach_emt=True,
     )
     _OFFSPRING_WORKER_STATE.clear()
     _load_offspring_worker_state(ctx)
@@ -613,9 +568,29 @@ def test_unary_failure_falls_back_to_crossover(
     assert all(child["mutation_applied"] is False for child in children)
 
 
-class TestMobileTooCloseTagged:
+class TestMobileSelfClashArraysTagged:
+    @staticmethod
+    def _check_tagged(
+        atoms: Atoms, blmin: dict[Any, float], *, skip_tag: int | None = None
+    ) -> bool:
+        src = atoms.copy()
+        src.set_constraint()
+        if bool(np.any(src.get_pbc())):
+            gather_atoms_by_tag(src, skip_tag=skip_tag)
+        tags = np.asarray(src.get_tags(), dtype=int)
+        return mobile_self_clash_arrays(
+            src.get_atomic_numbers(),
+            src.get_positions(),
+            src.get_pbc(),
+            src.get_cell(),
+            blmin,
+            skip_mask=build_same_moiety_mask(tags, split_tag_zero=True),
+            tags=tags,
+            split_tag_zero=True,
+        )
+
     def test_ignores_same_tag_even_with_large_blmin(self) -> None:
-        """Same-tag entries are masked with np.inf."""
+        """Same-tag entries are exempted via build_same_moiety_mask."""
         atoms = Atoms(
             "OH",
             positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]],
@@ -623,9 +598,8 @@ class TestMobileTooCloseTagged:
             pbc=False,
             tags=[1, 1],
         )
-        # Threshold > 100 remains masked when same-tag entries use np.inf.
         blmin = {(8, 8): 150.0, (8, 1): 150.0, (1, 1): 150.0}
-        assert not mobile_too_close_tagged(atoms, blmin, system_type="gas_cluster")
+        assert not self._check_tagged(atoms, blmin)
 
     def test_detects_inter_tag_clash(self) -> None:
         atoms = Atoms(
@@ -641,9 +615,9 @@ class TestMobileTooCloseTagged:
             tags=[1, 1, 2, 2],
         )
         blmin = {(8, 8): 1.2, (8, 1): 1.1, (1, 1): 1.0}
-        assert mobile_too_close_tagged(atoms, blmin, system_type="gas_cluster")
+        assert self._check_tagged(atoms, blmin)
 
-    def test_detects_periodic_image_clash_for_same_tag_across_cell(self) -> None:
+    def test_detects_periodic_image_clash_for_different_tags_across_cell(self) -> None:
         atoms = Atoms(
             "Pt2",
             positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]],
@@ -651,11 +625,9 @@ class TestMobileTooCloseTagged:
             pbc=True,
             tags=[1, 2],
         )
-        assert mobile_too_close_tagged(
-            atoms, {(78, 78): 2.0}, system_type="surface_cluster"
-        )
+        assert self._check_tagged(atoms, {(78, 78): 2.0})
 
-    def test_fix_bond_lengths_does_not_raise_or_mutate_input(self) -> None:
+    def test_fix_bond_lengths_does_not_raise_with_gather_and_self_clash(self) -> None:
         atoms = Atoms(
             "OH",
             positions=[[0.2, 5.0, 5.0], [9.8, 5.0, 5.0]],
@@ -666,9 +638,7 @@ class TestMobileTooCloseTagged:
         atoms.set_constraint(FixBondLengths([(0, 1)]))
         before = atoms.get_positions().copy()
         blmin = {(8, 8): 1.5, (8, 1): 1.5, (1, 1): 1.5}
-        assert not mobile_too_close_tagged(
-            atoms, blmin, system_type="surface_adsorbate"
-        )
+        assert not self._check_tagged(atoms, blmin, skip_tag=0)
         assert np.allclose(atoms.get_positions(), before)
 
     def test_surface_adsorbate_skips_periodic_sheet_tag_zero(self) -> None:
@@ -680,9 +650,7 @@ class TestMobileTooCloseTagged:
             pbc=[True, True, False],
             tags=[0, 0],
         )
-        assert not mobile_too_close_tagged(
-            atoms, {(6, 6): 1.2}, system_type="surface_adsorbate"
-        )
+        assert not self._check_tagged(atoms, {(6, 6): 1.2}, skip_tag=0)
 
 
 def test_append_unique_unit_vector_does_not_mutate_caller_array() -> None:

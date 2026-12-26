@@ -6,6 +6,7 @@ import pytest
 
 from scgo.exceptions import SCGOValidationError
 from scgo.initialization import compute_cell_side, create_initial_cluster_batch
+from scgo.initialization.candidate_discovery import _discover_all_candidates
 from scgo.initialization.initialization_config import (
     CONNECTIVITY_FACTOR,
     MIN_DISTANCE_FACTOR_DEFAULT,
@@ -16,7 +17,6 @@ from scgo.initialization.initializers import (
     _allocate_initialization_strategies,
     _discover_available_strategies,
     _filter_candidates_by_geometry,
-    _find_smaller_candidates,
     _find_valid_seed_combinations,
     plan_batch_initialization,
 )
@@ -38,7 +38,9 @@ def _precompute_seeds(
     composition: list[str],
     previous_search_glob: str = ".__scgo_no_prior_runs__/**/*.db",
 ):
-    candidates_by_formula = _find_smaller_candidates(composition, previous_search_glob)
+    candidates_by_formula, _ = _discover_all_candidates(
+        composition, previous_search_glob, include_exact=False
+    )
     candidates_by_formula = _filter_candidates_by_geometry(candidates_by_formula)
     if not candidates_by_formula:
         return {}, []
@@ -308,31 +310,20 @@ def test_metropolis_allocation_logarithmic_scaling_and_cap(rng):
         n_structures,
     )
 
-    assert abs(template_count - expected["template"]) <= 3
+    assert n_templates > 0
+    assert n_seed_combinations == 0
+    assert template_count == expected["template"]
     assert template_count <= max_template
-    if n_seed_combinations > 0:
-        assert abs(seed_count - expected["seed"]) <= 3
-        assert seed_count <= 2 * n_seed_combinations
-        if n_structures - template_count >= n_seed_combinations:
-            assert seed_count >= n_seed_combinations
-    else:
-        assert seed_count == 0
-
-    assert template_count + seed_count + random_count == n_structures
+    assert seed_count == expected["seed"] == 0
+    assert random_count == n_structures - template_count
     assert random_count + seed_count >= n_structures - max_template
 
-    if n_templates > 0:
-        template_usage = Counter(
-            idx for s, idx in allocations if s == "template" and idx is not None
-        )
-        assert sum(template_usage.values()) <= n_templates
-        assert max(template_usage.values(), default=0) <= 1
-        if (
-            n_templates <= max_template
-            and n_templates <= n_structures // 2
-            and n_structures >= n_templates + n_seed_combinations
-        ):
-            assert set(template_usage) == set(range(n_templates))
+    template_usage = Counter(
+        idx for s, idx in allocations if s == "template" and idx is not None
+    )
+    assert sum(template_usage.values()) == template_count <= n_templates
+    assert max(template_usage.values()) == 1
+    assert set(template_usage) == set(range(n_templates))
 
 
 @pytest.mark.slow

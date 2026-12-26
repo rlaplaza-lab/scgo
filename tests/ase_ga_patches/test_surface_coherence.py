@@ -179,26 +179,38 @@ class TestSlabPositionsPreserved:
             assert mut.last_attempt_count <= max_attempts
 
     def test_breathing_rejects_lateral_mic_slab_clash(self) -> None:
-        """Keep in-plane PBC for slab–mobile checks (single-atom scale is a no-op)."""
-        cell = np.diag([8.0, 8.0, 20.0])
+        """n_top=2 breathing must reject lateral PBC slab clash while open-PBC control succeeds."""
+        cell = np.diag([10.0, 10.0, 8.0])
         pbc = [True, True, False]
-        slab = Atoms("Pt", positions=[[0.1, 4.0, 5.0]], cell=cell, pbc=pbc)
-        ads = Atoms("Pt", positions=[[7.7, 4.0, 6.5]], cell=cell, pbc=pbc)
-        blmin = {(78, 78): 2.0}
+        slab = Atoms("Au", positions=[[0.1, 5.0, 5.0]], cell=cell, pbc=pbc)
+        ads = Atoms(
+            "Pt2", positions=[[9.7, 3.8, 6.2], [9.7, 6.2, 6.2]], cell=cell, pbc=pbc
+        )
+        blmin = {(78, 78): 1.8, (78, 79): 4.5, (79, 78): 4.5, (79, 79): 1.8}
         assert atoms_too_close_two_sets(slab, ads, blmin)
         open_slab, open_ads = slab.copy(), ads.copy()
         open_slab.pbc = open_ads.pbc = False
         assert not atoms_too_close_two_sets(open_slab, open_ads, blmin)
-        mut = BreathingMutation(
+        mut_pbc = BreathingMutation(
             blmin,
-            1,
+            2,
             system_type="surface_cluster",
             test_dist_to_slab=True,
             surface_normal_axis=2,
             rng=np.random.default_rng(0),
             max_inner_attempts=20,
         )
-        assert mut.mutate(slab + ads) is None
+        assert mut_pbc.mutate(slab + ads) is None
+        mut_open = BreathingMutation(
+            blmin,
+            2,
+            system_type="surface_cluster",
+            test_dist_to_slab=True,
+            surface_normal_axis=2,
+            rng=np.random.default_rng(0),
+            max_inner_attempts=20,
+        )
+        assert mut_open.mutate(open_slab + open_ads) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -396,3 +408,26 @@ class TestInPlaneSlideAxes:
         assert np.allclose(result_z, original_z), (
             "InPlaneSlideMutation moved atoms along the surface normal"
         )
+
+    def test_rejects_periodic_lattice_vector_identity_shift(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A full lattice-vector shift under PBC is an identity move and must be rejected."""
+        combined, slab, _n_slab, n_top, blmin = _make_surface_system(
+            n_adsorbate=2, seed=10
+        )
+        mut = InPlaneSlideMutation(
+            blmin,
+            n_top,
+            surface_normal_axis=2,
+            max_displacement=float(np.linalg.norm(slab.cell[0])),
+            system_type="surface_cluster",
+            max_inner_attempts=1,
+            rng=np.random.default_rng(0),
+        )
+        monkeypatch.setattr(
+            mut,
+            "_candidate_shift_vectors",
+            lambda *_a, **_k: [np.asarray(slab.cell[0], dtype=float)],
+        )
+        assert mut.mutate(combined) is None

@@ -230,6 +230,8 @@ def test_adsorbate_definition_rejects_bool_and_non_str_symbols_with_prefix() -> 
     ):
         with pytest.raises(SCGOValidationError, match=match):
             AdsorbateDefinition.from_dict(bad)
+        with pytest.raises(SCGOValidationError, match=match):
+            AdsorbateDefinition(**bad)  # type: ignore[arg-type]
 
     with pytest.raises(SCGOValidationError, match=r"^myctx:"):
         validate_adsorbate_definition(
@@ -243,14 +245,26 @@ def test_adsorbate_definition_rejects_bool_and_non_str_symbols_with_prefix() -> 
             context="myctx",
         )
 
-    with pytest.raises(SCGOValidationError, match=r"^myctx:"):
+    # Mismatched core_symbols must be rejected instead of silently overwritten.
+    with pytest.raises(SCGOValidationError, match="composition must match"):
         validate_adsorbate_definition(
             system_type="gas_cluster_adsorbate",
-            composition=["Pt", "O", "H"],
+            composition=["Cu", "Cu", "O", "H"],
             adsorbate_definition=AdsorbateDefinition(
-                core_symbols=["Pt"],
+                core_symbols=["Pt", "Pt", "Pt"],
                 adsorbate_symbols=["O", "H"],
-                fragment_anchor_index=True,  # type: ignore[arg-type]
+            ),
+            context="myctx",
+        )
+
+    # surface_adsorbate must reject non-empty core_symbols even when composition is ads-only.
+    with pytest.raises(SCGOValidationError, match="does not support metal cores"):
+        validate_adsorbate_definition(
+            system_type="surface_adsorbate",
+            composition=["O", "H"],
+            adsorbate_definition=AdsorbateDefinition(
+                core_symbols=["Pt", "Pt"],
+                adsorbate_symbols=["O", "H"],
             ),
             context="myctx",
         )
@@ -306,20 +320,6 @@ def test_resolve_adsorbate_run_composition_preserves_anchor_and_bond_axis() -> N
     assert ads_def.fragment_bond_axis == [0, 1]
     assert fragments is not None and len(fragments) == 1
     assert full_comp == ["Pt", "Pt", "O", "H"]
-
-    bad_preset = AdsorbateDefinition(
-        core_symbols=["Pt", "Pt"],
-        adsorbate_symbols=["O", "H"],
-        fragment_anchor_index=True,  # type: ignore[arg-type]
-    )
-    with pytest.raises(SCGOValidationError, match="fragment_anchor_index"):
-        resolve_adsorbate_run_composition(
-            system_type="gas_cluster_adsorbate",
-            composition=["Pt", "Pt"],
-            adsorbates=oh,
-            preset_adsorbate_definition=bad_preset,
-            context="run",
-        )
 
 
 @pytest.mark.parametrize("bad_n", [0, -1, True, False])

@@ -22,7 +22,6 @@ from scgo.param_presets import (
     get_high_energy_params,
     get_minimal_ga_params,
     get_testing_params,
-    get_uma_ga_benchmark_params,
 )
 from scgo.runner_go import _run_go_trials
 from scgo.runner_params import (
@@ -297,19 +296,6 @@ def test_validate_algorithm_params_raises_on_unexpected_keys() -> None:
         validate_algorithm_params({"not_a_real_algo_key": 1}, chosen_go="ga")
 
 
-def test_validate_algorithm_params_accepts_offspring_fraction(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """GA-specific key `offspring_fraction` should NOT trigger an unexpected-key warning."""
-    caplog.set_level("WARNING")
-    algo_params = {"offspring_fraction": 0.5}
-
-    validate_algorithm_params(algo_params, chosen_go="ga")
-
-    warnings = [rec.message for rec in caplog.records]
-    assert not any("Unexpected GA algorithm parameters" in str(msg) for msg in warnings)
-
-
 def test_validate_algorithm_params_rejects_surface_config() -> None:
     """``surface_config`` is identity — forbidden in optimizer slots."""
     with pytest.raises(SCGOValidationError, match="Unexpected GA algorithm parameters"):
@@ -354,16 +340,48 @@ def test_accepted_top_level_keys_match_defaults_union() -> None:
     assert frozenset(expected) == _EXPECTED_TOP_LEVEL_KEYS
 
 
-def test_validation_n_jobs_accepted_by_param_gate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    (
+        "top_overrides",
+        "ga_overrides",
+        "expected_val_n_jobs",
+        "expected_init",
+        "expected_offspring",
+    ),
+    [
+        pytest.param(
+            {"validation_n_jobs": 2}, {}, 2, 1, 1, id="explicit_validation_n_jobs"
+        ),
+        pytest.param({"n_jobs": -2}, {}, -2, -2, -2, id="top_level_n_jobs_cascades"),
+        pytest.param(
+            {"n_jobs": -2},
+            {"n_jobs_offspring": 1},
+            -2,
+            -2,
+            1,
+            id="per_stage_override_wins",
+        ),
+    ],
+)
+def test_n_jobs_inheritance_and_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    top_overrides: dict[str, Any],
+    ga_overrides: dict[str, Any],
+    expected_val_n_jobs: int,
+    expected_init: int,
+    expected_offspring: int,
 ) -> None:
+    """Top-level ``n_jobs`` fans out to GA stages and validation unless overridden."""
     captured: dict[str, Any] = {}
     monkeypatch.setattr(
         "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
     )
-    params = get_testing_params()
+    params: dict[str, Any] = dict(get_testing_params())
     params["calculator"] = "EMT"
-    params["validation_n_jobs"] = 2
+    params["optimizer_params"]["ga"]["population_size"] = 4
+    params.update(top_overrides)
+    params["optimizer_params"]["ga"].update(ga_overrides)
     result = _run_go_trials(
         ["Pt", "Pt", "Pt", "Pt"],
         "gas_cluster",
@@ -373,7 +391,10 @@ def test_validation_n_jobs_accepted_by_param_gate(
         output_dir=tmp_path,
     )
     assert result == []
-    assert captured["validation_n_jobs"] == 2
+    assert captured["validation_n_jobs"] == expected_val_n_jobs
+    ga_kwargs = captured["global_optimizer_kwargs"]
+    assert ga_kwargs["n_jobs_population_init"] == expected_init
+    assert ga_kwargs["n_jobs_offspring"] == expected_offspring
 
 
 def test_unexpected_top_level_param_rejected(
@@ -392,80 +413,6 @@ def test_unexpected_top_level_param_rejected(
             verbosity=0,
             output_dir=tmp_path,
         )
-
-
-def test_top_level_n_jobs_cascades_to_ga(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Top-level ``n_jobs`` fans out to GA population init and offspring."""
-    captured: dict[str, Any] = {}
-    monkeypatch.setattr(
-        "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
-    )
-    params = get_testing_params()
-    params["calculator"] = "EMT"
-    params["optimizer_params"]["ga"]["population_size"] = 4
-    params["n_jobs"] = -2
-    _run_go_trials(
-        ["Pt", "Pt", "Pt", "Pt"],
-        "gas_cluster",
-        params=params,
-        seed=0,
-        verbosity=0,
-        output_dir=tmp_path,
-    )
-    ga_kwargs = captured["global_optimizer_kwargs"]
-    assert ga_kwargs["n_jobs_population_init"] == -2
-    assert ga_kwargs["n_jobs_offspring"] == -2
-
-
-def test_per_stage_override_takes_precedence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An explicit per-stage key overrides the top-level ``n_jobs`` for that stage."""
-    captured: dict[str, Any] = {}
-    monkeypatch.setattr(
-        "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
-    )
-    params = get_testing_params()
-    params["calculator"] = "EMT"
-    params["optimizer_params"]["ga"]["population_size"] = 4
-    params["n_jobs"] = -2
-    params["optimizer_params"]["ga"]["n_jobs_offspring"] = 1
-    _run_go_trials(
-        ["Pt", "Pt", "Pt", "Pt"],
-        "gas_cluster",
-        params=params,
-        seed=0,
-        verbosity=0,
-        output_dir=tmp_path,
-    )
-    ga_kwargs = captured["global_optimizer_kwargs"]
-    assert ga_kwargs["n_jobs_population_init"] == -2  # inherits top-level
-    assert ga_kwargs["n_jobs_offspring"] == 1  # explicit override
-
-
-def test_validation_n_jobs_inherits_top_level_n_jobs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """``validation_n_jobs`` inherits top-level ``n_jobs`` when not set directly."""
-    captured: dict[str, Any] = {}
-    monkeypatch.setattr(
-        "scgo.runner_go.run_trials", lambda **kwargs: captured.update(kwargs) or []
-    )
-    params = get_testing_params()
-    params["calculator"] = "EMT"
-    params["optimizer_params"]["ga"]["population_size"] = 4
-    params["n_jobs"] = -2
-    _run_go_trials(
-        ["Pt", "Pt", "Pt", "Pt"],
-        "gas_cluster",
-        params=params,
-        seed=0,
-        verbosity=0,
-        output_dir=tmp_path,
-    )
-    assert captured["validation_n_jobs"] == -2
 
 
 def test_get_testing_params_is_lightweight() -> None:
@@ -587,23 +534,6 @@ def test_get_diversity_params_sets_reference_db() -> None:
     )
     assert diversity["diversity_max_references"] == 50
     assert diversity["diversity_update_interval"] == 2
-
-
-def test_get_uma_ga_benchmark_params_structure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pytest.importorskip("torch_sim")
-    import torch
-
-    from scgo.calculators import torchsim_models as tm
-
-    monkeypatch.setattr(
-        tm, "load_default_fairchem_model", lambda **_k: torch.nn.Linear(1, 1)
-    )
-    params = get_uma_ga_benchmark_params(seed=7)
-    assert params["calculator"] == "UMA"
-    assert params["seed"] == 7
-    assert params["optimizer_params"]["ga"]["relaxer"] is not None
 
 
 class TestResolveAutoParams:

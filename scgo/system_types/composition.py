@@ -40,34 +40,31 @@ def _validate_adsorbate_fields(
     fragment_anchor_index: Any = None,
     fragment_bond_axis: Any = None,
     prefix: str = "",
-    strict_types: bool = True,
     check_sum: bool = False,
     check_bounds: bool = False,
 ) -> list[int] | None:
     """Validate ``AdsorbateDefinition`` fields; return normalized ``fragment_bond_axis``."""
-    if strict_types:
-        for field_name, vals in (
-            ("core_symbols", core_symbols),
-            ("adsorbate_symbols", adsorbate_symbols),
+    for field_name, vals in (
+        ("core_symbols", core_symbols),
+        ("adsorbate_symbols", adsorbate_symbols),
+    ):
+        if vals is not None and not (
+            isinstance(vals, list) and all(_is_nonempty_str(s) for s in vals)
         ):
-            if vals is not None and not (
-                isinstance(vals, list) and all(_is_nonempty_str(s) for s in vals)
-            ):
-                raise SCGOValidationError(
-                    f"{prefix}adsorbate_definition[{field_name!r}] must be a list[str] of non-empty symbols."
-                )
+            raise SCGOValidationError(
+                f"{prefix}adsorbate_definition[{field_name!r}] must be a list[str] of non-empty symbols."
+            )
 
     ads_len = len(adsorbate_symbols or [])
     parsed_lengths: list[int] = []
     if adsorbate_fragment_lengths is not None:
         len_label = f"{prefix}adsorbate_definition['adsorbate_fragment_lengths']"
-        if strict_types and not isinstance(adsorbate_fragment_lengths, list):
+        if not isinstance(adsorbate_fragment_lengths, list):
             raise SCGOValidationError(f"{len_label} must be a list[int].")
         parsed_lengths = parse_positive_fragment_lengths(
             adsorbate_fragment_lengths,
             label=len_label,
             allow_empty=True,
-            strict_types=strict_types,
         )
         if check_sum and parsed_lengths and sum(parsed_lengths) != ads_len:
             raise SCGOValidationError(
@@ -78,9 +75,7 @@ def _validate_adsorbate_fields(
     eff_lengths = parsed_lengths or ([ads_len] if ads_len else [])
     max_frag_len = max(eff_lengths) if eff_lengths else 0
 
-    if fragment_anchor_index is not None and (
-        strict_types or is_int_not_bool(fragment_anchor_index)
-    ):
+    if fragment_anchor_index is not None:
         anchor_label = f"{prefix}adsorbate_definition['fragment_anchor_index']"
         anchor_int = validate_anchor_index(fragment_anchor_index, label=anchor_label)
         if check_bounds and eff_lengths and anchor_int >= max_frag_len:
@@ -146,10 +141,11 @@ class AdsorbateDefinition:
                 self, "fragment_anchor_index", int(self.fragment_anchor_index)
             )
         norm_axis = _validate_adsorbate_fields(
+            core_symbols=self.core_symbols,
+            adsorbate_symbols=self.adsorbate_symbols,
             adsorbate_fragment_lengths=self.adsorbate_fragment_lengths,
             fragment_anchor_index=self.fragment_anchor_index,
             fragment_bond_axis=self.fragment_bond_axis,
-            strict_types=False,
         )
         if norm_axis is not None:
             object.__setattr__(self, "fragment_bond_axis", norm_axis)
@@ -174,7 +170,6 @@ class AdsorbateDefinition:
             adsorbate_fragment_lengths=lengths,
             fragment_anchor_index=anchor,
             fragment_bond_axis=bond_axis,
-            strict_types=True,
             check_sum=True,
         )
         return cls(
@@ -418,8 +413,7 @@ def validate_composition_against_adsorbate(
     """Check composition against the core/adsorbate partition; return both lists.
 
     ``composition`` may match ``core_symbols + adsorbate_symbols`` exactly, share
-    the same element counts in a different order, list only ``core_symbols``, or
-    be a full mobile formula from which ``adsorbate_symbols`` are stripped.
+    the same element counts in a different order, or list only ``core_symbols``.
     """
     prefix = validation_context_prefix(context)
     core_list = list(adsorbate_definition.core_symbols)
@@ -432,11 +426,21 @@ def validate_composition_against_adsorbate(
             f"{prefix}core_symbols and adsorbate_symbols cannot both be empty unless composition is also empty."
         )
 
-    _, adsorbate_definition = resolve_mobile_composition(
-        list(composition), adsorbate_definition, context=context
-    )
-    return list(adsorbate_definition.core_symbols), list(
-        adsorbate_definition.adsorbate_symbols
+    expected = core_list + ads_list
+    comp = [str(s) for s in composition]
+    if comp == expected:
+        return core_list, ads_list
+
+    comp_counts = get_composition_counts(comp)
+    exp_counts = get_composition_counts(expected)
+    if comp_counts == exp_counts or (
+        core_list and ads_list and comp_counts == get_composition_counts(core_list)
+    ):
+        return core_list, ads_list
+
+    raise SCGOValidationError(
+        f"{prefix}composition must match core_symbols + adsorbate_symbols: "
+        f"got counts {dict(comp_counts)}, expected {dict(exp_counts)}."
     )
 
 
@@ -463,24 +467,15 @@ def validate_adsorbate_definition(
             f"{prefix}requires adsorbate_definition when system_type={system_type!r}."
         )
 
-    if not all(_is_nonempty_str(s) for s in adsorbate_definition.core_symbols):
-        raise SCGOValidationError(
-            f"{prefix}adsorbate_definition['core_symbols'] must contain non-empty str symbols."
-        )
-    if not all(_is_nonempty_str(s) for s in adsorbate_definition.adsorbate_symbols):
-        raise SCGOValidationError(
-            f"{prefix}adsorbate_definition['adsorbate_symbols'] must contain non-empty str symbols."
-        )
-
-    core_list, ads_list = validate_composition_against_adsorbate(
-        composition, adsorbate_definition, context=context
-    )
-
-    if policy.slab_is_search_target and core_list:
+    if policy.slab_is_search_target and adsorbate_definition.core_symbols:
         raise SCGOValidationError(
             f"{prefix}system_type={system_type!r} does not support metal cores "
             "(slab top layers are the search core). Pass adsorbates only."
         )
+
+    _core_list, ads_list = validate_composition_against_adsorbate(
+        composition, adsorbate_definition, context=context
+    )
 
     _validate_adsorbate_fields(
         adsorbate_symbols=ads_list,
@@ -488,7 +483,6 @@ def validate_adsorbate_definition(
         fragment_anchor_index=adsorbate_definition.fragment_anchor_index,
         fragment_bond_axis=adsorbate_definition.fragment_bond_axis,
         prefix=prefix,
-        strict_types=True,
         check_sum=True,
         check_bounds=True,
     )

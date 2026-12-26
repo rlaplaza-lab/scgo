@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from typing import Any
 
@@ -117,22 +118,42 @@ _NEB_RUN_CONTEXT_EXCLUDED = frozenset(
 )
 
 
-def _coerce_neb_field(type_str: str, val: Any) -> Any:
-    if type_str == "bool":
-        return bool(val)
-    if type_str == "int":
-        return int(val)
-    if type_str == "float":
-        return float(val)
-    if type_str == "str":
-        return str(val)
-    if type_str == "float | None":
-        return None if val is None else float(val)
-    if type_str == "int | str":
-        return val if isinstance(val, str) else int(val)
-    if type_str == "float | str":
-        return val if isinstance(val, str) else float(val)
-    return val
+def _coerce_optional_float(val: Any) -> float | None:
+    return None if val is None else float(val)
+
+
+def _coerce_int_or_str(val: Any) -> int | str:
+    return val if isinstance(val, str) else int(val)
+
+
+def _coerce_float_or_str(val: Any) -> float | str:
+    return val if isinstance(val, str) else float(val)
+
+
+_NEB_FIELD_COERCERS: dict[str, Callable[[Any], Any]] = {
+    "neb_n_images": _coerce_int_or_str,
+    "neb_spring_constant": _coerce_float_or_str,
+    "neb_fmax": float,
+    "neb_steps": _coerce_int_or_str,
+    "neb_climb": bool,
+    "neb_interpolation_method": str,
+    "neb_align_endpoints": bool,
+    "neb_perturb_sigma": float,
+    "neb_interpolation_mic": bool,
+    "neb_tangent_method": str,
+    "neb_surface_cell_remap": bool,
+    "neb_surface_max_lattice_shift": int,
+    "neb_prescreen_clash_distance": float,
+    "min_saddle_prominence": _coerce_optional_float,
+    "neb_max_spurious_barrier": _coerce_optional_float,
+    "neb_interpolation_bond_tolerance_a": _coerce_optional_float,
+    "binding_penetration_tolerance_a": float,
+}
+
+
+def _coerce_neb_field(name: str, val: Any) -> Any:
+    coercer = _NEB_FIELD_COERCERS.get(name)
+    return val if coercer is None else coercer(val)
 
 
 @dataclass(frozen=True)
@@ -196,15 +217,21 @@ class NebRunConfig:
             "neb_spring_constant": neb_spring_constant,
             "neb_interpolation_mic": neb_interpolation_mic,
             "neb_surface_cell_remap": neb_surface_cell_remap,
-            "neb_tangent_method": overrides.get("neb_tangent_method"),
         }
-        field_types = {f.name: str(f.type) for f in fields(cls)}
+        field_names = {f.name for f in fields(cls)}
         kwargs: dict[str, Any] = dict(overrides)
         for key in _TS_PARAM_NEB_KEYS:
-            if key not in field_types:
+            if key not in field_names:
                 continue
-            val = explicit[key] if explicit.get(key) is not None else knobs[key]
-            kwargs[key] = _coerce_neb_field(field_types[key], val)
+            if explicit.get(key) is not None:
+                val = explicit[key]
+            elif key in overrides and (
+                overrides[key] is not None or key in _TS_PARAM_NULLABLE_NEB_KEYS
+            ):
+                val = overrides[key]
+            else:
+                val = knobs[key]
+            kwargs[key] = _coerce_neb_field(key, val)
         kwargs["freeze_core_geometry"] = bool(
             overrides.get("freeze_core_geometry", False)
         )

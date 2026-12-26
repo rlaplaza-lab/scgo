@@ -45,6 +45,7 @@ from scgo.utils.combine_atoms import (
 )
 from scgo.utils.combine_atoms import copy_atoms
 from scgo.utils.logging import get_logger
+from scgo.utils.parallel_workers import resolve_n_jobs
 from scgo.utils.rng_helpers import create_child_rng
 from scgo.utils.site_counts import (
     record_site_types,
@@ -458,16 +459,11 @@ def build_hierarchical_core_fragment_cluster_batch(
         return [reorder_cluster_to_composition(c, core_list) for c in raw_cores]
 
     def _build_fresh_core(extra_idx: int, local_rng: Generator) -> Atoms:
-        if active_plan is None:
-            raise SCGORuntimeError(
-                "build_hierarchical_core_fragment_cluster_batch: missing "
-                "BatchInitPlan during fresh-core retry."
-            )
         core = create_initial_cluster(
             list(core_list),
             rng=local_rng,
             plan=active_plan,
-            allocation=active_plan.allocation_for(extra_idx),
+            allocation=active_plan.allocation_for(extra_idx),  # type: ignore[union-attr]
             emit_diagnostics=False,
             **core_kw,
         )
@@ -515,7 +511,7 @@ def build_hierarchical_core_fragment_cluster_batch(
         place_on_core=_place_on_core,
         build_fresh_core=_build_fresh_core,
         max_extra_cores=max_extra_cores,
-        n_jobs=1,
+        n_jobs=resolve_n_jobs(n_jobs),
         batch_site_counts=batch_site_counts,
         error_message_fn=lambda got, target: (
             "build_hierarchical_core_fragment_cluster_batch: could only place "

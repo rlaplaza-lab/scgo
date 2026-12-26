@@ -10,7 +10,7 @@ from typing import Any, Generic, TypeVar
 import numpy as np
 
 from scgo.constants import DEFAULT_UNIFIED_CACHE_MAX_SIZE
-from scgo.exceptions import SCGOValidationError
+from scgo.utils.validation import validate_int_bounds
 
 __all__ = [
     "BoundedLRUCache",
@@ -95,8 +95,7 @@ class UnifiedCache:
     """Thread-safe namespaced LRU cache with single-flight deduplication."""
 
     def __init__(self, max_size: int = DEFAULT_UNIFIED_CACHE_MAX_SIZE):
-        if max_size <= 0:
-            raise SCGOValidationError("max_size must be a positive integer")
+        max_size = validate_int_bounds("max_size", max_size, min_val=1)
         self._store: BoundedLRUCache[tuple[str, Any], Any] = BoundedLRUCache(max_size)
         self._lock = self._store._lock
         self._cache = self._store._data

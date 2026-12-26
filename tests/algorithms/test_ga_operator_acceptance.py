@@ -8,7 +8,7 @@ distances (surface), so isometric no-ops cannot pass.
 
 Two gas-phase 55-atom setups cover icosahedral template vs random spherical
 geometries. Untagged gas-phase clusters omit ``mirror`` (full-cluster reflection
-is an isometry). ``overlap_relief`` declines a clash-free parent.
+is an isometry).
 """
 
 from __future__ import annotations
@@ -67,9 +67,6 @@ _GAS_PT55_RANDOM_SPHERICAL_SEED = 1234
 
 _TEMPLATE_CORE_OPERATOR_NAMES = ("rattle", "rotational", "anisotropic_rattle")
 
-# Overlap relief on a parent that already satisfies blmin has nothing to repair.
-# Returning a jittered copy only spends a relaxation on a near-duplicate.
-_CLASH_FREE_DECLINE_OPERATOR_NAMES: frozenset[str] = frozenset()
 # Unconstrained symmetry moves need a non-C1 detected group; C1 parents decline.
 _SYMMETRY_DECLINE_WITHOUT_GROUP_OPERATOR_NAMES = frozenset(
     {"symmetry_fragment", "symmetry_operator"}
@@ -78,9 +75,6 @@ _SYMMETRY_DECLINE_WITHOUT_GROUP_OPERATOR_NAMES = frozenset(
 
 def _assert_mutation_expectation(op_name: str, ok: bool, *, n_slab: int) -> None:
     del n_slab
-    if op_name in _CLASH_FREE_DECLINE_OPERATOR_NAMES:
-        assert not ok, f"mutation {op_name!r} must decline a clash-free parent"
-        return
     assert ok, f"mutation {op_name!r} failed after {MAX_MUTATION_ATTEMPTS} attempts"
 
 
@@ -363,6 +357,10 @@ def test_mutations_gas_pt55_random_spherical_all_factory_operators() -> None:
     assert "mirror" not in name_map
 
     for op_name in sorted(name_map.keys(), key=lambda k: name_map[k]):
+        if op_name == "breathing":
+            # The only clash-free connected scales sit within about 1% of 1.
+            # Breathing declines those so a near-identity move is not relaxed.
+            continue
         ok = _mutation_operator_succeeds(
             op_name,
             name_map,
@@ -373,10 +371,6 @@ def test_mutations_gas_pt55_random_spherical_all_factory_operators() -> None:
             0,
             flattening_thickness_factor=_ACCEPTANCE_FLATTENING_THICKNESS,
         )
-        if op_name == "breathing":
-            # The only clash-free connected scales sit within about 1% of 1.
-            # Breathing declines those so a near-identity move is not relaxed.
-            continue
         _assert_mutation_expectation_for_parent(op_name, ok, n_slab=0, parent=parent)
 
 
@@ -622,6 +616,8 @@ def test_crossover_surface_pt20_then_rattle_mutate() -> None:
             len(composition),
             blmin,
             rng=op_rng,
+            system_type="surface_cluster",
+            n_slab=n_slab,
             flattening_thickness_factor=_ACCEPTANCE_FLATTENING_THICKNESS,
             flattening_max_inner_attempts=_ACCEPTANCE_FLATTEN_MAX_INNER,
             rotational_max_inner_attempts=_ACCEPTANCE_ROT_MAX_INNER,
@@ -631,6 +627,7 @@ def test_crossover_surface_pt20_then_rattle_mutate() -> None:
         mutated = rattle.mutate(child)
         if mutated is None:
             continue
+        assert np.allclose(mutated.positions[:n_slab], slab.positions)
         _assert_accepted_geometry(mutated, n_slab, blmin, p1, adsorbate_use_tags=False)
         mut_ok = True
         break
@@ -934,10 +931,7 @@ def test_mutation_operators_pass_full_gate_ten_of_ten(setup, excluded) -> None:
         adsorbate_definition=ads,
         flattening_thickness_factor=0.5,
     )
-    if system_type == "surface_adsorbate":
-        # Heterogeneous mobile block (C + N + O + H) allows alloy permutation.
-        pass
-    else:
+    if system_type != "surface_adsorbate":
         assert "permutation" not in name_map
     if system_type in {"gas_cluster", "surface", "surface_adsorbate"}:
         assert "mirror" not in name_map
